@@ -1403,6 +1403,9 @@ impl<'a> DemandReadContext<'a> {
             RelationalRowPageError::Stopped(reason) => {
                 RelationalRowPageDemandReadError::Stopped(reason)
             }
+            RelationalRowPageError::UnsupportedFormat(error) => {
+                RelationalRowPageDemandReadError::UnsupportedFormat(error)
+            }
             RelationalRowPageError::Corrupt(message) => {
                 RelationalRowPageDemandReadError::Corrupt(message)
             }

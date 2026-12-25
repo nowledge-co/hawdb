@@ -7,8 +7,8 @@ use std::borrow::Cow;
 
 use ::time::format_description::well_known::Rfc3339;
 
-use super::types::{date_from_ymd, epoch_millis, time_from_hms_nano};
-use super::OffsetDateTime;
+use super::types::{date_from_ymd, epoch_millis, offset_from_seconds, time_from_hms_nano};
+use super::{OffsetDateTime, UtcOffset};
 
 pub fn parse_rfc3339_millis(text: &str) -> Option<i64> {
     let (text, leap) = normalize_leap_second(text);
@@ -24,7 +24,9 @@ pub fn parse_metadata_millis(text: &str) -> Option<i64> {
     }
     // Legacy strftime parsing skips whitespace before numeric fields, permits
     // unpadded years, and permits zero whitespace between the date and clock.
-    // Keep that grammar separate from the strict Cypher/SQL constructors.
+    // Trailing UTC offsets (including PostgreSQL's `±HH`, `±HHMM`, and
+    // `±HH:MM:SS` forms) and signed extended years are accepted here without
+    // allocating `TemporalError` messages on non-temporal metadata strings.
     let mut rest = text;
     let sign = if let Some(tail) = rest.strip_prefix('-') {
         rest = tail;
@@ -45,7 +47,7 @@ pub fn parse_metadata_millis(text: &str) -> Option<i64> {
     if rest.is_empty() {
         return Some(epoch_millis(date.midnight().assume_utc()));
     }
-    if let Some(tail) = rest.strip_prefix('T') {
+    if let Some(tail) = rest.strip_prefix(['T', 't']) {
         rest = tail;
     }
     let hour = digits(&mut rest, 2, true)?;
@@ -66,11 +68,69 @@ pub fn parse_metadata_millis(text: &str) -> Option<i64> {
     } else {
         0
     };
-    if !rest.is_empty() || second > 60 {
+    if second > 60 {
         return None;
     }
+    let offset = if rest.is_empty() {
+        UtcOffset::UTC
+    } else {
+        parse_optional_offset(rest)?
+    };
     let time = time_from_hms_nano(hour, minute, second.min(59), nanos)?;
-    Some(epoch_millis(date.with_time(time).assume_utc()) + if second == 60 { 1_000 } else { 0 })
+    let attached = super::construct::attach(date.with_time(time), offset)?;
+    Some(epoch_millis(attached) + if second == 60 { 1_000 } else { 0 })
+}
+
+fn parse_optional_offset(rest: &str) -> Option<UtcOffset> {
+    let text = rest.trim_start();
+    if text.eq_ignore_ascii_case("Z") || text.eq_ignore_ascii_case("UTC") {
+        return Some(UtcOffset::UTC);
+    }
+    let (sign, mut body) = match text.as_bytes().first() {
+        Some(b'+') => (1, &text[1..]),
+        Some(b'-') => (-1, &text[1..]),
+        _ => return None,
+    };
+    let hour = parse_two_digits(&mut body)?;
+    let (minute, second) = if body.is_empty() {
+        (0, 0)
+    } else if let Some(after_colon) = body.strip_prefix(':') {
+        body = after_colon;
+        let minute = parse_two_digits(&mut body)?;
+        let second = if let Some(after_second_colon) = body.strip_prefix(':') {
+            body = after_second_colon;
+            parse_two_digits(&mut body)?
+        } else {
+            0
+        };
+        (minute, second)
+    } else {
+        let minute = parse_two_digits(&mut body)?;
+        let second = if body.is_empty() {
+            0
+        } else {
+            parse_two_digits(&mut body)?
+        };
+        (minute, second)
+    };
+    if !body.is_empty() || hour > 18 || minute > 59 || second > 59 {
+        return None;
+    }
+    let total_seconds = hour * 3_600 + minute * 60 + second;
+    if total_seconds > 18 * 3_600 {
+        return None;
+    }
+    offset_from_seconds(sign * total_seconds)
+}
+
+fn parse_two_digits(rest: &mut &str) -> Option<i32> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return None;
+    }
+    let value = i32::from(bytes[0] - b'0') * 10 + i32::from(bytes[1] - b'0');
+    *rest = &rest[2..];
+    Some(value)
 }
 
 fn digits(rest: &mut &str, width: usize, skip_space: bool) -> Option<u32> {
@@ -137,5 +197,31 @@ mod tests {
             Some(1_483_228_800_100)
         );
         assert_eq!(parse_metadata_millis("2026-02-30"), None);
+    }
+
+    #[test]
+    fn metadata_accepts_postgres_offsets_and_extended_years_without_bare_years() {
+        for text in [
+            "2026-01-01T12:00:00+05:30:30",
+            "2026-01-01T12:00:00+00",
+            "+12345-06-07T08:09:10.123+02:00",
+            "-0044-03-15T12:00:00Z",
+        ] {
+            let expected = epoch_millis(super::super::parse_datetime(text).unwrap());
+            assert_eq!(parse_metadata_millis(text), Some(expected), "{text}");
+        }
+        assert_eq!(
+            parse_metadata_millis("2026-01-01 12:00:00+00"),
+            Some(epoch_millis(
+                super::super::parse_datetime("2026-01-01T12:00:00+00").unwrap()
+            ))
+        );
+        for rejected in [
+            "2026",
+            "2026-01-01T12:00:00+05:3000",
+            "2026-01-01T12:00:00+18:00:01",
+        ] {
+            assert_eq!(parse_metadata_millis(rejected), None, "{rejected}");
+        }
     }
 }

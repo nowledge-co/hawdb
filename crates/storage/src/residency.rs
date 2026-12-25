@@ -121,6 +121,10 @@ pub struct OptimizerStatisticsMaintenanceReport {
     /// Background refreshes skipped, without waiting, because runtime memory
     /// admission was unavailable; the next maintenance pass retries.
     pub background_refresh_skipped: u64,
+    /// Background refreshes discarded because the live store changed beyond
+    /// the bounded dirty-delta window or published newer statistics while
+    /// computing from a read snapshot (#2033).
+    pub background_refresh_discarded: u64,
     /// Database write-guard hold time of the most recent background or
     /// explicit refresh, if any ran.
     pub last_refresh_write_guard_hold: Option<std::time::Duration>,

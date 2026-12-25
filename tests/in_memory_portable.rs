@@ -708,6 +708,129 @@ fn json_value_null_on_nonscalar_preserves_other_errors() {
 }
 
 #[test]
+fn try_json_selectors_return_null_on_data_errors_and_preserve_runtime_errors() {
+    // #2012: a single malformed, oversized, non-string, non-scalar, or
+    // out-of-range row must return NULL instead of aborting a full scan, while
+    // invalid paths, query-memory refusals, and cancellation still fail.
+    let mut db = Database::new();
+    let oversized = format!(r#"{{"state":"{}"}}"#, "a".repeat(1024 * 1024));
+    for (id, metadata) in [
+        (1, Value::String(r#"{"state":"active","score":7}"#.into())),
+        (2, Value::String("{invalid".into())),
+        (3, Value::Int(12)),
+        (4, Value::String(oversized)),
+        (5, Value::Null),
+        (
+            6,
+            Value::String(r#"{"state":{"nested":1},"score":[1]}"#.into()),
+        ),
+        (
+            7,
+            Value::String(r#"{"state":18446744073709551615,"score":18446744073709551615}"#.into()),
+        ),
+        (8, Value::String(r#"{"other":"ok"}"#.into())),
+    ] {
+        db.query_with_params(
+            "CREATE (:Memory {id: $id, metadata: $metadata})",
+            &BTreeMap::from([("id".into(), Value::Int(id)), ("metadata".into(), metadata)]),
+        )
+        .unwrap();
+    }
+
+    let rows = db
+        .query(
+            "MATCH (m:Memory) RETURN m.id AS id, \
+             try_json_string(m.metadata, '$.state') AS state, \
+             try_json_value(m.metadata, '$.score') AS score \
+             ORDER BY m.id",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[0]["state"], Value::String("active".into()));
+    assert_eq!(rows[0]["score"], Value::Int(7));
+    for row in rows.iter().skip(1) {
+        assert_eq!(row["state"], Value::Null, "{row:?}");
+        assert_eq!(row["score"], Value::Null, "{row:?}");
+    }
+
+    // Parameter paths, coalesce, predicates, and grouping over mixed rows.
+    let grouped = db
+        .query_with_params(
+            "MATCH (m:Memory) \
+             WITH coalesce(try_json_string(m.metadata, $path), 'fallback') AS state, \
+                  COUNT(*) AS total \
+             RETURN state, total ORDER BY state",
+            &BTreeMap::from([("path".into(), Value::String("$.state".into()))]),
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped[0]["state"], Value::String("active".into()));
+    assert_eq!(grouped[0]["total"], Value::Int(1));
+    assert_eq!(grouped[1]["state"], Value::String("fallback".into()));
+    assert_eq!(grouped[1]["total"], Value::Int(7));
+
+    // Plan-time invalid paths remain Semantic errors.
+    for query in [
+        "MATCH (m:Memory) RETURN try_json_string(m.metadata, $path) AS v",
+        "MATCH (m:Memory) RETURN try_json_value(m.metadata, $path) AS v",
+    ] {
+        let error = db
+            .query_with_params(
+                query,
+                &BTreeMap::from([("path".into(), Value::String("$[0]".into()))]),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, hawdb::HawDBError::Semantic(_)),
+            "{query}: {error}"
+        );
+    }
+
+    // Query-memory reservation failures must propagate even for malformed docs.
+    let mut memory_limited = Database::new_with_config(DatabaseConfig {
+        execution_memory: hawdb::executor::ExecutionMemoryConfig {
+            query_memory_bytes: std::num::NonZeroUsize::new(1536).unwrap(),
+            ..hawdb::executor::ExecutionMemoryConfig::default()
+        },
+        ..DatabaseConfig::default()
+    });
+    memory_limited
+        .query(r#"CREATE (:Memory {metadata: '{invalid'})"#)
+        .unwrap();
+    for query in [
+        "MATCH (m:Memory) RETURN try_json_string(m.metadata, '$.state') AS value",
+        "MATCH (m:Memory) RETURN try_json_value(m.metadata, '$.state') AS value",
+    ] {
+        let error = memory_limited.query(query).unwrap_err();
+        assert!(
+            matches!(error, hawdb::HawDBError::ResourceBudgetExceeded(_)),
+            "{query}: {error}"
+        );
+    }
+
+    // Cancellation / deadline exceeded must still propagate.
+    for query in [
+        "MATCH (m:Memory) RETURN try_json_string(m.metadata, '$.state') AS value",
+        "MATCH (m:Memory) RETURN try_json_value(m.metadata, '$.state') AS value",
+    ] {
+        let error = db
+            .query_with_context(query, &RuntimeTaskContext::with_timeout(Duration::ZERO))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hawdb::HawDBError::RuntimeTaskStopped(
+                    hawdb::RuntimeCancellationReason::DeadlineExceeded
+                )
+            ),
+            "{query}: {error}"
+        );
+    }
+}
+
+#[test]
 fn json_value_group_keys_propagate_errors_in_partial_and_buffered_aggregates() {
     let parameters = BTreeMap::from([("path".into(), Value::String("$.source".into()))]);
     for (metadata, expected) in [

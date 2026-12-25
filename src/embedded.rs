@@ -192,6 +192,12 @@ pub(crate) fn admit_query(
     governor: &RuntimeGovernor,
     request: hawdb_qos::RuntimeWorkRequest,
 ) -> std::result::Result<hawdb_qos::RuntimePermit, EmbeddedQueryError> {
+    // Fit requests exceeding governor capacity (e.g., 200-700 MiB cgroup
+    // limits under default per-request reservations) so HawDBEmbedded and
+    // EmbeddedConcurrent admit idle work and refuse busy work retryably
+    // instead of returning non-retryable `memory_saturated` (#2003).
+    let request =
+        request.fitted_to_memory_capacity(governor.snapshot().limits.memory_capacity_bytes);
     match governor.try_admit(request) {
         Ok(permit) => Ok(permit),
         Err(error) => {
@@ -297,25 +303,42 @@ fn embedded_runtime_setup(
     governor_config: Option<RuntimeGovernorConfig>,
     process_memory_policy: Option<ProcessMemoryPolicy>,
 ) -> EmbeddedRuntimeSetup {
-    let resource_snapshot_pinned = resource_snapshot.is_some();
-    let resource_snapshot = resource_snapshot.unwrap_or_else(RuntimeResourceSnapshot::detect);
-    let cpu = resource_snapshot.cpu;
     let storage_io =
         storage_io.unwrap_or_else(|| default_io_budget(deployment_profile, storage_device));
     let governor_config =
         governor_config.unwrap_or_else(|| default_runtime_governor_config(deployment_profile));
-    let runtime_governor = match process_memory_policy {
-        Some(policy) => RuntimeGovernor::new_with_process_memory_policy(
-            governor_config,
-            resource_snapshot,
-            storage_io,
-            policy,
-        ),
-        None => RuntimeGovernor::new(governor_config, resource_snapshot, storage_io),
+    let (runtime_governor, resource_snapshot) = match (resource_snapshot, process_memory_policy) {
+        (Some(resource_snapshot), Some(policy)) => {
+            let governor = RuntimeGovernor::new_with_process_memory_policy(
+                governor_config,
+                resource_snapshot,
+                storage_io,
+                policy,
+            );
+            governor.pin_resources();
+            (governor, resource_snapshot)
+        }
+        (Some(resource_snapshot), None) => {
+            let governor = RuntimeGovernor::new(governor_config, resource_snapshot, storage_io);
+            governor.pin_resources();
+            (governor, resource_snapshot)
+        }
+        (None, Some(policy)) => {
+            let governor = RuntimeGovernor::detect_with_process_memory_policy(
+                governor_config,
+                storage_io,
+                policy,
+            );
+            let snapshot = governor.snapshot().resources;
+            (governor, snapshot)
+        }
+        (None, None) => {
+            let governor = RuntimeGovernor::detect(governor_config, storage_io);
+            let snapshot = governor.snapshot().resources;
+            (governor, snapshot)
+        }
     };
-    if resource_snapshot_pinned {
-        runtime_governor.pin_resources();
-    }
+    let cpu = resource_snapshot.cpu;
     EmbeddedRuntimeSetup {
         runtime_governor,
         runtime_resources: EmbeddedRuntimeResources {
@@ -940,6 +963,31 @@ impl HawDBEmbedded {
         self.transaction.is_some()
     }
 
+    /// Admits and returns the physical Cypher plan without executing the
+    /// statement. A saturated governor refuses the call with
+    /// [`EmbeddedQueryError::Admission`].
+    pub fn explain_query_with_params_admitted(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+    ) -> std::result::Result<crate::api::ExplainOutput, EmbeddedQueryError> {
+        if self.transaction.is_some() {
+            return Err(EmbeddedQueryError::Database(HawDBError::Execution(
+                "a user transaction is open on this database".into(),
+            )));
+        }
+        let context = RuntimeTaskContext::default();
+        self.check_admitted_query_context(&context)?;
+        let planning_request = crate::api::runtime_planning_request(
+            cypher_text.len(),
+            hawdb_qos::RuntimeWorkPriority::Foreground,
+        );
+        let _permit = self.try_admit_query(planning_request)?;
+        self.database
+            .explain_query_with_params(cypher_text, parameters)
+            .map_err(EmbeddedQueryError::Database)
+    }
+
     /// Runs one Cypher statement inside the open user transaction.
     pub fn transaction_query_with_params(
         &mut self,
@@ -949,6 +997,143 @@ impl HawDBEmbedded {
         self.transaction_query_request(
             crate::QueryRequest::new(cypher_text).with_params(parameters),
         )
+    }
+
+    /// Admitted form of [`Self::transaction_query_with_params`].
+    pub fn transaction_query_with_params_admitted(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+    ) -> std::result::Result<QueryOutput, EmbeddedQueryError> {
+        self.transaction_query_request_admitted(
+            crate::QueryRequest::new(cypher_text).with_params(parameters),
+        )
+    }
+
+    /// Admits and runs one Cypher statement inside the open user transaction
+    /// under this facade's runtime governor.
+    ///
+    /// A saturated governor refuses the statement with
+    /// [`EmbeddedQueryError::Admission`] before anything is staged; the
+    /// transaction stays open with its earlier statements intact. The
+    /// statement's result budget is the admitted one.
+    pub fn transaction_query_request_admitted(
+        &mut self,
+        query: crate::QueryRequest<'_>,
+    ) -> std::result::Result<QueryOutput, EmbeddedQueryError> {
+        if self.transaction.is_none() {
+            return Err(no_user_transaction().into());
+        }
+        let default_context = RuntimeTaskContext::default();
+        let task_context = query.task_context.unwrap_or(&default_context);
+        self.check_admitted_query_context(task_context)?;
+        let planning_request = crate::api::runtime_planning_request(
+            query.cypher.len(),
+            hawdb_qos::RuntimeWorkPriority::Foreground,
+        );
+        let (prepared, admission, planning_memory) = {
+            let planning_permit = self.try_admit_query(planning_request)?;
+            let prepared = {
+                let transaction = self.transaction.as_mut().ok_or_else(no_user_transaction)?;
+                let result = crate::api::prepare_graph_transaction_request_for_admission(
+                    &transaction.runtime,
+                    &mut transaction.state,
+                    query,
+                );
+                if result.is_err() {
+                    transaction.state.fail_read_dependencies();
+                }
+                result?
+            };
+            let planning_memory = planning_permit
+                .into_retained_memory()
+                .expect("control work owns a fixed memory reservation");
+            (prepared.0, prepared.1, planning_memory)
+        };
+        let result_budget_bytes = self.admitted_result_budget_bytes();
+        let planning_bytes = planning_memory.bytes();
+        let (prepared, permit) =
+            self.try_admit_prepared((prepared, planning_memory), |governor, retained| {
+                let request = admission
+                    .runtime_work_request_for_snapshot(result_budget_bytes, governor.snapshot());
+                // Read-only statements charge `result_materialization` to the
+                // `QueryMemoryLedger` (`memory_bytes`), so ensure a lightweight
+                // scan reservation covers the admitted result budget without
+                // widening `CHECKPOINT` or mutation floors.
+                let min_memory_bytes = if admission.is_mutation {
+                    planning_request.memory_bytes
+                } else {
+                    planning_request.memory_bytes.max(result_budget_bytes)
+                };
+                request
+                    .with_memory_bytes(request.memory_bytes.max(min_memory_bytes))
+                    .with_retained_memory_bytes(if retained.is_some() {
+                        planning_bytes
+                    } else {
+                        0
+                    })
+            })?;
+        let request = permit.request();
+        let (prepared, _planning_memory) = match prepared {
+            Some(pair) => (pair.0, Some(pair.1)),
+            None => {
+                let transaction = self.transaction.as_mut().ok_or_else(no_user_transaction)?;
+                let result = crate::api::prepare_graph_transaction_request_for_admission(
+                    &transaction.runtime,
+                    &mut transaction.state,
+                    query,
+                );
+                if result.is_err() {
+                    transaction.state.fail_read_dependencies();
+                }
+                let (rebuilt, rebuilt_admission) = result?;
+                if rebuilt_admission != admission {
+                    return Err(HawDBError::Execution(
+                        "query admission changed during preparation rebuild; retry the query"
+                            .into(),
+                    )
+                    .into());
+                }
+                (rebuilt, None)
+            }
+        };
+        let execution_task_context = permit.bind_task_context(task_context.clone());
+        let _permit = permit;
+        self.check_admitted_query_context(&execution_task_context)?;
+        // Match `HawDBEmbedded::query_request_admitted`: mutations and
+        // non-streaming statements enforce `MutationLimits` and configured
+        // payload limits instead of clamping `max_payload_bytes` to the
+        // request's read-streaming `result_bytes` (which may be smaller or 0).
+        let output_limits = if admission.is_mutation || !admission.streaming_eligible {
+            QueryStreamOptions::default()
+        } else {
+            let max_payload_bytes = usize::try_from(request.result_bytes).unwrap_or(usize::MAX);
+            QueryStreamOptions {
+                max_rows: self.database.config().read_result_row_limit(),
+                max_payload_bytes: Some(max_payload_bytes),
+            }
+        };
+        let transaction = self.transaction.as_mut().ok_or_else(no_user_transaction)?;
+        let result = prepared
+            .execute_with_limits(
+                &transaction.runtime,
+                &mut transaction.state,
+                &execution_task_context,
+                output_limits,
+            )
+            .map(|outcome| outcome.output);
+        if result.is_err() {
+            transaction.state.fail_read_dependencies();
+        }
+        if !admission.is_mutation {
+            self.check_admitted_query_context(&execution_task_context)?;
+        } else if result.is_err()
+            && let Err(reason) = execution_task_context.checkpoint()
+        {
+            self.runtime_governor.record_cancellation(reason);
+            return Err(EmbeddedQueryError::Stopped(reason));
+        }
+        result.map_err(EmbeddedQueryError::Database)
     }
 
     pub fn transaction_query_request(
@@ -1154,6 +1339,20 @@ impl HawDBEmbedded {
         self.database.begin_read_transaction()
     }
 
+    /// Pins the published branch state for a stable read scope whose Cypher
+    /// and SQL statements pass through this facade's runtime governor and
+    /// admitted result budget. When `elastic_v2` is enabled on this handle,
+    /// eligible Cypher reads route through the V2 elastic memory pool while
+    /// SQL and unsupported statements keep fixed admission.
+    pub fn begin_read_transaction_admitted(&self) -> Result<EmbeddedReadTransaction> {
+        Ok(EmbeddedReadTransaction {
+            transaction: self.database.begin_read_transaction()?,
+            governor: self.runtime_governor.clone(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2: std::sync::Arc::clone(&self.elastic_v2),
+        })
+    }
+
     fn transaction_mut(&mut self) -> Result<&mut EmbeddedTransaction> {
         self.transaction.as_mut().ok_or_else(no_user_transaction)
     }
@@ -1192,6 +1391,205 @@ impl HawDBEmbedded {
 struct EmbeddedTransaction {
     runtime: crate::api::DatabaseTransactionRuntime,
     state: crate::api::DatabaseTransactionState,
+}
+
+/// Pinned read-only scope opened from [`HawDBEmbedded::begin_read_transaction_admitted`]
+/// whose Cypher and SQL statements pass through the facade's runtime governor
+/// and admitted result budget. When `elastic_v2` is active on the parent
+/// [`HawDBEmbedded`], eligible Cypher reads route through the V2 elastic
+/// memory pool; SQL and unsupported statements retain fixed admission.
+pub struct EmbeddedReadTransaction {
+    transaction: DatabaseReadTransaction,
+    governor: RuntimeGovernor,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    elastic_v2: std::sync::Arc<crate::elastic_query::ElasticV2Slot>,
+}
+
+impl EmbeddedReadTransaction {
+    fn admitted_result_budget_bytes(&self) -> u64 {
+        crate::api::runtime_result_memory_budget(
+            self.transaction.config(),
+            self.governor.result_budget_bytes(),
+        )
+    }
+
+    /// Admits and runs one Cypher statement against the pinned snapshot.
+    pub fn query_with_params_admitted(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+    ) -> std::result::Result<QueryOutput, EmbeddedQueryError> {
+        let task_context = RuntimeTaskContext::default();
+        check_query_context(&self.governor, &task_context)?;
+        let query = crate::QueryRequest::new(cypher_text)
+            .with_params(parameters)
+            .with_task_context(&task_context);
+        let planning_request = crate::api::runtime_planning_request(
+            cypher_text.len(),
+            hawdb_qos::RuntimeWorkPriority::Foreground,
+        );
+        let prepared = {
+            let planning_permit = admit_query(&self.governor, planning_request)?;
+            self.transaction
+                .prepare_runtime_request(query)?
+                .with_planning_memory(
+                    planning_permit
+                        .into_retained_memory()
+                        .expect("control work owns a fixed memory reservation"),
+                )
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(domain) = self.elastic_v2.active()
+            && prepared.uses_read_snapshot()
+            && !prepared.uses_external_seed()
+            && prepared.admission().elastic_read_request().is_some()
+            && let Some(requirements) = prepared.elastic_memory_requirements()
+        {
+            let deadline = hawdb_core::time::Instant::now()
+                .checked_add(domain.options.admission_timeout)
+                .ok_or_else(|| {
+                    EmbeddedQueryError::Database(HawDBError::Execution(
+                        "elastic admission timeout overflow".into(),
+                    ))
+                })?;
+            let mut observation = crate::elastic_query::observation::ObservationGuard::begin(None)
+                .map_err(|error| {
+                    map_elastic_query_error_to_embedded(error, &domain, &self.governor)
+                })?;
+            let output = crate::elastic_query::execute_prepared_elastic_sync_read_tx(
+                &mut self.transaction,
+                prepared,
+                requirements,
+                query,
+                task_context.clone(),
+                crate::elastic_query::ElasticSyncExecution {
+                    pool: &domain.pool,
+                    options: domain.options,
+                    deadline,
+                },
+                &mut observation,
+            )
+            .map_err(|error| map_elastic_query_error_to_embedded(error, &domain, &self.governor))?;
+            check_query_context(&self.governor, &task_context)?;
+            return Ok(output.output);
+        }
+        let admission = prepared.admission().clone();
+        check_query_context(&self.governor, &task_context)?;
+        let result_budget_bytes = self.admitted_result_budget_bytes();
+        let (prepared, permit) = admit_prepared(&self.governor, prepared, |governor, prepared| {
+            let request = admission
+                .runtime_work_request_for_snapshot(result_budget_bytes, governor.snapshot());
+            // `QueryOutputAccumulator` charges `result_materialization` into
+            // `QueryMemoryLedger` (capped by `reservation.memory_bytes()`).
+            // Lift lightweight read estimates up to `result_budget_bytes` so
+            // materialized results within the admitted result budget fit
+            // without changing `enforced_query_memory_budget`'s contract (#1892).
+            request
+                .with_memory_bytes(
+                    request
+                        .memory_bytes
+                        .max(planning_request.memory_bytes)
+                        .max(result_budget_bytes),
+                )
+                .with_retained_memory_bytes(
+                    prepared.map_or(0, |value| value.planning_memory_bytes()),
+                )
+        })?;
+        let request = permit.request();
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => self.transaction.prepare_runtime_request(query)?,
+        };
+        if prepared.admission() != &admission {
+            return Err(HawDBError::Execution(
+                "query admission changed during preparation rebuild; retry the query".into(),
+            )
+            .into());
+        }
+        let execution_task_context = permit.bind_task_context(task_context.clone());
+        let _permit = permit;
+        let max_payload_bytes = usize::try_from(request.result_bytes).unwrap_or(usize::MAX);
+        let result = self
+            .transaction
+            .query_prepared_request(
+                prepared,
+                query
+                    .with_task_context(&execution_task_context)
+                    .with_restrictive_output_limits(QueryStreamOptions {
+                        max_rows: self.transaction.config().read_result_row_limit(),
+                        max_payload_bytes: Some(max_payload_bytes),
+                    }),
+            )
+            .map(|output| output.output);
+        check_query_context(&self.governor, &execution_task_context)?;
+        result.map_err(EmbeddedQueryError::Database)
+    }
+
+    /// Admits and runs one SQL statement against the pinned snapshot.
+    pub fn query_sql_with_params_admitted(
+        &mut self,
+        sql_text: &str,
+        parameters: &[Value],
+    ) -> std::result::Result<QueryOutput, EmbeddedQueryError> {
+        let task_context = RuntimeTaskContext::default();
+        check_query_context(&self.governor, &task_context)?;
+        let planning_request = crate::api::runtime_planning_request(
+            sql_text.len(),
+            hawdb_qos::RuntimeWorkPriority::Foreground,
+        );
+        let (prepared, planning_memory) = {
+            let planning_permit = admit_query(&self.governor, planning_request)?;
+            let prepared = self.transaction.prepare_sql(sql_text)?;
+            let planning_memory = planning_permit
+                .into_retained_memory()
+                .expect("control work owns a fixed memory reservation");
+            (prepared, planning_memory)
+        };
+        let uses_snapshot = crate::api::sql_statement_uses_snapshot(prepared.statement());
+        let result_budget_bytes = self.admitted_result_budget_bytes();
+        let admitted_request = crate::api::sql_work_request(
+            self.transaction.config(),
+            uses_snapshot,
+            result_budget_bytes,
+        );
+        let request = admitted_request.with_memory_bytes(
+            admitted_request
+                .memory_bytes
+                .max(planning_request.memory_bytes),
+        );
+        let planning_bytes = planning_memory.bytes();
+        let (prepared, permit) = admit_prepared(
+            &self.governor,
+            (prepared, planning_memory),
+            |_, retained| {
+                request.with_retained_memory_bytes(if retained.is_some() {
+                    planning_bytes
+                } else {
+                    0
+                })
+            },
+        )?;
+        let (prepared, _planning_memory) = match prepared {
+            Some(pair) => (pair.0, Some(pair.1)),
+            None => (self.transaction.prepare_sql(sql_text)?, None),
+        };
+        let execution_task_context = permit.bind_task_context(task_context.clone());
+        let _permit = permit;
+        let max_payload_bytes =
+            usize::try_from(admitted_request.result_bytes).unwrap_or(usize::MAX);
+        let query = crate::SqlQueryRequest::new(sql_text)
+            .with_params(parameters)
+            .with_task_context(&execution_task_context)
+            .with_restrictive_output_limits(QueryStreamOptions {
+                max_rows: self.transaction.config().read_result_row_limit(),
+                max_payload_bytes: Some(max_payload_bytes),
+            });
+        let result = self
+            .transaction
+            .query_sql_with_prepared_request(query, prepared);
+        check_query_context(&self.governor, &execution_task_context)?;
+        result.map_err(EmbeddedQueryError::Database)
+    }
 }
 
 fn no_user_transaction() -> HawDBError {

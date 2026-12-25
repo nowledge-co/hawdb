@@ -28,14 +28,23 @@ fn is_valid_st_ending(ch: char) -> bool {
 }
 
 fn prelude(buf: &mut SnowballBuf) {
-    // 1. Expand sharp s.
-    let mut expanded = Vec::with_capacity(buf.len());
-    for &ch in buf.as_slice() {
-        if ch == 'ß' {
-            expanded.push('s');
-            expanded.push('s');
-        } else {
-            expanded.push(ch);
+    // The input capacity is measured in bytes. Each sharp s already
+    // contributes two bytes, so expanding backwards needs no second buffer.
+    let expanded = &mut buf.chars;
+    let len = expanded.len();
+    let extra = expanded.iter().filter(|&&ch| ch == 'ß').count();
+    if extra != 0 {
+        expanded.resize(len + extra, 's');
+        let mut write = expanded.len();
+        for read in (0..len).rev() {
+            let ch = expanded[read];
+            if ch == 'ß' {
+                write -= 2;
+                expanded[write..write + 2].fill('s');
+            } else {
+                write -= 1;
+                expanded[write] = ch;
+            }
         }
     }
     // 2. Protect `u` and `y` between vowels.
@@ -50,36 +59,22 @@ fn prelude(buf: &mut SnowballBuf) {
     }
     // 3. Fold `ae`/`oe`/`ue` to umlauts (keeping `qu` intact, and leaving
     //    vowel-protected `U` untouched).
-    let mut normalized = Vec::with_capacity(expanded.len());
-    let mut i = 0;
-    while i < expanded.len() {
-        let ch = expanded[i];
-        let next = expanded.get(i + 1).copied();
-        let prev = if i > 0 {
-            expanded.get(i - 1).copied()
-        } else {
-            None
+    // Compaction never overtakes the read cursor. A folded pair always
+    // ends in e, so checking the previous output for q is equivalent.
+    let mut write = 0;
+    let mut read = 0;
+    while read < expanded.len() {
+        let (ch, width) = match (expanded[read], expanded.get(read + 1)) {
+            ('a', Some('e')) => ('ä', 2),
+            ('o', Some('e')) => ('ö', 2),
+            ('u', Some('e')) if write == 0 || expanded[write - 1] != 'q' => ('ü', 2),
+            (ch, _) => (ch, 1),
         };
-        match (ch, next) {
-            ('a', Some('e')) => {
-                normalized.push('ä');
-                i += 2;
-            }
-            ('o', Some('e')) => {
-                normalized.push('ö');
-                i += 2;
-            }
-            ('u', Some('e')) if prev != Some('q') => {
-                normalized.push('ü');
-                i += 2;
-            }
-            _ => {
-                normalized.push(ch);
-                i += 1;
-            }
-        }
+        expanded[write] = ch;
+        write += 1;
+        read += width;
     }
-    buf.replace_all_chars(normalized);
+    expanded.truncate(write);
 }
 
 pub(super) fn stem(buf: &mut SnowballBuf) {
@@ -174,5 +169,20 @@ pub(super) fn stem(buf: &mut SnowballBuf) {
             'ü' => 'u',
             other => other,
         };
+    }
+}
+
+#[test]
+fn prelude_reuses_character_storage_for_expansion_and_compaction() {
+    for (input, expected) in [
+        ("ßßaeßoeßueß", "ssssässössüss"),
+        ("aequeoe", "äqueö"),
+        ("aueya", "aUeYa"),
+    ] {
+        let mut buf = SnowballBuf::from_lowercased(input);
+        let original = (buf.chars.as_ptr(), buf.chars.capacity());
+        prelude(&mut buf);
+        assert_eq!(buf.as_slice().iter().collect::<String>(), expected);
+        assert_eq!((buf.chars.as_ptr(), buf.chars.capacity()), original);
     }
 }

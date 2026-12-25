@@ -495,6 +495,17 @@ impl FileDiskAnn<()> {
         input.seek(SeekFrom::Start(0))?;
         let mut header_v2 = [0u8; HEADER_BYTES];
         input.read_exact(&mut header_v2)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDANN", 3, &header_v2, 3)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::DISKANN_ARTIFACT_FORMAT,
+                    found,
+                    3,
+                ),
+            ));
+        }
         if &header_v2[..8] == MAGIC_V3 {
             let mut header_v3 = [0u8; HEADER_BYTES_V3];
             header_v3[..HEADER_BYTES].copy_from_slice(&header_v2);
@@ -548,6 +559,22 @@ impl FileDiskAnn<()> {
         let _scratch = admission.reserve_scratch(VERIFY_BYTES)?;
         let length = usize::try_from(input.metadata()?.len())
             .map_err(|_| corrupt("DiskANN file exceeds the address space"))?;
+        if length >= 8 {
+            input.seek(SeekFrom::Start(0))?;
+            let mut magic = [0u8; 8];
+            input.read_exact(&mut magic)?;
+            if let hawdb_core::VersionedMagic::Newer(found) =
+                hawdb_core::parse_versioned_magic(b"HDANN", 3, &magic, 3)
+            {
+                return Err(ProjectionError::UnsupportedFormat(
+                    hawdb_core::StorageFormatError::unsupported_version(
+                        hawdb_core::DISKANN_ARTIFACT_FORMAT,
+                        found,
+                        3,
+                    ),
+                ));
+            }
+        }
         if length < HEADER_BYTES + FOOTER_BYTES {
             return Err(corrupt("truncated DiskANN artifact"));
         }
@@ -1963,6 +1990,17 @@ impl DiskAnnArtifactMetadata {
     }
 
     fn decode(bytes: &[u8; HEADER_BYTES]) -> Result<Self> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDANN", 3, bytes, 3)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::DISKANN_ARTIFACT_FORMAT,
+                    found,
+                    3,
+                ),
+            ));
+        }
         if &bytes[..8] != MAGIC || bytes[13..16] != [0; 3] || bytes[60..64] != [0; 4] {
             return Err(corrupt("unsupported DiskANN header"));
         }
@@ -2009,4 +2047,26 @@ fn read_u64(bytes: &[u8], start: usize) -> Result<u64> {
 }
 fn read_f64(bytes: &[u8], start: usize) -> Result<f64> {
     Ok(f64::from_bits(read_u64(bytes, start)?))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_diskann_magic_returns_typed_unsupported_format() {
+        let mut header = [0u8; HEADER_BYTES];
+        header[..8].copy_from_slice(b"HDANN004");
+        let error = DiskAnnArtifactMetadata::decode(&header).expect_err("HDANN004 must refuse");
+        assert!(matches!(
+            error,
+            ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::DISKANN_ARTIFACT_FORMAT,
+                    found: 4,
+                    supported: 3,
+                }
+            )
+        ));
+    }
 }

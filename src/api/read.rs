@@ -831,6 +831,47 @@ where
         self.query_sql_with_params_bounded(sql_text, parameters, self.read_result_row_limit())
     }
 
+    /// Executes one SQL statement against this read transaction and records
+    /// the prepared statement in `recorder` (statement summary and slow-query
+    /// log). Unusable handles and parse failures are not recorded, matching
+    /// autocommit and write-transaction SQL semantics.
+    pub(crate) fn query_sql_with_params_recorded(
+        &self,
+        sql_text: &str,
+        parameters: &[Value],
+        recorder: &StatementRecorder,
+    ) -> Result<QueryOutput> {
+        let started = hawdb_core::time::Instant::now();
+        self.store.ensure_usable()?;
+        let default_context = hawdb_core::RuntimeTaskContext::default();
+        let task_context = self.task_context.as_ref().unwrap_or(&default_context);
+        query_runtime::query_runtime_checkpoint(Some(task_context))?;
+        let max_rows = self.read_result_row_limit();
+        let max_payload_bytes = self.config.max_read_result_payload_bytes;
+        let prepared = self.relational_plan_template_cache.prepare(sql_text)?;
+        let statement_kind = observability::sql_statement_kind(prepared.statement());
+        let result = self.query_sql_with_prepared_params_context_and_join_planning(
+            sql_text,
+            parameters,
+            prepared,
+            DatabaseReadSqlOptions {
+                max_rows,
+                max_payload_bytes,
+                task_context,
+                join_planning: RelationalJoinPlanningDirective::Auto,
+            },
+        );
+        recorder.record_statement_execution(
+            "sql",
+            sql_text,
+            statement_kind,
+            started,
+            result.as_ref(),
+            StatementExecutionContext::default(),
+        );
+        result
+    }
+
     pub fn query_sql_bounded(
         &self,
         sql_text: &str,
@@ -1490,6 +1531,39 @@ where
 }
 
 impl DatabaseReadTransaction {
+    pub(crate) fn config(&self) -> &DatabaseConfig {
+        &self.config
+    }
+
+    pub(crate) fn prepare_runtime_request(
+        &self,
+        request: QueryRequest<'_>,
+    ) -> Result<PreparedRuntimeQuery> {
+        query_runtime::RuntimePlanningContext {
+            branch_id: self.current_branch.as_ref().map(|current| current.info.id),
+            catalog: &self.catalog,
+            store: &self.store,
+            optimizer: &self.optimizer,
+            config: &self.config,
+            system_variables: &self.system_variables,
+        }
+        .prepare_for_read_transaction(
+            request.cypher.to_string(),
+            request.parameters.unwrap_or(&BTreeMap::new()),
+            &self.plan_cache,
+            &self.optimizer_planning_cache,
+            query_runtime::QueryExecutionOptions::for_request(request, None),
+        )
+    }
+
+    pub(crate) fn prepare_sql(
+        &self,
+        sql_text: &str,
+    ) -> Result<crate::relational_sql::PreparedRelationalSql> {
+        self.store.ensure_usable()?;
+        self.relational_plan_template_cache.prepare(sql_text)
+    }
+
     /// Streams the canonical graph-derived search rows of this pinned snapshot.
     ///
     /// Rows use the same mapping as graph deltas, including business labels.
@@ -1567,6 +1641,13 @@ impl<S: system_sql::SystemSqlStore> system_sql::SystemSqlStore
         &self,
     ) -> hawdb_storage::projection::SearchProjectionChangefeedStatus {
         self.store.search_projection_changefeed_status()
+    }
+
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        self.store
+            .search_projection_relationship_changefeed_status()
     }
 
     fn branch_changes(

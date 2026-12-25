@@ -33,7 +33,7 @@ impl Transformer<'_> {
                 self.expression_budget(postfix, depth.max(2) + index)?;
                 let kind = ScalarExpressionKind::PropertyAccess {
                     expression: Box::new(expression),
-                    key: self.text(key).to_owned(),
+                    key: self.ident(key).into_owned(),
                 };
                 expression = AstNode::from_source(
                     kind,
@@ -102,8 +102,8 @@ impl Transformer<'_> {
             "x_temporal" => self.temporal_scalar(node, depth)?,
             "x_map" => ScalarExpressionKind::MapLiteral(self.scalar_map(node, depth)?),
             "x_variable" => ScalarExpressionKind::Variable(
-                self.text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned(),
+                self.ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned(),
             ),
             "x_ref" => {
                 let (variable, property) = self.identifier_pair(node);
@@ -119,8 +119,8 @@ impl Transformer<'_> {
             }
             "x_identity" => {
                 let variable = self
-                    .text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned();
+                    .ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned();
                 let name = self.text(self.tree.required(node, rule_id!("x_identity_name")));
                 if name.eq_ignore_ascii_case("ID") {
                     ScalarExpressionKind::Id(variable)
@@ -155,22 +155,38 @@ impl Transformer<'_> {
                         .rev()
                         .nth(1)
                         .is_some_and(|token| token.is_keyword(self.input, "NONSCALAR"));
-                    if self.tokens[self.tree.node(node).start].is_keyword(self.input, "JSON_STRING")
-                    {
+                    let keyword = &self.tokens[self.tree.node(node).start];
+                    let is_string = keyword.is_keyword(self.input, "JSON_STRING")
+                        || keyword.is_keyword(self.input, "TRY_JSON_STRING");
+                    let null_on_error = keyword.is_keyword(self.input, "TRY_JSON_STRING")
+                        || keyword.is_keyword(self.input, "TRY_JSON_VALUE");
+                    if is_string {
                         if null_on_non_scalar {
-                            return Err(
-                                self.error(node, "JSON_STRING does not accept NULL ON NONSCALAR")
-                            );
+                            let name = if null_on_error {
+                                "TRY_JSON_STRING"
+                            } else {
+                                "JSON_STRING"
+                            };
+                            return Err(self.error(
+                                node,
+                                &format!("{name} does not accept NULL ON NONSCALAR"),
+                            ));
                         }
                         ScalarExpressionKind::JsonString {
                             expression,
                             path: value,
+                            null_on_error,
                         }
                     } else {
+                        if null_on_error && null_on_non_scalar {
+                            return Err(self
+                                .error(node, "TRY_JSON_VALUE does not accept NULL ON NONSCALAR"));
+                        }
                         ScalarExpressionKind::JsonValue {
                             expression,
                             path: value,
                             null_on_non_scalar,
+                            null_on_error,
                         }
                     }
                 } else {
@@ -316,8 +332,8 @@ impl Transformer<'_> {
                     }
                     Some("x_comprehension") => {
                         let variable = self
-                            .text(self.tree.required(list, rule_id!("v_identifier")))
-                            .to_owned();
+                            .ident(self.tree.required(list, rule_id!("v_identifier")))
+                            .into_owned();
                         let contents = self
                             .tree
                             .required(list, rule_id!("x_comprehension_contents"));
@@ -370,8 +386,8 @@ impl Transformer<'_> {
         depth: usize,
     ) -> Result<ShortestPathReturnExpression> {
         let variable = self
-            .text(self.tree.required(node, rule_id!("v_identifier")))
-            .to_owned();
+            .ident(self.tree.required(node, rule_id!("v_identifier")))
+            .into_owned();
         if self.tree.rule_id(node) == rule_id!("x_path_properties") {
             let value = self.value(self.tree.required(node, rule_id!("v_value")), depth)?;
             let ValueExpressionKind::Literal(Value::String(property)) = value.kind else {
@@ -442,7 +458,7 @@ impl Transformer<'_> {
         let variable = self
             .iter_named_children(node, rule_id!("v_identifier"))
             .next()
-            .map(|id| self.text(id).to_owned());
+            .map(|id| self.ident(id).into_owned());
         let list = self
             .iter_named_children(node, rule_id!("x_case_scalar"))
             .next();
@@ -467,7 +483,7 @@ impl Transformer<'_> {
     fn reduce(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpressionKind> {
         let names = self
             .iter_named_children(node, rule_id!("v_identifier"))
-            .map(|id| self.text(id).to_owned())
+            .map(|id| self.ident(id).into_owned())
             .collect::<Vec<_>>();
         let operands = self
             .iter_named_children(node, rule_id!("x_case_scalar"))
@@ -659,14 +675,8 @@ impl Transformer<'_> {
                     self.tree.required(tail, rule_id!("x_case_scalar")),
                     depth + 1,
                 )?;
-                let op = if self
-                    .text(self.tree.required(tail, rule_id!("x_contains_op")))
-                    .eq_ignore_ascii_case("IN")
-                {
-                    ScalarBinaryOp::In
-                } else {
-                    ScalarBinaryOp::Contains
-                };
+                let op =
+                    self.contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
                 self.source(
                     node,
                     ScalarExpressionKind::Binary {
@@ -714,6 +724,18 @@ impl Transformer<'_> {
         depth: usize,
     ) -> Result<MatchPattern> {
         self.pattern(node, depth, &mut 0)
+    }
+    pub(super) fn contains_binary_op(&self, node: NodeId) -> ScalarBinaryOp {
+        let first = self.tokens[self.tree.node(node).start];
+        if first.is_keyword(self.input, "IN") {
+            ScalarBinaryOp::In
+        } else if first.is_keyword(self.input, "STARTS") {
+            ScalarBinaryOp::StartsWith
+        } else if first.is_keyword(self.input, "ENDS") {
+            ScalarBinaryOp::EndsWith
+        } else {
+            ScalarBinaryOp::Contains
+        }
     }
     pub(super) fn comparison_operator(&self, node: NodeId) -> ScalarBinaryOp {
         match self.text(node) {
@@ -843,8 +865,8 @@ impl Transformer<'_> {
             };
             let mut names = self.iter_named_children(reference, rule_id!("v_identifier"));
             let pair = (
-                self.text(names.next().expect("matched variable")),
-                self.text(names.next().expect("matched property")),
+                self.ident(names.next().expect("matched variable")),
+                self.ident(names.next().expect("matched property")),
             );
             if binding.is_some_and(|old| old != pair) {
                 return Ok(None);

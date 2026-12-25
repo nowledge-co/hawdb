@@ -59,10 +59,20 @@ pub(super) fn encode_segment_payload_with_context<T: crate::document_encoding::R
 ) -> Result<CompressedBuffer> {
     checkpoint(task)?;
     if encoding.len() as u64 > max_uncompressed_bytes {
-        return Err(HawDBError::Storage(format!(
-            "search generation {name} segment {segment_id} requires {} bytes, exceeding {max_uncompressed_bytes}",
-            encoding.len(),
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "search generation segment encoding",
+            requested: encoding.len() as u64,
+            used: 0,
+            budget: max_uncompressed_bytes,
+            budget_option: "SearchOutOfCoreGenerationBuildOptions.max_uncompressed_segment_bytes",
+            message: format!(
+                "search generation {name} segment {segment_id} requires {} bytes, exceeding {max_uncompressed_bytes}",
+                encoding.len(),
+            ),
+        }
+        .into_error());
     }
     let workspace = memory
         .retained

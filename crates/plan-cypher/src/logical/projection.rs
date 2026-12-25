@@ -618,35 +618,56 @@ pub(super) fn plan_projection_with_columns(
             ),
             "coalesce".to_string(),
         ),
-        ScalarExpressionKind::JsonString { expression, path } => (
-            ProjectionExpression::JsonString {
-                expression: Box::new(plan_scalar_expression_with_columns(
-                    scope,
-                    column_scope,
-                    expression,
-                    parameters,
-                )?),
-                path: bind_json_value_path(path, parameters, "JSON_STRING")?,
-            },
-            "json_string".to_string(),
-        ),
+        ScalarExpressionKind::JsonString {
+            expression,
+            path,
+            null_on_error,
+        } => {
+            let (label, name) = if *null_on_error {
+                ("TRY_JSON_STRING", "try_json_string")
+            } else {
+                ("JSON_STRING", "json_string")
+            };
+            (
+                ProjectionExpression::JsonString {
+                    expression: Box::new(plan_scalar_expression_with_columns(
+                        scope,
+                        column_scope,
+                        expression,
+                        parameters,
+                    )?),
+                    path: bind_json_value_path(path, parameters, label)?,
+                    null_on_error: *null_on_error,
+                },
+                name.to_string(),
+            )
+        }
         ScalarExpressionKind::JsonValue {
             expression,
             path,
             null_on_non_scalar,
-        } => (
-            ProjectionExpression::JsonValue {
-                expression: Box::new(plan_scalar_expression_with_columns(
-                    scope,
-                    column_scope,
-                    expression,
-                    parameters,
-                )?),
-                path: bind_json_value_path(path, parameters, "JSON_VALUE")?,
-                null_on_non_scalar: *null_on_non_scalar,
-            },
-            "json_value".to_string(),
-        ),
+            null_on_error,
+        } => {
+            let (label, name) = if *null_on_error {
+                ("TRY_JSON_VALUE", "try_json_value")
+            } else {
+                ("JSON_VALUE", "json_value")
+            };
+            (
+                ProjectionExpression::JsonValue {
+                    expression: Box::new(plan_scalar_expression_with_columns(
+                        scope,
+                        column_scope,
+                        expression,
+                        parameters,
+                    )?),
+                    path: bind_json_value_path(path, parameters, label)?,
+                    null_on_non_scalar: *null_on_non_scalar,
+                    null_on_error: *null_on_error,
+                },
+                name.to_string(),
+            )
+        }
         ScalarExpressionKind::Left { expression, length } => (
             ProjectionExpression::Left {
                 expression: Box::new(plan_scalar_expression_with_columns(
@@ -1391,6 +1412,7 @@ pub(super) fn plan_scalar_expression(
     plan_scalar_expression_with_columns(scope, &BTreeSet::new(), expression, parameters)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn plan_scalar_expression_with_columns(
     scope: &BTreeSet<String>,
     column_scope: &BTreeSet<String>,
@@ -1462,21 +1484,33 @@ pub(super) fn plan_scalar_expression_with_columns(
                 })
                 .collect::<Result<Vec<_>>>()?,
         )),
-        ScalarExpressionKind::JsonString { expression, path } => {
-            Ok(ProjectionExpression::JsonString {
-                expression: Box::new(plan_scalar_expression_with_columns(
-                    scope,
-                    column_scope,
-                    expression,
-                    parameters,
-                )?),
-                path: bind_json_value_path(path, parameters, "JSON_STRING")?,
-            })
-        }
+        ScalarExpressionKind::JsonString {
+            expression,
+            path,
+            null_on_error,
+        } => Ok(ProjectionExpression::JsonString {
+            expression: Box::new(plan_scalar_expression_with_columns(
+                scope,
+                column_scope,
+                expression,
+                parameters,
+            )?),
+            path: bind_json_value_path(
+                path,
+                parameters,
+                if *null_on_error {
+                    "TRY_JSON_STRING"
+                } else {
+                    "JSON_STRING"
+                },
+            )?,
+            null_on_error: *null_on_error,
+        }),
         ScalarExpressionKind::JsonValue {
             expression,
             path,
             null_on_non_scalar,
+            null_on_error,
         } => Ok(ProjectionExpression::JsonValue {
             expression: Box::new(plan_scalar_expression_with_columns(
                 scope,
@@ -1484,8 +1518,17 @@ pub(super) fn plan_scalar_expression_with_columns(
                 expression,
                 parameters,
             )?),
-            path: bind_json_value_path(path, parameters, "JSON_VALUE")?,
+            path: bind_json_value_path(
+                path,
+                parameters,
+                if *null_on_error {
+                    "TRY_JSON_VALUE"
+                } else {
+                    "JSON_VALUE"
+                },
+            )?,
             null_on_non_scalar: *null_on_non_scalar,
+            null_on_error: *null_on_error,
         }),
         ScalarExpressionKind::Left { expression, length } => Ok(ProjectionExpression::Left {
             expression: Box::new(plan_scalar_expression_with_columns(

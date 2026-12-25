@@ -41,7 +41,7 @@ impl Transformer<'_> {
     ) -> Result<NodePattern> {
         let explicit = self.tree.child(node, rule_id!("p_variable"));
         let variable = if let Some(id) = explicit {
-            self.text(id).to_owned()
+            self.ident(id).into_owned()
         } else {
             let name = format!("__anon{anonymous}");
             *anonymous += 1;
@@ -82,8 +82,8 @@ impl Transformer<'_> {
             }
         });
         let variable = self.tree.child(node, rule_id!("p_binding")).map(|id| {
-            self.text(self.tree.required(id, rule_id!("v_identifier")))
-                .to_owned()
+            self.ident(self.tree.required(id, rule_id!("v_identifier")))
+                .into_owned()
         });
         let chain = self.tree.required(node, rule_id!("p_chain"));
         let first = self.pattern_node(
@@ -106,12 +106,12 @@ impl Transformer<'_> {
             let variable = self
                 .tree
                 .child(body, rule_id!("p_variable"))
-                .map(|id| self.text(id).to_owned());
+                .map(|id| self.ident(id).into_owned());
             let mut rel_types = Vec::<String>::new();
             if let Some(id) = self.tree.child(body, rule_id!("p_rel_type")) {
                 for &child in self.tree.children(id) {
                     if self.tree.rule_id(child) == rule_id!("v_identifier") {
-                        let name = self.text(child).to_owned();
+                        let name = self.ident(child).into_owned();
                         if !rel_types.contains(&name) {
                             rel_types.push(name);
                         }
@@ -292,15 +292,15 @@ impl Transformer<'_> {
                         .is_keyword(self.input, "WITH"),
                     source,
                     variable: self
-                        .text(self.tree.required(node, rule_id!("v_identifier")))
-                        .to_owned(),
+                        .ident(self.tree.required(node, rule_id!("v_identifier")))
+                        .into_owned(),
                     field_terminator,
                 })
             }
             "unwind_clause" => {
                 let variable = self
-                    .text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned();
+                    .ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned();
                 if let Some(value) = self.tree.child(node, rule_id!("v_value")) {
                     let source = self.value(value, depth)?;
                     if matches!(

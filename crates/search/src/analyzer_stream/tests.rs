@@ -745,7 +745,7 @@ fn german_stem_scratch_is_admitted_and_released_for_both_input_paths() {
 
     let word = "rechnungen".repeat(128);
     for raw in [false, true] {
-        for (factor, succeeds) in [(6, false), (18, false), (32, true)] {
+        for (factor, succeeds) in [(2, false), (4, false), (6, true)] {
             let budget = std::num::NonZeroUsize::new(word.len() * factor).unwrap();
             let ledger = QueryMemoryLedger::new(budget);
             let account = ledger.account(QueryMemoryClass::ExternalRead, "stemming", budget);
@@ -764,7 +764,7 @@ fn german_stem_scratch_is_admitted_and_released_for_both_input_paths() {
                 // In this long word both -en and -ung are in the suffix regions.
                 assert_eq!(term.as_str(), word.strip_suffix("ungen").unwrap());
                 let snapshot = ledger.snapshot();
-                assert!(snapshot.peak_bytes >= 3 * word.len() * size_of::<char>());
+                assert!(snapshot.peak_bytes >= word.len() * (size_of::<char>() + 1));
                 assert!(snapshot.used_bytes > 0 && snapshot.used_bytes < 2 * word.len());
             } else {
                 assert!(

@@ -124,6 +124,7 @@ pub struct ProjectionConsumerStagingSession<'consumer> {
     session: ProjectionStagingSession<'consumer>,
     base: Base,
     scope: crate::ProjectionSourceScope,
+    relationship_types: Vec<String>,
 }
 impl<'consumer> ProjectionConsumerStagingSession<'consumer> {
     pub fn source_epoch(&self) -> u64 {
@@ -145,7 +146,13 @@ impl<'consumer> ProjectionConsumerStagingSession<'consumer> {
         mapper: ProjectionBaselineMappingFunction,
     ) -> CatchUpResult<ProjectionConsumerCoverageSession<'consumer>> {
         let scope = std::mem::take(&mut self.scope);
-        self.verify_complete_source_in(config, mapper, scope)
+        let relationship_types = std::mem::take(&mut self.relationship_types);
+        self.verify_complete_source_in_with_relationships(
+            config,
+            mapper,
+            scope,
+            &relationship_types,
+        )
     }
 
     /// Bind exhaustive verification to the projection's declared source domain.
@@ -156,12 +163,25 @@ impl<'consumer> ProjectionConsumerStagingSession<'consumer> {
         mapper: ProjectionBaselineMappingFunction,
         scope: crate::ProjectionSourceScope,
     ) -> CatchUpResult<ProjectionConsumerCoverageSession<'consumer>> {
+        self.verify_complete_source_in_with_relationships(config, mapper, scope, &[])
+    }
+
+    fn verify_complete_source_in_with_relationships(
+        self,
+        config: ProjectionCoverageConfig,
+        mapper: ProjectionBaselineMappingFunction,
+        scope: crate::ProjectionSourceScope,
+        relationship_types: &[String],
+    ) -> CatchUpResult<ProjectionConsumerCoverageSession<'consumer>> {
         let _descriptor_operation = self.base.descriptor_operation()?;
         let operations = self.session.sorting_report().input_operations;
         Ok(ProjectionConsumerCoverageSession {
-            session: self
-                .session
-                .verify_complete_source_in(config, mapper, scope)?,
+            session: self.session.verify_complete_source_in_with_relationships(
+                config,
+                mapper,
+                scope,
+                relationship_types,
+            )?,
             base: self.base,
             operations,
         })
@@ -258,9 +278,32 @@ impl Database {
         mapper: ProjectionMappingFunction,
         scope: crate::ProjectionSourceScope,
     ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
+        self.begin_search_projection_consumer_catch_up_with_relationship_domains(
+            consumer,
+            config,
+            mapper,
+            scope,
+            &[],
+        )
+    }
+
+    pub(super) fn begin_search_projection_consumer_catch_up_with_relationship_domains<'consumer>(
+        &mut self,
+        consumer: &'consumer SearchProjectionConsumer,
+        config: ProjectionConsumerCatchUpConfig,
+        mapper: ProjectionMappingFunction,
+        scope: crate::ProjectionSourceScope,
+        relationship_types: &[String],
+    ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
         let task = config.task.clone();
         hawdb_storage::branch_project::with_catalog_lock_wait(Some(&task), || {
-            self.begin_search_projection_consumer_catch_up_in_scope(consumer, config, mapper, scope)
+            self.begin_search_projection_consumer_catch_up_in_scope(
+                consumer,
+                config,
+                mapper,
+                scope,
+                relationship_types,
+            )
         })
     }
 
@@ -270,8 +313,15 @@ impl Database {
         config: ProjectionConsumerCatchUpConfig,
         mapper: ProjectionMappingFunction,
         scope: crate::ProjectionSourceScope,
+        relationship_types: &[String],
     ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
-        let scope_bytes = scope.retained_bytes();
+        let rel_bytes = relationship_types.iter().fold(
+            relationship_types
+                .len()
+                .saturating_mul(std::mem::size_of::<String>()),
+            |bytes, name| bytes.saturating_add(name.len()),
+        );
+        let scope_bytes = scope.retained_bytes().saturating_add(rel_bytes);
         if scope_bytes > config.reads.dependency_bytes.get() {
             return Err(
                 ProjectionFeedError::BudgetExceeded(crate::ProjectionFeedResource::Bytes).into(),
@@ -302,9 +352,14 @@ impl Database {
             task: config.task,
             build: Default::default(),
         };
-        let mut source =
-            self.begin_prepared_projection_feed(config.after_epoch, config.reads, config.feed)?;
+        let mut source = self.begin_prepared_projection_feed_with_relationships(
+            config.after_epoch,
+            config.reads,
+            config.feed,
+            !relationship_types.is_empty(),
+        )?;
         source.record_source_scope(&scope)?;
+        source.record_relationship_domains(relationship_types)?;
         config.build.source_graph_commit_epoch = Some(source.source_epoch());
         // Source mappings materialize query results as well as build state.
         // Preserve the separate result admission instead of treating the
@@ -334,6 +389,7 @@ impl Database {
         Ok(ProjectionConsumerStagingSession {
             session,
             scope,
+            relationship_types: relationship_types.to_vec(),
             base: Base {
                 receipt,
                 _pin: pin,

@@ -470,6 +470,17 @@ impl FileProjection {
             u64::from_le_bytes(footer[..8].try_into().expect("fixed footer length"));
         let manifest_checksum =
             u32::from_le_bytes(footer[8..12].try_into().expect("fixed footer length"));
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKRQBF", 2, &footer[12..], 1)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
         if &footer[12..] != FOOTER_MAGIC {
             return Err(ProjectionError::CorruptArtifact(
                 "footer magic mismatch".into(),
@@ -757,6 +768,17 @@ impl<'a> EmbeddedRaBitQ<'a> {
             ));
         }
         let footer = &bytes[bytes.len() - footer_len..];
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKRQBF", 2, &footer[12..], 1)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
         if &footer[12..] != FOOTER_MAGIC {
             return Err(ProjectionError::CorruptArtifact(
                 "invalid embedded RaBitQ footer magic".to_string(),
@@ -815,6 +837,17 @@ impl<'a> EmbeddedRaBitQ<'a> {
         }
         let mut footer = [0u8; FOOTER_BYTES as usize];
         read_at((len - footer_len) as u64, &mut footer)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKRQBF", 2, &footer[12..], 1)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
         if &footer[12..] != FOOTER_MAGIC {
             return Err(ProjectionError::CorruptArtifact(
                 "invalid embedded RaBitQ footer magic".to_string(),
@@ -1725,3 +1758,26 @@ mod tests {
 
 #[cfg(all(test, feature = "storage-io"))]
 mod descriptor_tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_quantization_footer_magic_returns_typed_unsupported_format() {
+        let mut payload = [0u8; FOOTER_BYTES as usize];
+        payload[12..].copy_from_slice(b"SKRQBF02");
+        let error =
+            EmbeddedRaBitQ::parse_header_only(&payload, None).expect_err("SKRQBF02 must refuse");
+        assert!(matches!(
+            error,
+            ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+}

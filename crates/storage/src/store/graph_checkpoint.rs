@@ -476,9 +476,13 @@ impl GraphStore {
         result
     }
 
-    /// The fixed admission of a row-page compaction: its configured
-    /// allowance, the materialized sidecar allowance and the columnar shadow
-    /// allowance. Validates the configuration and the store first.
+    /// The upfront governor admission requirement of a row-page compaction
+    /// (#2099): the same 64 KiB owner charge plus checkpoint working-memory
+    /// floor as ordinary explicit checkpoints. Transient buffers and
+    /// materialized checkpoint sidecars are charged incrementally under the
+    /// owner's memory controller rather than held unused in the owner charge,
+    /// and an enabled columnar shadow acquires its own builder reservation
+    /// after publication. Validates the configuration and the store first.
     #[doc(hidden)]
     pub fn relational_row_page_compaction_admission_bytes(
         &self,
@@ -499,29 +503,7 @@ impl GraphStore {
                 operation: "compact_relational_row_pages",
             });
         }
-        let materialized_sidecars = !self.canonical_base_out_of_core
-            || !self.relational_state.canonical_row_metadata_only();
-        let materialized_bytes = if materialized_sidecars {
-            config
-                .max_materialized_checkpoint_bytes
-                .get()
-                .checked_mul(2)
-                .ok_or_else(|| {
-                    HawDBError::Storage(
-                        "row-page checkpoint materialization allowance overflow".to_string(),
-                    )
-                })?
-        } else {
-            0
-        };
-        let shadow_bytes = self.columnar_shadow_admission_bytes();
-        config
-            .admission_bytes()?
-            .checked_add(materialized_bytes)
-            .and_then(|bytes| bytes.checked_add(shadow_bytes))
-            .ok_or_else(|| {
-                HawDBError::Storage("row-page compaction admission byte count overflow".to_string())
-            })
+        Ok(crate::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES)
     }
 
     fn compact_relational_row_pages_inner(
@@ -539,14 +521,16 @@ impl GraphStore {
         let durable = self.durable.as_ref().expect("validated durable store");
         let materialized_sidecars = !self.canonical_base_out_of_core
             || !self.relational_state.canonical_row_metadata_only();
-        let shadow_bytes = self.columnar_shadow_admission_bytes();
-        // Explicit maintenance admission (#2070): a typed, non-poisoning
-        // refusal; the fixed compaction allowance is the owner charge.
+        // Explicit maintenance admission (#2070, #2099): a typed,
+        // non-poisoning refusal with the shared 64 KiB owner charge; the
+        // checkpoint working-memory floor and incremental allocations carry
+        // the working memory.
+        let caller_admitted = admission.is_some();
         let mut own_admission = None;
         let admission = self.explicit_compaction_admission(
             admission,
             &mut own_admission,
-            admitted_memory_bytes,
+            crate::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
             task,
         )?;
         let admitted_task = admission.as_ref().map(|admission| admission.task());
@@ -569,10 +553,26 @@ impl GraphStore {
                         "row-page checkpoint materialization estimate overflow".to_string(),
                     )
                 })?;
-            if materialized_estimate > config.max_materialized_checkpoint_bytes.get() {
-                return Err(HawDBError::Storage(
-                    "row-page compaction exceeds its materialized checkpoint allowance".to_string(),
-                ));
+            let limit = config.max_materialized_checkpoint_bytes.get();
+            if materialized_estimate > limit {
+                return Err(hawdb_core::ResourceBudgetError {
+                    resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "relational row-page compaction".to_string(),
+                    memory_class: Some("materialized_checkpoint_sidecars"),
+                    requested: materialized_estimate,
+                    used: 0,
+                    budget: limit,
+                    budget_option:
+                        "RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes",
+                    message: format!(
+                        "row-page compaction exceeds its materialized checkpoint allowance: \
+                         estimated {materialized_estimate} bytes exceeds limit {limit} bytes \
+                         (RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes)"
+                    ),
+                    retryable: false,
+                }
+                .into());
             }
         }
         row_compaction_checkpoint(task)?;
@@ -608,15 +608,22 @@ impl GraphStore {
             .relational_row_compaction_report
             .clone()
             .expect("row-page compaction preparation includes its report");
+        // No pre-admitted columnar shadow (#2070, #2099): defer the shadow's
+        // own non-waiting reservation until the maintenance permit's CPU and
+        // I/O slots are released so a 1-slot governor can still publish it.
+        let shadow_deferred =
+            admitted && self.columnar_shadow.enabled && self.runtime_governor.is_some();
         self.publish_prepared_checkpoint_with_shadow_admission(
             prepared,
             oldest_reader_commit_epoch,
-            self.runtime_governor
-                .as_ref()
-                .map(|_| ColumnarShadowAdmission::pre_admitted(shadow_bytes)),
+            shadow_deferred.then(ColumnarShadowAdmission::deferred),
         )?;
-        if let Some(admission) = &admission {
+        if let Some(admission) = admission {
             admission.release_unused_floor();
+        }
+        if shadow_deferred && !caller_admitted {
+            drop(own_admission);
+            self.record_columnar_shadow_checkpoint(report.source_commit_epoch, None);
         }
         Ok(report)
     }
@@ -1871,6 +1878,9 @@ impl GraphStore {
             };
                 plan.row = Some(relational_row_report);
             }
+            // Row deltas were consumed and dropped by publication above; release
+            // their planner working-memory reservation before the next stage.
+            drop(row_plan.dirty_memory);
             let relational_row_report = plan.row.as_ref().expect("completed row publication");
             let relational_row_compaction_report = row_compaction
                 .as_ref()
@@ -1909,6 +1919,13 @@ impl GraphStore {
                 .as_ref()
                 .and_then(|prepared| prepared.candidate.as_ref())
                 .map(|report| report.generation_artifacts);
+            let relationship_changes: Vec<
+                hawdb_storage::projection::SearchProjectionRelationshipChange,
+            > = self
+                .search_projection_relationship_changes
+                .iter()
+                .map(|change| change.as_ref().clone())
+                .collect();
             let checkpoint_artifact = durable.write_checkpoint(
                 CheckpointImage {
                     catalog,
@@ -1919,6 +1936,10 @@ impl GraphStore {
                         .search_projection_change_log_start_epoch,
                     // The shared log is borrowed by the encoder below.
                     search_projection_graph_changes: &[],
+                    capture_relationship_search_changes: self.capture_relationship_search_changes,
+                    search_projection_relationship_change_log_start_epoch: self
+                        .search_projection_relationship_change_log_start_epoch,
+                    search_projection_relationship_changes: &relationship_changes,
                     statistics: &checkpoint_statistics,
                     projected_graphs: &self.projected_graphs,
                     initial_import_source_fingerprint: self

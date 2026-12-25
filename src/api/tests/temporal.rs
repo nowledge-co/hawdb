@@ -1153,3 +1153,103 @@ fn bounds_reject_non_ascii_tokens_in_parameters() {
     let row = single_row(&mut db, "RETURN date.bounds('2024-02').end AS last");
     assert_eq!(row["last"], date("2024-03-01"));
 }
+
+#[test]
+fn cross_type_temporal_ordering_is_null_while_equality_and_offset_timestamp_stay_defined() {
+    let mut db = database();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 1, ts: timestamp('2026-01-01T12:00:00Z')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 2, ts: datetime('2026-01-01T12:00:00Z')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 3, ts: localdatetime('2026-01-01T12:00:00')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 4, ts: date('2026-01-01')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    // timestamp() returns INT64 UTC epoch nanoseconds and normalizes explicit offsets.
+    let offsets = single_row(
+        &mut db,
+        "RETURN timestamp('2026-01-01T12:00:00Z') AS utc, \
+                timestamp('2026-01-01T12:00:00+00:00') AS plus_zero, \
+                timestamp('2026-01-01T07:00:00-05:00') AS minus_five, \
+                timestamp('2026-01-01T14:00:00+02:00') AS plus_two, \
+                timestamp('2026-01-01T12:00:00') AS naive",
+    );
+    let expected_nanos = Value::Int(1_767_268_800_000_000_000);
+    for col in ["utc", "plus_zero", "minus_five", "plus_two", "naive"] {
+        assert_eq!(offsets[col], expected_nanos, "{col}: {:?}", offsets[col]);
+    }
+
+    // Cross-type temporal ordering returns NULL in RETURN and filters out rows under WHERE and WHERE NOT.
+    let proj = single_row(
+        &mut db,
+        "RETURN timestamp('2026-01-01T12:00:00Z') < datetime('2026-01-01T12:00:00Z') AS int_lt_dt, \
+                datetime('2026-01-01T12:00:00Z') >= timestamp('2026-01-01T12:00:00Z') AS dt_gte_int, \
+                date('2026-01-01') < localdatetime('2026-01-01T00:00:00') AS d_lt_ldt, \
+                datetime('2026-01-01T12:00:00Z') <= localdatetime('2026-01-01T12:00:00') AS dt_lte_ldt, \
+                date('2026-01-01') > '2025-01-01' AS d_gt_str, \
+                timestamp('2026-01-01T12:00:00Z') = datetime('2026-01-01T12:00:00Z') AS int_eq_dt, \
+                timestamp('2026-01-01T12:00:00Z') <> datetime('2026-01-01T12:00:00Z') AS int_neq_dt, \
+                date('2026-01-01') = localdatetime('2026-01-01T00:00:00') AS d_eq_ldt, \
+                date('2026-01-01') <> localdatetime('2026-01-01T00:00:00') AS d_neq_ldt",
+    );
+    for col in [
+        "int_lt_dt",
+        "dt_gte_int",
+        "d_lt_ldt",
+        "dt_lte_ldt",
+        "d_gt_str",
+    ] {
+        assert_eq!(proj[col], Value::Null, "{col}: {:?}", proj[col]);
+    }
+    assert_eq!(proj["int_eq_dt"], Value::Bool(false));
+    assert_eq!(proj["int_neq_dt"], Value::Bool(true));
+    assert_eq!(proj["d_eq_ldt"], Value::Bool(false));
+    assert_eq!(proj["d_neq_ldt"], Value::Bool(true));
+
+    // Only the DateTime row (id=2) matches a DateTime bound; mixed Int/LocalDateTime/Date rows are NULL.
+    assert_eq!(
+        ids(
+            &mut db,
+            "MATCH (m:Mixed) WHERE m.ts <= datetime('2026-01-01T12:00:00Z') RETURN m.id AS id ORDER BY id",
+            &BTreeMap::new()
+        ),
+        vec![Value::Int(2)]
+    );
+    assert!(ids(
+        &mut db,
+        "MATCH (m:Mixed) WHERE NOT m.ts <= datetime('2026-01-01T12:00:00Z') RETURN m.id AS id ORDER BY id",
+        &BTreeMap::new()
+    )
+    .is_empty());
+
+    // ORDER BY, min(), and max() continue to use Value's total order across mixed Int + temporal columns.
+    let ordered = db
+        .query_with_params(
+            "MATCH (m:Mixed) RETURN m.id AS id ORDER BY m.ts ASC",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        column(&ordered, "id"),
+        vec![Value::Int(1), Value::Int(4), Value::Int(3), Value::Int(2)]
+    );
+    let agg = single_row(
+        &mut db,
+        "MATCH (m:Mixed) RETURN min(m.ts) AS lo, max(m.ts) AS hi",
+    );
+    assert_eq!(agg["lo"], expected_nanos);
+    assert_eq!(agg["hi"], datetime("2026-01-01T12:00:00Z"));
+}

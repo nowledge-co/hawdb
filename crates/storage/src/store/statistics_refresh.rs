@@ -18,6 +18,18 @@ use hawdb_storage::statistics_refresh::{
     StatsRunWriter,
 };
 
+/// Outcome of installing snapshot-computed optimizer statistics under the
+/// short write guard (#2033).
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub enum StatisticsInstallOutcome {
+    Installed {
+        previous_statistics: Box<GraphStatistics>,
+        previous_dirty_state: AdvancedStatisticsDirtyState,
+    },
+    Discarded,
+}
+
 impl GraphStore {
     /// Background optimizer-statistics refresh work, if any is due.
     ///
@@ -84,6 +96,12 @@ impl GraphStore {
         })
     }
 
+    /// Returns whether this store is backed by durable storage.
+    #[doc(hidden)]
+    pub fn has_durable_storage(&self) -> bool {
+        self.durable.is_some()
+    }
+
     /// Refreshes the cached optimizer statistics of a durable store. An
     /// out-of-core store streams its graph through bounded spill runs; a
     /// resident store recomputes from its resident records, bounded by
@@ -99,8 +117,32 @@ impl GraphStore {
                 "external optimizer statistics refresh requires durable storage".to_string(),
             ));
         }
+        let snapshot_dirty_state = self.advanced_statistics_dirty;
+        let (statistics, report) = self.compute_optimizer_statistics_external(catalog, options)?;
+        match self.install_refreshed_statistics(
+            statistics,
+            report.source_commit_epoch,
+            snapshot_dirty_state,
+        ) {
+            StatisticsInstallOutcome::Installed { .. } => Ok(report),
+            StatisticsInstallOutcome::Discarded => Err(HawDBError::Execution(
+                "optimizer statistics refresh source epoch changed before publication".to_string(),
+            )),
+        }
+    }
+
+    /// Computes refreshed optimizer statistics from this store (typically a
+    /// read snapshot taken without holding the database write guard, #2033)
+    /// without mutating live statistics or requiring `self.durable`.
+    #[doc(hidden)]
+    pub fn compute_optimizer_statistics_external(
+        &self,
+        catalog: &Catalog,
+        options: &OptimizerStatisticsRefreshOptions,
+    ) -> Result<(GraphStatistics, OptimizerStatisticsRefreshReport)> {
+        options.validate()?;
         if !self.canonical_base_out_of_core {
-            return self.refresh_resident_optimizer_statistics_background(catalog, options);
+            return self.compute_resident_optimizer_statistics_background(catalog, options);
         }
 
         self.statistics_recomputes
@@ -218,14 +260,7 @@ impl GraphStore {
         } else {
             statistics.bounded_path_complete_through_hop = Some(MAX_BOUNDED_PATH_STAT_HOPS);
         }
-        if source_commit_epoch != self.commit_epoch {
-            return Err(HawDBError::Execution(
-                "optimizer statistics refresh source epoch changed before publication".to_string(),
-            ));
-        }
-        self.publish_refreshed_statistics(statistics);
-
-        Ok(OptimizerStatisticsRefreshReport {
+        let report = OptimizerStatisticsRefreshReport {
             source_commit_epoch,
             node_records_read: work.node_records_read(),
             relationship_records_read: work.relationship_records_read(),
@@ -235,27 +270,25 @@ impl GraphStore {
             spilled_bytes: merge_report.spilled_bytes,
             peak_buffer_bytes: merge_report.peak_buffer_bytes,
             output_statistics_bytes: merge_report.output_statistics_bytes,
-            property_group_count: self.checkpoint_statistics.property_distinct_counts.len(),
-            relationship_property_group_count: self
-                .checkpoint_statistics
-                .rel_property_distinct_counts
-                .len(),
+            property_group_count: statistics.property_distinct_counts.len(),
+            relationship_property_group_count: statistics.rel_property_distinct_counts.len(),
             excluded_property_group_count: merge_report.excluded_property_group_count,
             excluded_relationship_property_group_count: merge_report
                 .excluded_relationship_property_group_count,
-            index_sample_count: self.checkpoint_statistics.index_samples.len(),
-            path_group_count: self.checkpoint_statistics.path_counts.len(),
-            bounded_path_group_count: self.checkpoint_statistics.bounded_path_counts.len(),
+            index_sample_count: statistics.index_samples.len(),
+            path_group_count: statistics.path_counts.len(),
+            bounded_path_group_count: statistics.bounded_path_counts.len(),
             bounded_path_truncated: work.bounded_path_exhausted(),
             checkpoint_persisted: false,
-        })
+        };
+        Ok((statistics, report))
     }
 
-    fn refresh_resident_optimizer_statistics_background(
-        &mut self,
+    fn compute_resident_optimizer_statistics_background(
+        &self,
         catalog: &Catalog,
         options: &OptimizerStatisticsRefreshOptions,
-    ) -> Result<OptimizerStatisticsRefreshReport> {
+    ) -> Result<(GraphStatistics, OptimizerStatisticsRefreshReport)> {
         let source_commit_epoch = self.commit_epoch;
         let node_records_read = self.basic_statistics.node_count;
         let relationship_records_read = self.basic_statistics.relationship_count;
@@ -267,13 +300,7 @@ impl GraphStore {
         }
         let statistics =
             self.compute_resident_statistics(catalog, StatisticsRecomputeSite::Background);
-        if source_commit_epoch != self.commit_epoch {
-            return Err(HawDBError::Execution(
-                "optimizer statistics refresh source epoch changed before publication".to_string(),
-            ));
-        }
-        self.publish_refreshed_statistics(statistics);
-        Ok(OptimizerStatisticsRefreshReport {
+        let report = OptimizerStatisticsRefreshReport {
             source_commit_epoch,
             node_records_read,
             relationship_records_read,
@@ -283,19 +310,81 @@ impl GraphStore {
             spilled_bytes: 0,
             peak_buffer_bytes: 0,
             output_statistics_bytes: 0,
-            property_group_count: self.checkpoint_statistics.property_distinct_counts.len(),
-            relationship_property_group_count: self
-                .checkpoint_statistics
-                .rel_property_distinct_counts
-                .len(),
+            property_group_count: statistics.property_distinct_counts.len(),
+            relationship_property_group_count: statistics.rel_property_distinct_counts.len(),
             excluded_property_group_count: 0,
             excluded_relationship_property_group_count: 0,
-            index_sample_count: self.checkpoint_statistics.index_samples.len(),
-            path_group_count: self.checkpoint_statistics.path_counts.len(),
-            bounded_path_group_count: self.checkpoint_statistics.bounded_path_counts.len(),
+            index_sample_count: statistics.index_samples.len(),
+            path_group_count: statistics.path_counts.len(),
+            bounded_path_group_count: statistics.bounded_path_counts.len(),
             bounded_path_truncated: false,
             checkpoint_persisted: false,
-        })
+        };
+        Ok((statistics, report))
+    }
+
+    /// Atomically swaps in statistics computed from `source_commit_epoch`
+    /// under a short write guard (#2033).
+    ///
+    /// - If newer complete statistics are already installed, discards cleanly.
+    /// - If `self.commit_epoch == source_commit_epoch`, installs and clears
+    ///   dirty state.
+    /// - If concurrent writes arrived after the snapshot but their dirty-op
+    ///   delta fits `refresh_dirty_operation_threshold`, installs keeping the
+    ///   remaining dirty state and the snapshot's `computed_at_commit_epoch`
+    ///   so lag stays honest.
+    /// - Otherwise discards cleanly without touching live statistics or dirty
+    ///   state, incrementing `background_refresh_discarded`.
+    #[doc(hidden)]
+    pub fn install_refreshed_statistics(
+        &mut self,
+        statistics: GraphStatistics,
+        source_commit_epoch: u64,
+        snapshot_dirty_state: AdvancedStatisticsDirtyState,
+    ) -> StatisticsInstallOutcome {
+        if self.checkpoint_statistics.advanced_statistics_complete
+            && self.checkpoint_statistics.computed_at_commit_epoch > source_commit_epoch
+        {
+            self.statistics_recomputes
+                .background_refresh_discarded
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            return StatisticsInstallOutcome::Discarded;
+        }
+        let remaining_dirty = if source_commit_epoch == self.commit_epoch {
+            AdvancedStatisticsDirtyState::default()
+        } else if source_commit_epoch < self.commit_epoch {
+            let Some(delta) = self
+                .advanced_statistics_dirty
+                .delta_since(snapshot_dirty_state)
+            else {
+                self.statistics_recomputes
+                    .background_refresh_discarded
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+                return StatisticsInstallOutcome::Discarded;
+            };
+            let threshold =
+                statistics_refresh_dirty_operation_threshold(self.committed_statistics_records());
+            if delta.mutation_operations() > threshold {
+                self.statistics_recomputes
+                    .background_refresh_discarded
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+                return StatisticsInstallOutcome::Discarded;
+            }
+            delta
+        } else {
+            self.statistics_recomputes
+                .background_refresh_discarded
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            return StatisticsInstallOutcome::Discarded;
+        };
+        let previous_statistics = Box::new(self.checkpoint_statistics.materialize());
+        let previous_dirty_state = self.advanced_statistics_dirty;
+        self.checkpoint_statistics = statistics.into();
+        self.advanced_statistics_dirty = remaining_dirty;
+        StatisticsInstallOutcome::Installed {
+            previous_statistics,
+            previous_dirty_state,
+        }
     }
 
     fn publish_refreshed_statistics(&mut self, statistics: GraphStatistics) {
@@ -379,6 +468,10 @@ impl GraphStore {
             background_refresh_skipped: self
                 .statistics_recomputes
                 .background_refresh_skipped
+                .load(AtomicOrdering::Relaxed),
+            background_refresh_discarded: self
+                .statistics_recomputes
+                .background_refresh_discarded
                 .load(AtomicOrdering::Relaxed),
             last_refresh_write_guard_hold: self.statistics_recomputes.last_write_guard_hold(),
             max_refresh_write_guard_hold: self.statistics_recomputes.max_write_guard_hold(),

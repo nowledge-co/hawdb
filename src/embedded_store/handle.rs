@@ -245,11 +245,38 @@ impl Drop for EmbeddedStoreWriteGuard<'_> {
                 return;
             }
         };
-        self.retired = self
-            .published
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .replace(next);
+        let new_resident_generation = match &next.search_projection {
+            Some(PublishedSearchProjection::Resident(published)) => {
+                Some(published.snapshot().page_generation())
+            }
+            _ => None,
+        };
+        let (retired, previous_resident_generation, governor) = {
+            let mut published = self
+                .published
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous =
+                published
+                    .as_ref()
+                    .and_then(|current| match &current.search_projection {
+                        Some(PublishedSearchProjection::Resident(published)) => {
+                            Some(published.snapshot().page_generation())
+                        }
+                        _ => None,
+                    });
+            let governor = next.governor.clone();
+            (published.replace(next), previous, governor)
+        };
+        self.retired = retired;
+        // Drop the superseded publication before refreshing host resources,
+        // and always outside the publication critical section (#1855).
+        if new_resident_generation.is_some()
+            && new_resident_generation != previous_resident_generation
+        {
+            drop(self.retired.take());
+            governor.refresh_from_host_if_enabled();
+        }
         // Releasing the last generation pin can acquire the pin registry lock.
         // Keep that destructor outside the publication critical section.
     }
@@ -295,6 +322,10 @@ pub struct EmbeddedReadSnapshot<'a> {
 }
 
 impl<'a> EmbeddedReadSnapshot<'a> {
+    #[cfg(test)]
+    pub(super) fn task_context(&self) -> &RuntimeTaskContext {
+        &self.task_context
+    }
     pub(super) fn new(
         transaction: crate::DatabaseReadTransaction,
         instance_identity: crate::DatabaseInstanceIdentity,
@@ -410,6 +441,23 @@ impl<'a> EmbeddedReadSnapshot<'a> {
                     max_payload_bytes: Some(max_payload_bytes),
                 }),
         )
+    }
+
+    pub fn rebind_relationship_search_hits(
+        &mut self,
+        hits: &[crate::search::SearchHit],
+        access_control: Option<&crate::QueryAccessControlContext>,
+        max_rows: usize,
+    ) -> Result<crate::RelationshipSearchRebindOutput> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        let max_rows = self.statement_row_budget(max_rows)?;
+        // Fail fast before scanning; BudgetedReadSnapshot enforces and charges
+        // the exact remaining payload byte budget on completion.
+        let _ = self.remaining_payload_bytes()?;
+        self.transaction
+            .rebind_relationship_search_hits(hits, access_control, max_rows)
     }
 
     /// Generates typed Search candidates from the projection generation pinned
@@ -2247,6 +2295,32 @@ impl EmbeddedStoreHandle {
             .apply_initial_import_projection_delta(delta, import_source_graph_commit_epoch)
     }
 
+    /// [`Self::apply_initial_import_projection_delta`] under a caller-chosen
+    /// [`SearchMaintenanceAdmission`] (#1715).
+    ///
+    /// With [`SearchMaintenanceAdmission::with_wait`], the call queues in the
+    /// governor's admission queue (holding no store lock) instead of failing
+    /// fast with `background_task_saturated` on single-slot Background hosts.
+    /// A wait timeout returns a retryable `RuntimeAdmissionRefused`; a
+    /// deadline or cancellation while queued or waiting for the store write
+    /// lock returns `RuntimeTaskStopped`. In both error cases nothing is
+    /// applied and pending counters stay unchanged.
+    pub fn apply_initial_import_projection_delta_with_admission(
+        &self,
+        delta: SearchProjectionDelta,
+        import_source_graph_commit_epoch: u64,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchProjectionDeltaReport> {
+        let task = admission.task_context();
+        let (_permit, mut store) = self.admit_and_write_store_for_typed_maintenance(
+            admission.priority.work_priority(),
+            search_projection_delta_bytes(&delta),
+            1,
+            &task,
+        )?;
+        store.apply_initial_import_projection_delta(delta, import_source_graph_commit_epoch)
+    }
+
     /// Makes every initial-import page applied so far durable by publishing
     /// one new resident projection generation. Each call rewrites the whole
     /// projection; schedule calls geometrically rather than per page. To move
@@ -2254,6 +2328,26 @@ impl EmbeddedStoreHandle {
     pub fn checkpoint_initial_import_projection(&self) -> Result<SearchCheckpointReport> {
         let _permit = self.admit_typed_maintenance(RuntimeWorkPriority::Background, 0, 1)?;
         self.write_store()?.checkpoint_initial_import_projection()
+    }
+
+    /// [`Self::checkpoint_initial_import_projection`] under a caller-chosen
+    /// [`SearchMaintenanceAdmission`] (#1715).
+    ///
+    /// Queues without holding the store write lock when the admission wait
+    /// policy allows waiting. A refused wait or stopped task writes nothing
+    /// and preserves all resident pages and pending counters.
+    pub fn checkpoint_initial_import_projection_with_admission(
+        &self,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchCheckpointReport> {
+        let task = admission.task_context();
+        let (_permit, mut store) = self.admit_and_write_store_for_typed_maintenance(
+            admission.priority.work_priority(),
+            0,
+            1,
+            &task,
+        )?;
+        store.checkpoint_initial_import_projection()
     }
 
     /// Reports initial-import pages that are resident but not yet durable.
@@ -2282,6 +2376,31 @@ impl EmbeddedStoreHandle {
                 delta,
                 import_source_graph_commit_epoch,
             )
+    }
+
+    /// [`Self::apply_initial_import_projection_delta_and_checkpoint`] under a
+    /// caller-chosen [`SearchMaintenanceAdmission`] (#1715).
+    ///
+    /// Queues without holding the store write lock when the admission wait
+    /// policy allows waiting. A refused wait or stopped task returns before
+    /// touching the store, leaving resident and durable state unchanged.
+    pub fn apply_initial_import_projection_delta_and_checkpoint_with_admission(
+        &self,
+        delta: SearchProjectionDelta,
+        import_source_graph_commit_epoch: u64,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchProjectionDeltaReport> {
+        let task = admission.task_context();
+        let (_permit, mut store) = self.admit_and_write_store_for_typed_maintenance(
+            admission.priority.work_priority(),
+            search_projection_delta_bytes(&delta),
+            1,
+            &task,
+        )?;
+        store.apply_initial_import_projection_delta_and_checkpoint(
+            delta,
+            import_source_graph_commit_epoch,
+        )
     }
 
     pub fn query_with_params_with_report_options(
@@ -3465,7 +3584,8 @@ impl EmbeddedStoreHandle {
         match admit_runtime(&governor, request, &task) {
             Err(HawDBError::RuntimeAdmissionRefused(refusal))
                 if refusal.code
-                    == crate::RuntimeAdmissionCode::BackgroundTaskSaturated.as_str() => {}
+                    == crate::RuntimeAdmissionCode::BackgroundTaskSaturated.as_str()
+                    || refusal.code == crate::RuntimeAdmissionCode::QueuedAhead.as_str() => {}
             result => return result,
         }
 
@@ -3520,6 +3640,54 @@ impl EmbeddedStoreHandle {
                 .with_label("embedded_typed_maintenance"),
             task_context,
         )
+    }
+
+    /// Admits typed maintenance and acquires the store write lock in strict
+    /// admit-then-lock order (#1715), releasing the permit if the lock wait
+    /// hits [`MAINTENANCE_STORE_LOCK_WAIT`] so queued Background work (such as
+    /// automatic checkpoints) can proceed.
+    pub(super) fn admit_and_write_store_for_typed_maintenance(
+        &self,
+        priority: RuntimeWorkPriority,
+        estimated_input_bytes: usize,
+        io_slots: usize,
+        task: &RuntimeTaskContext,
+    ) -> Result<(RuntimePermit, EmbeddedStoreWriteGuard<'_>)> {
+        let started = hawdb_core::time::Instant::now();
+        let queued = !matches!(task.admission_wait(), RuntimeAdmissionWait::Refuse);
+        loop {
+            let permit = self.admit_typed_maintenance_context(
+                priority,
+                estimated_input_bytes,
+                io_slots,
+                task,
+            )?;
+            let mut deadline = hawdb_core::time::Instant::now()
+                + super::incremental_search::MAINTENANCE_STORE_LOCK_WAIT;
+            if let Some(wait_deadline) = task.wait_deadline() {
+                deadline = deadline.min(wait_deadline);
+            }
+            let store = self.write_store_bounded_with_task(task, deadline)?;
+            if let Some(store) = store {
+                task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                return Ok((permit, store));
+            }
+            drop(permit);
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+            if !queued
+                || matches!(
+                    task.admission_wait(),
+                    RuntimeAdmissionWait::Until(wait_deadline)
+                        if hawdb_core::time::Instant::now() >= wait_deadline
+                )
+            {
+                return Err(HawDBError::branch_busy_after(
+                    "embedded store write lock",
+                    Some(started.elapsed()),
+                ));
+            }
+            std::thread::yield_now();
+        }
     }
 
     pub(super) fn admit_transaction(

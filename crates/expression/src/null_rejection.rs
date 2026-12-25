@@ -294,6 +294,7 @@ impl BoundScalarExpression {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn nullability_when_null_extended(&self, null_bindings: &BindingSet) -> ScalarNullability {
         match self {
             Self::BindingValue {
@@ -403,6 +404,7 @@ impl BoundPredicate {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn possible_truths_when_null_extended(&self, null_bindings: &BindingSet) -> TruthSet {
         match self {
             Self::And(predicates) => predicates.iter().fold(

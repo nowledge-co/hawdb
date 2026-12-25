@@ -773,6 +773,11 @@ impl Catalog {
 
     /// Creates a descriptor with an optional creation-time default in the
     /// given initial state, or returns the existing descriptor unchanged.
+    ///
+    /// This is a low-level idempotent catalog insertion primitive used by WAL
+    /// replay and tests; DDL entry points must validate conflicting
+    /// re-declarations of `value_type`, `nullable`, or `default` before
+    /// calling it.
     pub fn get_or_create_property_with_default(
         &mut self,
         table_id: TableId,

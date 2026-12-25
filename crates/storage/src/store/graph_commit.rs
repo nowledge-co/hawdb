@@ -735,6 +735,8 @@ impl GraphStore {
             &ops,
             staged_relational_primary_key_changes,
         )?;
+        let staged_relationship_change =
+            self.prepare_relationship_search_changes_for_ops(catalog, next_commit_epoch, &ops)?;
         let wal_result =
             if preserve_single_create_wal && let [op @ WalOp::CreateNode { .. }] = ops.as_slice() {
                 self.append_durable_wal_single(op)
@@ -745,6 +747,7 @@ impl GraphStore {
         wal_result?;
         *catalog = working_catalog;
         self.install_search_projection_change(staged_projection_change);
+        self.install_relationship_search_change(staged_relationship_change);
         // Consume the appended record's classification so it cannot outlive
         // this commit.
         let changes_graph = std::mem::take(&mut self.pending_commit_changes_graph);
@@ -990,6 +993,13 @@ impl GraphStore {
                     self.commit_epoch + 1,
                 ),
             );
+            if self.capture_relationship_search_changes {
+                self.install_relationship_search_change(
+                    search_projection_capture::PreparedRelationshipSearchChange::Gap(
+                        self.commit_epoch + 1,
+                    ),
+                );
+            }
         }
         Ok(())
     }
@@ -1043,6 +1053,13 @@ impl GraphStore {
                     self.commit_epoch + 1,
                 ),
             );
+            if self.capture_relationship_search_changes {
+                self.install_relationship_search_change(
+                    search_projection_capture::PreparedRelationshipSearchChange::Gap(
+                        self.commit_epoch + 1,
+                    ),
+                );
+            }
         }
         Ok(())
     }
@@ -1255,11 +1272,13 @@ impl GraphStore {
     ) -> Result<()> {
         let mut node_changes = BTreeMap::<NodeId, Option<NodeRecord>>::new();
         let mut relationship_changes = BTreeMap::<RelId, Option<RelRecord>>::new();
+        let mut unique_hints = OutOfCoreUniqueChangeHints::default();
         self.collect_out_of_core_record_changes(
             catalog,
             ops,
             &mut node_changes,
             &mut relationship_changes,
+            &mut unique_hints,
         )?;
 
         for node in node_changes.values().flatten() {
@@ -1274,9 +1293,16 @@ impl GraphStore {
                 &node_changes,
                 &relationship_changes,
             )?;
+            Ok(())
+        } else {
+            validate_changed_node_uniqueness(self, catalog, &node_changes, &unique_hints)?;
+            validate_changed_relationship_uniqueness(
+                self,
+                catalog,
+                &relationship_changes,
+                &unique_hints,
+            )
         }
-        validate_changed_node_uniqueness(self, catalog, &node_changes)?;
-        validate_changed_relationship_uniqueness(self, catalog, &relationship_changes)
     }
 
     fn validate_out_of_core_ddl_constraints(
@@ -1460,6 +1486,7 @@ impl GraphStore {
         ops: &[WalOp],
         nodes: &mut BTreeMap<NodeId, Option<NodeRecord>>,
         relationships: &mut BTreeMap<RelId, Option<RelRecord>>,
+        unique_hints: &mut OutOfCoreUniqueChangeHints,
     ) -> Result<()> {
         for op in ops {
             match op {
@@ -1473,6 +1500,7 @@ impl GraphStore {
                             "node label '{label}' is missing during out-of-core validation"
                         ))
                     })?;
+                    unique_hints.created_nodes.insert(*id);
                     nodes.insert(
                         *id,
                         Some(NodeRecord {
@@ -1491,6 +1519,18 @@ impl GraphStore {
                         nodes.insert(*id, self.node_owned(*id)?);
                     }
                     if let Some(node) = nodes.get_mut(id).and_then(Option::as_mut) {
+                        if !unique_hints.created_nodes.contains(id)
+                            && catalog
+                                .unique_constraints()
+                                .any(|constraint| constraint.property == *property)
+                        {
+                            unique_hints
+                                .before_node_properties
+                                .entry(*id)
+                                .or_default()
+                                .entry(property.clone())
+                                .or_insert_with(|| node.properties.get(property).cloned());
+                        }
                         node.properties.insert(property.clone(), value.clone());
                     }
                 }
@@ -1509,6 +1549,7 @@ impl GraphStore {
                             "relationship type '{rel_type}' is missing during out-of-core validation"
                         ))
                     })?;
+                    unique_hints.created_relationships.insert(*id);
                     relationships.insert(
                         *id,
                         Some(RelRecord {
@@ -1529,6 +1570,18 @@ impl GraphStore {
                         relationships.insert(*id, self.relationship_owned(*id)?);
                     }
                     if let Some(relationship) = relationships.get_mut(id).and_then(Option::as_mut) {
+                        if !unique_hints.created_relationships.contains(id)
+                            && catalog
+                                .relationship_unique_constraints()
+                                .any(|constraint| constraint.property == *property)
+                        {
+                            unique_hints
+                                .before_relationship_properties
+                                .entry(*id)
+                                .or_default()
+                                .entry(property.clone())
+                                .or_insert_with(|| relationship.properties.get(property).cloned());
+                        }
                         relationship
                             .properties
                             .insert(property.clone(), value.clone());
@@ -1537,9 +1590,13 @@ impl GraphStore {
                 WalOp::DeleteRelationship { id } => {
                     relationships.insert(*id, None);
                 }
-                WalOp::Batch(ops) => {
-                    self.collect_out_of_core_record_changes(catalog, ops, nodes, relationships)?
-                }
+                WalOp::Batch(ops) => self.collect_out_of_core_record_changes(
+                    catalog,
+                    ops,
+                    nodes,
+                    relationships,
+                    unique_hints,
+                )?,
                 _ => {}
             }
         }
@@ -1996,24 +2053,15 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                     .property_descriptor_id(table_id, &col.name)
                     && let Some(existing) = self.working_catalog.property_descriptor(prop_id)
                 {
-                    let existing_default = existing.default.as_ref().map(|d| &d.value);
-                    if existing.value_type != col.value_type
-                        || existing.nullable != col.nullable
-                        || existing_default != col.default.as_ref()
-                    {
-                        return Err(HawDBError::Schema {
-                            surface: hawdb_core::RelationalErrorSurface::Storage,
-                            message: format!(
-                                "property '{name}.{}' is already declared as {:?}{}{}; CREATE NODE TABLE IF NOT EXISTS cannot change an existing descriptor",
-                                col.name,
-                                existing.value_type,
-                                if existing.nullable { "" } else { " NOT NULL" },
-                                existing_default
-                                    .map(|value| format!(" DEFAULT {value}"))
-                                    .unwrap_or_default(),
-                            ),
-                        });
-                    }
+                    ensure_property_declaration_matches(
+                        &name,
+                        &col.name,
+                        existing,
+                        col.value_type,
+                        col.nullable,
+                        col.default.as_ref(),
+                        "CREATE NODE TABLE IF NOT EXISTS",
+                    )?;
                 }
             }
         }
@@ -2165,25 +2213,15 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
             // a declaration that differs must not be dropped
             // silently (a DEFAULT would never be attached).
             if let Some(existing) = self.working_catalog.property_descriptor(id) {
-                let existing_default = existing.default.as_ref().map(|declared| &declared.value);
-                if existing.value_type != value_type
-                    || existing.nullable != nullable
-                    || existing_default != default.as_ref()
-                {
-                    // A typed schema refusal, not a storage
-                    // failure: hosts must not treat it as one.
-                    return Err(HawDBError::Schema {
-                        surface: hawdb_core::RelationalErrorSurface::Storage,
-                        message: format!(
-                            "property '{table}.{property}' is already declared as                              {:?}{}{}; CREATE PROPERTY cannot change an existing                              descriptor's type, nullability or default",
-                            existing.value_type,
-                            if existing.nullable { "" } else { " NOT NULL" },
-                            existing_default
-                                .map(|value| format!(" DEFAULT {value}"))
-                                .unwrap_or_default(),
-                        ),
-                    });
-                }
+                ensure_property_declaration_matches(
+                    &table,
+                    &property,
+                    existing,
+                    value_type,
+                    nullable,
+                    default.as_ref(),
+                    "CREATE PROPERTY",
+                )?;
             }
             self.rows.push(BTreeMap::from([
                 ("property_id".to_string(), Value::Int(id.0 as i64)),
@@ -4498,6 +4536,13 @@ fn map_append_staging_error(error: hawdb_storage::append_table::AppendTableError
             watermark,
             requested,
         },
+        error @ hawdb_storage::append_table::AppendTableError::Admission(_) => {
+            HawDBError::ResourceBudgetExceeded(Box::new(
+                error
+                    .admission_budget_error()
+                    .expect("admission variant produces budget error"),
+            ))
+        }
         error => HawDBError::from_storage_error(error),
     }
 }
@@ -5163,6 +5208,43 @@ mod tests {
                 watermark: i64::MAX,
                 requested: 1,
             } if table == "events"
+        ));
+    }
+
+    #[test]
+    fn append_constraint_schema_and_admission_errors_remain_typed_on_autocommit() {
+        use hawdb_storage::append_table::AppendTableError;
+
+        let constraint =
+            map_append_staging_error(AppendTableError::Constraint("duplicate key".into()));
+        assert!(matches!(
+            constraint,
+            HawDBError::Constraint {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                ref message,
+            } if message == "append constraint violation: duplicate key"
+        ));
+        assert!(!constraint.is_retryable());
+
+        let schema = map_append_staging_error(AppendTableError::Schema("wrong type".into()));
+        assert!(matches!(
+            schema,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                ref message,
+            } if message == "append schema error: wrong type"
+        ));
+        assert!(!schema.is_retryable());
+
+        let admission = map_append_staging_error(AppendTableError::Admission(
+            "transaction contains 5 rows, exceeding max_rows 4".into(),
+        ));
+        assert!(matches!(
+            admission,
+            HawDBError::ResourceBudgetExceeded(ref budget)
+                if !budget.retryable
+                    && budget.resource == hawdb_core::ResourceBudgetKind::WorkUnits
+                    && budget.message == "append admission failed: transaction contains 5 rows, exceeding max_rows 4"
         ));
     }
 }

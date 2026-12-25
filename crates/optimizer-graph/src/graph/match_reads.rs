@@ -162,6 +162,7 @@ struct Walk {
 /// `compared` is true when an operator above compares whole rows (`DISTINCT`
 /// without a projection between): every value column is then read, even one
 /// no expression names.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn project(
     plan: PhysicalPlan,
     mut demand: Demand,
@@ -534,6 +535,7 @@ fn aggregate(function: AggregateFunction, target: &AggregateTarget, demand: &mut
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn predicate(predicate: &Predicate, demand: &mut Demand) {
     match predicate {
         Predicate::And(predicates) | Predicate::Or(predicates) => {
@@ -605,6 +607,7 @@ fn predicate(predicate: &Predicate, demand: &mut Demand) {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
     match expression {
         // Whole values: a node value carries every property.

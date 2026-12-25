@@ -808,6 +808,15 @@ embeddings), take a few seconds, and add no lane, profile or timeout. Local
 replay: `cargo test --locked -p hawdb --lib initial_import_1707 -- --test-threads=1`.
 See [the contract](SEARCH_INITIAL_IMPORT_CHECKPOINT.md).
 
+`embedded_store::tests::initial_import_checkpoint_tests::initial_import_1715_*`
+(`nowledge-co/hawdb#1715`) belong to the same root `//:hawdb_unit_general_tests`
+owner and cover the bounded-wait `*_with_admission` variants of the three
+initial-import projection calls on a `background_task_limit = 1` governor:
+slot-release completion (apply, checkpoint, and apply-and-checkpoint),
+timeout/cancellation leaving pending counters and manifest bytes unchanged, and
+concurrent contention with automatic graph checkpoints. Local replay:
+`cargo test --locked -p hawdb --lib initial_import_1715 -- --test-threads=1`.
+
 `embedded_store::tests::search_projection_rebuild_tests` (`nowledge-co/hawdb#1738`)
 belongs to the existing root `//:hawdb_unit_general_tests` owner. It covers
 `EmbeddedStoreHandle::rebuild_out_of_core_search_projection`. An old library

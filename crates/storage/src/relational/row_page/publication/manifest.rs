@@ -28,9 +28,10 @@ pub(super) use checkpoint::{encode_manifest_with_work_context, root_set_digest_w
 
 use crate::relational::codec::IndexSchemaLayout;
 /// Every row-page manifest magic is this prefix followed by the row-page
-/// format version as two ASCII digits (`SKRPGM05`). Readers parse the version
-/// so a manifest from a newer release is refused as an unsupported format
-/// rather than reported as corruption (#1901).
+/// format version as two ASCII digits (`SKRPGM02`..=`SKRPGM05`). Writers pick
+/// the oldest version that can encode the catalog's index schemas (#1902);
+/// readers parse the version so a manifest from a newer release is refused as
+/// an unsupported format rather than reported as corruption (#1901).
 const MANIFEST_MAGIC_PREFIX: &[u8; 6] = b"SKRPGM";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKRPGM05";
 const ROW_PAGE_FORMAT_VERSION: u16 = 5;
@@ -42,10 +43,40 @@ pub(super) const MANIFEST_HEADER_BYTES: usize = 316;
 const MANIFEST_INTEGRITY_OFFSET: usize = 280;
 const ARTIFACT_METADATA_BYTES: usize = 44;
 
+/// Pick the oldest `IndexSchemaLayout` that can encode every index in `tables`.
+pub(super) fn layout_for_tables(tables: &[RelationalRowPageTableRoot]) -> IndexSchemaLayout {
+    let mut has_predicate = false;
+    let mut has_include = false;
+    for table in tables {
+        for index in &table.schema.indexes {
+            has_predicate |= index.predicate.is_some();
+            has_include |= !index.included_columns.is_empty();
+            if has_predicate && has_include {
+                return IndexSchemaLayout::Combined;
+            }
+        }
+    }
+    match (has_predicate, has_include) {
+        (false, false) => IndexSchemaLayout::Full,
+        (true, false) => IndexSchemaLayout::Predicate,
+        (false, true) => IndexSchemaLayout::Include,
+        (true, true) => IndexSchemaLayout::Combined,
+    }
+}
+
+fn manifest_magic(layout: IndexSchemaLayout) -> &'static [u8; 8] {
+    match layout {
+        IndexSchemaLayout::Full => b"SKRPGM02",
+        IndexSchemaLayout::Predicate => b"SKRPGM03",
+        IndexSchemaLayout::Include => b"SKRPGM04",
+        IndexSchemaLayout::Combined => MANIFEST_MAGIC,
+    }
+}
+
 pub(super) fn root_set_digest(
     tables: &[RelationalRowPageTableRoot],
 ) -> Result<Sha256Digest, RelationalRowPagePublicationError> {
-    root_set_digest_inner(tables, IndexSchemaLayout::Combined)
+    root_set_digest_inner(tables, layout_for_tables(tables))
 }
 
 fn root_set_digest_inner(
@@ -70,14 +101,9 @@ fn encode_manifest_inner(
     config: RelationalRowPagePublicationConfig,
     work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<Vec<u8>, RelationalRowPagePublicationError> {
-    validate_manifest_inner(
-        manifest,
-        config,
-        ErrorClass::Admission,
-        work,
-        IndexSchemaLayout::Combined,
-    )?;
-    let mut payload = encode_tables(&manifest.tables, work, IndexSchemaLayout::Combined)?;
+    let layout = layout_for_tables(&manifest.tables);
+    validate_manifest_inner(manifest, config, ErrorClass::Admission, work, layout)?;
+    let mut payload = encode_tables(&manifest.tables, work, layout)?;
     let unit = start_unit(work)?;
     let occupancy_bytes = manifest
         .physical_generations
@@ -129,7 +155,7 @@ fn encode_manifest_inner(
     }
 
     let mut encoded = Vec::with_capacity(encoded_len);
-    encoded.extend_from_slice(MANIFEST_MAGIC);
+    encoded.extend_from_slice(manifest_magic(layout));
     encoded.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
     encoded.extend_from_slice(&0u16.to_le_bytes());
     encoded.extend_from_slice(&manifest.generation.to_le_bytes());
@@ -324,16 +350,17 @@ fn decode_manifest(
 /// header is not a row-page manifest magic at all (wrong prefix, non-digit
 /// version, or version 0).
 fn manifest_format_version(encoded: &[u8]) -> Option<u16> {
-    let magic = encoded.get(..8)?;
-    if &magic[..6] != MANIFEST_MAGIC_PREFIX {
-        return None;
+    match hawdb_core::parse_versioned_magic(
+        MANIFEST_MAGIC_PREFIX,
+        2,
+        encoded,
+        ROW_PAGE_FORMAT_VERSION,
+    ) {
+        hawdb_core::VersionedMagic::Known(version) | hawdb_core::VersionedMagic::Newer(version) => {
+            Some(version)
+        }
+        hawdb_core::VersionedMagic::Malformed => None,
     }
-    let (tens, ones) = (magic[6], magic[7]);
-    if !tens.is_ascii_digit() || !ones.is_ascii_digit() {
-        return None;
-    }
-    let version = u16::from(tens - b'0') * 10 + u16::from(ones - b'0');
-    (version != 0).then_some(version)
 }
 
 fn decode_manifest_inner(

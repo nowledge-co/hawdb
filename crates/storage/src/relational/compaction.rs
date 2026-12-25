@@ -55,9 +55,12 @@ impl RelationalRowPageCompactionConfig {
         }
     }
 
-    /// Estimated transient reservation for row planning and checkpoint writers.
-    /// Materialized sidecars and enabled columnar shadow add their own allowance.
-    /// This is not allocator/RSS accounting.
+    /// Conservative estimate of transient row planning and checkpoint writer
+    /// buffers. This is not allocator/RSS accounting and is not the fixed
+    /// upfront governor owner charge (#2099): row-page compaction reserves the
+    /// same 64 KiB owner charge and checkpoint working-memory floor as
+    /// ordinary explicit checkpoints, charging work incrementally under its
+    /// controller.
     pub fn admission_bytes(self) -> Result<u64> {
         let publication = self.publication_config();
         let adjacency = CanonicalAdjacencyConfig::default();
@@ -144,6 +147,10 @@ impl Default for RelationalOverflowCompactionConfig {
 }
 
 impl RelationalOverflowCompactionConfig {
+    /// Fixed upfront allowance for the unhydrated overflow-closure scan:
+    /// reference sort buffer, snapshot overlay, and two row pages. Overflow
+    /// payloads are never hydrated during exact overflow compaction, so
+    /// `DEFAULT_MAX_RELATIONAL_HYDRATION_BYTES` is not included (#2099).
     pub fn admission_bytes(self) -> Result<u64> {
         let sort_bytes =
             u64::try_from(self.reference_sort.max_memory_bytes.get()).map_err(|_| {
@@ -160,12 +167,6 @@ impl RelationalOverflowCompactionConfig {
         sort_bytes
             .checked_add(overlay_bytes)
             .and_then(|bytes| bytes.checked_add(page_bytes.saturating_mul(2)))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    (crate::relational::DEFAULT_MAX_RELATIONAL_HYDRATION_BYTES as u64)
-                        .saturating_mul(2),
-                )
-            })
             .ok_or_else(|| {
                 HawDBError::Storage("overflow compaction admission byte count overflow".to_string())
             })

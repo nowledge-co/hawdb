@@ -8,6 +8,7 @@ use super::*;
 mod aggregate_projection;
 mod order;
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         LogicalPlan::VectorIndexSearch(scan) => {
@@ -1050,5 +1051,55 @@ fn project(projections: Vec<Projection>, input: LogicalPlan) -> LogicalPlan {
     LogicalPlan::Project {
         items: projections,
         input: Box::new(input),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod stacksafe_tests {
+    use super::*;
+
+    #[test]
+    fn deep_filter_normalize_and_fingerprint_survive_256k_stack() {
+        const DEPTH: usize = 500;
+        let mut plan = LogicalPlan::NodeScan {
+            variable: "n".into(),
+            label: "Item".into(),
+        };
+        for _ in 0..DEPTH {
+            plan = LogicalPlan::Filter {
+                predicate: Predicate::PropertyIsNotNull {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+                input: Box::new(plan),
+            };
+        }
+        let mut expr = ProjectionExpression::Literal(Value::Bool(true));
+        for _ in 0..DEPTH {
+            expr = ProjectionExpression::Not(Box::new(expr));
+        }
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let normalized = normalize(plan);
+                let mut out = String::new();
+                crate::physical::write_projection_expression(&mut out, &expr);
+                assert!(!out.is_empty());
+
+                let mut cur_plan = Some(normalized);
+                while let Some(node) = cur_plan.take() {
+                    if let LogicalPlan::Filter { input, .. } = node {
+                        cur_plan = Some(*input);
+                    }
+                }
+                let mut cur_expr = Some(expr);
+                while let Some(node) = cur_expr.take() {
+                    if let ProjectionExpression::Not(inner) = node {
+                        cur_expr = Some(*inner);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

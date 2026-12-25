@@ -60,7 +60,7 @@ pub(super) use hawdb_storage::relational::{
 
 // Test hooks stay compiled in every build, like the other `*_for_test`
 // storage hooks, because Bazel builds root tests against the non-test
-// storage library. The fast path is one relaxed load.
+// storage library. The fast path is one acquire load.
 static ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -84,14 +84,14 @@ pub fn set_relational_row_publication_config_override_for_test(
         overrides.push((directory.to_path_buf(), config));
     }
     ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE
-        .store(!overrides.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        .store(!overrides.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 /// The row-page publication config of an ordinary canonical checkpoint.
 pub(super) fn canonical_row_publication_config(
     root: &std::path::Path,
 ) -> RelationalRowPagePublicationConfig {
-    if ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    if ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
         && let Some((_, config)) = ROW_PUBLICATION_CONFIG_OVERRIDES
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -151,6 +151,9 @@ pub(super) fn checkpoint_capture_limits(
 pub(super) struct RelationalRowPageCheckpointPlan {
     pub base: Option<Arc<RelationalRowPageRootReader>>,
     pub deltas: Vec<RelationalRowPageTableDelta>,
+    /// Holds the planner's working-memory reservation for `deltas` until row
+    /// publication finishes writing and drops them (#2092).
+    pub dirty_memory: crate::background::CheckpointMemoryCharge,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -260,7 +263,12 @@ impl GraphStore {
         work: &crate::background::CheckpointWorkContext,
     ) -> crate::error::Result<RelationalRowPageCheckpointPlan> {
         let Some(base) = base else {
-            return self.plan_relational_row_page_rebuild(generation, source_commit_epoch, config);
+            return self.plan_relational_row_page_rebuild(
+                generation,
+                source_commit_epoch,
+                config,
+                work,
+            );
         };
         // A pending schema checkpoint keeps the other tables incremental when
         // its rewrite view is current and every rewritten table still exists
@@ -286,6 +294,7 @@ impl GraphStore {
                         generation,
                         source_commit_epoch,
                         config,
+                        work,
                     );
                 }
             },
@@ -389,6 +398,10 @@ impl GraphStore {
             )));
         }
         let mut deltas = Vec::with_capacity(changes_by_table.len());
+        let mut dirty_memory =
+            crate::background::CheckpointMemoryCharge::new(work, capture_limits.max_bytes.get())
+                .with_source(crate::background::CheckpointChargeSource::RowPlanner);
+        let mut retained_dirty_bytes = 0usize;
         let mut planned_dirty_pages = 0usize;
         let mut planned_dirty_bytes = 0u64;
         for (table, changes) in changes_by_table {
@@ -469,6 +482,13 @@ impl GraphStore {
                         )
                     })?;
             }
+            retained_dirty_bytes = retained_dirty_bytes
+                .saturating_add(usize::try_from(table_dirty_bytes).unwrap_or(usize::MAX));
+            dirty_memory
+                .charge_to(retained_dirty_bytes)
+                .map_err(|error| {
+                    checkpoint_memory_refusal(&error, "relational row checkpoint planner")
+                })?;
             planned_dirty_bytes = planned_dirty_bytes
                 .checked_add(table_dirty_bytes)
                 .ok_or_else(|| {
@@ -531,21 +551,31 @@ impl GraphStore {
                     )
                 })?;
             for page in &delta.dirty_pages {
-                planned_dirty_bytes = page
-                    .encoded_len(config.page_limits)
-                    .ok()
-                    .and_then(|bytes| planned_dirty_bytes.checked_add(bytes))
-                    .ok_or_else(|| {
+                let page_bytes = page.encoded_len(config.page_limits).ok().ok_or_else(|| {
+                    crate::error::HawDBError::Storage(
+                        "relational row checkpoint dirty-byte accounting overflow".to_string(),
+                    )
+                })?;
+                planned_dirty_bytes =
+                    planned_dirty_bytes.checked_add(page_bytes).ok_or_else(|| {
                         crate::error::HawDBError::Storage(
                             "relational row checkpoint dirty-byte accounting overflow".to_string(),
                         )
                     })?;
+                retained_dirty_bytes = retained_dirty_bytes
+                    .saturating_add(usize::try_from(page_bytes).unwrap_or(usize::MAX));
             }
+            dirty_memory
+                .charge_to(retained_dirty_bytes)
+                .map_err(|error| {
+                    checkpoint_memory_refusal(&error, "relational row checkpoint planner")
+                })?;
             deltas.push(delta);
         }
         Ok(RelationalRowPageCheckpointPlan {
             base: Some(base),
             deltas,
+            dirty_memory,
         })
     }
 
@@ -554,12 +584,29 @@ impl GraphStore {
         generation: u64,
         source_commit_epoch: u64,
         config: RelationalRowPagePublicationConfig,
+        work: &crate::background::CheckpointWorkContext,
     ) -> crate::error::Result<RelationalRowPageCheckpointPlan> {
         let deltas = self
             .relational_state
             .row_page_snapshot_deltas(generation, source_commit_epoch, config)
             .map_err(crate::error::HawDBError::from_storage_error)?;
-        Ok(RelationalRowPageCheckpointPlan { base: None, deltas })
+        let cap = usize::try_from(config.max_dirty_bytes.get()).unwrap_or(usize::MAX);
+        let mut dirty_memory = crate::background::CheckpointMemoryCharge::new(work, cap)
+            .with_source(crate::background::CheckpointChargeSource::RowPlanner);
+        let mut retained = 0usize;
+        for page in deltas.iter().flat_map(|delta| delta.dirty_pages.iter()) {
+            if let Ok(bytes) = page.encoded_len(config.page_limits) {
+                retained = retained.saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+            }
+        }
+        dirty_memory.charge_to(retained).map_err(|error| {
+            checkpoint_memory_refusal(&error, "relational row checkpoint planner")
+        })?;
+        Ok(RelationalRowPageCheckpointPlan {
+            base: None,
+            deltas,
+            dirty_memory,
+        })
     }
 
     pub(super) fn mount_relational_row_pages_for_recovery(&mut self) -> crate::error::Result<()> {

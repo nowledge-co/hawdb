@@ -1522,6 +1522,7 @@ pub(crate) fn validate_prepared_select_parts(
     Ok(())
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn validate_prepared_physical_join_plan_accesses(
     node: &RelationalPhysicalJoinNode,
     requires_base: bool,
@@ -1816,6 +1817,7 @@ struct LeafPushdownTarget<'a> {
     under_left_join_right: bool,
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn split_conjuncts<'a>(predicate: &'a SqlPredicate, out: &mut Vec<&'a SqlPredicate>) {
     if let hawdb_sql::ExprKind::And(left, right) = &predicate.kind {
         split_conjuncts(left, out);
@@ -1832,6 +1834,7 @@ fn is_pushdown_safe_operand(expr: &hawdb_sql::Expr) -> bool {
     )
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn is_pushdown_safe_predicate(predicate: &SqlPredicate) -> bool {
     match &predicate.kind {
         hawdb_sql::ExprKind::And(left, right) | hawdb_sql::ExprKind::Or(left, right) => {
@@ -1855,6 +1858,7 @@ fn is_pushdown_safe_predicate(predicate: &SqlPredicate) -> bool {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_predicate_columns<'a>(expr: &'a hawdb_sql::Expr, out: &mut Vec<&'a SqlColumnRef>) {
     match &expr.kind {
         hawdb_sql::ExprKind::Column(column) => out.push(column),
@@ -1888,5 +1892,47 @@ fn collect_predicate_columns<'a>(expr: &'a hawdb_sql::Expr, out: &mut Vec<&'a Sq
             collect_predicate_columns(pattern, out);
         }
         _ => {}
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod stacksafe_tests {
+    use super::*;
+
+    #[test]
+    fn deep_sql_predicate_columns_survive_256k_stack() {
+        const DEPTH: usize = 500;
+        let span = hawdb_sql::SqlSourceSpan {
+            start: hawdb_sql::SqlSourceLocation { line: 1, column: 1 },
+            end: hawdb_sql::SqlSourceLocation { line: 1, column: 1 },
+        };
+        let mut expr = hawdb_sql::Expr {
+            kind: hawdb_sql::ExprKind::Column(SqlColumnRef {
+                qualifier: None,
+                name: "flag".into(),
+            }),
+            span,
+        };
+        for _ in 0..DEPTH {
+            expr = hawdb_sql::Expr {
+                kind: hawdb_sql::ExprKind::Not(Box::new(expr)),
+                span,
+            };
+        }
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut cols = Vec::new();
+                collect_predicate_columns(&expr, &mut cols);
+                assert_eq!(cols.len(), 1);
+                let mut cur = Some(expr);
+                while let Some(node) = cur.take() {
+                    if let hawdb_sql::ExprKind::Not(inner) = node.kind {
+                        cur = Some(*inner);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

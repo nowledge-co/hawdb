@@ -16,6 +16,7 @@ use super::*;
 
 /// Applies a node visibility policy while preserving each clause's optional boundary.
 /// The facade supplies its policy values; plan traversal belongs to the plan owner.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn apply_node_visibility_predicates(
     logical: LogicalPlan,
     predicate_for: &impl Fn(&str) -> Predicate,
@@ -71,6 +72,60 @@ pub fn apply_node_visibility_predicates(
             optional,
             input,
         } => {
+            let input = Box::new(apply_node_visibility_predicates(*input, predicate_for));
+            if optional {
+                // Keep target visibility inside the optional boundary: a Filter
+                // above an optional Expand drops the visible source row when
+                // every candidate target is hidden (or absent), leaking hidden
+                // edges instead of emitting the NULL-padded row (#1687).
+                let mut introduced = vec![target_variable.clone()];
+                if let Some(rel_variable) = &rel_variable {
+                    introduced.push(rel_variable.clone());
+                }
+                let mut program = GraphMatchProgram {
+                    imports: Vec::new(),
+                    introduced,
+                    projected_nodes: BTreeMap::new(),
+                    projected_relationships: BTreeMap::new(),
+                    steps: vec![
+                        GraphMatchStep::Node(GraphMatchNode {
+                            variable: source_variable.clone(),
+                            label: source_label,
+                            properties: BTreeMap::new(),
+                        }),
+                        GraphMatchStep::Expand {
+                            source: source_variable,
+                            relationship: rel_variable,
+                            rel_type,
+                            rel_types: Vec::new(),
+                            properties: rel_properties,
+                            direction,
+                            min_hops,
+                            max_hops,
+                            target: GraphMatchNode {
+                                variable: target_variable,
+                                label: target_label,
+                                properties: BTreeMap::new(),
+                            },
+                            hop_predicate: None,
+                            materialize_relationships: false,
+                            path_variable: None,
+                        },
+                    ],
+                    predicate: None,
+                    predicate_steps: Vec::new(),
+                    edge_predicates: Vec::new(),
+                    optional: true,
+                    hash_join: None,
+                    id_set_conjuncts: Vec::new(),
+                    seeded_union: Vec::new(),
+                };
+                restrict_program(&mut program, predicate_for);
+                return LogicalPlan::GraphMatch {
+                    program,
+                    input: Some(input),
+                };
+            }
             let target_predicate = predicate_for(&target_variable);
             LogicalPlan::Filter {
                 predicate: target_predicate,
@@ -86,7 +141,7 @@ pub fn apply_node_visibility_predicates(
                     min_hops,
                     max_hops,
                     optional,
-                    input: Box::new(apply_node_visibility_predicates(*input, predicate_for)),
+                    input,
                 }),
             }
         }
@@ -360,6 +415,7 @@ fn restrict_projections(items: &mut [Projection], predicate_for: &impl Fn(&str) 
 
 /// Restricts the match program of every pattern expression in `expression`,
 /// including patterns nested in another pattern's arguments or body.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn restrict_expression(
     expression: &mut ProjectionExpression,
     predicate_for: &impl Fn(&str) -> Predicate,
@@ -400,6 +456,7 @@ fn restrict_expression(
     });
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn restrict_predicate(predicate: &mut Predicate, predicate_for: &impl Fn(&str) -> Predicate) {
     match predicate {
         Predicate::And(predicates) | Predicate::Or(predicates) => {
@@ -679,6 +736,7 @@ fn admits(predicate: Option<&Predicate>, policy: &Predicate) -> bool {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_expression(
     expression: &ProjectionExpression,
     predicate_for: &impl Fn(&str) -> Predicate,
@@ -721,6 +779,7 @@ fn validate_expression(
     result
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_predicate_expressions(
     predicate: &Predicate,
     predicate_for: &impl Fn(&str) -> Predicate,
@@ -762,5 +821,56 @@ fn validate_predicate_expressions(
         | Predicate::PropertyIsNull { .. }
         | Predicate::PropertyIsNotNull { .. }
         | Predicate::PropertyIn { .. } => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variable_length_optional_expand_keeps_visibility_inside_optional_match() {
+        let logical = LogicalPlan::Expand {
+            source_variable: "a".to_string(),
+            source_label: "Memory".to_string(),
+            rel_variable: None,
+            rel_type: "MENTIONS".to_string(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Outgoing,
+            target_variable: "b".to_string(),
+            target_label: "Entity".to_string(),
+            min_hops: 1,
+            max_hops: 2,
+            optional: true,
+            input: Box::new(LogicalPlan::NodeScan {
+                variable: "a".to_string(),
+                label: "Memory".to_string(),
+            }),
+        };
+        let predicate_for = |variable: &str| Predicate::PropertyIn {
+            variable: variable.to_string(),
+            property: "space_id".to_string(),
+            values: vec![Value::String("allowed".to_string())],
+        };
+        let restricted = apply_node_visibility_predicates(logical, &predicate_for);
+        validate_node_visibility_predicates(&restricted, &predicate_for).unwrap();
+        let LogicalPlan::GraphMatch { program, input } = restricted else {
+            panic!("expected optional GraphMatch without outer Filter, got {restricted:?}");
+        };
+        assert!(program.optional);
+        assert!(admits(program.predicate.as_ref(), &predicate_for("a")));
+        assert!(admits(program.predicate.as_ref(), &predicate_for("b")));
+        assert!(matches!(
+            program.steps.as_slice(),
+            [
+                GraphMatchStep::Node(_),
+                GraphMatchStep::Expand {
+                    min_hops: 1,
+                    max_hops: 2,
+                    ..
+                }
+            ]
+        ));
+        assert!(matches!(input.as_deref(), Some(LogicalPlan::Filter { .. })));
     }
 }

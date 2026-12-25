@@ -707,10 +707,20 @@ impl LexicalMiniDelta {
             .saturating_sub(removed_delete)
             .saturating_add(delta.total_resident_bytes());
         if required > config.mini_delta_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "lexical mini-delta requires {required} bytes, exceeding {}",
-                config.mini_delta_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "lexical mini-delta",
+                requested: required,
+                used: 0,
+                budget: config.mini_delta_bytes.get(),
+                budget_option: "LexicalProjectionConfig.mini_delta_bytes",
+                message: format!(
+                    "lexical mini-delta requires {required} bytes, exceeding {}",
+                    config.mini_delta_bytes
+                ),
+            }
+            .into_error());
         }
         // A retained query snapshot must not force a map clone for rejected work.
         let current = Arc::make_mut(self);
@@ -875,10 +885,20 @@ fn admit_document_source(document: &SearchDocument, config: LexicalProjectionCon
                 }),
         );
     if source_bytes as u64 > config.max_document_source_bytes.get() {
-        return Err(HawDBError::Storage(format!(
-            "lexical document {} uses {source_bytes} source bytes, exceeding {}",
-            document.id, config.max_document_source_bytes
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical document source",
+            requested: source_bytes as u64,
+            used: 0,
+            budget: config.max_document_source_bytes.get(),
+            budget_option: "LexicalProjectionConfig.max_document_source_bytes",
+            message: format!(
+                "lexical document {} uses {source_bytes} source bytes, exceeding {}",
+                document.id, config.max_document_source_bytes
+            ),
+        }
+        .into_error());
     }
     Ok(())
 }
@@ -890,9 +910,17 @@ struct AnalyzedTerm {
 
 fn admit_term_bytes(bytes: u64, max_term_bytes: NonZeroU64) -> Result<()> {
     if bytes > max_term_bytes.get() {
-        return Err(HawDBError::Storage(format!(
-            "lexical term uses {bytes} bytes, exceeding {max_term_bytes}"
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical term",
+            requested: bytes,
+            used: 0,
+            budget: max_term_bytes.get(),
+            budget_option: "LexicalProjectionConfig.max_term_bytes",
+            message: format!("lexical term uses {bytes} bytes, exceeding {max_term_bytes}"),
+        }
+        .into_error());
     }
     Ok(())
 }
@@ -904,9 +932,19 @@ pub(super) fn admit_or_skip_term_bytes(
 ) -> Result<bool> {
     if bytes > max_term_bytes.get() {
         return match oversized_term_policy {
-            SearchLexicalOversizedTermPolicy::Reject => Err(HawDBError::Storage(format!(
-                "lexical term uses {bytes} bytes, exceeding {max_term_bytes}"
-            ))),
+            SearchLexicalOversizedTermPolicy::Reject => {
+                Err(crate::build_control::ConfiguredBudgetRefusal {
+                    resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "lexical term",
+                    requested: bytes,
+                    used: 0,
+                    budget: max_term_bytes.get(),
+                    budget_option: "LexicalProjectionConfig.max_term_bytes",
+                    message: format!("lexical term uses {bytes} bytes, exceeding {max_term_bytes}"),
+                }
+                .into_error())
+            }
             SearchLexicalOversizedTermPolicy::Skip => Ok(false),
         };
     }
@@ -1009,10 +1047,20 @@ impl<'a> DocumentAnalysis<'a> {
         }
         let required_tokens = u64::from(self.document_len).saturating_add(weight as u64);
         if required_tokens > self.config.max_document_tokens.get() as u64 {
-            return Err(HawDBError::Storage(format!(
-                "lexical document {} produced at least {required_tokens} tokens, exceeding {}",
-                self.document_id, self.config.max_document_tokens,
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::WorkUnits,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "lexical document tokens",
+                requested: weight as u64,
+                used: u64::from(self.document_len),
+                budget: self.config.max_document_tokens.get() as u64,
+                budget_option: "LexicalProjectionConfig.max_document_tokens",
+                message: format!(
+                    "lexical document {} produced at least {required_tokens} tokens, exceeding {}",
+                    self.document_id, self.config.max_document_tokens,
+                ),
+            }
+            .into_error());
         }
         let document_len = u32::try_from(required_tokens)
             .map_err(|_| HawDBError::Storage("lexical document length exceeds u32".to_string()))?;
@@ -4619,9 +4667,17 @@ fn checked_spill_bytes(current: u64, additional: u64, limit: NonZeroU64) -> Resu
         .checked_add(additional)
         .ok_or_else(|| HawDBError::Storage("lexical spill bytes overflow".to_string()))?;
     if required > limit.get() {
-        return Err(HawDBError::Storage(format!(
-            "lexical build requires {required} spill bytes, exceeding {limit}"
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical build spill",
+            requested: additional,
+            used: current,
+            budget: limit.get(),
+            budget_option: "LexicalProjectionConfig.max_spill_bytes",
+            message: format!("lexical build requires {required} spill bytes, exceeding {limit}"),
+        }
+        .into_error());
     }
     Ok(required)
 }
@@ -4799,10 +4855,20 @@ impl SpillRuns {
             HawDBError::Storage("lexical spill run sequence overflow".to_string())
         })?;
         if required > self.config.max_spill_runs.get() {
-            return Err(HawDBError::Storage(format!(
-                "lexical build requires {required} spill runs, exceeding {}",
-                self.config.max_spill_runs
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillRuns,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "lexical build spill runs",
+                requested: 1,
+                used: self.sequence as u64,
+                budget: self.config.max_spill_runs.get() as u64,
+                budget_option: "LexicalProjectionConfig.max_spill_runs",
+                message: format!(
+                    "lexical build requires {required} spill runs, exceeding {}",
+                    self.config.max_spill_runs
+                ),
+            }
+            .into_error());
         }
         let path = self.root.join(format!(
             ".search-lexical.{}.{}.tmp",

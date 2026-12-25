@@ -69,6 +69,10 @@ pub enum ProjectionMappingInput<'a> {
         epoch: u64,
         node_id: u64,
     },
+    GraphRelationship {
+        epoch: u64,
+        rel_id: u64,
+    },
     DeleteDocument {
         epoch: u64,
         document_id: &'a str,
@@ -237,6 +241,7 @@ impl ProjectionMappingContext<'_, '_, '_> {
 #[derive(Debug)]
 enum OwnedInput {
     GraphNode(u64, u64),
+    GraphRelationship(u64, u64),
     DeleteDocument(u64, String),
     Key(u64, String, RelationalKey),
     End(u64),
@@ -247,6 +252,10 @@ impl OwnedInput {
             Self::GraphNode(epoch, node_id) => ProjectionMappingInput::GraphNode {
                 epoch: *epoch,
                 node_id: *node_id,
+            },
+            Self::GraphRelationship(epoch, rel_id) => ProjectionMappingInput::GraphRelationship {
+                epoch: *epoch,
+                rel_id: *rel_id,
             },
             Self::DeleteDocument(epoch, document_id) => ProjectionMappingInput::DeleteDocument {
                 epoch: *epoch,
@@ -291,6 +300,9 @@ impl OwnedInput {
         let memory = stage.reserve_session_metadata(bytes)?;
         let owned = match input {
             ProjectionMappingInput::GraphNode { epoch, node_id } => Self::GraphNode(epoch, node_id),
+            ProjectionMappingInput::GraphRelationship { epoch, rel_id } => {
+                Self::GraphRelationship(epoch, rel_id)
+            }
             ProjectionMappingInput::DeleteDocument { epoch, document_id } => {
                 Self::DeleteDocument(epoch, document_id.into())
             }
@@ -314,6 +326,9 @@ fn capture_input(
         let item = match item {
             ProjectionFeedItem::GraphNode { epoch, node_id } => {
                 ProjectionMappingInput::GraphNode { epoch, node_id }
+            }
+            ProjectionFeedItem::GraphRelationship { epoch, rel_id } => {
+                ProjectionMappingInput::GraphRelationship { epoch, rel_id }
             }
             ProjectionFeedItem::DeleteDocument { epoch, document_id } => {
                 ProjectionMappingInput::DeleteDocument { epoch, document_id }

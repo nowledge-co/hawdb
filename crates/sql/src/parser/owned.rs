@@ -237,6 +237,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn query(&self, query: &syntax::PostgresQuerySyntax) -> Result<SqlQueryStatement> {
         if query.locking.as_ref().is_some_and(|lock| lock.nonblocking) {
             return Err(HawDBError::Semantic(
@@ -289,6 +290,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn query_body(
         &self,
         body: &syntax::PostgresQueryBodySyntax,
@@ -531,6 +533,7 @@ impl<'a> Lowerer<'a> {
         Ok((statement, derived))
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn contains_subquery(&self, expression: &syntax::ExpressionSyntax) -> bool {
         use syntax::ExpressionKindSyntax as E;
         match &expression.kind {
@@ -587,6 +590,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn subquery_predicate(
         &self,
         expression: &syntax::ExpressionSyntax,
@@ -655,6 +659,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn pushdown_predicate(&self, predicate: &SqlSubqueryPredicate) -> Option<SqlPredicate> {
         match predicate {
             SqlSubqueryPredicate::Scalar(predicate) => Some(predicate.clone()),
@@ -1144,5 +1149,63 @@ mod peg_baseline {
             "{}: {input}",
             expected["id"]
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deep_sql_subquery_predicate_and_lower_survive_256k_stack() {
+        use super::*;
+        const DEPTH: usize = 500;
+        let span = syntax::Span::new(0, 0);
+        let mut pred = SqlSubqueryPredicate::Scalar(crate::Expr {
+            kind: crate::ExprKind::Value(crate::SqlValue::Literal(hawdb_core::Value::Bool(true))),
+            span: crate::SqlSourceSpan {
+                start: crate::SqlSourceLocation { line: 1, column: 1 },
+                end: crate::SqlSourceLocation { line: 1, column: 1 },
+            },
+        });
+        for _ in 0..DEPTH {
+            pred = SqlSubqueryPredicate::Not(Box::new(pred));
+        }
+
+        let mut syntax_expr = syntax::ExpressionSyntax {
+            kind: syntax::ExpressionKindSyntax::Literal(syntax::LiteralSyntax::Boolean(true)),
+            span,
+        };
+        for _ in 0..DEPTH {
+            syntax_expr = syntax::ExpressionSyntax {
+                kind: syntax::ExpressionKindSyntax::Parenthesized(Box::new(syntax_expr)),
+                span,
+            };
+        }
+
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut seen = 0usize;
+                pred.visit_scalar_expressions(&mut |_| seen += 1);
+                assert_eq!(seen, 1);
+
+                let lowering = Lowerer::new("");
+                let lowered = lowering
+                    .lower(&syntax_expr, super::super::ExpressionPosition::Scalar)
+                    .unwrap();
+                assert!(matches!(lowered.kind, crate::ExprKind::Value(_)));
+
+                let mut cur_pred = Some(pred);
+                while let Some(node) = cur_pred.take() {
+                    if let SqlSubqueryPredicate::Not(inner) = node {
+                        cur_pred = Some(*inner);
+                    }
+                }
+                let mut cur_syntax = Some(syntax_expr);
+                while let Some(node) = cur_syntax.take() {
+                    if let syntax::ExpressionKindSyntax::Parenthesized(inner) = node.kind {
+                        cur_syntax = Some(*inner);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

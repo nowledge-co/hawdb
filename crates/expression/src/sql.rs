@@ -168,6 +168,7 @@ impl Expr {
 
     /// Rewrites children before their parent while retaining source metadata.
     /// Changes made before a visitor error are not rolled back.
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn try_visit_mut<E>(
         &mut self,
         visitor: &mut impl FnMut(&mut Self) -> std::result::Result<(), E>,
@@ -221,6 +222,7 @@ impl Expr {
     }
 
     /// Visits every expression once in source order, including aggregate FILTER.
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit<'a>(&'a self, visitor: &mut impl FnMut(&'a Self)) {
         visitor(self);
         match &self.kind {
@@ -332,5 +334,52 @@ impl std::fmt::Display for SqlValue {
             Self::Parameter(position) => write!(formatter, "${position}"),
             Self::Expression(expression) => write!(formatter, "{:?}", expression.kind),
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod stacksafe_tests {
+    use super::*;
+
+    #[test]
+    fn deep_expr_visit_survives_256k_stack() {
+        const DEPTH: usize = 600;
+        let span = SqlSourceSpan {
+            start: SqlSourceLocation { line: 1, column: 1 },
+            end: SqlSourceLocation { line: 1, column: 1 },
+        };
+        let mut expr = Expr {
+            kind: ExprKind::Value(SqlValue::Literal(Value::Bool(true))),
+            span,
+        };
+        for _ in 0..DEPTH {
+            expr = Expr {
+                kind: ExprKind::Not(Box::new(expr)),
+                span,
+            };
+        }
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut count = 0usize;
+                expr.visit(&mut |_| count += 1);
+                assert_eq!(count, DEPTH + 1);
+                let mut mut_count = 0usize;
+                expr.try_visit_mut(&mut |_| -> std::result::Result<(), ()> {
+                    mut_count += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(mut_count, DEPTH + 1);
+                // Drop iteratively so Drop cannot overflow the 256 KiB stack.
+                let mut current = Some(expr);
+                while let Some(node) = current.take() {
+                    if let ExprKind::Not(inner) = node.kind {
+                        current = Some(*inner);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

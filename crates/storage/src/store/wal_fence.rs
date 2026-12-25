@@ -12,7 +12,9 @@ use crate::file_io::{File, SourceDirectory};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+const MAGIC_PREFIX: &[u8; 7] = b"HAWFENC";
 const MAGIC: &[u8; 8] = b"HAWFENC1";
+const FORMAT_VERSION: u16 = 1;
 const ENCODED_LEN: usize = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +36,28 @@ impl WalRecoveryFence {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let mut bytes = [0; ENCODED_LEN];
-        if file.metadata()?.len() != ENCODED_LEN as u64 {
+        let file_len = file.metadata()?.len();
+        let mut magic = [0; 8];
+        if file_len >= 8 {
+            file.read_exact(&mut magic)?;
+            if let hawdb_core::VersionedMagic::Newer(found) =
+                hawdb_core::parse_versioned_magic(MAGIC_PREFIX, 1, &magic, FORMAT_VERSION)
+            {
+                return Err(HawDBError::UnsupportedStorageFormat(
+                    hawdb_core::StorageFormatError::unsupported_version(
+                        hawdb_core::WAL_FENCE_FORMAT,
+                        found,
+                        FORMAT_VERSION,
+                    ),
+                ));
+            }
+        }
+        if file_len != ENCODED_LEN as u64 {
             return Err(invalid_fence());
         }
-        file.read_exact(&mut bytes)?;
+        let mut bytes = [0; ENCODED_LEN];
+        bytes[..8].copy_from_slice(&magic);
+        file.read_exact(&mut bytes[8..])?;
         if &bytes[..8] != MAGIC || hawdb_integrity::sha256(&bytes[..40]).as_bytes() != &bytes[40..]
         {
             return Err(invalid_fence());
@@ -104,4 +123,30 @@ fn invalid_fence() -> HawDBError {
     HawDBError::StorageIntegrity(
         "invalid or mismatched WAL synchronization fence; retain recovery evidence".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_wal_fence_magic_returns_typed_unsupported_format() {
+        let dir = std::env::temp_dir().join(format!("hawdb-wal-fence-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = dir.join("000001.wal");
+        std::fs::write(fence_path(&wal), b"HAWFENC2").unwrap();
+        let error = WalRecoveryFence::load(&wal, 1, 1).expect_err("v2 fence must refuse");
+        assert_eq!(
+            error,
+            HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::WAL_FENCE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -104,6 +104,16 @@ impl<'reader> ProjectionStagingSession<'reader> {
         mapper: ProjectionBaselineMappingFunction,
         scope: ProjectionSourceScope,
     ) -> std::result::Result<ProjectionCoverageSession<'reader>, ProjectionFeedError> {
+        self.verify_complete_source_in_with_relationships(config, mapper, scope, &[])
+    }
+
+    pub(in crate::api) fn verify_complete_source_in_with_relationships(
+        self,
+        config: ProjectionCoverageConfig,
+        mapper: ProjectionBaselineMappingFunction,
+        scope: ProjectionSourceScope,
+        relationship_types: &[String],
+    ) -> std::result::Result<ProjectionCoverageSession<'reader>, ProjectionFeedError> {
         if self.failed {
             return Err(ProjectionFeedError::Failed);
         }
@@ -121,9 +131,13 @@ impl<'reader> ProjectionStagingSession<'reader> {
             .stage
             .reserve_session_metadata(config.source.metadata_bytes.get())
             .map_err(ProjectionFeedError::Source)?;
-        let source = self
-            .source
-            .into_full_source(config.feed, config.source, self.task, scope)?;
+        let source = self.source.into_full_source_with_relationships(
+            config.feed,
+            config.source,
+            self.task,
+            scope,
+            relationship_types,
+        )?;
         let comparison = self
             .stage
             .compare_complete_delta(config.comparison)

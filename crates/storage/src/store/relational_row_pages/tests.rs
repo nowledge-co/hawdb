@@ -1528,8 +1528,12 @@ fn checkpoint_capture_and_planner_charge_the_memory_reservation() {
         peak > 2_000 * 64,
         "the capture and change set are charged: {peak}"
     );
-    assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+    assert!(
+        tight.live.load(Ordering::SeqCst) > 0,
+        "retained deltas stay charged until consumed or dropped"
+    );
     drop(plan);
+    assert_eq!(tight.live.load(Ordering::SeqCst), 0);
     // The planner charges its change set on its own reservation too.
     let planner_only = BudgetController::new(u64::MAX);
     let changes = (0..2_000)

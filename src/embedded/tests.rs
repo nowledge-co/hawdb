@@ -1851,3 +1851,652 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
+
+fn critical_snapshot_from(healthy: &RuntimeResourceSnapshot) -> RuntimeResourceSnapshot {
+    use crate::qos::RuntimeMemorySnapshot;
+    let critical = RuntimeResourceSnapshot::from_parts(
+        healthy.cpu,
+        RuntimeMemorySnapshot::from_limits(
+            healthy.memory.host_total_bytes,
+            Some(0),
+            None,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        critical.memory.pressure,
+        crate::qos::RuntimeMemoryPressure::Critical
+    );
+    critical
+}
+
+fn is_governor_memory_pressure(
+    result: &std::result::Result<crate::qos::RuntimePermit, crate::qos::RuntimeAdmissionError>,
+) -> bool {
+    matches!(
+        result,
+        Err(error) if error.code == crate::qos::RuntimeAdmissionCode::MemoryPressure
+    )
+}
+
+#[test]
+fn default_embedded_governor_clears_stale_critical_memory_pressure_without_explicit_refresh() {
+    use crate::qos::{RuntimeMemoryPressure, RuntimeWorkRequest};
+    use std::time::{Duration, Instant};
+
+    let root = TestDir::new("embedded-stale-pressure");
+    let engine = HawDBEmbedded::open(root.join("graph")).unwrap();
+    let healthy = engine.runtime_governor().snapshot();
+    assert!(!healthy.resources_pinned);
+    if healthy.resources.memory.pressure == RuntimeMemoryPressure::Critical {
+        eprintln!("skipping: test host itself is under critical memory pressure");
+        return;
+    }
+    assert!(engine
+        .runtime_governor()
+        .update_resources(critical_snapshot_from(&healthy.resources)));
+    let started = Instant::now();
+    let mut attempts = 0;
+    let mut last = engine
+        .runtime_governor()
+        .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    while is_governor_memory_pressure(&last) && started.elapsed() < Duration::from_secs(3) {
+        attempts += 1;
+        std::thread::sleep(Duration::from_millis(250));
+        last = engine
+            .runtime_governor()
+            .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    }
+    let still_refused = is_governor_memory_pressure(&last);
+    if still_refused
+        && RuntimeResourceSnapshot::detect().memory.pressure == RuntimeMemoryPressure::Critical
+    {
+        eprintln!("skipping: test host came under critical memory pressure");
+        return;
+    }
+    assert!(
+        !still_refused,
+        "default HawDBEmbedded governor stayed at memory_pressure after {attempts} retries ({:?}): {last:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn process_memory_policy_embedded_governor_detects_and_refreshes_host_pressure() {
+    use crate::qos::{
+        ProcessMemoryPolicy, ProcessMemoryPolicyConfig, RuntimeMemoryPressure, RuntimeWorkRequest,
+    };
+    use std::time::{Duration, Instant};
+
+    let root = TestDir::new("embedded-policy-stale-pressure");
+    let policy = ProcessMemoryPolicy::from_current_process(ProcessMemoryPolicyConfig::new(
+        std::num::NonZeroU64::new(64 * 1024 * 1024 * 1024).unwrap(),
+    ))
+    .unwrap();
+    let engine = HawDBEmbedded::open_with_process_memory_policy(
+        HawDBEmbeddedOpenOptions::new(root.join("graph")),
+        policy.clone(),
+    )
+    .unwrap();
+    let healthy = engine.runtime_governor().snapshot();
+    assert!(!healthy.resources_pinned);
+    assert!(engine
+        .runtime_governor()
+        .process_memory_policy_snapshot()
+        .is_some());
+    if healthy.resources.memory.pressure == RuntimeMemoryPressure::Critical {
+        eprintln!("skipping: test host itself is under critical memory pressure");
+        return;
+    }
+    assert!(engine
+        .runtime_governor()
+        .update_resources(critical_snapshot_from(&healthy.resources)));
+    let started = Instant::now();
+    let mut last = engine
+        .runtime_governor()
+        .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    while is_governor_memory_pressure(&last) && started.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(250));
+        last = engine
+            .runtime_governor()
+            .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    }
+    let still_refused = is_governor_memory_pressure(&last);
+    if still_refused
+        && RuntimeResourceSnapshot::detect().memory.pressure == RuntimeMemoryPressure::Critical
+    {
+        eprintln!("skipping: test host came under critical memory pressure");
+        return;
+    }
+    assert!(
+        !still_refused,
+        "policy-attached HawDBEmbedded governor stayed at memory_pressure: {last:?}"
+    );
+    assert_ne!(
+        engine
+            .runtime_governor()
+            .snapshot()
+            .resources
+            .memory
+            .pressure,
+        RuntimeMemoryPressure::Critical
+    );
+}
+
+#[test]
+fn pinned_embedded_governor_keeps_explicit_snapshot_across_retries() {
+    use crate::qos::{RuntimeAdmissionCode, RuntimeMemoryPressure, RuntimeWorkRequest};
+
+    let root = TestDir::new("embedded-pinned-pressure");
+    let healthy = RuntimeResourceSnapshot::detect();
+    let critical = critical_snapshot_from(&healthy);
+    let engine = HawDBEmbedded::open_with_options(
+        HawDBEmbeddedOpenOptions::new(root.join("graph")).with_resource_snapshot(critical),
+    )
+    .unwrap();
+    assert!(engine.runtime_governor().snapshot().resources_pinned);
+    for _ in 0..3 {
+        let err = engine
+            .runtime_governor()
+            .try_admit(RuntimeWorkRequest::background_maintenance(1))
+            .expect_err("pinned critical snapshot must remain enforced");
+        assert_eq!(err.code, RuntimeAdmissionCode::MemoryPressure);
+    }
+    assert_eq!(
+        engine
+            .runtime_governor()
+            .snapshot()
+            .resources
+            .memory
+            .pressure,
+        RuntimeMemoryPressure::Critical
+    );
+}
+
+#[test]
+fn embedded_admit_query_fits_oversized_request_to_300m_cgroup_capacity() {
+    use crate::qos::{
+        RuntimeAdmissionCode, RuntimeMemorySnapshot, RuntimeResourceBudget,
+        RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    use std::num::NonZeroUsize;
+
+    const MIB: u64 = 1024 * 1024;
+    let root = TestDir::new("embedded-300m-cgroup");
+    let resources = RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(Some(300 * MIB), Some(200 * MIB), None, None, None),
+    );
+    let mut engine = HawDBEmbedded::open_with_options(
+        HawDBEmbeddedOpenOptions::new(root.join("graph"))
+            .with_config(DatabaseConfig {
+                max_read_result_rows: Some(1024),
+                max_read_result_payload_bytes: Some((64 * MIB) as usize),
+                ..DatabaseConfig::default()
+            })
+            .with_resource_snapshot(resources),
+    )
+    .unwrap();
+    let capacity = engine
+        .runtime_governor()
+        .snapshot()
+        .limits
+        .memory_capacity_bytes;
+    assert_eq!(capacity, 75 * MIB);
+
+    // Default 256 MiB query + 64 MiB result exceeds the 75 MiB capacity, yet
+    // admitted Cypher, SQL, and transaction SQL all fit and succeed when idle.
+    engine
+        .query_request_admitted(crate::QueryRequest::new("CREATE (:Item {id: 1})"))
+        .unwrap();
+    let rows = engine
+        .query_request_admitted(crate::QueryRequest::new("MATCH (n:Item) RETURN n.id AS id"))
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "CREATE TABLE cgroup_items (id BIGINT PRIMARY KEY)",
+        ))
+        .unwrap();
+    engine.begin_transaction().unwrap();
+    engine
+        .transaction_query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "INSERT INTO cgroup_items (id) VALUES (1)",
+        ))
+        .unwrap();
+    engine.commit_transaction().unwrap();
+    let sql_rows = engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new("SELECT id FROM cgroup_items"))
+        .unwrap()
+        .rows;
+    assert_eq!(sql_rows.len(), 1);
+
+    // When capacity is already occupied by a concurrent permit, the shrunk
+    // request is refused retryably rather than non-retryably.
+    let held = engine
+        .runtime_governor()
+        .try_admit(RuntimeWorkRequest::foreground_query(capacity / 2, 0))
+        .unwrap();
+    let err = engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new("SELECT id FROM cgroup_items"))
+        .unwrap_err();
+    match err {
+        EmbeddedQueryError::Admission(refusal) => {
+            assert_eq!(refusal.code, RuntimeAdmissionCode::MemorySaturated);
+            assert!(refusal.retryable, "{refusal:?}");
+        }
+        other => panic!("expected retryable admission refusal, got {other:?}"),
+    }
+    drop(held);
+}
+
+#[test]
+fn read_transaction_and_direct_admitted_read_max_size_nodes() {
+    const MAX_NODE_BYTES: usize = 4 << 20;
+    let mut engine = HawDBEmbedded::open_in_memory();
+    let text = "t".repeat(MAX_NODE_BYTES - 133);
+    let items: Vec<Value> = vec![Value::Int(7); (MAX_NODE_BYTES - 134) / 32];
+    let vector: Vec<f32> = vec![0.5; (MAX_NODE_BYTES - 130) / 4];
+
+    let mut params = BTreeMap::new();
+    params.insert("text".to_string(), Value::String(text));
+    engine
+        .query_with_params_admitted("CREATE (:Text {id: 'x', text: $text})", &params)
+        .unwrap();
+
+    let mut params = BTreeMap::new();
+    params.insert("items".to_string(), Value::List(items));
+    engine
+        .query_with_params_admitted("CREATE (:Items {id: 'x', items: $items})", &params)
+        .unwrap();
+
+    let mut params = BTreeMap::new();
+    params.insert(
+        "v".to_string(),
+        Value::Vector(hawdb_core::Vector::new(&vector).unwrap()),
+    );
+    engine
+        .query_with_params_admitted("CREATE (:Vector {id: 'x', v: $v})", &params)
+        .unwrap();
+
+    for label in ["Text", "Items", "Vector"] {
+        let query = format!("MATCH (n:{label}) RETURN n");
+        let direct = engine
+            .query_with_params_admitted(&query, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(direct.rows.len(), 1, "direct {label}");
+        let mut snapshot = engine.begin_read_transaction_admitted().unwrap();
+        let snap = snapshot
+            .query_with_params_admitted(&query, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(snap.rows.len(), 1, "snapshot {label}");
+    }
+
+    // Nested lists must not multiply child allocations exponentially (2^depth).
+    let leaf = Value::List(vec![Value::Int(1); 8]);
+    let nested = Value::List(vec![Value::List(vec![leaf])]);
+    let flat_bytes = hawdb_core::ids::projected_value_allocation_bytes(&Value::Int(1));
+    assert_eq!(
+        hawdb_core::ids::projected_value_allocation_bytes(&nested),
+        std::mem::size_of::<Value>() * 3 + 32 * 3 + flat_bytes * 8
+    );
+    // Above the decoder's 1,024-slot initial cap, only non-recursive Vec growth
+    // slack for the current level is added (160 B for 131,067 elements).
+    let count = (MAX_NODE_BYTES - 134) / 32;
+    assert_eq!(
+        hawdb_core::ids::list_container_allocation_bytes(count),
+        32 + (count.next_power_of_two() - count) * std::mem::size_of::<Value>()
+    );
+}
+
+#[test]
+fn transaction_admitted_mutations_with_and_without_return_succeed() {
+    let mut engine = HawDBEmbedded::open_in_memory();
+    engine.begin_transaction().unwrap();
+
+    // Plain CREATE without RETURN.
+    engine
+        .transaction_query_with_params_admitted("CREATE (:Doc {id: 'a', v: 1})", &BTreeMap::new())
+        .unwrap();
+
+    // CREATE with RETURN.
+    let created = engine
+        .transaction_query_with_params_admitted(
+            "CREATE (d:Doc {id: 'b', v: 2}) RETURN d.id AS id",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(created.rows.len(), 1);
+    assert_eq!(created.rows[0].get("id"), Some(&Value::String("b".into())));
+
+    // MATCH ... SET without RETURN (MatchSetExec runs internal read sub-plan;
+    // previously failed with `runtime-admitted query result reservation must be non-zero`).
+    engine
+        .transaction_query_with_params_admitted(
+            "MATCH (d:Doc {id: 'a'}) SET d.v = 10, d.flag = true",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+    // MATCH ... SET with RETURN.
+    let updated = engine
+        .transaction_query_with_params_admitted(
+            "MATCH (d:Doc {id: 'a'}) SET d.v = 11 RETURN d.v AS v",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(updated.rows.len(), 1);
+    assert_eq!(updated.rows[0].get("v"), Some(&Value::Int(11)));
+
+    // DELETE without RETURN.
+    engine
+        .transaction_query_with_params_admitted(
+            "MATCH (d:Doc {id: 'a'}) DELETE d",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+    // Read-after-write inside the same transaction sees only 'b'.
+    let remaining = engine
+        .transaction_query_with_params_admitted(
+            "MATCH (d:Doc) RETURN d.id AS id ORDER BY id",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(remaining.rows.len(), 1);
+    assert_eq!(
+        remaining.rows[0].get("id"),
+        Some(&Value::String("b".into()))
+    );
+    engine.commit_transaction().unwrap();
+
+    // Autocommit MATCH ... SET also succeeds under admitted execution.
+    engine
+        .query_with_params_admitted("MATCH (d:Doc {id: 'b'}) SET d.v = 22", &BTreeMap::new())
+        .unwrap();
+    let after = engine
+        .query_with_params_admitted("MATCH (d:Doc {id: 'b'}) RETURN d.v AS v", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(after.rows[0].get("v"), Some(&Value::Int(22)));
+}
+
+#[test]
+fn admitted_checkpoint_succeeds_on_exact_floor_governor() {
+    let root = TestDir::new("embedded-checkpoint-exact-floor");
+    let planning_bytes = crate::api::runtime_planning_request(
+        "CHECKPOINT".len(),
+        hawdb_qos::RuntimeWorkPriority::Foreground,
+    )
+    .memory_bytes;
+    let mut engine = HawDBEmbedded::open_with_options(HawDBEmbeddedOpenOptions {
+        path: root.join("graph"),
+        durability: DurabilityPolicy::default(),
+        deployment_profile: EmbeddedDeploymentProfile::SharedHost,
+        storage_device: None,
+        storage_io: None,
+        resource_snapshot: None,
+        // `try_admit_prepared` holds the ~1 MiB planning permit alongside the
+        // CHECKPOINT permit; verify CHECKPOINT reserves zero result bytes on
+        // top of its exact 64 MiB floor.
+        runtime_governor_config: Some(RuntimeGovernorConfig {
+            memory_budget_bytes: Some(
+                crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + planning_bytes,
+            ),
+            result_budget_bytes: 64 * 1024 * 1024,
+            ..RuntimeGovernorConfig::shared_host()
+        }),
+        config: DatabaseConfig::default(),
+    })
+    .unwrap();
+    let prepared = engine
+        .database()
+        .prepare_runtime_request(crate::QueryRequest::new("CHECKPOINT"))
+        .unwrap();
+    let request = prepared.admission().runtime_work_request_for_snapshot(
+        engine.admitted_result_budget_bytes(),
+        engine.runtime_governor().snapshot(),
+    );
+    assert_eq!(
+        request.memory_bytes,
+        crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    );
+    assert_eq!(request.result_bytes, 0);
+
+    engine
+        .query_with_params_admitted("CREATE (:Cp {id: 1})", &BTreeMap::new())
+        .unwrap();
+    engine.query_admitted("CHECKPOINT").unwrap();
+    assert_eq!(
+        engine.runtime_governor().snapshot().admitted_memory_bytes,
+        0
+    );
+}
+
+#[test]
+fn admitted_large_mutation_keeps_full_query_memory_above_16_mib() {
+    let config = DatabaseConfig {
+        max_wal_record_bytes: Some(4 * 1024 * 1024),
+        mutation_limits: hawdb_storage::mutation::MutationLimits {
+            max_affected_rows: NonZeroUsize::new(1_000).unwrap(),
+            max_operations: NonZeroUsize::new(1_000).unwrap(),
+            max_result_rows: NonZeroUsize::new(1_000).unwrap(),
+            max_result_payload_bytes: NonZeroUsize::new(24 * 1024 * 1024).unwrap(),
+        },
+        ..DatabaseConfig::default()
+    };
+    let expected_memory = crate::executor::estimated_mutation_memory_bytes(
+        config.mutation_limits,
+        config.max_wal_record_bytes,
+    );
+    let result_budget = 64 * 1024 * 1024;
+    let governor_config = RuntimeGovernorConfig {
+        memory_budget_bytes: Some(256 * 1024 * 1024),
+        result_budget_bytes: result_budget,
+        ..RuntimeGovernorConfig::shared_host()
+    };
+    let mut engine =
+        HawDBEmbedded::open_in_memory_with_runtime_governor_config(config, Some(governor_config));
+
+    let prepared = engine
+        .database()
+        .prepare_runtime_request(crate::QueryRequest::new("MATCH (d:Big) SET d.p = 'done'"))
+        .unwrap();
+    let request = prepared.admission().runtime_work_request_for_snapshot(
+        engine.admitted_result_budget_bytes(),
+        engine.runtime_governor().snapshot(),
+    );
+    assert_eq!(request.memory_bytes, expected_memory);
+    assert_eq!(request.result_bytes, result_budget);
+    // R4 halved ~32 MiB to ~16 MiB; verify the full estimate stays intact.
+    assert!(request.memory_bytes > 32 * 1024 * 1024);
+
+    let payload = "x".repeat(1024 * 1024);
+    for i in 0..18 {
+        let mut params = BTreeMap::new();
+        params.insert("id".into(), Value::Int(i));
+        params.insert("p".into(), Value::String(payload.clone()));
+        engine
+            .query_with_params_admitted("CREATE (:Big {id: $id, p: $p})", &params)
+            .unwrap();
+    }
+
+    engine.begin_transaction().unwrap();
+    // Holding 18 separate 1 MiB rows in `resolve_match_set` exceeds the halved
+    // ~16 MiB `query_memory_bytes` cap from R4 while each update writes only a
+    // tiny `'done'` string (well under the 4 MiB WAL record limit).
+    engine
+        .transaction_query_with_params_admitted("MATCH (d:Big) SET d.p = 'done'", &BTreeMap::new())
+        .unwrap();
+    engine.commit_transaction().unwrap();
+
+    let rows = engine
+        .query_with_params_admitted(
+            "MATCH (d:Big) WHERE d.p = 'done' RETURN count(d) AS count",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(rows.rows[0].get("count"), Some(&Value::Int(18)));
+    assert_eq!(
+        engine.runtime_governor().snapshot().admitted_memory_bytes,
+        0
+    );
+}
+
+#[test]
+fn admitted_read_transaction_materializes_over_16_mib() {
+    let result_budget = 64 * 1024 * 1024;
+    let governor_config = RuntimeGovernorConfig {
+        memory_budget_bytes: Some(256 * 1024 * 1024),
+        result_budget_bytes: result_budget,
+        ..RuntimeGovernorConfig::shared_host()
+    };
+    let mut engine = HawDBEmbedded::open_in_memory_with_runtime_governor_config(
+        DatabaseConfig::default(),
+        Some(governor_config),
+    );
+
+    let payload = "y".repeat(1024 * 1024);
+    for i in 0..21 {
+        let mut params = BTreeMap::new();
+        params.insert("id".into(), Value::Int(i));
+        params.insert("p".into(), Value::String(payload.clone()));
+        engine
+            .query_with_params_admitted("CREATE (:Chunk {id: $id, p: $p})", &params)
+            .unwrap();
+    }
+
+    let read_cypher = "MATCH (c:Chunk) RETURN c.id AS id, c.p AS p";
+    let raw_request = engine
+        .database()
+        .prepare_runtime_request(crate::QueryRequest::new(read_cypher))
+        .unwrap()
+        .admission()
+        .runtime_work_request_for_snapshot(
+            engine.admitted_result_budget_bytes(),
+            engine.runtime_governor().snapshot(),
+        );
+    assert!(raw_request.memory_bytes < 21 * 1024 * 1024);
+
+    // `EmbeddedReadTransaction` lifts lightweight read estimates up to
+    // `result_budget_bytes` so >16 MiB `result_materialization` fits inside
+    // `QueryMemoryLedger` without widening `enforced_query_memory_budget`.
+    let mut snapshot = engine.begin_read_transaction_admitted().unwrap();
+    let snap_rows = snapshot
+        .query_with_params_admitted(read_cypher, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(snap_rows.rows.len(), 21);
+    drop(snapshot);
+
+    // Symmetrically verify read-only statements inside `tx.execute`.
+    engine.begin_transaction().unwrap();
+    let tx_rows = engine
+        .transaction_query_with_params_admitted(read_cypher, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(tx_rows.rows.len(), 21);
+    engine.commit_transaction().unwrap();
+
+    assert_eq!(
+        engine.runtime_governor().snapshot().admitted_memory_bytes,
+        0
+    );
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn read_transaction_elastic_v2_routes_cypher_reads_and_respects_disable() {
+    use crate::experimental::ElasticV2Config;
+    use std::num::NonZeroU64;
+
+    let nz = |bytes| NonZeroU64::new(bytes).unwrap();
+    let dir = unique_test_dir("read-tx-elastic-v2");
+    let options =
+        HawDBEmbeddedOpenOptions::new(&dir).with_runtime_governor_config(RuntimeGovernorConfig {
+            memory_budget_bytes: Some(256 << 20),
+            ..RuntimeGovernorConfig::shared_host()
+        });
+    let elastic = ElasticV2Config::new(nz(16 << 20), nz(64 << 10), nz(8 << 20)).unwrap();
+    let mut engine = HawDBEmbedded::open_with_elastic_v2(options, elastic).unwrap();
+    let pool = engine.elastic_v2_pool().expect("V2 pool is active");
+
+    engine
+        .query_admitted("CREATE (:Item {id: 1, name: 'alpha'}), (:Item {id: 2, name: 'beta'})")
+        .unwrap();
+    engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
+        ))
+        .unwrap();
+    engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "INSERT INTO items (id, label) VALUES (1, 'one'), (2, 'two')",
+        ))
+        .unwrap();
+
+    // Open a pinned read transaction while V2 is active.
+    let mut snapshot = engine.begin_read_transaction_admitted().unwrap();
+    let before_grants = pool.snapshot().grant_changes;
+    let output = snapshot
+        .query_with_params_admitted(
+            "MATCH (n:Item) RETURN n.id AS id, n.name AS name ORDER BY id ASC",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(output.rows.len(), 2);
+    assert_eq!(
+        output.rows[0].get("name"),
+        Some(&Value::String("alpha".into()))
+    );
+    assert!(
+        pool.snapshot().grant_changes > before_grants,
+        "EmbeddedReadTransaction Cypher read must route through the V2 elastic pool"
+    );
+
+    // Unsupported mutation statements inside a read transaction keep fixed
+    // admission and fail closed without leaking elastic grants.
+    let before_mutation = pool.snapshot().grant_changes;
+    assert!(snapshot
+        .query_with_params_admitted("CREATE (:Bad {id: 3})", &BTreeMap::new())
+        .is_err());
+    assert_eq!(pool.snapshot().grant_changes, before_mutation);
+
+    // SQL reads inside EmbeddedReadTransaction remain on fixed admission
+    // (matching HawDBEmbedded::query_sql_request_admitted).
+    let before_sql = pool.snapshot().grant_changes;
+    let sql_out = snapshot
+        .query_sql_with_params_admitted("SELECT id, label FROM items ORDER BY id ASC", &[])
+        .unwrap();
+    assert_eq!(sql_out.rows.len(), 2);
+    assert_eq!(pool.snapshot().grant_changes, before_sql);
+    drop(snapshot);
+
+    // Verify snapshot isolation across an intervening write while V2 is active.
+    let mut pinned = engine.begin_read_transaction_admitted().unwrap();
+    engine
+        .query_admitted("CREATE (:Item {id: 3, name: 'gamma'})")
+        .unwrap();
+    let pinned_out = pinned
+        .query_with_params_admitted("MATCH (n:Item) RETURN count(n) AS total", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(pinned_out.rows[0].get("total"), Some(&Value::Int(2)));
+    drop(pinned);
+
+    // Disabling elastic_v2 rolls subsequent read-transaction Cypher reads back
+    // to fixed admission while observing the committed third row.
+    let retired_pool = engine.disable_elastic_v2().expect("rollback returns pool");
+    let grants_after_disable = retired_pool.snapshot().grant_changes;
+    let mut fixed_snapshot = engine.begin_read_transaction_admitted().unwrap();
+    let fixed_out = fixed_snapshot
+        .query_with_params_admitted("MATCH (n:Item) RETURN count(n) AS total", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(fixed_out.rows[0].get("total"), Some(&Value::Int(3)));
+    assert_eq!(retired_pool.snapshot().grant_changes, grants_after_disable);
+    drop(fixed_snapshot);
+
+    let governor = engine.runtime_governor().clone();
+    drop((output, sql_out, pinned_out, fixed_out, engine));
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(retired_pool.snapshot().granted_bytes, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

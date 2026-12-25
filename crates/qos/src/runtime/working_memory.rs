@@ -123,6 +123,32 @@ impl GovernorMemoryController {
         }
     }
 
+    /// Tracks cumulative working-memory charges against a caller permit's
+    /// existing governor reservation (#2078) without admitting again or
+    /// double-charging `admitted_memory_bytes`.
+    pub(super) fn new_for_caller_permit(
+        governor: Arc<RuntimeGovernorInner>,
+        ceiling_bytes: u64,
+    ) -> Self {
+        Self {
+            governor,
+            ceiling: AtomicU64::new(ceiling_bytes),
+            incremental: false,
+            priority: RuntimeWorkPriority::Foreground,
+            closed: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new(WorkingMemoryState {
+                active: true,
+                charged_bytes: 0,
+                peak_charged_bytes: 0,
+                floor: None,
+                floor_used: 0,
+                floor_released: false,
+                execution_live: false,
+                reservation: None,
+            }),
+        }
+    }
+
     pub(super) fn enable_incremental(&mut self, ceiling: u64) {
         *self.ceiling.get_mut() = ceiling;
         self.incremental = true;
@@ -218,15 +244,14 @@ impl GovernorMemoryController {
 }
 
 impl RuntimeMemoryController for GovernorMemoryBinding {
-    /// `None` once the owner closed, and under `Critical` pressure for the
-    /// charges it refuses: every reserved-mode charge and Background
-    /// incremental charges beyond the floor. Two atomic loads.
+    /// `None` once the owner closed, and under `Critical` pressure for
+    /// Background charges. Two atomic loads.
     fn pooled_admission(&self) -> Option<u64> {
         if self.0.closed.load(Ordering::Acquire) {
             return None;
         }
         let (critical, epoch) = self.0.governor.memory_admission();
-        let shed = !self.0.incremental || self.0.priority == RuntimeWorkPriority::Background;
+        let shed = self.0.priority == RuntimeWorkPriority::Background;
         (!(critical && shed)).then_some(epoch)
     }
 
@@ -289,8 +314,9 @@ impl RuntimeMemoryController for GovernorMemoryBinding {
         if self.0.incremental {
             return self.0.reserve_incremental(bytes, ceiling);
         }
-        if mutex_lock(&self.0.governor.state).resources.memory.pressure
-            == RuntimeMemoryPressure::Critical
+        if self.0.priority == RuntimeWorkPriority::Background
+            && mutex_lock(&self.0.governor.state).resources.memory.pressure
+                == RuntimeMemoryPressure::Critical
         {
             self.0.governor.note_memory_refusal();
             return Err(RuntimeMemoryError::Pressure);

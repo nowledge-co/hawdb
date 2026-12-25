@@ -1285,10 +1285,15 @@ fn issue_2379_compaction_must_not_cause_reader_unavailable_window_during_concurr
     let mut compacted = 0usize;
     let mut conflicts = 0usize;
     for _ in 0..6 {
+        // Wait for the writer thread's brief post-write epoch-advance
+        // Background permit instead of panicking on a transient
+        // `background_task_saturated` try_admit collision (#2646).
+        let task = RuntimeTaskContext::with_timeout(Duration::from_secs(10))
+            .with_admission_wait(Duration::from_secs(10));
         match handle.compact_search_projection_segments_with_context(
             pairwise(),
             Default::default(),
-            RuntimeTaskContext::with_timeout(Duration::from_secs(10)),
+            task,
         ) {
             Ok(report) => {
                 if report.stop_reason() == SearchOutOfCoreSegmentCompactionStopReason::Completed {

@@ -376,6 +376,7 @@ fn default_policy_refreshes_a_large_durable_resident_store() {
 
     let scheduler = db.local_qos_scheduler();
     assert_eq!(scheduler.policy(), &hawdb_qos::LocalQosPolicy::default());
+    let refresh_started = std::time::Instant::now();
     let refreshed = db
         .refresh_scheduled_background_optimizer_statistics(
             &refresh_options(spill_root),
@@ -383,6 +384,7 @@ fn default_policy_refreshes_a_large_durable_resident_store() {
         )
         .unwrap()
         .unwrap();
+    let refresh_elapsed = refresh_started.elapsed();
     assert_eq!(refreshed.node_records_read, 50_000);
     assert_eq!(scheduler.state().running_background_operations, 0);
     let after = report(&db);
@@ -392,8 +394,13 @@ fn default_policy_refreshes_a_large_durable_resident_store() {
     assert_eq!(after.dirty_mutation_operations, 0);
     assert_eq!(after.background_refresh_refused, 0);
     assert_eq!(after.background_refresh_skipped, 0);
+    assert_eq!(after.background_refresh_discarded, 0);
     let hold = after.last_refresh_write_guard_hold.unwrap();
     assert!(hold > std::time::Duration::ZERO);
+    assert!(
+        hold < refresh_elapsed,
+        "swap write guard hold {hold:?} should be shorter than full 50k refresh {refresh_elapsed:?}"
+    );
     assert!(after.max_refresh_write_guard_hold >= hold);
     assert_eq!(
         distinct_count(&db.statistics().unwrap(), "id"),
@@ -454,6 +461,225 @@ fn default_policy_refreshes_an_out_of_core_store_above_the_per_task_cap() {
         .is_none());
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn snapshot_statistics_refresh_rejects_stale_epoch_and_keeps_live_stats_intact() {
+    for out_of_core in [false, true] {
+        let path = unique_test_dir(&format!("statistics_refresh_snapshot_ooc_{out_of_core}"));
+        let spill_root = path.join("statistics-spill");
+        let config = if out_of_core {
+            DatabaseConfig {
+                storage_residency_mode: crate::StorageResidencyMode::OutOfCore,
+                segment_cache_capacity_bytes: 1024 * 1024,
+                ..DatabaseConfig::default()
+            }
+        } else {
+            DatabaseConfig::default()
+        };
+        let mut db = Database::open_with_config(&path, config).unwrap();
+        create_nodes(&mut db, "S", 0, 1_500);
+        if out_of_core {
+            db.checkpoint().unwrap();
+            assert!(db.storage_residency_report().unwrap().out_of_core);
+        }
+        let options = refresh_options(spill_root.clone());
+        let pins = std::sync::Arc::clone(&db.runtime.get().unwrap().reader_pins);
+
+        // 1. Bounded post-snapshot dirty delta: pin the read view, compute
+        //    off-lock while a concurrent read and a small write execute, then
+        //    verify the swap installs with remaining dirty ops preserved and
+        //    honest snapshot epoch.
+        let (snapshot_store, snapshot_dirty, catalog, pin) = {
+            let runtime = db.runtime.get().unwrap();
+            let (_view, pin) = Database::pin_runtime_read_view(&runtime);
+            (
+                runtime.store.snapshot(),
+                runtime.store.advanced_statistics_dirty_snapshot(),
+                runtime.catalog.clone(),
+                pin,
+            )
+        };
+        assert_eq!(pins.lock().unwrap().active_views.len(), 1);
+        let (bounded_stats, bounded_report) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                snapshot_store
+                    .compute_optimizer_statistics_external(&catalog, &options)
+                    .unwrap()
+            });
+            let rows = db.query("MATCH (s:S) RETURN count(s) AS c").unwrap();
+            assert_eq!(rows.rows[0].get("c"), Some(&Value::Int(1_500)));
+            db.query("CREATE (:S {id: 99999, v: 99999})").unwrap();
+            worker.join().unwrap()
+        });
+        drop(snapshot_store);
+        drop(pin);
+        assert_eq!(pins.lock().unwrap().active_views.len(), 0);
+        assert!(bounded_report.node_records_read >= 1_500);
+        let live_epoch_after_small_write = db.runtime.get().unwrap().store.commit_epoch();
+        assert!(live_epoch_after_small_write > bounded_report.source_commit_epoch);
+        let outcome = db
+            .runtime
+            .get_mut()
+            .unwrap()
+            .store
+            .install_refreshed_statistics(
+                bounded_stats.clone(),
+                bounded_report.source_commit_epoch,
+                snapshot_dirty,
+            );
+        assert!(matches!(
+            outcome,
+            hawdb_storage::store::StatisticsInstallOutcome::Installed { .. }
+        ));
+        assert_eq!(
+            db.statistics().unwrap().computed_at_commit_epoch,
+            bounded_report.source_commit_epoch
+        );
+        assert_eq!(report(&db).dirty_mutation_operations, 1);
+        assert_eq!(report(&db).background_refresh_discarded, 0);
+
+        // 2. Over-bound post-snapshot dirty delta: exceeds threshold, so the
+        //    refresh is cleanly discarded (Ok(None) on background entry) and
+        //    background_refresh_discarded increments without clobbering live
+        //    statistics or dirty counters.
+        let (stale_snapshot, stale_dirty, stale_catalog, stale_pin) = {
+            let runtime = db.runtime.get().unwrap();
+            let (_view, pin) = Database::pin_runtime_read_view(&runtime);
+            (
+                runtime.store.snapshot(),
+                runtime.store.advanced_statistics_dirty_snapshot(),
+                runtime.catalog.clone(),
+                pin,
+            )
+        };
+        let (stale_stats, stale_report) = stale_snapshot
+            .compute_optimizer_statistics_external(&stale_catalog, &options)
+            .unwrap();
+        drop(stale_snapshot);
+        drop(stale_pin);
+        let threshold = report(&db).refresh_dirty_operation_threshold as i64;
+        create_nodes(&mut db, "S", 100_000, 100_000 + threshold + 1);
+        let before_discard_stats = db.statistics().unwrap();
+        let before_discard_report = report(&db);
+        let outcome = db
+            .runtime
+            .get_mut()
+            .unwrap()
+            .store
+            .install_refreshed_statistics(
+                stale_stats,
+                stale_report.source_commit_epoch,
+                stale_dirty,
+            );
+        assert!(matches!(
+            outcome,
+            hawdb_storage::store::StatisticsInstallOutcome::Discarded
+        ));
+        assert_eq!(report(&db).background_refresh_discarded, 1);
+        assert_eq!(
+            db.statistics().unwrap().computed_at_commit_epoch,
+            before_discard_stats.computed_at_commit_epoch
+        );
+        assert_eq!(
+            report(&db).dirty_mutation_operations,
+            before_discard_report.dirty_mutation_operations
+        );
+
+        // 3. Matching-epoch swap clears lag and dirty state; in resident mode
+        //    verify exact equality with synchronous refresh at the same epoch.
+        let live_epoch = db.runtime.get().unwrap().store.commit_epoch();
+        let (fresh_snapshot, fresh_dirty, fresh_catalog, fresh_pin) = {
+            let runtime = db.runtime.get().unwrap();
+            let (_view, pin) = Database::pin_runtime_read_view(&runtime);
+            (
+                runtime.store.snapshot(),
+                runtime.store.advanced_statistics_dirty_snapshot(),
+                runtime.catalog.clone(),
+                pin,
+            )
+        };
+        let (fresh_stats, fresh_report) = fresh_snapshot
+            .compute_optimizer_statistics_external(&fresh_catalog, &options)
+            .unwrap();
+        drop(fresh_snapshot);
+        drop(fresh_pin);
+        assert_eq!(fresh_report.source_commit_epoch, live_epoch);
+        let outcome = db
+            .runtime
+            .get_mut()
+            .unwrap()
+            .store
+            .install_refreshed_statistics(
+                fresh_stats.clone(),
+                fresh_report.source_commit_epoch,
+                fresh_dirty,
+            );
+        assert!(matches!(
+            outcome,
+            hawdb_storage::store::StatisticsInstallOutcome::Installed { .. }
+        ));
+        let installed_stats = db.statistics().unwrap();
+        assert_eq!(installed_stats.computed_at_commit_epoch, live_epoch);
+        assert_eq!(report(&db).commit_lag, 0);
+        assert_eq!(report(&db).dirty_mutation_operations, 0);
+        if !out_of_core {
+            db.refresh_optimizer_statistics_now().unwrap();
+            let sync_stats = db.statistics().unwrap();
+            assert_eq!(installed_stats.node_count, sync_stats.node_count);
+            assert_eq!(
+                installed_stats.relationship_count,
+                sync_stats.relationship_count
+            );
+            assert_eq!(installed_stats.label_counts, sync_stats.label_counts);
+            assert_eq!(installed_stats.rel_type_counts, sync_stats.rel_type_counts);
+            assert_eq!(
+                installed_stats.property_distinct_counts,
+                sync_stats.property_distinct_counts
+            );
+            assert_eq!(
+                installed_stats.rel_property_distinct_counts,
+                sync_stats.rel_property_distinct_counts
+            );
+            assert_eq!(installed_stats.path_counts, sync_stats.path_counts);
+            assert_eq!(
+                installed_stats.bounded_path_counts,
+                sync_stats.bounded_path_counts
+            );
+            assert_eq!(installed_stats.index_samples, sync_stats.index_samples);
+        }
+
+        // 4. Newer complete statistics publication cannot be overwritten.
+        let mut newer_stats = fresh_stats.clone();
+        newer_stats.computed_at_commit_epoch = live_epoch + 10;
+        newer_stats.advanced_statistics_complete = true;
+        {
+            let mut runtime = db.runtime.get_mut().unwrap();
+            runtime
+                .store
+                .restore_checkpoint_statistics(newer_stats, Default::default());
+            let outcome = runtime.store.install_refreshed_statistics(
+                fresh_stats,
+                live_epoch,
+                Default::default(),
+            );
+            assert!(matches!(
+                outcome,
+                hawdb_storage::store::StatisticsInstallOutcome::Discarded
+            ));
+            assert_eq!(
+                runtime
+                    .store
+                    .checkpoint_statistics_snapshot()
+                    .computed_at_commit_epoch,
+                live_epoch + 10
+            );
+        }
+        assert_eq!(report(&db).background_refresh_discarded, 2);
+
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
 
 #[test]

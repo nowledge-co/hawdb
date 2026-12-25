@@ -123,6 +123,7 @@ impl<'a> CheckpointBlock<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointBlockError {
     UnsupportedVersion { found: u16, supported: u16 },
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     UnsupportedKind(u8),
     Corrupt(&'static str),
     TooLarge { bytes: u64, max: u64 },
@@ -135,6 +136,7 @@ impl Display for CheckpointBlockError {
                 formatter,
                 "checkpoint block format version {found} is unsupported; supported version is {supported}"
             ),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::UnsupportedKind(kind) => {
                 write!(formatter, "checkpoint block kind {kind} is unsupported")
             }
@@ -147,7 +149,14 @@ impl Display for CheckpointBlockError {
     }
 }
 
-impl std::error::Error for CheckpointBlockError {}
+impl std::error::Error for CheckpointBlockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 pub fn encode(spec: CheckpointBlockSpec<'_>) -> Result<Vec<u8>, CheckpointBlockError> {
     if spec.bucket_start > spec.bucket_end {
@@ -220,6 +229,17 @@ pub fn encode(spec: CheckpointBlockSpec<'_>) -> Result<Vec<u8>, CheckpointBlockE
 }
 
 pub fn decode(encoded: &[u8]) -> Result<CheckpointBlock<'_>, CheckpointBlockError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(b"SKNBLK", 2, encoded, 1)
+    {
+        return Err(CheckpointBlockError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::CHECKPOINT_BLOCK_FORMAT,
+                found,
+                1,
+            ),
+        ));
+    }
     if encoded.len() < BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES {
         return Err(CheckpointBlockError::Corrupt(
             "checkpoint block is shorter than its header and digest",
@@ -524,5 +544,19 @@ mod tests {
         ));
         assert!(decode(&encoded[..encoded.len() - 1]).is_err());
         assert!(decode(&[encoded.as_slice(), b"x"].concat()).is_err());
+    }
+
+    #[test]
+    fn newer_checkpoint_block_magic_returns_typed_unsupported_format() {
+        assert!(matches!(
+            decode(b"SKNBLK02"),
+            Err(CheckpointBlockError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CHECKPOINT_BLOCK_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        ));
     }
 }

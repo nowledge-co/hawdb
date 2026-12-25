@@ -65,10 +65,20 @@ impl<'a> DescriptorEncoding<'a> {
             .checked_add(encoding.footer_len)
             .ok_or_else(size_overflow)?;
         if encoding.bytes as u64 > max_bytes {
-            return Err(HawDBError::Storage(format!(
-                "search generation descriptor requires {} bytes, exceeding {max_bytes}",
-                encoding.bytes,
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation descriptor",
+                requested: encoding.bytes as u64,
+                used: 0,
+                budget: max_bytes,
+                budget_option: "max_descriptor_bytes",
+                message: format!(
+                    "search generation descriptor requires {} bytes, exceeding {max_bytes}",
+                    encoding.bytes,
+                ),
+            }
+            .into_error());
         }
         Ok(encoding)
     }

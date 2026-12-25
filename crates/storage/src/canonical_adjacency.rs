@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::background::{CheckpointWorkContext, CheckpointWorkError};
+use crate::background::{CheckpointMemoryCharge, CheckpointWorkContext, CheckpointWorkError};
 use crate::canonical::CanonicalScanControl;
 use crate::file_io::{self as fs, File};
 use crate::graph_descriptor_tree::demand::{
@@ -866,6 +866,10 @@ impl CanonicalAdjacencyWriter {
         }
         let mut runs = SpillRuns::new(path, generation, self.config, work.clone());
         let mut chunk = Vec::new();
+        let mut chunk_memory = CheckpointMemoryCharge::new(
+            &work,
+            usize::try_from(self.config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+        );
         let mut chunk_bytes = 0u64;
         let mut relationship_count = 0u64;
         let mut peak_resident_bytes = 0u64;
@@ -911,6 +915,13 @@ impl CanonicalAdjacencyWriter {
                     runs.spill(&mut chunk)?;
                     chunk_bytes = 0;
                 }
+                let next_len = chunk.len().saturating_add(1);
+                let next_cap = if next_len <= chunk.capacity() {
+                    chunk.capacity()
+                } else {
+                    next_len.max(chunk.capacity().saturating_mul(2))
+                };
+                chunk_memory.charge_to(next_cap.saturating_mul(std::mem::size_of::<EntryKey>()))?;
                 chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
                 peak_resident_bytes = peak_resident_bytes.max(chunk_bytes);
                 chunk.push(entry);
@@ -925,6 +936,8 @@ impl CanonicalAdjacencyWriter {
         if !chunk.is_empty() {
             runs.spill(&mut chunk)?;
         }
+        drop(chunk);
+        drop(chunk_memory);
         runs.compact()?;
 
         let tmp_path = path.with_extension("hawdb.tmp");
@@ -991,6 +1004,16 @@ impl CanonicalAdjacencyWriter {
             .transpose()?;
         let mut artifact =
             ArtifactBuilder::new(file, generation, self.config, descriptor_tree, work.clone())?;
+        let mut merge_memory = CheckpointMemoryCharge::new(
+            work,
+            usize::try_from(self.config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+        );
+        let merge_bytes = runs.paths.len().saturating_mul(
+            8 * 1024
+                + std::mem::size_of::<Option<EntryKey>>()
+                + std::mem::size_of::<Reverse<(EntryKey, usize)>>(),
+        );
+        merge_memory.charge_to(merge_bytes)?;
         let mut readers = runs
             .paths
             .iter()
@@ -1479,6 +1502,7 @@ struct ArtifactBuilder {
     artifact_len: u64,
     resident_blocks: Option<Vec<CanonicalAdjacencyBlockDescriptor>>,
     group: Option<PendingGroup>,
+    group_memory: CheckpointMemoryCharge,
     sparse_block: PendingCsrBlock,
     next_block_id: u64,
     entry_count: u64,
@@ -1521,6 +1545,10 @@ impl ArtifactBuilder {
             artifact_len: ARTIFACT_MAGIC.len() as u64 + 8,
             resident_blocks: collect_resident_manifest.then(Vec::new),
             group: None,
+            group_memory: CheckpointMemoryCharge::new(
+                &work,
+                usize::try_from(config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+            ),
             sparse_block: PendingCsrBlock::default(),
             next_block_id: BLOCK_ID_BASE,
             entry_count: 0,
@@ -1564,6 +1592,14 @@ impl ArtifactBuilder {
                 group.buffer_bytes = 0;
                 self.push_dense_pair(&mut group, pair)?;
             } else {
+                let next_len = group.buffer.len().saturating_add(1);
+                let next_cap = if next_len <= group.buffer.capacity() {
+                    group.buffer.capacity()
+                } else {
+                    next_len.max(group.buffer.capacity().saturating_mul(2))
+                };
+                self.group_memory
+                    .charge_to(next_cap.saturating_mul(std::mem::size_of::<(u64, u64)>()))?;
                 group.buffer_bytes = group.buffer_bytes.saturating_add(pair_resident);
                 group.buffer.push(pair);
                 if group.buffer.len() >= threshold {
@@ -1610,6 +1646,14 @@ impl ArtifactBuilder {
         let (prev_neighbor, prev_rel_id) = group.dense_entries.last().copied().unwrap_or((0, 0));
         let entry_encoded_bytes = varint_u64_len(pair.0.saturating_sub(prev_neighbor))
             + varint_u64_len(zigzag_encode_i64(pair.1.wrapping_sub(prev_rel_id) as i64));
+        let next_len = group.dense_entries.len().saturating_add(1);
+        let next_cap = if next_len <= group.dense_entries.capacity() {
+            group.dense_entries.capacity()
+        } else {
+            next_len.max(group.dense_entries.capacity().saturating_mul(2))
+        };
+        self.group_memory
+            .charge_to(next_cap.saturating_mul(std::mem::size_of::<(u64, u64)>()))?;
         group.dense_entries_encoded_bytes += entry_encoded_bytes;
         group.dense_entries.push(pair);
         Ok(())
@@ -2708,15 +2752,23 @@ fn descriptor_query_bounds(
 }
 
 fn parse_prefixed_u16_magic(actual: &[u8], prefix: &[u8]) -> Option<u16> {
-    if actual.len() != prefix.len() + 2 || &actual[..prefix.len()] != prefix {
+    if actual.len() != prefix.len() + 2 {
         return None;
     }
-    let tens = actual[prefix.len()];
-    let ones = actual[prefix.len() + 1];
-    if tens.is_ascii_digit() && ones.is_ascii_digit() {
-        Some(u16::from(tens - b'0') * 10 + u16::from(ones - b'0'))
-    } else {
-        None
+    match hawdb_core::parse_versioned_magic(prefix, 2, actual, u16::MAX) {
+        hawdb_core::VersionedMagic::Known(version) | hawdb_core::VersionedMagic::Newer(version) => {
+            Some(version)
+        }
+        hawdb_core::VersionedMagic::Malformed => {
+            if &actual[..prefix.len()] == prefix
+                && actual[prefix.len()] == b'0'
+                && actual[prefix.len() + 1] == b'0'
+            {
+                Some(0)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -4909,5 +4961,68 @@ mod tests {
             recompute_crc(&mut mutated);
             let _ = decode_csr_block_for_fuzz(&mutated);
         }
+    }
+
+    #[test]
+    fn writer_refuses_tight_checkpoint_memory_budget_and_releases_permits() {
+        use crate::background::checkpoint_charge_tests::BudgetController;
+        use std::sync::atomic::Ordering;
+
+        let root = test_path("tight-work-memory");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("adjacency.hawdb");
+        let descriptor_paths = GraphDescriptorTreePaths::new(
+            root.join("descriptors.pages.hawdb"),
+            root.join("descriptors.root.hawdb"),
+        );
+        let config = CanonicalAdjacencyConfig {
+            memory_budget_bytes: NonZeroU64::new(4096).unwrap(),
+            target_block_bytes: NonZeroU64::new(512).unwrap(),
+            max_merge_fan_in: NonZeroUsize::new(2).unwrap(),
+            dense_degree_threshold: NonZeroUsize::new(4).unwrap(),
+            ..CanonicalAdjacencyConfig::default()
+        };
+        let records = (0..128u64).map(|index| relationship(index + 1, 1, index + 10, 0));
+
+        let tight = BudgetController::new(64);
+        let error = CanonicalAdjacencyWriter::new(config)
+            .with_work_context(tight.work())
+            .write_fallible_with_descriptor_tree(
+                &path,
+                descriptor_paths.clone(),
+                ManifestGeneration(1),
+                1,
+                GraphDescriptorTreeBuildConfig::default(),
+                records.clone().map(Ok),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CanonicalAdjacencyError::Work(CheckpointWorkError::Memory(_))
+            ),
+            "expected typed checkpoint memory error, got {error:?}"
+        );
+        assert!(tight.denials.load(Ordering::SeqCst) >= 1);
+        assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+        assert!(!path.exists());
+        assert!(!path.with_extension("hawdb.tmp").exists());
+
+        let ample = BudgetController::new(u64::MAX);
+        let output = CanonicalAdjacencyWriter::new(config)
+            .with_work_context(ample.work())
+            .write_fallible_with_descriptor_tree(
+                &path,
+                descriptor_paths,
+                ManifestGeneration(1),
+                1,
+                GraphDescriptorTreeBuildConfig::default(),
+                records.map(Ok),
+            )
+            .unwrap();
+        assert_eq!(output.report.relationship_count, 128);
+        assert!(ample.peak.load(Ordering::SeqCst) > 0);
+        assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 }

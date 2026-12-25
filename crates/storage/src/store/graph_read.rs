@@ -1963,6 +1963,7 @@ impl GraphStore {
         for value in values {
             let mut graph_control = GraphScanControl::Continue;
             let canonical_control = if let Some(projection) = equality_projection {
+                let mut node_cursor = crate::canonical::NodeLookupCursor::default();
                 let (report, control) = projection
                     .scan_equality_candidates(label_id, property, value, |node_id| {
                         if self.node_tombstones.contains(&node_id)
@@ -1971,12 +1972,14 @@ impl GraphStore {
                         {
                             return Ok(CanonicalScanControl::Continue);
                         }
-                        let node = reader.get_node(node_id)?.ok_or_else(|| {
-                            PersistentPropertyProjectionError::Corrupt(format!(
-                                "property projection references missing canonical node {}",
-                                node_id.0
-                            ))
-                        })?;
+                        let node = reader
+                            .get_node_with_cursor(node_id, &mut node_cursor)?
+                            .ok_or_else(|| {
+                                PersistentPropertyProjectionError::Corrupt(format!(
+                                    "property projection references missing canonical node {}",
+                                    node_id.0
+                                ))
+                            })?;
                         if !node.labels.contains(&label_id)
                             || node.properties.get(property) != Some(value)
                         {

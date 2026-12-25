@@ -299,6 +299,22 @@ fn read_head(
     let segment_id = expected.segment.segment_id;
     let payload_len = usize::try_from(expected.payload_len)
         .map_err(|_| refused(segment_id, "exceeds the platform address space"))?;
+    if payload_len >= 8 {
+        let mut magic = [0u8; 8];
+        source.reserve(8)?;
+        source.read_exact_at(0, &mut magic)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDVSEG", 2, &magic, 3)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::SEARCH_VECTOR_SEGMENT_FORMAT,
+                    found,
+                    3,
+                ),
+            ));
+        }
+    }
     if payload_len < FIXED_BYTES {
         return Err(invalid(segment_id, "is shorter than its header"));
     }

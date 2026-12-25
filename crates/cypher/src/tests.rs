@@ -172,6 +172,7 @@ fn assert_grouped_count(
     assert_eq!(projection.items[1].alias.as_deref(), Some(alias));
 }
 
+mod backtick_identifiers;
 mod backtracking;
 mod comparison_chains;
 mod default_pipeline;
@@ -3434,6 +3435,66 @@ fn parses_json_value_null_on_nonscalar_as_an_explicit_mode() {
 }
 
 #[test]
+fn parses_try_json_selectors_without_error_suppression_clauses() {
+    for function in ["try_json_string", "TRY_JSON_STRING", "Try_Json_String"] {
+        let statement = parse(&format!(
+            "MATCH (m:Memory) WHERE {function}(m.metadata, $path) = 'active' RETURN {function}(m.metadata, '$.state') AS state"
+        ))
+        .unwrap();
+        let Statement::Pipeline(query) = statement else {
+            panic!("expected pipeline");
+        };
+        let ReturnExpressionKind::Value(value) = &pipeline_return(&query).items[0].expression.kind
+        else {
+            panic!("expected scalar return");
+        };
+        assert!(matches!(
+            &value.kind,
+            ScalarExpressionKind::JsonString {
+                null_on_error: true,
+                ..
+            }
+        ));
+    }
+    for function in ["try_json_value", "TRY_JSON_VALUE", "Try_Json_Value"] {
+        let statement = parse(&format!(
+            "MATCH (m:Memory) WHERE {function}(m.metadata, $path) = 'active' RETURN {function}(m.metadata, '$.state') AS state"
+        ))
+        .unwrap();
+        let Statement::Pipeline(query) = statement else {
+            panic!("expected pipeline");
+        };
+        let ReturnExpressionKind::Value(value) = &pipeline_return(&query).items[0].expression.kind
+        else {
+            panic!("expected scalar return");
+        };
+        assert!(matches!(
+            &value.kind,
+            ScalarExpressionKind::JsonValue {
+                null_on_non_scalar: false,
+                null_on_error: true,
+                ..
+            }
+        ));
+    }
+    for expression in [
+        "try_json_string(m.metadata)",
+        "try_json_string(m.metadata, '$.state', 1)",
+        "try_json_string(m.metadata, '$.state' NULL ON NONSCALAR)",
+        "try_json_string(m.metadata, '$.state' NULL ON ERROR)",
+        "try_json_value(m.metadata)",
+        "try_json_value(m.metadata, '$.state', 1)",
+        "try_json_value(m.metadata, '$.state' NULL ON NONSCALAR)",
+        "try_json_value(m.metadata, '$.state' NULL ON ERROR)",
+    ] {
+        assert!(
+            parse(&format!("MATCH (m:Memory) RETURN {expression}")).is_err(),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn parses_coalesce_and_left_predicates() {
     let statement = parse(
         "MATCH (m:Memory) WHERE COALESCE(m.created_at, m.last_accessed_at) >= $cutoff AND LEFT(COALESCE(m.title, ''), 4) = 'Graph' RETURN m.id",
@@ -3981,6 +4042,110 @@ fn parses_string_prefix_and_suffix_predicates() {
         }
         statement => panic!("unexpected statement: {statement:?}"),
     }
+}
+
+#[test]
+fn parses_expression_string_prefix_suffix_and_contains_predicates() {
+    for (query, expected_op) in [
+        (
+            "MATCH (b:Memory) WHERE lower(b.title) STARTS WITH 'a' RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title STARTS WITH lower($p) RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title STARTS WITH 'a' + 'b' RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title + b.kind ENDS WITH lower($s) RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE $p ENDS WITH 'db' RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE (lower(b.title)) ENDS WITH $s RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+    ] {
+        let Statement::Pipeline(query_ast) = parse(query).unwrap() else {
+            panic!("expected pipeline for {query}");
+        };
+        assert!(
+            matches!(
+                pipeline_predicate(&query_ast, 0),
+                Some(PropertyPredicate::ExpressionEq {
+                    expression: AstNode {
+                        kind: ScalarExpressionKind::Binary { op, .. },
+                        ..
+                    },
+                    value: AstNode {
+                        kind: ScalarExpressionKind::Value(AstNode {
+                            kind: ValueExpressionKind::Literal(Value::Bool(true)),
+                            ..
+                        }),
+                        ..
+                    },
+                }) if op == expected_op
+            ),
+            "unexpected predicate for {query}: {:?}",
+            pipeline_predicate(&query_ast, 0)
+        );
+    }
+
+    let Statement::Pipeline(contains_query) =
+        parse("MATCH (b:Memory) WHERE b.title CONTAINS 'a' + 'b' RETURN b").unwrap()
+    else {
+        panic!("expected pipeline");
+    };
+    assert!(matches!(
+        pipeline_predicate(&contains_query, 0),
+        Some(PropertyPredicate::ExpressionContains { .. })
+    ));
+
+    let Statement::Pipeline(return_query) = parse(
+        "MATCH (b:Memory) RETURN lower(b.title) STARTS WITH 'a' AS p, lower(b.title) ENDS WITH $s AS e",
+    )
+    .unwrap() else {
+        panic!("expected pipeline");
+    };
+    let returns = &pipeline_return(&return_query).items;
+    assert!(
+        matches!(
+            &returns[0].expression.kind,
+            ReturnExpressionKind::Value(AstNode {
+                kind: ScalarExpressionKind::Binary {
+                    op: ScalarBinaryOp::StartsWith,
+                    ..
+                },
+                ..
+            })
+        ),
+        "unexpected return[0]: {:?}",
+        returns[0].expression.kind
+    );
+    assert!(
+        matches!(
+            &returns[1].expression.kind,
+            ReturnExpressionKind::Value(AstNode {
+                kind: ScalarExpressionKind::Binary {
+                    op: ScalarBinaryOp::EndsWith,
+                    ..
+                },
+                ..
+            })
+        ),
+        "unexpected return[1]: {:?}",
+        returns[1].expression.kind
+    );
+
+    // Invalid missing WITH must still fail to parse.
+    assert!(parse("MATCH (b:Memory) WHERE lower(b.title) STARTS 'a' RETURN b").is_err());
+    assert!(parse("MATCH (b:Memory) WHERE b.title ENDS 'a' RETURN b").is_err());
 }
 
 #[test]

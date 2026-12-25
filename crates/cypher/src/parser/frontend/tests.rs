@@ -75,7 +75,7 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
     use std::collections::BTreeMap;
     use std::sync::OnceLock;
     type TransitionMap = BTreeMap<(String, String), serde_json::Value>;
-    static TRANSITIONS: OnceLock<[TransitionMap; 15]> = OnceLock::new();
+    static TRANSITIONS: OnceLock<[TransitionMap; 16]> = OnceLock::new();
     // Keep each earlier oracle immutable. Main #1411 changes row bindings and
     // read-only UNWIND; #1403 expands ORDER BY and changes aggregate sort ASTs.
     // #1382 adds temporal syntax and generic scalar/postfix behavior. Every
@@ -126,6 +126,9 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
             ),
             include_str!(
                 "../../../fixtures/migration_main_2151_return_timestamp_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_1688_expr_string_predicates_peg_baseline_v1.jsonl"
             ),
         ]
         .map(|fixture| {
@@ -1055,7 +1058,30 @@ fn rank_case_lowering_preserves_independent_main_boundaries() {
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2026);
     for case in cases {
-        assert_frozen(case);
+        let input = case["query"].as_str().unwrap();
+        if input.contains('`') {
+            // Prior to #1788, backtick-quoted identifiers like `n`.`rank` were
+            // rejected as Parse errors. Verify they now match the unquoted
+            // query's outcome class without changing the frozen v1 fixture.
+            let unquoted = input.replace("`n`.`rank`", "n.rank");
+            let entry = case["entry"].as_str().unwrap();
+            let outcome = |query: &str| {
+                let result = if entry == "statement" {
+                    crate::parse(query).map(|_| ())
+                } else {
+                    crate::parse_pipeline(query).map(|_| ())
+                };
+                match result {
+                    Ok(()) => "accept",
+                    Err(hawdb_core::HawDBError::Parse(_)) => "Parse",
+                    Err(hawdb_core::HawDBError::Semantic(_)) => "Semantic",
+                    Err(other) => panic!("unexpected result for {query}: {other:?}"),
+                }
+            };
+            assert_eq!(outcome(input), outcome(&unquoted), "{entry}: {input}");
+        } else {
+            assert_frozen(case);
+        }
     }
 }
 

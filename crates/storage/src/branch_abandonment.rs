@@ -149,7 +149,21 @@ impl Manifest {
     }
 
     fn original(&self) -> Result<(Catalog, BranchRecord)> {
-        let catalog = Catalog::decode(&self.catalog).map_err(invalid)?;
+        if self.version > VERSION {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::BRANCH_ABANDONMENT_FORMAT,
+                    u16::try_from(self.version).unwrap_or(u16::MAX),
+                    VERSION as u16,
+                ),
+            ));
+        }
+        let catalog = Catalog::decode(&self.catalog).map_err(|error| match error {
+            crate::branch_catalog::CatalogError::UnsupportedFormat(format_error) => {
+                HawDBError::UnsupportedStorageFormat(format_error)
+            }
+            other => invalid(other),
+        })?;
         let branch = BranchId::parse(&self.branch).map_err(invalid)?;
         let record = catalog
             .branches
@@ -549,6 +563,24 @@ fn load_intent(archive: &Path) -> Result<Option<Manifest>> {
         Ok(_) => {}
     }
     let bytes = read_bounded(&path, MAX_MANIFEST_BYTES)?;
+    // Check the manifest version before strict deserialization (`deny_unknown_fields`)
+    // and digest verification so a newer writer's added fields surface as
+    // UnsupportedStorageFormat rather than corruption.
+    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(version) = raw
+            .get("manifest")
+            .and_then(|manifest| manifest.get("version"))
+            .and_then(serde_json::Value::as_u64)
+        && version > u64::from(VERSION)
+    {
+        return Err(HawDBError::UnsupportedStorageFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::BRANCH_ABANDONMENT_FORMAT,
+                u16::try_from(version).unwrap_or(u16::MAX),
+                VERSION as u16,
+            ),
+        ));
+    }
     let envelope: Envelope = serde_json::from_slice(&bytes).map_err(invalid)?;
     if envelope.digest != envelope.manifest.digest()? {
         return Err(invalid("quarantine intent checksum mismatch"));
@@ -974,3 +1006,54 @@ fn invalid(error: impl std::fmt::Display) -> HawDBError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_branch_abandonment_version_returns_typed_unsupported_format() {
+        let manifest = Manifest {
+            version: 2,
+            branch: Uuid::from_bytes([1; 16]).to_string(),
+            metadata_revision: 1,
+            catalog: Vec::new(),
+            inventory_entries: 1,
+            files: Vec::new(),
+        };
+        assert_eq!(
+            manifest.original().expect_err("v2 manifest must refuse"),
+            HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::BRANCH_ABANDONMENT_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn load_intent_refuses_v2_json_with_extra_fields_as_unsupported_format() {
+        let dir = std::env::temp_dir().join(format!("hawdb-abandon-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let archive = dir.join("quarantine").join("entry");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(
+            archive.join("intent.json"),
+            br#"{"manifest":{"version":2,"future_field":true},"digest":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_intent(&archive).expect_err("v2 intent with unknown fields must refuse"),
+            HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::BRANCH_ABANDONMENT_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

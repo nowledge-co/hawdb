@@ -166,9 +166,17 @@ pub(crate) fn write_binary_frame_with_digest_embedding(
 ) -> Result<Receipt> {
     let bytes = binary_record_len(header, source.bytes)?;
     if bytes > max_record_bytes {
-        return Err(HawDBError::Storage(
-            "streamed record exceeds encoded byte admission".into(),
-        ));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "search streamed record",
+            requested: bytes,
+            used: 0,
+            budget: max_record_bytes,
+            budget_option: "SearchOutOfCoreGenerationBuildOptions.max_record_bytes",
+            message: "streamed record exceeds encoded byte admission".into(),
+        }
+        .into_error());
     }
     control.check()?;
     let start = output.stream_position()?;
@@ -354,9 +362,17 @@ pub(crate) fn write_frame(
 ) -> Result<Receipt> {
     let bytes = record_len(header, source.bytes)?;
     if bytes > max_record_bytes {
-        return Err(HawDBError::Storage(
-            "streamed record exceeds encoded byte admission".into(),
-        ));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "search streamed record",
+            requested: bytes,
+            used: 0,
+            budget: max_record_bytes,
+            budget_option: "SearchOutOfCoreGenerationBuildOptions.max_record_bytes",
+            message: "streamed record exceeds encoded byte admission".into(),
+        }
+        .into_error());
     }
     control.check()?;
     let start = output.stream_position()?;

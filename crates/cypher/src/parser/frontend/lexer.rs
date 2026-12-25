@@ -1,6 +1,8 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
+
 use hawdb_core::Result;
 use hawdb_sql_syntax::Span;
 
@@ -14,6 +16,7 @@ const _: () = assert!(super::MAX_CYPHER_INPUT_BYTES <= 1 << 24);
 #[repr(u8)]
 pub(super) enum TokenKind {
     Word,
+    QuotedIdentifier,
     String,
     UnterminatedString,
     Number,
@@ -97,6 +100,18 @@ impl Token {
     }
 }
 
+pub(super) fn unquote_identifier(raw: &str) -> Cow<'_, str> {
+    if let Some(inner) = raw.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        if inner.contains('`') {
+            Cow::Owned(inner.replace("``", "`"))
+        } else {
+            Cow::Borrowed(inner)
+        }
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
 pub(super) fn decode_escape(ch: char) -> Option<char> {
     match ch {
         '\\' | '\'' | '"' => Some(ch),
@@ -168,6 +183,35 @@ pub(super) fn tokenize(input: &str) -> Result<Vec<Token>> {
             } else {
                 TokenKind::UnterminatedString
             }
+        } else if ch == '`' {
+            let mut terminated = false;
+            while let Some((offset, next)) = chars.next() {
+                end = offset + next.len_utf8();
+                if next == '`' {
+                    if chars.peek().is_some_and(|&(_, after)| after == '`') {
+                        let (esc_offset, esc_ch) = chars.next().expect("peeked backtick");
+                        end = esc_offset + esc_ch.len_utf8();
+                    } else {
+                        terminated = true;
+                        break;
+                    }
+                }
+            }
+            if !terminated {
+                return Err(parse_error(
+                    input,
+                    start,
+                    "unterminated backtick-quoted identifier",
+                ));
+            }
+            if end == start + 2 {
+                return Err(parse_error(
+                    input,
+                    start,
+                    "empty backtick-quoted identifier",
+                ));
+            }
+            TokenKind::QuotedIdentifier
         } else {
             match ch {
                 '(' => TokenKind::LeftParen,
@@ -237,5 +281,39 @@ mod tests {
             assert!(input.is_char_boundary(token.span().start));
             assert!(input.is_char_boundary(token.span().end));
         }
+    }
+
+    #[test]
+    fn backtick_quoted_identifiers_unescape_and_reject_empty_or_unclosed() {
+        let input = r#"`content` `a``b` ```` `has space-and:punct` '`not_ident`' "`also_string`""#;
+        let tokens = tokenize(input).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::QuotedIdentifier);
+        assert_eq!(unquote_identifier(tokens[0].text(input)), "content");
+        assert!(!tokens[0].is_keyword(input, "CONTENT"));
+        assert_eq!(tokens[1].kind, TokenKind::QuotedIdentifier);
+        assert_eq!(unquote_identifier(tokens[1].text(input)), "a`b");
+        assert_eq!(tokens[2].kind, TokenKind::QuotedIdentifier);
+        assert_eq!(unquote_identifier(tokens[2].text(input)), "`");
+        assert_eq!(tokens[3].kind, TokenKind::QuotedIdentifier);
+        assert_eq!(
+            unquote_identifier(tokens[3].text(input)),
+            "has space-and:punct"
+        );
+        assert_eq!(tokens[4].kind, TokenKind::String);
+        assert_eq!(tokens[5].kind, TokenKind::String);
+
+        assert!(tokenize("``").unwrap_err().to_string().contains("empty"));
+        assert!(tokenize("`")
+            .unwrap_err()
+            .to_string()
+            .contains("unterminated"));
+        assert!(tokenize("`abc")
+            .unwrap_err()
+            .to_string()
+            .contains("unterminated"));
+        assert!(tokenize("```")
+            .unwrap_err()
+            .to_string()
+            .contains("unterminated"));
     }
 }

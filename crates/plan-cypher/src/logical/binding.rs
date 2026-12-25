@@ -618,6 +618,7 @@ pub(super) fn row_value_expression(value: ValueExpression) -> Result<ScalarExpre
     Ok(AstNode { kind, span })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn bind_value(
     expression: &ValueExpression,
     parameters: &BTreeMap<String, Value>,
@@ -684,6 +685,12 @@ pub(super) fn current_timestamp_value() -> Value {
     Value::Int(nanos.max(0))
 }
 
+/// Converts a Cypher `timestamp(...)` argument into `INT64` UTC epoch
+/// nanoseconds (kept as `INT64` for compatibility with hosts such as Nowledge
+/// Mem; see `docs/CYPHER_TEMPORAL.md`).
+///
+/// ISO string inputs accept optional explicit UTC offsets (`Z`, `z`, `±HH`,
+/// `±HHMM`, `±HH:MM`, `±HH:MM:SS`) and normalize them to UTC epoch nanoseconds.
 pub(super) fn timestamp_value(value: Value) -> Result<Value> {
     match value {
         Value::Int(value) => Ok(Value::Int(scale_epoch_integer_to_nanos(value))),
@@ -881,6 +888,7 @@ pub(super) fn validate_predicate(
     Ok(())
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn plan_predicate(
     predicate: &PropertyPredicate,
     scope: &BTreeSet<String>,
@@ -944,6 +952,7 @@ pub(super) fn plan_predicate(
                 variable: variable.clone(),
                 values,
             }),
+            Value::Null => Ok(null_in_predicate()),
             value => Err(HawDBError::Semantic(format!(
                 "IN predicate requires a list value, got {value:?}"
             ))),
@@ -1020,6 +1029,10 @@ pub(super) fn plan_predicate(
                     expression: plan_scalar_expression(scope, expression, parameters)?,
                     values,
                 }),
+                Value::Null => {
+                    let _ = plan_scalar_expression(scope, expression, parameters)?;
+                    Ok(null_in_predicate())
+                }
                 value => Err(HawDBError::Semantic(format!(
                     "IN predicate requires a list value, got {value:?}"
                 ))),
@@ -1146,10 +1159,22 @@ pub(super) fn plan_predicate(
                 property: property.clone(),
                 values,
             }),
+            Value::Null => Ok(null_in_predicate()),
             value => Err(HawDBError::Semantic(format!(
                 "IN predicate requires a list value, got {value:?}"
             ))),
         },
+    }
+}
+
+pub(super) fn null_in_predicate() -> Predicate {
+    // Cypher three-valued logic: `x IN NULL` evaluates to NULL (Unknown),
+    // which filters out under WHERE, stays NULL under NOT, and yields TRUE
+    // under `OR true`. Reusing `NULL = NULL` preserves these exact semantics
+    // without introducing a new Predicate variant.
+    Predicate::ExpressionEq {
+        expression: ProjectionExpression::Literal(Value::Null),
+        value: ProjectionExpression::Literal(Value::Null),
     }
 }
 
@@ -1360,6 +1385,7 @@ pub(super) fn predicate_variables(predicate: &PropertyPredicate) -> BTreeSet<Str
     variables
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn collect_predicate_variables(
     predicate: &PropertyPredicate,
     variables: &mut BTreeSet<String>,
@@ -1448,6 +1474,7 @@ pub(super) fn predicate_variable(predicate: &PropertyPredicate) -> Option<&str> 
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn collect_value_variables(value: &ValueExpression, variables: &mut BTreeSet<String>) {
     match &value.kind {
         ValueExpressionKind::Binding(variable)
@@ -1480,6 +1507,7 @@ pub(super) fn collect_value_variables(value: &ValueExpression, variables: &mut B
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn collect_scalar_expression_variables(
     expression: &ScalarExpression,
     variables: &mut BTreeSet<String>,

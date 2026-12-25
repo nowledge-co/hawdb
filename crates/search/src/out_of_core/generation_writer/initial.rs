@@ -313,11 +313,21 @@ fn build_range(
             let bytes = artifacts.content_bytes(&part.task_context)?;
             if range.documents > 1 && bytes > part.options.max_content_artifact_bytes.get() {
                 exceeds_content = true;
-                return Err(HawDBError::Storage(format!(
-                    "initial content candidate with {} documents requires {bytes} artifact bytes, exceeding {}",
-                    range.documents,
-                    part.options.max_content_artifact_bytes,
-                )));
+                return Err(crate::build_control::ConfiguredBudgetRefusal {
+                    resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "initial content candidate",
+                    requested: bytes,
+                    used: 0,
+                    budget: part.options.max_content_artifact_bytes.get(),
+                    budget_option: "SearchOutOfCoreGenerationBuildOptions.max_content_artifact_bytes",
+                    message: format!(
+                        "initial content candidate with {} documents requires {bytes} artifact bytes, exceeding {}",
+                        range.documents,
+                        part.options.max_content_artifact_bytes,
+                    ),
+                }
+                .into_error());
             }
             Ok(artifacts)
         },

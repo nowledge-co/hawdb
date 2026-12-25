@@ -63,6 +63,9 @@ pub enum RepresentationKind {
     CanonicalAdjacencyDescriptorPage,
     PropertyProjectionDescriptorPage,
     PropertyProjectionOrderedBlock,
+    /// Sparse entry-offset directory for verified equality seeks into a
+    /// persistent property projection block (#2041).
+    PropertyProjectionBlockDirectory,
     PropertySpillDescriptorPage,
     CanonicalSegmentPointDirectory,
     /// Verified header and block index of one block-framed search content

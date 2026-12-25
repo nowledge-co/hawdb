@@ -2436,3 +2436,300 @@ fn pipeline_plan_cache_reuses_reads_with_fresh_parameters() {
     }
     assert_eq!(db.plan_cache_stats().unwrap().entries, 1);
 }
+
+fn summary_tuple(db: &mut Database, query_text: &str) -> Option<(String, u64, u64, u64, u64)> {
+    let rows = db
+        .query_sql_with_params(
+            "SELECT statement_kind, execution_count, success_count, error_count, total_row_count \
+             FROM system.statement_summary WHERE query_language = 'sql' AND query_text = $1",
+            &[Value::String(query_text.to_string())],
+        )
+        .unwrap()
+        .rows;
+    let row = rows.first()?;
+    Some((
+        match row.get("statement_kind") {
+            Some(Value::String(value)) => value.clone(),
+            other => panic!("unexpected statement_kind: {other:?}"),
+        },
+        match row.get("execution_count") {
+            Some(Value::Int(value)) => *value as u64,
+            other => panic!("unexpected execution_count: {other:?}"),
+        },
+        match row.get("success_count") {
+            Some(Value::Int(value)) => *value as u64,
+            other => panic!("unexpected success_count: {other:?}"),
+        },
+        match row.get("error_count") {
+            Some(Value::Int(value)) => *value as u64,
+            other => panic!("unexpected error_count: {other:?}"),
+        },
+        match row.get("total_row_count") {
+            Some(Value::Int(value)) => *value as u64,
+            other => panic!("unexpected total_row_count: {other:?}"),
+        },
+    ))
+}
+
+#[test]
+fn database_transaction_sql_records_summary_slow_log_and_fails_closed() {
+    const INSERT: &str = "INSERT INTO tx_obs (id, qty) VALUES ($1, $2)";
+    const SELECT: &str = "SELECT id FROM tx_obs ORDER BY id";
+
+    let mut db = Database::new_with_config(DatabaseConfig {
+        slow_query_log_threshold_micros: 0,
+        slow_query_log_capacity: 64,
+        statement_summary_capacity: 64,
+        ..DatabaseConfig::default()
+    });
+    db.query_sql("CREATE TABLE tx_obs (id BIGINT PRIMARY KEY, qty BIGINT)")
+        .unwrap();
+    let slow_before = db.slow_query_log_snapshot().len();
+
+    let mut tx = db.begin_transaction().unwrap();
+    tx.query_sql_with_params(INSERT, &[Value::Int(1), Value::Int(10)])
+        .unwrap();
+    tx.query_sql_with_params(INSERT, &[Value::Int(1), Value::Int(20)])
+        .unwrap_err();
+    let staged = tx.query_sql(SELECT).unwrap();
+    assert_eq!(staged.rows.len(), 1);
+    tx.query_sql("SELEC").unwrap_err();
+    tx.commit().unwrap();
+
+    assert_eq!(
+        summary_tuple(&mut db, INSERT),
+        Some(("insert".into(), 2, 1, 1, 0))
+    );
+    assert_eq!(
+        summary_tuple(&mut db, SELECT),
+        Some(("select".into(), 1, 1, 0, 1))
+    );
+    assert_eq!(summary_tuple(&mut db, "SELEC"), None);
+
+    let slow = db.slow_query_log_snapshot();
+    let recorded = &slow[slow_before..];
+    assert!(recorded
+        .iter()
+        .any(|record| record.query_language == "sql" && record.statement_kind == "insert"));
+    assert!(recorded
+        .iter()
+        .any(|record| record.query_language == "sql" && record.statement_kind == "select"));
+    assert!(recorded.iter().all(|record| record.success));
+
+    // Poisoned handle fails closed on both reads and writes inside begin_transaction.
+    let mut poisoned_tx = db.begin_transaction().unwrap();
+    poisoned_tx
+        .query_sql_with_params(INSERT, &[Value::Int(2), Value::Int(20)])
+        .unwrap();
+    poisoned_tx
+        .state
+        .graph_transaction
+        .as_ref()
+        .unwrap()
+        .store()
+        .poison_on_storage_error::<()>(&Err(HawDBError::StorageIntegrity(
+            "test-injected integrity failure".to_string(),
+        )));
+    let poisoned = |error: &HawDBError| matches!(error, HawDBError::Storage(message) if message.contains("poisoned"));
+    assert!(poisoned(&poisoned_tx.query_sql(SELECT).unwrap_err()));
+    assert!(poisoned(
+        &poisoned_tx
+            .query_sql_with_params(INSERT, &[Value::Int(3), Value::Int(30)])
+            .unwrap_err()
+    ));
+    poisoned_tx.rollback();
+}
+
+#[test]
+fn sql_session_records_write_and_read_only_once_without_double_counting() {
+    const INSERT: &str = "INSERT INTO sess_obs (id, body) VALUES ($1, $2)";
+    const SELECT: &str = "SELECT id, body FROM sess_obs ORDER BY id";
+
+    let root = unique_test_dir("sql-session-observability");
+    let config = DatabaseConfig {
+        slow_query_log_threshold_micros: 0,
+        slow_query_log_capacity: 64,
+        statement_summary_capacity: 64,
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open_with_config(&root, config.clone()).unwrap();
+        db.query_sql("CREATE TABLE sess_obs (id BIGINT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        let slow_before = db.slow_query_log_snapshot().len();
+
+        db.sql_session()
+            .query(INSERT, &[Value::Int(1), Value::String("a".into())])
+            .unwrap();
+        db.sql_session()
+            .transaction(|tx| {
+                tx.query(INSERT, &[Value::Int(2), Value::String("b".into())])?;
+                let rows = tx.query(SELECT, &[])?.output.rows;
+                assert_eq!(rows.len(), 2);
+                Ok(())
+            })
+            .unwrap();
+        db.sql_session().query("SELEC", &[]).unwrap_err();
+
+        assert_eq!(
+            summary_tuple(&mut db, INSERT),
+            Some(("insert".into(), 2, 2, 0, 0))
+        );
+        assert_eq!(
+            summary_tuple(&mut db, SELECT),
+            Some(("select".into(), 1, 1, 0, 2))
+        );
+        assert_eq!(summary_tuple(&mut db, "SELEC"), None);
+        let slow = db.slow_query_log_snapshot();
+        let inserts = slow[slow_before..]
+            .iter()
+            .filter(|record| record.query_language == "sql" && record.statement_kind == "insert")
+            .count();
+        assert_eq!(inserts, 2, "{:?}", &slow[slow_before..]);
+        db.checkpoint().unwrap();
+    }
+
+    {
+        let mut ro_db = Database::open_with_config(
+            &root,
+            DatabaseConfig {
+                read_only: true,
+                recovery_mode: crate::RecoveryMode::Strict,
+                ..config
+            },
+        )
+        .unwrap();
+        let slow_before = ro_db.slow_query_log_snapshot().len();
+        let rows = ro_db.sql_session().query(SELECT, &[]).unwrap().output.rows;
+        assert_eq!(rows.len(), 2);
+        ro_db.sql_session().query("SELEC", &[]).unwrap_err();
+
+        assert_eq!(
+            summary_tuple(&mut ro_db, SELECT),
+            Some(("select".into(), 1, 1, 0, 2))
+        );
+        assert_eq!(summary_tuple(&mut ro_db, "SELEC"), None);
+        let slow = ro_db.slow_query_log_snapshot();
+        assert!(slow[slow_before..]
+            .iter()
+            .any(|record| record.query_language == "sql" && record.statement_kind == "select"));
+        ro_db.poison_storage_handle_for_test();
+        let err = ro_db.sql_session().query(SELECT, &[]).unwrap_err();
+        assert!(matches!(err, HawDBError::Storage(ref msg) if msg.contains("poisoned")));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn concurrent_transaction_sql_records_summary_slow_log_and_fails_closed() {
+    const INSERT: &str = "INSERT INTO conc_obs (id, qty) VALUES ($1, $2)";
+    const SELECT: &str = "SELECT id FROM conc_obs ORDER BY id";
+
+    let mut db = Database::new_with_config(DatabaseConfig {
+        slow_query_log_threshold_micros: 0,
+        slow_query_log_capacity: 64,
+        statement_summary_capacity: 64,
+        ..DatabaseConfig::default()
+    });
+    db.query_sql("CREATE TABLE conc_obs (id BIGINT PRIMARY KEY, qty BIGINT)")
+        .unwrap();
+    let concurrent = crate::ConcurrentDatabase::new(db);
+    let mut tx = concurrent
+        .begin_transaction(crate::ConcurrentTransactionOptions::default())
+        .unwrap();
+    tx.query_sql_with_params(INSERT, &[Value::Int(1), Value::Int(5)])
+        .unwrap();
+    tx.query_sql_with_params(INSERT, &[Value::Int(1), Value::Int(6)])
+        .unwrap_err();
+    let rows = tx.query_sql(SELECT).unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    tx.query_sql("SELEC").unwrap_err();
+    tx.commit().unwrap();
+
+    let summary_rows = concurrent
+        .query_sql_with_params(
+            "SELECT statement_kind, execution_count, success_count, error_count, total_row_count \
+             FROM system.statement_summary WHERE query_language = 'sql' AND query_text = $1",
+            &[Value::String(INSERT.to_string())],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(summary_rows.len(), 1);
+    assert_eq!(summary_rows[0].get("execution_count"), Some(&Value::Int(2)));
+    assert_eq!(summary_rows[0].get("success_count"), Some(&Value::Int(1)));
+    assert_eq!(summary_rows[0].get("error_count"), Some(&Value::Int(1)));
+
+    let select_rows = concurrent
+        .query_sql_with_params(
+            "SELECT execution_count, total_row_count FROM system.statement_summary \
+             WHERE query_language = 'sql' AND query_text = $1",
+            &[Value::String(SELECT.to_string())],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(select_rows.len(), 1);
+    assert_eq!(select_rows[0].get("execution_count"), Some(&Value::Int(1)));
+    assert_eq!(select_rows[0].get("total_row_count"), Some(&Value::Int(1)));
+
+    let bad_rows = concurrent
+        .query_sql_with_params(
+            "SELECT execution_count FROM system.statement_summary \
+             WHERE query_language = 'sql' AND query_text = $1",
+            &[Value::String("SELEC".to_string())],
+        )
+        .unwrap()
+        .rows;
+    assert!(bad_rows.is_empty());
+
+    let slow_rows = concurrent
+        .query_sql("SELECT statement_kind FROM system.slow_queries")
+        .unwrap()
+        .rows;
+    assert!(slow_rows
+        .iter()
+        .any(|row| row.get("statement_kind") == Some(&Value::String("insert".into()))));
+    assert!(slow_rows
+        .iter()
+        .any(|row| row.get("statement_kind") == Some(&Value::String("select".into()))));
+
+    // Poisoned handle fails closed on subsequent concurrent transaction SQL.
+    let mut poisoned_tx = concurrent
+        .begin_transaction(crate::ConcurrentTransactionOptions::default())
+        .unwrap();
+    poisoned_tx.poison_storage_handle_for_test();
+    let err = poisoned_tx.query_sql(SELECT).unwrap_err();
+    assert!(matches!(err, HawDBError::Storage(ref msg) if msg.contains("poisoned")));
+    poisoned_tx.rollback();
+}
+
+#[test]
+fn system_schema_migration_statements_skip_user_observability() {
+    const MIGRATION_DDL: &str = "CREATE TABLE mig_obs_app (id BIGINT PRIMARY KEY)";
+    let mut db = Database::new_with_config(DatabaseConfig {
+        slow_query_log_threshold_micros: 0,
+        slow_query_log_capacity: 64,
+        statement_summary_capacity: 64,
+        ..DatabaseConfig::default()
+    });
+    let registry = crate::SchemaMigrationRegistry::new(
+        "app_obs_test",
+        [crate::SchemaMigration::new(
+            1,
+            "create_mig_obs_app",
+            [MIGRATION_DDL],
+        )],
+    );
+    db.apply_schema_migration_registry(&registry).unwrap();
+
+    assert_eq!(summary_tuple(&mut db, MIGRATION_DDL), None);
+    let slow_jsonl = db
+        .slow_query_log_jsonl_with_options(&crate::SlowQueryLogExportOptions {
+            include_query_text: true,
+        })
+        .unwrap();
+    assert!(
+        !slow_jsonl.contains("mig_obs_app") && !slow_jsonl.contains("hawdb_schema_migrations"),
+        "{slow_jsonl}"
+    );
+}

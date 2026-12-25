@@ -15,7 +15,10 @@
 //! Pre-WAL projection capture from canonical metadata and live overlays.
 
 use super::*;
-use crate::projection::projection_document_id_for_label_and_properties;
+use crate::projection::{
+    projection_document_id_for_label_and_properties, projection_document_id_for_relationship,
+    RelationshipChangeCapture, RelationshipChangeRebuildReason, SearchProjectionRelationshipChange,
+};
 
 // Cancellation and local admission are checked between bounded groups, not
 // for every metadata lookup in the replay hot loop. This is not a commit cap.
@@ -86,6 +89,12 @@ pub(super) fn projection_wal_requires_rebuild(ops: &[WalOp]) -> bool {
 
 pub(super) enum PreparedSearchProjectionChange {
     Complete(Option<SearchProjectionGraphChange>),
+    Gap(u64),
+}
+
+pub(super) enum PreparedRelationshipSearchChange {
+    Disabled,
+    Complete(Option<SearchProjectionRelationshipChange>),
     Gap(u64),
 }
 
@@ -533,12 +542,15 @@ impl GraphStore {
             ops,
             None,
         )?;
+        let rel_change =
+            self.prepare_relationship_search_changes_for_ops(catalog, self.commit_epoch + 1, ops)?;
         if single {
             self.append_durable_wal_single(&ops[0])?;
         } else {
             self.append_durable_wal_batch(ops)?;
         }
         self.install_search_projection_change(change);
+        self.install_relationship_search_change(rel_change);
         Ok(())
     }
     pub(super) fn record_search_projection_changes_for_ops(
@@ -550,8 +562,170 @@ impl GraphStore {
     ) -> Result<()> {
         let change =
             self.prepare_search_projection_changes_for_ops(catalog, epoch, ops, relational)?;
+        let rel_change = self.prepare_relationship_search_changes_for_ops(catalog, epoch, ops)?;
         self.install_search_projection_change(change);
+        self.install_relationship_search_change(rel_change);
         Ok(())
+    }
+    pub(super) fn prepare_relationship_search_changes_for_ops(
+        &self,
+        catalog: &Catalog,
+        commit_epoch: u64,
+        ops: &[WalOp],
+    ) -> Result<PreparedRelationshipSearchChange> {
+        self.prepare_relationship_search_changes_for_ops_with_work_context(
+            catalog,
+            commit_epoch,
+            ops,
+            None,
+        )
+    }
+    pub(in crate::store) fn prepare_relationship_search_changes_for_ops_with_work_context(
+        &self,
+        catalog: &Catalog,
+        commit_epoch: u64,
+        ops: &[WalOp],
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<PreparedRelationshipSearchChange> {
+        if !self.capture_relationship_search_changes {
+            return Ok(PreparedRelationshipSearchChange::Disabled);
+        }
+        let _descriptor_operation = self.internal_descriptor_operation()?;
+        if let Some(work) = work {
+            work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        }
+        if projection_wal_requires_rebuild(ops) {
+            return Ok(PreparedRelationshipSearchChange::Gap(commit_epoch));
+        }
+        let mut collector = RelationshipCollector {
+            store: self,
+            catalog,
+            budget: Budget {
+                checkpoint: work.cloned(),
+                until_checkpoint: 0,
+                bytes: MAX_BYTES,
+            },
+            created_node_ids: BTreeSet::new(),
+            created_rel_ids: BTreeSet::new(),
+            deleted_rel_ids: BTreeSet::new(),
+            upserts: BTreeSet::new(),
+            deletes: BTreeSet::new(),
+            id_property: BTreeSet::from(["id".to_string()]),
+        };
+        let result = collector
+            .scan_created(ops, 0)
+            .and_then(|()| collector.collect(ops, 0))
+            .and_then(|()| {
+                if let Some(work) = work {
+                    work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                }
+                Ok(())
+            });
+        match result {
+            Err(CaptureError::Limit) => {
+                return Ok(PreparedRelationshipSearchChange::Complete(Some(
+                    SearchProjectionRelationshipChange {
+                        commit_epoch,
+                        changes: RelationshipChangeCapture::RequiresRebuild {
+                            reason: RelationshipChangeRebuildReason::CaptureLimitExceeded,
+                        },
+                    },
+                )));
+            }
+            Err(CaptureError::Storage(error)) => {
+                let result = Err(error);
+                self.poison_on_storage_error(&result);
+                return result;
+            }
+            Ok(()) => {}
+        }
+        if collector.upserts.is_empty() && collector.deletes.is_empty() {
+            return Ok(PreparedRelationshipSearchChange::Complete(None));
+        }
+        let limits = self.relationship_change_capture_limits;
+        let entry_count = collector
+            .upserts
+            .len()
+            .saturating_add(collector.deletes.len());
+        let encoded_bytes = collector
+            .upserts
+            .len()
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(collector.deletes.iter().map(String::len).sum::<usize>());
+        let changes =
+            if entry_count > limits.max_entries.get() || encoded_bytes > limits.max_bytes.get() {
+                RelationshipChangeCapture::RequiresRebuild {
+                    reason: RelationshipChangeRebuildReason::CaptureLimitExceeded,
+                }
+            } else {
+                RelationshipChangeCapture::Captured {
+                    upsert_rel_ids: collector.upserts.into_iter().map(|id| id.0).collect(),
+                    delete_rel_document_ids: collector.deletes.into_iter().collect(),
+                    encoded_bytes,
+                }
+            };
+        Ok(PreparedRelationshipSearchChange::Complete(Some(
+            SearchProjectionRelationshipChange {
+                commit_epoch,
+                changes,
+            },
+        )))
+    }
+    pub(super) fn install_relationship_search_change(
+        &mut self,
+        change: PreparedRelationshipSearchChange,
+    ) {
+        match change {
+            PreparedRelationshipSearchChange::Disabled
+            | PreparedRelationshipSearchChange::Complete(None) => {}
+            PreparedRelationshipSearchChange::Complete(Some(change)) => {
+                self.search_projection_relationship_change_log_retained_bytes = self
+                    .search_projection_relationship_change_log_retained_bytes
+                    .saturating_add(change.estimated_retained_bytes());
+                self.search_projection_relationship_changes
+                    .push(Arc::new(change));
+                self.trim_search_projection_relationship_change_log();
+            }
+            PreparedRelationshipSearchChange::Gap(epoch) => {
+                self.search_projection_relationship_change_log_start_epoch = self
+                    .search_projection_relationship_change_log_start_epoch
+                    .max(epoch);
+                self.search_projection_relationship_changes = Default::default();
+                self.search_projection_relationship_change_log_retained_bytes = 0;
+            }
+        }
+    }
+    pub(super) fn trim_search_projection_relationship_change_log(&mut self) {
+        let mut retained_bytes = self.search_projection_relationship_change_log_retained_bytes;
+        let mut remove_count = 0usize;
+        let mut last_removed_epoch = None;
+        for change in self.search_projection_relationship_changes.iter() {
+            let exceeds_limit =
+                self.max_search_projection_change_log_entries
+                    .is_some_and(|limit| {
+                        self.search_projection_relationship_changes
+                            .len()
+                            .saturating_sub(remove_count)
+                            > limit
+                    })
+                    || self
+                        .max_search_projection_change_log_bytes
+                        .is_some_and(|limit| retained_bytes > limit);
+            if !exceeds_limit {
+                break;
+            }
+            retained_bytes = retained_bytes.saturating_sub(change.estimated_retained_bytes());
+            remove_count = remove_count.saturating_add(1);
+            last_removed_epoch = Some(change.commit_epoch);
+        }
+        if let Some(epoch) = last_removed_epoch {
+            self.search_projection_relationship_change_log_start_epoch = self
+                .search_projection_relationship_change_log_start_epoch
+                .max(epoch);
+            self.search_projection_relationship_changes
+                .discard_prefix(remove_count);
+        }
+        self.search_projection_relationship_change_log_retained_bytes = retained_bytes;
     }
     pub(super) fn trim_search_projection_graph_change_log(&mut self) {
         let mut retained_bytes = self.search_projection_change_log_retained_bytes;
@@ -591,6 +765,218 @@ fn wal_ops_contain_relational_transaction(ops: &[WalOp]) -> bool {
         WalOp::Batch(ops) => wal_ops_contain_relational_transaction(ops),
         _ => false,
     })
+}
+
+struct RelationshipCollector<'a> {
+    store: &'a GraphStore,
+    catalog: &'a Catalog,
+    budget: Budget,
+    created_node_ids: BTreeSet<NodeId>,
+    created_rel_ids: BTreeSet<RelId>,
+    deleted_rel_ids: BTreeSet<RelId>,
+    upserts: BTreeSet<RelId>,
+    deletes: BTreeSet<String>,
+    id_property: BTreeSet<String>,
+}
+
+impl RelationshipCollector<'_> {
+    fn scan_created(&mut self, ops: &[WalOp], depth: usize) -> CaptureResult<()> {
+        if depth > MAX_DEPTH {
+            return Err(CaptureError::Limit);
+        }
+        for op in ops {
+            self.budget.work()?;
+            match op {
+                WalOp::CreateNode { id, .. } => {
+                    self.budget.bytes(32)?;
+                    self.created_node_ids.insert(*id);
+                }
+                WalOp::CreateRelationship { id, .. } => {
+                    self.budget.bytes(32)?;
+                    self.created_rel_ids.insert(*id);
+                }
+                WalOp::Batch(ops) => self.scan_created(ops, depth + 1)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn record_old_document_id(&mut self, id: RelId) -> CaptureResult<bool> {
+        struct CaptureReadAllocation(usize);
+
+        impl hawdb_storage_contracts::read_view::GraphReadAllocation for CaptureReadAllocation {
+            fn bytes(&self) -> usize {
+                self.0
+            }
+
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                let next = self
+                    .0
+                    .checked_add(bytes)
+                    .filter(|total| *total <= MAX_PREIMAGE_BYTES)
+                    .ok_or_else(|| {
+                        HawDBError::Execution(
+                            "relationship preimage allocation limit exceeded".into(),
+                        )
+                    })?;
+                self.0 = next;
+                Ok(())
+            }
+        }
+
+        self.budget.work()?;
+        let mut refused = false;
+        let mut admit = |bytes: usize| -> Result<
+            Option<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>>,
+        > {
+            if bytes > MAX_PREIMAGE_BYTES || self.budget.bytes(bytes).is_err() {
+                refused = true;
+                return Ok(None);
+            }
+            Ok(Some(Box::new(CaptureReadAllocation(bytes))))
+        };
+        let mut allocator =
+            hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(&mut admit, None);
+        let read = self.store.projected_relationship_with_allocation(
+            id,
+            &self.id_property,
+            &mut allocator,
+        )?;
+        if refused {
+            return Err(CaptureError::Limit);
+        }
+        let hawdb_storage_contracts::read_view::AdmittedRelationshipRead::Relationship(record) =
+            read
+        else {
+            return Ok(false);
+        };
+        let (record, _lease) = record.into_parts();
+        let mut doc_id = projection_document_id_for_relationship(self.catalog, &record, None);
+        if doc_id.is_none() {
+            let stable_id = self.store.lookup_relationship_stable_id(id)?;
+            doc_id =
+                projection_document_id_for_relationship(self.catalog, &record, stable_id.as_ref());
+        }
+        if let Some(doc_id) = doc_id {
+            if !self.deletes.contains(&doc_id) {
+                self.budget.bytes(64usize.saturating_add(doc_id.len()))?;
+                self.deletes.insert(doc_id);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn endpoint_relationships(&mut self, node_id: NodeId) -> CaptureResult<()> {
+        if self.created_node_ids.contains(&node_id) {
+            return Ok(());
+        }
+        if self.store.canonical_base.is_some() && self.store.canonical_adjacency.is_none() {
+            return Err(CaptureError::Limit);
+        }
+        for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
+            let map = match direction {
+                AdjacencyDirection::Outgoing => &self.store.outgoing,
+                AdjacencyDirection::Incoming => &self.store.incoming,
+            };
+            for (_, entries) in map.range(&(node_id, RelTypeId(0)), &(node_id, RelTypeId(u32::MAX)))
+            {
+                for entry in entries.iter() {
+                    self.budget.work()?;
+                    let rel_id = entry.relationship_id;
+                    if self.store.relationship_tombstones.contains(&rel_id)
+                        || self.deleted_rel_ids.contains(&rel_id)
+                    {
+                        continue;
+                    }
+                    self.upsert(rel_id)?;
+                }
+            }
+            if let Some(adjacency) = &self.store.canonical_adjacency {
+                let mut callback_error = None;
+                let result = adjacency
+                    .scan_endpoint_inputs_control(node_id, direction, None, |entry| {
+                        let result = self.budget.work().and_then(|()| {
+                            let rel_id = entry.relationship_id;
+                            if self.store.relationship_tombstones.contains(&rel_id)
+                                || self.store.relationships.contains_key(&rel_id)
+                                || self.deleted_rel_ids.contains(&rel_id)
+                            {
+                                return Ok(());
+                            }
+                            self.upsert(rel_id)
+                        });
+                        match result {
+                            Ok(()) => Ok(CanonicalScanControl::Continue),
+                            Err(error) => {
+                                callback_error = Some(error);
+                                Ok(CanonicalScanControl::Stop)
+                            }
+                        }
+                    })
+                    .map_err(HawDBError::from_storage_error);
+                result?;
+                if let Some(error) = callback_error {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn upsert(&mut self, id: RelId) -> CaptureResult<()> {
+        if !self.upserts.contains(&id) {
+            self.budget.bytes(32)?;
+            self.upserts.insert(id);
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, ops: &[WalOp], depth: usize) -> CaptureResult<()> {
+        if depth > MAX_DEPTH {
+            return Err(CaptureError::Limit);
+        }
+        for op in ops {
+            self.budget.work()?;
+            match op {
+                WalOp::CreateRelationship { id, .. } => {
+                    self.upsert(*id)?;
+                }
+                WalOp::SetRelationshipProperty { id, property, .. } => {
+                    self.upsert(*id)?;
+                    if property == "id" && !self.created_rel_ids.contains(id) {
+                        let _ = self.record_old_document_id(*id)?;
+                    }
+                }
+                WalOp::DeleteRelationship { id } => {
+                    if !self.deleted_rel_ids.contains(id) {
+                        self.budget.bytes(32)?;
+                        self.deleted_rel_ids.insert(*id);
+                    }
+                    if self.created_rel_ids.contains(id) {
+                        // Create followed by delete in the same commit elides cleanly.
+                        self.upserts.remove(id);
+                    } else if self.record_old_document_id(*id)? {
+                        self.upserts.remove(id);
+                    } else {
+                        // Edge has neither `properties["id"]` nor a persisted
+                        // scalar/UUID stable_id: emit the native rel_id so a
+                        // registered projector observes absence at E and retracts.
+                        self.upsert(*id)?;
+                    }
+                }
+                WalOp::SetNodeProperty { id, property, .. }
+                    if matches!(property.as_str(), "id" | "name" | "canonical_name") =>
+                {
+                    self.endpoint_relationships(*id)?;
+                }
+                WalOp::Batch(ops) => self.collect(ops, depth + 1)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 fn wal_ops_contain_relational_snapshot(ops: &[WalOp]) -> bool {

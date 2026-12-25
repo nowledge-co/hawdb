@@ -49,15 +49,22 @@ pub struct PreparedProjectionFullSource {
     failed: bool,
 }
 impl PreparedProjectionFeed {
-    pub(super) fn into_full_source(
+    pub(super) fn into_full_source_with_relationships(
         self,
         total: ProjectionFeedLimits,
         source: ProjectionFullSourceLimits,
         task: hawdb_core::RuntimeTaskContext,
         scope: ProjectionSourceScope,
+        relationship_types: &[String],
     ) -> std::result::Result<PreparedProjectionFullSource, ProjectionFeedError> {
         let mut prepared = self.into_completed_read()?;
-        let scope_bytes = scope.retained_bytes();
+        let rel_bytes = relationship_types.iter().fold(
+            relationship_types
+                .len()
+                .saturating_mul(std::mem::size_of::<String>()),
+            |bytes, name| bytes.saturating_add(name.len()),
+        );
+        let scope_bytes = scope.retained_bytes().saturating_add(rel_bytes);
         let cursor = match scope {
             ProjectionSourceScope::Database => {
                 prepared
@@ -87,15 +94,22 @@ impl PreparedProjectionFeed {
                 node_labels.dedup();
                 relational_tables.sort();
                 relational_tables.dedup();
-                for key in node_labels
-                    .iter()
-                    .map(|label| VersionKey::ReadNodeDomain(Some(label.clone())))
-                    .chain(
-                        relational_tables
-                            .iter()
-                            .cloned()
-                            .map(VersionKey::ReadRelationalTableDomain),
-                    )
+                let mut rel_names: Vec<String> = relationship_types.to_vec();
+                rel_names.sort();
+                rel_names.dedup();
+                for key in
+                    node_labels
+                        .iter()
+                        .map(|label| VersionKey::ReadNodeDomain(Some(label.clone())))
+                        .chain(
+                            relational_tables
+                                .iter()
+                                .cloned()
+                                .map(VersionKey::ReadRelationalTableDomain),
+                        )
+                        .chain(rel_names.iter().map(|rel_type| {
+                            VersionKey::ReadRelationshipDomain(Some(rel_type.clone()))
+                        }))
                 {
                     prepared.dependencies.graph.record(key).map_err(|e| {
                         ProjectionFeedError::Source(HawDBError::Execution(e.to_string()))
@@ -105,13 +119,23 @@ impl PreparedProjectionFeed {
                     .iter()
                     .filter_map(|name| prepared.read.catalog.label_id(name))
                     .collect();
-                prepared.read.store.capture_projection_source_domains(
-                    total,
-                    source,
-                    task,
-                    Some(labels),
-                    Some(relational_tables),
-                )?
+                let rel_types = (!rel_names.is_empty()).then(|| {
+                    rel_names
+                        .iter()
+                        .filter_map(|name| prepared.read.catalog.rel_type_id(name))
+                        .collect()
+                });
+                prepared
+                    .read
+                    .store
+                    .capture_projection_source_domains_with_relationships(
+                        total,
+                        source,
+                        task,
+                        Some(labels),
+                        Some(relational_tables),
+                        rel_types,
+                    )?
             }
         };
         Ok(PreparedProjectionFullSource {

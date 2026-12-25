@@ -22,6 +22,12 @@ use super::*;
 pub struct RuntimeRetainedMemory {
     pub(super) governor: Arc<RuntimeGovernorInner>,
     bytes: u64,
+    /// Subset of `bytes` charged via [`Self::charge_resident`] for superseded
+    /// resident generations (#1855).
+    resident_bytes: u64,
+    /// Tracks whether this owner currently contributes 1 to
+    /// `superseded_resident_generations` (invariant: true iff `resident_bytes > 0`, #1855).
+    counts_resident_generation: bool,
     process_memory: Option<ProcessMemoryReservation>,
 }
 
@@ -37,6 +43,8 @@ impl RuntimeRetainedMemory {
         Self {
             governor,
             bytes,
+            resident_bytes: 0,
+            counts_resident_generation: false,
             process_memory,
         }
     }
@@ -49,14 +57,31 @@ impl RuntimeRetainedMemory {
     /// ledger lock. Dropping the returned owner delivers notifications later.
     pub(crate) fn split_refund(&mut self, bytes: u64) -> Self {
         assert!(bytes <= self.bytes);
+        let resident_split = bytes.min(self.resident_bytes);
+        let remaining_resident = self.resident_bytes - resident_split;
+        let child_counts = if resident_split == 0 {
+            false
+        } else if remaining_resident == 0 {
+            std::mem::take(&mut self.counts_resident_generation)
+        } else if self.counts_resident_generation {
+            let mut state = mutex_lock(&self.governor.state);
+            state.superseded_resident_generations =
+                state.superseded_resident_generations.saturating_add(1);
+            true
+        } else {
+            false
+        };
         let process_memory = self
             .process_memory
             .as_mut()
             .map(|owner| owner.split_excess(self.bytes - bytes));
         self.bytes -= bytes;
+        self.resident_bytes = remaining_resident;
         Self {
             governor: self.governor.clone(),
             bytes,
+            resident_bytes: resident_split,
+            counts_resident_generation: child_counts,
             process_memory,
         }
     }
@@ -80,9 +105,29 @@ impl RuntimeRetainedMemory {
         if bytes == 0 {
             return;
         }
-        let mut state = mutex_lock(&self.governor.state);
-        state.admitted_memory_bytes = state.admitted_memory_bytes.saturating_add(bytes);
+        {
+            let mut state = mutex_lock(&self.governor.state);
+            state.admitted_memory_bytes = state.admitted_memory_bytes.saturating_add(bytes);
+            if !self.counts_resident_generation {
+                state.superseded_resident_generations =
+                    state.superseded_resident_generations.saturating_add(1);
+                self.counts_resident_generation = true;
+            }
+            state.superseded_resident_bytes = state.superseded_resident_bytes.saturating_add(bytes);
+            state.superseded_resident_charges = state.superseded_resident_charges.saturating_add(1);
+        }
         self.bytes = self.bytes.saturating_add(bytes);
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
+        self.governor.record(RuntimeTelemetryEvent {
+            kind: RuntimeTelemetryEventKind::ResidentGenerationCharged,
+            priority: None,
+            work_kind: None,
+            admission_code: None,
+            retryable: None,
+            elapsed_micros: 0,
+            wait_target: None,
+            wait_deadline_remaining_micros: None,
+        });
     }
 
     pub(super) fn merge(&mut self, incoming: &mut Self) -> bool {
@@ -101,23 +146,46 @@ impl RuntimeRetainedMemory {
             }
             _ => return false,
         }
+        let incoming_resident = incoming.resident_bytes;
+        let incoming_counts = incoming.counts_resident_generation;
+        if self.counts_resident_generation && incoming_counts {
+            let mut state = mutex_lock(&self.governor.state);
+            state.superseded_resident_generations =
+                state.superseded_resident_generations.saturating_sub(1);
+        }
         self.bytes = bytes;
+        self.resident_bytes = self.resident_bytes.saturating_add(incoming_resident);
+        self.counts_resident_generation |= incoming_counts;
         incoming.bytes = 0;
+        incoming.resident_bytes = 0;
+        incoming.counts_resident_generation = false;
         incoming.process_memory = None;
         true
     }
 
     pub(super) fn shrink_to(&mut self, bytes: u64) {
         let released = self.bytes - bytes;
+        let resident_released = released.min(self.resident_bytes);
         if let Some(memory) = &mut self.process_memory {
             memory.shrink_to(bytes);
         }
         let next = {
             let mut state = mutex_lock(&self.governor.state);
             state.admitted_memory_bytes -= released;
+            if resident_released > 0 {
+                state.superseded_resident_bytes = state
+                    .superseded_resident_bytes
+                    .saturating_sub(resident_released);
+                if resident_released == self.resident_bytes && self.counts_resident_generation {
+                    state.superseded_resident_generations =
+                        state.superseded_resident_generations.saturating_sub(1);
+                    self.counts_resident_generation = false;
+                }
+            }
             selected_admission_signal_if_waiting(&state)
         };
         self.bytes = bytes;
+        self.resident_bytes -= resident_released;
         if let Some(next) = next {
             next.notify();
         }
@@ -194,6 +262,18 @@ impl RuntimeRetainedMemory {
     /// fold the governor-state update into one critical section.
     pub(super) fn drain_for_fused_drop(&mut self) -> u64 {
         self.process_memory.take();
+        let resident_released = std::mem::take(&mut self.resident_bytes);
+        let counts_generation = std::mem::take(&mut self.counts_resident_generation);
+        if resident_released > 0 || counts_generation {
+            let mut state = mutex_lock(&self.governor.state);
+            state.superseded_resident_bytes = state
+                .superseded_resident_bytes
+                .saturating_sub(resident_released);
+            if counts_generation {
+                state.superseded_resident_generations =
+                    state.superseded_resident_generations.saturating_sub(1);
+            }
+        }
         std::mem::take(&mut self.bytes)
     }
 }
@@ -239,6 +319,8 @@ impl RuntimePermit {
         let retained = RuntimeRetainedMemory {
             governor: Arc::clone(&self.governor),
             bytes: self.request.reserved_memory_bytes(),
+            resident_bytes: 0,
+            counts_resident_generation: false,
             process_memory: self.process_memory_reservation.take(),
         };
         self.request.memory_bytes = 0;
@@ -260,6 +342,8 @@ impl RuntimePermit {
         let retained = RuntimeRetainedMemory {
             governor: Arc::clone(&self.governor),
             bytes: self.request.reserved_memory_bytes(),
+            resident_bytes: 0,
+            counts_resident_generation: false,
             process_memory: self.process_memory_reservation.take(),
         };
         self.request.memory_bytes = 0;
@@ -277,6 +361,8 @@ impl RuntimePermit {
         RuntimeRetainedMemory {
             governor: Arc::clone(&self.governor),
             bytes: 0,
+            resident_bytes: 0,
+            counts_resident_generation: false,
             process_memory: None,
         }
     }
@@ -490,12 +576,21 @@ impl Drop for RuntimeRetainedMemory {
         // Policy notifications may lock the governor; never deliver them under
         // its state lock. The temporary overlap is conservatively charged.
         let had_process_memory = self.process_memory.take().is_some();
-        if self.bytes == 0 && !had_process_memory {
+        if self.bytes == 0 && !had_process_memory && !self.counts_resident_generation {
             return;
         }
         let next = {
             let mut state = mutex_lock(&self.governor.state);
             state.admitted_memory_bytes = state.admitted_memory_bytes.saturating_sub(self.bytes);
+            if self.resident_bytes > 0 {
+                state.superseded_resident_bytes = state
+                    .superseded_resident_bytes
+                    .saturating_sub(self.resident_bytes);
+            }
+            if self.counts_resident_generation {
+                state.superseded_resident_generations =
+                    state.superseded_resident_generations.saturating_sub(1);
+            }
             selected_admission_signal_if_waiting(&state)
         };
         if let Some(next) = next {

@@ -19,6 +19,7 @@ pub fn predicate_variables(predicate: &Predicate) -> BTreeSet<String> {
 /// aggregates, writes or nondeterministic functions, so its variables decide
 /// alone whether it can run early. The matches are exhaustive so a new
 /// construct must state what it reads.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn predicate_names(predicate: &Predicate, names: &mut BTreeSet<String>) {
     match predicate {
         Predicate::And(children) | Predicate::Or(children) => {
@@ -71,6 +72,7 @@ fn predicate_names(predicate: &Predicate, names: &mut BTreeSet<String>) {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn expression_names(expression: &ProjectionExpression, names: &mut BTreeSet<String>) {
     match expression {
         ProjectionExpression::Variable { variable }

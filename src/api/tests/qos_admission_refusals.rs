@@ -452,3 +452,241 @@ fn storage_checkpoint_entry_points_defer_typed_and_retry() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+#[test]
+fn background_checkpoint_above_per_task_cap_is_clamped_and_preserves_stricter_limits() {
+    let path = unique_test_dir("background_checkpoint_qos_clamp_2034");
+    let mut db = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            max_wal_replay_bytes: Some(256 * 1024),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    let _suspension = db.suspend_automatic_checkpoint_for_startup().unwrap();
+    // Seed > 1,024 records in one batch so checkpoint_estimated_operations()
+    // exceeds the default 1,024 cap, then append until WAL soft pressure fires.
+    let mut next_id = 0_i64;
+    let payload = "x".repeat(128);
+    let mut tx = db.begin_transaction().unwrap();
+    for _ in 0..1_100 {
+        tx.query_with_params(
+            "CREATE (:Memory {id: $id, payload: $payload})",
+            &BTreeMap::from([
+                ("id".to_string(), Value::Int(next_id)),
+                ("payload".to_string(), Value::String(payload.clone())),
+            ]),
+        )
+        .unwrap();
+        next_id += 1;
+    }
+    tx.commit().unwrap();
+    while !db
+        .storage_pressure_snapshot()
+        .unwrap()
+        .recommends_checkpoint()
+    {
+        assert!(next_id < 2_500, "WAL never reached soft pressure threshold");
+        db.query_with_params(
+            "CREATE (:Memory {id: $id, payload: $payload})",
+            &BTreeMap::from([
+                ("id".to_string(), Value::Int(next_id)),
+                ("payload".to_string(), Value::String(payload.clone())),
+            ]),
+        )
+        .unwrap();
+        next_id += 1;
+    }
+    let raw_ops = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .checkpoint_estimated_operations();
+    assert!(raw_ops > 1_024, "expected > 1024 dirty ops, got {raw_ops}");
+
+    // The public plan and background_maintenance_candidates clamp the QoS
+    // charge to the policy's per-task cap while keeping the real unclamped debt
+    // in hint.recent_delta_operations.
+    let plan = db
+        .storage_checkpoint_background_work_plan(BackgroundWorkHint::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.request.estimated_operations, 1_024);
+    assert!(plan.hint.recent_delta_operations >= raw_ops);
+
+    let candidates = db
+        .background_maintenance_candidates(
+            None,
+            BackgroundMaintenanceOptions {
+                include_schema_maintenance: false,
+                include_property_index_projection: false,
+                include_search_projection_graph_delta_freshness: false,
+                include_search_projection_rebuild: false,
+                include_search_projection_metadata_repair: false,
+                include_hawdb_lightning_bootstrap_export: false,
+                include_external_content_artifact_jobs: false,
+                ..BackgroundMaintenanceOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].kind,
+        BackgroundMaintenanceKind::StorageCheckpoint
+    );
+    assert_eq!(candidates[0].plan.request.estimated_operations, 1_024);
+    assert!(candidates[0].plan.hint.recent_delta_operations >= raw_ops);
+
+    // rank_background_maintenance clamps to the caller-supplied policy.
+    let stricter_cap = LocalQosPolicy {
+        max_background_operations: Some(64),
+        ..LocalQosPolicy::default()
+    };
+    let ranked = db
+        .rank_background_maintenance(
+            None,
+            &stricter_cap,
+            &LocalQosState::default(),
+            BackgroundMaintenanceOptions {
+                include_schema_maintenance: false,
+                include_property_index_projection: false,
+                include_search_projection_graph_delta_freshness: false,
+                include_search_projection_rebuild: false,
+                include_search_projection_metadata_repair: false,
+                include_hawdb_lightning_bootstrap_export: false,
+                include_external_content_artifact_jobs: false,
+                ..BackgroundMaintenanceOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].plan.request.estimated_operations, 64);
+    assert!(matches!(ranked[0].decision.admission, QosAdmission::Admit));
+
+    // Stricter host policies still refuse cleanly without poisoning.
+    let disabled = LocalQosPolicy {
+        background_enabled: false,
+        ..LocalQosPolicy::default()
+    };
+    assert!(matches!(
+        db.checkpoint_background(
+            &disabled,
+            &LocalQosState::default(),
+            BackgroundWorkHint::default()
+        ),
+        Err(HawDBError::CapabilityUnavailable {
+            capability: hawdb_core::RuntimeCapability::BackgroundMaintenance,
+            ..
+        })
+    ));
+
+    let zero_cap = LocalQosPolicy {
+        max_background_operations: Some(0),
+        ..LocalQosPolicy::default()
+    };
+    assert!(matches!(
+        db.checkpoint_background(
+            &zero_cap,
+            &LocalQosState::default(),
+            BackgroundWorkHint::default()
+        ),
+        Err(HawDBError::RuntimeAdmissionRefused(_))
+    ));
+
+    let mut class_limits = [None; crate::WORK_CLASS_COUNT];
+    class_limits[WorkClass::Mutation.as_index()] = Some(64);
+    let class_capped = LocalQosPolicy {
+        max_background_operations_by_class: class_limits,
+        ..LocalQosPolicy::default()
+    };
+    assert!(matches!(
+        db.checkpoint_background(
+            &class_capped,
+            &LocalQosState::default(),
+            BackgroundWorkHint::default(),
+        ),
+        Err(HawDBError::RuntimeAdmissionRefused(_))
+    ));
+
+    let full_total = LocalQosState {
+        running_background_operations: LocalQosPolicy::default()
+            .max_total_background_operations
+            .unwrap(),
+        ..LocalQosState::default()
+    };
+    assert!(matches!(
+        db.checkpoint_background(
+            &LocalQosPolicy::default(),
+            &full_total,
+            BackgroundWorkHint::default(),
+        ),
+        Err(HawDBError::RuntimeAdmissionRefused(_))
+    ));
+    assert!(!db.storage_handle_poisoned().unwrap());
+
+    // Default LocalQosPolicy now admits and completes both background paths.
+    db.checkpoint_background(
+        &LocalQosPolicy::default(),
+        &LocalQosState::default(),
+        BackgroundWorkHint::default(),
+    )
+    .unwrap();
+    let after = db.storage_pressure_snapshot().unwrap();
+    assert_eq!(after.current_commit_epoch, after.checkpoint_commit_epoch);
+
+    // Trigger pressure again above 1,024 ops and verify the scheduled path too.
+    let mut tx = db.begin_transaction().unwrap();
+    for _ in 0..1_100 {
+        tx.query_with_params(
+            "CREATE (:Memory {id: $id, payload: $payload})",
+            &BTreeMap::from([
+                ("id".to_string(), Value::Int(next_id)),
+                ("payload".to_string(), Value::String(payload.clone())),
+            ]),
+        )
+        .unwrap();
+        next_id += 1;
+    }
+    tx.commit().unwrap();
+    while !db
+        .storage_pressure_snapshot()
+        .unwrap()
+        .recommends_checkpoint()
+    {
+        db.query_with_params(
+            "CREATE (:Memory {id: $id, payload: $payload})",
+            &BTreeMap::from([
+                ("id".to_string(), Value::Int(next_id)),
+                ("payload".to_string(), Value::String(payload.clone())),
+            ]),
+        )
+        .unwrap();
+        next_id += 1;
+    }
+    assert!(db
+        .storage_pressure_snapshot()
+        .unwrap()
+        .recommends_checkpoint());
+    let raw_ops_2 = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .checkpoint_estimated_operations();
+    assert!(
+        raw_ops_2 > 1_024,
+        "expected > 1024 dirty ops, got {raw_ops_2}"
+    );
+    db.checkpoint_scheduled_background(BackgroundWorkHint::default())
+        .unwrap();
+    let after_2 = db.storage_pressure_snapshot().unwrap();
+    assert_eq!(
+        after_2.current_commit_epoch,
+        after_2.checkpoint_commit_epoch
+    );
+
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

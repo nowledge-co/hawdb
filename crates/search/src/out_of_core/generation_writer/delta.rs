@@ -72,17 +72,37 @@ impl SearchOutOfCoreGenerationUpdate {
             });
         }
         if operation_count > options.max_delta_operations.get() {
-            return Err(HawDBError::Storage(format!(
-                "incremental projection update operation count {operation_count} exceeded the generation admission {}",
-                options.max_delta_operations
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::WorkUnits,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "incremental projection update",
+                requested: operation_count as u64,
+                used: 0,
+                budget: options.max_delta_operations.get() as u64,
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_delta_operations",
+                message: format!(
+                    "incremental projection update operation count {operation_count} exceeded the generation admission {}",
+                    options.max_delta_operations
+                ),
+            }
+            .into_error());
         }
         let delta_working_bytes = delta_working_bytes(&delta, &task)?;
         if delta_working_bytes > options.max_delta_working_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "incremental projection update requires {delta_working_bytes} bytes, exceeding the generation admission {}",
-                options.max_delta_working_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "incremental projection update",
+                requested: delta_working_bytes,
+                used: 0,
+                budget: options.max_delta_working_bytes.get(),
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_delta_working_bytes",
+                message: format!(
+                    "incremental projection update requires {delta_working_bytes} bytes, exceeding the generation admission {}",
+                    options.max_delta_working_bytes
+                ),
+            }
+            .into_error());
         }
 
         let source_graph_commit_epoch_before = reader.source_graph_commit_epoch();

@@ -226,6 +226,7 @@ enum StreamingPredicate {
 }
 
 impl StreamingPredicate {
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn bind_with<'s>(
         predicate: &SqlPredicate,
         parameters: &[Value],

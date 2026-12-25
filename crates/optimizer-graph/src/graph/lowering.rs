@@ -865,6 +865,7 @@ fn vector_plan_top_k(plan: &hawdb_plan_cypher::VectorPhysicalPlan) -> Option<usi
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn logical_group_count(logical: &LogicalPlan) -> usize {
     match logical {
         LogicalPlan::VectorIndexSearch(scan) => {
@@ -1618,6 +1619,7 @@ fn finalize_physical_plan(
     finalized
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn finalize_required_node_properties(
     plan: PhysicalPlan,
     decisions: &mut Vec<String>,
@@ -1950,6 +1952,7 @@ fn collect_access_properties(access: &NodeProjectionAccess, required: &mut BTree
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_predicate_properties(
     predicate: &Predicate,
     variable: &str,
@@ -2059,6 +2062,7 @@ fn collect_predicate_properties(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_projection_properties(
     expression: &ProjectionExpression,
     variable: &str,

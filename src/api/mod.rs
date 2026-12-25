@@ -87,11 +87,12 @@ pub use database_projection::SearchProjectionEpochAdvanceVerification;
 mod database_query;
 mod database_transactions;
 mod transactions;
-pub(crate) use observability::sql_statement_kind;
+pub(crate) use observability::{sql_statement_kind, StatementRecorder};
 use transactions::*;
 pub(crate) use transactions::{
     commit_database_transaction_state, execute_concurrent_graph_transaction_request,
     execute_recorded_database_transaction_sql_request,
+    prepare_graph_transaction_request_for_admission,
 };
 mod graph_adapter;
 mod graph_fold;
@@ -136,7 +137,8 @@ pub(crate) use concurrent::set_commit_boundary_hook;
 #[cfg(test)]
 pub(crate) use concurrent::AutocommitMutationPhase;
 pub(crate) use concurrent::{
-    ExclusiveDatabaseLease, PublishedConcurrentRead, SharedDatabaseGuard, SharedDatabaseOwner,
+    sql_statement_uses_snapshot, ExclusiveDatabaseLease, PublishedConcurrentRead,
+    SharedDatabaseGuard, SharedDatabaseOwner,
 };
 mod vector_index;
 pub use vector_index::{
@@ -200,7 +202,7 @@ pub use query_preparation_metrics::{query_preparation_metrics, QueryPreparationM
 mod sql_runtime;
 #[cfg(feature = "tokio-runtime")]
 pub(crate) use sql_runtime::PreparedRuntimeSql;
-pub(crate) use sql_runtime::RuntimeSqlPlanningSnapshot;
+pub(crate) use sql_runtime::{sql_work_request, RuntimeSqlPlanningSnapshot};
 mod retained_query;
 pub(crate) use retained_query::EmbeddedRuntimeBinding;
 pub use retained_query::{
@@ -211,11 +213,13 @@ pub use retained_query::{
     RetainedQueryBatch, RetainedQueryCursor, RetainedQueryError, RetainedQueryOptions,
     RetainedQueryProfile, RetainedQueryStatus,
 };
+mod relationship_search;
 mod resource_profile;
 mod runtime_cell;
 mod search_projection_catch_up;
 mod search_projection_consumer;
 mod statement_shape;
+pub use relationship_search::*;
 pub use search_projection_consumer::*;
 mod system_schema;
 mod system_variables;
@@ -439,9 +443,9 @@ impl DatabaseCheckpointSource {
             database_maintenance::ExplicitCheckpointWork::Measured(memory) => self
                 .store
                 .prepare_checkpoint_with_work_context(&self.catalog, &memory.work_context())?,
-            database_maintenance::ExplicitCheckpointWork::CallerPermit(work) => self
+            database_maintenance::ExplicitCheckpointWork::CallerPermit(caller) => self
                 .store
-                .prepare_explicit_checkpoint(&self.catalog, work, "explicit checkpoint")?,
+                .prepare_explicit_checkpoint(&self.catalog, caller.work(), "explicit checkpoint")?,
             database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
                 let admission = admission.get_mut();
                 self.store.refresh_explicit_checkpoint_ceiling(admission)?;
@@ -854,6 +858,8 @@ fn configure_search_projection_changefeed(store: &mut GraphStore, config: &Datab
         config.max_search_projection_change_log_entries,
     );
     store.set_max_search_projection_change_log_bytes(config.max_search_projection_change_log_bytes);
+    store.set_capture_relationship_search_changes(config.capture_relationship_search_changes);
+    store.set_relationship_change_capture_limits(config.relationship_change_capture_limits);
 }
 
 fn configure_relational_fast_paths(store: &mut GraphStore, config: &DatabaseConfig) {

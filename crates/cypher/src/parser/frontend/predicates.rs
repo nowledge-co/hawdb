@@ -144,8 +144,8 @@ impl Transformer<'_> {
                         let value = self.source(
                             param,
                             ValueExpressionKind::Parameter(
-                                self.text(self.tree.required(param, rule_id!("v_identifier")))
-                                    .to_owned(),
+                                self.ident(self.tree.required(param, rule_id!("v_identifier")))
+                                    .into_owned(),
                             ),
                         );
                         self.source(param, ScalarExpressionKind::Value(value))
@@ -242,8 +242,8 @@ impl Transformer<'_> {
                     self.source(
                         self.tree.required(selected, rule_id!("v_identifier")),
                         ScalarExpressionKind::Variable(
-                            self.text(self.tree.required(selected, rule_id!("v_identifier")))
-                                .to_owned(),
+                            self.ident(self.tree.required(selected, rule_id!("v_identifier")))
+                                .into_owned(),
                         ),
                     )
                 };
@@ -271,6 +271,8 @@ impl Transformer<'_> {
                                     | ScalarBinaryOp::Gt
                                     | ScalarBinaryOp::Gte
                                     | ScalarBinaryOp::Contains
+                                    | ScalarBinaryOp::StartsWith
+                                    | ScalarBinaryOp::EndsWith
                                     | ScalarBinaryOp::ListContains
                                     | ScalarBinaryOp::In
                                     | ScalarBinaryOp::And
@@ -317,10 +319,23 @@ impl Transformer<'_> {
                 {
                     return self.where_comparisons(left, comparisons, depth, true);
                 }
-                Ok(PropertyPredicate::ExpressionContains {
-                    expression: left,
-                    value: self.scalar(self.tree.required(tail, rule_id!("x_scalar")), depth)?,
-                })
+                let op =
+                    self.contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
+                let value =
+                    self.case_scalar(self.tree.required(tail, rule_id!("x_case_scalar")), depth)?;
+                match op {
+                    ScalarBinaryOp::Contains => Ok(PropertyPredicate::ExpressionContains {
+                        expression: left,
+                        value,
+                    }),
+                    ScalarBinaryOp::StartsWith | ScalarBinaryOp::EndsWith => {
+                        Ok(PropertyPredicate::ExpressionEq {
+                            expression: super::expressions::scalar_binary(left, op, value),
+                            value: true_scalar(),
+                        })
+                    }
+                    _ => unreachable!("handled before string predicates"),
+                }
             }
             _ => unreachable!("predicate atom"),
         }
@@ -444,8 +459,8 @@ impl Transformer<'_> {
     fn id_predicate(&mut self, node: NodeId, depth: usize) -> Result<PropertyPredicate> {
         let call = self.tree.required(node, rule_id!("w_id_call"));
         let variable = self
-            .text(self.tree.required(call, rule_id!("v_identifier")))
-            .to_owned();
+            .ident(self.tree.required(call, rule_id!("v_identifier")))
+            .into_owned();
         if let Some(in_node) = self.tree.child(node, rule_id!("w_in")) {
             let expression = self.source(call, ScalarExpressionKind::Id(variable.clone()));
             return self.in_predicate(node, expression, in_node, depth, Some(variable));

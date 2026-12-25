@@ -136,6 +136,17 @@ impl GraphStore {
     ) -> Result<PropertyId> {
         let table_id = ensure_table_descriptor(catalog, table_kind, table);
         if let Some(id) = catalog.property_descriptor_id(table_id, property) {
+            if let Some(existing) = catalog.property_descriptor(id) {
+                ensure_property_declaration_matches(
+                    table,
+                    property,
+                    existing,
+                    value_type,
+                    nullable,
+                    None,
+                    "create_property_descriptor",
+                )?;
+            }
             return Ok(id);
         }
         let (ops, declared, state) = property_declaration_ops(
@@ -1357,6 +1368,12 @@ impl GraphStore {
             let crate::schema::ConstraintSubject::Node(label_id) = constraint.subject else {
                 continue;
             };
+            // Track every touched holder in `seen_values` so a same-transaction
+            // conflict against an untouched-property holder is still caught
+            // when the index/scan skips `touched.nodes`, but only probe/scan
+            // nodes that were created, gained the label, or changed the
+            // constrained property (#2018).
+            let mut seen_values = BTreeMap::<&Value, NodeId>::new();
             let mut touched_values = BTreeMap::<&Value, NodeId>::new();
             for node_id in &touched.nodes {
                 let Some(node) = nodes.get(node_id) else {
@@ -1371,12 +1388,19 @@ impl GraphStore {
                 if value == &Value::Null {
                     continue;
                 }
-                if let Some(previous) = touched_values.insert(value, node.id) {
+                if let Some(previous) = seen_values.insert(value, node.id) {
                     let label = catalog.label_name(label_id).unwrap_or("<unknown>");
                     return Err(HawDBError::Storage(format!(
                         "unique constraint violation on :{label}({}) for nodes {} and {}",
                         constraint.property, previous.0, node.id.0
                     )));
+                }
+                let unchanged = self.nodes.get(node_id).is_some_and(|before| {
+                    before.labels.contains(&label_id)
+                        && before.properties.get(&constraint.property) == Some(value)
+                });
+                if !unchanged {
+                    touched_values.insert(value, node.id);
                 }
             }
             if touched_values.is_empty() {
@@ -1390,6 +1414,8 @@ impl GraphStore {
             if catalog.has_scalar_property_index(label_id, &constraint.property) {
                 let mut first_violation: Option<(NodeId, NodeId)> = None;
                 for (value, touched_id) in touched_values {
+                    #[cfg(test)]
+                    record_unique_index_probe();
                     let key = (label_id, constraint.property.clone(), value.clone());
                     let Some(posting) = self.property_index.get(&key) else {
                         continue;
@@ -1412,6 +1438,8 @@ impl GraphStore {
                     )));
                 }
             } else {
+                #[cfg(test)]
+                record_unique_full_scan();
                 for node in nodes.values() {
                     if touched.nodes.contains(&node.id) || !node.labels.contains(&label_id) {
                         continue;
@@ -1446,6 +1474,7 @@ impl GraphStore {
             else {
                 continue;
             };
+            let mut seen_values = BTreeMap::<&Value, RelId>::new();
             let mut touched_values = BTreeMap::<&Value, RelId>::new();
             for rel_id in &touched.relationships {
                 let Some(relationship) = relationships.get(rel_id) else {
@@ -1460,12 +1489,19 @@ impl GraphStore {
                 if value == &Value::Null {
                     continue;
                 }
-                if let Some(previous) = touched_values.insert(value, relationship.id) {
+                if let Some(previous) = seen_values.insert(value, relationship.id) {
                     let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
                     return Err(HawDBError::Storage(format!(
                         "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",
                         constraint.property, previous.0, relationship.id.0
                     )));
+                }
+                let unchanged = self.relationships.get(rel_id).is_some_and(|before| {
+                    before.rel_type == rel_type_id
+                        && before.properties.get(&constraint.property) == Some(value)
+                });
+                if !unchanged {
+                    touched_values.insert(value, relationship.id);
                 }
             }
             if touched_values.is_empty() {
@@ -1475,6 +1511,8 @@ impl GraphStore {
             // every property of every resident relationship.
             let mut first_violation: Option<(RelId, RelId)> = None;
             for (value, touched_id) in touched_values {
+                #[cfg(test)]
+                record_unique_index_probe();
                 let key = (rel_type_id, constraint.property.clone(), value.clone());
                 let Some(posting) = self.relationship_property_index.get(&key) else {
                     continue;

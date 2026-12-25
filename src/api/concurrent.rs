@@ -202,6 +202,7 @@ pub struct ConcurrentDatabaseTransaction {
     task_context: Option<hawdb_core::RuntimeTaskContext>,
     // Dropped after workspace fields; queued requests retain another owner.
     admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+    recorder: super::StatementRecorder,
 }
 
 impl ConcurrentDatabase {
@@ -687,6 +688,7 @@ impl ConcurrentDatabase {
             finished: false,
             task_context: None,
             admission: None,
+            recorder: database.statement_recorder(),
         })
     }
 
@@ -1055,6 +1057,18 @@ impl ConcurrentDatabaseTransaction {
         self.options.mode
     }
 
+    #[cfg(test)]
+    pub(super) fn poison_storage_handle_for_test(&self) {
+        self.state
+            .graph_transaction
+            .as_ref()
+            .expect("concurrent transaction owns graph workspace")
+            .store()
+            .poison_on_storage_error::<()>(&Err(HawDBError::StorageIntegrity(
+                "test-injected integrity failure".to_string(),
+            )));
+    }
+
     pub fn query(&mut self, cypher_text: &str) -> Result<QueryOutput> {
         self.query_with_params(cypher_text, &BTreeMap::new())
     }
@@ -1220,12 +1234,16 @@ impl ConcurrentDatabaseTransaction {
         &mut self,
         request: super::SqlQueryRequest<'_>,
     ) -> Result<super::SqlStatementResult> {
+        let started = Instant::now();
         self.ensure_active()?;
         let task = super::query_request::bind_request_context(
             self.task_context.as_ref(),
             request.task_context,
         )?;
         super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
+        if let Some(graph_tx) = &self.state.graph_transaction {
+            graph_tx.store().ensure_usable()?;
+        }
         let sql_text = request.sql;
         let parameters = request.parameters;
         if let Some(dependencies) = &mut self.state.read_dependencies {
@@ -1242,6 +1260,11 @@ impl ConcurrentDatabaseTransaction {
             reject_optimistic_locking_select(&prepared)?;
         }
         self.ensure_active()?;
+        let statement_kind = super::observability::sql_statement_kind(prepared.statement());
+        let reads = matches!(
+            prepared.statement(),
+            SqlStatement::Select(_) | SqlStatement::Query(_) | SqlStatement::Explain(_)
+        );
         let result = execute_database_transaction_prepared_sql(
             &self.runtime,
             &mut self.state,
@@ -1255,6 +1278,17 @@ impl ConcurrentDatabaseTransaction {
                 output_limits: request.output_limits,
                 join_planning: request.join_planning,
             },
+        );
+        if reads && let Some(graph_tx) = &self.state.graph_transaction {
+            graph_tx.store().poison_on_storage_error(&result);
+        }
+        self.recorder.record_statement_execution(
+            "sql",
+            sql_text,
+            statement_kind,
+            started,
+            result.as_ref().map(|result| &result.output),
+            StatementExecutionContext::default(),
         );
         if result.is_ok() {
             self.successful_statements = self.successful_statements.saturating_add(1);
@@ -1680,7 +1714,7 @@ fn reject_optimistic_locking_select(
     Ok(())
 }
 
-pub(super) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
+pub(crate) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
     match statement {
         SqlStatement::Select(select) => select.lock_strength.is_none(),
         SqlStatement::Query(query) => !query.contains_locking_clause(),

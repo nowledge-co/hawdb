@@ -197,6 +197,7 @@ mod relationship_patterns;
 mod relationship_property_mutations;
 mod relationship_property_seeds;
 mod relationship_reads;
+mod relationship_search_projection;
 mod relationship_type_disjunction;
 mod relationship_value_point_reads;
 mod relationship_writes_from_rows;

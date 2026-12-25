@@ -483,6 +483,145 @@ fn cypher_access_control_filters_adjacency_targets_before_projection() {
 
 #[cfg(feature = "acl")]
 #[test]
+fn cypher_access_control_optional_match_preserves_row_when_only_target_is_hidden() {
+    let mut db = Database::new_with_config(DatabaseConfig {
+        runtime_capabilities: RuntimeCapabilities::default()
+            .with(RuntimeCapability::AccessControl, true),
+        ..DatabaseConfig::default()
+    });
+    db.query("CREATE (:Memory {id: 'seed', title: 'Seed', space_id: 'allowed'})")
+        .unwrap();
+    db.query("CREATE (:Entity {id: 'hidden', name: 'Hidden', space_id: 'denied'})")
+        .unwrap();
+    db.query(
+        "MATCH (m:Memory {id: 'seed'}), (e:Entity {id: 'hidden'}) CREATE (m)-[:MENTIONS]->(e)",
+    )
+    .unwrap();
+
+    let access = QueryAccessControlContext::visibility_scope(7, "space_id", "allowed");
+    let hidden_rows = db
+        .explain_analyze_query_with_params_access_control(
+            "MATCH (m:Memory {id: 'seed'}) OPTIONAL MATCH (m)-[r:MENTIONS]->(e:Entity) \
+             RETURN m.id AS m, e.id AS e, r IS NULL AS missing_rel",
+            &BTreeMap::new(),
+            access.clone(),
+        )
+        .unwrap()
+        .output
+        .rows;
+    assert_eq!(hidden_rows.len(), 1, "{hidden_rows:?}");
+    assert_eq!(hidden_rows[0].get("m"), Some(&Value::String("seed".into())));
+    assert_eq!(hidden_rows[0].get("e"), Some(&Value::Null));
+    assert_eq!(hidden_rows[0].get("missing_rel"), Some(&Value::Bool(true)));
+
+    // Absent optional edge must be indistinguishable from a hidden optional target.
+    let absent_rows = db
+        .explain_analyze_query_with_params_access_control(
+            "MATCH (m:Memory {id: 'seed'}) OPTIONAL MATCH (m)-[r:ABSENT]->(e:Entity) \
+             RETURN m.id AS m, e.id AS e, r IS NULL AS missing_rel",
+            &BTreeMap::new(),
+            access,
+        )
+        .unwrap()
+        .output
+        .rows;
+    assert_eq!(absent_rows, hidden_rows);
+}
+
+#[cfg(feature = "acl")]
+#[test]
+fn cypher_access_control_optional_match_keeps_only_visible_targets_when_mixed() {
+    let mut db = Database::new_with_config(DatabaseConfig {
+        runtime_capabilities: RuntimeCapabilities::default()
+            .with(RuntimeCapability::AccessControl, true),
+        ..DatabaseConfig::default()
+    });
+    db.query("CREATE (:Memory {id: 'seed', title: 'Seed', space_id: 'allowed'})")
+        .unwrap();
+    db.query("CREATE (:Entity {id: 'visible', name: 'Visible', space_id: 'allowed'})")
+        .unwrap();
+    db.query("CREATE (:Entity {id: 'hidden', name: 'Hidden', space_id: 'denied'})")
+        .unwrap();
+    db.query(
+        "MATCH (m:Memory {id: 'seed'}), (e:Entity {id: 'visible'}) CREATE (m)-[:MENTIONS]->(e)",
+    )
+    .unwrap();
+    db.query(
+        "MATCH (m:Memory {id: 'seed'}), (e:Entity {id: 'hidden'}) CREATE (m)-[:MENTIONS]->(e)",
+    )
+    .unwrap();
+
+    let rows = db
+        .explain_analyze_query_with_params_access_control(
+            "MATCH (m:Memory {id: 'seed'}) OPTIONAL MATCH (m)-[:MENTIONS]->(e:Entity) \
+             RETURN m.id AS m, e.id AS e ORDER BY e",
+            &BTreeMap::new(),
+            QueryAccessControlContext::visibility_scope(7, "space_id", "allowed"),
+        )
+        .unwrap()
+        .output
+        .rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].get("m"), Some(&Value::String("seed".into())));
+    assert_eq!(rows[0].get("e"), Some(&Value::String("visible".into())));
+}
+
+#[cfg(feature = "acl")]
+#[test]
+fn cypher_access_control_optional_match_variable_length_preserves_row_when_targets_hidden() {
+    let mut db = Database::new_with_config(DatabaseConfig {
+        runtime_capabilities: RuntimeCapabilities::default()
+            .with(RuntimeCapability::AccessControl, true),
+        ..DatabaseConfig::default()
+    });
+    db.query("CREATE (:Memory {id: 'seed', title: 'Seed', space_id: 'allowed'})")
+        .unwrap();
+    db.query("CREATE (:Entity {id: 'h1', name: 'H1', space_id: 'denied'})")
+        .unwrap();
+    db.query("CREATE (:Entity {id: 'h2', name: 'H2', space_id: 'denied'})")
+        .unwrap();
+    db.query("MATCH (m:Memory {id: 'seed'}), (e:Entity {id: 'h1'}) CREATE (m)-[:MENTIONS]->(e)")
+        .unwrap();
+    db.query("MATCH (a:Entity {id: 'h1'}), (b:Entity {id: 'h2'}) CREATE (a)-[:MENTIONS]->(b)")
+        .unwrap();
+
+    let access = QueryAccessControlContext::visibility_scope(7, "space_id", "allowed");
+    // Parser rejects variable-length OPTIONAL MATCH directly (see
+    // `crates/cypher/src/parser/frontend/transform.rs`); verify that boundary
+    // explicitly and exercise the equivalent chained two-hop optional path.
+    let parse_error = db
+        .explain_analyze_query_with_params_access_control(
+            "MATCH (m:Memory {id: 'seed'}) OPTIONAL MATCH (m)-[:MENTIONS*1..2]->(e:Entity) \
+             RETURN m.id AS m, e.id AS e",
+            &BTreeMap::new(),
+            access.clone(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&parse_error, HawDBError::Parse(msg) if msg.contains("OPTIONAL MATCH supports only one-hop relationships")),
+        "{parse_error:?}"
+    );
+
+    let rows = db
+        .explain_analyze_query_with_params_access_control(
+            "MATCH (m:Memory {id: 'seed'}) \
+             OPTIONAL MATCH (m)-[:MENTIONS]->(h1:Entity) \
+             OPTIONAL MATCH (h1)-[:MENTIONS]->(h2:Entity) \
+             RETURN m.id AS m, h1.id AS h1, h2.id AS h2",
+            &BTreeMap::new(),
+            access,
+        )
+        .unwrap()
+        .output
+        .rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].get("m"), Some(&Value::String("seed".into())));
+    assert_eq!(rows[0].get("h1"), Some(&Value::Null));
+    assert_eq!(rows[0].get("h2"), Some(&Value::Null));
+}
+
+#[cfg(feature = "acl")]
+#[test]
 fn cypher_access_control_filters_shortest_path_nodes_before_path_projection() {
     let mut db = Database::new_with_config(DatabaseConfig {
         runtime_capabilities: RuntimeCapabilities::default()

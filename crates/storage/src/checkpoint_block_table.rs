@@ -316,6 +316,17 @@ pub fn decode(encoded: &[u8]) -> Result<CheckpointBlockTable, CheckpointBlockTab
 }
 
 fn decode_header(encoded: &[u8], encoded_len: usize) -> Result<usize, CheckpointBlockTableError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(b"SKNBLT", 2, encoded, 1)
+    {
+        return Err(CheckpointBlockTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::CHECKPOINT_BLOCK_TABLE_FORMAT,
+                found,
+                1,
+            ),
+        ));
+    }
     if &encoded[..8] != BLOCK_TABLE_MAGIC {
         return Err(CheckpointBlockTableError::Corrupt(
             "checkpoint block table magic is invalid",
@@ -434,6 +445,7 @@ impl CheckpointBlockTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointBlockTableError {
     UnsupportedVersion { found: u16, supported: u16 },
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(&'static str),
     TooManyEntries { count: usize, max: usize },
     TooLarge { bytes: u64, max: u64 },
@@ -446,6 +458,7 @@ impl Display for CheckpointBlockTableError {
                 formatter,
                 "checkpoint block table format version {found} is unsupported; supported version is {supported}"
             ),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::TooManyEntries { count, max } => write!(
                 formatter,
@@ -459,7 +472,33 @@ impl Display for CheckpointBlockTableError {
     }
 }
 
-impl std::error::Error for CheckpointBlockTableError {}
+impl std::error::Error for CheckpointBlockTableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_checkpoint_block_table_magic_returns_typed_unsupported_format() {
+        assert_eq!(
+            decode_header(b"SKNBLT02", 8),
+            Err(CheckpointBlockTableError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CHECKPOINT_BLOCK_TABLE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        );
+    }
+}

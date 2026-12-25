@@ -170,6 +170,8 @@ pub use projection_full_source::{
 };
 #[path = "store/statistics_refresh.rs"]
 mod statistics_refresh;
+#[doc(hidden)]
+pub use statistics_refresh::StatisticsInstallOutcome;
 #[path = "store/statistics_state.rs"]
 mod statistics_state;
 use statistics_state::{
@@ -349,9 +351,13 @@ pub use hawdb_storage::{
     },
     probe::{probe_storage, BranchStorageProbe, StorageCompatibility, StorageLayout, StorageProbe},
     projection::{
-        ProjectedGraphDefinition, ProjectedGraphStatus, PropertyIndexProjectionRebuildAction,
-        SchemaMaintenanceAction, SchemaMaintenancePlanItem, SearchProjectionChangefeedReadiness,
+        projection_document_id_for_rel_type_and_properties,
+        projection_document_id_for_relationship, ProjectedGraphDefinition, ProjectedGraphStatus,
+        PropertyIndexProjectionRebuildAction, RelationshipChangeCapture,
+        RelationshipChangeCaptureLimits, RelationshipChangeRebuildReason, SchemaMaintenanceAction,
+        SchemaMaintenancePlanItem, SearchProjectionChangefeedReadiness,
         SearchProjectionChangefeedStatus, SearchProjectionGraphChange, SearchProjectionMutationId,
+        SearchProjectionRelationshipChange, SearchProjectionRelationshipChangefeedStatus,
         StorageOpenTimings, StorageReclamationWatermark, StorageRecoveryReport,
         StoreStableIdMapping,
     },
@@ -400,11 +406,13 @@ pub use relational_row_pages::RelationalRowPageRecoveryStatus;
 use relational_row_pages::RelationalRowPageState;
 #[doc(hidden)]
 pub use relational_row_pages::RelationalTransactionRowView;
-use search_projection_change_log::SearchProjectionChangeLog;
 #[doc(hidden)]
 pub use search_projection_change_log::{
     ProjectionFeedCursor, ProjectionFeedError, ProjectionFeedItem, ProjectionFeedLimits,
     ProjectionFeedResource, ProjectionFeedStep, ProjectionFeedUsage,
+};
+use search_projection_change_log::{
+    SearchProjectionChangeLog, SearchProjectionRelationshipChangeLog,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -1026,6 +1034,26 @@ impl AdvancedStatisticsDirtyState {
     fn mutation_operations(self) -> u64 {
         self.mutation_operations
     }
+
+    /// Dirty state accumulated strictly after `snapshot` was captured, or
+    /// `None` if the live dirty counter shrank (for example after another
+    /// refresh cleared it) (#2033).
+    fn delta_since(self, snapshot: Self) -> Option<Self> {
+        let remaining_ops = self
+            .mutation_operations
+            .checked_sub(snapshot.mutation_operations)?;
+        if remaining_ops == 0 {
+            Some(Self::default())
+        } else {
+            Some(Self {
+                node_topology: self.node_topology,
+                relationship_topology: self.relationship_topology,
+                node_properties: self.node_properties,
+                relationship_properties: self.relationship_properties,
+                mutation_operations: remaining_ops,
+            })
+        }
+    }
 }
 
 /// Caller sites of a full optimizer-statistics recomputation.
@@ -1049,6 +1077,7 @@ struct StatisticsRecomputeCounters {
     forced: AtomicU64,
     background_refresh_refused: AtomicU64,
     background_refresh_skipped: AtomicU64,
+    background_refresh_discarded: AtomicU64,
     /// Nanoseconds plus one, so zero means no refresh has run.
     last_refresh_write_guard_hold_nanos: AtomicU64,
     max_refresh_write_guard_hold_nanos: AtomicU64,
@@ -1167,6 +1196,7 @@ pub struct GraphStore {
     projected_graphs: CowSegment<BTreeMap<String, ProjectedGraphDefinition>>,
     projected_graph_artifacts: crate::projection::artifact::CheckpointProjectedGraphRoot,
     stable_id_mapping: CowSegment<StoreStableIdMapping>,
+    stable_id_mapping_reader: Option<Arc<crate::stable_identity::StableIdentityMappingReader>>,
     initial_import_source_fingerprint: Option<String>,
     search_projection_database_identity: Option<hawdb_core::Uuid>,
     search_projection_change_log_start_epoch: u64,
@@ -1176,6 +1206,11 @@ pub struct GraphStore {
     max_search_projection_change_log_bytes: Option<usize>,
     search_projection_primary_key_capture_limits:
         hawdb_storage::relational::RelationalPrimaryKeyChangeCaptureLimits,
+    capture_relationship_search_changes: bool,
+    relationship_change_capture_limits: hawdb_storage::projection::RelationshipChangeCaptureLimits,
+    search_projection_relationship_change_log_start_epoch: u64,
+    search_projection_relationship_changes: SearchProjectionRelationshipChangeLog,
+    search_projection_relationship_change_log_retained_bytes: usize,
     source_scan_manifest: CowSegment<Option<ScanSegmentManifest>>,
     storage_recovery_report: StorageRecoveryReport,
     canonical_base: Option<CanonicalSegmentReader>,
@@ -2586,6 +2621,7 @@ impl GraphStore {
             projected_graphs: CowSegment::default(),
             projected_graph_artifacts: Default::default(),
             stable_id_mapping: CowSegment::default(),
+            stable_id_mapping_reader: None,
             initial_import_source_fingerprint: None,
             search_projection_database_identity: None,
             search_projection_change_log_start_epoch: 0,
@@ -2594,6 +2630,12 @@ impl GraphStore {
             max_search_projection_change_log_entries: None,
             max_search_projection_change_log_bytes: None,
             search_projection_primary_key_capture_limits: Default::default(),
+            capture_relationship_search_changes: replay_config.capture_relationship_search_changes,
+            relationship_change_capture_limits: replay_config.relationship_change_capture_limits,
+            search_projection_relationship_change_log_start_epoch: 0,
+            search_projection_relationship_changes: SearchProjectionRelationshipChangeLog::default(
+            ),
+            search_projection_relationship_change_log_retained_bytes: 0,
             source_scan_manifest: CowSegment::default(),
             storage_recovery_report: StorageRecoveryReport::default(),
             canonical_base: None,
@@ -2921,14 +2963,41 @@ impl GraphStore {
         start_epoch: u64,
         limits: ProjectionFeedLimits,
     ) -> std::result::Result<ProjectionFeedCursor, ProjectionFeedError> {
+        self.capture_projection_feed_with_relationships(start_epoch, limits, false)
+    }
+
+    #[doc(hidden)]
+    pub fn capture_projection_feed_with_relationships(
+        &self,
+        start_epoch: u64,
+        limits: ProjectionFeedLimits,
+        include_relationships: bool,
+    ) -> std::result::Result<ProjectionFeedCursor, ProjectionFeedError> {
         self.ensure_usable().map_err(ProjectionFeedError::Source)?;
-        ProjectionFeedCursor::capture(
-            &self.search_projection_graph_changes,
-            self.search_projection_change_log_start_epoch,
-            self.commit_epoch,
-            start_epoch,
-            limits,
-        )
+        if include_relationships {
+            if !self.capture_relationship_search_changes {
+                return Err(ProjectionFeedError::RequiresRebuild);
+            }
+            ProjectionFeedCursor::capture_with_relationships(
+                &self.search_projection_graph_changes,
+                self.search_projection_change_log_start_epoch,
+                Some((
+                    &self.search_projection_relationship_changes,
+                    self.search_projection_relationship_change_log_start_epoch,
+                )),
+                self.commit_epoch,
+                start_epoch,
+                limits,
+            )
+        } else {
+            ProjectionFeedCursor::capture(
+                &self.search_projection_graph_changes,
+                self.search_projection_change_log_start_epoch,
+                self.commit_epoch,
+                start_epoch,
+                limits,
+            )
+        }
     }
 
     pub fn search_projection_changes_after(
@@ -2965,11 +3034,13 @@ impl GraphStore {
     pub fn set_max_search_projection_change_log_entries(&mut self, max_entries: Option<usize>) {
         self.max_search_projection_change_log_entries = max_entries;
         self.trim_search_projection_graph_change_log();
+        self.trim_search_projection_relationship_change_log();
     }
 
     pub fn set_max_search_projection_change_log_bytes(&mut self, max_bytes: Option<usize>) {
         self.max_search_projection_change_log_bytes = max_bytes;
         self.trim_search_projection_graph_change_log();
+        self.trim_search_projection_relationship_change_log();
     }
 
     pub fn set_search_projection_primary_key_capture_limits(
@@ -2991,6 +3062,96 @@ impl GraphStore {
             .map(|change| change.estimated_retained_bytes())
             .fold(0usize, usize::saturating_add);
         self.trim_search_projection_graph_change_log();
+    }
+
+    pub fn capture_relationship_search_changes(&self) -> bool {
+        self.capture_relationship_search_changes
+    }
+
+    pub fn set_capture_relationship_search_changes(&mut self, enabled: bool) {
+        if enabled {
+            if !self.capture_relationship_search_changes {
+                self.search_projection_relationship_changes = Default::default();
+                self.search_projection_relationship_change_log_retained_bytes = 0;
+                self.search_projection_relationship_change_log_start_epoch = self.commit_epoch;
+            }
+        } else {
+            self.search_projection_relationship_changes = Default::default();
+            self.search_projection_relationship_change_log_retained_bytes = 0;
+            self.search_projection_relationship_change_log_start_epoch = 0;
+        }
+        self.capture_relationship_search_changes = enabled;
+    }
+
+    pub fn set_relationship_change_capture_limits(
+        &mut self,
+        limits: hawdb_storage::projection::RelationshipChangeCaptureLimits,
+    ) {
+        self.relationship_change_capture_limits = limits;
+        for change in self.search_projection_relationship_changes.iter_mut() {
+            if change.changes.exceeds_limits(limits) {
+                Arc::make_mut(change).changes =
+                    hawdb_storage::projection::RelationshipChangeCapture::RequiresRebuild {
+                        reason: hawdb_storage::projection::RelationshipChangeRebuildReason::CaptureLimitExceeded,
+                    };
+            }
+        }
+        self.search_projection_relationship_change_log_retained_bytes = self
+            .search_projection_relationship_changes
+            .iter()
+            .map(|change| change.estimated_retained_bytes())
+            .fold(0usize, usize::saturating_add);
+        self.trim_search_projection_relationship_change_log();
+    }
+
+    pub fn search_projection_relationship_change_log_start_epoch(&self) -> u64 {
+        self.search_projection_relationship_change_log_start_epoch
+    }
+
+    pub fn search_projection_relationship_changes_after(
+        &self,
+        after_commit_epoch: u64,
+    ) -> Option<Vec<hawdb_storage::projection::SearchProjectionRelationshipChange>> {
+        if !self.capture_relationship_search_changes
+            || after_commit_epoch < self.search_projection_relationship_change_log_start_epoch
+            || after_commit_epoch > self.commit_epoch
+        {
+            return None;
+        }
+        Some(
+            self.search_projection_relationship_changes
+                .iter()
+                .filter(|change| change.commit_epoch > after_commit_epoch)
+                .map(|change| change.as_ref().clone())
+                .collect(),
+        )
+    }
+
+    pub fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+            enabled: self.capture_relationship_search_changes,
+            graph_commit_epoch: self.commit_epoch,
+            resume_floor_commit_epoch: self.search_projection_relationship_change_log_start_epoch,
+            oldest_retained_mutation_id: self
+                .search_projection_relationship_changes
+                .first()
+                .map(|change| change.mutation_id()),
+            newest_retained_mutation_id: self
+                .search_projection_relationship_changes
+                .last()
+                .map(|change| change.mutation_id()),
+            first_rebuild_required_mutation_id: self
+                .search_projection_relationship_changes
+                .iter()
+                .find(|change| change.changes.requires_rebuild())
+                .map(|change| change.mutation_id()),
+            retained_mutation_count: self.search_projection_relationship_changes.len(),
+            retained_bytes: self.search_projection_relationship_change_log_retained_bytes,
+            max_retained_bytes: self.max_search_projection_change_log_bytes,
+            restart_recoverable: self.durable.is_some(),
+        }
     }
 
     pub fn set_telemetry_sink(&mut self, telemetry: Option<Arc<dyn TelemetrySink>>) {
@@ -3126,10 +3287,27 @@ impl GraphStore {
     }
 
     pub fn stable_id_mapping(&self) -> Result<StoreStableIdMapping> {
-        self.durable.as_ref().map_or_else(
-            || Ok((*self.stable_id_mapping).clone()),
-            DurableStore::materialize_stable_id_mapping,
-        )
+        if let Some(durable) = &self.durable {
+            durable.materialize_stable_id_mapping()
+        } else if let Some(reader) = &self.stable_id_mapping_reader {
+            DurableStore::materialize_stable_id_mapping_from_reader(reader)
+        } else {
+            Ok((*self.stable_id_mapping).clone())
+        }
+    }
+
+    pub fn lookup_relationship_stable_id(&self, id: RelId) -> Result<Option<Value>> {
+        if let Some(durable) = &self.durable {
+            durable.lookup_relationship_stable_id(id)
+        } else if let Some(reader) = &self.stable_id_mapping_reader {
+            DurableStore::lookup_relationship_stable_id_from_reader(reader, id)
+        } else {
+            Ok(self
+                .stable_id_mapping
+                .relationship_stable_ids
+                .get(&id)
+                .cloned())
+        }
     }
 
     #[doc(hidden)]
@@ -3179,8 +3357,10 @@ impl GraphStore {
         if let Some(durable) = &mut self.durable {
             durable.write_stable_id_mapping(&mapping, covered_commit_epoch)?;
             self.stable_id_mapping = CowSegment::default();
+            self.stable_id_mapping_reader = None;
         } else {
             self.stable_id_mapping = mapping.into();
+            self.stable_id_mapping_reader = None;
         }
         Ok(())
     }
@@ -3307,6 +3487,11 @@ impl GraphStore {
             projected_graphs: self.projected_graphs.clone(),
             projected_graph_artifacts: self.projected_graph_artifacts.clone(),
             stable_id_mapping: self.stable_id_mapping.clone(),
+            stable_id_mapping_reader: self
+                .durable
+                .as_ref()
+                .and_then(DurableStore::stable_id_mapping_reader)
+                .or_else(|| self.stable_id_mapping_reader.clone()),
             initial_import_source_fingerprint: self.initial_import_source_fingerprint.clone(),
             search_projection_database_identity: self.search_projection_database_identity,
             search_projection_change_log_start_epoch: self.search_projection_change_log_start_epoch,
@@ -3317,6 +3502,15 @@ impl GraphStore {
             max_search_projection_change_log_bytes: self.max_search_projection_change_log_bytes,
             search_projection_primary_key_capture_limits: self
                 .search_projection_primary_key_capture_limits,
+            capture_relationship_search_changes: self.capture_relationship_search_changes,
+            relationship_change_capture_limits: self.relationship_change_capture_limits,
+            search_projection_relationship_change_log_start_epoch: self
+                .search_projection_relationship_change_log_start_epoch,
+            search_projection_relationship_changes: self
+                .search_projection_relationship_changes
+                .clone(),
+            search_projection_relationship_change_log_retained_bytes: self
+                .search_projection_relationship_change_log_retained_bytes,
             source_scan_manifest: self.source_scan_manifest.clone(),
             storage_recovery_report: self.storage_recovery_report.clone(),
             canonical_base: self.canonical_base.clone(),
@@ -3616,6 +3810,50 @@ pub(crate) struct PropertyDeclaration<'a> {
     pub(crate) default: Option<PropertyDefault>,
 }
 
+fn format_property_declaration(
+    value_type: PropertyType,
+    nullable: bool,
+    default: Option<&PropertyDefault>,
+) -> String {
+    format!(
+        "{value_type:?}{}{}",
+        if nullable { "" } else { " NOT NULL" },
+        default
+            .map(|value| format!(" DEFAULT {value}"))
+            .unwrap_or_default(),
+    )
+}
+
+/// Validates that re-declaring an existing property matches its descriptor.
+/// Identical re-declarations are idempotent; any change to type, nullability,
+/// or default returns a typed `HawDBError::Schema` conflict naming both the
+/// existing and requested declarations.
+pub(crate) fn ensure_property_declaration_matches(
+    table: &str,
+    property: &str,
+    existing: &hawdb_core::PropertyDescriptor,
+    value_type: PropertyType,
+    nullable: bool,
+    default: Option<&PropertyDefault>,
+    statement: &str,
+) -> Result<()> {
+    let existing_default = existing.default.as_ref().map(|declared| &declared.value);
+    if existing.value_type == value_type
+        && existing.nullable == nullable
+        && existing_default == default
+    {
+        return Ok(());
+    }
+    Err(HawDBError::Schema {
+        surface: hawdb_core::RelationalErrorSurface::Storage,
+        message: format!(
+            "property '{table}.{property}' is already declared as {}, requested {}; {statement} cannot change an existing descriptor's type, nullability or default",
+            format_property_declaration(existing.value_type, existing.nullable, existing_default),
+            format_property_declaration(value_type, nullable, default),
+        ),
+    })
+}
+
 /// Ops declaring a property descriptor. A defaulted property declared on a
 /// table that has records without it enters `Backfill`: schema maintenance
 /// writes the default into those records before validation and `Public`.
@@ -3909,10 +4147,80 @@ fn projected_graph_from_definition(
     .expect("unlimited checkpoint projection is admitted")
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UniqueValidationCounts {
+    pub(super) index_probes: u64,
+    pub(super) full_scans: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNIQUE_VALIDATION_COUNTS: std::cell::Cell<UniqueValidationCounts> =
+        const { std::cell::Cell::new(UniqueValidationCounts { index_probes: 0, full_scans: 0 }) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_unique_validation_counts() {
+    UNIQUE_VALIDATION_COUNTS.with(|counts| counts.set(UniqueValidationCounts::default()));
+}
+
+#[cfg(test)]
+pub(super) fn unique_validation_counts() -> UniqueValidationCounts {
+    UNIQUE_VALIDATION_COUNTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn record_unique_index_probe() {
+    UNIQUE_VALIDATION_COUNTS.with(|counts| {
+        let mut current = counts.get();
+        current.index_probes += 1;
+        counts.set(current);
+    });
+}
+
+#[cfg(test)]
+fn record_unique_full_scan() {
+    UNIQUE_VALIDATION_COUNTS.with(|counts| {
+        let mut current = counts.get();
+        current.full_scans += 1;
+        counts.set(current);
+    });
+}
+
+#[derive(Debug, Default)]
+struct OutOfCoreUniqueChangeHints {
+    created_nodes: BTreeSet<NodeId>,
+    before_node_properties: BTreeMap<NodeId, BTreeMap<String, Option<Value>>>,
+    created_relationships: BTreeSet<RelId>,
+    before_relationship_properties: BTreeMap<RelId, BTreeMap<String, Option<Value>>>,
+}
+
+impl OutOfCoreUniqueChangeHints {
+    fn node_needs_check(&self, id: NodeId, property: &str, value: &Value) -> bool {
+        self.created_nodes.contains(&id)
+            || self
+                .before_node_properties
+                .get(&id)
+                .and_then(|props| props.get(property))
+                .is_some_and(|before| before.as_ref() != Some(value))
+    }
+
+    fn relationship_needs_check(&self, id: RelId, property: &str, value: &Value) -> bool {
+        self.created_relationships.contains(&id)
+            || self
+                .before_relationship_properties
+                .get(&id)
+                .and_then(|props| props.get(property))
+                .is_some_and(|before| before.as_ref() != Some(value))
+    }
+}
+
 fn validate_changed_node_uniqueness(
     store: &GraphStore,
     catalog: &Catalog,
     changes: &BTreeMap<NodeId, Option<NodeRecord>>,
+    hints: &OutOfCoreUniqueChangeHints,
 ) -> Result<()> {
     let cold_projection = store
         .canonical_base
@@ -3922,6 +4230,11 @@ fn validate_changed_node_uniqueness(
         let crate::schema::ConstraintSubject::Node(label_id) = constraint.subject else {
             continue;
         };
+        // Track every touched holder in `seen_values` so a same-transaction
+        // conflict against an untouched-property holder is still caught when
+        // the index/scan skips `changes`, but only probe/scan values that were
+        // newly created or whose constrained property actually changed (#2018).
+        let mut seen_values = BTreeMap::<&Value, NodeId>::new();
         let mut changed_values = BTreeMap::<&Value, NodeId>::new();
         for node in changes.values().flatten() {
             if !node.labels.contains(&label_id) {
@@ -3933,12 +4246,15 @@ fn validate_changed_node_uniqueness(
             if value == &Value::Null {
                 continue;
             }
-            if let Some(previous) = changed_values.insert(value, node.id) {
+            if let Some(previous) = seen_values.insert(value, node.id) {
                 let label = catalog.label_name(label_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "unique constraint violation on :{label}({}) for nodes {} and {}",
                     constraint.property, previous.0, node.id.0
                 )));
+            }
+            if hints.node_needs_check(node.id, &constraint.property, value) {
+                changed_values.insert(value, node.id);
             }
         }
         if changed_values.is_empty() {
@@ -3957,6 +4273,8 @@ fn validate_changed_node_uniqueness(
         if resident_indexed && cold_indexed {
             let mut first_violation: Option<(NodeId, NodeId)> = None;
             for (value, changed_id) in &changed_values {
+                #[cfg(test)]
+                record_unique_index_probe();
                 let key = (label_id, constraint.property.clone(), (*value).clone());
                 if let Some(posting) = store.property_index.get(&key) {
                     for existing_id in posting.iter() {
@@ -4017,6 +4335,8 @@ fn validate_changed_node_uniqueness(
                 )));
             }
         } else {
+            #[cfg(test)]
+            record_unique_full_scan();
             let mut violation: Option<(NodeId, NodeId)> = None;
             store.visit_nodes_owned(Some(label_id), |node| {
                 if changes.contains_key(&node.id) {
@@ -4048,6 +4368,7 @@ fn validate_changed_relationship_uniqueness(
     store: &GraphStore,
     catalog: &Catalog,
     changes: &BTreeMap<RelId, Option<RelRecord>>,
+    hints: &OutOfCoreUniqueChangeHints,
 ) -> Result<()> {
     let cold_projection = store
         .canonical_base
@@ -4057,6 +4378,7 @@ fn validate_changed_relationship_uniqueness(
         let crate::schema::ConstraintSubject::Relationship(rel_type_id) = constraint.subject else {
             continue;
         };
+        let mut seen_values = BTreeMap::<&Value, RelId>::new();
         let mut changed_values = BTreeMap::<&Value, RelId>::new();
         for relationship in changes.values().flatten() {
             if relationship.rel_type != rel_type_id {
@@ -4068,12 +4390,15 @@ fn validate_changed_relationship_uniqueness(
             if value == &Value::Null {
                 continue;
             }
-            if let Some(previous) = changed_values.insert(value, relationship.id) {
+            if let Some(previous) = seen_values.insert(value, relationship.id) {
                 let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",
                     constraint.property, previous.0, relationship.id.0
                 )));
+            }
+            if hints.relationship_needs_check(relationship.id, &constraint.property, value) {
+                changed_values.insert(value, relationship.id);
             }
         }
         if changed_values.is_empty() {
@@ -4091,6 +4416,8 @@ fn validate_changed_relationship_uniqueness(
         if cold_indexed {
             let mut first_violation: Option<(RelId, RelId)> = None;
             for (value, changed_id) in &changed_values {
+                #[cfg(test)]
+                record_unique_index_probe();
                 let key = (rel_type_id, constraint.property.clone(), (*value).clone());
                 if let Some(posting) = store.relationship_property_index.get(&key) {
                     for existing_id in posting.iter() {
@@ -4157,6 +4484,8 @@ fn validate_changed_relationship_uniqueness(
                 )));
             }
         } else {
+            #[cfg(test)]
+            record_unique_full_scan();
             let mut violation: Option<(RelId, RelId)> = None;
             store.visit_relationships_owned(Some(rel_type_id), |relationship| {
                 if changes.contains_key(&relationship.id) {
@@ -5202,6 +5531,12 @@ impl hawdb_storage::graph_engine::GraphReadEngine for GraphStore {
         &self,
     ) -> hawdb_storage::projection::SearchProjectionChangefeedStatus {
         GraphStore::search_projection_changefeed_status(self)
+    }
+
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        GraphStore::search_projection_relationship_changefeed_status(self)
     }
 
     fn append_table_schema(

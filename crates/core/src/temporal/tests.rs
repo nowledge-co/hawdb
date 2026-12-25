@@ -656,6 +656,43 @@ fn comparable_ordering_is_same_kind_and_matches_total_order() {
 }
 
 #[test]
+fn ordering_is_null_covers_durations_and_cross_type_temporal_pairs() {
+    let ordered_samples = [
+        date("2026-01-01"),
+        Value::LocalTime(parse_local_time("10:00").unwrap()),
+        local_datetime("2026-01-01T10:00:00"),
+        datetime("2026-01-01T10:00:00Z"),
+    ];
+    let dur = duration("P1D");
+    let non_temporal = [
+        Value::Int(1),
+        Value::Float(1.0),
+        Value::String("2026".into()),
+    ];
+
+    for (i, left) in ordered_samples.iter().enumerate() {
+        for (j, right) in ordered_samples.iter().enumerate() {
+            assert_eq!(
+                ordering_is_null(left, right),
+                i != j,
+                "{left:?} vs {right:?}"
+            );
+        }
+        assert!(ordering_is_null(left, &dur));
+        assert!(ordering_is_null(&dur, left));
+        for other in &non_temporal {
+            assert!(ordering_is_null(left, other), "{left:?} vs {other:?}");
+            assert!(ordering_is_null(other, left), "{other:?} vs {left:?}");
+        }
+    }
+    assert!(ordering_is_null(&dur, &dur));
+    assert!(!ordering_is_null(
+        &Value::Int(1),
+        &Value::String("a".into())
+    ));
+}
+
+#[test]
 fn statement_clock_is_pinned_and_restored() {
     let pinned = datetime_from_timestamp(0, 0).unwrap();
     with_statement_clock(pinned, || {

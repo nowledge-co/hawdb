@@ -27,7 +27,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
+const MAGIC_PREFIX: &[u8; 10] = b"HAWDBHEADV";
+const MAGIC_SUFFIX: &[u8; 1] = b"\0";
 const MAGIC: &[u8; 12] = b"HAWDBHEADV1\0";
+const FORMAT_VERSION: u16 = 1;
 const ENCODED_BYTES: usize = 12 + 16 + 16 + 8 + (1 + 2 + 8 + 32) + 8 + 8 + 8 + 8 + 32 + 4;
 const MAX_HEAD_BYTES: u64 = 1024 * 1024;
 static CANDIDATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -370,6 +373,7 @@ pub enum BranchHeadError {
     },
     TooLarge,
     InvalidMagic,
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Truncated,
     ChecksumMismatch,
     TrailingBytes,
@@ -394,6 +398,7 @@ impl Display for BranchHeadError {
             Self::Io { operation, source } => write!(formatter, "{operation}: {source}"),
             Self::TooLarge => formatter.write_str("branch head exceeds its byte limit"),
             Self::InvalidMagic => formatter.write_str("branch head has an unknown format"),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Truncated => formatter.write_str("branch head is truncated"),
             Self::ChecksumMismatch => formatter.write_str("branch head checksum mismatch"),
             Self::TrailingBytes => formatter.write_str("branch head has trailing bytes"),
@@ -430,6 +435,7 @@ impl std::error::Error for BranchHeadError {
             Self::Io { source, .. } | Self::CandidatePublicationUncertain { source } => {
                 Some(source)
             }
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }
@@ -475,6 +481,23 @@ impl BranchHead {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, BranchHeadError> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic_with_suffix(
+                MAGIC_PREFIX,
+                1,
+                MAGIC_SUFFIX,
+                bytes,
+                FORMAT_VERSION,
+            )
+        {
+            return Err(BranchHeadError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::BRANCH_HEAD_FORMAT,
+                    found,
+                    FORMAT_VERSION,
+                ),
+            ));
+        }
         if bytes.len() > MAX_HEAD_BYTES as usize {
             return Err(BranchHeadError::TooLarge);
         }
@@ -1332,5 +1355,34 @@ mod tests {
         fs::remove_file(head_path).unwrap();
         fs::remove_file(next_path).unwrap();
         fs::remove_dir_all(object_root).unwrap();
+    }
+
+    #[test]
+    fn newer_branch_head_magic_returns_typed_unsupported_format() {
+        let error = BranchHead::decode(b"HAWDBHEADV2\0").expect_err("v2 branch head must refuse");
+        assert!(matches!(
+            error,
+            BranchHeadError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::BRANCH_HEAD_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        assert!(matches!(
+            hawdb_core::HawDBError::from_storage_error(error),
+            hawdb_core::HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::BRANCH_HEAD_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        assert!(matches!(
+            BranchHead::decode(b"HAWDBHEADV0\0"),
+            Err(BranchHeadError::Truncated)
+        ));
     }
 }

@@ -46,13 +46,13 @@ pub(crate) struct RuntimePlanningSnapshot {
     _pin: ReaderPin,
 }
 
-struct RuntimePlanningContext<'a> {
-    branch_id: Option<hawdb_core::Uuid>,
-    catalog: &'a Catalog,
-    store: &'a GraphStore,
-    optimizer: &'a CascadesOptimizer,
-    config: &'a DatabaseConfig,
-    system_variables: &'a QuerySystemVariables,
+pub(super) struct RuntimePlanningContext<'a> {
+    pub(super) branch_id: Option<hawdb_core::Uuid>,
+    pub(super) catalog: &'a Catalog,
+    pub(super) store: &'a GraphStore,
+    pub(super) optimizer: &'a CascadesOptimizer,
+    pub(super) config: &'a DatabaseConfig,
+    pub(super) system_variables: &'a QuerySystemVariables,
 }
 
 #[cfg(test)]
@@ -547,6 +547,17 @@ impl DatabaseReadSnapshot {
 }
 
 impl RuntimePlanningContext<'_> {
+    pub(super) fn prepare_for_read_transaction(
+        &self,
+        cypher_text: String,
+        parameters: &BTreeMap<String, Value>,
+        plan_cache: &SharedState<PlanCache>,
+        planning_cache: &SharedState<OptimizerPlanningCache>,
+        options: QueryExecutionOptions<'_>,
+    ) -> Result<PreparedRuntimeQuery> {
+        self.prepare(cypher_text, parameters, plan_cache, planning_cache, options)
+    }
+
     fn prepare(
         &self,
         cypher_text: String,
@@ -568,13 +579,14 @@ impl RuntimePlanningContext<'_> {
         let mut optimizer_environment = None;
         let (
             is_mutation,
+            reserves_result_memory,
             estimated_memory_bytes,
             required_io_slots,
             parallel_execution_eligible,
             max_parallelism,
         ) = match body {
             cypher::Statement::Explain(explain) if !explain.analyze => {
-                (false, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
+                (false, true, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
             }
             // CHECKPOINT runs under the permit this plan admits, with no
             // nested admission, so the permit reserves the checkpoint
@@ -582,6 +594,7 @@ impl RuntimePlanningContext<'_> {
             // refused (`caller_permit_checkpoint_refusal`).
             cypher::Statement::Checkpoint => (
                 true,
+                false,
                 super::database_maintenance::CYPHER_CHECKPOINT_PERMIT_MEMORY_BYTES,
                 0,
                 false,
@@ -590,7 +603,9 @@ impl RuntimePlanningContext<'_> {
             cypher::Statement::SetSystemVariable(_)
             | cypher::Statement::BeginTransaction
             | cypher::Statement::Commit
-            | cypher::Statement::Rollback => (true, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1),
+            | cypher::Statement::Rollback => {
+                (true, false, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
+            }
             _ => {
                 let admission_statement = match body {
                     cypher::Statement::Explain(explain) => &explain.statement,
@@ -654,6 +669,7 @@ impl RuntimePlanningContext<'_> {
                 prepared_optimized = Some(optimized);
                 (
                     is_mutation,
+                    true,
                     estimated_memory_bytes,
                     required_io_slots,
                     parallel_execution_eligible,
@@ -676,6 +692,7 @@ impl RuntimePlanningContext<'_> {
             admission: RuntimeAdmissionPlan {
                 work_request,
                 is_mutation,
+                reserves_result_memory,
                 estimated_memory_bytes,
                 streaming_eligible,
                 required_io_slots,

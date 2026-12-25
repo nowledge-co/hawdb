@@ -1767,10 +1767,20 @@ impl SearchOutOfCoreGenerationWriter {
             .transpose()?
             .unwrap_or(false);
         if record_bytes > self.options.max_record_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "search generation document {} requires {record_bytes} encoded bytes, exceeding {}",
-                document.id, self.options.max_record_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation document",
+                requested: record_bytes,
+                used: 0,
+                budget: self.options.max_record_bytes.get(),
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_record_bytes",
+                message: format!(
+                    "search generation document {} requires {record_bytes} encoded bytes, exceeding {}",
+                    document.id, self.options.max_record_bytes
+                ),
+            }
+            .into_error());
         }
         let logical_document_bytes = self
             .logical_document_bytes
@@ -1779,10 +1789,20 @@ impl SearchOutOfCoreGenerationWriter {
                 HawDBError::Storage("search generation byte count overflow".to_string())
             })?;
         if logical_document_bytes > self.options.max_logical_document_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "search generation requires {logical_document_bytes} logical bytes, exceeding {}",
-                self.options.max_logical_document_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation logical documents",
+                requested: record_bytes,
+                used: self.logical_document_bytes,
+                budget: self.options.max_logical_document_bytes.get(),
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_logical_document_bytes",
+                message: format!(
+                    "search generation requires {logical_document_bytes} logical bytes, exceeding {}",
+                    self.options.max_logical_document_bytes
+                ),
+            }
+            .into_error());
         }
         let spool_bytes = self
             .spool_bytes
@@ -1792,10 +1812,20 @@ impl SearchOutOfCoreGenerationWriter {
                 HawDBError::Storage("search generation spool size overflow".to_string())
             })?;
         if spool_bytes > self.options.max_spool_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "search generation spool requires {spool_bytes} bytes, exceeding {}",
-                self.options.max_spool_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation spool",
+                requested: SPOOL_FRAME_HEADER_BYTES.saturating_add(record_bytes),
+                used: self.spool_bytes,
+                budget: self.options.max_spool_bytes.get(),
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes",
+                message: format!(
+                    "search generation spool requires {spool_bytes} bytes, exceeding {}",
+                    self.options.max_spool_bytes
+                ),
+            }
+            .into_error());
         }
         let mut next_field_count = self.metadata_fields.len();
         let mut next_field_bytes = self.metadata_field_bytes;
@@ -1808,10 +1838,38 @@ impl SearchOutOfCoreGenerationWriter {
         if next_field_count > self.options.max_metadata_fields.get()
             || next_field_bytes > self.options.max_metadata_field_bytes.get()
         {
-            return Err(HawDBError::Storage(format!(
-                "search generation metadata fields require {next_field_count} fields and {next_field_bytes} bytes, exceeding {} fields or {} bytes",
-                self.options.max_metadata_fields, self.options.max_metadata_field_bytes
-            )));
+            let fields_exceeded = next_field_count > self.options.max_metadata_fields.get();
+            let (resource, requested, used, budget, budget_option) = if fields_exceeded {
+                (
+                    hawdb_core::ResourceBudgetKind::MetadataEntries,
+                    next_field_count.saturating_sub(self.metadata_fields.len()) as u64,
+                    self.metadata_fields.len() as u64,
+                    self.options.max_metadata_fields.get() as u64,
+                    "SearchOutOfCoreGenerationBuildOptions.max_metadata_fields",
+                )
+            } else {
+                (
+                    hawdb_core::ResourceBudgetKind::MemoryBytes,
+                    next_field_bytes.saturating_sub(self.metadata_field_bytes),
+                    self.metadata_field_bytes,
+                    self.options.max_metadata_field_bytes.get(),
+                    "SearchOutOfCoreGenerationBuildOptions.max_metadata_field_bytes",
+                )
+            };
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation metadata fields",
+                requested,
+                used,
+                budget,
+                budget_option,
+                message: format!(
+                    "search generation metadata fields require {next_field_count} fields and {next_field_bytes} bytes, exceeding {} fields or {} bytes",
+                    self.options.max_metadata_fields, self.options.max_metadata_field_bytes
+                ),
+            }
+            .into_error());
         }
 
         let last_id_memory = self.memory.retained.reserve(document.id.len())?;

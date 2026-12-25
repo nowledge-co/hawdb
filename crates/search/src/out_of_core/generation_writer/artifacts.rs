@@ -651,9 +651,19 @@ impl<'a> SegmentArtifactBuilder<'a> {
             let dimension = seen_dimension.or(self.embedding_dimension).unwrap_or(0);
             let length = super::super::vector_segment::encoded_len_id_only(ids.len(), id_bytes)?;
             if length as u64 > limit {
-                return Err(HawDBError::Storage(format!(
-                    "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
-                )));
+                return Err(crate::build_control::ConfiguredBudgetRefusal {
+                    resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "search generation vector segment",
+                    requested: length as u64,
+                    used: 0,
+                    budget: limit,
+                    budget_option: "SearchOutOfCoreGenerationBuildOptions.max_vector_segment_bytes",
+                    message: format!(
+                        "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
+                    ),
+                }
+                .into_error());
             }
             let mut payload_memory = self.memory.retained.reserve(0)?;
             let mut payload = Vec::new();
@@ -688,9 +698,19 @@ impl<'a> SegmentArtifactBuilder<'a> {
         }
         let length = super::super::vector_segment::encoded_len(rows.len(), id_bytes, dimension)?;
         if length as u64 > limit {
-            return Err(HawDBError::Storage(format!(
-                "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation vector segment",
+                requested: length as u64,
+                used: 0,
+                budget: limit,
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_vector_segment_bytes",
+                message: format!(
+                    "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
+                ),
+            }
+            .into_error());
         }
         let mut payload_memory = self.memory.retained.reserve(0)?;
         let mut payload = Vec::new();

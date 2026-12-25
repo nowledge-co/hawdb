@@ -690,23 +690,35 @@ fn evaluate_scoped<'a>(
             }
             Ok(ProjectedValue::scalar(Value::Null))
         }
-        ProjectionExpression::JsonString { expression, path } => json::select(
+        ProjectionExpression::JsonString {
+            expression,
+            path,
+            null_on_error,
+        } => json::select(
             evaluate(expression)?.as_ref(),
             path,
             json::Selection::String,
+            *null_on_error,
             account,
         ),
         ProjectionExpression::JsonValue {
             expression,
             path,
             null_on_non_scalar,
+            null_on_error,
         } => {
             let selection = if *null_on_non_scalar {
                 json::Selection::NullableScalar
             } else {
                 json::Selection::Scalar
             };
-            json::select(evaluate(expression)?.as_ref(), path, selection, account)
+            json::select(
+                evaluate(expression)?.as_ref(),
+                path,
+                selection,
+                *null_on_error,
+                account,
+            )
         }
         ProjectionExpression::Left { expression, length } => {
             let value = evaluate(expression)?;
@@ -1051,6 +1063,8 @@ fn expr_cannot_fail_boolean(
                 | ScalarBinaryOp::Gt
                 | ScalarBinaryOp::Gte
                 | ScalarBinaryOp::Contains
+                | ScalarBinaryOp::StartsWith
+                | ScalarBinaryOp::EndsWith
                 | ScalarBinaryOp::ListContains,
             right,
         } => {
@@ -1807,6 +1821,12 @@ fn binary<'a>(
                 ScalarBinaryOp::Gte => compare_property_values(left, ComparisonOp::Gte, right),
                 ScalarBinaryOp::Contains => {
                     matches!((left, right), (Value::String(left), Value::String(right)) if left.contains(right))
+                }
+                ScalarBinaryOp::StartsWith => {
+                    matches!((left, right), (Value::String(left), Value::String(right)) if left.starts_with(right))
+                }
+                ScalarBinaryOp::EndsWith => {
+                    matches!((left, right), (Value::String(left), Value::String(right)) if left.ends_with(right))
                 }
                 _ => unreachable!("handled before comparison"),
             },

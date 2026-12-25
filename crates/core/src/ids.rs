@@ -151,6 +151,21 @@ pub fn property_container_allocation_bytes(count: usize) -> usize {
         .saturating_add(count.saturating_mul(2).max(4).saturating_mul(pair_bytes))
 }
 
+/// Container allocation bound for a decoded `Value::List`, covering the
+/// outer `Vec` header and non-recursive geometric-growth slot slack when a
+/// list exceeds the decoder's initial 1,024-slot cap.
+#[doc(hidden)]
+pub fn list_container_allocation_bytes(count: usize) -> usize {
+    let growth_slack = if count <= 1024 {
+        0
+    } else {
+        count
+            .checked_next_power_of_two()
+            .map_or(0, |cap| cap - count)
+    };
+    32usize.saturating_add(growth_slack.saturating_mul(std::mem::size_of::<Value>()))
+}
+
 /// Conservative ownership bound shared by projected records and copied index keys.
 #[doc(hidden)]
 pub fn projected_value_allocation_bytes(value: &Value) -> usize {
@@ -158,9 +173,10 @@ pub fn projected_value_allocation_bytes(value: &Value) -> usize {
         Value::String(value) => value.len(),
         Value::Binary(value) => value.len(),
         Value::Vector(value) => value.encoded().len(),
-        Value::List(values) => values.iter().fold(32usize, |total, value| {
-            total.saturating_add(projected_value_allocation_bytes(value).saturating_mul(2))
-        }),
+        Value::List(values) => values.iter().fold(
+            list_container_allocation_bytes(values.len()),
+            |total, value| total.saturating_add(projected_value_allocation_bytes(value)),
+        ),
         Value::Map(values) => {
             properties_allocation_bytes(values.iter().map(|(key, value)| (key.as_str(), value)))
         }

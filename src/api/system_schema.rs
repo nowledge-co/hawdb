@@ -689,7 +689,7 @@ impl Database {
                             if registry.owner() == ENGINE_SYSTEM_SCHEMA_OWNER {
                                 transaction.query_system_schema_sql(statement)?;
                             } else {
-                                transaction.query_sql(statement)?;
+                                transaction.query_internal_sql(statement)?;
                             }
                         }
                         for statement in migration.cypher_statements() {

@@ -43,6 +43,12 @@ pub(super) trait EncodeWork {
     fn output_vector_capacity<T>(&self, capacity: usize) -> Result<Vec<T>, RelationalRowPageError> {
         Ok(Vec::with_capacity(capacity))
     }
+    fn reserve_scratch(&self, _bytes: usize) -> Result<(), RelationalRowPageError> {
+        Ok(())
+    }
+    fn reserve_output(&self, _bytes: usize) -> Result<(), RelationalRowPageError> {
+        Ok(())
+    }
 }
 
 pub(super) struct NoWork;
@@ -131,6 +137,112 @@ impl EncodeWork for ControlledWork<'_> {
     }
 }
 
+pub(super) struct ChargedWork<'a> {
+    work: &'a CheckpointWorkContext,
+    scratch: std::cell::RefCell<crate::background::CheckpointMemoryCharge>,
+    output: std::cell::RefCell<crate::background::CheckpointMemoryCharge>,
+    /// Live page-level scratch buffers (`slots`, `key_payload`, `row_payload`,
+    /// bounds, current key/row).
+    page_scratch_bytes: std::cell::Cell<usize>,
+    /// Transient buffers allocated inside the current `encode_row` call; reset
+    /// whenever page-level `reserve_scratch` runs after a row finishes.
+    row_scratch_bytes: std::cell::Cell<usize>,
+}
+
+impl<'a> ChargedWork<'a> {
+    pub(super) fn new(work: &'a CheckpointWorkContext, max_page_bytes: usize) -> Self {
+        let scratch_cap = max_page_bytes.saturating_mul(3);
+        Self {
+            work,
+            scratch: std::cell::RefCell::new(crate::background::CheckpointMemoryCharge::new(
+                work,
+                scratch_cap,
+            )),
+            output: std::cell::RefCell::new(crate::background::CheckpointMemoryCharge::new(
+                work,
+                max_page_bytes,
+            )),
+            page_scratch_bytes: std::cell::Cell::new(0),
+            row_scratch_bytes: std::cell::Cell::new(0),
+        }
+    }
+
+    pub(super) fn into_output_charge(self) -> crate::background::CheckpointMemoryCharge {
+        self.output.into_inner()
+    }
+
+    fn reserve_row_buffer(&self, bytes: usize) -> Result<(), RelationalRowPageError> {
+        let next_row = self.row_scratch_bytes.get().saturating_add(bytes);
+        self.scratch
+            .borrow_mut()
+            .charge_to(self.page_scratch_bytes.get().saturating_add(next_row))
+            .map_err(checkpoint::work_error)?;
+        self.row_scratch_bytes.set(next_row);
+        Ok(())
+    }
+}
+
+impl EncodeWork for ChargedWork<'_> {
+    type Unit = CheckpointWorkUnit;
+    fn start_unit(&self) -> Result<Self::Unit, RelationalRowPageError> {
+        ControlledWork(self.work).start_unit()
+    }
+    fn checkpoint(&self) -> Result<(), RelationalRowPageError> {
+        ControlledWork(self.work).checkpoint()
+    }
+    fn ordered_key(&self, key: &RelationalKey) -> Result<Vec<u8>, RelationalRowPageError> {
+        ControlledWork(self.work).ordered_key(key)
+    }
+    fn compare(
+        &self,
+        left: &[u8],
+        right: &[u8],
+    ) -> Result<std::cmp::Ordering, RelationalRowPageError> {
+        ControlledWork(self.work).compare(left, right)
+    }
+    fn append(&self, output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), RelationalRowPageError> {
+        ControlledWork(self.work).append(output, bytes)
+    }
+    fn integrity(&self, encoded: &mut [u8]) -> Result<(), RelationalRowPageError> {
+        ControlledWork(self.work).integrity(encoded)
+    }
+    fn scratch_vector_capacity<T>(
+        &self,
+        capacity: usize,
+    ) -> Result<Vec<T>, RelationalRowPageError> {
+        let bytes = capacity
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| {
+                RelationalRowPageError::Admission("scratch buffer length overflow".to_string())
+            })?;
+        self.reserve_row_buffer(bytes)?;
+        Ok(Vec::with_capacity(capacity))
+    }
+    fn output_vector_capacity<T>(&self, capacity: usize) -> Result<Vec<T>, RelationalRowPageError> {
+        let bytes = capacity
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| {
+                RelationalRowPageError::Admission("encoded buffer length overflow".to_string())
+            })?;
+        self.reserve_row_buffer(bytes)?;
+        Ok(Vec::with_capacity(capacity))
+    }
+    fn reserve_scratch(&self, bytes: usize) -> Result<(), RelationalRowPageError> {
+        self.page_scratch_bytes.set(bytes);
+        self.row_scratch_bytes.set(0);
+        self.scratch
+            .borrow_mut()
+            .charge_to(bytes)
+            .map_err(checkpoint::work_error)
+    }
+    fn reserve_output(&self, bytes: usize) -> Result<(), RelationalRowPageError> {
+        self.output
+            .borrow_mut()
+            .charge_to(bytes)
+            .map_err(checkpoint::work_error)
+    }
+}
+
 pub(super) struct AllocatedRowWork<'a> {
     pub(super) output: &'a crate::background::CheckpointDecodeContext,
     pub(super) scratch: &'a crate::background::CheckpointDecodeContext,
@@ -191,6 +303,14 @@ pub(super) fn encode<W: EncodeWork>(
     let unit = work.start_unit()?;
     validate_page_for_encode(page, limits)?;
 
+    let slots_bytes = page
+        .rows
+        .len()
+        .checked_mul(std::mem::size_of::<RowSlot>())
+        .ok_or_else(|| {
+            RelationalRowPageError::Admission("row slot directory length overflow".to_string())
+        })?;
+    work.reserve_scratch(slots_bytes)?;
     let mut slots = Vec::with_capacity(page.rows.len());
     let mut key_payload = Vec::new();
     let mut row_payload = Vec::new();
@@ -259,6 +379,26 @@ pub(super) fn encode<W: EncodeWork>(
                 limits.max_page_bytes
             )));
         }
+        let projected_key_cap = if next_key_bytes <= key_payload.capacity() {
+            key_payload.capacity()
+        } else {
+            next_key_bytes.max(key_payload.capacity().saturating_mul(2))
+        };
+        let projected_row_cap = if next_row_bytes <= row_payload.capacity() {
+            row_payload.capacity()
+        } else {
+            next_row_bytes.max(row_payload.capacity().saturating_mul(2))
+        };
+        let prev_len = previous_key.as_ref().map_or(0, Vec::len);
+        work.reserve_scratch(
+            slots_bytes
+                .saturating_add(projected_key_cap)
+                .saturating_add(projected_row_cap)
+                .saturating_add(lower_len)
+                .saturating_add(prev_len)
+                .saturating_add(key.len())
+                .saturating_add(row.len()),
+        )?;
         unit.finish();
         work.append(&mut key_payload, &key)?;
         work.append(&mut row_payload, &row)?;
@@ -300,6 +440,7 @@ pub(super) fn encode<W: EncodeWork>(
         )));
     }
 
+    work.reserve_output(total_len)?;
     let mut encoded = Vec::with_capacity(total_len);
     encoded.extend_from_slice(ROW_PAGE_MAGIC);
     encoded.extend_from_slice(&ROW_PAGE_VERSION.to_le_bytes());

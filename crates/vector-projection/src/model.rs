@@ -368,6 +368,15 @@ impl ProjectionManifest {
                 self.protocol
             )));
         }
+        if self.format_version > PROJECTION_FORMAT_VERSION {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    u16::try_from(self.format_version).unwrap_or(u16::MAX),
+                    PROJECTION_FORMAT_VERSION as u16,
+                ),
+            ));
+        }
         if self.format_version != PROJECTION_FORMAT_VERSION {
             return Err(ProjectionError::CorruptArtifact(format!(
                 "unsupported format version {}; rebuild the development RaBitQ index from raw vectors",
@@ -583,5 +592,41 @@ mod tests {
         assert_eq!(DEFAULT_PROJECTION_BIT_WIDTH, 4);
         assert_eq!(RaBitQBitWidth::default(), RaBitQBitWidth::Four);
         assert_eq!(RaBitQBitWidth::default().quantizer(), PROJECTION_QUANTIZER);
+    }
+
+    #[test]
+    fn manifest_validate_refuses_newer_format_version_as_unsupported_format() {
+        let manifest = ProjectionManifest {
+            protocol: PROJECTION_PROTOCOL.to_string(),
+            format_version: PROJECTION_FORMAT_VERSION + 1,
+            bit_width: DEFAULT_PROJECTION_BIT_WIDTH,
+            algorithm: PROJECTION_ALGORITHM.to_string(),
+            metric: ProjectionMetric::Cosine,
+            transform: PROJECTION_TRANSFORM.to_string(),
+            quantizer: PROJECTION_QUANTIZER.to_string(),
+            calibration: PROJECTION_CALIBRATION.to_string(),
+            transform_seed: 1,
+            dimension: 4,
+            requested_segment_rows: 16,
+            admitted_segment_rows: 16,
+            configured_build_working_bytes: 1024,
+            peak_build_working_bytes: 0,
+            document_count: 0,
+            source_digest: 0,
+            payload_bytes: 0,
+            payload_checksum: 0,
+            identity: ProjectionIdentity::new(1),
+            segments: Vec::new(),
+        };
+        assert!(matches!(
+            manifest.validate(),
+            Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found: 3,
+                    supported: 2,
+                }
+            ))
+        ));
     }
 }

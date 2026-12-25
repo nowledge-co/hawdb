@@ -144,6 +144,7 @@ pub(crate) fn test_row_page_schema_digest(table: &str, column_count: usize) -> S
 }
 use value::{decode_row_field_refs, decode_row_fields, validate_requested_fields};
 
+const ROW_PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKINROW";
 const ROW_PAGE_MAGIC: &[u8; 8] = b"SKINROW1";
 const ROW_PAGE_VERSION: u16 = 1;
 const ROW_PAGE_HEADER_BYTES: usize = 140;
@@ -396,6 +397,7 @@ impl<'a> RelationalProjectedRowView<'a> {
 pub enum RelationalRowPageError {
     Admission(String),
     Stopped(hawdb_core::RuntimeCancellationReason),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
 }
 
@@ -406,6 +408,7 @@ impl fmt::Display for RelationalRowPageError {
                 write!(formatter, "relational row page admission failed: {message}")
             }
             Self::Stopped(reason) => write!(formatter, "relational row page stopped: {reason}"),
+            Self::UnsupportedFormat(error) => fmt::Display::fmt(error, formatter),
             Self::Corrupt(message) => write!(formatter, "corrupt relational row page: {message}"),
         }
     }
@@ -415,6 +418,7 @@ impl std::error::Error for RelationalRowPageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Stopped(reason) => Some(reason),
+            Self::UnsupportedFormat(error) => Some(error),
             Self::Admission(_) | Self::Corrupt(_) => None,
         }
     }
@@ -1188,6 +1192,17 @@ fn decode_header(
     encoded: &[u8],
     limits: RelationalRowPageLimits,
 ) -> Result<DecodedHeader, RelationalRowPageError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(ROW_PAGE_MAGIC_PREFIX, 1, encoded, ROW_PAGE_VERSION)
+    {
+        return Err(RelationalRowPageError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_ROW_PAGE_FORMAT,
+                found,
+                ROW_PAGE_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < ROW_PAGE_HEADER_BYTES || &encoded[..8] != ROW_PAGE_MAGIC {
         return Err(RelationalRowPageError::Corrupt(
             "invalid relational row page header".to_string(),
@@ -1195,6 +1210,15 @@ fn decode_header(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > ROW_PAGE_VERSION {
+        return Err(RelationalRowPageError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_ROW_PAGE_FORMAT,
+                version,
+                ROW_PAGE_VERSION,
+            ),
+        ));
+    }
     if version != ROW_PAGE_VERSION || flags != 0 {
         return Err(RelationalRowPageError::Corrupt(format!(
             "unsupported row page version {version} or flags {flags}"
@@ -1441,3 +1465,25 @@ fn read_u64(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_row_page_magic_returns_typed_unsupported_format() {
+        let error = decode_header(b"SKINROW2", RelationalRowPageLimits::default())
+            .err()
+            .expect("newer row page magic must refuse");
+        assert_eq!(
+            error,
+            RelationalRowPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_ROW_PAGE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
+    }
+}

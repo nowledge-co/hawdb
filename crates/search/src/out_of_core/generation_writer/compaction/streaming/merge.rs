@@ -125,13 +125,24 @@ impl selected_body::Consumer for Capture<'_> {
         }
         .checked_add(16)
         .ok_or_else(|| HawDBError::Storage("compaction spool size overflow".into()))?;
-        let total = self
+        let next_spool_bytes = self
             .spool_bytes
             .checked_add(bytes)
-            .filter(|bytes| *bytes <= self.writer.options.max_spool_bytes.get())
-            .ok_or_else(|| {
-                HawDBError::Storage("compaction input spool exceeds admission".into())
-            })?;
+            .ok_or_else(|| HawDBError::Storage("compaction spool size overflow".into()))?;
+        if next_spool_bytes > self.writer.options.max_spool_bytes.get() {
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search compaction input spool",
+                requested: bytes,
+                used: *self.spool_bytes,
+                budget: self.writer.options.max_spool_bytes.get(),
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes",
+                message: "compaction input spool exceeds admission".into(),
+            }
+            .into_error());
+        }
+        let total = next_spool_bytes;
         self.writer.stage.reserve_additional_disk(bytes)?;
         let control = Control {
             memory: Some(crate::analyzer_memory::Memory::Build(self.memory)),
@@ -249,12 +260,24 @@ pub(super) fn copy(
             .write(true)
             .create_new(true)
             .open(&*path)?;
-        spool_bytes = spool_bytes
-            .checked_add(SPOOL_HEADER.len() as u64)
-            .filter(|bytes| *bytes <= writer.options.max_spool_bytes.get())
-            .ok_or_else(|| {
-                HawDBError::Storage("compaction input spool exceeds admission".into())
-            })?;
+        let header_bytes = SPOOL_HEADER.len() as u64;
+        let next_spool_bytes = spool_bytes
+            .checked_add(header_bytes)
+            .ok_or_else(|| HawDBError::Storage("compaction spool size overflow".into()))?;
+        if next_spool_bytes > writer.options.max_spool_bytes.get() {
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search compaction input spool",
+                requested: header_bytes,
+                used: spool_bytes,
+                budget: writer.options.max_spool_bytes.get(),
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes",
+                message: "compaction input spool exceeds admission".into(),
+            }
+            .into_error());
+        }
+        spool_bytes = next_spool_bytes;
         writer
             .stage
             .reserve_additional_disk(SPOOL_HEADER.len() as u64)?;

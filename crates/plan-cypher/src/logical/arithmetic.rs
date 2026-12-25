@@ -118,6 +118,7 @@ struct ComposedReturnBinder<'a> {
 }
 
 impl ComposedReturnBinder<'_> {
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn bind(&mut self, expression: &ReturnExpression) -> Result<(ProjectionExpression, String)> {
         match &expression.kind {
             ReturnExpressionKind::Arithmetic { first, rest } => {
@@ -237,6 +238,12 @@ impl ComposedReturnBinder<'_> {
                     hawdb_cypher::ScalarBinaryOp::Gte => (ScalarBinaryOp::Gte, ">="),
                     hawdb_cypher::ScalarBinaryOp::Contains => {
                         (ScalarBinaryOp::Contains, "CONTAINS")
+                    }
+                    hawdb_cypher::ScalarBinaryOp::StartsWith => {
+                        (ScalarBinaryOp::StartsWith, "STARTS WITH")
+                    }
+                    hawdb_cypher::ScalarBinaryOp::EndsWith => {
+                        (ScalarBinaryOp::EndsWith, "ENDS WITH")
                     }
                     hawdb_cypher::ScalarBinaryOp::ListContains => {
                         (ScalarBinaryOp::ListContains, "LIST_CONTAINS")
@@ -384,6 +391,7 @@ impl ComposedReturnBinder<'_> {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn scalar_expression_is_scoped(
     expression: &ScalarExpression,
     scope: &BTreeSet<String>,

@@ -155,11 +155,16 @@ impl PageArtifactWriter {
         let next_page_count = self.page_count.checked_add(1).ok_or_else(|| {
             RelationalRowPagePublicationError::Admission("row-page count overflow".to_string())
         })?;
-        let encoded = match &self.work {
-            Some(work) => {
-                crate::relational::row_page::checkpoint::encode(&page.page, self.limits, work)?
-            }
-            None => page.page.encode(self.limits)?,
+        let (encoded, _encoded_charge) = match &self.work {
+            Some(work) => crate::relational::row_page::checkpoint::encode_with_charge(
+                &page.page,
+                self.limits,
+                work,
+            )?,
+            None => (
+                page.page.encode(self.limits)?,
+                crate::background::CheckpointMemoryCharge::default(),
+            ),
         };
         // Dirty budgets charge `encoded_len`; it must equal the bytes written.
         debug_assert_eq!(page.page.encoded_len(self.limits)?, encoded.len() as u64);

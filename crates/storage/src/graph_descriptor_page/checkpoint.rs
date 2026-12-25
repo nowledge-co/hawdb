@@ -44,6 +44,29 @@ impl CheckpointDescriptorPage {
         work: &CheckpointWorkContext,
     ) -> Result<Self, GraphDescriptorTreeError> {
         let unit = work.start_unit()?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(PAGE_MAGIC_PREFIX, 2, &bytes, PAGE_VERSION)
+        {
+            return Err(GraphDescriptorTreeError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    found,
+                    PAGE_VERSION,
+                ),
+            ));
+        }
+        if bytes.len() >= 10 && &bytes[..8] == PAGE_MAGIC {
+            let version = read_u16(&bytes[8..10]);
+            if version > PAGE_VERSION {
+                return Err(GraphDescriptorTreeError::UnsupportedFormat(
+                    hawdb_core::StorageFormatError::unsupported_version(
+                        hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                        version,
+                        PAGE_VERSION,
+                    ),
+                ));
+            }
+        }
         validate_page_ref(reference, limits, ErrorClass::Corrupt)?;
         if bytes.len() < PAGE_HEADER_BYTES
             || bytes.len() as u64 != reference.length.get()
@@ -367,3 +390,46 @@ fn corrupt(message: &str) -> GraphDescriptorTreeError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn decode_bound_refuses_newer_descriptor_page_magic_as_unsupported_format() {
+        let reference = GraphDescriptorPageRef {
+            artifact_id: 1,
+            physical_generation: 1,
+            page_id: GraphDescriptorPageId(std::num::NonZeroU64::new(1).unwrap()),
+            offset: 0,
+            length: std::num::NonZeroU64::new(PAGE_HEADER_BYTES as u64).unwrap(),
+            content_crc32c: hawdb_integrity::crc32c(b""),
+            content_sha256: hawdb_integrity::sha256(b""),
+            lower_bound: Vec::new(),
+            upper_bound: Vec::new(),
+        };
+        let work = CheckpointWorkContext::default();
+        let mut bytes = CheckpointBytes::zeroed(8, &work).unwrap();
+        bytes.as_mut_slice().copy_from_slice(b"SKGDPG02");
+        let error = CheckpointDescriptorPage::decode_bound(
+            &reference,
+            GraphDescriptorKind::PropertyProjection,
+            1,
+            bytes,
+            GraphDescriptorPageLimits::default(),
+            &work,
+        )
+        .err()
+        .expect("SKGDPG02 must refuse");
+        assert!(matches!(
+            error,
+            GraphDescriptorTreeError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+}

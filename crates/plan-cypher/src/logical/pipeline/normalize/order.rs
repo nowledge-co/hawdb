@@ -81,6 +81,7 @@ pub(super) fn inline_keys(
     (used.len() == replacements.len()).then_some(keys)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn has_native_binding(input: &LogicalPlan, variable: &str) -> bool {
     match input {
         LogicalPlan::NodeScan {
@@ -114,6 +115,7 @@ fn has_native_binding(input: &LogicalPlan, variable: &str) -> bool {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn promote_native_column_properties(
     expression: &ProjectionExpression,
     input: &LogicalPlan,
@@ -133,18 +135,25 @@ fn promote_native_column_properties(
                 .map(|expression| promote_native_column_properties(expression, input))
                 .collect(),
         ),
-        ProjectionExpression::JsonString { expression, path } => ProjectionExpression::JsonString {
+        ProjectionExpression::JsonString {
+            expression,
+            path,
+            null_on_error,
+        } => ProjectionExpression::JsonString {
             expression: Box::new(promote_native_column_properties(expression, input)),
             path: path.clone(),
+            null_on_error: *null_on_error,
         },
         ProjectionExpression::JsonValue {
             expression,
             path,
             null_on_non_scalar,
+            null_on_error,
         } => ProjectionExpression::JsonValue {
             expression: Box::new(promote_native_column_properties(expression, input)),
             path: path.clone(),
             null_on_non_scalar: *null_on_non_scalar,
+            null_on_error: *null_on_error,
         },
         ProjectionExpression::Left { expression, length } => ProjectionExpression::Left {
             expression: Box::new(promote_native_column_properties(expression, input)),
@@ -220,6 +229,7 @@ fn native_column_variable<'a>(input: &'a LogicalPlan, column: &str) -> Option<&'
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn has_native_bindings(expression: &ProjectionExpression, input: &LogicalPlan) -> bool {
     match expression {
         ProjectionExpression::Variable { variable }

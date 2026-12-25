@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use hawdb::{
-    DatabaseConfig, DatabaseReadTransaction, DurabilityPolicy, EmbeddedDeploymentProfile,
+    DatabaseConfig, DurabilityPolicy, EmbeddedDeploymentProfile, EmbeddedReadTransaction,
     HawDBEmbedded, HawDBEmbeddedOpenOptions, QueryCounters as EngineQueryCounters, QueryOutput,
     QueryRowRef, QueryRows, RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult, Value,
 };
@@ -35,10 +35,11 @@ use crate::value::{
 ///
 /// Follows the embedded-database idiom (`sqlite3`, `duckdb`): each
 /// `execute` call runs one statement and commits on success. `execute`,
-/// `execute_sql` and SQL in a transaction pass the embedded facade's query
-/// admission and result budgets, so statements keep HawDB's bounded-resource
-/// behavior; a saturated runtime raises `AdmissionError` before the statement
-/// runs.
+/// `execute_sql`, `explain`, `executemany`, `executemany_sql`, and statements
+/// inside `transaction()` and `read_transaction()` pass the embedded facade's
+/// query admission and result budgets, so statements keep HawDB's
+/// bounded-resource behavior; a saturated runtime raises `AdmissionError`
+/// before the statement runs.
 ///
 /// `Database()` opens an empty in-memory database; `Database(path)` opens
 /// a durable project directory.
@@ -313,6 +314,7 @@ impl Database {
     }
 
     /// Returns the physical Cypher plan without executing the statement.
+    /// Admitted like `execute`: a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (cypher, params = None))]
     fn explain(
         &mut self,
@@ -332,11 +334,10 @@ impl Database {
         }
         py.detach(move || {
             database
-                .database()
-                .explain_query_with_params(cypher, &params)
+                .explain_query_with_params_admitted(cypher, &params)
                 .map(|output| output.physical_plan.explain(0))
         })
-        .map_err(|error| format_hawdb_error(&error))
+        .map_err(|error| format_embedded_error(&error))
     }
 
     /// Experimental retained numeric query; unsupported shapes refuse without
@@ -512,7 +513,7 @@ impl Database {
     fn read_transaction(&mut self, py: Python<'_>) -> PyResult<ReadTransaction> {
         let database = self.required()?;
         let inner = py
-            .detach(move || database.begin_read_transaction())
+            .detach(move || database.begin_read_transaction_admitted())
             .map_err(|error| format_hawdb_error(&error))?;
         Ok(ReadTransaction { inner: Some(inner) })
     }
@@ -1073,7 +1074,8 @@ impl Transaction {
 #[pymethods]
 impl Transaction {
     /// Runs one Cypher statement inside the transaction. Same signature and
-    /// parameter types as `Database.execute`.
+    /// parameter types as `Database.execute`. Admitted like `Database.execute`;
+    /// an `AdmissionError` stages nothing and leaves the transaction open.
     #[pyo3(signature = (cypher, params = None))]
     fn execute(
         &mut self,
@@ -1089,8 +1091,8 @@ impl Transaction {
         let mut db = self.db.borrow_mut(py);
         let embedded = db.required()?;
         let output = py
-            .detach(|| embedded.transaction_query_with_params(cypher, &params))
-            .map_err(|error| format_hawdb_error(&error))?;
+            .detach(|| embedded.transaction_query_with_params_admitted(cypher, &params))
+            .map_err(|error| format_embedded_error(&error))?;
         Ok(QueryResult::from_output(output))
     }
 
@@ -1126,7 +1128,8 @@ impl Transaction {
     }
 
     /// Runs a batch of Cypher bindings without committing the outer transaction.
-    /// Returns None; any batch failure rolls back and closes the transaction.
+    /// Returns None; any batch failure (including `AdmissionError`) rolls back
+    /// and closes the transaction.
     fn executemany(
         &mut self,
         py: Python<'_>,
@@ -1140,11 +1143,11 @@ impl Transaction {
             |embedded, chunk| {
                 py.detach(|| {
                     for params in chunk {
-                        embedded.transaction_query_with_params(cypher, params)?;
+                        embedded.transaction_query_with_params_admitted(cypher, params)?;
                     }
                     Ok(())
                 })
-                .map_err(|error| format_hawdb_error(&error))
+                .map_err(|error| format_embedded_error(&error))
             },
         )
     }
@@ -1250,11 +1253,11 @@ impl Drop for Transaction {
 /// `close()`) releases the snapshot.
 #[pyclass(module = "hawdb", name = "ReadTransaction", unsendable)]
 pub struct ReadTransaction {
-    inner: Option<DatabaseReadTransaction>,
+    inner: Option<EmbeddedReadTransaction>,
 }
 
 impl ReadTransaction {
-    fn required(&mut self) -> PyResult<&mut DatabaseReadTransaction> {
+    fn required(&mut self) -> PyResult<&mut EmbeddedReadTransaction> {
         self.inner
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("read transaction is closed"))
@@ -1264,7 +1267,8 @@ impl ReadTransaction {
 #[pymethods]
 impl ReadTransaction {
     /// Runs one Cypher statement against the pinned snapshot. Same
-    /// signature and parameter types as `Database.execute`.
+    /// signature and parameter types as `Database.execute`. Admitted like
+    /// `Database.execute`; a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (cypher, params = None))]
     fn execute(
         &mut self,
@@ -1278,13 +1282,14 @@ impl ReadTransaction {
         };
         let transaction = self.required()?;
         let output = py
-            .detach(|| transaction.query_with_params(cypher, &params))
-            .map_err(|error| format_hawdb_error(&error))?;
+            .detach(|| transaction.query_with_params_admitted(cypher, &params))
+            .map_err(|error| format_embedded_error(&error))?;
         Ok(QueryResult::from_output(output))
     }
 
     /// Runs one SQL statement against the pinned snapshot. Same signature
-    /// and parameter types as `Database.execute_sql`.
+    /// and parameter types as `Database.execute_sql`. Admitted like
+    /// `Database.execute_sql`; a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (sql, params = None))]
     fn execute_sql(
         &mut self,
@@ -1298,8 +1303,8 @@ impl ReadTransaction {
         };
         let transaction = self.required()?;
         let output = py
-            .detach(|| transaction.query_sql_with_params(sql, &values))
-            .map_err(|error| format_hawdb_error(&error))?;
+            .detach(|| transaction.query_sql_with_params_admitted(sql, &values))
+            .map_err(|error| format_embedded_error(&error))?;
         Ok(QueryResult::from_output(output))
     }
 
@@ -1491,6 +1496,214 @@ mod tests {
                     .row_count(),
                 0
             );
+        });
+    }
+
+    #[test]
+    fn transaction_cypher_is_admitted_and_keeps_the_transaction_open() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = open(py);
+            let mut transaction = Database::transaction(db.clone_ref(py), py).unwrap();
+            transaction
+                .execute(py, "CREATE (:Item {id: 1})", None)
+                .unwrap();
+            let busy = saturate(py, &db);
+            let refused = transaction
+                .execute(py, "CREATE (:Item {id: 2})", None)
+                .err()
+                .expect("a saturated governor refuses transaction Cypher");
+            assert_retryable_admission(py, &refused);
+            drop(busy);
+            // The earlier staged write is intact and the transaction is still open.
+            transaction
+                .execute(py, "CREATE (:Item {id: 3})", None)
+                .unwrap();
+            transaction.commit(py).unwrap();
+            let rows = db
+                .borrow_mut(py)
+                .execute(py, "MATCH (n:Item) RETURN n.id AS id ORDER BY id", None)
+                .unwrap();
+            assert_eq!(rows.row_count(), 2);
+            let ids: Vec<i64> = (0..rows.row_count())
+                .map(|i| {
+                    rows.dicts(py, i..i + 1).unwrap()[0]
+                        .get_item("id")
+                        .unwrap()
+                        .unwrap()
+                        .extract()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(ids, vec![1, 3]);
+        });
+    }
+
+    #[test]
+    fn executemany_cypher_is_admitted_and_rolls_the_batch_back() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = open(py);
+            let row = PyDict::new(py);
+            row.set_item("id", 1).unwrap();
+            let rows = PyList::new(py, [row]).unwrap();
+            let busy = saturate(py, &db);
+            let refused = Database::executemany(
+                db.clone_ref(py),
+                py,
+                "CREATE (:Item {id: $id})",
+                rows.as_any(),
+            )
+            .expect_err("a saturated governor refuses the Cypher batch");
+            assert_retryable_admission(py, &refused);
+            drop(busy);
+            assert!(!db.borrow(py).inner.as_ref().unwrap().transaction_active());
+            assert_eq!(
+                db.borrow_mut(py)
+                    .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                    .unwrap()
+                    .row_count(),
+                0
+            );
+            // A saturated tx.executemany also rolls back earlier staged writes.
+            let mut transaction = Database::transaction(db.clone_ref(py), py).unwrap();
+            transaction
+                .execute(py, "CREATE (:Item {id: 10})", None)
+                .unwrap();
+            let busy = saturate(py, &db);
+            let refused = transaction
+                .executemany(py, "CREATE (:Item {id: $id})", rows.as_any())
+                .expect_err("a saturated governor refuses tx.executemany");
+            assert_retryable_admission(py, &refused);
+            drop(busy);
+            assert!(!db.borrow(py).inner.as_ref().unwrap().transaction_active());
+            assert_eq!(
+                db.borrow_mut(py)
+                    .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                    .unwrap()
+                    .row_count(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn explain_and_read_transaction_are_admitted() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = open(py);
+            execute_sql(py, &db, "INSERT INTO items (id, qty) VALUES (1, 10)").unwrap();
+            db.borrow_mut(py)
+                .execute(py, "CREATE (:Item {id: 1})", None)
+                .unwrap();
+            let mut read_tx = db.borrow_mut(py).read_transaction(py).unwrap();
+            let busy = saturate(py, &db);
+            let explain_refused = db
+                .borrow_mut(py)
+                .explain(py, "MATCH (n:Item) RETURN n.id", None)
+                .expect_err("a saturated governor refuses explain");
+            assert_retryable_admission(py, &explain_refused);
+            let cypher_refused = read_tx
+                .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                .err()
+                .expect("a saturated governor refuses read-transaction Cypher");
+            assert_retryable_admission(py, &cypher_refused);
+            let sql_refused = read_tx
+                .execute_sql(py, "SELECT id FROM items", None)
+                .err()
+                .expect("a saturated governor refuses read-transaction SQL");
+            assert_retryable_admission(py, &sql_refused);
+            drop(busy);
+            assert!(!db
+                .borrow_mut(py)
+                .explain(py, "MATCH (n:Item) RETURN n.id", None)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                read_tx
+                    .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+            assert_eq!(
+                read_tx
+                    .execute_sql(py, "SELECT id FROM items", None)
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+            read_tx.close();
+        });
+    }
+
+    #[test]
+    fn result_budget_is_enforced_for_transaction_and_read_transaction() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = Py::new(
+                py,
+                Database::open_impl(py, None, false, None, Some(16), None, false).unwrap(),
+            )
+            .unwrap();
+            execute_sql(
+                py,
+                &db,
+                "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT)",
+            )
+            .unwrap();
+            execute_sql(
+                py,
+                &db,
+                "INSERT INTO notes (id, body) VALUES (1, 'this payload exceeds sixteen bytes')",
+            )
+            .unwrap();
+            db.borrow_mut(py)
+                .execute(
+                    py,
+                    "CREATE (:Note {body: 'this payload exceeds sixteen bytes'})",
+                    None,
+                )
+                .unwrap();
+
+            let mut transaction = Database::transaction(db.clone_ref(py), py).unwrap();
+            let tx_err = transaction
+                .execute(py, "MATCH (n:Note) RETURN n.body", None)
+                .err()
+                .expect("oversized tx.execute result should fail");
+            assert!(
+                tx_err.to_string().contains("byte")
+                    || tx_err.to_string().contains("budget")
+                    || tx_err.to_string().contains("limit")
+                    || tx_err.to_string().contains("payload"),
+                "unexpected tx.execute error: {tx_err}"
+            );
+            transaction.rollback(py).unwrap();
+
+            let mut read_tx = db.borrow_mut(py).read_transaction(py).unwrap();
+            let rtx_cypher_err = read_tx
+                .execute(py, "MATCH (n:Note) RETURN n.body", None)
+                .err()
+                .expect("oversized read_tx.execute result should fail");
+            assert!(
+                rtx_cypher_err.to_string().contains("byte")
+                    || rtx_cypher_err.to_string().contains("budget")
+                    || rtx_cypher_err.to_string().contains("limit")
+                    || rtx_cypher_err.to_string().contains("payload"),
+                "unexpected read_tx.execute error: {rtx_cypher_err}"
+            );
+            let rtx_sql_err = read_tx
+                .execute_sql(py, "SELECT body FROM notes", None)
+                .err()
+                .expect("oversized read_tx.execute_sql result should fail");
+            assert!(
+                rtx_sql_err.to_string().contains("byte")
+                    || rtx_sql_err.to_string().contains("budget")
+                    || rtx_sql_err.to_string().contains("limit")
+                    || rtx_sql_err.to_string().contains("payload"),
+                "unexpected read_tx.execute_sql error: {rtx_sql_err}"
+            );
+            read_tx.close();
         });
     }
 }

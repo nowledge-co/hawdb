@@ -1644,6 +1644,9 @@ impl<'a> RelationalRowRuntime<'a> {
 fn map_projection_read_error(error: ProjectionGenerationError) -> HawDBError {
     match error {
         ProjectionGenerationError::Admission(message) => HawDBError::Execution(message),
+        ProjectionGenerationError::UnsupportedFormat(error) => {
+            HawDBError::UnsupportedStorageFormat(error)
+        }
         ProjectionGenerationError::Io(error) => HawDBError::StorageIntegrity(error.to_string()),
         error @ (ProjectionGenerationError::Conflict(_)
         | ProjectionGenerationError::Corruption(_)
