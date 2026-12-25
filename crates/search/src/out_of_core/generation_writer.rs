@@ -39,7 +39,7 @@ use publication::file_len_checksum;
 use publication::{preseal_stage, publish_presealed_generation, PresealedStage};
 use publication::{publish_generation, ActiveManifestUpdate, PublishGenerationInput};
 use rabitq::VectorArtifactBuilder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 pub use spool::SearchStagingCleanupReport;
 pub(in crate::out_of_core) use spool::StageDirectory;
 use spool::{SpoolSource, SPOOL_FRAME_HEADER_BYTES, SPOOL_HEADER};
@@ -227,7 +227,7 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
 }
 
 /// Resource and identity evidence emitted by a streaming out-of-core generation build.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchOutOfCoreGenerationBuildReport {
     pub generation: u64,
     pub lexical_generation: u64,

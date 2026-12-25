@@ -120,6 +120,13 @@ pub trait SearchProjectionRebuildSource {
     /// Observes progress at batch and phase boundaries. Must not reenter the
     /// handle's write paths for long; the rebuild holds no store lock here.
     fn progress(&mut self, _progress: &SearchProjectionRebuildProgress) {}
+
+    /// Stable host-side identity mixed into resumable rebuild checkpoint
+    /// validation (#1747). Changing this value causes a stale staging
+    /// directory to be discarded and rebuilt from scratch.
+    fn source_identity(&self) -> String {
+        "default".to_string()
+    }
 }
 
 /// Rebuilds only the canonical graph-derived documents.
@@ -128,7 +135,7 @@ pub struct GraphOnlySearchProjectionRebuild;
 
 impl SearchProjectionRebuildSource for GraphOnlySearchProjectionRebuild {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SearchProjectionRebuildPhase {
     /// Scanning the graph and feeding the external sort.
     Scan,
@@ -868,3 +875,12 @@ pub(super) mod hooks {
         }
     }
 }
+
+mod resumable;
+#[cfg(test)]
+use resumable::resumable_hooks;
+pub use resumable::{
+    ResumableSearchProjectionRebuildReport, SearchProjectionRebuildCheckpointInfo,
+};
+#[cfg(test)]
+mod resumable_tests;
