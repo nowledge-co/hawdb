@@ -1860,6 +1860,25 @@ impl EmbeddedStoreHandle {
     /// leaves the handle usable. Once the commit has started its WAL append it
     /// is never interrupted: a deadline that passes then does not fail or undo
     /// it. A lock wait also still ends at the transaction's own lock timeout.
+    pub fn with_transaction_context<T>(
+        &self,
+        task_context: &RuntimeTaskContext,
+        operation: impl FnOnce(&mut crate::ConcurrentDatabaseTransaction) -> Result<T>,
+    ) -> Result<T> {
+        let mut owned = self.begin_owned_transaction_context(task_context)?;
+        let result = {
+            let inner = owned.transaction_mut_for_callback();
+            operation(inner)
+        };
+        match result {
+            Ok(output) => owned.commit().map(|_| output).map_err(HawDBError::from),
+            Err(error) => {
+                owned.rollback();
+                Err(error)
+            }
+        }
+    }
+
     /// Begins a caller-owned, runtime-admitted embedded transaction using the
     /// default [`RuntimeTaskContext`].
     ///
@@ -1896,25 +1915,6 @@ impl EmbeddedStoreHandle {
             Arc::clone(&self.read_publication_failed),
             Arc::clone(&self.inner),
         ))
-    }
-
-    pub fn with_transaction_context<T>(
-        &self,
-        task_context: &RuntimeTaskContext,
-        operation: impl FnOnce(&mut crate::ConcurrentDatabaseTransaction) -> Result<T>,
-    ) -> Result<T> {
-        let mut owned = self.begin_owned_transaction_context(task_context)?;
-        let result = {
-            let inner = owned.transaction_mut_for_callback();
-            operation(inner)
-        };
-        match result {
-            Ok(output) => owned.commit().map(|_| output).map_err(HawDBError::from),
-            Err(error) => {
-                owned.rollback();
-                Err(error)
-            }
-        }
     }
 
     /// Executes a caller-owned group of bounded Cypher reads against one

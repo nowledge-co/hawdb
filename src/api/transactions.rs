@@ -1834,6 +1834,7 @@ pub(crate) fn commit_database_transaction_state_with_context(
             allow_stale_rebase,
             task_context,
             false,
+            None,
         )?
         .committed()
     })();
@@ -1869,12 +1870,13 @@ impl TransactionCommitAttempt {
 /// that needs a live-overlay drain first returns
 /// [`TransactionCommitAttempt::NeedsDrain`] instead of waiting while other
 /// writers queue behind the sequencer.
-pub(super) fn commit_prepared_database_transaction_state(
+pub(super) fn commit_prepared_database_transaction_state_with_boundary(
     db: &mut Database,
     state: &mut DatabaseTransactionState,
     prepared: crate::store::PreparedGraphMutationTransaction,
     allow_stale_rebase: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    durable_committed: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TransactionCommitAttempt> {
     let result = commit_database_transaction_state_inner(
         db,
@@ -1883,6 +1885,7 @@ pub(super) fn commit_prepared_database_transaction_state(
         allow_stale_rebase,
         task_context,
         true,
+        durable_committed,
     );
     db.poison_on_storage_error(&result);
     result
@@ -1895,6 +1898,7 @@ pub(super) fn commit_database_transaction_state_inner(
     allow_stale_rebase: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     yield_for_drain: bool,
+    durable_committed: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TransactionCommitAttempt> {
     db.ensure_writable()?;
     if let Some(dependencies) = &state.read_dependencies {
@@ -1939,7 +1943,12 @@ pub(super) fn commit_database_transaction_state_inner(
                 )
         },
     )? {
-        super::runtime_cell::HeadroomCommit::Committed(summary) => summary,
+        super::runtime_cell::HeadroomCommit::Committed(summary) => {
+            if let Some(flag) = durable_committed {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            summary
+        }
         super::runtime_cell::HeadroomCommit::Yielded { shortfall, inputs } => {
             // Nothing was applied: hand the writes back for the next attempt.
             state.relational_transaction = inputs.relational;

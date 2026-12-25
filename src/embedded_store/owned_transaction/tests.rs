@@ -338,3 +338,71 @@ fn commit_error_classification_distinguishes_pre_commit_from_unknown_outcome() {
         );
     }
 }
+
+#[test]
+fn durable_boundary_and_mid_wal_io_errors_report_unknown_outcome() {
+    use crate::api::is_outcome_unknown_after_boundary;
+    use hawdb_core::error::{
+        DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery, FileDescriptorError,
+        StoragePermissionReason,
+    };
+
+    let mid_wal_io_errors = [
+        HawDBError::DiskCapacity(DiskCapacityError {
+            kind: DiskCapacityErrorKind::StorageFull,
+            recovery: DiskCapacityRecovery::ReopenRequired,
+            operation: "wal_append".into(),
+            os_code: None,
+            message: "no space".into(),
+        }),
+        HawDBError::FileDescriptors(FileDescriptorError::BudgetExceeded {
+            requested: 1,
+            available: 0,
+            limit: 1,
+        }),
+        HawDBError::StoragePermissionDenied {
+            reason: StoragePermissionReason::PermissionDenied,
+            path: None,
+            message: "eacces".into(),
+        },
+    ];
+    for error in &mid_wal_io_errors {
+        assert!(
+            !is_outcome_unknown_after_boundary(false, false, error),
+            "before entering commit boundary, {error:?} must report false"
+        );
+        assert!(
+            is_outcome_unknown_after_boundary(false, true, error),
+            "after entering commit boundary (mid-WAL), {error:?} must report outcome_unknown=true"
+        );
+        assert!(
+            is_outcome_unknown_after_boundary(true, true, error),
+            "after durable commit, {error:?} must report outcome_unknown=true"
+        );
+    }
+
+    // Even errors that are strictly pre-append refusals before durability
+    // become outcome_unknown=true once HeadroomCommit::Committed has returned
+    // (e.g. post-commit relational row checkpoint or returning projection failure).
+    for post_durable in [
+        HawDBError::RuntimeTaskStopped(RuntimeCancellationReason::Cancelled),
+        HawDBError::Semantic("post-commit projection error".into()),
+        HawDBError::TransactionConflict {
+            read_epoch: 1,
+            committed_epoch: 2,
+            key: "k".into(),
+        },
+        HawDBError::ReadOnly {
+            operation: "post_commit_checkpoint",
+        },
+    ] {
+        assert!(
+            !is_outcome_unknown_after_boundary(false, true, &post_durable),
+            "pre-durable refusal must remain false before HeadroomCommit::Committed: {post_durable:?}"
+        );
+        assert!(
+            is_outcome_unknown_after_boundary(true, true, &post_durable),
+            "post-durable failure must unconditionally report outcome_unknown=true: {post_durable:?}"
+        );
+    }
+}

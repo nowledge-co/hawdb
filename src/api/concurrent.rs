@@ -42,10 +42,11 @@ use super::transaction_locks::{
     DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE,
 };
 use super::{
-    commit_prepared_database_transaction_state, execute_database_transaction_prepared_sql,
-    Database, DatabaseConfig, DatabaseReadTransaction, DatabaseTransactionRuntime,
-    DatabaseTransactionSqlOptions, DatabaseTransactionState, PreparedGraphTransactionRequest,
-    QueryOutput, StatementExecutionContext, TransactionCommitAttempt, TransactionCommitResult,
+    commit_prepared_database_transaction_state_with_boundary,
+    execute_database_transaction_prepared_sql, Database, DatabaseConfig, DatabaseReadTransaction,
+    DatabaseTransactionRuntime, DatabaseTransactionSqlOptions, DatabaseTransactionState,
+    PreparedGraphTransactionRequest, QueryOutput, StatementExecutionContext,
+    TransactionCommitAttempt, TransactionCommitResult,
 };
 use crate::error::{HawDBError, Result};
 use crate::sql::{
@@ -1397,6 +1398,7 @@ impl ConcurrentDatabaseTransaction {
             .map_err(|error| (error, false))?;
         let committed_result = Arc::new(Mutex::new(None));
         let entered_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let durable_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut drain =
             super::automatic_checkpoint::HeadroomDrainWait::new(self.task_context.as_ref());
         let mut pending = Some(Box::new(PendingConcurrentCommit { state, prepared }));
@@ -1408,6 +1410,7 @@ impl ConcurrentDatabaseTransaction {
             };
             let result_slot = Arc::clone(&committed_result);
             let entered_slot = Arc::clone(&entered_commit);
+            let durable_slot = Arc::clone(&durable_committed);
             let yielded = Arc::new(Mutex::new(None));
             let yield_slot = Arc::clone(&yielded);
             let yield_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1427,12 +1430,13 @@ impl ConcurrentDatabaseTransaction {
                         }
                     });
                     entered_slot.store(true, std::sync::atomic::Ordering::Release);
-                    let result = match commit_prepared_database_transaction_state(
+                    let result = match commit_prepared_database_transaction_state_with_boundary(
                         database,
                         &mut commit_state.state,
                         commit_state.prepared,
                         allow_stale_rebase,
                         task_context.as_ref(),
+                        Some(&durable_slot),
                     )? {
                         TransactionCommitAttempt::Committed(result) => result,
                         TransactionCommitAttempt::NeedsDrain {
@@ -1496,8 +1500,9 @@ impl ConcurrentDatabaseTransaction {
         self.inner.locks.release(self.transaction_id);
         self.finished = true;
         let entered = entered_commit.load(std::sync::atomic::Ordering::Acquire);
+        let durable = durable_committed.load(std::sync::atomic::Ordering::Acquire);
         if let Err(error) = result {
-            let outcome_unknown = entered && !is_pre_append_commit_refusal(&error);
+            let outcome_unknown = is_outcome_unknown_after_boundary(durable, entered, &error);
             return Err((error, outcome_unknown));
         }
         let outcome = committed_result
@@ -1855,7 +1860,24 @@ fn graph_lock_requests(footprint: &crate::store::GraphMutationLockFootprint) -> 
     requests
 }
 
+pub(crate) fn is_outcome_unknown_after_boundary(
+    durable_committed: bool,
+    entered_commit: bool,
+    error: &HawDBError,
+) -> bool {
+    if durable_committed {
+        // Once HeadroomCommit::Committed returns, the WAL write is durable;
+        // any later failure (e.g. required relational row checkpoint or
+        // returning projection) must never be reported as safely rolled back.
+        return true;
+    }
+    entered_commit && !is_pre_append_commit_refusal(error)
+}
+
 fn is_pre_append_commit_refusal(error: &HawDBError) -> bool {
+    // DiskCapacity, FileDescriptors, and StoragePermissionDenied are excluded
+    // intentionally: once entered_commit is true, WAL append/sync can raise
+    // them mid-write when durability is no longer guaranteed to be absent.
     matches!(
         error,
         HawDBError::TransactionConflict { .. }
@@ -1865,13 +1887,10 @@ fn is_pre_append_commit_refusal(error: &HawDBError) -> bool {
             | HawDBError::LiveOverlayLimitExceeded { .. }
             | HawDBError::ResourceBudgetExceeded(_)
             | HawDBError::ReadOnly { .. }
-            | HawDBError::StoragePermissionDenied { .. }
             | HawDBError::Semantic(_)
             | HawDBError::Parse(_)
             | HawDBError::Constraint { .. }
             | HawDBError::Schema { .. }
-            | HawDBError::FileDescriptors(_)
-            | HawDBError::DiskCapacity(_)
     )
 }
 
