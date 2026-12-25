@@ -263,10 +263,19 @@ fn create_property_never_silently_drops_a_changed_declaration() {
     assert_eq!(again.rows[0]["created"], Value::Bool(false));
     // A DEFAULT, type or nullability change on an existing descriptor is an
     // explicit error, never a `created: false` that drops the change.
-    for statement in [
-        "CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY DEFAULT 0.0",
-        "CREATE PROPERTY ON NODE TABLE Entity(p) TYPE FLOAT",
-        "CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY NOT NULL",
+    for (statement, expected_requested) in [
+        (
+            "CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY DEFAULT 0.0",
+            "requested Any DEFAULT Float(0.0)",
+        ),
+        (
+            "CREATE PROPERTY ON NODE TABLE Entity(p) TYPE FLOAT",
+            "requested Float",
+        ),
+        (
+            "CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY NOT NULL",
+            "requested Any NOT NULL",
+        ),
     ] {
         let error = handle.query_with_report(statement).unwrap_err();
         // A typed schema refusal that keeps the `storage error:` text; it is
@@ -277,7 +286,9 @@ fn create_property_never_silently_drops_a_changed_declaration() {
                 HawDBError::Schema {
                     surface: crate::RelationalErrorSurface::Storage,
                     message,
-                } if message.contains("already declared")
+                } if message.contains("already declared as Any")
+                    && message.contains(expected_requested)
+                    && !message.contains("  ")
             ),
             "{statement}: {error:?}"
         );

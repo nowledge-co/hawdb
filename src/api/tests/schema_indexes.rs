@@ -3072,6 +3072,22 @@ fn create_node_table_with_primary_key_enforces_uniqueness_not_null_and_index_see
             )
             .is_err());
 
+        // Conflicting column type/default with IF NOT EXISTS reports both definitions.
+        let col_err = db
+            .query(
+                "CREATE NODE TABLE IF NOT EXISTS Person(id STRING, score DOUBLE DEFAULT 2.5, PRIMARY KEY(id))",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &col_err,
+                HawDBError::Schema { message, .. }
+                    if message.contains("already declared as Float DEFAULT Float(1.5)")
+                        && message.contains("requested Float DEFAULT Float(2.5)")
+            ),
+            "unexpected column conflict error: {col_err:?}"
+        );
+
         // Catalog has table, NOT NULL PK column, equality index, unique and exists constraints.
         assert!(db
             .property_indexes()

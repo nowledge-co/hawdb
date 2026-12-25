@@ -3810,6 +3810,50 @@ pub(crate) struct PropertyDeclaration<'a> {
     pub(crate) default: Option<PropertyDefault>,
 }
 
+fn format_property_declaration(
+    value_type: PropertyType,
+    nullable: bool,
+    default: Option<&PropertyDefault>,
+) -> String {
+    format!(
+        "{value_type:?}{}{}",
+        if nullable { "" } else { " NOT NULL" },
+        default
+            .map(|value| format!(" DEFAULT {value}"))
+            .unwrap_or_default(),
+    )
+}
+
+/// Validates that re-declaring an existing property matches its descriptor.
+/// Identical re-declarations are idempotent; any change to type, nullability,
+/// or default returns a typed `HawDBError::Schema` conflict naming both the
+/// existing and requested declarations.
+pub(crate) fn ensure_property_declaration_matches(
+    table: &str,
+    property: &str,
+    existing: &hawdb_core::PropertyDescriptor,
+    value_type: PropertyType,
+    nullable: bool,
+    default: Option<&PropertyDefault>,
+    statement: &str,
+) -> Result<()> {
+    let existing_default = existing.default.as_ref().map(|declared| &declared.value);
+    if existing.value_type == value_type
+        && existing.nullable == nullable
+        && existing_default == default
+    {
+        return Ok(());
+    }
+    Err(HawDBError::Schema {
+        surface: hawdb_core::RelationalErrorSurface::Storage,
+        message: format!(
+            "property '{table}.{property}' is already declared as {}, requested {}; {statement} cannot change an existing descriptor's type, nullability or default",
+            format_property_declaration(existing.value_type, existing.nullable, existing_default),
+            format_property_declaration(value_type, nullable, default),
+        ),
+    })
+}
+
 /// Ops declaring a property descriptor. A defaulted property declared on a
 /// table that has records without it enters `Backfill`: schema maintenance
 /// writes the default into those records before validation and `Public`.

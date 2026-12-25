@@ -2053,24 +2053,15 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                     .property_descriptor_id(table_id, &col.name)
                     && let Some(existing) = self.working_catalog.property_descriptor(prop_id)
                 {
-                    let existing_default = existing.default.as_ref().map(|d| &d.value);
-                    if existing.value_type != col.value_type
-                        || existing.nullable != col.nullable
-                        || existing_default != col.default.as_ref()
-                    {
-                        return Err(HawDBError::Schema {
-                            surface: hawdb_core::RelationalErrorSurface::Storage,
-                            message: format!(
-                                "property '{name}.{}' is already declared as {:?}{}{}; CREATE NODE TABLE IF NOT EXISTS cannot change an existing descriptor",
-                                col.name,
-                                existing.value_type,
-                                if existing.nullable { "" } else { " NOT NULL" },
-                                existing_default
-                                    .map(|value| format!(" DEFAULT {value}"))
-                                    .unwrap_or_default(),
-                            ),
-                        });
-                    }
+                    ensure_property_declaration_matches(
+                        &name,
+                        &col.name,
+                        existing,
+                        col.value_type,
+                        col.nullable,
+                        col.default.as_ref(),
+                        "CREATE NODE TABLE IF NOT EXISTS",
+                    )?;
                 }
             }
         }
@@ -2222,25 +2213,15 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
             // a declaration that differs must not be dropped
             // silently (a DEFAULT would never be attached).
             if let Some(existing) = self.working_catalog.property_descriptor(id) {
-                let existing_default = existing.default.as_ref().map(|declared| &declared.value);
-                if existing.value_type != value_type
-                    || existing.nullable != nullable
-                    || existing_default != default.as_ref()
-                {
-                    // A typed schema refusal, not a storage
-                    // failure: hosts must not treat it as one.
-                    return Err(HawDBError::Schema {
-                        surface: hawdb_core::RelationalErrorSurface::Storage,
-                        message: format!(
-                            "property '{table}.{property}' is already declared as                              {:?}{}{}; CREATE PROPERTY cannot change an existing                              descriptor's type, nullability or default",
-                            existing.value_type,
-                            if existing.nullable { "" } else { " NOT NULL" },
-                            existing_default
-                                .map(|value| format!(" DEFAULT {value}"))
-                                .unwrap_or_default(),
-                        ),
-                    });
-                }
+                ensure_property_declaration_matches(
+                    &table,
+                    &property,
+                    existing,
+                    value_type,
+                    nullable,
+                    default.as_ref(),
+                    "CREATE PROPERTY",
+                )?;
             }
             self.rows.push(BTreeMap::from([
                 ("property_id".to_string(), Value::Int(id.0 as i64)),
