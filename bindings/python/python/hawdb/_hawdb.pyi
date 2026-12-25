@@ -119,6 +119,8 @@ class Database:
         max_read_result_payload_bytes: Optional[int] = None,
         namespace_durability_anchor: Optional[Union[str, "os.PathLike[str]"]] = None,
         release_mapped_pages_after_search: bool = False,
+        storage_upgrade_policy: Optional[str] = None,
+        upgrade_backup_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
     ) -> None: ...
     @property
     def path(self) -> Optional[str]: ...
@@ -191,6 +193,8 @@ def open(
     max_read_result_payload_bytes: Optional[int] = None,
     namespace_durability_anchor: Optional[Union[str, "os.PathLike[str]"]] = None,
     release_mapped_pages_after_search: bool = False,
+    storage_upgrade_policy: Optional[str] = None,
+    upgrade_backup_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
 ) -> Database:
     """Open a database. `max_read_result_payload_bytes=None` keeps the 64 MiB
     default, which is also the admitted runtime result budget; it never removes
@@ -272,3 +276,15 @@ class RetainedBuffer:
 
 def probe_storage(path: Union[str, "os.PathLike[str]"]) -> Dict[str, Any]:
     """Inspect a HawDB storage directory using read-only file access only."""
+
+def upgrade_status(
+    path: Union[str, "os.PathLike[str]"],
+    backup_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
+) -> Dict[str, Any]:
+    """Read-only pre-upgrade inspection built on `probe_storage`."""
+
+def restore_upgrade_backup(
+    backup_path: Union[str, "os.PathLike[str]"],
+    destination: Union[str, "os.PathLike[str]"],
+) -> Dict[str, Any]:
+    """Restore a verified pre-upgrade backup and run a read-only scrub pass."""

@@ -1125,12 +1125,25 @@ impl Database {
         hawdb_storage::upgrade::verify_upgrade_backup(backup_path)
     }
 
-    /// Restores a verified pre-upgrade backup to `destination` (#2008).
+    /// Restores a verified pre-upgrade backup to `destination` and runs a
+    /// read-only [`Self::scrub_storage`] integrity pass on the restored
+    /// directory before returning (#2008).
     pub fn restore_upgrade_backup(
         backup_path: impl AsRef<Path>,
         destination: impl AsRef<Path>,
     ) -> Result<hawdb_storage::upgrade::UpgradeBackupMetadata> {
-        hawdb_storage::upgrade::restore_upgrade_backup(backup_path, destination)
+        let destination = destination.as_ref();
+        let metadata = hawdb_storage::upgrade::restore_upgrade_backup(backup_path, destination)?;
+        let mut database = Self::open_with_config(
+            destination,
+            DatabaseConfig {
+                read_only: true,
+                recovery_mode: RecoveryMode::Strict,
+                ..DatabaseConfig::default()
+            },
+        )?;
+        database.scrub_storage()?;
+        Ok(metadata)
     }
 
     /// Shadow write-amplification evidence of the most recent checkpoint,

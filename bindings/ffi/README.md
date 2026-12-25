@@ -294,6 +294,15 @@ preserve their precision) or fills `err_out`:
   continuous concurrent checkpoints or branch updates prevent a consistent
   observation without taking leases, probing retries and then fails with
   retryable `branch_busy`.
+- `hawdb_upgrade_status(path, path_len, backup_dir, backup_dir_len, &report, &err)`
+  needs no handle and returns the read-only pre-upgrade status of `path`:
+  `layout`, `manifest_revision`, `compatibility`, `requires_upgrade`,
+  `branches`, and `latest_backup` (when `backup_dir` is non-NULL and non-empty
+  and holds a validated completed backup).
+- `hawdb_restore_upgrade_backup(backup_path, backup_len, dest_path, dest_len, &report, &err)`
+  verifies the pre-upgrade backup, atomically restores it into `dest_path`, runs
+  a read-only `scrub_storage` integrity verification pass on `dest_path`, and
+  returns the backup metadata JSON.
 
 ## Options
 
@@ -314,6 +323,7 @@ before the database path is touched.
 | `relational_monotonic_append_fast_path` | bool | `false` | `DatabaseConfig::relational_monotonic_append_fast_path` |
 | `release_mapped_pages_after_search` | bool | `false` | `DatabaseConfig::release_mapped_pages_after_search` |
 | `disk_capacity_policy` | `{"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?}` or `null` | `null` (disabled) | `DatabaseConfig::disk_capacity_policy` |
+| `storage_upgrade_policy` | `"upgrade"`, `"refuse"`, or `{"backup_then_upgrade": {"backup_dir": "<path>"}}` | `"upgrade"` | `DatabaseConfig::storage_upgrade_policy` |
 
 ```json
 {"durability": "sync_on_checkpoint", "relational_monotonic_append_fast_path": true,

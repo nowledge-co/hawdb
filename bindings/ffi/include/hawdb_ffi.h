@@ -672,6 +672,41 @@ bool hawdb_probe_storage(const char *path,
                          struct HawdbBuffer *err_out);
 
 /**
+ * Pure read-only pre-upgrade inspection built on [`hawdb_probe_storage`] (#2008).
+ *
+ * Never creates directories, acquires leases, replays WAL, or mutates any file.
+ * When `backup_dir` is non-NULL (and `backup_dir_len > 0`), also discovers and
+ * validates the latest completed pre-upgrade backup under `backup_dir`.
+ *
+ * # Safety
+ * `path` and `backup_dir` must be readable for their respective lengths or
+ * NULL; `report_out` and `err_out` must be NULL or writable [`HawdbBuffer`]
+ * storage.
+ */
+bool hawdb_upgrade_status(const char *path,
+                          uintptr_t path_len,
+                          const char *backup_dir,
+                          uintptr_t backup_dir_len,
+                          struct HawdbBuffer *report_out,
+                          struct HawdbBuffer *err_out);
+
+/**
+ * Restore a verified pre-upgrade backup at `backup_path` into `dest_path` and
+ * run a read-only scrub integrity verification on the restored directory (#2008).
+ *
+ * # Safety
+ * `backup_path` and `dest_path` must be readable for their respective lengths
+ * or NULL; `report_out` and `err_out` must be NULL or writable [`HawdbBuffer`]
+ * storage.
+ */
+bool hawdb_restore_upgrade_backup(const char *backup_path,
+                                  uintptr_t backup_len,
+                                  const char *dest_path,
+                                  uintptr_t dest_len,
+                                  struct HawdbBuffer *report_out,
+                                  struct HawdbBuffer *err_out);
+
+/**
  * Return the additive experimental retained descriptor ABI version.
  */
 uint32_t hawdb_retained_abi_version(void);

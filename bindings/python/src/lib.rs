@@ -24,7 +24,10 @@ mod boundary_profile;
 
 use std::path::PathBuf;
 
-use hawdb::{StorageCompatibility, StorageLayout, StorageProbe};
+use hawdb::{
+    Database as EngineDatabase, StorageCompatibility, StorageLayout, StorageProbe,
+    StorageUpgradeStatus, UpgradeBackupMetadata,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -150,6 +153,105 @@ fn probe_storage(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>> {
     storage_probe_to_py(py, &probe)
 }
 
+fn upgrade_backup_metadata_to_py<'py>(
+    py: Python<'py>,
+    meta: &UpgradeBackupMetadata,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("backup_path", meta.backup_path.display().to_string())?;
+    dict.set_item("from_revision", meta.from_revision)?;
+    dict.set_item("to_revision", meta.to_revision)?;
+    dict.set_item("created_unix_secs", meta.created_unix_secs)?;
+    dict.set_item("file_count", meta.file_count)?;
+    dict.set_item("logical_bytes", meta.logical_bytes)?;
+    dict.set_item("deduplicated_bytes", meta.deduplicated_bytes)?;
+    dict.set_item("manifest_sha256", &meta.manifest_sha256)?;
+    Ok(dict)
+}
+
+fn upgrade_status_to_py<'py>(
+    py: Python<'py>,
+    status: &StorageUpgradeStatus,
+) -> PyResult<Bound<'py, PyDict>> {
+    let layout = match status.layout {
+        StorageLayout::Missing => "missing",
+        StorageLayout::Legacy => "legacy",
+        StorageLayout::BranchProject => "branch_project",
+    };
+    let branches = PyList::empty(py);
+    for branch in &status.branches {
+        let entry = PyDict::new(py);
+        entry.set_item("id", branch.id.to_string())?;
+        entry.set_item("name", &branch.name)?;
+        entry.set_item("is_main", branch.is_main)?;
+        entry.set_item("manifest_revision", branch.manifest_revision)?;
+        entry.set_item(
+            "compatibility",
+            storage_compatibility_to_py(py, branch.compatibility)?,
+        )?;
+        branches.append(entry)?;
+    }
+    let result = PyDict::new(py);
+    result.set_item("layout", layout)?;
+    result.set_item("manifest_revision", status.manifest_revision)?;
+    result.set_item(
+        "compatibility",
+        storage_compatibility_to_py(py, status.compatibility)?,
+    )?;
+    result.set_item("requires_upgrade", status.requires_upgrade)?;
+    result.set_item("branches", branches)?;
+    match &status.latest_backup {
+        Some(meta) => result.set_item("latest_backup", upgrade_backup_metadata_to_py(py, meta)?)?,
+        None => result.set_item("latest_backup", py.None())?,
+    }
+    Ok(result)
+}
+
+/// Pure read-only pre-upgrade inspection built on `probe_storage` (#2008).
+#[pyfunction]
+#[pyo3(signature = (path, backup_dir = None))]
+fn upgrade_status(
+    py: Python<'_>,
+    path: PathBuf,
+    backup_dir: Option<PathBuf>,
+) -> PyResult<Bound<'_, PyDict>> {
+    if path.as_os_str().is_empty() {
+        return Err(PyValueError::new_err("database path must not be empty"));
+    }
+    if backup_dir
+        .as_ref()
+        .is_some_and(|dir| dir.as_os_str().is_empty())
+    {
+        return Err(PyValueError::new_err("backup_dir must not be empty"));
+    }
+    let status = py
+        .detach(|| EngineDatabase::upgrade_status(&path, backup_dir.as_deref()))
+        .map_err(|error| errors::format_hawdb_error(&error))?;
+    upgrade_status_to_py(py, &status)
+}
+
+/// Restore a verified pre-upgrade backup into `destination` and run a
+/// read-only `scrub_storage` integrity verification pass (#2008).
+#[pyfunction]
+#[pyo3(signature = (backup_path, destination))]
+fn restore_upgrade_backup(
+    py: Python<'_>,
+    backup_path: PathBuf,
+    destination: PathBuf,
+) -> PyResult<Bound<'_, PyDict>> {
+    if backup_path.as_os_str().is_empty() {
+        return Err(PyValueError::new_err("backup_path must not be empty"));
+    }
+    if destination.as_os_str().is_empty() {
+        return Err(PyValueError::new_err("destination must not be empty"));
+    }
+    hawdb_binding_zstd::install();
+    let meta = py
+        .detach(|| EngineDatabase::restore_upgrade_backup(&backup_path, &destination))
+        .map_err(|error| errors::format_hawdb_error(&error))?;
+    upgrade_backup_metadata_to_py(py, &meta)
+}
+
 // The `hawdb` Python package is a mixed layout: the public package is the
 // hand-written `python/hawdb/` directory, and this native module is built as
 // the private `hawdb._hawdb` submodule (`module-name` in pyproject.toml).
@@ -174,6 +276,8 @@ fn _hawdb(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(open, module)?)?;
     module.add_function(wrap_pyfunction!(capabilities, module)?)?;
     module.add_function(wrap_pyfunction!(probe_storage, module)?)?;
+    module.add_function(wrap_pyfunction!(upgrade_status, module)?)?;
+    module.add_function(wrap_pyfunction!(restore_upgrade_backup, module)?)?;
 
     let exceptions = PyModule::new(py, "hawdb.exceptions")?;
     register_exceptions(py, &exceptions)?;

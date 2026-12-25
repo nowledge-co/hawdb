@@ -96,8 +96,23 @@ impl StorageScrubCounters {
 
 impl DurableStore {
     pub(in crate::store) fn scrub_storage(&self) -> Result<StorageScrubReport> {
-        let manifest = DurableManifest::load(&self.manifest_path)?;
-        let mut scrub = StorageScrubCounters::new(fs::metadata(&self.manifest_path)?.len());
+        // Read-only branch mounts never materialize the disposable
+        // `runtime/manifest.hawdb` (#2029); fall back to the authoritative
+        // sealed-root durable manifest object when the local file is absent.
+        let (manifest, manifest_bytes) = if self.manifest_path.try_exists()? {
+            (
+                DurableManifest::load(&self.manifest_path)?,
+                fs::metadata(&self.manifest_path)?.len(),
+            )
+        } else if let Some(branch) = &self.branch_runtime {
+            branch.published_manifest_with_len()?
+        } else {
+            (
+                DurableManifest::load(&self.manifest_path)?,
+                fs::metadata(&self.manifest_path)?.len(),
+            )
+        };
+        let mut scrub = StorageScrubCounters::new(manifest_bytes);
 
         if let (
             Some(generation),
@@ -749,6 +764,12 @@ impl DurableStore {
 
     fn scrub_wal(&self) -> Result<(usize, u64)> {
         if !self.wal_path.exists() {
+            // Read-only branch mounts treat the empty runtime WAL anchor as
+            // virtual (#2029); the branch's active and sealed WAL intervals
+            // are verified during admission.
+            if !self.recovery_artifact_writes_allowed && self.branch_runtime.is_some() {
+                return Ok((0, 0));
+            }
             if self.checkpoint_epoch > 0 {
                 return Err(HawDBError::Storage(format!(
                     "manifest WAL generation {} is missing during scrub",
