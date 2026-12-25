@@ -225,6 +225,11 @@ pub(super) struct SearchProjectionGenerations {
     /// True only when all active and retained selectors prove no unnumbered v1
     /// compatibility alias is referenced or needed and no readers are attached.
     pub unnumbered_resident_aliases_obsolete: bool,
+    /// True only for a verified pure out-of-core projection whose previous
+    /// selector is confirmed absent (`NotFound`) and whose synced selector is
+    /// either absent or cleanly decoded and merged into `retained_*`.
+    /// Defaults to `false` (fail closed: keep `current - 1`).
+    pub reclaim_unreferenced_previous: bool,
 }
 
 #[derive(Debug, Default)]
@@ -391,7 +396,10 @@ impl SearchProjectionCleanupState {
         let mut pending = VecDeque::new();
         for candidate in previous {
             known.insert(candidate.name.clone());
-            if !candidate.is_obsolete(&generations) {
+            if !candidate.is_obsolete_with_previous_retention(
+                &generations,
+                !generations.reclaim_unreferenced_previous,
+            ) {
                 continue;
             }
             report.eligible_files = report.eligible_files.saturating_add(1);
@@ -434,7 +442,12 @@ impl SearchProjectionCleanupState {
                     report.generation_discovery_failures.saturating_add(1);
                 record_failure(&mut report, "rabitq_retention_unverified");
             }
-            if known.contains(&candidate.name) || !candidate.is_obsolete(&generations) {
+            if known.contains(&candidate.name)
+                || !candidate.is_obsolete_with_previous_retention(
+                    &generations,
+                    !generations.reclaim_unreferenced_previous,
+                )
+            {
                 return Ok(());
             }
             report.eligible_files = report.eligible_files.saturating_add(1);
@@ -518,6 +531,7 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
         })
     }
 
+    #[cfg(test)]
     fn is_obsolete(&self, generations: &SearchProjectionGenerations) -> bool {
         self.is_obsolete_with_previous_retention(generations, true)
     }

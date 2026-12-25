@@ -6916,6 +6916,7 @@ pub(super) struct CapturedGenerations {
     pub(super) memory: Option<crate::build_memory::read::ReaderMemory>,
     pub(super) resident_vector_absence_verified: bool,
     pub(super) resident_vector_receipt_verified: bool,
+    pub(super) resident_snapshot_absent: bool,
     pub(super) work: captured_cleanup::VerificationWork,
 }
 
@@ -6949,6 +6950,7 @@ pub(super) fn captured_artifact_generations(
                     memory: None,
                     resident_vector_absence_verified: true,
                     resident_vector_receipt_verified: false,
+                    resident_snapshot_absent: false,
                     work: source.work(),
                 });
             };
@@ -7009,6 +7011,8 @@ pub(super) fn captured_artifact_generations(
                 memory: Some(memory),
                 resident_vector_absence_verified,
                 resident_vector_receipt_verified,
+                resident_snapshot_absent: manifest.resident_snapshot.is_none()
+                    && manifest.resident_snapshot_absent,
                 work: source.work(),
             })
         }
@@ -7028,6 +7032,7 @@ pub(super) fn captured_artifact_generations(
                     memory: None,
                     resident_vector_absence_verified: true,
                     resident_vector_receipt_verified: false,
+                    resident_snapshot_absent: false,
                     work: source.work(),
                 });
             };
@@ -7066,6 +7071,8 @@ pub(super) fn captured_artifact_generations(
                 memory: None,
                 resident_vector_absence_verified,
                 resident_vector_receipt_verified,
+                resident_snapshot_absent: manifest.resident_snapshot.is_none()
+                    && manifest.resident_snapshot_absent,
                 work: source.work(),
             })
         }

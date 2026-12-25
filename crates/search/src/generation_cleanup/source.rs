@@ -39,10 +39,20 @@ impl<'a> VerifiedRetention<'a> {
         let work = verified.work;
         let resident_vector_absence_verified = verified.resident_vector_absence_verified;
         let resident_vector_receipt_verified = verified.resident_vector_receipt_verified;
+        let resident_snapshot_absent = verified.resident_snapshot_absent;
+        let mut fallback_merge = crate::out_of_core::recovery::FallbackClosureMerge {
+            prev_absent: false,
+            synced_absent_or_valid: false,
+            fallback_unreadable: false,
+        };
         let generations = verified
             .generations
             .map(|mut current| {
-                crate::out_of_core::recovery::merge_previous_closure(root_label, &mut current);
+                fallback_merge =
+                    crate::out_of_core::recovery::merge_previous_closure_and_check_reclaim(
+                        root_label,
+                        &mut current,
+                    );
                 current
             })
             .map_or_else(SearchProjectionGenerations::default, |current| {
@@ -57,14 +67,19 @@ impl<'a> VerifiedRetention<'a> {
                     // standalone vector generations.
                     rabitq,
                     retained_rabitq: current.rabitq_generations,
-                    rabitq_remove_all: resident_vector_absence_verified,
+                    rabitq_remove_all: resident_vector_absence_verified
+                        && !fallback_merge.fallback_unreadable,
                     out_of_core_discovery_failed: false,
-                    rabitq_discovery_failed: !resident_vector_absence_verified
-                        && (!resident_vector_receipt_verified || rabitq.is_none()),
+                    rabitq_discovery_failed: (!resident_vector_absence_verified
+                        && (!resident_vector_receipt_verified || rabitq.is_none()))
+                        || fallback_merge.fallback_unreadable,
                     unnumbered_resident_aliases_obsolete:
                         crate::out_of_core::captured_selectors_allow_retiring_resident_aliases(
                             publication,
                         ),
+                    reclaim_unreferenced_previous: resident_snapshot_absent
+                        && fallback_merge.prev_absent
+                        && fallback_merge.synced_absent_or_valid,
                 }
             });
         Ok(Self {

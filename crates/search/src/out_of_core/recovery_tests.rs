@@ -1178,3 +1178,91 @@ fn synced_selector_protects_its_closure_in_cleanup_after_the_previous_one_is_gon
     );
     fs::remove_dir_all(path).unwrap();
 }
+
+/// #1704: once `verify_current_and_reclaim_previous` has removed `.prev`, any
+/// `G - 1` files skipped because a live reader pinned them must be reclaimed
+/// at rest by `retry_projection_cleanup` after the reader exits — without
+/// waiting for another publication to bump the generation to `G + 1`.
+/// Corrupt `.prev` or `.synced` selectors must fail closed and retain them.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn orphans_skipped_by_reclaim_are_deleted_at_rest_and_corrupt_selectors_fail_closed() {
+    let path = build("recovery-reclaim-at-rest", 2);
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    let policy = SearchOutOfCoreSegmentCompactionPolicy::default()
+        .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
+        .unwrap()
+        .expect("a compaction ran");
+    drop(reader);
+    let generation_before = selector(&path, OUT_OF_CORE_MANIFEST_FILE).generation;
+    let prev_gen = generation_before - 1;
+    let prev_gen_token = format!(".{prev_gen}.hawdb");
+    let g_minus_1_saved = exclusive_previous_files(&path)
+        .into_iter()
+        .filter(|name| name.ends_with(&prev_gen_token))
+        .map(|name| {
+            let bytes = fs::read(path.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect::<Vec<_>>();
+    assert!(!g_minus_1_saved.is_empty());
+    let g_minus_1_names = g_minus_1_saved
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect::<BTreeSet<_>>();
+
+    let outcome = verify_current_and_reclaim_previous(&path).unwrap();
+    assert!(
+        matches!(outcome, PreviousReclaim::Reclaimed { .. }),
+        "{outcome:?}"
+    );
+    assert!(!path.join(PREVIOUS_MANIFEST_FILE).exists());
+
+    // Restore the `G - 1` files to represent orphans skipped while a live
+    // reader pinned them, after that reader has exited (no active pins).
+    for (name, bytes) in &g_minus_1_saved {
+        fs::write(path.join(name), bytes).unwrap();
+    }
+    assert_eq!(existing(&path, &g_minus_1_names), g_minus_1_names.len());
+
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+
+    // Corrupt `.synced` fails closed and retains `G - 1` orphans.
+    fs::write(path.join(SYNCED_MANIFEST_FILE), b"not-a-manifest").unwrap();
+    let _ = reader.retry_projection_cleanup(Default::default());
+    assert_eq!(
+        existing(&path, &g_minus_1_names),
+        g_minus_1_names.len(),
+        "corrupt synced selector must keep G-1 orphans"
+    );
+    fs::remove_file(path.join(SYNCED_MANIFEST_FILE)).unwrap();
+
+    // Corrupt `.prev` fails closed and retains `G - 1` orphans.
+    fs::write(path.join(PREVIOUS_MANIFEST_FILE), b"not-a-manifest").unwrap();
+    let _ = reader.retry_projection_cleanup(Default::default());
+    assert_eq!(
+        existing(&path, &g_minus_1_names),
+        g_minus_1_names.len(),
+        "corrupt previous selector must keep G-1 orphans"
+    );
+    fs::remove_file(path.join(PREVIOUS_MANIFEST_FILE)).unwrap();
+
+    // With `.prev` and `.synced` absent and no live readers, cleanup at rest
+    // reclaims the orphaned `G - 1` files without publishing a new generation.
+    let report = reader.retry_projection_cleanup(Default::default());
+    assert!(!report.retry_required, "{report:?}");
+    assert_eq!(
+        existing(&path, &g_minus_1_names),
+        0,
+        "G-1 orphans reclaimed at rest without a new publish"
+    );
+    assert_eq!(
+        selector(&path, OUT_OF_CORE_MANIFEST_FILE).generation,
+        generation_before
+    );
+    assert_eq!(document_count(&path), 2);
+    drop(reader);
+    fs::remove_dir_all(path).unwrap();
+}

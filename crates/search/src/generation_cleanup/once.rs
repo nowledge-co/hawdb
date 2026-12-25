@@ -137,6 +137,7 @@ impl PreparedCleanup {
             rabitq_discovery_failed: !published.resident_snapshot_absent
                 && (!published.has_resident_snapshot || rabitq.is_none()),
             unnumbered_resident_aliases_obsolete: false,
+            reclaim_unreferenced_previous: false,
         };
         let check_aliases = published.resident_snapshot_absent && !publication.has_readers();
         let mut needs_full_cleanup = false;
@@ -233,6 +234,7 @@ impl PreparedCleanup {
             rabitq_discovery_failed: !published.resident_snapshot_absent
                 && (!published.has_resident_snapshot || rabitq.is_none()),
             unnumbered_resident_aliases_obsolete: false,
+            reclaim_unreferenced_previous: false,
         };
         let mut needs_full_cleanup = false;
         let scan_entries = hawdb_storage::file_io::read_dir(root);
@@ -391,6 +393,8 @@ impl PreparedCleanup {
         )
         .and_then(|verified| {
             verified.with_source(|source, generations| {
+                let effective_keep_previous =
+                    keep_previous && !generations.reclaim_unreferenced_previous;
                 self.run_with_policy_window(
                     PolicyWindowContext {
                         root,
@@ -398,7 +402,7 @@ impl PreparedCleanup {
                         options,
                         task,
                         source: Some(source),
-                        keep_previous,
+                        keep_previous: effective_keep_previous,
                     },
                     |name| source.remove(name),
                 )
