@@ -205,36 +205,26 @@ impl GraphAlgorithmSpec<'_> {
                 crate::store::admit_graph_read(&source_account, context.task_context, bytes)
                     .map(Some)
             };
-            let control = if visibility.is_none() {
-                context.store.visit_projected_nodes_with_allocation(
-                    None,
-                    &BTreeSet::new(),
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
-                        context.task_context,
-                    ),
-                    &mut |input| {
-                        let (node, _allocation) = input.into_parts();
-                        consume(NodeRecord {
-                            id: node.id,
-                            labels: node.labels,
-                            properties: node.properties,
-                        })
-                    },
-                )?
-            } else {
-                context.store.visit_nodes_with_allocation(
-                    None,
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
-                        context.task_context,
-                    ),
-                    &mut |input| {
-                        let (node, _allocation) = input.into_parts();
-                        consume(node)
-                    },
-                )?
-            };
+            let required_properties = visibility
+                .as_ref()
+                .map(crate::traversal::property_filter_required_properties)
+                .unwrap_or_default();
+            let control = context.store.visit_projected_nodes_with_allocation(
+                None,
+                &required_properties,
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut admit,
+                    context.task_context,
+                ),
+                &mut |input| {
+                    let (node, _allocation) = input.into_parts();
+                    consume(NodeRecord {
+                        id: node.id,
+                        labels: node.labels,
+                        properties: node.properties,
+                    })
+                },
+            )?;
             if control == ScanControl::Stop {
                 return Err(HawDBError::Execution(
                     "streaming analytics node scan is incomplete".into(),

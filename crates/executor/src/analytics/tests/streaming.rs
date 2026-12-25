@@ -482,7 +482,13 @@ fn streaming_visibility_admits_filtered_node_before_copy() {
         .properties
         .insert("visible".into(), Value::Bool(false));
     let mut options = RunOptions {
-        predicate: Some(visibility()),
+        predicate: Some(Predicate::And(vec![
+            visibility(),
+            Predicate::PropertyIsNotNull {
+                variable: "n".into(),
+                property: "body".into(),
+            },
+        ])),
         ..RunOptions::default()
     };
     options.memory.blocking_operator_bytes = nz(4096);

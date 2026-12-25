@@ -936,6 +936,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             node_visibility_predicate,
         } => dispatch.supported(|context, execution_limit, emit| {
             graph_seed::GraphSeedScanSpec {
+                plan,
                 query_parameter,
                 label,
                 variable,
