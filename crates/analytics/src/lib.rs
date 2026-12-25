@@ -156,6 +156,66 @@ fn lookup_node_index(nodes: &[NodeId], nodes_sorted: bool, node: NodeId) -> Opti
     }
 }
 
+struct NodeIndexLookup<'a> {
+    nodes: &'a [NodeId],
+    nodes_sorted: bool,
+    /// Transient sorted `(NodeId, first_index)` table used only while building
+    /// CSR buffers from unsorted `nodes`, keeping caller `nodes()` order intact
+    /// and avoiding `O(V * E)` linear scans (#2333).
+    unsorted_index: Option<Vec<(NodeId, usize)>>,
+}
+
+impl<'a> NodeIndexLookup<'a> {
+    fn new(nodes: &'a [NodeId], nodes_sorted: bool, budget: ProjectionMemoryBudget) -> Self {
+        let unsorted_index = if nodes_sorted || nodes.len() < 16 {
+            None
+        } else {
+            let entry_bytes = nodes
+                .len()
+                .checked_mul(std::mem::size_of::<(NodeId, usize)>());
+            let base_bytes = nodes.len().checked_mul(std::mem::size_of::<NodeId>());
+            let fits_budget = match (entry_bytes, base_bytes, budget.max_bytes()) {
+                (Some(entries), Some(base), Some(max)) => base.saturating_add(entries) <= max,
+                (Some(_), Some(_), None) => true,
+                _ => false,
+            };
+            if !fits_budget {
+                None
+            } else {
+                let mut pairs = Vec::new();
+                if pairs.try_reserve_exact(nodes.len()).is_ok() {
+                    pairs.extend(nodes.iter().copied().enumerate().map(|(idx, id)| (id, idx)));
+                    // Stable sort + dedup preserves the first occurrence, matching
+                    // `iter().position()` bit-for-bit on duplicate NodeIds.
+                    pairs.sort_by_key(|(id, _)| *id);
+                    pairs.dedup_by_key(|(id, _)| *id);
+                    Some(pairs)
+                } else {
+                    None
+                }
+            }
+        };
+        Self {
+            nodes,
+            nodes_sorted,
+            unsorted_index,
+        }
+    }
+
+    fn get(&self, node: NodeId) -> Option<usize> {
+        if self.nodes_sorted {
+            self.nodes.binary_search(&node).ok()
+        } else if let Some(index) = self.unsorted_index.as_deref() {
+            index
+                .binary_search_by_key(&node, |(id, _)| *id)
+                .ok()
+                .map(|pos| index[pos].1)
+        } else {
+            self.nodes.iter().position(|candidate| *candidate == node)
+        }
+    }
+}
+
 enum UndirectedNeighborIndexes<'a> {
     Projected(std::iter::Copied<std::slice::Iter<'a, usize>>),
     Materialized(std::iter::Copied<std::collections::btree_set::Iter<'a, usize>>),
@@ -481,6 +541,7 @@ impl ProjectedGraph {
         S: ProjectionSource + ?Sized,
     {
         let nodes_sorted = is_strictly_sorted_nodes(&nodes);
+        let node_lookup = NodeIndexLookup::new(&nodes, nodes_sorted, budget);
         let mut relationship_count = 0usize;
         let mut outgoing_counts = layout.stores_outgoing().then(|| vec![0usize; nodes.len()]);
         let mut incoming_counts = layout.stores_incoming().then(|| vec![0usize; nodes.len()]);
@@ -489,12 +550,10 @@ impl ProjectedGraph {
                 if !include_relationship(&relationship) {
                     return ProjectionScanControl::Continue;
                 }
-                let Some(source) = lookup_node_index(&nodes, nodes_sorted, relationship.source)
-                else {
+                let Some(source) = node_lookup.get(relationship.source) else {
                     return ProjectionScanControl::Continue;
                 };
-                let Some(target) = lookup_node_index(&nodes, nodes_sorted, relationship.target)
-                else {
+                let Some(target) = node_lookup.get(relationship.target) else {
                     return ProjectionScanControl::Continue;
                 };
                 relationship_count = relationship_count.saturating_add(1);
@@ -524,12 +583,10 @@ impl ProjectedGraph {
                 if !include_relationship(&relationship) {
                     return ProjectionScanControl::Continue;
                 }
-                let Some(source) = lookup_node_index(&nodes, nodes_sorted, relationship.source)
-                else {
+                let Some(source) = node_lookup.get(relationship.source) else {
                     return ProjectionScanControl::Continue;
                 };
-                let Some(target) = lookup_node_index(&nodes, nodes_sorted, relationship.target)
-                else {
+                let Some(target) = node_lookup.get(relationship.target) else {
                     return ProjectionScanControl::Continue;
                 };
                 if let Some((_, ref mut cursors, ref mut targets)) = outgoing {
@@ -547,6 +604,7 @@ impl ProjectedGraph {
                 ProjectionScanControl::Continue
             })
             .map_err(ProjectionMemoryAdmissionError::storage)?;
+        drop(node_lookup);
 
         let (offsets, targets) = outgoing
             .map(|(mut offsets, _, mut targets)| {
@@ -2015,6 +2073,57 @@ mod tests {
                 .map(Iterator::collect::<Vec<_>>),
             Some(vec![NodeId(2)])
         );
+    }
+
+    #[test]
+    fn unsorted_node_index_lookup_matches_linear_and_avoids_quadratic_scan() {
+        use crate::{lookup_node_index, NodeIndexLookup};
+        let mut nodes: Vec<NodeId> = (0u64..8_000).rev().map(NodeId).collect();
+        // Inject a duplicate to confirm first-occurrence parity with `position()`.
+        nodes.push(NodeId(42));
+        let lookup = NodeIndexLookup::new(&nodes, false, ProjectionMemoryBudget::unlimited());
+        assert!(lookup.unsorted_index.is_some());
+        for probe in [0u64, 1, 42, 3_999, 7_999, 99_999] {
+            let expected = lookup_node_index(&nodes, false, NodeId(probe));
+            assert_eq!(lookup.get(NodeId(probe)), expected, "probe={probe}");
+        }
+
+        // Tight budget falls back cleanly without failing.
+        let tight = NodeIndexLookup::new(
+            &nodes,
+            false,
+            ProjectionMemoryBudget::new(std::num::NonZeroUsize::new(1024).unwrap()),
+        );
+        assert!(tight.unsorted_index.is_none());
+        assert_eq!(
+            tight.get(NodeId(42)),
+            lookup_node_index(&nodes, false, NodeId(42))
+        );
+
+        // Verify exact parity against `lookup_node_index` over 2 passes of 16,000 edges
+        // on 8,000 reversed nodes (64,000 endpoint lookups total).
+        let endpoints: Vec<(NodeId, NodeId)> = (0u64..16_000)
+            .map(|i| (NodeId(i % 8_000), NodeId((i * 7 + 3) % 8_000)))
+            .collect();
+        let mut sum_linear = 0usize;
+        for _ in 0..2 {
+            for &(s, t) in &endpoints {
+                sum_linear = sum_linear
+                    .wrapping_add(lookup_node_index(&nodes, false, s).unwrap())
+                    .wrapping_add(lookup_node_index(&nodes, false, t).unwrap());
+            }
+        }
+        let fresh = NodeIndexLookup::new(&nodes, false, ProjectionMemoryBudget::unlimited());
+        assert!(fresh.unsorted_index.is_some());
+        let mut sum_indexed = 0usize;
+        for _ in 0..2 {
+            for &(s, t) in &endpoints {
+                sum_indexed = sum_indexed
+                    .wrapping_add(fresh.get(s).unwrap())
+                    .wrapping_add(fresh.get(t).unwrap());
+            }
+        }
+        assert_eq!(sum_linear, sum_indexed);
     }
 
     fn properties(values: &[(&str, i64)]) -> BTreeMap<String, Value> {
