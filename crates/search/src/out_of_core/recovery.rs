@@ -658,40 +658,36 @@ pub(super) fn retain_previous_selector(root: &Path, next_selector: &[u8]) {
     }
 }
 
-/// Generations a retention-aware cleanup must keep for the previous selector,
-/// or `None` when there is no readable previous selector.
-pub(super) fn previous_closure_generations(root: &Path) -> Option<PublishedArtifactGenerations> {
-    let bytes = read_bounded_file(
-        &root.join(PREVIOUS_MANIFEST_FILE),
-        MAX_OUT_OF_CORE_MANIFEST_BYTES,
-    )
-    .ok()?;
-    let manifest = SearchOutOfCoreManifestBody::decode(&bytes).ok()?;
-    Some(artifact_generations_from_manifest(&manifest))
-}
-
-/// Generations a retention-aware cleanup must keep for the last selector a
-/// checkpoint made durable (#27), or `None` when there is none.
-pub(super) fn synced_closure_generations(root: &Path) -> Option<PublishedArtifactGenerations> {
-    let bytes = read_bounded_file(
-        &root.join(SYNCED_MANIFEST_FILE),
-        MAX_OUT_OF_CORE_MANIFEST_BYTES,
-    )
-    .ok()?;
-    let manifest = SearchOutOfCoreManifestBody::decode(&bytes).ok()?;
-    Some(artifact_generations_from_manifest(&manifest))
+/// Outcome of merging the previous and synced fallback selector closures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FallbackClosureMerge {
+    /// `true` only when `PREVIOUS_MANIFEST_FILE` is confirmed `NotFound`
+    /// (via `symlink_metadata`, so dangling symlinks fail closed).
+    pub(crate) prev_absent: bool,
+    /// `true` only when `SYNCED_MANIFEST_FILE` is confirmed `NotFound` or was
+    /// cleanly decoded and merged into `generations`.
+    pub(crate) synced_absent_or_valid: bool,
+    /// `true` when either fallback selector exists (or failed `symlink_metadata`)
+    /// and could not be cleanly decoded.
+    pub(crate) fallback_unreadable: bool,
 }
 
 /// Unions the previous selector's closure and the last durable (synced)
 /// selector's closure into `generations`.
 pub(crate) fn merge_previous_closure(root: &Path, generations: &mut PublishedArtifactGenerations) {
-    for retained in [
-        previous_closure_generations(root),
-        synced_closure_generations(root),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    let _ = merge_previous_closure_and_check_reclaim(root, generations);
+}
+
+/// Unions the previous and synced selector closures into `generations` and
+/// reports whether `.prev` is confirmed absent, `.synced` is absent or valid,
+/// and whether either fallback selector was unreadable. Any I/O error or
+/// undecodable selector fails closed.
+pub(crate) fn merge_previous_closure_and_check_reclaim(
+    root: &Path,
+    generations: &mut PublishedArtifactGenerations,
+) -> FallbackClosureMerge {
+    let extend = |generations: &mut PublishedArtifactGenerations,
+                  retained: PublishedArtifactGenerations| {
         generations
             .lexical_generations
             .extend(retained.lexical_generations);
@@ -704,6 +700,36 @@ pub(crate) fn merge_previous_closure(root: &Path, generations: &mut PublishedArt
         generations
             .rabitq_generations
             .extend(retained.rabitq_generations);
+    };
+
+    let (prev_absent, prev_unreadable) =
+        match fs::symlink_metadata(root.join(PREVIOUS_MANIFEST_FILE)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (true, false),
+            Ok(_) => match read_selector(root, PREVIOUS_MANIFEST_FILE) {
+                Ok(Some(Ok((_, manifest)))) => {
+                    extend(generations, artifact_generations_from_manifest(&manifest));
+                    (false, false)
+                }
+                _ => (false, true),
+            },
+            Err(_) => (false, true),
+        };
+    let (synced_absent_or_valid, synced_unreadable) =
+        match fs::symlink_metadata(root.join(SYNCED_MANIFEST_FILE)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (true, false),
+            Ok(_) => match read_selector(root, SYNCED_MANIFEST_FILE) {
+                Ok(Some(Ok((_, manifest)))) => {
+                    extend(generations, artifact_generations_from_manifest(&manifest));
+                    (true, false)
+                }
+                _ => (false, true),
+            },
+            Err(_) => (false, true),
+        };
+    FallbackClosureMerge {
+        prev_absent,
+        synced_absent_or_valid,
+        fallback_unreadable: prev_unreadable || synced_unreadable,
     }
 }
 
