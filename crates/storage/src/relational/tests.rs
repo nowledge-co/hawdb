@@ -7187,3 +7187,179 @@ fn sparse_workspace_checks_wide_access_before_copy_and_avoids_redundant_key_clon
     assert_eq!(supplied[0].primary_key, key);
     assert_eq!(source.row_count("documents"), 0);
 }
+
+#[test]
+fn sparse_authoritative_constraint_probes_helpers_and_caching_match() {
+    let mut state = RelationalState::default();
+    let parent = RelationalTableSchema {
+        name: "parents".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "tenant".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "code".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".to_string()],
+        unique_constraints: vec![vec!["tenant".to_string(), "code".to_string()]],
+        foreign_keys: Vec::new(),
+        indexes: vec![RelationalIndexSchema {
+            name: "idx_code".to_string(),
+            columns: vec!["code".to_string()],
+            included_columns: vec!["tenant".to_string()],
+            unique: true,
+            predicate: None,
+        }],
+        materialized_view: None,
+    };
+    let child = RelationalTableSchema {
+        name: "children".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "parent_id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: true,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".to_string()],
+        unique_constraints: Vec::new(),
+        foreign_keys: vec![RelationalForeignKeySchema {
+            columns: vec!["parent_id".to_string()],
+            referenced_table: "parents".to_string(),
+            referenced_columns: vec!["id".to_string()],
+            on_delete: RelationalReferentialAction::Restrict,
+            on_update: RelationalReferentialAction::Restrict,
+        }],
+        indexes: Vec::new(),
+        materialized_view: None,
+    };
+
+    for schema in [&parent, &child] {
+        let defs = schema.required_index_definitions();
+        assert_eq!(schema.required_index_definition_count(), defs.len());
+        for def in &defs {
+            assert_eq!(
+                schema.required_index_columns_and_role(&def.name),
+                Some((def.columns.as_slice(), def.role))
+            );
+        }
+        assert_eq!(
+            schema.required_index_columns_and_role(&format!("{RELATIONAL_UNIQUE_INDEX_PREFIX}00")),
+            None
+        );
+        assert_eq!(schema.required_index_columns_and_role("missing"), None);
+    }
+    for cols in [
+        vec!["id".to_string()],
+        vec!["tenant".to_string(), "code".to_string()],
+        vec!["code".to_string()],
+        vec!["missing".to_string()],
+    ] {
+        assert_eq!(
+            parent.unique_index_name(&cols),
+            parent.unique_index_definition(&cols).map(|d| d.name)
+        );
+    }
+
+    state.schemas.insert(
+        "parents".to_string(),
+        Arc::new(RelationalSchemaData::from(parent)),
+    );
+    state.schemas.insert(
+        "children".to_string(),
+        Arc::new(RelationalSchemaData::from(child)),
+    );
+
+    let index_capture = RelationalIndexChangeCapture::Captured {
+        changes: vec![
+            RelationalIndexChange {
+                table: "parents".to_string(),
+                index: "idx_code".to_string(),
+                index_key: RelationalKey(vec![
+                    RelationalValue::Text("c-1".to_string()),
+                    RelationalValue::Text("t".to_string()),
+                ]),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                kind: RelationalIndexChangeKind::Insert,
+            },
+            RelationalIndexChange {
+                table: "parents".to_string(),
+                index: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                kind: RelationalIndexChangeKind::Delete,
+            },
+        ],
+        encoded_bytes: 0,
+    };
+    let row_capture = RelationalRowChangeCapture::Captured {
+        changes: vec![
+            RelationalRowChange {
+                table: "children".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                row: Some(RelationalRow::new(vec![
+                    RelationalValue::BigInt(1),
+                    RelationalValue::BigInt(42),
+                ])),
+            },
+            RelationalRowChange {
+                table: "children".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(2)]),
+                row: Some(RelationalRow::new(vec![
+                    RelationalValue::BigInt(2),
+                    RelationalValue::Null,
+                ])),
+            },
+        ],
+        encoded_bytes: 0,
+    };
+
+    let probes = state
+        .sparse_authoritative_constraint_probes(&index_capture, &row_capture)
+        .unwrap();
+    assert_eq!(
+        probes,
+        vec![
+            RelationalSparseIndexProbe {
+                table: "children".to_string(),
+                index: relational_foreign_key_index_name(0),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            RelationalSparseIndexProbe {
+                table: "parents".to_string(),
+                index: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            RelationalSparseIndexProbe {
+                table: "parents".to_string(),
+                index: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(42)]),
+            },
+            RelationalSparseIndexProbe {
+                table: "parents".to_string(),
+                index: "idx_code".to_string(),
+                index_key: RelationalKey(vec![RelationalValue::Text("c-1".to_string())]),
+            },
+        ]
+    );
+}

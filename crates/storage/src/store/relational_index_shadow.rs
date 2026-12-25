@@ -1100,7 +1100,7 @@ impl GraphStore {
         let indexes_discovered = self
             .relational_state
             .table_schemas()
-            .map(|schema| schema.required_index_definitions().len())
+            .map(RelationalTableSchema::required_index_definition_count)
             .sum();
         let mut probes = Vec::new();
         let mut unique_probes = BTreeSet::new();

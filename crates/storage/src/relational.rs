@@ -757,6 +757,63 @@ impl RelationalTableSchema {
         definitions
     }
 
+    pub(crate) fn required_index_definition_count(&self) -> usize {
+        usize::from(!self.primary_key.is_empty())
+            + self.unique_constraints.len()
+            + self.indexes.len()
+            + self.foreign_keys.len()
+    }
+
+    pub(crate) fn required_index_columns_and_role(
+        &self,
+        index_name: &str,
+    ) -> Option<(&[String], RelationalIndexRole)> {
+        if !self.primary_key.is_empty() && index_name == RELATIONAL_PRIMARY_INDEX_NAME {
+            return Some((&self.primary_key, RelationalIndexRole::Primary));
+        }
+        if let Some(rest) = index_name.strip_prefix(RELATIONAL_UNIQUE_INDEX_PREFIX)
+            && let Ok(ordinal) = rest.parse::<usize>()
+            && relational_unique_index_name(ordinal) == index_name
+            && let Some(columns) = self.unique_constraints.get(ordinal)
+        {
+            return Some((columns, RelationalIndexRole::UniqueConstraint));
+        }
+        if let Some(index) = self.indexes.iter().find(|index| index.name == index_name) {
+            let role = if index.unique {
+                RelationalIndexRole::DeclaredUnique
+            } else {
+                RelationalIndexRole::Secondary
+            };
+            return Some((&index.columns, role));
+        }
+        if let Some(rest) = index_name.strip_prefix(RELATIONAL_FOREIGN_KEY_INDEX_PREFIX)
+            && let Ok(ordinal) = rest.parse::<usize>()
+            && relational_foreign_key_index_name(ordinal) == index_name
+            && let Some(foreign_key) = self.foreign_keys.get(ordinal)
+        {
+            return Some((&foreign_key.columns, RelationalIndexRole::ForeignKeySupport));
+        }
+        None
+    }
+
+    pub(crate) fn unique_index_name(&self, columns: &[String]) -> Option<String> {
+        if !columns.is_empty() && columns == self.primary_key {
+            return Some(RELATIONAL_PRIMARY_INDEX_NAME.to_string());
+        }
+        if let Some((ordinal, _)) = self
+            .unique_constraints
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| candidate.as_slice() == columns)
+        {
+            return Some(relational_unique_index_name(ordinal));
+        }
+        self.indexes
+            .iter()
+            .find(|index| index.unique && index.predicate.is_none() && index.columns == columns)
+            .map(|index| index.name.clone())
+    }
+
     pub fn unique_index_definition(&self, columns: &[String]) -> Option<RelationalIndexDefinition> {
         if !columns.is_empty() && columns == self.primary_key {
             return Some(RelationalIndexDefinition {
@@ -5141,31 +5198,42 @@ impl RelationalState {
         row_capture: &RelationalRowChangeCapture,
     ) -> Result<Vec<RelationalSparseIndexProbe>, RelationalError> {
         let mut probes = BTreeSet::new();
+        let mut index_lookup = std::collections::HashMap::<(&str, &str), (&[String], bool)>::new();
+        let mut fk_referencers =
+            std::collections::HashMap::<(&str, &[String]), Vec<(&str, String)>>::new();
+        let mut fk_referencers_ready = false;
         for change in index_capture.changes()? {
-            let schema = self.sparse_plan_table_schema(&change.table)?;
-            // Search index relations are engine-derived with no secondary
-            // indexes, unique constraints, or foreign keys; their primary keys
-            // are already hydrated directly from canonical row pages.
-            if schema.search_index().is_some() {
+            let (columns, is_unique) = if let Some(&entry) =
+                index_lookup.get(&(change.table.as_str(), change.index.as_str()))
+            {
+                entry
+            } else {
+                let schema = self.sparse_plan_table_schema(&change.table)?;
+                // Search index relations are engine-derived with no secondary
+                // indexes, unique constraints, or foreign keys; their primary
+                // keys are already hydrated directly from canonical row pages.
+                if schema.search_index().is_some() {
+                    continue;
+                }
+                let (columns, role) = schema
+                    .required_index_columns_and_role(&change.index)
+                    .ok_or_else(|| {
+                        RelationalError::Corruption(format!(
+                            "relational live preparation captured unknown index {}.{}",
+                            change.table, change.index
+                        ))
+                    })?;
+                let entry = (columns, role.is_unique());
+                index_lookup.insert((change.table.as_str(), change.index.as_str()), entry);
+                entry
+            };
+            if !is_unique {
                 continue;
             }
-            let definition = schema
-                .required_index_definitions()
-                .into_iter()
-                .find(|definition| definition.name == change.index)
-                .ok_or_else(|| {
-                    RelationalError::Corruption(format!(
-                        "relational live preparation captured unknown index {}.{}",
-                        change.table, change.index
-                    ))
-                })?;
-            if !definition.role.is_unique() {
-                continue;
-            }
-            let logical_key = if change.index_key.0.len() == definition.columns.len() {
+            let logical_key = if change.index_key.0.len() == columns.len() {
                 change.index_key.clone()
-            } else if change.index_key.0.len() > definition.columns.len() {
-                RelationalKey(change.index_key.0[..definition.columns.len()].to_vec())
+            } else if change.index_key.0.len() > columns.len() {
+                RelationalKey(change.index_key.0[..columns.len()].to_vec())
             } else {
                 return Err(RelationalError::Corruption(format!(
                     "authoritative index change {}.{} has an invalid physical key width",
@@ -5180,17 +5248,31 @@ impl RelationalState {
             if change.kind != RelationalIndexChangeKind::Delete {
                 continue;
             }
-            for referencing_schema in self.table_schemas() {
-                for (ordinal, foreign_key) in referencing_schema.foreign_keys.iter().enumerate() {
-                    if foreign_key.referenced_table == change.table
-                        && foreign_key.referenced_columns == definition.columns
+            if !fk_referencers_ready {
+                for referencing_schema in self.table_schemas() {
+                    for (ordinal, foreign_key) in referencing_schema.foreign_keys.iter().enumerate()
                     {
-                        probes.insert(RelationalSparseIndexProbe {
-                            table: referencing_schema.name.clone(),
-                            index: relational_foreign_key_index_name(ordinal),
-                            index_key: logical_key.clone(),
-                        });
+                        fk_referencers
+                            .entry((
+                                foreign_key.referenced_table.as_str(),
+                                foreign_key.referenced_columns.as_slice(),
+                            ))
+                            .or_default()
+                            .push((
+                                referencing_schema.name.as_str(),
+                                relational_foreign_key_index_name(ordinal),
+                            ));
                     }
+                }
+                fk_referencers_ready = true;
+            }
+            if let Some(referencers) = fk_referencers.get(&(change.table.as_str(), columns)) {
+                for (ref_table, ref_index) in referencers {
+                    probes.insert(RelationalSparseIndexProbe {
+                        table: (*ref_table).to_string(),
+                        index: ref_index.clone(),
+                        index_key: logical_key.clone(),
+                    });
                 }
             }
         }
@@ -5209,36 +5291,67 @@ impl RelationalState {
                 )));
             }
         };
+        let mut fk_positions = std::collections::HashMap::<&str, Vec<Vec<usize>>>::new();
+        let mut fk_target_index = std::collections::HashMap::<(&str, &[String]), String>::new();
         for change in row_changes {
             let Some(row) = &change.row else {
                 continue;
             };
             let schema = self.sparse_plan_table_schema(&change.table)?;
-            for foreign_key in &schema.foreign_keys {
-                let positions = column_positions(schema, &foreign_key.columns)?;
-                let index_key = row_key(row, &positions);
+            if schema.foreign_keys.is_empty() {
+                continue;
+            }
+            let positions_per_fk = if let Some(cached) = fk_positions.get(change.table.as_str()) {
+                cached
+            } else {
+                let resolved = schema
+                    .foreign_keys
+                    .iter()
+                    .map(|fk| column_positions(schema, &fk.columns))
+                    .collect::<Result<Vec<_>, _>>()?;
+                fk_positions
+                    .entry(change.table.as_str())
+                    .or_insert(resolved)
+            };
+            for (foreign_key, positions) in schema.foreign_keys.iter().zip(positions_per_fk) {
+                let index_key = row_key(row, positions);
                 if key_contains_null(&index_key) {
                     continue;
                 }
-                let referenced_schema = self
-                    .table_schema(&foreign_key.referenced_table)
-                    .ok_or_else(|| {
-                        RelationalError::Schema(format!(
-                            "foreign key references unknown table {}",
-                            foreign_key.referenced_table
-                        ))
-                    })?;
-                let definition = referenced_schema
-                    .unique_index_definition(&foreign_key.referenced_columns)
-                    .ok_or_else(|| {
-                        RelationalError::Schema(format!(
-                            "foreign key target {} is not unique",
-                            foreign_key.referenced_table
-                        ))
-                    })?;
+                let index_name = if let Some(cached) = fk_target_index.get(&(
+                    foreign_key.referenced_table.as_str(),
+                    foreign_key.referenced_columns.as_slice(),
+                )) {
+                    cached.clone()
+                } else {
+                    let referenced_schema = self
+                        .table_schema(&foreign_key.referenced_table)
+                        .ok_or_else(|| {
+                            RelationalError::Schema(format!(
+                                "foreign key references unknown table {}",
+                                foreign_key.referenced_table
+                            ))
+                        })?;
+                    let name = referenced_schema
+                        .unique_index_name(&foreign_key.referenced_columns)
+                        .ok_or_else(|| {
+                            RelationalError::Schema(format!(
+                                "foreign key target {} is not unique",
+                                foreign_key.referenced_table
+                            ))
+                        })?;
+                    fk_target_index.insert(
+                        (
+                            foreign_key.referenced_table.as_str(),
+                            foreign_key.referenced_columns.as_slice(),
+                        ),
+                        name.clone(),
+                    );
+                    name
+                };
                 probes.insert(RelationalSparseIndexProbe {
                     table: foreign_key.referenced_table.clone(),
-                    index: definition.name,
+                    index: index_name,
                     index_key,
                 });
             }
