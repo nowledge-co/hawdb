@@ -50,10 +50,16 @@ SQL timestamps have their own PostgreSQL range; see
   holds for every operand form (property, parameter, folded literal or
   general expression) and in storage filters, so `NOT n.d < $limit` is
   `NULL` too and selects no rows.
-* Comparing different temporal kinds, or a temporal value with a string or
-  number, is never true (HawDB's existing mixed-type rule; openCypher returns
-  `NULL`).
-* `ORDER BY`, `min`, `max`, `collect`, `count` and `DISTINCT` work on all kinds.
+* Ordering comparisons (`<`, `<=`, `>`, `>=`) between two durations, between
+  different temporal kinds (e.g. `Date` vs `LocalDateTime` or `DateTime` vs
+  `LocalDateTime`), or between a temporal value and a non-temporal value (e.g.
+  `Int` vs `DateTime` or `Date` vs `String`) return `NULL` under three-valued
+  logic (so `NOT (a < b)` is also `NULL` and selects no rows). This holds
+  across folded evaluation, runtime projections/filters, and storage range
+  filters. Equality (`=`) and inequality (`<>`) keep openCypher cross-type
+  `false` / `true` semantics (and `NULL` when either operand is `NULL`).
+* `ORDER BY`, `min`, `max`, `collect`, `count` and `DISTINCT` work on all kinds
+  (including mixed `Int` + temporal columns, ordered by `Value`'s total order).
 
 ## Functions
 
@@ -126,7 +132,10 @@ planning are non-deterministic and bypass the plan cache: zero-argument calls,
 constructors whose map argument has only `timezone`, and statements whose
 parameters include such a map (`datetime($tz)` with `$tz = {timezone: …}`).
 `CURRENT_TIMESTAMP()`, `timestamp()`, `CAST(x AS TIMESTAMP)` and `date_part`
-keep their integer epoch-nanosecond results.
+keep their `INT64` epoch-nanosecond results for compatibility with existing
+hosts such as Nowledge Mem. `timestamp()` parses ISO strings with optional
+explicit UTC offsets (`Z`, `z`, `±HH`, `±HHMM`, `±HH:MM`, `±HH:MM:SS`) and
+normalizes them to UTC epoch nanoseconds.
 
 ## Planning and indexes
 

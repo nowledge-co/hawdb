@@ -685,6 +685,12 @@ pub(super) fn current_timestamp_value() -> Value {
     Value::Int(nanos.max(0))
 }
 
+/// Converts a Cypher `timestamp(...)` argument into `INT64` UTC epoch
+/// nanoseconds (kept as `INT64` for compatibility with hosts such as Nowledge
+/// Mem; see `docs/CYPHER_TEMPORAL.md`).
+///
+/// ISO string inputs accept optional explicit UTC offsets (`Z`, `z`, `±HH`,
+/// `±HHMM`, `±HH:MM`, `±HH:MM:SS`) and normalize them to UTC epoch nanoseconds.
 pub(super) fn timestamp_value(value: Value) -> Result<Value> {
     match value {
         Value::Int(value) => Ok(Value::Int(scale_epoch_integer_to_nanos(value))),
