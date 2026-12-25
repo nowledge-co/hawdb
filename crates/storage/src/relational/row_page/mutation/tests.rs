@@ -663,4 +663,66 @@ fn linear_packing_reports_the_codec_error_for_unpackable_rows() {
     assert_same_packing("key over key limit", 2, key_limited, &text_key_rows(10));
 }
 
+#[test]
+fn mutation_planner_groups_sorted_changes_across_leaves_and_tail_overflow() {
+    let directory = unique_test_dir("grouped_tail");
+    let config = two_row_config();
+    // Publish 3 pages: [1, 3], [5, 7], [9, 11].
+    let initial = vec![
+        change(1, Some("a")),
+        change(3, Some("b")),
+        change(5, Some("c")),
+        change(7, Some("d")),
+        change(9, Some("e")),
+        change(11, Some("f")),
+    ];
+    let mut bootstrap = RelationalRowPageMutationPlanner::new(None, 1, 1, config)
+        .unwrap()
+        .plan_table("documents", schema_digest(), 2, initial)
+        .unwrap();
+    bootstrap.delta.schema = Some(crate::relational::row_page::test_row_page_schema(
+        "documents",
+        2,
+    ));
+    RelationalRowPagePublisher::new(config)
+        .publish(&directory, 1, 1, None, vec![bootstrap.delta])
+        .unwrap();
+    let base = RelationalRowPageRootReader::open_latest(&directory, config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(base.table_root("documents").unwrap().page_count, 3);
+
+    // Feed unsorted changes hitting page 0 (keys 0, 2), page 1 (key 6),
+    // and page 2 including two keys past its upper bound (keys 10, 20, 30).
+    let updates = vec![
+        change(30, Some("tail2")),
+        change(2, Some("p0_b")),
+        change(20, Some("tail1")),
+        change(6, Some("p1")),
+        change(10, Some("p2_in")),
+        change(0, Some("p0_a")),
+    ];
+    let planned = RelationalRowPageMutationPlanner::new(Some(&base), 2, 2, config)
+        .unwrap()
+        .plan_table("documents", schema_digest(), 2, updates)
+        .unwrap();
+    assert_eq!(planned.distinct_changes, 6);
+    // Each leaf must be read exactly once (no duplicate group for tail keys).
+    assert_eq!(planned.base_pages_read, 3);
+    let all_keys: Vec<Vec<i64>> = planned.delta.dirty_pages.iter().map(row_keys).collect();
+    assert_eq!(
+        all_keys,
+        vec![
+            vec![0, 1],
+            vec![2, 3],
+            vec![5, 6],
+            vec![7],
+            vec![9, 10],
+            vec![11, 20],
+            vec![30],
+        ]
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
 const ROW_PAGE_TEST_HEADER_BYTES: usize = 140;
