@@ -1865,21 +1865,56 @@ impl EmbeddedStoreHandle {
         task_context: &RuntimeTaskContext,
         operation: impl FnOnce(&mut crate::ConcurrentDatabaseTransaction) -> Result<T>,
     ) -> Result<T> {
+        let mut owned = self.begin_owned_transaction_context(task_context)?;
+        let result = {
+            let inner = owned.transaction_mut_for_callback();
+            operation(inner)
+        };
+        match result {
+            Ok(output) => owned.commit().map(|_| output).map_err(HawDBError::from),
+            Err(error) => {
+                owned.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    /// Begins a caller-owned, runtime-admitted embedded transaction using the
+    /// default [`RuntimeTaskContext`].
+    ///
+    /// Reuses the same admission, single-writer serialization, and
+    /// publication-failure poisoning semantics as [`Self::with_transaction`].
+    pub fn begin_owned_transaction(&self) -> Result<super::EmbeddedOwnedTransaction> {
+        self.begin_owned_transaction_context(&RuntimeTaskContext::default())
+    }
+
+    /// Begins a caller-owned, runtime-admitted embedded transaction under the
+    /// caller's deadline, cancellation, admission policy, and resource
+    /// reservation context.
+    ///
+    /// Reuses the same admission, single-writer serialization, and
+    /// publication-failure poisoning semantics as
+    /// [`Self::with_transaction_context`]. The returned
+    /// [`super::EmbeddedOwnedTransaction`] retains an owner lease so dropping
+    /// handle clones does not tear down the publication owner until the
+    /// transaction commits, rolls back, or is dropped.
+    pub fn begin_owned_transaction_context(
+        &self,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<super::EmbeddedOwnedTransaction> {
         task_context.checkpoint()?;
         let permit = self.admit_typed_transaction(task_context)?;
         let _unwind = concurrent_owner::PublicationUnwindGuard(&self.read_publication_failed);
-        let mut transaction = self.concurrent.begin_admitted_transaction(
+        let transaction = self.concurrent.begin_admitted_transaction(
             crate::ConcurrentTransactionOptions::default(),
             permit,
             task_context.clone(),
         )?;
-        match operation(&mut transaction) {
-            Ok(output) => transaction.commit().map(|_| output),
-            Err(error) => {
-                transaction.rollback();
-                Err(error)
-            }
-        }
+        Ok(super::EmbeddedOwnedTransaction::new(
+            transaction,
+            Arc::clone(&self.read_publication_failed),
+            Arc::clone(&self.inner),
+        ))
     }
 
     /// Executes a caller-owned group of bounded Cypher reads against one

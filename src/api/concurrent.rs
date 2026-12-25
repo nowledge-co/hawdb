@@ -42,10 +42,11 @@ use super::transaction_locks::{
     DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE,
 };
 use super::{
-    commit_prepared_database_transaction_state, execute_database_transaction_prepared_sql,
-    Database, DatabaseConfig, DatabaseReadTransaction, DatabaseTransactionRuntime,
-    DatabaseTransactionSqlOptions, DatabaseTransactionState, PreparedGraphTransactionRequest,
-    QueryOutput, StatementExecutionContext, TransactionCommitAttempt, TransactionCommitResult,
+    commit_prepared_database_transaction_state_with_boundary,
+    execute_database_transaction_prepared_sql, Database, DatabaseConfig, DatabaseReadTransaction,
+    DatabaseTransactionRuntime, DatabaseTransactionSqlOptions, DatabaseTransactionState,
+    PreparedGraphTransactionRequest, QueryOutput, StatementExecutionContext,
+    TransactionCommitAttempt, TransactionCommitResult,
 };
 use crate::error::{HawDBError, Result};
 use crate::sql::{
@@ -1328,10 +1329,20 @@ impl ConcurrentDatabaseTransaction {
     }
 
     /// Commits and returns outcomes recomputed by the serialized commit sequencer.
-    pub fn commit_with_result(mut self) -> Result<TransactionCommitResult> {
-        self.ensure_active()?;
+    pub fn commit_with_result(self) -> Result<TransactionCommitResult> {
+        self.commit_with_boundary().map_err(|(error, _)| error)
+    }
+
+    /// Commits while distinguishing pre-commit refusals (`outcome_unknown = false`)
+    /// from failures after entering the WAL/publication boundary (`outcome_unknown = true`).
+    pub(crate) fn commit_with_boundary(
+        mut self,
+    ) -> std::result::Result<TransactionCommitResult, (HawDBError, bool)> {
+        self.ensure_active().map_err(|error| (error, false))?;
         if let Some(dependencies) = &self.state.read_dependencies {
-            dependencies.ensure_complete()?;
+            dependencies
+                .ensure_complete()
+                .map_err(|error| (error, false))?;
         }
         let started = Instant::now();
         if self.options.mode == ConcurrentTransactionMode::Optimistic
@@ -1344,7 +1355,7 @@ impl ConcurrentDatabaseTransaction {
             )
         {
             self.finished = true;
-            return Err(error.into());
+            return Err((error.into(), false));
         }
 
         let retry_safe_conflict_noop = self.options.mode == ConcurrentTransactionMode::Optimistic
@@ -1364,23 +1375,30 @@ impl ConcurrentDatabaseTransaction {
             prepared: crate::store::PreparedGraphMutationTransaction,
         }
         let mut state = self.state.take_for_commit_boxed();
-        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())
+            .map_err(|error| (error, false))?;
         let graph_only = state.relational_transaction.writes.is_empty()
             && state.append_transaction.writes.is_empty();
         let mut prepared = state
             .graph_transaction
             .take()
             .expect("concurrent transaction owns a graph workspace")
-            .compact_boxed_for_commit(self.runtime.config.mutation_limits)?;
+            .compact_boxed_for_commit(self.runtime.config.mutation_limits)
+            .map_err(|error| (error, false))?;
         #[cfg(test)]
         GRAPH_COMMIT_PREPARATION_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
                 hook();
             }
         });
-        prepared.encode_graph_wal(graph_only)?;
-        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+        prepared
+            .encode_graph_wal(graph_only)
+            .map_err(|error| (error, false))?;
+        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())
+            .map_err(|error| (error, false))?;
         let committed_result = Arc::new(Mutex::new(None));
+        let entered_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let durable_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut drain =
             super::automatic_checkpoint::HeadroomDrainWait::new(self.task_context.as_ref());
         let mut pending = Some(Box::new(PendingConcurrentCommit { state, prepared }));
@@ -1391,6 +1409,8 @@ impl ConcurrentDatabaseTransaction {
                 ));
             };
             let result_slot = Arc::clone(&committed_result);
+            let entered_slot = Arc::clone(&entered_commit);
+            let durable_slot = Arc::clone(&durable_committed);
             let yielded = Arc::new(Mutex::new(None));
             let yield_slot = Arc::clone(&yielded);
             let yield_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1409,12 +1429,14 @@ impl ConcurrentDatabaseTransaction {
                             hook();
                         }
                     });
-                    let result = match commit_prepared_database_transaction_state(
+                    entered_slot.store(true, std::sync::atomic::Ordering::Release);
+                    let result = match commit_prepared_database_transaction_state_with_boundary(
                         database,
                         &mut commit_state.state,
                         commit_state.prepared,
                         allow_stale_rebase,
                         task_context.as_ref(),
+                        Some(&durable_slot),
                     )? {
                         TransactionCommitAttempt::Committed(result) => result,
                         TransactionCommitAttempt::NeedsDrain {
@@ -1426,6 +1448,7 @@ impl ConcurrentDatabaseTransaction {
                             // sequencer other writers need (#1933). Mark it as
                             // yielded so group commit metrics do not count it
                             // as a failed task (#2106).
+                            entered_slot.store(false, std::sync::atomic::Ordering::Release);
                             task_yield_flag.store(true, std::sync::atomic::Ordering::Release);
                             *yield_slot.lock().map_err(|_| {
                                 HawDBError::Execution(
@@ -1452,14 +1475,14 @@ impl ConcurrentDatabaseTransaction {
                     Ok(output)
                 },
             );
-            let yielded = yielded
-                .lock()
-                .map_err(|_| {
-                    HawDBError::Execution(
+            let yielded = match yielded.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => {
+                    break Err(HawDBError::Execution(
                         "concurrent transaction yield slot is poisoned".to_string(),
-                    )
-                })?
-                .take();
+                    ));
+                }
+            };
             let Some((yielded_commit, shortfall)) = yielded else {
                 break result;
             };
@@ -1476,18 +1499,32 @@ impl ConcurrentDatabaseTransaction {
         };
         self.inner.locks.release(self.transaction_id);
         self.finished = true;
-        result?;
-        committed_result
+        let entered = entered_commit.load(std::sync::atomic::Ordering::Acquire);
+        let durable = durable_committed.load(std::sync::atomic::Ordering::Acquire);
+        if let Err(error) = result {
+            let outcome_unknown = is_outcome_unknown_after_boundary(durable, entered, &error);
+            return Err((error, outcome_unknown));
+        }
+        let outcome = committed_result
             .lock()
             .map_err(|_| {
-                HawDBError::Execution("concurrent transaction result slot is poisoned".to_string())
+                (
+                    HawDBError::Execution(
+                        "concurrent transaction result slot is poisoned".to_string(),
+                    ),
+                    true,
+                )
             })?
             .take()
             .ok_or_else(|| {
-                HawDBError::Execution(
-                    "concurrent transaction completed without a commit result".to_string(),
+                (
+                    HawDBError::Execution(
+                        "concurrent transaction completed without a commit result".to_string(),
+                    ),
+                    true,
                 )
-            })
+            })?;
+        Ok(outcome)
     }
 
     pub fn rollback(mut self) {
@@ -1821,6 +1858,40 @@ fn graph_lock_requests(footprint: &crate::store::GraphMutationLockFootprint) -> 
         )
     }));
     requests
+}
+
+pub(crate) fn is_outcome_unknown_after_boundary(
+    durable_committed: bool,
+    entered_commit: bool,
+    error: &HawDBError,
+) -> bool {
+    if durable_committed {
+        // Once HeadroomCommit::Committed returns, the WAL write is durable;
+        // any later failure (e.g. required relational row checkpoint or
+        // returning projection) must never be reported as safely rolled back.
+        return true;
+    }
+    entered_commit && !is_pre_append_commit_refusal(error)
+}
+
+fn is_pre_append_commit_refusal(error: &HawDBError) -> bool {
+    // DiskCapacity, FileDescriptors, and StoragePermissionDenied are excluded
+    // intentionally: once entered_commit is true, WAL append/sync can raise
+    // them mid-write when durability is no longer guaranteed to be absent.
+    matches!(
+        error,
+        HawDBError::TransactionConflict { .. }
+            | HawDBError::TransactionRetryRequired(_)
+            | HawDBError::RuntimeTaskStopped(_)
+            | HawDBError::BranchBusy { .. }
+            | HawDBError::LiveOverlayLimitExceeded { .. }
+            | HawDBError::ResourceBudgetExceeded(_)
+            | HawDBError::ReadOnly { .. }
+            | HawDBError::Semantic(_)
+            | HawDBError::Parse(_)
+            | HawDBError::Constraint { .. }
+            | HawDBError::Schema { .. }
+    )
 }
 
 impl Drop for ConcurrentDatabaseTransaction {

@@ -312,6 +312,8 @@ pub use canonical_snapshot::{
     HAWDB_LIGHTNING_INITIAL_IMPORT_DURABLE_STATE_PROTOCOL,
     HAWDB_LIGHTNING_RELATIONAL_STREAM_FORMAT_VERSION,
 };
+#[cfg(test)]
+pub(crate) use concurrent::is_outcome_unknown_after_boundary;
 pub use concurrent::{
     ConcurrentDatabase, ConcurrentDatabaseMetrics, ConcurrentDatabaseTransaction,
     ConcurrentPhaseMetrics, ConcurrentTransactionMode, ConcurrentTransactionOptions,
