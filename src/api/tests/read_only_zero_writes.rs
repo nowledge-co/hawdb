@@ -706,6 +706,7 @@ fn first_data_access_owns_main_across_processes() {
 #[derive(Clone, Copy, Debug)]
 enum SchemaWalTailCase {
     CreateTableAndInserts,
+    #[cfg(feature = "test-support")]
     AlterTableAddColumn,
     CreateGraphIndexAndWrites,
     RegistryMigrationCypherDdl,
@@ -731,8 +732,11 @@ fn prepare_schema_wal_tail(
     index_mode: hawdb_storage::config::RelationalIndexMode,
     case: SchemaWalTailCase,
 ) -> Option<crate::SchemaMigrationRegistry> {
+    #[cfg(feature = "test-support")]
     use hawdb_storage::relational::RelationalRowPagePublicationConfig;
+    #[cfg(feature = "test-support")]
     use hawdb_storage::store::relational_row_pages::set_relational_row_publication_config_override_for_test;
+    #[cfg(feature = "test-support")]
     use std::num::NonZeroU64;
 
     let writer_index_mode = match index_mode {
@@ -760,6 +764,7 @@ fn prepare_schema_wal_tail(
         ))
         .unwrap();
     }
+    #[cfg(feature = "test-support")]
     if matches!(case, SchemaWalTailCase::AlterTableAddColumn) {
         for id in 20..1_000 {
             db.query_sql(&format!(
@@ -787,6 +792,7 @@ fn prepare_schema_wal_tail(
                 .unwrap();
             }
         }
+        #[cfg(feature = "test-support")]
         SchemaWalTailCase::AlterTableAddColumn => {
             let root = std::fs::canonicalize(path).unwrap();
             set_relational_row_publication_config_override_for_test(
@@ -848,8 +854,7 @@ fn prepare_schema_wal_tail(
     None
 }
 
-#[test]
-fn read_only_open_with_schema_change_wal_tail_makes_zero_writes_and_never_serves_stale_data() {
+fn assert_read_only_open_with_schema_change_wal_tail(case: SchemaWalTailCase) {
     for (mode, index_mode) in [
         (
             crate::StorageResidencyMode::Materialized,
@@ -860,92 +865,103 @@ fn read_only_open_with_schema_change_wal_tail_makes_zero_writes_and_never_serves
             hawdb_storage::config::RelationalIndexMode::Authoritative,
         ),
     ] {
-        for case in [
-            SchemaWalTailCase::CreateTableAndInserts,
-            SchemaWalTailCase::AlterTableAddColumn,
-            SchemaWalTailCase::CreateGraphIndexAndWrites,
-            SchemaWalTailCase::RegistryMigrationCypherDdl,
-        ] {
-            let label = format!("{mode:?}/{index_mode:?} {case:?}");
-            let path = unique_test_dir("read_only_schema_wal_tail");
-            let registry = prepare_schema_wal_tail(&path, mode, index_mode, case);
-            let before = snapshot(&path);
+        let label = format!("{mode:?}/{index_mode:?} {case:?}");
+        let path = unique_test_dir("read_only_schema_wal_tail");
+        let registry = prepare_schema_wal_tail(&path, mode, index_mode, case);
+        let before = snapshot(&path);
 
-            let read_config = DatabaseConfig {
-                relational_index_mode: index_mode,
-                ..config(mode, true)
-            };
-            let opened = Database::open_with_config(&path, read_config);
-            if index_mode == hawdb_storage::config::RelationalIndexMode::Authoritative {
-                let error = opened
-                    .and_then(|db| {
-                        db.runtime.get()?;
-                        Ok(())
-                    })
-                    .unwrap_err();
-                assert!(
-                    matches!(error, HawDBError::ReadOnly { operation } if {
-                        operation.contains("WAL") && operation.contains("publish")
-                    }),
-                    "{label}: expected typed ReadOnly refusal, got {error:?}"
-                );
-            } else {
-                let mut db = opened.unwrap();
-                match case {
-                    SchemaWalTailCase::CreateTableAndInserts => {
-                        let tables = db
-                            .query_sql(
-                                "SELECT table_name FROM information_schema.tables WHERE table_name = 'tail_items'",
-                            )
-                            .unwrap();
-                        assert_eq!(tables.rows.len(), 1, "{label}: {tables:?}");
-                        let rows = db
-                            .query_sql("SELECT COUNT(*) AS c FROM tail_items")
-                            .unwrap();
-                        assert_eq!(rows.rows[0]["c"], Value::Int(3), "{label}");
-                    }
-                    SchemaWalTailCase::AlterTableAddColumn => {
-                        let rows = db
-                            .query_sql("SELECT COUNT(*) AS c, MIN(kind) AS k FROM notes")
-                            .unwrap();
-                        assert_eq!(rows.rows[0]["c"], Value::Int(1_000), "{label}");
-                        assert_eq!(
-                            rows.rows[0]["k"],
-                            Value::String("general".into()),
-                            "{label}"
-                        );
-                    }
-                    SchemaWalTailCase::CreateGraphIndexAndWrites => {
-                        let count = db.query("MATCH (m:Memory) RETURN count(m) AS c").unwrap();
-                        let lookup = db
-                            .query("MATCH (m:Memory {title: 'tail-21'}) RETURN m.id AS id")
-                            .unwrap();
-                        assert_eq!(count.rows[0]["c"], Value::Int(23), "{label}");
-                        assert_eq!(lookup.rows[0]["id"], Value::Int(21), "{label}");
-                    }
-                    SchemaWalTailCase::RegistryMigrationCypherDdl => {
-                        let registry = registry.as_ref().unwrap();
-                        let status = db
-                            .schema_migration_status(std::slice::from_ref(registry))
-                            .unwrap();
-                        assert!(
-                            status.iter().any(|entry| {
-                                entry.owner == "test.read_only_tail"
-                                    && entry.installed_version == 1
-                                    && !entry.pending
-                            }),
-                            "{label}: {status:?}"
-                        );
-                        let lookup = db
-                            .query("MATCH (m:Memory {kind: 'tail-kind'}) RETURN m.id AS id")
-                            .unwrap();
-                        assert_eq!(lookup.rows[0]["id"], Value::Int(20), "{label}");
-                    }
+        let read_config = DatabaseConfig {
+            relational_index_mode: index_mode,
+            ..config(mode, true)
+        };
+        let opened = Database::open_with_config(&path, read_config);
+        if index_mode == hawdb_storage::config::RelationalIndexMode::Authoritative {
+            let error = opened
+                .and_then(|db| {
+                    db.runtime.get()?;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(
+                matches!(error, HawDBError::ReadOnly { operation } if {
+                    operation.contains("WAL") && operation.contains("publish")
+                }),
+                "{label}: expected typed ReadOnly refusal, got {error:?}"
+            );
+        } else {
+            let mut db = opened.unwrap();
+            match case {
+                SchemaWalTailCase::CreateTableAndInserts => {
+                    let tables = db
+                        .query_sql(
+                            "SELECT table_name FROM information_schema.tables WHERE table_name = 'tail_items'",
+                        )
+                        .unwrap();
+                    assert_eq!(tables.rows.len(), 1, "{label}: {tables:?}");
+                    let rows = db
+                        .query_sql("SELECT COUNT(*) AS c FROM tail_items")
+                        .unwrap();
+                    assert_eq!(rows.rows[0]["c"], Value::Int(3), "{label}");
                 }
-                drop(db);
+                #[cfg(feature = "test-support")]
+                SchemaWalTailCase::AlterTableAddColumn => {
+                    let rows = db
+                        .query_sql("SELECT COUNT(*) AS c, MIN(kind) AS k FROM notes")
+                        .unwrap();
+                    assert_eq!(rows.rows[0]["c"], Value::Int(1_000), "{label}");
+                    assert_eq!(
+                        rows.rows[0]["k"],
+                        Value::String("general".into()),
+                        "{label}"
+                    );
+                }
+                SchemaWalTailCase::CreateGraphIndexAndWrites => {
+                    let count = db.query("MATCH (m:Memory) RETURN count(m) AS c").unwrap();
+                    let lookup = db
+                        .query("MATCH (m:Memory {title: 'tail-21'}) RETURN m.id AS id")
+                        .unwrap();
+                    assert_eq!(count.rows[0]["c"], Value::Int(23), "{label}");
+                    assert_eq!(lookup.rows[0]["id"], Value::Int(21), "{label}");
+                }
+                SchemaWalTailCase::RegistryMigrationCypherDdl => {
+                    let registry = registry.as_ref().unwrap();
+                    let status = db
+                        .schema_migration_status(std::slice::from_ref(registry))
+                        .unwrap();
+                    assert!(
+                        status.iter().any(|entry| {
+                            entry.owner == "test.read_only_tail"
+                                && entry.installed_version == 1
+                                && !entry.pending
+                        }),
+                        "{label}: {status:?}"
+                    );
+                    let lookup = db
+                        .query("MATCH (m:Memory {kind: 'tail-kind'}) RETURN m.id AS id")
+                        .unwrap();
+                    assert_eq!(lookup.rows[0]["id"], Value::Int(20), "{label}");
+                }
             }
-            assert_unchanged(&label, &before, &path);
-            std::fs::remove_dir_all(path).unwrap();
+            drop(db);
         }
+        assert_unchanged(&label, &before, &path);
+        std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+#[test]
+fn read_only_open_with_schema_change_wal_tail_makes_zero_writes_and_never_serves_stale_data() {
+    for case in [
+        SchemaWalTailCase::CreateTableAndInserts,
+        SchemaWalTailCase::CreateGraphIndexAndWrites,
+        SchemaWalTailCase::RegistryMigrationCypherDdl,
+    ] {
+        assert_read_only_open_with_schema_change_wal_tail(case);
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn read_only_open_with_alter_table_wal_tail_makes_zero_writes_and_never_serves_stale_data() {
+    assert_read_only_open_with_schema_change_wal_tail(SchemaWalTailCase::AlterTableAddColumn);
 }
