@@ -1040,9 +1040,15 @@ pub fn mark_clean_shutdown(root: impl AsRef<Path>) -> std::io::Result<()> {
     {
         let mut file = File::create(&temporary)?;
         file.write_all(b"clean\n")?;
-        file.sync_all()?;
+        // Ensure both marker bytes and directory entry survive power loss
+        // even if a DeferredSyncScope is still live (#2720 follow-up).
+        file.sync_all_forced()?;
     }
-    fs::rename(&temporary, marker)
+    if let Err(error) = hawdb_storage::durability::durable_replace_file_now(&temporary, &marker) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Reads and removes the clean-shutdown marker. `true` only when it existed.

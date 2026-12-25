@@ -408,6 +408,26 @@ fn clean_shutdown_marker_is_read_and_cleared() {
 }
 
 #[test]
+fn clean_shutdown_marker_bypasses_deferred_sync_scope() {
+    let path = test_dir("recovery-marker-deferred");
+    let scope = hawdb_storage::durability::DeferredSyncScope::register(&path).unwrap();
+    mark_clean_shutdown(&path).unwrap();
+    assert_eq!(scope.pending(), (0, 0));
+    assert_eq!(
+        fs::read_to_string(path.join(CLEAN_SHUTDOWN_MARKER_FILE)).unwrap(),
+        "clean\n"
+    );
+    let tmp = path.join(format!(
+        "{CLEAN_SHUTDOWN_MARKER_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    assert!(!tmp.exists());
+    assert!(take_clean_shutdown_marker(&path));
+    drop(scope);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn lost_stage_directories_do_not_block_recovery() {
     let path = build("recovery-stage", 2);
     let stage = path.join(".search-generation.4194303.1.stage");
