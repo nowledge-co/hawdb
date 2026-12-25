@@ -32,7 +32,7 @@ HawDB supports parameterized Cypher for graph patterns, variable-length trails, 
 
 ## Does HawDB guarantee on-disk format backward compatibility?
 
-Not yet. HawDB carries no on-disk format compatibility promise until one is explicitly declared. When the persistent format changes, export with the older engine using logical dumps and import into the newer engine.
+Yes. Starting with v0.56.0, HawDB guarantees backward compatibility for supported public APIs, bindings, query behavior and stored data. New releases must read existing databases directly or provide a tested, lossless migration. Keep a verified backup for rollback. Older binaries may not read files written by newer releases.
 
 ## How does Rust host compression work?
 

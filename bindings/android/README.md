@@ -12,8 +12,10 @@ additional Rust crates or Cargo lockfiles.
 - **Runtime dependencies:** Bionic `libc.so`, `libm.so`, and `libdl.so` only
   (no `libc++_shared.so`).
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 ## Building
 

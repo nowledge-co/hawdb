@@ -71,11 +71,15 @@ retry idempotently, rather than interpreting every error as a rollback.
 `database.export(destination)`, `importDump(source, destination)`,
 `verifyDump(path)` and `confirmDumpPublication(destination)` preserve the C ABI
 contracts and return its snake_case reports. `version()`, `formatVersion()`
-and `dumpFormatVersion()` report the linked library. The on-disk format carries
-no compatibility promise until HawDB declares one; export with the old version
-and import with the new version when the persistent format version changes.
+and `dumpFormatVersion()` report the linked library.
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
+
 Preserve an export/import destination on `publish_outcome_unknown`, confirm its
-publication and verify it; see [logical dumps](../../docs/LOGICAL_DUMP.md).
+publication and verify it. See [logical dumps](../../docs/LOGICAL_DUMP.md).
 
 ## Electron
 

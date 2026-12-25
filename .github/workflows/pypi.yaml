@@ -224,9 +224,15 @@ jobs:
           path: ${{ steps.source.outputs.directory }}/dist/*.whl
           if-no-files-found: error
 
+  compatibility:
+    needs: sdist
+    uses: ./.github/workflows/backward-compatibility.yml
+    with:
+      candidate: ${{ needs.sdist.outputs.sha }}
+
   publish:
     name: Upload the verified distributions
-    needs: [sdist, wheels]
+    needs: [sdist, wheels, compatibility]
     runs-on: ubuntu-24.04
     environment:
       name: pypi

@@ -153,8 +153,15 @@ jobs:
             target/android/package/maven/
           if-no-files-found: error
 
-  stage:
+  compatibility:
     needs: android
+    if: inputs.stage && inputs.tag != '' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/backward-compatibility.yml
+    with:
+      candidate: ${{ needs.android.outputs.sha }}
+
+  stage:
+    needs: [android, compatibility]
     if: inputs.stage && inputs.tag != '' && github.ref == 'refs/heads/main'
     environment: maven
     runs-on: ubuntu-24.04

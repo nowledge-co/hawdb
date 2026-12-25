@@ -1,12 +1,8 @@
 # Logical Dump and Persistent Format Upgrades
 
-HawDB's on-disk format is still in development. A release may change it
-without a migration (AGENTS.md: no compatibility migrations for development
-formats), and the new reader then refuses the old files with a typed
-`UnsupportedStorageFormat` error (see [STORAGE.md](STORAGE.md#reader-compatibility-refusals)).
-An embedding application that keeps a user's only copy of its data in HawDB
-needs a supported way across such a change. The engine provides two things
-for that:
+The [backward compatibility policy](COMPATIBILITY.md) covers stable releases
+from v0.56.0 onward. HawDB must read supported databases directly or provide
+a tested, lossless migration. Check the release notes for the exact path.
 
 1. **A persistent format version** that summarizes every on-disk codec, so a
    host can tell before an upgrade whether the new library will open its
@@ -18,8 +14,9 @@ for that:
    dump format version up to its own. Export with the old library, import
    with the new one.
 
-No in-place upgrader exists, and none is promised. The dump format is the one
-compatibility surface the engine maintains.
+Keep a closed copy of the original database until validation succeeds.
+A logical dump covers the objects listed below. Follow release-specific
+instructions for any additional data, branches or derived artifacts.
 
 ## Upgrading an embedded database
 
@@ -30,7 +27,8 @@ Before replacing the HawDB library a host ships:
    `Persistent format changed: yes|no (...)` that names both versions.
 2. If they are equal, replace the library. The new one opens the database
    in place.
-3. If they differ, use the **old** library to export every database it owns
+3. If they differ, follow the release migration guide. For a logical upgrade,
+   use the **old** library to export every database it owns
    (`hawdb_export` / `Database::export_logical_dump`) into a new directory.
    Keep the original database until the next step succeeds. Optionally check
    the dump with `hawdb_verify_dump` / `hawdb::verify_logical_dump`; its
@@ -55,10 +53,8 @@ to the old library. Export, or copy the closed database directory, before the
 new library first opens it for writing. See
 [STORAGE.md](STORAGE.md#the-first-checkpoint-by-038-or-later-is-one-way).
 
-The export must run with the library that wrote the database, because only
-that library can read it. A host that may skip releases must therefore export
-before every update whose format version differs from the running one. It
-does not have to support every intermediate version.
+When using logical migration, export before replacing the old library.
+Check the documented source and target versions if skipping releases.
 
 ## Persistent format version
 

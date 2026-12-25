@@ -212,8 +212,7 @@ selector also carries `min_reader_version: 2`
 the typed `HawDBError::UnsupportedStorageFormat`, not `Storage`. HawDB 0.31.0
 and 0.32.0 have no gate and still fail it as `Storage` on the unknown field.
 To downgrade to them, publish content (checkpoint or catch up) after the last
-advance first: that selector is back at version 1. HawDB makes no on-disk
-compatibility promise yet.
+advance first: that selector is back at version 1. These versions predate the [v0.56.0 compatibility baseline](COMPATIBILITY.md).
 
 ## Crash safety
 

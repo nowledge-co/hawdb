@@ -20,6 +20,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/native-release.yml"
+      - ".github/workflows/backward-compatibility.yml"
+      - "scripts/compatibility/**"
       - ".github/actions/native-bazel/**"
       - ".github/actions/native-cargo-cache/**"
       - "scripts/package-ffi-release.py"
@@ -271,9 +273,16 @@ jobs:
           path: D:/hawdb-bazel-disk
           key: ${{ steps.windows-bazel.outputs.disk-cache-key }}
 
+  compatibility:
+    needs: source
+    if: needs.source.outputs.mode == 'release' || needs.source.outputs.mode == 'pull-request'
+    uses: ./.github/workflows/backward-compatibility.yml
+    with:
+      candidate: ${{ needs.source.outputs.sha }}
+
   assets:
     name: Release assets and checksums
-    needs: [source, build]
+    needs: [source, build, compatibility]
     if: needs.source.outputs.mode == 'release' || needs.source.outputs.mode == 'pull-request'
     runs-on: ubuntu-24.04
     permissions:

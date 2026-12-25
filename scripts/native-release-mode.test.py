@@ -31,7 +31,7 @@ SPEC = importlib.util.spec_from_file_location("native_release_mode", ROOT / "scr
 release_mode = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release_mode)
 
-SHIPPING_JOBS = {"build", "assets", "npm", "npm-not-configured"}
+SHIPPING_JOBS = {"build", "compatibility", "assets", "npm", "npm-not-configured"}
 UPLOAD_STEP = "Upload to the GitHub Release, refusing different existing bytes"
 PUBLISH_STEP = "Publish platform packages, then the main package"
 
@@ -166,7 +166,7 @@ class ReleaseModeMappingTests(unittest.TestCase):
         ):
             payload, metadata, tag = release_event(version, prerelease)
             ran = simulate("workflow_dispatch", payload, metadata, version, tag)
-            self.assertEqual(set(ran), {"source", "build", "assets", "npm"}, version)
+            self.assertEqual(set(ran), {"source", "build", "compatibility", "assets", "npm"}, version)
             self.assertIn(UPLOAD_STEP, ran["assets"])
             self.assertIn(PUBLISH_STEP, ran["npm"])
             self.assertEqual(
@@ -177,7 +177,7 @@ class ReleaseModeMappingTests(unittest.TestCase):
     def test_replaying_a_stable_tag_by_workflow_dispatch_ships_under_latest(self):
         _, metadata, tag = release_event("0.30.0", prerelease=False)
         ran = simulate("workflow_dispatch", {"inputs": {"tag": tag}}, metadata, "0.30.0", tag)
-        self.assertEqual(set(ran), {"source", "build", "assets", "npm"})
+        self.assertEqual(set(ran), {"source", "build", "compatibility", "assets", "npm"})
         self.assertEqual(release_mode.resolve("workflow_dispatch", "0.30.0", tag, metadata)["npm_tag"], "latest")
 
     def test_refused_releases_ship_nothing(self):
@@ -198,6 +198,7 @@ class ReleaseModeMappingTests(unittest.TestCase):
         jobs = parse_jobs(WORKFLOW.read_text(encoding="utf-8"))
         self.assertEqual(set(jobs), SHIPPING_JOBS | {"source"})
         self.assertIsNone(jobs["source"]["if"])
+        self.assertIn("compatibility", jobs["assets"]["needs"])
         for name in SHIPPING_JOBS:
             self.assertIn("source", jobs[name]["needs"], name)
             self.assertIn("needs.source.outputs.mode", jobs[name]["if"] or "", name)
@@ -214,11 +215,11 @@ class ReleaseModeMappingTests(unittest.TestCase):
         for version, prerelease in (("0.31.0", False), ("0.31.0-dev.2", True)):
             payload, metadata, tag = release_event(version, prerelease)
             ran = simulate("workflow_dispatch", payload, metadata, version, tag, npm_enabled=False)
-            self.assertEqual(set(ran), {"source", "build", "assets", "npm-not-configured"}, version)
+            self.assertEqual(set(ran), {"source", "build", "compatibility", "assets", "npm-not-configured"}, version)
 
     def test_pull_request_builds_without_upload_or_publish(self):
         ran = simulate("pull_request", version="0.30.0")
-        self.assertEqual(set(ran), {"source", "build", "assets"})
+        self.assertEqual(set(ran), {"source", "build", "compatibility", "assets"})
         self.assertNotIn(UPLOAD_STEP, ran["assets"])
 
 

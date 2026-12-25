@@ -23,8 +23,10 @@ can build the source distribution with the repository-pinned Rust toolchain.
 The default wheel includes the engine's default features; `lite` remains an
 explicit source build. Pydantic stays optional: `pip install 'hawdb[pydantic]'`.
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one, so a database may need to be recreated after an upgrade.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 ## Publishing
 

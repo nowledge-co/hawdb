@@ -54,9 +54,9 @@ ANDROID_MIN_LOAD_ALIGN_64 = 0x4000
 ANDROID_ALLOWED_NEEDED = frozenset({"libc.so", "libm.so", "libdl.so"})
 
 ABI_COMPATIBILITY = (
-    "Pre-1.0: the ordinary C ABI is versioned with the HawDB release and may change "
-    "between minor versions. Compile against the header shipped in the same archive "
-    "and load only that library; hawdb_version() reports the engine version. The "
+    "Starting with v0.56.0, stable releases preserve the ordinary C ABI for "
+    "existing callers on the same supported platform. New symbols require a "
+    "library that provides them. Check hawdb_version() at runtime. The "
     "hawdb_retained_* exports are experimental."
 )
 

@@ -16,9 +16,11 @@ pip install ./integrations/ragflow-hawdb
 It needs Python 3.11 or later, `hawdb` 0.36.0 or later and NetworkX 3. RAGFlow
 v0.27.3 itself runs on Python 3.13 and locks NetworkX 3.6.1, which CI tests.
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one, so a database may need to be recreated after an upgrade; see
-[Moving in and out](#moving-in-and-out) for how RAGFlow rebuilds it.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
+See [Moving in and out](#moving-in-and-out) for the RAGFlow rebuild procedure.
 
 ## RAGFlow
 

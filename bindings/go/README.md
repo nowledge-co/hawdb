@@ -1,5 +1,10 @@
 # HawDB pure-Go binding
 
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
+
 The ordinary API returns owned rows through JSON. `LoadLibrary` loads the
 native library using purego, with `CGO_ENABLED=0`; loaded libraries remain mapped
 for the process lifetime. `DB.Close` releases the database independently.

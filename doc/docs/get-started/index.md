@@ -8,8 +8,8 @@ slug: /get-started
 
 This guide gets a persistent HawDB database running in your application process in a few minutes.
 
-:::warning On-disk format compatibility
-HawDB's on-disk format carries no backward-compatibility promise yet. Use [Logical Dump](/operations/storage-and-durability/#logical-dump-and-upgrades) to migrate data when the persistent format version changes.
+:::info Backward compatibility
+HawDB guarantees backward compatibility from v0.56.0 for supported public APIs, language bindings, query behavior and stored data. A newer release must read existing data directly or provide a tested, lossless migration. See [Backup and upgrades](/operations/backup-and-upgrade/).
 :::
 
 ## Rust

@@ -1,5 +1,10 @@
 # HawDB MoonBit native binding
 
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
+
 MoonBit programs access HawDB's embedded Rust engine directly through the native
 FFI. The adapter exports Rust functions with the C calling convention for
 MoonBit; it does not depend on `bindings/ffi` or start a database server.

@@ -67,10 +67,13 @@ in AGENTS.md. Publishing HawDB crates does not authorize stable Mem activation.
 
 - [ ] Public Rust API, Cypher/SQL behavior, errors, or configuration/default changes
 - [ ] Binding compatibility (C ABI, Python, Node, Bun, Go, Swift, MoonBit, or compression adapter APIs, struct/signature contracts, ABI/wire envelopes, or runtime behavior)
-- [ ] WAL/checkpoint/on-disk format, reopen/replay, or development database recreation
+- [ ] WAL/checkpoint/on-disk format, reopen/replay, or migration and rollback
 - [ ] CPU, memory, I/O, lock duration, batch scaling, or resource-budget impact
 - [ ] Cargo features, dependencies, crate ownership, or host integration changes
 
+<!-- Apply docs/COMPATIBILITY.md from v0.56.0. Name affected stable versions,
+old-client and database fixtures, migration and rollback checks. Link any
+advance notice and explicit approval. Explain non-applicable checks. -->
 Impact and remaining risks:
 
 #### Documentation

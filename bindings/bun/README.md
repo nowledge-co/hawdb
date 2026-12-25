@@ -11,9 +11,12 @@ bun add @nowledge/hawdb-bun
 ```
 
 Stable releases are published under `latest`; development prereleases are
-available as `@nowledge/hawdb-bun@dev` (or `@nightly`). HawDB's on-disk format
-carries no compatibility promise until HawDB declares one, so a database may
-need to be recreated after an upgrade.
+available as `@nowledge/hawdb-bun@dev` (or `@nightly`).
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 The package installs the prebuilt HawDB C ABI library for the current host
 through one optional `@nowledge/hawdb-ffi-<platform>` dependency: macOS arm64
