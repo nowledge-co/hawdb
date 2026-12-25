@@ -130,6 +130,7 @@ impl QueryBridge {
             Err(error) => {
                 let kind = match &error {
                     HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+                    HawDBError::StorageUpgrade(_) => "storage_upgrade",
                     HawDBError::Parse(_) => "parse",
                     HawDBError::Semantic(_) => "semantic",
                     HawDBError::Storage(_) => "storage",

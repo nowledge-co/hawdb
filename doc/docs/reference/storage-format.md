@@ -246,6 +246,7 @@ HawDB currently tracks persistent format version **`11`**. HawDB's on-disk forma
 | `crates/storage/src/store/wal_fence.rs` | `const MAGIC_PREFIX: &[u8; 7] = b"HAWFENC";` |
 | `crates/storage/src/store/wal_fence.rs` | `const MAGIC: &[u8; 8] = b"HAWFENC1";` |
 | `crates/storage/src/store/wal_fence.rs` | `const FORMAT_VERSION: u16 = 1;` |
+| `crates/storage/src/upgrade.rs` | `const BACKUP_MANIFEST_VERSION: u32 = 1;` |
 | `crates/storage/src/wal/frame.rs` | `pub const WAL_BINARY_MAGIC: &[u8; 8] = b"SKWALB01";` |
 | `crates/storage/src/wal/frame.rs` | `pub const WAL_BINARY_FORMAT_VERSION: u16 = 1;` |
 | `crates/storage/src/wal/frame.rs` | `const WAL_BINARY_MAGIC_PREFIX: &[u8; 6] = b"SKWALB";` |

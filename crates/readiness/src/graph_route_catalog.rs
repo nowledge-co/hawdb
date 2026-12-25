@@ -642,6 +642,7 @@ fn string_array_field(value: &serde_json::Value, field: &str) -> Result<Vec<Stri
 fn error_class(error: &HawDBError) -> &'static str {
     match error {
         HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+        HawDBError::StorageUpgrade(_) => "storage_upgrade",
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Storage(_)

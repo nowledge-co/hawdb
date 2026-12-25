@@ -742,8 +742,19 @@ fn available_space(dir: &Path) -> Result<u64> {
     if let Some(override_bytes) = AVAILABLE_SPACE_OVERRIDE.with(|slot| slot.get()) {
         return Ok(override_bytes);
     }
-    fs2::available_space(dir)
-        .map_err(|error| backup_failed(dir, format!("cannot probe available disk space: {error}")))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        fs2::available_space(dir).map_err(|error| {
+            backup_failed(dir, format!("cannot probe available disk space: {error}"))
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(backup_failed(
+            dir,
+            "cannot probe available disk space on wasm32",
+        ))
+    }
 }
 
 fn copy_file_sha256(src: &Path, dst: &Path) -> Result<(u64, Sha256Digest)> {
@@ -796,9 +807,7 @@ fn sha256_bytes(bytes: &[u8]) -> Sha256Digest {
 }
 
 fn sync_dir(path: &Path) -> Result<()> {
-    let dir = File::open(path)
-        .map_err(|error| backup_failed(path, format!("cannot open directory for sync: {error}")))?;
-    dir.sync_all()
+    crate::durability::sync_directory(path)
         .map_err(|error| backup_failed(path, format!("cannot sync directory: {error}")))
 }
 
