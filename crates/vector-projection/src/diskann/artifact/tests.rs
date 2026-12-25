@@ -249,6 +249,179 @@ fn diskann_batched_mapped_scores_match_single_scores_and_reports() {
 }
 
 #[test]
+fn diskann_filtered_seeds_and_non_selective_walk_batch_scores_bit_identically() {
+    use std::cell::Cell;
+
+    struct CountingRead<'a, R> {
+        inner: &'a FileDiskAnn<R>,
+        ones: Cell<usize>,
+        fours: Cell<usize>,
+    }
+    impl<R> DiskAnnRead for CountingRead<'_, R> {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn dimension(&self) -> usize {
+            self.inner.dimension()
+        }
+        fn max_degree(&self) -> usize {
+            self.inner.max_degree()
+        }
+        fn metric(&self) -> VectorDistance {
+            self.inner.metric()
+        }
+        fn entry_point(&self) -> Option<u32> {
+            self.inner.entry_point()
+        }
+        fn ids_are_sorted(&self) -> bool {
+            self.inner.ids_are_sorted()
+        }
+        fn id(&self, ordinal: u32) -> Result<u64> {
+            self.inner.id(ordinal)
+        }
+        fn neighbors(&self, ordinal: u32) -> Result<impl Iterator<Item = u32>> {
+            self.inner.neighbors(ordinal)
+        }
+        fn distance(
+            &self,
+            query: &[f32],
+            ordinal: u32,
+            task: Option<&RuntimeTaskContext>,
+        ) -> Result<f64> {
+            self.ones.set(self.ones.get() + 1);
+            self.inner.distance(query, ordinal, task)
+        }
+        fn distance_prepared(
+            &self,
+            query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+            ordinal: u32,
+            task: Option<&RuntimeTaskContext>,
+        ) -> Result<f64> {
+            self.ones.set(self.ones.get() + 1);
+            self.inner.distance_prepared(query, ordinal, task)
+        }
+        fn distances_prepared(
+            &self,
+            query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+            ordinals: [u32; 4],
+            task: Option<&RuntimeTaskContext>,
+        ) -> Result<[f64; 4]> {
+            self.fours.set(self.fours.get() + 1);
+            self.inner.distances_prepared(query, ordinals, task)
+        }
+    }
+
+    const COUNT: usize = 2_000;
+    const DIMENSION: usize = 16;
+    let mut state = 0x1918_5eed_0000_0001u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    };
+    let entries: Vec<(u64, Vec<f32>)> = (0..COUNT as u64)
+        .map(|id| (id, (0..DIMENSION).map(|_| next()).collect()))
+        .collect();
+    let query: Vec<f32> = (0..DIMENSION).map(|_| next()).collect();
+    let graph = DiskAnnIndex::build(
+        DIMENSION,
+        VectorDistance::Euclidean,
+        entries,
+        DiskAnnBuildConfig {
+            max_degree: 16,
+            build_beam: 48,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    graph.write_artifact(&mut bytes, identity(), None).unwrap();
+    let source = Source::new(&bytes);
+    let admission = Admission::default();
+    let mapped = source.open(identity(), &admission).unwrap();
+
+    // 1. Small allowlist (<= beam): all seeds are scored in 4-way batches.
+    let small: Vec<u64> = (0..40).map(|i| i * 37).collect();
+    let counting = CountingRead {
+        inner: &mapped,
+        ones: Cell::new(0),
+        fours: Cell::new(0),
+    };
+    let options = DiskAnnSearchOptions {
+        beam_width: 64,
+        ..Default::default()
+    };
+    let single = search_diskann(
+        &graph,
+        &query,
+        10,
+        Some(CandidateSet::exact(&small)),
+        options,
+    )
+    .unwrap();
+    let batched = search_diskann(
+        &counting,
+        &query,
+        10,
+        Some(CandidateSet::exact(&small)),
+        options,
+    )
+    .unwrap();
+    assert_eq!(batched.report, single.report);
+    assert!(batched
+        .hits
+        .iter()
+        .zip(&single.hits)
+        .all(|(l, r)| { l.id == r.id && l.distance.to_bits() == r.distance.to_bits() }));
+    assert_eq!(counting.fours.get(), 10);
+    assert_eq!(counting.ones.get(), 0);
+
+    // 2. Non-selective filtered walk (99% eligible): restores 4-way batching
+    //    during traversal with bit-exact identical report and hits.
+    let live99: Vec<u64> = (0..COUNT as u64).filter(|id| id % 100 != 99).collect();
+    let counting = CountingRead {
+        inner: &mapped,
+        ones: Cell::new(0),
+        fours: Cell::new(0),
+    };
+    let options = DiskAnnSearchOptions {
+        beam_width: 128,
+        ..Default::default()
+    };
+    let single = search_diskann(
+        &graph,
+        &query,
+        10,
+        Some(CandidateSet::exact(&live99)),
+        options,
+    )
+    .unwrap();
+    let batched = search_diskann(
+        &counting,
+        &query,
+        10,
+        Some(CandidateSet::exact(&live99)),
+        options,
+    )
+    .unwrap();
+    assert_eq!(batched.report, single.report);
+    assert!(batched
+        .hits
+        .iter()
+        .zip(&single.hits)
+        .all(|(l, r)| { l.id == r.id && l.distance.to_bits() == r.distance.to_bits() }));
+    assert!(
+        counting.fours.get() * 4 > batched.report.distance_comparisons / 2,
+        "expected majority of non-selective filtered scores to use 4-way batching: fours={} ones={} total={}",
+        counting.fours.get(),
+        counting.ones.get(),
+        batched.report.distance_comparisons
+    );
+}
+
+#[test]
 fn diskann_mapped_successor_matches_a_fresh_artifact_without_reconstruction() {
     for metric in [VectorDistance::Cosine, VectorDistance::Euclidean] {
         for lsg in [false, true] {

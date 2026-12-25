@@ -1107,6 +1107,7 @@ fn traverse_filtered(
         && candidates.ids.last() == Some(&((graph.len() - 1) as u64));
     if !complete_domain {
         let samples = candidates.ids.len().min(options.beam_width);
+        let mut pending = Pending::default();
         for index in 0..samples {
             charge_query_work(options, &report)?;
             report.seed_steps += 1;
@@ -1116,10 +1117,30 @@ fn traverse_filtered(
             } else {
                 find_id(graph, id, options, &mut report)?
             };
-            if let Some(ordinal) = ordinal {
-                discover(graph, ordinal, scratch, options, &mut report, &mut policy)?;
+            if let Some(ordinal) = ordinal
+                && let Some(id) = admit(graph, ordinal, scratch, options, &mut report, &mut policy)?
+            {
+                pending.push(ordinal, id);
+                if pending.len == 4 {
+                    score_pending(
+                        graph,
+                        &mut pending,
+                        scratch,
+                        options,
+                        &mut report,
+                        &mut policy,
+                    )?;
+                }
             }
         }
+        score_pending(
+            graph,
+            &mut pending,
+            scratch,
+            options,
+            &mut report,
+            &mut policy,
+        )?;
         // Every eligible ID has been looked up. Link traversal cannot add a hit.
         if candidates.ids.len() <= options.beam_width {
             return Ok(report);
@@ -1252,8 +1273,16 @@ fn walk(
         };
         policy.expand_rejected = feedback.is_none() || !bridge;
         report.expanded_nodes += 1;
-        // Feedback may stop after any neighbor, so it scores one at a time.
-        let batch = if feedback.is_some() { 1 } else { 4 };
+        // Feedback may stop after any neighbor only while its necessary
+        // conditions remain reachable within this vertex's degree bound;
+        // otherwise score in 4-way batches with bit-identical decisions.
+        let batch = if feedback.as_ref().is_some_and(|feedback| {
+            feedback.can_fire_within_degree(&report, graph.max_degree(), options.max_visited)
+        }) {
+            1
+        } else {
+            4
+        };
         let mut pending = Pending::default();
         for (index, neighbor) in graph.neighbors(ordinal)?.enumerate() {
             report.neighbor_reads += 1;
