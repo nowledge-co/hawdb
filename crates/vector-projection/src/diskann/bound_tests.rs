@@ -173,14 +173,24 @@ fn diskann_result_bound_keeps_the_candidate_count() {
 }
 
 #[test]
-fn diskann_result_bound_applies_to_complete_domains_only() {
+fn diskann_result_bound_applies_to_high_survival_domains_only() {
     let sorted = || Scripted {
         sorted: true,
         ..line()
     };
     let all: Vec<u64> = (0..4096).collect();
+    // 3687/4096 = 90.01% (eligible); 3686/4096 = 89.99% (stays conservative).
+    let exact_90: Vec<u64> = (0..3687).collect();
+    let below_90: Vec<u64> = (0..3686).collect();
     let half: Vec<u64> = (0..4096).step_by(2).collect();
-    for (ids, stops) in [(&all, true), (&half, false)] {
+    let low_10: Vec<u64> = (0..4096).step_by(10).collect();
+    for (ids, stops) in [
+        (&all, true),
+        (&exact_90, true),
+        (&below_90, false),
+        (&half, false),
+        (&low_10, false),
+    ] {
         let search = |graph: &Scripted, bound| {
             let set = Some(CandidateSet::exact(ids));
             search_diskann(graph, &[1.0, 0.0], 10, set, bounded(256, bound)).unwrap()
@@ -203,6 +213,81 @@ fn diskann_result_bound_applies_to_complete_domains_only() {
             }
         }
     }
+
+    // Out-of-range IDs must not inflate survival past the 90% threshold.
+    let mut padded: Vec<u64> = (0..100).collect();
+    padded.extend(4096..8096);
+    let set = Some(CandidateSet::exact(&padded));
+    let padded_out =
+        search_diskann(&sorted(), &[1.0, 0.0], 10, set, bounded(256, Some(10.0))).unwrap();
+    let padded_plain = search_diskann(&sorted(), &[1.0, 0.0], 10, set, bounded(256, None)).unwrap();
+    assert!(!padded_out.report.stopped_at_result_bound);
+    assert_eq!(
+        (padded_out.hits, padded_out.report),
+        (padded_plain.hits, padded_plain.report)
+    );
+
+    // Non-ordinal sorted IDs (`ordinal_ids == false`) must stay conservative
+    // even when `candidates.ids.len() >= 0.9 * graph.len()`.
+    struct OffsetIds(Scripted);
+    impl DiskAnnRead for OffsetIds {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn dimension(&self) -> usize {
+            self.0.dimension()
+        }
+        fn metric(&self) -> VectorDistance {
+            self.0.metric()
+        }
+        fn max_degree(&self) -> usize {
+            self.0.max_degree()
+        }
+        fn entry_point(&self) -> Option<u32> {
+            self.0.entry_point()
+        }
+        fn ids_are_sorted(&self) -> bool {
+            true
+        }
+        fn id(&self, ordinal: u32) -> Result<u64> {
+            Ok(u64::from(ordinal) * 10 + 5)
+        }
+        fn neighbors(&self, ordinal: u32) -> Result<impl Iterator<Item = u32>> {
+            self.0.neighbors(ordinal)
+        }
+        fn distance(
+            &self,
+            query: &[f32],
+            ordinal: u32,
+            task: Option<&RuntimeTaskContext>,
+        ) -> Result<f64> {
+            self.0.distance(query, ordinal, task)
+        }
+    }
+    let sparse_ids: Vec<u64> = (0..4096).map(|i| i * 10 + 5).collect();
+    let sparse_set = Some(CandidateSet::exact(&sparse_ids));
+    let sparse_graph = OffsetIds(sorted());
+    let sparse_out = search_diskann(
+        &sparse_graph,
+        &[1.0, 0.0],
+        10,
+        sparse_set,
+        bounded(256, Some(10.0)),
+    )
+    .unwrap();
+    let sparse_plain = search_diskann(
+        &sparse_graph,
+        &[1.0, 0.0],
+        10,
+        sparse_set,
+        bounded(256, None),
+    )
+    .unwrap();
+    assert!(!sparse_out.report.stopped_at_result_bound);
+    assert_eq!(
+        (sparse_out.hits, sparse_out.report),
+        (sparse_plain.hits, sparse_plain.report)
+    );
 }
 
 #[test]
