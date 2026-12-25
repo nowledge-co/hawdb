@@ -1146,3 +1146,51 @@ fn live_admission_charges_the_recovery_delta_with_the_overlay() {
         .unwrap();
     fixture.remove();
 }
+
+#[test]
+fn multi_point_reads_dedup_unsorted_keys_before_row_limit() {
+    let fixture = SnapshotFixture::new("multi-point-dedup-limit");
+    let mut hydration = RelationalHydrationBudget::default();
+    let mut limits = RelationalRowPageSnapshotReadLimits::default();
+    limits.demand.max_rows = NonZeroUsize::new(3).unwrap();
+
+    // Six raw inputs collapse to three unique keys in ascending order.
+    let (rows, _report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[key(2), key(0), key(2), key(0), key(1), key(1)],
+            RelationalRowPageProjectedFields {
+                requested_fields: &[1],
+                hydration_fields: &[1],
+            },
+            limits,
+            &mut hydration,
+            &RuntimeTaskContext::default(),
+        )
+        .expect("three unique keys fit max_rows=3");
+    let got_keys: Vec<_> = rows.keys().cloned().collect();
+    assert_eq!(got_keys, vec![key(0), key(1), key(2)]);
+
+    // Four unique keys exceed max_rows=3.
+    let err = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[key(3), key(1), key(2), key(0), key(1)],
+            RelationalRowPageProjectedFields {
+                requested_fields: &[1],
+                hydration_fields: &[1],
+            },
+            limits,
+            &mut hydration,
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RelationalRowPageSnapshotReadError::Admission(message)
+            if message.contains("needs 4 keys, exceeding row limit 3")
+    ));
+    fixture.remove();
+}

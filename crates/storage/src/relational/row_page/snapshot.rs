@@ -550,7 +550,9 @@ impl RelationalRowPageSnapshotReader {
         )
         .map_err(|error| self.map_row_error(error))?;
 
-        let primary_keys = primary_keys.iter().cloned().collect::<BTreeSet<_>>();
+        let mut primary_keys: Vec<&RelationalKey> = primary_keys.iter().collect();
+        primary_keys.sort_unstable();
+        primary_keys.dedup();
         if primary_keys.len() > limits.demand.max_rows.get() {
             return Err(RelationalRowPageSnapshotReadError::Admission(format!(
                 "relational snapshot multi-point read needs {} keys, exceeding row limit {}",
@@ -570,7 +572,7 @@ impl RelationalRowPageSnapshotReader {
             self.checkpoint(task)?;
             let (overlay, _recovery, batches_examined, selected_live) = self
                 .view
-                .overlay_value_accounted(table, &primary_key)
+                .overlay_value_accounted(table, primary_key)
                 .map_err(|error| self.map_delta_error(error))?;
             live_batches_examined = live_batches_examined
                 .checked_add(batches_examined)
@@ -580,13 +582,13 @@ impl RelationalRowPageSnapshotReader {
                     )
                 })?;
             let Some(value) = overlay else {
-                base_keys.push(primary_key);
+                base_keys.push(primary_key.clone());
                 continue;
             };
 
             validate_overlay_row(&value, table_root.column_count.get() as usize)?;
             let value_resident_bytes = projected_overlay_resident_bytes(&value, requested_fields)?;
-            let resident_bytes = overlay_point_resident_bytes(&primary_key, value_resident_bytes)?;
+            let resident_bytes = overlay_point_resident_bytes(primary_key, value_resident_bytes)?;
             if resident_bytes > limits.max_overlay_bytes.get() {
                 return Err(RelationalRowPageSnapshotReadError::Admission(format!(
                     "overlay point requires {resident_bytes} bytes, exceeding limit {}",
@@ -651,7 +653,7 @@ impl RelationalRowPageSnapshotReader {
                 if unbound_overlay {
                     unbound_overlay_keys.insert(primary_key.clone());
                 }
-                rows.insert(primary_key, row);
+                rows.insert(primary_key.clone(), row);
             }
         }
 
