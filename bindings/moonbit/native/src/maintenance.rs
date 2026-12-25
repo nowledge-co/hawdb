@@ -507,7 +507,7 @@ fn scrub_report_json(report: &StorageScrubReport) -> Json {
     })
 }
 
-fn export_report_json(report: &LogicalDumpExportReport) -> Json {
+pub(crate) fn export_report_json(report: &LogicalDumpExportReport) -> Json {
     json!({
         "dump_format_version": report.dump_format_version,
         "persistent_format_version": report.persistent_format_version,
@@ -524,7 +524,7 @@ fn export_report_json(report: &LogicalDumpExportReport) -> Json {
     })
 }
 
-fn import_report_json(report: &LogicalDumpImportReport) -> Json {
+pub(crate) fn import_report_json(report: &LogicalDumpImportReport) -> Json {
     json!({
         "dump_format_version": report.dump_format_version,
         "source_hawdb_version": report.source_hawdb_version,
@@ -540,7 +540,7 @@ fn import_report_json(report: &LogicalDumpImportReport) -> Json {
     })
 }
 
-fn verify_report_json(report: &LogicalDumpVerifyReport) -> Json {
+pub(crate) fn verify_report_json(report: &LogicalDumpVerifyReport) -> Json {
     json!({
         "dump_format_version": report.dump_format_version,
         "source_hawdb_version": report.source_hawdb_version,

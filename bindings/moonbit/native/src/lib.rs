@@ -5,6 +5,7 @@
 // directly from Rust and installs the binding-owned compression adapter.
 // MoonBit allocations use the native runtime contract in moonbit.h.
 
+mod mainline;
 mod maintenance;
 mod schema;
 mod wire;

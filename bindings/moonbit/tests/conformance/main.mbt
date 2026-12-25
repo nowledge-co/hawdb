@@ -2176,6 +2176,373 @@ fn schema_migrations_case() -> Bool {
 }
 
 ///|
+fn mainline_apis_case() -> Bool {
+  // 1. In-memory runtime introspection, EXPLAIN ANALYZE, and logical dump archive.
+  let mem = match @hawdb.open_in_memory() {
+    Ok(v) => v
+    Err(e) => return failed("mainline.mem.open", e.describe())
+  }
+  match mem.is_in_memory() {
+    Ok(true) => ()
+    Ok(false) => {
+      mem.close()
+      return failed("mainline.mem.is_in_memory", "expected true")
+    }
+    Err(e) => {
+      mem.close()
+      return failed("mainline.mem.is_in_memory", e.describe())
+    }
+  }
+  match mem.deployment_profile() {
+    Ok(@hawdb.DeploymentProfile::SharedHost) => ()
+    Ok(_) => {
+      mem.close()
+      return failed("mainline.mem.profile", "expected SharedHost")
+    }
+    Err(e) => {
+      mem.close()
+      return failed("mainline.mem.profile", e.describe())
+    }
+  }
+  match mem.refresh_runtime_resources() {
+    Ok(_) => ()
+    Err(e) => {
+      mem.close()
+      return failed("mainline.mem.refresh", e.describe())
+    }
+  }
+  match mem.query("CREATE (:MainlineArchive {id: 1, tag: 'v056'})", {}) {
+    Ok(_) => ()
+    Err(e) => {
+      mem.close()
+      return failed("mainline.mem.write", e.describe())
+    }
+  }
+  let analyzed = match
+    mem.explain_analyze(
+      "MATCH (n:MainlineArchive {id: $id}) RETURN n.tag AS tag",
+      { "id": @hawdb.Value::Int(1L) },
+    ) {
+    Ok(text) => text
+    Err(e) => {
+      mem.close()
+      return failed("mainline.explain_analyze", e.describe())
+    }
+  }
+  if analyzed.length() == 0 {
+    mem.close()
+    return failed("mainline.explain_analyze", "empty explain_analyze output")
+  }
+  // EXPLAIN ANALYZE must reject write queries.
+  match mem.explain_analyze("CREATE (:DisallowedWrite {id: 2})", {}) {
+    Ok(_) => {
+      mem.close()
+      return failed(
+        "mainline.explain_analyze.write", "write query should be refused by explain_analyze",
+      )
+    }
+    Err(_) => ()
+  }
+  // Logical dump archive export & verify round-trip (zero filesystem).
+  let (archive_bytes, archive_export) = match
+    mem.export_logical_dump_archive() {
+    Ok(v) => v
+    Err(e) => {
+      mem.close()
+      return failed("mainline.archive.export", e.describe())
+    }
+  }
+  if archive_bytes.length() == 0 || archive_export.node_count != 1UL {
+    mem.close()
+    return failed("mainline.archive.export", "unexpected archive export report")
+  }
+  let archive_verify = match @hawdb.verify_logical_dump_archive(archive_bytes) {
+    Ok(v) => v
+    Err(e) => {
+      mem.close()
+      return failed("mainline.archive.verify", e.describe())
+    }
+  }
+  if archive_verify.node_count != 1UL ||
+    archive_verify.manifest_sha256 != archive_export.manifest_sha256 {
+    mem.close()
+    return failed("mainline.archive.verify", "archive verify mismatch")
+  }
+  // Corrupt archive bytes must fail closed.
+  match @hawdb.verify_logical_dump_archive(b"not-a-valid-archive") {
+    Ok(_) => {
+      mem.close()
+      return failed("mainline.archive.corrupt", "corrupt archive accepted")
+    }
+    Err(_) => ()
+  }
+  mem.close()
+
+  // 2. Persistent DB: MobileEmbedded profile, disk capacity runtime tuning,
+  //    commit epochs, slow-query log, branch lifecycle, and migration-verified dump import.
+  let db_path = "./tests/conformance-maint-mainline"
+  let dump_path = "./tests/conformance-maint-mainline-dump"
+  let imported_path = "./tests/conformance-maint-mainline-imported"
+  let bad_imported_path = "./tests/conformance-maint-mainline-imported-bad"
+  let slow_log_path = "./tests/conformance-maint-mainline-slow.jsonl"
+  let opts : @hawdb.OpenOptions = {
+    ..@hawdb.OpenOptions::mobile(),
+    namespace_durability_anchor: Some("."),
+  }
+  let db = match @hawdb.open_with_options(db_path, opts) {
+    Ok(v) => v
+    Err(e) => return failed("mainline.persist.open", e.describe())
+  }
+  match db.is_in_memory() {
+    Ok(false) => ()
+    _ => {
+      db.close()
+      return failed("mainline.persist.is_in_memory", "expected false")
+    }
+  }
+  match db.deployment_profile() {
+    Ok(@hawdb.DeploymentProfile::MobileEmbedded) => ()
+    _ => {
+      db.close()
+      return failed("mainline.persist.profile", "expected MobileEmbedded")
+    }
+  }
+  // Disk capacity policy runtime set/get/snapshot/clear.
+  match db.disk_capacity_policy() {
+    Ok(None) => ()
+    _ => {
+      db.close()
+      return failed("mainline.disk.initial", "expected None initially")
+    }
+  }
+  let policy = match
+    @hawdb.DiskCapacityPolicy::new(1, 2, 3, max_bytes=Some(1048576UL)) {
+    Ok(p) => p
+    Err(e) => {
+      db.close()
+      return failed("mainline.disk.new", e.describe())
+    }
+  }
+  match db.set_disk_capacity_policy(Some(policy)) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("mainline.disk.set", e.describe())
+    }
+  }
+  match db.disk_capacity_policy() {
+    Ok(Some(got)) if got == policy => ()
+    _ => {
+      db.close()
+      return failed("mainline.disk.get", "disk policy did not round-trip")
+    }
+  }
+  match db.disk_capacity_snapshot() {
+    Ok(Some(snap)) =>
+      if snap.thresholds.recovery_bytes == 0UL || !snap.admits_mutation() {
+        db.close()
+        return failed("mainline.disk.snapshot", "unexpected snapshot state")
+      }
+    Ok(None) => {
+      db.close()
+      return failed(
+        "mainline.disk.snapshot", "expected snapshot when policy set",
+      )
+    }
+    Err(e) => {
+      db.close()
+      return failed("mainline.disk.snapshot", e.describe())
+    }
+  }
+  match db.set_disk_capacity_policy(None) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("mainline.disk.clear", e.describe())
+    }
+  }
+  // Schema registry + graph write to advance commit epochs.
+  let reg = @hawdb.SchemaMigrationRegistry::new("conformance.mainline", [
+    @hawdb.SchemaMigration::new(1UL, "init_ml", [
+      "CREATE TABLE ml_events (id BIGINT PRIMARY KEY, note TEXT)",
+    ]),
+  ])
+  match db.apply_schema_migration_registry(reg) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("mainline.schema.apply", e.describe())
+    }
+  }
+  let epoch_before = match db.commit_epoch() {
+    Ok(e) => e
+    Err(e) => {
+      db.close()
+      return failed("mainline.epoch.before", e.describe())
+    }
+  }
+  match db.query("CREATE (:MainlineNode {id: 1})", {}) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("mainline.graph.write", e.describe())
+    }
+  }
+  let epoch_after = match db.commit_epoch() {
+    Ok(e) => e
+    Err(e) => {
+      db.close()
+      return failed("mainline.epoch.after", e.describe())
+    }
+  }
+  let graph_epoch = match db.graph_change_commit_epoch() {
+    Ok(e) => e
+    Err(e) => {
+      db.close()
+      return failed("mainline.epoch.graph", e.describe())
+    }
+  }
+  if epoch_after <= epoch_before || graph_epoch == 0UL {
+    db.close()
+    return failed("mainline.epoch.advance", "commit epochs did not advance")
+  }
+  match db.write_slow_query_log_jsonl(slow_log_path) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("mainline.slow_log", e.describe())
+    }
+  }
+  // Branch lifecycle: list, describe main, create child (idempotent), delete child.
+  let branches0 = match db.list_branches() {
+    Ok(b) => b
+    Err(e) => {
+      db.close()
+      return failed("mainline.branch.list0", e.describe())
+    }
+  }
+  if branches0.length() < 1 {
+    db.close()
+    return failed("mainline.branch.list0", "expected main branch")
+  }
+  let main_branch = match
+    db.describe_branch(@hawdb.BranchSelector::Name("main")) {
+    Ok(b) => b
+    Err(e) => {
+      db.close()
+      return failed("mainline.branch.describe_main", e.describe())
+    }
+  }
+  if main_branch.name != "main" ||
+    main_branch.state != @hawdb.BranchLifecycleState::Ready {
+    db.close()
+    return failed("mainline.branch.main_state", "unexpected main branch record")
+  }
+  let child = match
+    db.create_branch(
+      @hawdb.BranchSelector::Name("main"),
+      epoch_after,
+      "conformance-create-child-1",
+      name=Some("feature-a"),
+      owner=Some("conformance"),
+    ) {
+    Ok(b) => b
+    Err(e) => {
+      db.close()
+      return failed("mainline.branch.create", e.describe())
+    }
+  }
+  if child.name != "feature-a" ||
+    child.parent_id != Some(main_branch.id) ||
+    child.owner != Some("conformance") {
+    db.close()
+    return failed("mainline.branch.child", "unexpected child branch record")
+  }
+  // Idempotent retry returns the same branch UUID.
+  let child_retry = match
+    db.create_branch(
+      @hawdb.BranchSelector::Name("main"),
+      epoch_after,
+      "conformance-create-child-1",
+      name=Some("feature-a"),
+      owner=Some("conformance"),
+    ) {
+    Ok(b) => b
+    Err(e) => {
+      db.close()
+      return failed("mainline.branch.create_retry", e.describe())
+    }
+  }
+  if child_retry.id != child.id {
+    db.close()
+    return failed(
+      "mainline.branch.idempotent", "retry created a different branch",
+    )
+  }
+  match db.describe_branch(@hawdb.BranchSelector::Id(child.id)) {
+    Ok(b) if b.id == child.id => ()
+    _ => {
+      db.close()
+      return failed("mainline.branch.describe_id", "describe by UUID failed")
+    }
+  }
+  let deleted = match db.delete_branch(@hawdb.BranchSelector::Id(child.id)) {
+    Ok(b) => b
+    Err(e) => {
+      db.close()
+      return failed("mainline.branch.delete", e.describe())
+    }
+  }
+  if deleted.state != @hawdb.BranchLifecycleState::Deleted {
+    db.close()
+    return failed("mainline.branch.delete_state", "expected Deleted state")
+  }
+  // Export logical dump and verify migration-checked import.
+  match db.export_logical_dump(dump_path) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("mainline.dump.export", e.describe())
+    }
+  }
+  db.close()
+  match
+    @hawdb.import_logical_dump_with_schema_migrations(
+      dump_path,
+      imported_path,
+      [reg],
+    ) {
+    Ok(report) =>
+      if report.node_count != 1UL {
+        return failed(
+          "mainline.dump.import_reg", "unexpected imported node count",
+        )
+      }
+    Err(e) => return failed("mainline.dump.import_reg", e.describe())
+  }
+  // Mismatched registry must fail closed before publishing destination.
+  let wrong_reg = @hawdb.SchemaMigrationRegistry::new("conformance.mainline", [
+    @hawdb.SchemaMigration::new(1UL, "init_ml", [
+      "CREATE TABLE ml_events (id BIGINT PRIMARY KEY, different TEXT)",
+    ]),
+  ])
+  match
+    @hawdb.import_logical_dump_with_schema_migrations(
+      dump_path,
+      bad_imported_path,
+      [wrong_reg],
+    ) {
+    Ok(_) =>
+      return failed(
+        "mainline.dump.import_wrong_reg", "mismatched registry should fail closed",
+      )
+    Err(_) => ()
+  }
+  println("CASE_PASS mainline.apis")
+  true
+}
+
+///|
 fn main {
   if !graph_case() {
     return
@@ -2265,6 +2632,9 @@ fn main {
     return
   }
   if !schema_migrations_case() {
+    return
+  }
+  if !mainline_apis_case() {
     return
   }
   println("HAWDB_MOONBIT_BUSINESS_SUITE_PASS")

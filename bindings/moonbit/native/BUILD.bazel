@@ -15,6 +15,7 @@ _MOONBIT_DEPS = [
 
 _MOONBIT_SRCS = [
     "src/lib.rs",
+    "src/mainline.rs",
     "src/maintenance.rs",
     "src/schema.rs",
     "src/wire.rs",

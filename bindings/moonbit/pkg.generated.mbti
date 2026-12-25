@@ -16,6 +16,8 @@ pub fn format_version() -> UInt32
 
 pub fn import_logical_dump(String, String) -> Result[LogicalDumpImportReport, HawdbError]
 
+pub fn import_logical_dump_with_schema_migrations(String, String, Array[SchemaMigrationRegistry]) -> Result[LogicalDumpImportReport, HawdbError]
+
 pub fn open(String) -> Result[Database, HawdbError]
 
 pub fn open_in_memory() -> Result[Database, HawdbError]
@@ -31,6 +33,8 @@ pub fn probe_storage(String) -> Result[StorageProbe, HawdbError]
 pub fn restore_backup(String, String) -> Result[BackupReport, HawdbError]
 
 pub fn verify_logical_dump(String) -> Result[LogicalDumpVerifyReport, HawdbError]
+
+pub fn verify_logical_dump_archive(Bytes) -> Result[LogicalDumpVerifyReport, HawdbError]
 
 pub fn version() -> String
 
@@ -59,6 +63,31 @@ pub(all) struct BackupReport {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct BranchInfo {
+  id : String
+  name : String
+  parent_id : String?
+  source_commit_epoch : UInt64
+  metadata_revision : UInt64
+  state : BranchLifecycleState
+  owner : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BranchLifecycleState {
+  Creating
+  Ready
+  Deleting
+  Deleted
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BranchSelector {
+  Id(String)
+  Name(String)
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) struct BranchStorageProbe {
   id : String
   name : String
@@ -77,6 +106,13 @@ pub fn Database::begin(Self) -> Result[Transaction, HawdbError]
 pub fn Database::begin_read(Self) -> Result[Transaction, HawdbError]
 pub fn Database::checkpoint(Self) -> Result[Unit, HawdbError]
 pub fn Database::close(Self) -> Unit
+pub fn Database::commit_epoch(Self) -> Result[UInt64, HawdbError]
+pub fn Database::create_branch(Self, BranchSelector, UInt64, String, name? : String?, owner? : String?) -> Result[BranchInfo, HawdbError]
+pub fn Database::delete_branch(Self, BranchSelector) -> Result[BranchInfo, HawdbError]
+pub fn Database::deployment_profile(Self) -> Result[DeploymentProfile, HawdbError]
+pub fn Database::describe_branch(Self, BranchSelector) -> Result[BranchInfo, HawdbError]
+pub fn Database::disk_capacity_policy(Self) -> Result[DiskCapacityPolicy?, HawdbError]
+pub fn Database::disk_capacity_snapshot(Self) -> Result[DiskCapacitySnapshot?, HawdbError]
 pub fn Database::execute(Self, String, Map[String, Value]) -> Result[QueryExecution, HawdbError]
 pub fn Database::execute_many(Self, String, Array[Map[String, Value]]) -> Result[Unit, HawdbError]
 pub fn Database::execute_many_sql(Self, String, Array[Array[Value]]) -> Result[Unit, HawdbError]
@@ -84,21 +120,29 @@ pub fn Database::execute_or_raise(Self, String, Map[String, Value]) -> QueryExec
 pub fn Database::execute_sql(Self, String, Array[Value]) -> Result[QueryExecution, HawdbError]
 pub fn Database::execute_sql_or_raise(Self, String, Array[Value]) -> QueryExecution raise HawdbError
 pub fn Database::explain(Self, String, Map[String, Value]) -> Result[String, HawdbError]
+pub fn Database::explain_analyze(Self, String, Map[String, Value]) -> Result[String, HawdbError]
 pub fn Database::export_logical_dump(Self, String) -> Result[LogicalDumpExportReport, HawdbError]
+pub fn Database::export_logical_dump_archive(Self) -> Result[(Bytes, LogicalDumpExportReport), HawdbError]
+pub fn Database::graph_change_commit_epoch(Self) -> Result[UInt64, HawdbError]
+pub fn Database::is_in_memory(Self) -> Result[Bool, HawdbError]
 pub fn Database::is_open(Self) -> Bool
 pub fn Database::last_error_json(Self) -> String
 pub fn Database::last_error_retryable(Self) -> Bool
+pub fn Database::list_branches(Self) -> Result[Array[BranchInfo], HawdbError]
 pub fn Database::query(Self, String, Map[String, Value]) -> Result[QueryResult, HawdbError]
 pub fn Database::query_or_raise(Self, String, Map[String, Value]) -> QueryResult raise HawdbError
 pub fn Database::query_raw(Self, String, String) -> Result[String, String]
 pub fn Database::query_sql(Self, String, Array[Value]) -> Result[QueryResult, HawdbError]
 pub fn Database::query_sql_or_raise(Self, String, Array[Value]) -> QueryResult raise HawdbError
 pub fn Database::query_sql_raw(Self, String, String) -> Result[String, String]
+pub fn Database::refresh_runtime_resources(Self) -> Result[Bool, HawdbError]
 pub fn Database::schema_migration_status(Self, Array[SchemaMigrationRegistry]) -> Result[Array[SchemaMigrationStatus], HawdbError]
 pub fn Database::scrub_storage(Self) -> Result[ScrubReport, HawdbError]
+pub fn Database::set_disk_capacity_policy(Self, DiskCapacityPolicy?) -> Result[Unit, HawdbError]
 pub fn Database::settle_pending_schema_checkpoints(Self) -> Result[Bool, HawdbError]
 pub fn[T] Database::with_read_transaction(Self, (Transaction) -> Result[T, HawdbError]) -> Result[T, HawdbError]
 pub fn[T] Database::with_transaction(Self, (Transaction) -> Result[T, HawdbError]) -> Result[T, HawdbError]
+pub fn Database::write_slow_query_log_jsonl(Self, String) -> Result[Unit, HawdbError]
 
 #derive(Eq, @debug.Debug)
 pub(all) enum DeploymentProfile {
@@ -114,6 +158,31 @@ pub(all) struct DiskCapacityPolicy {
   max_bytes : UInt64?
 }
 pub fn DiskCapacityPolicy::new(Int32, Int32, Int32, max_bytes? : UInt64?) -> Result[Self, HawdbError]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DiskCapacitySnapshot {
+  state : DiskCapacityState
+  observation_known : Bool
+  available_bytes : UInt64?
+  total_bytes : UInt64?
+  thresholds : DiskCapacityThresholds
+}
+pub fn DiskCapacitySnapshot::admits_mutation(Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DiskCapacityState {
+  Unknown
+  Healthy
+  Low
+  Stopped
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DiskCapacityThresholds {
+  stop_bytes : UInt64
+  warning_bytes : UInt64
+  recovery_bytes : UInt64
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) enum DurabilityPolicy {

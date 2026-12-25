@@ -240,7 +240,7 @@ fn disk_capacity_policy_to_json(policy : DiskCapacityPolicy) -> Json {
 
 ///|
 fn encode_open_options_json(options : OpenOptions) -> Bytes {
-  let fields : Map[String, Json] = Map::new()
+  let fields : Map[String, Json] = Map([])
   match options.deployment_profile {
     DeploymentProfile::SharedHost =>
       fields["deployment_profile"] = Json::string("shared_host")
