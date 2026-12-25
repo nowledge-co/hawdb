@@ -202,3 +202,47 @@ fn a_long_unpunctuated_cjk_word_holds_only_its_distinct_terms() {
     );
     assert_eq!(retained, spans.len());
 }
+
+#[test]
+fn shared_language_overlapping_cjk_spans_keep_both_endpoints() {
+    let analyzer =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::English);
+    let text = "\u{6570}\u{636e}\u{5e93}";
+    let doc = document("", text);
+    let terms = crate::tokenize(&format!("{} {text}", &text[..3]), &analyzer);
+    let expected = [(0, 3), (0, 6), (3, 9)].map(|(start, end)| crate::SearchMatchedSpan {
+        field: "content".into(),
+        start_byte: start,
+        end_byte: end,
+        text: text[start..end].into(),
+        term: text[start..end].into(),
+    });
+    for limit in 0..=expected.len() {
+        let (matched, spans) =
+            crate::query_matches_bounded(&terms, &doc, &analyzer, limit, u64::MAX, 0).unwrap();
+        assert_eq!(matched, terms.iter().cloned().collect::<Vec<_>>());
+        assert_eq!(spans, expected[..limit]);
+    }
+}
+
+#[test]
+fn shared_language_german_spans_preserve_original_utf8() {
+    let analyzer =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    let text = "Rechnungen Cafe\u{301}";
+    let doc = document(text, "");
+    let terms = crate::tokenize("Rechnung cafe", &analyzer);
+    let (_, spans) = crate::query_matches_bounded(&terms, &doc, &analyzer, 8, u64::MAX, 0).unwrap();
+    assert_eq!(
+        spans,
+        [(0, 10, "rechnung"), (11, text.len(), "cafe")].map(|(start, end, term)| {
+            crate::SearchMatchedSpan {
+                field: "title".into(),
+                start_byte: start,
+                end_byte: end,
+                text: text[start..end].into(),
+                term: term.into(),
+            }
+        })
+    );
+}

@@ -116,7 +116,7 @@ pub(crate) fn visit_admitted_token_list(
                 consume(text)?;
                 Ok(text.len() as u64)
             },
-            |_, term| emit(term, TokenOccurrence::Repeated),
+            |_, _, term| emit(term, TokenOccurrence::Repeated),
         )?;
         return Ok(());
     }
@@ -197,7 +197,8 @@ pub(super) fn collect_token_list(text: &str, analyzer: &SearchAnalyzerLexicon) -
 }
 
 /// Visits a field's analyzed tokens with the raw word that produced each
-/// one, in one pass. A word is a maximal run of alphanumeric or `_`
+/// one, in one pass. Shared language analyzers can emit overlapping raw
+/// spans. For legacy analyzers a word is a maximal run of alphanumeric or `_`
 /// characters. Its identifier tokens (`phrase == false`) are exactly
 /// [`identifier_tokens`] of the word before deduplication; phrase tokens
 /// (`phrase == true`) join it with the previous word's last part. Every token
@@ -328,7 +329,7 @@ fn visit_language_chunks(
     language: crate::SearchLanguage,
     control: Control<'_>,
     source: impl FnOnce(&mut dyn FnMut(&str) -> Result<()>) -> Result<u64>,
-    mut emit: impl FnMut(std::ops::Range<usize>, Term) -> Result<()>,
+    mut emit: impl FnMut(usize, std::ops::Range<usize>, Term) -> Result<()>,
 ) -> Result<u64> {
     use hawdb_core::text_analysis::{TokenScanner, MAX_TOKEN_BYTES};
     let _scratch = control
@@ -339,7 +340,11 @@ fn visit_language_chunks(
         })
         .transpose()?;
     let mut scanner = TokenScanner::new(Some(language), true, control.query);
+    // Zero is the collector's unseen marker. Overlapping CJK tokens share
+    // offsets, but only aliases from one scanner event share an identifier.
+    let mut identifier = 0;
     let mut token = |span: std::ops::Range<usize>, word: &str| -> Result<()> {
+        identifier += 1;
         let mut aliases = analyzer.semantic_alias_slices(word).peekable();
         if aliases.peek().is_none() {
             if !analyzer.is_stopword(word)
@@ -347,7 +352,7 @@ fn visit_language_chunks(
                     .skip_term_bytes_above
                     .is_none_or(|n| word.len() as u64 <= n.get())
             {
-                emit(span, control.copy(word)?)?;
+                emit(identifier, span, control.copy(word)?)?;
             }
             return Ok(());
         }
@@ -360,7 +365,7 @@ fn visit_language_chunks(
                     .is_some_and(|n| term.len() as u64 > n.get())
                 && let Some(term) = seen.insert(Text::Borrowed(term), control)?
             {
-                emit(span.clone(), term)?;
+                emit(identifier, span.clone(), term)?;
             }
         }
         Ok(())
@@ -391,11 +396,11 @@ fn visit_word_token_events<'a>(
                 consume(text)?;
                 Ok(text.len() as u64)
             },
-            |span, term| {
+            |identifier, span, term| {
                 emit(
-                    &text[span.clone()],
+                    &text[span],
                     Text::Owned(term),
-                    TokenScope::Identifier(span.start + 1),
+                    TokenScope::Identifier(identifier),
                 )
             },
         )?;

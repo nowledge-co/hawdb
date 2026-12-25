@@ -879,3 +879,35 @@ fn shared_language_terms_german_final_accent_preserves_recall() {
         );
     }
 }
+
+#[test]
+fn shared_language_cjk_alias_dedup_is_local_to_each_emission() {
+    let first = "\u{6570}";
+    let pair = "\u{6570}\u{636e}";
+    let analyzer = SearchAnalyzerLexicon::empty()
+        .with_analyzer_language(crate::SearchLanguage::English)
+        .with_alias_rule([first], [pair, pair, first]);
+    let expected = [first, pair, pair, "\u{636e}"];
+    let mut admitted = Vec::new();
+    visit_admitted_token_list(pair, &analyzer, Control::default(), |term, _| {
+        admitted.push(term.into_untracked()?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(admitted, expected);
+    let mut streamed = Vec::new();
+    reader::visit_reader(
+        &mut pair.as_bytes(),
+        &analyzer,
+        Control::default(),
+        pair.len() as u64,
+        pair.len(),
+        |term, _| {
+            streamed.push(term.into_untracked()?);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(streamed, expected);
+    assert_eq!(collect_token_list(pair, &analyzer), expected);
+}

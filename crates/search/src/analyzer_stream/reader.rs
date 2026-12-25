@@ -56,7 +56,7 @@ pub(crate) fn visit_reader(
             language,
             control,
             |consume| utf8::visit(reader, control, max_source_bytes, consume),
-            |_, term| emit(term, TokenOccurrence::Repeated),
+            |_, _, term| emit(term, TokenOccurrence::Repeated),
         );
     }
     let mut raw = IdentifierBuffer {
