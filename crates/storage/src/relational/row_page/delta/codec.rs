@@ -24,8 +24,11 @@ use hawdb_integrity::{IntegrityDigest, IntegrityHasher, Sha256Digest, SHA256_BYT
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+const MANIFEST_MAGIC_PREFIX: &[u8; 6] = b"SKRDMF";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKRDMF01";
+const RUN_MAGIC_PREFIX: &[u8; 6] = b"SKRDLT";
 const RUN_MAGIC: &[u8; 8] = b"SKRDLT01";
+const MAGIC_VERSION: u16 = 1;
 const FORMAT_VERSION: u16 = 2;
 pub(super) const MANIFEST_HEADER_BYTES: usize = 304;
 const MANIFEST_INTEGRITY_OFFSET: usize = 268;
@@ -373,6 +376,17 @@ fn decode_manifest(
     work: &crate::background::CheckpointWorkContext,
     memory: &mut crate::background::CheckpointAllocationOwner,
 ) -> Result<RelationalRowDeltaManifest, RelationalRowDeltaError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(MANIFEST_MAGIC_PREFIX, 2, encoded, MAGIC_VERSION)
+    {
+        return Err(RelationalRowDeltaError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_DELTA_FORMAT,
+                found,
+                MAGIC_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
         return Err(RelationalRowDeltaError::Corrupt(
             "invalid row delta manifest header".to_string(),
@@ -380,6 +394,15 @@ fn decode_manifest(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(RelationalRowDeltaError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_DELTA_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION || flags != 0 {
         return Err(RelationalRowDeltaError::Corrupt(format!(
             "unsupported row delta manifest version {version} or flags {flags}"
@@ -1251,6 +1274,17 @@ pub(super) fn decode_run_header(
     schema_set_digest: Sha256Digest,
     descriptor: &RowDeltaRunDescriptor,
 ) -> Result<DecodedRunHeader, RelationalRowDeltaError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(RUN_MAGIC_PREFIX, 2, encoded, MAGIC_VERSION)
+    {
+        return Err(RelationalRowDeltaError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_DELTA_FORMAT,
+                found,
+                MAGIC_VERSION,
+            ),
+        ));
+    }
     if &encoded[..8] != RUN_MAGIC {
         return Err(RelationalRowDeltaError::Corrupt(
             "invalid row delta run header".to_string(),
@@ -1258,6 +1292,15 @@ pub(super) fn decode_run_header(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(RelationalRowDeltaError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_DELTA_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION
         || flags != 0
         || read_u64(&encoded[12..20]) != base.generation
@@ -1400,4 +1443,57 @@ fn read_u32(encoded: &[u8]) -> u32 {
 
 fn read_u64(encoded: &[u8]) -> u64 {
     u64::from_le_bytes(encoded.try_into().expect("u64 slice has a fixed length"))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_delta_run_magic_returns_typed_unsupported_format() {
+        let mut header = [0u8; RUN_HEADER_BYTES];
+        header[..8].copy_from_slice(b"SKRDLT02");
+        let base = RelationalRowDeltaBaseBinding {
+            generation: 1,
+            source_commit_epoch: 1,
+            root_set_digest: Sha256Digest::from_bytes([0; 32]),
+        };
+        let descriptor = RowDeltaRunDescriptor {
+            ordinal: 0,
+            start_epoch: 0,
+            end_epoch: 0,
+            entry_count: 0,
+            encoded_len: 0,
+            descriptor_bytes: 0,
+            payload_bytes: 0,
+            digest: hawdb_integrity::integrity_digest(b""),
+            lower_bound: RowDeltaBound {
+                table_ordinal: 0,
+                encoded_primary_key: Vec::new(),
+            },
+            upper_bound: RowDeltaBound {
+                table_ordinal: 0,
+                encoded_primary_key: Vec::new(),
+            },
+        };
+        let error = decode_run_header(
+            &header,
+            base,
+            1,
+            Sha256Digest::from_bytes([0; 32]),
+            &descriptor,
+        )
+        .err()
+        .expect("SKRDLT02 must refuse");
+        assert!(matches!(
+            error,
+            RelationalRowDeltaError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_DELTA_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
 }

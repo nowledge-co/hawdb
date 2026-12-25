@@ -28,7 +28,9 @@ pub(crate) use checkpoint::{
     encode_overflow_envelope_with_work_context, CheckpointRelationalOverflow,
 };
 
+const OVERFLOW_MAGIC_PREFIX: &[u8; 6] = b"SKOVFL";
 const OVERFLOW_MAGIC: &[u8; 8] = b"SKOVFL01";
+const OVERFLOW_VERSION: u16 = 1;
 const OVERFLOW_CODEC_RAW: u8 = 0;
 const OVERFLOW_CODEC_ZSTD: u8 = 1;
 pub(super) const OVERFLOW_HEADER_BYTES: usize = 32;
@@ -240,6 +242,17 @@ fn decode_header(
 }
 
 fn validate_header_prefix(encoded: &[u8]) -> Result<(), RelationalError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(OVERFLOW_MAGIC_PREFIX, 2, encoded, OVERFLOW_VERSION)
+    {
+        return Err(RelationalError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                found,
+                OVERFLOW_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < OVERFLOW_HEADER_BYTES || &encoded[..8] != OVERFLOW_MAGIC {
         return Err(RelationalError::Corruption(
             "invalid overflow envelope header".to_string(),
@@ -720,5 +733,21 @@ mod tests {
         assert!(compression_is_worthwhile(4096, 3072));
         assert!(!compression_is_worthwhile(4096, 3073));
         assert!(!compression_is_worthwhile(100, 50));
+    }
+
+    #[test]
+    fn newer_overflow_envelope_magic_returns_typed_unsupported_format() {
+        let error = validate_header_prefix(b"SKOVFL02")
+            .expect_err("newer overflow envelope magic must refuse");
+        assert_eq!(
+            error,
+            RelationalError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
     }
 }

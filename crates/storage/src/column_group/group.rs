@@ -1090,6 +1090,20 @@ impl ColumnGroupReader<FileByteSource> {
 impl<S: ColumnGroupByteSource> ColumnGroupReader<S> {
     pub fn open(source: S) -> Result<Self, ColumnGroupError> {
         let len = source.byte_len()?;
+        if len >= HEADER_BYTES {
+            let header = source.read_at(0, HEADER_BYTES)?;
+            if let hawdb_core::VersionedMagic::Newer(found) =
+                hawdb_core::parse_versioned_magic(b"SKNCOLG", 2, &header, 1)
+            {
+                return Err(ColumnGroupError::UnsupportedFormat(
+                    hawdb_core::StorageFormatError::unsupported_version(
+                        hawdb_core::COLUMN_GROUP_FORMAT,
+                        found,
+                        1,
+                    ),
+                ));
+            }
+        }
         let minimum = HEADER_BYTES + FOOTER_BYTES as u64;
         if len < minimum {
             return Err(corrupt(format!(
@@ -2601,5 +2615,28 @@ mod tests {
 
             fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn newer_column_group_magic_returns_typed_unsupported_format() {
+        let dir = std::env::temp_dir().join(format!("hawdb-colg-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("group.bin");
+        fs::write(&path, b"SKNCOLG02").unwrap();
+        let file = File::open(&path).unwrap();
+        let error = ColumnGroupReader::open(FileByteSource { file })
+            .expect_err("newer column group must refuse");
+        assert!(matches!(
+            error,
+            ColumnGroupError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::COLUMN_GROUP_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

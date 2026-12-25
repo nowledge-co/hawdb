@@ -733,6 +733,17 @@ impl<'a> Segment<'a> {
     ) -> Result<Self> {
         let segment_id = segment.segment_id;
         let truncated = || invalid(segment_id, "are truncated");
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDPOST", 2, bytes, 3)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::SEARCH_POSTINGS_FORMAT,
+                    found,
+                    3,
+                ),
+            ));
+        }
         let (semantic_fields, compact) = match bytes.get(..8) {
             Some(header) if header == COMPACT_MAGIC.as_slice() => (true, true),
             Some(header) if header == MAGIC.as_slice() => (true, false),
@@ -1267,5 +1278,50 @@ impl std::ops::Deref for PostingsBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.values
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_postings_magic_returns_typed_unsupported_format() {
+        let segment = SearchSegmentDescriptorEntry {
+            segment_id: 1,
+            first_document_id: String::new(),
+            last_document_id: String::new(),
+            document_count: 1,
+            payload_range: None,
+            metadata: BTreeMap::new(),
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
+        };
+        let range = SearchOutOfCoreRange {
+            offset: 0,
+            length: 0,
+            checksum: 0,
+            entry_count: 0,
+        };
+        let layout = SearchOutOfCoreSegmentLayout {
+            segment_id: 1,
+            vector_ordinal_base: 0,
+            metadata: range,
+            vectors: range,
+            postings: None,
+        };
+        let error = Segment::parse(b"HDPOST04", &segment, &layout)
+            .err()
+            .expect("HDPOST04 must refuse");
+        assert_eq!(
+            error,
+            HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::SEARCH_POSTINGS_FORMAT,
+                    found: 4,
+                    supported: 3,
+                }
+            )
+        );
     }
 }

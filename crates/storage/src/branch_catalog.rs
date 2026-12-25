@@ -40,6 +40,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
+const MAGIC_PREFIX: &[u8; 6] = b"HBCATV";
+const MAGIC_SUFFIX: &[u8; 1] = b"\0";
 const MAGIC: &[u8; 8] = b"HBCATV2\0";
 const VERSION: u16 = 2;
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -594,6 +596,23 @@ impl Catalog {
     }
 
     pub fn decode(encoded: &[u8]) -> Result<Self, CatalogError> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic_with_suffix(
+                MAGIC_PREFIX,
+                1,
+                MAGIC_SUFFIX,
+                encoded,
+                VERSION,
+            )
+        {
+            return Err(CatalogError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::BRANCH_CATALOG_FORMAT,
+                    found,
+                    VERSION,
+                ),
+            ));
+        }
         if encoded.len() > MAX_CATALOG_BYTES {
             return Err(CatalogError::Limit("catalog bytes"));
         }
@@ -614,7 +633,17 @@ impl Catalog {
         if reader.take(MAGIC.len())? != MAGIC {
             return Err(CatalogError::Version);
         }
-        if reader.u16()? != VERSION {
+        let version = reader.u16()?;
+        if version > VERSION {
+            return Err(CatalogError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::BRANCH_CATALOG_FORMAT,
+                    version,
+                    VERSION,
+                ),
+            ));
+        }
+        if version != VERSION {
             return Err(CatalogError::Version);
         }
         let project_id = BranchId::new(Uuid::from_bytes(reader.array()?))?;
@@ -653,7 +682,12 @@ pub(crate) fn read_catalog_file(file: File) -> io::Result<Catalog> {
     let mut encoded = Vec::with_capacity(length as usize);
     file.take((MAX_CATALOG_BYTES + 1) as u64)
         .read_to_end(&mut encoded)?;
-    Catalog::decode(&encoded).map_err(|error| invalid_data(error.to_string()))
+    Catalog::decode(&encoded).map_err(|error| match error {
+        CatalogError::UnsupportedFormat(format_error) => {
+            io::Error::new(io::ErrorKind::InvalidData, format_error)
+        }
+        other => invalid_data(other.to_string()),
+    })
 }
 
 /// Publish a catalog with candidate-file sync followed by atomic replacement.
@@ -2205,6 +2239,7 @@ pub enum CatalogError {
     ReservedName,
     TrailingBytes,
     Truncated,
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Version,
 }
 
@@ -2222,12 +2257,20 @@ impl Display for CatalogError {
             Self::ReservedName => formatter.write_str("branch catalog name is reserved"),
             Self::TrailingBytes => formatter.write_str("branch catalog has trailing bytes"),
             Self::Truncated => formatter.write_str("branch catalog is truncated"),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Version => formatter.write_str("unsupported branch catalog version"),
         }
     }
 }
 
-impl std::error::Error for CatalogError {}
+impl std::error::Error for CatalogError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3465,5 +3508,36 @@ mod tests {
                 "deleted branch cannot have a pending create outcome"
             ))
         );
+    }
+
+    #[test]
+    fn newer_branch_catalog_magic_returns_typed_unsupported_format() {
+        let error = Catalog::decode(b"HBCATV3\0").expect_err("v3 catalog must refuse");
+        assert_eq!(
+            error,
+            CatalogError::UnsupportedFormat(hawdb_core::StorageFormatError::UnsupportedVersion {
+                format: hawdb_core::BRANCH_CATALOG_FORMAT,
+                found: 3,
+                supported: 2,
+            })
+        );
+        assert_eq!(Catalog::decode(b"HBCATV0\0"), Err(CatalogError::Truncated));
+        let dir = std::env::temp_dir().join(format!("hawdb-newer-catalog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.hawdb");
+        fs::write(&path, b"HBCATV3\0").unwrap();
+        let mapped = hawdb_core::HawDBError::from_storage_error(read_catalog(&path).unwrap_err());
+        assert_eq!(
+            mapped,
+            hawdb_core::HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::BRANCH_CATALOG_FORMAT,
+                    found: 3,
+                    supported: 2,
+                }
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

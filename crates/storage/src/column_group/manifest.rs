@@ -1117,6 +1117,22 @@ fn decode_envelope<'a>(
     bytes: &'a [u8],
     what: &str,
 ) -> Result<&'a [u8], ColumnGroupError> {
+    let check = if magic == MANIFEST_MAGIC {
+        hawdb_core::parse_versioned_magic(b"SKNCOLM", 2, bytes, 1)
+    } else if magic == TABLE_DIRECTORY_MAGIC {
+        hawdb_core::parse_versioned_magic(b"SKNCOLDIR", 1, bytes, 1)
+    } else {
+        hawdb_core::VersionedMagic::Malformed
+    };
+    if let hawdb_core::VersionedMagic::Newer(found) = check {
+        return Err(ColumnGroupError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::COLUMN_GROUP_FORMAT,
+                found,
+                1,
+            ),
+        ));
+    }
     let footer_len = FOOTER_FIXED_BYTES + magic.len();
     let minimum = magic.len() + footer_len;
     if bytes.len() < minimum || &bytes[..magic.len()] != magic {
@@ -1833,5 +1849,26 @@ mod tests {
             "hawdb-column-manifest-{name}-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn newer_column_group_manifest_magics_return_typed_unsupported_format() {
+        for (magic, bytes) in [
+            (MANIFEST_MAGIC.as_slice(), b"SKNCOLM02".as_slice()),
+            (TABLE_DIRECTORY_MAGIC.as_slice(), b"SKNCOLDIR2".as_slice()),
+        ] {
+            let error = decode_envelope(magic, bytes, "test")
+                .expect_err("newer column-group magic must refuse");
+            assert!(matches!(
+                error,
+                ColumnGroupError::UnsupportedFormat(
+                    hawdb_core::StorageFormatError::UnsupportedVersion {
+                        format: hawdb_core::COLUMN_GROUP_FORMAT,
+                        found: 2,
+                        supported: 1,
+                    }
+                )
+            ));
+        }
     }
 }

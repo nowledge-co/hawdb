@@ -2752,15 +2752,23 @@ fn descriptor_query_bounds(
 }
 
 fn parse_prefixed_u16_magic(actual: &[u8], prefix: &[u8]) -> Option<u16> {
-    if actual.len() != prefix.len() + 2 || &actual[..prefix.len()] != prefix {
+    if actual.len() != prefix.len() + 2 {
         return None;
     }
-    let tens = actual[prefix.len()];
-    let ones = actual[prefix.len() + 1];
-    if tens.is_ascii_digit() && ones.is_ascii_digit() {
-        Some(u16::from(tens - b'0') * 10 + u16::from(ones - b'0'))
-    } else {
-        None
+    match hawdb_core::parse_versioned_magic(prefix, 2, actual, u16::MAX) {
+        hawdb_core::VersionedMagic::Known(version) | hawdb_core::VersionedMagic::Newer(version) => {
+            Some(version)
+        }
+        hawdb_core::VersionedMagic::Malformed => {
+            if &actual[..prefix.len()] == prefix
+                && actual[prefix.len()] == b'0'
+                && actual[prefix.len() + 1] == b'0'
+            {
+                Some(0)
+            } else {
+                None
+            }
+        }
     }
 }
 

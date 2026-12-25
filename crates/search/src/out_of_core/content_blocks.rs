@@ -42,6 +42,7 @@ mod frames;
 pub(super) mod records;
 
 pub(super) const MAGIC: &[u8; 8] = b"HDCBLK01";
+const MAGIC_VERSION: u16 = 1;
 /// Layout 2 stores binary records ([`records`]). Layout 1 held text `doc`
 /// lines and was never released; it is refused.
 pub(super) const LAYOUT_VERSION: u16 = 2;
@@ -140,6 +141,17 @@ impl Header {
     /// The declared index length, read only to bound the next read. Nothing
     /// in the header is trusted before the segment digest matches.
     fn declared_index_len(bytes: &[u8]) -> Result<u64> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDCBLK", 2, bytes, MAGIC_VERSION)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::unsupported_version(
+                    SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    found,
+                    MAGIC_VERSION,
+                ),
+            ));
+        }
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid("header is missing"));
         }
@@ -156,6 +168,17 @@ impl Header {
                 tag,
             })
         };
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDCBLK", 2, bytes, MAGIC_VERSION)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::unsupported_version(
+                    SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    found,
+                    MAGIC_VERSION,
+                ),
+            ));
+        }
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid("header is missing"));
         }
@@ -1166,3 +1189,23 @@ impl SearchOutOfCoreReader {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_content_block_magic_returns_typed_unsupported_format() {
+        let expected =
+            HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+                format: SEARCH_PROJECTION_MANIFEST_FORMAT,
+                found: 2,
+                supported: 1,
+            });
+        assert_eq!(
+            Header::declared_index_len(b"HDCBLK02"),
+            Err(expected.clone())
+        );
+        assert_eq!(Header::decode(b"HDCBLK02"), Err(expected));
+    }
+}

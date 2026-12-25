@@ -22,6 +22,7 @@ use hawdb_integrity::{integrity_digest, Sha256Digest, SHA256_BYTES};
 use std::io::Read;
 use std::path::Path;
 
+const MANIFEST_MAGIC_PREFIX: &[u8; 6] = b"SKOVRM";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKOVRM01";
 const MANIFEST_VERSION: u16 = 1;
 pub(super) const MANIFEST_HEADER_BYTES: usize = 208;
@@ -204,6 +205,17 @@ fn decode_manifest(
     encoded: &[u8],
     config: RelationalOverflowPublicationConfig,
 ) -> Result<RelationalOverflowRootManifest, RelationalOverflowPublicationError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(MANIFEST_MAGIC_PREFIX, 2, encoded, MANIFEST_VERSION)
+    {
+        return Err(RelationalOverflowPublicationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                found,
+                MANIFEST_VERSION,
+            ),
+        ));
+    }
     if encoded.len() != MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
         return Err(RelationalOverflowPublicationError::Corrupt(
             "invalid overflow manifest header".to_string(),
@@ -211,6 +223,15 @@ fn decode_manifest(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > MANIFEST_VERSION {
+        return Err(RelationalOverflowPublicationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                version,
+                MANIFEST_VERSION,
+            ),
+        ));
+    }
     if version != MANIFEST_VERSION || flags != 0 {
         return Err(RelationalOverflowPublicationError::Corrupt(format!(
             "unsupported overflow manifest version {version} or flags {flags}"
@@ -343,4 +364,25 @@ fn read_u32(encoded: &[u8]) -> u32 {
 
 fn read_u64(encoded: &[u8]) -> u64 {
     u64::from_le_bytes(encoded.try_into().expect("u64 slice has fixed length"))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_overflow_manifest_magic_returns_typed_unsupported_format() {
+        let error = decode_manifest(b"SKOVRM02", RelationalOverflowPublicationConfig::default())
+            .expect_err("newer overflow manifest magic must refuse");
+        assert!(matches!(
+            error,
+            RelationalOverflowPublicationError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
 }

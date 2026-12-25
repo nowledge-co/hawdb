@@ -443,6 +443,7 @@ fn validated_descriptor_set(
 #[derive(Debug)]
 pub enum CheckpointBlockManifestError {
     UnsupportedVersion { found: u16, supported: u16 },
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(&'static str),
     TooManyDescriptors { count: usize, max: usize },
     TooManySpillNamespaces { count: usize, max: usize },
@@ -458,6 +459,7 @@ impl Display for CheckpointBlockManifestError {
                 formatter,
                 "checkpoint block manifest format version {found} is unsupported; supported version is {supported}"
             ),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::TooManyDescriptors { count, max } => write!(
                 formatter,
@@ -477,7 +479,16 @@ impl Display for CheckpointBlockManifestError {
     }
 }
 
-impl std::error::Error for CheckpointBlockManifestError {}
+impl std::error::Error for CheckpointBlockManifestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            Self::Table(error) => Some(error),
+            Self::Descriptor(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<CheckpointBlockTableError> for CheckpointBlockManifestError {
     fn from(error: CheckpointBlockTableError) -> Self {
@@ -578,6 +589,17 @@ pub fn encode(manifest: &CheckpointBlockManifest) -> Result<Vec<u8>, CheckpointB
 }
 
 pub fn decode(encoded: &[u8]) -> Result<CheckpointBlockManifest, CheckpointBlockManifestError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(b"SKNBMF", 2, encoded, 1)
+    {
+        return Err(CheckpointBlockManifestError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::CHECKPOINT_BLOCK_MANIFEST_FORMAT,
+                found,
+                1,
+            ),
+        ));
+    }
     if encoded.len() < BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES {
         return Err(CheckpointBlockManifestError::Corrupt(
             "checkpoint block manifest is shorter than its header and digest",
@@ -765,3 +787,23 @@ pub fn decode(encoded: &[u8]) -> Result<CheckpointBlockManifest, CheckpointBlock
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_checkpoint_block_manifest_magic_returns_typed_unsupported_format() {
+        let error = decode(b"SKNBMF02").expect_err("SKNBMF02 must refuse");
+        assert!(matches!(
+            error,
+            CheckpointBlockManifestError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CHECKPOINT_BLOCK_MANIFEST_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+}

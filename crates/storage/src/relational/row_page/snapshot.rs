@@ -1858,6 +1858,9 @@ fn map_row_error(error: RelationalRowPageError) -> RelationalRowPageSnapshotRead
         RelationalRowPageError::Stopped(reason) => {
             RelationalRowPageSnapshotReadError::Stopped(reason)
         }
+        RelationalRowPageError::UnsupportedFormat(error) => {
+            RelationalRowPageSnapshotReadError::UnsupportedFormat(error)
+        }
         RelationalRowPageError::Corrupt(message) => {
             RelationalRowPageSnapshotReadError::Corrupt(message)
         }

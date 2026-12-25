@@ -177,6 +177,17 @@ impl ShadowKeyDictionary {
         let corrupt = |message: &str| {
             HawDBError::Storage(format!("columnar shadow key dictionary {message}"))
         };
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKNSHKEY", 1, bytes, 1)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::COLUMN_GROUP_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
         if bytes.len() as u64 > MAX_SHADOW_KEY_DICTIONARY_BYTES {
             return Err(corrupt("exceeds its size limit"));
         }
@@ -484,3 +495,25 @@ pub fn shadow_table_layout(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_shadow_key_dictionary_magic_returns_typed_unsupported_format() {
+        let mut budget = ShadowMetadataBudget::new(1024, 0).unwrap();
+        let error = ShadowKeyDictionary::decode(b"SKNSHKEY2", &mut budget)
+            .expect_err("newer shadow key dictionary must refuse");
+        assert_eq!(
+            error,
+            HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::COLUMN_GROUP_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
+    }
+}

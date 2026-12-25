@@ -205,12 +205,32 @@ pub(super) fn manifest_decode(
     work: &CheckpointWorkContext,
 ) -> Result<CheckpointAppendManifest, AppendTableError> {
     work.checkpoint().map_err(work_error)?;
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(MANIFEST_MAGIC_PREFIX, 1, encoded, MANIFEST_MAGIC_VERSION)
+    {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                found,
+                MANIFEST_MAGIC_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
         return Err(AppendTableError::Corruption(
             "append manifest header is invalid".to_string(),
         ));
     }
     let version = read_u16(encoded, 8);
+    if version > MANIFEST_VERSION {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                version,
+                MANIFEST_VERSION,
+            ),
+        ));
+    }
     if version != MANIFEST_VERSION || read_u16(encoded, 10) != 0 || read_u32(encoded, 124) != 0 {
         return Err(AppendTableError::Corruption(format!(
             "unsupported append manifest version {version} or non-zero reserved fields"
@@ -437,4 +457,29 @@ fn read_artifact(
     }
     work.checkpoint().map_err(work_error)?;
     Ok(encoded)
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_manifest_decode_refuses_newer_magic_as_unsupported_format() {
+        let error = manifest_decode(
+            b"SKAPMAN2",
+            AppendPublicationConfig::default(),
+            &CheckpointWorkContext::default(),
+        )
+        .expect_err("SKAPMAN2 must refuse");
+        assert!(matches!(
+            error,
+            AppendTableError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
 }

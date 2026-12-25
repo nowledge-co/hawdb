@@ -28,6 +28,7 @@ pub(crate) use view::{encode_verified_view, GraphDescriptorPageView};
 mod checkpoint;
 pub(crate) use checkpoint::CheckpointDescriptorPage;
 
+const PAGE_MAGIC_PREFIX: &[u8; 6] = b"SKGDPG";
 const PAGE_MAGIC: &[u8; 8] = b"SKGDPG01";
 const PAGE_VERSION: u16 = 1;
 pub(crate) const GRAPH_DESCRIPTOR_PAGE_HEADER_BYTES: usize = 84;
@@ -171,6 +172,7 @@ pub struct ImmutableGraphDescriptorPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphDescriptorPageError {
     Admission(String),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
 }
 
@@ -183,12 +185,20 @@ impl Display for GraphDescriptorPageError {
                     "graph descriptor page admission failed: {message}"
                 )
             }
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Corrupt(message) => write!(formatter, "corrupt graph descriptor page: {message}"),
         }
     }
 }
 
-impl std::error::Error for GraphDescriptorPageError {}
+impl std::error::Error for GraphDescriptorPageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            Self::Admission(_) | Self::Corrupt(_) => None,
+        }
+    }
+}
 
 impl ImmutableGraphDescriptorPage {
     pub fn encode(
@@ -287,6 +297,17 @@ impl ImmutableGraphDescriptorPage {
         encoded: &[u8],
         limits: GraphDescriptorPageLimits,
     ) -> Result<Self, GraphDescriptorPageError> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(PAGE_MAGIC_PREFIX, 2, encoded, PAGE_VERSION)
+        {
+            return Err(GraphDescriptorPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    found,
+                    PAGE_VERSION,
+                ),
+            ));
+        }
         if encoded.len() > limits.max_page_bytes.get() {
             return Err(GraphDescriptorPageError::Admission(format!(
                 "encoded page contains {} bytes, exceeding limit {}",
@@ -300,6 +321,15 @@ impl ImmutableGraphDescriptorPage {
             ));
         }
         let version = read_u16(&encoded[8..10]);
+        if version > PAGE_VERSION {
+            return Err(GraphDescriptorPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    version,
+                    PAGE_VERSION,
+                ),
+            ));
+        }
         if version != PAGE_VERSION {
             return Err(GraphDescriptorPageError::Corrupt(format!(
                 "unsupported page version {version}"
@@ -1174,6 +1204,23 @@ mod tests {
         assert_eq!(
             ImmutableGraphDescriptorPage::decode(&encoded, limits).unwrap(),
             page
+        );
+    }
+
+    #[test]
+    fn newer_graph_descriptor_page_magic_returns_typed_unsupported_format() {
+        let error =
+            ImmutableGraphDescriptorPage::decode(b"SKGDPG02", GraphDescriptorPageLimits::default())
+                .expect_err("newer descriptor page magic must refuse");
+        assert_eq!(
+            error,
+            GraphDescriptorPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
         );
     }
 }
