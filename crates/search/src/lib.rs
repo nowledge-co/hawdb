@@ -8594,7 +8594,7 @@ fn query_matches_bounded_with_control(
                     requested: required,
                     used: used_bytes.saturating_add(previous_bytes),
                     budget: max_bytes,
-                    budget_option: "SearchOutOfCoreConfig.max_matched_span_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMatchedSpanBytes,
                     message: format!(
                         "search matched-span hydration requires {span_bytes} bytes, exceeding {remaining_bytes}"
                     ),
@@ -8688,7 +8688,7 @@ impl MatchedSpanCollector<'_> {
                     requested: required,
                     used: self.used_bytes.saturating_add(previous_bytes),
                     budget: self.max_bytes,
-                    budget_option: "SearchOutOfCoreConfig.max_matched_span_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMatchedSpanBytes,
                     message: format!(
                         "search matched-span hydration requires {} bytes, exceeding {remaining_bytes}",
                         self.span_bytes

@@ -384,7 +384,7 @@ pub(crate) fn elastic_memory_error_to_hawdb_error(
             requested: 0,
             used: 0,
             budget: domain.options.hard_bytes.get(),
-            budget_option: "ElasticV2Config.hard_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::ElasticV2ConfigHardBytes,
             message: format!("elastic query memory admission failed: {error}"),
             retryable: false,
         }),
@@ -398,7 +398,7 @@ pub(crate) fn elastic_memory_error_to_hawdb_error(
                 requested: 0,
                 used: snapshot.granted_bytes,
                 budget: snapshot.limit_bytes,
-                budget_option: "ElasticV2Config.pool_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::ElasticV2ConfigPoolBytes,
                 message: format!("elastic query memory admission failed: {error}"),
                 retryable: true,
             })

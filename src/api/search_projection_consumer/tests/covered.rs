@@ -385,7 +385,7 @@ fn registered_stationary_covered_resident_refusal_preserves_ledger_and_directori
                 Err(ProjectionConsumerCatchUpError::Consumer(SearchProjectionConsumerError::Database(
                     HawDBError::ResourceBudgetExceeded(error)
                 ))) if error.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
-                    && error.budget_option == "RegisteredConsumerLimits.resident_bytes"
+                    && error.budget_option == hawdb_core::ResourceBudgetOption::RegisteredConsumerLimitsResidentBytes
                     && error.budget == 1
             ),
             "attempt {attempt}"

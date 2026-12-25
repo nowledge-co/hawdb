@@ -537,7 +537,7 @@ fn required_rerank_preserves_checksum_budget_and_cancellation_guards() {
                     && cause.requested > cause.budget
                     // The 1-byte per-query admission binds, not the reader cap (#1767).
                     && cause.budget_option
-                        == "VectorSearchExecutionOptions.max_working_bytes"),
+                        == hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes),
             "{error:?}"
         );
 

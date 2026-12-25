@@ -183,7 +183,7 @@ fn charge(reader: &SearchOutOfCoreReader, used: &mut u64, bytes: u64) -> Result<
             requested: bytes,
             used: *used,
             budget: limit,
-            budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
             message: "selected hit sidecars exceed hydration byte budget".into(),
             retryable: false,
         }

@@ -108,7 +108,7 @@ fn blocking_limit_preserves_fixed_error_and_types_elastic_refusal() {
     assert_eq!(error.resource, ResourceBudgetKind::MemoryBytes);
     assert_eq!(
         error.budget_option,
-        "ExecutionMemoryConfig.blocking_operator_bytes"
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes
     );
     assert_eq!((error.requested, error.used, error.budget), (32, 48, 64));
     assert!(!error.retryable);

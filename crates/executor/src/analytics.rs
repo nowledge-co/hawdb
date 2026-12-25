@@ -400,11 +400,11 @@ fn check_algorithm_row_payload(bytes: usize, budget: usize) -> Result<()> {
             resource: ResourceBudgetKind::MemoryBytes,
             scope: ResourceBudgetScope::Operator,
             owner: "GraphAlgorithm output".into(),
-            memory_class: Some(QueryMemoryClass::ResultMaterialization.as_str()),
+            memory_class: Some(hawdb_core::MemoryClass::ResultMaterialization),
             requested: bytes as u64,
             used: 0,
             budget: budget as u64,
-            budget_option: "ExecutionMemoryConfig.batch_payload_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes,
             message: format!(
                 "graph algorithm result row uses {bytes} bytes, exceeding the per-row batch_payload_bytes ceiling {budget}; releasing buffered rows cannot make this row fit"
             ),

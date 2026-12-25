@@ -580,7 +580,7 @@ pub(super) fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBErr
             requested: required as u64,
             used: 0,
             budget: available as u64,
-            budget_option: "SearchOutOfCoreGenerationBuildOptions.rabitq_build_memory_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsRabitqBuildMemoryBytes,
             message: "DiskANN construction exceeds its admitted vector working memory".into(),
             retryable: false,
         }

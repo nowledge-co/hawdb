@@ -952,7 +952,7 @@ pub fn stream_ordered_grouped_aggregate_batches(
     let key_memory = KeyMemory::new(
         &primary_account,
         memory.query_memory_bytes,
-        "ExecutionMemoryConfig.query_memory_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
         "AggregateExec expressions",
         "AggregateExec keys",
     );
@@ -1165,7 +1165,7 @@ pub fn stream_grouped_aggregate_batches(
     let key_memory = KeyMemory::new(
         &primary_account,
         memory.query_memory_bytes,
-        "ExecutionMemoryConfig.query_memory_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
         "AggregateExec expressions",
         "AggregateExec keys",
     );

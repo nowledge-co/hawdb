@@ -166,7 +166,7 @@ fn mutation_payload_limit_rejects_set_return_before_commit() {
         .contains("max_mutation_result_payload_bytes 32"));
     assert!(
         matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
-            if cause.budget_option == "MutationLimits.max_result_payload_bytes"),
+            if cause.budget_option == hawdb_core::ResourceBudgetOption::MutationLimitsMaxResultPayloadBytes),
         "{error:?}"
     );
     assert_eq!(db.statistics().unwrap().computed_at_commit_epoch, epoch);
@@ -196,7 +196,7 @@ fn transaction_mutation_return_error_restores_the_statement_savepoint() {
         .contains("max_mutation_result_payload_bytes 32"));
     assert!(
         matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
-            if cause.budget_option == "MutationLimits.max_result_payload_bytes"),
+            if cause.budget_option == hawdb_core::ResourceBudgetOption::MutationLimitsMaxResultPayloadBytes),
         "{error:?}"
     );
     let staged = tx

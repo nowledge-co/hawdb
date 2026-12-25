@@ -334,7 +334,7 @@ fn seeded_expansion_completes_large_cohorts_under_admitted_memory() {
         assert_eq!(cause.budget, LOW_MEMORY);
         assert_eq!(
             cause.budget_option,
-            "RuntimeTaskContext.memory_reservation.memory_bytes"
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes
         );
         assert_eq!(low.checkpoint(), Ok(()));
 

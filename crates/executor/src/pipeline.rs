@@ -45,11 +45,11 @@ pub(crate) fn batch_row_budget_error(bytes: usize, budget: usize) -> HawDBError 
         resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
         scope: hawdb_core::ResourceBudgetScope::Operator,
         owner: "intermediate row".into(),
-        memory_class: Some(QueryMemoryClass::PipelineBatch.as_str()),
+        memory_class: Some(hawdb_core::MemoryClass::PipelineBatch),
         requested: bytes as u64,
         used: 0,
         budget: budget as u64,
-        budget_option: "ExecutionMemoryConfig.batch_payload_bytes",
+        budget_option: hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes,
         message: format!(
             "intermediate row uses {bytes} bytes, exceeding batch_payload_bytes {budget}"
         ),
@@ -253,7 +253,7 @@ impl<'a> BatchExecutionContext<'a> {
                 QueryMemoryClass::ExternalRead,
                 operator,
                 self.memory.query_memory_bytes,
-                "ExecutionMemoryConfig.query_memory_bytes",
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             )
             .with_retained_state(retained)
     }
@@ -263,7 +263,7 @@ impl<'a> BatchExecutionContext<'a> {
             QueryMemoryClass::BlockingState,
             operator,
             self.memory.blocking_operator_bytes,
-            "ExecutionMemoryConfig.blocking_operator_bytes",
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
         )
     }
 

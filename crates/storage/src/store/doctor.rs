@@ -709,14 +709,20 @@ fn apply_wal_tail_repair_locked(
         ));
     }
     let wal = repair_io(
-        "open WAL for repair",
+        hawdb_core::WalRecoveryOperation::OpenWalForRepair,
         OpenOptions::new().read(true).write(true).open(&wal_path),
     )?;
-    repair_io("truncate WAL", wal.set_len(requested_plan.retained_wal_len))?;
-    super::process_crash_failpoint("after_wal_repair_set_len");
-    repair_io("synchronize repaired WAL", wal.sync_all())?;
     repair_io(
-        "synchronize WAL directory",
+        hawdb_core::WalRecoveryOperation::TruncateWal,
+        wal.set_len(requested_plan.retained_wal_len),
+    )?;
+    super::process_crash_failpoint("after_wal_repair_set_len");
+    repair_io(
+        hawdb_core::WalRecoveryOperation::SynchronizeRepairedWal,
+        wal.sync_all(),
+    )?;
+    repair_io(
+        hawdb_core::WalRecoveryOperation::SynchronizeWalDirectory,
         crate::durability::sync_parent_directory(&wal_path),
     )?;
     super::process_crash_failpoint("after_wal_repair_truncate");
@@ -744,40 +750,55 @@ pub fn prepare_repair(
     let doctor_dir = doctor_directory(path);
     let quarantine_dir = doctor_dir.join(DOCTOR_QUARANTINE_DIRECTORY);
     repair_io(
-        "create evidence directory",
+        hawdb_core::WalRecoveryOperation::CreateEvidenceDirectory,
         fs::create_dir_all(&quarantine_dir),
     )?;
     repair_io(
-        "synchronize doctor directory",
+        hawdb_core::WalRecoveryOperation::SynchronizeDoctorDirectory,
         crate::durability::sync_parent_directory(&doctor_dir),
     )?;
     repair_io(
-        "synchronize quarantine directory",
+        hawdb_core::WalRecoveryOperation::SynchronizeQuarantineDirectory,
         crate::durability::sync_parent_directory(&quarantine_dir),
     )?;
     let quarantine_file = quarantine_file_name(plan);
     let quarantine_path = quarantine_dir.join(&quarantine_file);
     if !quarantine_path.exists() {
         let temporary = quarantine_path.with_extension("tail.tmp");
-        let mut source = repair_io("open WAL suffix", File::open(wal_path))?;
+        let mut source = repair_io(
+            hawdb_core::WalRecoveryOperation::OpenWalSuffix,
+            File::open(wal_path),
+        )?;
         repair_io(
-            "seek WAL suffix",
+            hawdb_core::WalRecoveryOperation::SeekWalSuffix,
             source.seek(SeekFrom::Start(plan.retained_wal_len)),
         )?;
         {
-            let mut output = repair_io("create suffix evidence", File::create(&temporary))?;
-            let copied = repair_io("write suffix evidence", io::copy(&mut source, &mut output))?;
+            let mut output = repair_io(
+                hawdb_core::WalRecoveryOperation::CreateSuffixEvidence,
+                File::create(&temporary),
+            )?;
+            let copied = repair_io(
+                hawdb_core::WalRecoveryOperation::WriteSuffixEvidence,
+                io::copy(&mut source, &mut output),
+            )?;
             if copied != plan.discarded_wal_tail_bytes {
                 return Err(HawDBError::StorageIntegrity(
                     "WAL changed while preserving the discarded suffix".into(),
                 ));
             }
-            repair_io("flush suffix evidence", output.flush())?;
-            repair_io("synchronize suffix evidence", output.sync_all())?;
+            repair_io(
+                hawdb_core::WalRecoveryOperation::FlushSuffixEvidence,
+                output.flush(),
+            )?;
+            repair_io(
+                hawdb_core::WalRecoveryOperation::SynchronizeSuffixEvidence,
+                output.sync_all(),
+            )?;
         }
         super::process_crash_failpoint("after_wal_repair_evidence_sync");
         repair_io(
-            "publish suffix evidence",
+            hawdb_core::WalRecoveryOperation::PublishSuffixEvidence,
             hawdb_storage::durability::durable_replace_file(&temporary, &quarantine_path),
         )?;
         super::process_crash_failpoint("after_wal_repair_evidence_publish");
@@ -785,15 +806,18 @@ pub fn prepare_repair(
     // A visible suffix may come from an interrupted rename. Its data and
     // namespace must be durable even when this retry did not create it.
     let evidence = repair_io(
-        "reopen suffix evidence",
+        hawdb_core::WalRecoveryOperation::ReopenSuffixEvidence,
         OpenOptions::new()
             .read(true)
             .write(true)
             .open(&quarantine_path),
     )?;
-    repair_io("finish suffix evidence barrier", evidence.sync_all())?;
     repair_io(
-        "synchronize suffix directory",
+        hawdb_core::WalRecoveryOperation::FinishSuffixEvidenceBarrier,
+        evidence.sync_all(),
+    )?;
+    repair_io(
+        hawdb_core::WalRecoveryOperation::SynchronizeSuffixDirectory,
         crate::durability::sync_parent_directory(&quarantine_path),
     )?;
     drop(evidence);
@@ -819,12 +843,15 @@ fn finalize_repair(
         record.plan.wal_generation,
     ));
     let wal = repair_io(
-        "reopen repaired WAL",
+        hawdb_core::WalRecoveryOperation::ReopenRepairedWal,
         OpenOptions::new().read(true).write(true).open(&wal_path),
     )?;
-    repair_io("finish repaired WAL barrier", wal.sync_all())?;
     repair_io(
-        "synchronize WAL directory",
+        hawdb_core::WalRecoveryOperation::FinishRepairedWalBarrier,
+        wal.sync_all(),
+    )?;
+    repair_io(
+        hawdb_core::WalRecoveryOperation::SynchronizeWalDirectory,
         crate::durability::sync_parent_directory(&wal_path),
     )?;
     record.state = WalRepairAuditState::Applied;
@@ -833,9 +860,12 @@ fn finalize_repair(
     super::process_crash_failpoint("after_wal_repair_applied");
     let pending_path = pending_record_path(path, &record.plan);
     if pending_path.exists() {
-        repair_io("retire pending audit", fs::remove_file(&pending_path))?;
         repair_io(
-            "synchronize retired audit",
+            hawdb_core::WalRecoveryOperation::RetirePendingAudit,
+            fs::remove_file(&pending_path),
+        )?;
+        repair_io(
+            hawdb_core::WalRecoveryOperation::SynchronizeRetiredAudit,
             crate::durability::sync_parent_directory(&pending_path),
         )?;
     }
@@ -928,13 +958,23 @@ fn validate_quarantine(path: &Path, record: &WalRepairAuditRecord) -> Result<()>
     let wal_path = path.join(crate::artifact_files::wal_generation_file(
         record.plan.wal_generation,
     ));
-    let mut prefix = repair_io("open retained prefix", File::open(&wal_path))?
-        .take(record.plan.retained_wal_len);
+    let mut prefix = repair_io(
+        hawdb_core::WalRecoveryOperation::OpenRetainedPrefix,
+        File::open(&wal_path),
+    )?
+    .take(record.plan.retained_wal_len);
     let evidence = doctor_directory(path)
         .join(DOCTOR_QUARANTINE_DIRECTORY)
         .join(&record.quarantine_file);
-    let tail = repair_io("open suffix for validation", File::open(evidence))?;
-    if repair_io("inspect suffix evidence", tail.metadata())?.len()
+    let tail = repair_io(
+        hawdb_core::WalRecoveryOperation::OpenSuffixForValidation,
+        File::open(evidence),
+    )?;
+    if repair_io(
+        hawdb_core::WalRecoveryOperation::InspectSuffixEvidence,
+        tail.metadata(),
+    )?
+    .len()
         != record.plan.discarded_wal_tail_bytes
     {
         return Err(HawDBError::StorageIntegrity(
@@ -947,7 +987,10 @@ fn validate_quarantine(path: &Path, record: &WalRepairAuditRecord) -> Result<()>
     let mut buffer = [0u8; 64 * 1024];
     let mut total = 0;
     loop {
-        let read = repair_io("read retained prefix", prefix.read(&mut buffer))?;
+        let read = repair_io(
+            hawdb_core::WalRecoveryOperation::ReadRetainedPrefix,
+            prefix.read(&mut buffer),
+        )?;
         if read == 0 {
             break;
         }
@@ -961,7 +1004,10 @@ fn validate_quarantine(path: &Path, record: &WalRepairAuditRecord) -> Result<()>
     }
     let mut tail = tail;
     loop {
-        let read = repair_io("read suffix evidence", tail.read(&mut buffer))?;
+        let read = repair_io(
+            hawdb_core::WalRecoveryOperation::ReadSuffixEvidence,
+            tail.read(&mut buffer),
+        )?;
         if read == 0 {
             break;
         }
@@ -1026,7 +1072,10 @@ fn write_audit_record(path: &Path, record: &WalRepairAuditRecord) -> Result<()> 
     let parent = path.parent().ok_or_else(|| {
         HawDBError::Storage("WAL doctor audit path has no parent directory".to_string())
     })?;
-    repair_io("create audit directory", fs::create_dir_all(parent))?;
+    repair_io(
+        hawdb_core::WalRecoveryOperation::CreateAuditDirectory,
+        fs::create_dir_all(parent),
+    )?;
     let encoded = serde_json::to_vec_pretty(record).map_err(|error| {
         HawDBError::or_stop(&error, || {
             HawDBError::Storage(format!("failed to encode WAL doctor audit record: {error}"))
@@ -1035,18 +1084,24 @@ fn write_audit_record(path: &Path, record: &WalRepairAuditRecord) -> Result<()> 
     let temp_path = path.with_extension("json.tmp");
     {
         let mut file = repair_io(
-            "create audit",
+            hawdb_core::WalRecoveryOperation::CreateAudit,
             OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .open(&temp_path),
         )?;
-        repair_io("write audit", file.write_all(&encoded))?;
-        repair_io("synchronize audit", file.sync_all())?;
+        repair_io(
+            hawdb_core::WalRecoveryOperation::WriteAudit,
+            file.write_all(&encoded),
+        )?;
+        repair_io(
+            hawdb_core::WalRecoveryOperation::SynchronizeAudit,
+            file.sync_all(),
+        )?;
     }
     repair_io(
-        "publish audit",
+        hawdb_core::WalRecoveryOperation::PublishAudit,
         hawdb_storage::durability::durable_replace_file(&temp_path, path),
     )
 }
@@ -1163,7 +1218,7 @@ fn file_name(path: &Path) -> Result<String> {
 #[path = "doctor/format_tests.rs"]
 mod format_tests;
 
-fn repair_io<T>(operation: &'static str, result: io::Result<T>) -> Result<T> {
+fn repair_io<T>(operation: hawdb_core::WalRecoveryOperation, result: io::Result<T>) -> Result<T> {
     #[cfg(test)]
     let result = result.and_then(|value| {
         REPAIR_FAILURE.with(|failure| {
@@ -1222,5 +1277,5 @@ mod recovery_tests;
 
 #[cfg(test)]
 thread_local! {
-    static REPAIR_FAILURE: std::cell::RefCell<Option<(&'static str, io::ErrorKind)>> = const { std::cell::RefCell::new(None) };
+    static REPAIR_FAILURE: std::cell::RefCell<Option<(hawdb_core::WalRecoveryOperation, io::ErrorKind)>> = const { std::cell::RefCell::new(None) };
 }

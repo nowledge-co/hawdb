@@ -1504,7 +1504,10 @@ fn checkpoint_capture_and_planner_charge_the_memory_reservation() {
     };
     assert_eq!(budget.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
     assert_eq!(budget.owner, "relational row checkpoint capture");
-    assert_eq!(budget.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(
+        budget.memory_class,
+        Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+    );
     assert!(
         budget.requested > 0 && budget.budget <= 16 * 1024,
         "{budget:?}"

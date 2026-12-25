@@ -79,7 +79,7 @@ impl SearchOutOfCoreGenerationUpdate {
                 requested: operation_count as u64,
                 used: 0,
                 budget: options.max_delta_operations.get() as u64,
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_delta_operations",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxDeltaOperations,
                 message: format!(
                     "incremental projection update operation count {operation_count} exceeded the generation admission {}",
                     options.max_delta_operations
@@ -96,7 +96,7 @@ impl SearchOutOfCoreGenerationUpdate {
                 requested: delta_working_bytes,
                 used: 0,
                 budget: options.max_delta_working_bytes.get(),
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_delta_working_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxDeltaWorkingBytes,
                 message: format!(
                     "incremental projection update requires {delta_working_bytes} bytes, exceeding the generation admission {}",
                     options.max_delta_working_bytes

@@ -14,7 +14,7 @@
 
 use super::{
     BoundedScoreCollector, CandidateSet, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreMetrics,
-    SearchOutOfCoreReader, MAX_SCORE_ENTRIES_OPTION,
+    SearchOutOfCoreReader,
 };
 use crate::build_memory::{checked_add as add, ID_SET_ENTRY_BYTES, ID_SET_ROOT_BYTES};
 use crate::error::{HawDBError, Result};
@@ -33,22 +33,17 @@ use std::num::NonZeroUsize;
 
 const VECTOR_SCORE_ENTRY_WORKING_BYTES: usize = 128;
 
-/// The reader option that caps the out-of-core vector working set.
-#[cfg(feature = "vector-search")]
-const MAX_VECTOR_SEARCH_WORKING_BYTES_OPTION: &str =
-    "SearchOutOfCoreConfig.max_vector_search_working_bytes";
-
 /// The option that binds the RaBitQ scan working set, which is the smaller of
 /// the reader's configured cap and the per-query execution admission.
 #[cfg(feature = "vector-search")]
 pub(super) fn vector_working_bytes_option(
     configured_max_bytes: usize,
     execution_max_bytes: usize,
-) -> &'static str {
+) -> hawdb_core::ResourceBudgetOption {
     if execution_max_bytes < configured_max_bytes {
-        "VectorSearchExecutionOptions.max_working_bytes"
+        hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes
     } else {
-        MAX_VECTOR_SEARCH_WORKING_BYTES_OPTION
+        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes
     }
 }
 
@@ -58,7 +53,7 @@ pub(super) fn vector_working_bytes_option(
 pub(super) fn rabitq_working_budget_refusal(
     required: u64,
     available: u64,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     message: String,
 ) -> HawDBError {
     ResourceBudgetError {
@@ -89,7 +84,7 @@ impl RabitqScanError {
         Self::working_budget(
             required,
             available,
-            MAX_VECTOR_SEARCH_WORKING_BYTES_OPTION,
+            hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes,
             message,
         )
     }
@@ -98,7 +93,7 @@ impl RabitqScanError {
     fn working_budget(
         required: u64,
         available: u64,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         message: String,
     ) -> Self {
         Self::Budget(rabitq_working_budget_refusal(
@@ -156,11 +151,11 @@ pub(super) fn admitted_score_entries(configured_max_entries: usize, working_byte
 pub(super) fn admitted_score_entries_option(
     configured_max_entries: usize,
     working_bytes: usize,
-) -> &'static str {
+) -> hawdb_core::ResourceBudgetOption {
     if working_bytes / VECTOR_SCORE_ENTRY_WORKING_BYTES < configured_max_entries {
-        "VectorSearchExecutionOptions.max_working_bytes"
+        hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes
     } else {
-        MAX_SCORE_ENTRIES_OPTION
+        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries
     }
 }
 
@@ -457,7 +452,7 @@ impl SearchOutOfCoreReader {
         let mut collector = BoundedScoreCollector::with_context(
             Some(request.top_k.get()),
             self.config.max_score_entries.get(),
-            MAX_SCORE_ENTRIES_OPTION,
+            hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
             Some(query),
         )?;
         for entry in domain.distances() {
@@ -986,7 +981,8 @@ impl SearchOutOfCoreReader {
                     requested: minimum_candidates as u64,
                     used: 0,
                     budget: self.config.max_vector_candidates.get() as u64,
-                    budget_option: "SearchOutOfCoreConfig.max_vector_candidates",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorCandidates,
                     message: "vector rank window exceeds the candidate limit".into(),
                     retryable: false,
                 }
@@ -1006,7 +1002,8 @@ impl SearchOutOfCoreReader {
                     requested: window as u64,
                     used: 0,
                     budget: self.config.max_vector_candidates.get() as u64,
-                    budget_option: "SearchOutOfCoreConfig.max_vector_candidates",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorCandidates,
                     message: format!(
                         "per-query vector candidate window {window} exceeds \
                          SearchOutOfCoreConfig.max_vector_candidates {}",

@@ -1014,13 +1014,16 @@ fn optional_seed_null_hop_uses_final_batch_row_size() {
                 assert_eq!(cause.resource, ResourceBudgetKind::MemoryBytes);
                 assert_eq!(cause.scope, ResourceBudgetScope::Operator);
                 assert_eq!(cause.owner, "AdjacencyExpandExec output");
-                assert_eq!(cause.memory_class, Some("pipeline_batch"));
+                assert_eq!(
+                    cause.memory_class,
+                    Some(hawdb_core::MemoryClass::PipelineBatch)
+                );
                 assert_eq!(cause.requested, bytes as u64);
                 assert_eq!(cause.used, 0);
                 assert_eq!(cause.budget, cap as u64);
                 assert_eq!(
                     cause.budget_option,
-                    "ExecutionMemoryConfig.batch_payload_bytes"
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
                 );
                 assert!(actual.is_empty());
             }

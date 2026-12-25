@@ -569,7 +569,7 @@ fn execute_values(
     let (planned, expressions) = plan_values_rows(&expressions, parameters, state)?;
     if expressions.len() > resources.limits.max_candidate_work {
         return Err(super::expression::work_budget_exceeded(
-            "max_candidate_work",
+            hawdb_core::ResourceBudgetOption::MaxCandidateWork,
             0,
             expressions.len(),
             resources.limits.max_candidate_work,
@@ -577,7 +577,7 @@ fn execute_values(
     }
     if expressions.len() > resources.limits.max_intermediate_rows {
         return Err(super::expression::work_budget_exceeded(
-            "max_intermediate_rows",
+            hawdb_core::ResourceBudgetOption::MaxIntermediateRows,
             0,
             expressions.len(),
             resources.limits.max_intermediate_rows,
@@ -1747,7 +1747,7 @@ fn validate_recursive_total_work(
         .is_none_or(|total| total > resources.limits.max_candidate_work)
     {
         return Err(super::expression::work_budget_exceeded(
-            "recursive_total_work(max_candidate_work)",
+            hawdb_core::ResourceBudgetOption::RecursiveTotalWork,
             current,
             additional,
             resources.limits.max_candidate_work,
@@ -1763,7 +1763,7 @@ fn validate_recursive_working_rows(
 ) -> Result<()> {
     if rows > resources.limits.max_intermediate_rows {
         return Err(super::expression::work_budget_exceeded(
-            "recursive_working_rows(max_intermediate_rows)",
+            hawdb_core::ResourceBudgetOption::RecursiveWorkingRows,
             0,
             rows,
             resources.limits.max_intermediate_rows,
@@ -1779,7 +1779,7 @@ fn validate_recursive_result(
 ) -> Result<()> {
     if rows.len() > resources.limits.max_intermediate_rows {
         return Err(super::expression::work_budget_exceeded(
-            "recursive_output_rows(max_intermediate_rows)",
+            hawdb_core::ResourceBudgetOption::RecursiveOutputRows,
             0,
             rows.len(),
             resources.limits.max_intermediate_rows,
@@ -1788,7 +1788,7 @@ fn validate_recursive_result(
     let payload_bytes = value_rows_payload_bytes(rows);
     if payload_bytes > resources.limits.max_output_payload_bytes {
         return Err(super::expression::work_budget_exceeded(
-            "recursive_output_payload_bytes(max_output_payload_bytes)",
+            hawdb_core::ResourceBudgetOption::RecursiveOutputPayloadBytes,
             0,
             payload_bytes,
             resources.limits.max_output_payload_bytes,
@@ -2005,7 +2005,7 @@ fn combine(
         .ok_or_else(|| HawDBError::Execution("set-operation work count overflow".into()))?;
     if set_work > resources.limits.max_candidate_work {
         return Err(super::expression::work_budget_exceeded(
-            "max_candidate_work",
+            hawdb_core::ResourceBudgetOption::MaxCandidateWork,
             0,
             set_work,
             resources.limits.max_candidate_work,
@@ -2039,7 +2039,7 @@ fn combine(
         .ok_or_else(|| HawDBError::Execution("set-operation intermediate count overflow".into()))?;
     if left.output.intermediate_rows > resources.limits.max_intermediate_rows {
         return Err(super::expression::work_budget_exceeded(
-            "max_intermediate_rows",
+            hawdb_core::ResourceBudgetOption::MaxIntermediateRows,
             intermediate_rows,
             right.output.intermediate_rows,
             resources.limits.max_intermediate_rows,

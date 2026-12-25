@@ -571,7 +571,7 @@ impl ResidentDiskAnn {
                     requested: 1,
                     used: output.report.visited_nodes.saturating_add(overlay_count) as u64,
                     budget: graph_options.max_visited as u64,
-                    budget_option: "DiskAnnSearchOptions.max_visited",
+                    budget_option: hawdb_core::ResourceBudgetOption::DiskAnnSearchOptionsMaxVisited,
                     message: "graph navigation and changed candidates exceed their work budget"
                         .into(),
                     retryable: false,
@@ -812,7 +812,8 @@ fn memory_error(required: usize, available: usize) -> HawDBError {
         requested: required as u64,
         used: 0,
         budget: available as u64,
-        budget_option: "VectorSearchExecutionOptions.max_working_bytes",
+        budget_option:
+            hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
         message: "resident graph candidates exceed the admitted working memory".into(),
         retryable: false,
     }

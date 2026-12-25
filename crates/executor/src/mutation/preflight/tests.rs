@@ -1118,7 +1118,7 @@ fn relationship_endpoints_skip_empty_pairs_and_refuse_memory_or_cancellation() {
     )
     .unwrap_err();
     assert!(
-        matches!(&error, HawDBError::ResourceBudgetExceeded(budget) if budget.budget_option == "ExecutionMemoryConfig.query_memory_bytes"),
+        matches!(&error, HawDBError::ResourceBudgetExceeded(budget) if budget.budget_option == hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes),
         "{error:?}"
     );
     let token = RuntimeCancellationToken::new();

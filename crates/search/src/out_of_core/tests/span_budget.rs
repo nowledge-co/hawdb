@@ -79,7 +79,7 @@ fn matched_span_byte_refusal_preserves_query_usage_and_cleans_spill() {
         requested,
         used: required - requested,
         budget: limit,
-        budget_option: "SearchOutOfCoreConfig.max_matched_span_bytes",
+        budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMatchedSpanBytes,
         message: format!(
             "search matched-span hydration requires {last_bytes} bytes, exceeding {}",
             limit - first_bytes

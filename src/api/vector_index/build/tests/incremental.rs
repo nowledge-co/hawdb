@@ -939,7 +939,7 @@ fn vector_index_incremental_admits_borrowed_keys_before_encoding_and_retries() {
     limited.source.key_bytes = NonZeroUsize::new(64).unwrap();
     let refusal = db.catch_up_vector_index(&mut consumer, limited);
     assert!(
-        matches!(refusal, Err(VectorIndexBuildError::Source(ProjectionFeedError::Callback(HawDBError::ResourceBudgetExceeded(ref error)))) if error.budget_option == "VectorIndexBuildOptions.source.key_bytes")
+        matches!(refusal, Err(VectorIndexBuildError::Source(ProjectionFeedError::Callback(HawDBError::ResourceBudgetExceeded(ref error)))) if error.budget_option == hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsSourceKeyBytes)
     );
     assert_eq!(consumer.canonical_vector_source_epoch().unwrap(), base);
     let report = db

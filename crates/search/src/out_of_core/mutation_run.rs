@@ -81,7 +81,8 @@ impl MutationRunBudget {
                 requested: additional,
                 used: self.retained,
                 budget: self.limit,
-                budget_option: "SearchOutOfCoreConfig.max_mutation_working_bytes",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMutationWorkingBytes,
                 message: format!(
                     "search mutation-run working set requires {total} bytes, exceeding {}",
                     self.limit,
@@ -1647,7 +1648,7 @@ mod tests {
                     && cause.requested == phases[0]
                     && cause.used == base
                     && cause.budget == first_limit - 1
-                    && cause.budget_option == "SearchOutOfCoreConfig.max_mutation_working_bytes"),
+                    && cause.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMutationWorkingBytes),
             "{error:?}"
         );
         assert_eq!(rejected.retained, base);
@@ -1680,7 +1681,7 @@ mod tests {
                     && cause.owner == "search mutation-run reader"
                     && cause.used == retained
                     && cause.budget == limit
-                    && cause.budget_option == "SearchOutOfCoreConfig.max_mutation_working_bytes"),
+                    && cause.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMutationWorkingBytes),
             "{error:?}"
         );
         assert!(peak as u64 <= limit);

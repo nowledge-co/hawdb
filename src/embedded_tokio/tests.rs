@@ -490,10 +490,13 @@ fn default_query_enforces_the_governor_result_byte_budget() {
     };
     assert_eq!(cause.budget, 64);
     assert_eq!(cause.owner, "query result");
-    assert_eq!(cause.memory_class, Some("result_materialization"));
+    assert_eq!(
+        cause.memory_class,
+        Some(hawdb_core::MemoryClass::ResultMaterialization)
+    );
     assert_eq!(
         cause.budget_option,
-        "RuntimeTaskContext.memory_reservation.result_bytes"
+        hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationResultBytes
     );
     assert_eq!(embedded.runtime_snapshot().active_foreground_tasks, 0);
     assert_eq!(embedded.runtime_snapshot().admitted_memory_bytes, 0);

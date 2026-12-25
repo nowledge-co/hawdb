@@ -74,6 +74,7 @@ use candidate_set::CandidateSet;
 use score_collector::{score_entries_refusal, BoundedScoreCollector};
 
 /// The reader option that bounds query score entries and windows.
+#[cfg(test)]
 const MAX_SCORE_ENTRIES_OPTION: &str = "SearchOutOfCoreConfig.max_score_entries";
 
 /// Query terms of a hit hydrated without matched terms/spans.
@@ -95,7 +96,7 @@ fn hydrated_documents_refusal(
         requested: u64::try_from(requested).unwrap_or(u64::MAX),
         used: 0,
         budget: u64::try_from(budget).unwrap_or(u64::MAX),
-        budget_option: "SearchOutOfCoreConfig.max_hydrated_documents",
+        budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedDocuments,
         message,
         retryable: false,
     }
@@ -4529,7 +4530,7 @@ impl SearchOutOfCoreReader {
                 page_score_limit,
                 0,
                 max_score_entries,
-                MAX_SCORE_ENTRIES_OPTION,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
                 format!(
                     "search page window requires {page_score_limit} score entries, exceeding {max_score_entries}"
                 ),
@@ -4544,7 +4545,7 @@ impl SearchOutOfCoreReader {
                 window,
                 0,
                 max_score_entries,
-                MAX_SCORE_ENTRIES_OPTION,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
                 format!(
                     "search rank window exceeds the admitted {max_score_entries} score entries"
                 ),

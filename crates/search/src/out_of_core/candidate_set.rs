@@ -351,7 +351,7 @@ impl SearchOutOfCoreReader {
                         requested: encoded.len() as u64,
                         used: 0,
                         budget: self.config.max_candidate_block_bytes.get(),
-                        budget_option: "SearchOutOfCoreConfig.max_candidate_block_bytes",
+                        budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxCandidateBlockBytes,
                         message: format!(
                             "search candidate block for layer {layer} segment {} requires {} bytes, exceeding {}",
                             segment.segment_id,
@@ -374,7 +374,7 @@ impl SearchOutOfCoreReader {
                         requested: encoded.len() as u64,
                         used: offset.saturating_sub(CANDIDATE_FILE_HEADER.len() as u64),
                         budget: self.config.max_candidate_spill_bytes.get(),
-                        budget_option: "SearchOutOfCoreConfig.max_candidate_spill_bytes",
+                        budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxCandidateSpillBytes,
                         message: format!(
                             "search candidate spill requires {next_spill_bytes} bytes, exceeding {}",
                             self.config.max_candidate_spill_bytes
@@ -483,7 +483,7 @@ impl CandidateSet<'_> {
         &self,
         layer: usize,
         max_bytes: u64,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         task_context: Option<&crate::RuntimeTaskContext>,
         metrics: &mut SearchOutOfCoreMetrics,
     ) -> Result<Option<Ordinals>> {
@@ -676,7 +676,7 @@ impl SpilledCandidateSet<'_> {
         &self,
         layer: usize,
         max_bytes: u64,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         task_context: Option<&crate::RuntimeTaskContext>,
         metrics: &mut SearchOutOfCoreMetrics,
     ) -> Result<Ordinals> {

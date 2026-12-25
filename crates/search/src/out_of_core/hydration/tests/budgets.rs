@@ -67,7 +67,7 @@ fn hydration_byte_refusal_preserves_the_complete_operation_budget() {
         requested,
         used: previous_segment + previous_document,
         budget: required - 1,
-        budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+        budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
         message: format!(
             "search hydration requires {} bytes, exceeding {remaining}",
             previous_document + requested
@@ -116,7 +116,8 @@ fn hydration_byte_refusal_preserves_the_complete_operation_budget() {
             assert_eq!(details.requested, 3, "{details:?}");
             assert_eq!(details.budget, 2, "{details:?}");
             assert_eq!(
-                details.budget_option, "SearchOutOfCoreConfig.max_hydrated_documents",
+                details.budget_option,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedDocuments,
                 "{details:?}"
             );
         }
@@ -310,7 +311,7 @@ fn text_hit_budget_is_the_same_within_and_across_segments() {
             for result in run(&reader, query) {
                 assert!(
                     matches!(&result, Err(HawDBError::ResourceBudgetExceeded(details))
-                        if details.budget_option == "SearchOutOfCoreConfig.max_hydrated_bytes"
+                        if details.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes
                             && details.budget == budget),
                     "{query} {budget}: {result:?}"
                 );

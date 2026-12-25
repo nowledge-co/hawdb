@@ -1161,13 +1161,16 @@ fn blocking_memory_refusals_expose_effective_limits_and_preserve_complete_result
                 assert_eq!(cause.resource, ResourceBudgetKind::MemoryBytes);
                 assert_eq!(cause.scope, ResourceBudgetScope::Operator);
                 assert!(cause.owner.starts_with(owner), "{cause:?}");
-                assert_eq!(cause.memory_class, Some("blocking_state"));
+                assert_eq!(
+                    cause.memory_class,
+                    Some(hawdb_core::MemoryClass::BlockingState)
+                );
                 assert_eq!(cause.budget, *effective_limit);
                 assert_eq!(cause.used, 0);
                 assert!(cause.requested > cause.budget);
                 assert_eq!(
                     cause.budget_option,
-                    "ExecutionMemoryConfig.blocking_operator_bytes"
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes
                 );
                 // Refusal must leave the database usable and the source rows intact.
                 assert_eq!(

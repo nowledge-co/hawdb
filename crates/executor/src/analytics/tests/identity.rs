@@ -141,11 +141,11 @@ fn identity_898_late_label_payload_and_admission_fail_before_output() {
         assert!(error.requested > error.budget);
         assert_eq!(
             error.budget_option,
-            "ExecutionMemoryConfig.batch_payload_bytes"
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
         );
         assert_eq!(
             error.memory_class,
-            Some(QueryMemoryClass::ResultMaterialization.as_str())
+            Some(hawdb_core::MemoryClass::ResultMaterialization)
         );
         assert!(error.message.contains("per-row"));
         assert!(output.batches.is_empty());

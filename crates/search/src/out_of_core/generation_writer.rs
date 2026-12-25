@@ -1773,7 +1773,7 @@ impl SearchOutOfCoreGenerationWriter {
                 requested: record_bytes,
                 used: 0,
                 budget: self.options.max_record_bytes.get(),
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_record_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxRecordBytes,
                 message: format!(
                     "search generation document {} requires {record_bytes} encoded bytes, exceeding {}",
                     document.id, self.options.max_record_bytes
@@ -1795,7 +1795,7 @@ impl SearchOutOfCoreGenerationWriter {
                 requested: record_bytes,
                 used: self.logical_document_bytes,
                 budget: self.options.max_logical_document_bytes.get(),
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_logical_document_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxLogicalDocumentBytes,
                 message: format!(
                     "search generation requires {logical_document_bytes} logical bytes, exceeding {}",
                     self.options.max_logical_document_bytes
@@ -1818,7 +1818,7 @@ impl SearchOutOfCoreGenerationWriter {
                 requested: SPOOL_FRAME_HEADER_BYTES.saturating_add(record_bytes),
                 used: self.spool_bytes,
                 budget: self.options.max_spool_bytes.get(),
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes,
                 message: format!(
                     "search generation spool requires {spool_bytes} bytes, exceeding {}",
                     self.options.max_spool_bytes
@@ -1844,7 +1844,7 @@ impl SearchOutOfCoreGenerationWriter {
                     next_field_count.saturating_sub(self.metadata_fields.len()) as u64,
                     self.metadata_fields.len() as u64,
                     self.options.max_metadata_fields.get() as u64,
-                    "SearchOutOfCoreGenerationBuildOptions.max_metadata_fields",
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxMetadataFields,
                 )
             } else {
                 (
@@ -1852,7 +1852,7 @@ impl SearchOutOfCoreGenerationWriter {
                     next_field_bytes.saturating_sub(self.metadata_field_bytes),
                     self.metadata_field_bytes,
                     self.options.max_metadata_field_bytes.get(),
-                    "SearchOutOfCoreGenerationBuildOptions.max_metadata_field_bytes",
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxMetadataFieldBytes,
                 )
             };
             return Err(crate::build_control::ConfiguredBudgetRefusal {

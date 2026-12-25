@@ -320,7 +320,7 @@ fn build_range(
                     requested: bytes,
                     used: 0,
                     budget: part.options.max_content_artifact_bytes.get(),
-                    budget_option: "SearchOutOfCoreGenerationBuildOptions.max_content_artifact_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxContentArtifactBytes,
                     message: format!(
                         "initial content candidate with {} documents requires {bytes} artifact bytes, exceeding {}",
                         range.documents,

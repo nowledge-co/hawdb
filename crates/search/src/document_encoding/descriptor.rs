@@ -72,7 +72,7 @@ impl<'a> DescriptorEncoding<'a> {
                 requested: encoding.bytes as u64,
                 used: 0,
                 budget: max_bytes,
-                budget_option: "max_descriptor_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::MaxDescriptorBytes,
                 message: format!(
                     "search generation descriptor requires {} bytes, exceeding {max_bytes}",
                     encoding.bytes,

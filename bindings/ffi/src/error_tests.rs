@@ -29,7 +29,7 @@ fn resource_fields_survive_embedded_and_direct_error_delivery() {
         requested: 9,
         used: u64::MAX - 8,
         budget: u64::MAX,
-        budget_option: "ExecutionMemoryConfig.max_total_spill_bytes",
+        budget_option: hawdb::ResourceBudgetOption::ExecutionMemoryConfigMaxTotalSpillBytes,
         message: "spill budget refused".into(),
         retryable: false,
     });
@@ -63,11 +63,12 @@ fn retryable_resource_refusal_carries_the_retryable_key() {
             resource: ResourceBudgetKind::MemoryBytes,
             scope: ResourceBudgetScope::Operator,
             owner: "relational row checkpoint capture".into(),
-            memory_class: Some("checkpoint_working_memory"),
+            memory_class: Some(hawdb::MemoryClass::CheckpointWorkingMemory),
             requested: 4096,
             used: 0,
             budget: 1024,
-            budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+            budget_option:
+                hawdb::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
             message: "checkpoint memory refused".into(),
             retryable,
         });

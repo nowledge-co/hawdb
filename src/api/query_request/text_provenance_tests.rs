@@ -942,7 +942,7 @@ fn complete_text_search_exhausts_before_canonical_filter_and_final_limit() {
         assert_eq!(seeds.admitted_rows.last(), Some(&(cap as usize)));
         if cap == 1 {
             assert!(
-                matches!(result, Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates")
+                matches!(result, Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates)
             );
             assert!(rows.is_empty());
         } else {

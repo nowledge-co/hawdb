@@ -71,7 +71,7 @@ impl SearchOutOfCoreGenerationWriter {
                 requested: operations as u64,
                 used: 0,
                 budget: options.max_delta_operations.get() as u64,
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_delta_operations",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxDeltaOperations,
                 message: "vector delta exceeds operation admission".into(),
                 retryable: false,
             }

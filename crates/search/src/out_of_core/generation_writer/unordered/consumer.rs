@@ -195,7 +195,7 @@ fn memory_limit(requested: u64, budget: u64) -> HawDBError {
         requested,
         used: 0,
         budget,
-        budget_option: "RegisteredConsumerLimits.resident_bytes",
+        budget_option: hawdb_core::ResourceBudgetOption::RegisteredConsumerLimitsResidentBytes,
         message: "compared Consumer documents exceed resident admission".into(),
         retryable: false,
     }
@@ -214,7 +214,8 @@ fn retain(permit: &RuntimePermit, bytes: u64) -> Result<RuntimeRetainedMemory> {
             // The observed available pool headroom is this reservation's effective
             // boundary, not an invented total governor memory capacity.
             budget: error.available,
-            budget_option: "RuntimeGovernor.available_retained_memory_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::RuntimeGovernorAvailableRetainedMemoryBytes,
             message: error.to_string(),
             retryable: false,
         }

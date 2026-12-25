@@ -159,11 +159,12 @@ fn schema_migration_memory_refusal(error: &hawdb_core::RuntimeMemoryError) -> Ha
         resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
         scope: hawdb_core::ResourceBudgetScope::Operator,
         owner: "schema migration".into(),
-        memory_class: Some("schema_migration_working_memory"),
+        memory_class: Some(hawdb_core::MemoryClass::SchemaMigrationWorkingMemory),
         requested,
         used: 0,
         budget: available,
-        budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+        budget_option:
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
         message: format!("schema migration exceeded available working memory: {error}"),
         retryable,
     }
@@ -1033,7 +1034,7 @@ mod facade_tests {
         assert!(matches!(
             error,
             HawDBError::ResourceBudgetExceeded(ref refused)
-                if refused.memory_class == Some("schema_migration_working_memory")
+                if refused.memory_class == Some(hawdb_core::MemoryClass::SchemaMigrationWorkingMemory)
                     && refused.retryable
         ));
         assert!(error.is_retryable());

@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(error.budget, 64);
         assert_eq!(
             error.budget_option,
-            "RuntimeTaskContext.memory_reservation.memory_bytes"
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes
         );
         assert_eq!(ledgers[0].snapshot().used_bytes, 0);
         assert_eq!(

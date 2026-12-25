@@ -267,7 +267,8 @@ fn admit_document_len(length: u64, config: LexicalProjectionConfig) -> Result<u3
             requested: length,
             used: 0,
             budget: config.max_document_tokens.get() as u64,
-            budget_option: "LexicalProjectionConfig.max_document_tokens",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxDocumentTokens,
             message: format!(
                 "lexical document produced at least {length} tokens, exceeding {}",
                 config.max_document_tokens

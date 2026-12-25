@@ -391,7 +391,7 @@ impl SearchOutOfCoreSegmentReader {
                                 requested: vector_bytes,
                                 used: previous_used,
                                 budget: limit,
-                                budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+                                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
                                 message: format!(
                                     "search hydration requires {total} bytes, exceeding {limit}"
                                 ),
@@ -784,7 +784,7 @@ fn admit_selected(
             // Preserve the full operation boundary across physical segments.
             used: budget.used + previous_bytes,
             budget: budget.limit,
-            budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
             message: format!(
                 "search hydration requires {} bytes, exceeding {remaining_bytes}",
                 selected.bytes

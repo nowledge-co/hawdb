@@ -21,7 +21,7 @@ pub(super) fn describe(error: impl Error + 'static) -> Failure {
                 "kind": "resource_budget", "resource": resource.resource.as_str(),
                 "scope": resource.scope.as_str(), "requested": resource.requested,
                 "used": resource.used, "budget": resource.budget,
-                "retryable": resource.retryable, "budget_option": resource.budget_option,
+                "retryable": resource.retryable, "budget_option": resource.budget_option.as_str(),
             }));
             break;
         }
@@ -127,7 +127,7 @@ mod tests {
                 requested: 8,
                 used: 16,
                 budget: 20,
-                budget_option: "test_limit",
+                budget_option: hawdb::ResourceBudgetOption::ExecutionMemoryConfigMaxSpillBytes,
                 message: "quota".into(),
                 retryable: false,
             }));

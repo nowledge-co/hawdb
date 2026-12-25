@@ -484,7 +484,7 @@ fn result_limits_refuse_before_projecting_every_row() {
         );
         assert!(
             matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
-                if cause.budget_option == "MutationLimits.max_result_rows"),
+                if cause.budget_option == hawdb_core::ResourceBudgetOption::MutationLimitsMaxResultRows),
             "{error:?}"
         );
     }

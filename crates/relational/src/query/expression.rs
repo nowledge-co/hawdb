@@ -710,7 +710,7 @@ pub(super) fn account_intermediate(total: &mut usize, rows: usize, limit: usize)
     })?;
     if *total > limit {
         return Err(work_budget_exceeded(
-            "max_intermediate_rows",
+            hawdb_core::ResourceBudgetOption::MaxIntermediateRows,
             used,
             rows,
             limit,
@@ -720,7 +720,7 @@ pub(super) fn account_intermediate(total: &mut usize, rows: usize, limit: usize)
 }
 
 pub(super) fn work_budget_exceeded(
-    option: &'static str,
+    option: hawdb_core::ResourceBudgetOption,
     used: usize,
     requested: usize,
     budget: usize,

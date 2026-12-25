@@ -226,7 +226,10 @@ fn mid_checkpoint_charge_refusal_is_a_typed_budget_refusal() {
     let HawDBError::ResourceBudgetExceeded(budget_error) = &error else {
         panic!("expected a typed budget refusal, got {error:?}");
     };
-    assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(
+        budget_error.memory_class,
+        Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+    );
     assert_eq!(error.code(), "resource_budget_exceeded");
     // The charge fits the governor's capacity; other work holds the memory,
     // so the governor's decision is retryable (#2091).
@@ -686,7 +689,10 @@ fn concurrent_mid_checkpoint_charge_refusal_stays_typed() {
     let HawDBError::ResourceBudgetExceeded(budget_error) = &error else {
         panic!("expected a typed budget refusal, got {error:?}");
     };
-    assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(
+        budget_error.memory_class,
+        Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+    );
     assert_eq!(error.code(), "resource_budget_exceeded");
     assert!(error.is_retryable(), "the governor's decision (#2091)");
     // An up-front refusal is the retryable typed admission refusal.
@@ -985,7 +991,7 @@ fn assert_permit_below_floor_refusal(error: HawDBError, has: u64) {
     assert_eq!(refused.budget, has);
     assert_eq!(
         refused.budget_option,
-        "RuntimeTaskContext.memory_reservation.memory_bytes"
+        hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes
     );
     let expected = format!(
         "a query that runs CHECKPOINT needs a permit with at least \
@@ -1213,7 +1219,10 @@ fn cypher_checkpoint_under_caller_permit_accounts_memory_cumulatively_without_do
     let HawDBError::ResourceBudgetExceeded(budget_error) = &refused else {
         panic!("expected typed ResourceBudgetExceeded, got {refused:?}");
     };
-    assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(
+        budget_error.memory_class,
+        Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+    );
     assert!(
         work_task
             .memory_controller()
@@ -1381,7 +1390,7 @@ fn default_relational_compactions_are_admitted_on_256_mib_governor() {
             assert!(budget.requested > budget.budget, "{budget:?}");
             assert_eq!(
                 budget.budget_option,
-                "RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes"
+                hawdb_core::ResourceBudgetOption::RelationalRowPageCompactionConfigMaxMaterializedCheckpointBytes
             );
             assert!(
                 budget.message.contains("materialized checkpoint allowance"),

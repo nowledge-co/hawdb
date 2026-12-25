@@ -223,7 +223,7 @@ impl KeyMemory {
     pub(crate) fn new(
         parent: &QueryMemoryAccount,
         budget: NonZeroUsize,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         evaluation_owner: &'static str,
         preparation_owner: &'static str,
     ) -> Self {
@@ -387,7 +387,13 @@ mod tests {
         let budget = NonZeroUsize::new(2 * slot_bytes + payload_bytes).unwrap();
         let ledger = QueryMemoryLedger::new(budget);
         let retained = ledger.account(QueryMemoryClass::BlockingState, "retained", budget);
-        let memory = KeyMemory::new(&retained, budget, "test", "evaluation", "keys");
+        let memory = KeyMemory::new(
+            &retained,
+            budget,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+            "evaluation",
+            "keys",
+        );
         let expression = ProjectionExpression::Lower(Box::new(ProjectionExpression::Literal(
             Value::String("X".repeat(payload_bytes)),
         )));
@@ -428,7 +434,13 @@ mod tests {
         let budget = NonZeroUsize::new(4096).unwrap();
         let ledger = QueryMemoryLedger::new(budget);
         let retained = ledger.account(QueryMemoryClass::BlockingState, "retained", budget);
-        let memory = KeyMemory::new(&retained, budget, "test", "evaluation", "keys");
+        let memory = KeyMemory::new(
+            &retained,
+            budget,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+            "evaluation",
+            "keys",
+        );
         let binding = Binding::values(Default::default());
         let catalog = Catalog::default();
         for document in ["{invalid".to_string(), "x".repeat(256)] {
@@ -494,7 +506,13 @@ mod tests {
         let budget = NonZeroUsize::new(1 << 20).unwrap();
         let ledger = QueryMemoryLedger::new(budget);
         let retained = ledger.account(QueryMemoryClass::BlockingState, "retained", budget);
-        let memory = KeyMemory::new(&retained, budget, "test", "evaluation", "keys");
+        let memory = KeyMemory::new(
+            &retained,
+            budget,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+            "evaluation",
+            "keys",
+        );
         let (context, first) = cancellation_after_first_key();
         let cancellation = context.cancellation().clone();
         let binding = Binding::scalar("first", first);
@@ -534,7 +552,13 @@ mod tests {
         let budget = NonZeroUsize::new(1 << 20).unwrap();
         let ledger = QueryMemoryLedger::new(budget);
         let retained = ledger.account(QueryMemoryClass::BlockingState, "retained", budget);
-        let memory = KeyMemory::new(&retained, budget, "test", "evaluation", "keys");
+        let memory = KeyMemory::new(
+            &retained,
+            budget,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+            "evaluation",
+            "keys",
+        );
         let (context, first) = cancellation_after_first_key();
         let cancellation = context.cancellation().clone();
         let binding = Binding::scalar("first", first);
@@ -585,7 +609,13 @@ mod tests {
         let ledger = QueryMemoryLedger::new(budget);
         let parent = ledger.account(QueryMemoryClass::BlockingState, "parent", budget);
         let child = parent.sub_account(budget).unwrap();
-        let memory = KeyMemory::new(&child, budget, "test", "evaluation", "keys");
+        let memory = KeyMemory::new(
+            &child,
+            budget,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+            "evaluation",
+            "keys",
+        );
         let binding = Binding::scalar("value", Value::String(payload.clone()));
         let prepared = memory
             .sort(
@@ -619,7 +649,10 @@ mod tests {
             panic!("expected a typed key-preparation refusal, got {error}");
         };
         assert_eq!(cause.scope, hawdb_core::ResourceBudgetScope::Account);
-        assert_eq!(cause.memory_class, Some("blocking_state"));
+        assert_eq!(
+            cause.memory_class,
+            Some(hawdb_core::MemoryClass::BlockingState)
+        );
         assert_eq!(cause.owner, "keys");
         assert_eq!(cause.used, key_bytes as u64);
         assert_eq!(cause.budget, key_bytes as u64);

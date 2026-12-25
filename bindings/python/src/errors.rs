@@ -237,7 +237,7 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             let value = exception.value(py);
             let attributes = (|| -> PyResult<()> {
                 value.setattr("kind", "wal_recovery_io")?;
-                value.setattr("operation", *operation)?;
+                value.setattr("operation", operation.as_str())?;
                 value.setattr("io_kind", format!("{kind:?}"))?;
                 value.setattr("os_code", *os_code)?;
                 // Not retryable as-is, as in the engine and the C ABI: the
@@ -286,11 +286,14 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 value.setattr("resource", budget.resource.as_str())?;
                 value.setattr("scope", budget.scope.as_str())?;
                 value.setattr("owner", &budget.owner)?;
-                value.setattr("memory_class", budget.memory_class)?;
+                value.setattr(
+                    "memory_class",
+                    budget.memory_class.map(hawdb::MemoryClass::as_str),
+                )?;
                 value.setattr("requested", budget.requested)?;
                 value.setattr("used", budget.used)?;
                 value.setattr("budget", budget.budget)?;
-                value.setattr("budget_option", budget.budget_option)
+                value.setattr("budget_option", budget.budget_option.as_str())
             })();
             // Preserve installation failures instead of returning an incomplete resource error.
             attributes.err().unwrap_or(exception)
@@ -860,7 +863,7 @@ mod tests {
                 (
                     ResourceBudgetKind::MemoryBytes,
                     ResourceBudgetScope::Query,
-                    Some("blocking_state"),
+                    Some(hawdb::MemoryClass::BlockingState),
                 ),
                 (
                     ResourceBudgetKind::SpillBytes,
@@ -881,7 +884,8 @@ mod tests {
                     requested: 9,
                     used: u64::MAX - 8,
                     budget: u64::MAX,
-                    budget_option: "test grant",
+                    budget_option:
+                        hawdb::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
                     message: "reservation refused".into(),
                     retryable: false,
                 });
@@ -897,7 +901,10 @@ mod tests {
                     ("resource", resource.as_str()),
                     ("scope", scope.as_str()),
                     ("owner", "sort"),
-                    ("budget_option", "test grant"),
+                    (
+                        "budget_option",
+                        hawdb::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes.as_str(),
+                    ),
                 ] {
                     assert_eq!(
                         value.getattr(field).unwrap().extract::<String>().unwrap(),
@@ -911,7 +918,7 @@ mod tests {
                         .extract::<Option<String>>()
                         .unwrap()
                         .as_deref(),
-                    class
+                    class.map(hawdb::MemoryClass::as_str)
                 );
                 for (field, expected) in [
                     ("requested", 9),

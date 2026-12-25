@@ -287,7 +287,10 @@ fn recursive_ctes_fail_closed_on_shape_work_iteration_output_and_memory_caps() {
     assert_eq!(cause.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
     assert_eq!(cause.scope, hawdb_core::ResourceBudgetScope::Operator);
     assert_eq!(cause.owner, "relational recursive union");
-    assert_eq!(cause.memory_class, Some("blocking_state"));
+    assert_eq!(
+        cause.memory_class,
+        Some(hawdb_core::MemoryClass::BlockingState)
+    );
     assert_eq!(cause.budget, 100);
     assert!(cause.used.saturating_add(cause.requested) > cause.budget);
 }

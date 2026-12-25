@@ -273,7 +273,7 @@ pub(crate) fn result_rows_exceeded(
         requested: u64::try_from(requested).unwrap_or(u64::MAX),
         used: u64::try_from(used).unwrap_or(u64::MAX),
         budget: u64::try_from(limits.max_result_rows.get()).unwrap_or(u64::MAX),
-        budget_option: "MutationLimits.max_result_rows",
+        budget_option: hawdb_core::ResourceBudgetOption::MutationLimitsMaxResultRows,
         message: format!(
             "mutation would exceed max_mutation_result_rows {}",
             limits.max_result_rows
@@ -299,7 +299,7 @@ pub(crate) fn result_payload_exceeded(
         requested: u64::try_from(requested).unwrap_or(u64::MAX),
         used: u64::try_from(used).unwrap_or(u64::MAX),
         budget: u64::try_from(limits.max_result_payload_bytes.get()).unwrap_or(u64::MAX),
-        budget_option: "MutationLimits.max_result_payload_bytes",
+        budget_option: hawdb_core::ResourceBudgetOption::MutationLimitsMaxResultPayloadBytes,
         message: format!(
             "mutation result payload would exceed max_mutation_result_payload_bytes {}",
             limits.max_result_payload_bytes

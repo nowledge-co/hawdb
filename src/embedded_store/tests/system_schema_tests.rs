@@ -1192,7 +1192,10 @@ fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
     let HawDBError::ResourceBudgetExceeded(refused) = error else {
         panic!("a mid-checkpoint refusal must stay typed, got {error:?}");
     };
-    assert_eq!(refused.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(
+        refused.memory_class,
+        Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+    );
     assert_eq!(error.code(), "resource_budget_exceeded");
     assert!(refused.retryable, "{refused:?}");
     assert!(error.is_retryable());

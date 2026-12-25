@@ -2815,11 +2815,12 @@ pub(crate) fn caller_permit_checkpoint_refusal(
             resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
             scope: hawdb_core::ResourceBudgetScope::Query,
             owner: "Cypher CHECKPOINT".to_string(),
-            memory_class: Some("checkpoint_working_memory"),
+            memory_class: Some(hawdb_core::MemoryClass::CheckpointWorkingMemory),
             requested: needed,
             used: 0,
             budget: has,
-            budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
             message: format!(
                 "a query that runs CHECKPOINT needs a permit with at least {needed} bytes of \
                  memory (has {has}): CHECKPOINT runs under the query's own permit, which must \

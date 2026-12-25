@@ -47,7 +47,10 @@ fn assert_intermediate_work_refusal(error: &HawDBError) {
     assert_eq!(cause.resource, hawdb_core::ResourceBudgetKind::WorkUnits);
     assert_eq!(cause.scope, hawdb_core::ResourceBudgetScope::Query);
     assert_eq!(cause.owner, "relational SQL");
-    assert_eq!(cause.budget_option, "max_intermediate_rows");
+    assert_eq!(
+        cause.budget_option,
+        hawdb_core::ResourceBudgetOption::MaxIntermediateRows
+    );
     assert_eq!(cause.budget, 1);
     assert!(cause.used.saturating_add(cause.requested) > cause.budget);
 }
@@ -59,13 +62,16 @@ fn assert_blocking_memory_refusal(error: &HawDBError, owner: &str) {
     assert_eq!(cause.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
     assert_eq!(cause.scope, hawdb_core::ResourceBudgetScope::Operator);
     assert_eq!(cause.owner, owner);
-    assert_eq!(cause.memory_class, Some("blocking_state"));
+    assert_eq!(
+        cause.memory_class,
+        Some(hawdb_core::MemoryClass::BlockingState)
+    );
     assert_eq!(cause.budget, 1);
     assert_eq!(cause.used, 0);
     assert!(cause.requested > cause.budget);
     assert_eq!(
         cause.budget_option,
-        "OperatorMemoryTracker::with_account(budget_bytes)"
+        hawdb_core::ResourceBudgetOption::OperatorMemoryTrackerWithAccountBudgetBytes
     );
 }
 
@@ -94,14 +100,14 @@ fn candidate_work_has_an_independent_budget_and_checkpoint() {
     assert!(error.to_string().contains("max_candidate_work 1"));
     assert!(matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
         if cause.resource == hawdb_core::ResourceBudgetKind::WorkUnits
-            && cause.budget_option == "max_candidate_work"
+            && cause.budget_option == hawdb_core::ResourceBudgetOption::MaxCandidateWork
             && cause.used == 1 && cause.requested == 1 && cause.budget == 1));
 
     let mut rows = 1;
     let error = account_intermediate(&mut rows, 1, 1).unwrap_err();
     assert!(matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
         if cause.resource == hawdb_core::ResourceBudgetKind::WorkUnits
-            && cause.budget_option == "max_intermediate_rows"
+            && cause.budget_option == hawdb_core::ResourceBudgetOption::MaxIntermediateRows
             && cause.used == 1 && cause.requested == 1 && cause.budget == 1));
 
     let mut cancellable = RelationalPipelineState::new(

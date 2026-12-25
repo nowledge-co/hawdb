@@ -18,7 +18,9 @@ use std::fmt::{Display, Formatter};
 mod disk_capacity;
 pub use disk_capacity::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
 mod resource;
-pub use resource::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
+pub use resource::{
+    MemoryClass, ResourceBudgetError, ResourceBudgetKind, ResourceBudgetOption, ResourceBudgetScope,
+};
 mod transaction;
 pub use transaction::{
     DeadlockWaitEdge, TransactionRetryError, TransactionRetryReason,
@@ -258,6 +260,160 @@ pub struct SearchProjectionArtifact {
     pub path: String,
 }
 
+/// Closed identifier for the WAL recovery step that raised
+/// [`HawDBError::WalRecoveryIo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WalRecoveryOperation {
+    OpenWalForRepair,
+    TruncateWal,
+    SynchronizeRepairedWal,
+    SynchronizeWalDirectory,
+    CreateEvidenceDirectory,
+    SynchronizeDoctorDirectory,
+    SynchronizeQuarantineDirectory,
+    OpenWalSuffix,
+    SeekWalSuffix,
+    CreateSuffixEvidence,
+    WriteSuffixEvidence,
+    FlushSuffixEvidence,
+    SynchronizeSuffixEvidence,
+    PublishSuffixEvidence,
+    ReopenSuffixEvidence,
+    FinishSuffixEvidenceBarrier,
+    SynchronizeSuffixDirectory,
+    ReopenRepairedWal,
+    FinishRepairedWalBarrier,
+    RetirePendingAudit,
+    SynchronizeRetiredAudit,
+    OpenRetainedPrefix,
+    OpenSuffixForValidation,
+    InspectSuffixEvidence,
+    ReadRetainedPrefix,
+    ReadSuffixEvidence,
+    CreateAuditDirectory,
+    CreateAudit,
+    WriteAudit,
+    SynchronizeAudit,
+    PublishAudit,
+}
+
+impl WalRecoveryOperation {
+    /// Every WAL recovery operation in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::OpenWalForRepair,
+        Self::TruncateWal,
+        Self::SynchronizeRepairedWal,
+        Self::SynchronizeWalDirectory,
+        Self::CreateEvidenceDirectory,
+        Self::SynchronizeDoctorDirectory,
+        Self::SynchronizeQuarantineDirectory,
+        Self::OpenWalSuffix,
+        Self::SeekWalSuffix,
+        Self::CreateSuffixEvidence,
+        Self::WriteSuffixEvidence,
+        Self::FlushSuffixEvidence,
+        Self::SynchronizeSuffixEvidence,
+        Self::PublishSuffixEvidence,
+        Self::ReopenSuffixEvidence,
+        Self::FinishSuffixEvidenceBarrier,
+        Self::SynchronizeSuffixDirectory,
+        Self::ReopenRepairedWal,
+        Self::FinishRepairedWalBarrier,
+        Self::RetirePendingAudit,
+        Self::SynchronizeRetiredAudit,
+        Self::OpenRetainedPrefix,
+        Self::OpenSuffixForValidation,
+        Self::InspectSuffixEvidence,
+        Self::ReadRetainedPrefix,
+        Self::ReadSuffixEvidence,
+        Self::CreateAuditDirectory,
+        Self::CreateAudit,
+        Self::WriteAudit,
+        Self::SynchronizeAudit,
+        Self::PublishAudit,
+    ];
+
+    /// Stable `snake_case` diagnostic identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenWalForRepair => "open_wal_for_repair",
+            Self::TruncateWal => "truncate_wal",
+            Self::SynchronizeRepairedWal => "synchronize_repaired_wal",
+            Self::SynchronizeWalDirectory => "synchronize_wal_directory",
+            Self::CreateEvidenceDirectory => "create_evidence_directory",
+            Self::SynchronizeDoctorDirectory => "synchronize_doctor_directory",
+            Self::SynchronizeQuarantineDirectory => "synchronize_quarantine_directory",
+            Self::OpenWalSuffix => "open_wal_suffix",
+            Self::SeekWalSuffix => "seek_wal_suffix",
+            Self::CreateSuffixEvidence => "create_suffix_evidence",
+            Self::WriteSuffixEvidence => "write_suffix_evidence",
+            Self::FlushSuffixEvidence => "flush_suffix_evidence",
+            Self::SynchronizeSuffixEvidence => "synchronize_suffix_evidence",
+            Self::PublishSuffixEvidence => "publish_suffix_evidence",
+            Self::ReopenSuffixEvidence => "reopen_suffix_evidence",
+            Self::FinishSuffixEvidenceBarrier => "finish_suffix_evidence_barrier",
+            Self::SynchronizeSuffixDirectory => "synchronize_suffix_directory",
+            Self::ReopenRepairedWal => "reopen_repaired_wal",
+            Self::FinishRepairedWalBarrier => "finish_repaired_wal_barrier",
+            Self::RetirePendingAudit => "retire_pending_audit",
+            Self::SynchronizeRetiredAudit => "synchronize_retired_audit",
+            Self::OpenRetainedPrefix => "open_retained_prefix",
+            Self::OpenSuffixForValidation => "open_suffix_for_validation",
+            Self::InspectSuffixEvidence => "inspect_suffix_evidence",
+            Self::ReadRetainedPrefix => "read_retained_prefix",
+            Self::ReadSuffixEvidence => "read_suffix_evidence",
+            Self::CreateAuditDirectory => "create_audit_directory",
+            Self::CreateAudit => "create_audit",
+            Self::WriteAudit => "write_audit",
+            Self::SynchronizeAudit => "synchronize_audit",
+            Self::PublishAudit => "publish_audit",
+        }
+    }
+
+    /// Human-readable operation phrase preserved verbatim in [`HawDBError::WalRecoveryIo`] `Display`.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenWalForRepair => "open WAL for repair",
+            Self::TruncateWal => "truncate WAL",
+            Self::SynchronizeRepairedWal => "synchronize repaired WAL",
+            Self::SynchronizeWalDirectory => "synchronize WAL directory",
+            Self::CreateEvidenceDirectory => "create evidence directory",
+            Self::SynchronizeDoctorDirectory => "synchronize doctor directory",
+            Self::SynchronizeQuarantineDirectory => "synchronize quarantine directory",
+            Self::OpenWalSuffix => "open WAL suffix",
+            Self::SeekWalSuffix => "seek WAL suffix",
+            Self::CreateSuffixEvidence => "create suffix evidence",
+            Self::WriteSuffixEvidence => "write suffix evidence",
+            Self::FlushSuffixEvidence => "flush suffix evidence",
+            Self::SynchronizeSuffixEvidence => "synchronize suffix evidence",
+            Self::PublishSuffixEvidence => "publish suffix evidence",
+            Self::ReopenSuffixEvidence => "reopen suffix evidence",
+            Self::FinishSuffixEvidenceBarrier => "finish suffix evidence barrier",
+            Self::SynchronizeSuffixDirectory => "synchronize suffix directory",
+            Self::ReopenRepairedWal => "reopen repaired WAL",
+            Self::FinishRepairedWalBarrier => "finish repaired WAL barrier",
+            Self::RetirePendingAudit => "retire pending audit",
+            Self::SynchronizeRetiredAudit => "synchronize retired audit",
+            Self::OpenRetainedPrefix => "open retained prefix",
+            Self::OpenSuffixForValidation => "open suffix for validation",
+            Self::InspectSuffixEvidence => "inspect suffix evidence",
+            Self::ReadRetainedPrefix => "read retained prefix",
+            Self::ReadSuffixEvidence => "read suffix evidence",
+            Self::CreateAuditDirectory => "create audit directory",
+            Self::CreateAudit => "create audit",
+            Self::WriteAudit => "write audit",
+            Self::SynchronizeAudit => "synchronize audit",
+            Self::PublishAudit => "publish audit",
+        }
+    }
+}
+
+impl Display for WalRecoveryOperation {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.display_name())
+    }
+}
+
 /// Not exhaustive: new variants are not breaking changes, so matches outside
 /// this crate need a fallback arm (#2054).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,7 +440,7 @@ pub enum HawDBError {
     StorageIntegrity(String),
     /// Recovery IO may have completed an effect; reopen to resume its audit.
     WalRecoveryIo {
-        operation: &'static str,
+        operation: WalRecoveryOperation,
         kind: std::io::ErrorKind,
         os_code: Option<i32>,
         message: String,
@@ -2318,7 +2474,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
         }),
         HawDBError::StorageIntegrity("sample".into()),
         HawDBError::WalRecoveryIo {
-            operation: "read",
+            operation: WalRecoveryOperation::ReadRetainedPrefix,
             kind: std::io::ErrorKind::Other,
             os_code: None,
             message: "sample".into(),
@@ -2441,7 +2597,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             requested: 2,
             used: 1,
             budget: 2,
-            budget_option: "sample",
+            budget_option: ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             message: "sample".into(),
             retryable: false,
         }),
@@ -3389,5 +3545,32 @@ mod writes_fenced_tests {
             HawDBError::from_storage_error(admission),
             HawDBError::RuntimeAdmissionRefused(_)
         ));
+    }
+
+    #[test]
+    fn wal_recovery_operation_inventory_is_unique_snake_case_and_matches_display() {
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut seen_display = std::collections::BTreeSet::new();
+        for &operation in WalRecoveryOperation::ALL {
+            let id = operation.as_str();
+            let display = operation.display_name();
+            assert!(!id.is_empty());
+            assert!(!display.is_empty());
+            assert!(
+                id.bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
+                "non-snake_case WalRecoveryOperation id: {id}"
+            );
+            assert_eq!(operation.to_string(), display);
+            assert!(
+                seen_ids.insert(id),
+                "duplicate WalRecoveryOperation id: {id}"
+            );
+            assert!(
+                seen_display.insert(display),
+                "duplicate WalRecoveryOperation display: {display}"
+            );
+        }
+        assert_eq!(seen_ids.len(), WalRecoveryOperation::ALL.len());
     }
 }

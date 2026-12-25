@@ -915,11 +915,14 @@ fn admitted_owned_reads_preserve_output_limits_and_release_permits() {
         assert_eq!(cause.resource, crate::ResourceBudgetKind::MemoryBytes);
         assert_eq!(cause.scope, crate::ResourceBudgetScope::Account);
         assert_eq!(cause.owner, "query result");
-        assert_eq!(cause.memory_class, Some("result_materialization"));
+        assert_eq!(
+            cause.memory_class,
+            Some(hawdb_core::MemoryClass::ResultMaterialization)
+        );
         assert_eq!(cause.budget, payload_limit as u64);
         assert_eq!(
             cause.budget_option,
-            "RuntimeTaskContext.memory_reservation.result_bytes"
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationResultBytes
         );
         assert!(cause.requested > cause.budget.saturating_sub(cause.used));
         assert!(error.to_string().contains("result_materialization"));

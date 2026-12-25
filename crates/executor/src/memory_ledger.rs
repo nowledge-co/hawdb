@@ -81,15 +81,19 @@ impl QueryMemoryClass {
         self as usize
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub const fn to_memory_class(self) -> hawdb_core::MemoryClass {
         match self {
-            Self::PipelineBatch => "pipeline_batch",
-            Self::BlockingState => "blocking_state",
-            Self::ExternalRead => "external_read",
-            Self::SpillStaging => "spill_staging",
-            Self::MorselOutput => "morsel_output",
-            Self::ResultMaterialization => "result_materialization",
+            Self::PipelineBatch => hawdb_core::MemoryClass::PipelineBatch,
+            Self::BlockingState => hawdb_core::MemoryClass::BlockingState,
+            Self::ExternalRead => hawdb_core::MemoryClass::ExternalRead,
+            Self::SpillStaging => hawdb_core::MemoryClass::SpillStaging,
+            Self::MorselOutput => hawdb_core::MemoryClass::MorselOutput,
+            Self::ResultMaterialization => hawdb_core::MemoryClass::ResultMaterialization,
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.to_memory_class().as_str()
     }
 }
 
@@ -117,7 +121,7 @@ pub struct QueryMemoryLedger {
 
 struct QueryMemoryLedgerInner {
     budget_bytes: usize,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     elastic_quantum: usize,
     elastic_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
     reclaiming_local: std::sync::atomic::AtomicUsize,
@@ -218,7 +222,7 @@ fn elastic_admission_error(
             } => available_bytes,
             _ => 0,
         }),
-        budget_option: "ElasticMemoryPool.available_query_capacity",
+        budget_option: hawdb_core::ResourceBudgetOption::ElasticMemoryPoolAvailableQueryCapacity,
         message: error.to_string(),
         retryable: matches!(
             error,
@@ -266,7 +270,7 @@ struct QueryMemoryAccountState {
     class: QueryMemoryClass,
     owner: Arc<str>,
     budget_bytes: usize,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     used_bytes: usize,
     peak_bytes: usize,
 }
@@ -284,14 +288,14 @@ impl QueryMemoryAccountState {
         requested: usize,
         used: usize,
         budget: usize,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         message: String,
     ) -> HawDBError {
         HawDBError::from(ResourceBudgetError {
             resource: ResourceBudgetKind::MemoryBytes,
             scope,
             owner: self.owner.to_string(),
-            memory_class: Some(self.class.as_str()),
+            memory_class: Some(self.class.to_memory_class()),
             requested: requested as u64,
             used: used as u64,
             budget: budget as u64,
@@ -345,15 +349,15 @@ impl QueryMemoryLedger {
                 .and_then(hawdb_core::RuntimeTaskContext::memory_reservation)
                 .is_some()
             {
-                "RuntimeTaskContext.memory_reservation.memory_bytes"
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes
             } else if task_context
                 .and_then(hawdb_core::RuntimeTaskContext::query_memory_controller)
                 .and_then(|(controller, _)| controller.query_memory_hard_limit())
                 .is_some_and(|hard| hard < memory.query_memory_bytes.get() as u64)
             {
-                "ElasticMemoryPolicy.hard_limit"
+                hawdb_core::ResourceBudgetOption::ElasticMemoryPolicyHardLimit
             } else {
-                "ExecutionMemoryConfig.query_memory_bytes"
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes
             },
         );
         if let Some((controller, quantum)) =
@@ -415,11 +419,17 @@ impl QueryMemoryLedger {
     }
 
     pub fn new(budget_bytes: NonZeroUsize) -> Self {
-        Self::new_with_budget_option(budget_bytes, "QueryMemoryLedger::new(budget_bytes)")
+        Self::new_with_budget_option(
+            budget_bytes,
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerNewBudgetBytes,
+        )
     }
 
     /// Names the configuration option or runtime grant supplying this limit.
-    pub fn new_with_budget_option(budget_bytes: NonZeroUsize, budget_option: &'static str) -> Self {
+    pub fn new_with_budget_option(
+        budget_bytes: NonZeroUsize,
+        budget_option: hawdb_core::ResourceBudgetOption,
+    ) -> Self {
         Self {
             inner: Arc::new(QueryMemoryLedgerInner {
                 budget_bytes: budget_bytes.get(),
@@ -473,7 +483,7 @@ impl QueryMemoryLedger {
             class,
             owner,
             budget_bytes,
-            "QueryMemoryLedger::account(budget_bytes)",
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
         )
     }
 
@@ -483,7 +493,7 @@ impl QueryMemoryLedger {
         class: QueryMemoryClass,
         owner: impl Into<Arc<str>>,
         budget_bytes: NonZeroUsize,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
     ) -> QueryMemoryAccount {
         // Caller code must run before locking: conversion can panic or re-enter the ledger.
         let owner = owner.into();
@@ -1174,7 +1184,7 @@ impl QueryMemoryAccount {
             let account = state.registered_account(self.account_id);
             (account.class, Arc::clone(&account.owner))
         };
-        let origin = "QueryMemoryAccount::sub_account(budget)";
+        let origin = hawdb_core::ResourceBudgetOption::QueryMemoryAccountSubAccountBudget;
         let mut child_ledger = QueryMemoryLedger::new_with_budget_option(budget, origin);
         // Prepayment replaces admission, not task lifetime. Propagate only the
         // close signal; injecting the parent's controller would charge twice.
@@ -1240,7 +1250,7 @@ impl QueryMemoryAccount {
             class,
             owner,
             budget_bytes,
-            "QueryMemoryAccount::sibling(budget_bytes)",
+            hawdb_core::ResourceBudgetOption::QueryMemoryAccountSiblingBudgetBytes,
         )
     }
 
@@ -1249,7 +1259,7 @@ impl QueryMemoryAccount {
         class: QueryMemoryClass,
         owner: impl Into<Arc<str>>,
         budget_bytes: NonZeroUsize,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
     ) -> Self {
         let mut account =
             self.ledger
@@ -1343,7 +1353,7 @@ impl QueryMemoryLease {
         requested: usize,
         used: usize,
         budget: usize,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         message: String,
     ) -> HawDBError {
         let state = lock_recover(&self.owner.ledger.state);
