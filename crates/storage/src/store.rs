@@ -638,6 +638,7 @@ pub fn set_generation_reclamation_remove_failpoint(file_name: Option<String>) {
     });
 }
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static WAL_APPLY_FAILPOINT_REMAINING: std::cell::Cell<Option<usize>> = const {
         std::cell::Cell::new(None)
@@ -650,6 +651,7 @@ thread_local! {
     };
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn wal_apply_failpoint() -> Result<()> {
     {
         let should_fail = WAL_APPLY_FAILPOINT_REMAINING.with(|remaining| match remaining.get() {
@@ -666,6 +668,12 @@ fn wal_apply_failpoint() -> Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn wal_apply_failpoint() -> Result<()> {
     Ok(())
 }
 
@@ -747,22 +755,26 @@ pub fn append_stale_generation_wal_fragment(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_wal_apply_failpoint(operations_before_failure: Option<usize>) {
     WAL_APPLY_FAILPOINT_REMAINING.with(|remaining| remaining.set(operations_before_failure));
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_wal_group_sync_failpoint(enabled: bool) {
     WAL_GROUP_SYNC_FAILPOINT.with(|failpoint| failpoint.set(enabled));
 }
 
 /// Inject a native I/O cause at the shared WAL synchronization barrier.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_wal_group_sync_os_error(os_code: Option<i32>) {
     WAL_GROUP_SYNC_OS_ERROR.with(|failpoint| failpoint.set(os_code));
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn wal_group_sync_failpoint() -> Result<()> {
     if let Some(os_code) = WAL_GROUP_SYNC_OS_ERROR.with(std::cell::Cell::take) {
         return Err(std::io::Error::from_raw_os_error(os_code).into());
@@ -772,6 +784,12 @@ fn wal_group_sync_failpoint() -> Result<()> {
             "injected WAL group sync failure".to_string(),
         ));
     }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn wal_group_sync_failpoint() -> Result<()> {
     Ok(())
 }
 
