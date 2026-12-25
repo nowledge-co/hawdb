@@ -221,6 +221,7 @@ fn path_conjunct_waits_for_its_shortest_path_step() {
                 max_hops: 4,
                 bounded: true,
                 selection: ShortestPathSelection::Any,
+                projection: hawdb_plan_cypher::ShortestPathProjectionMode::default(),
             })),
             GraphMatchStep::Node(node("c")),
         ],

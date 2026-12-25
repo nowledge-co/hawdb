@@ -309,6 +309,20 @@ pub enum ShortestPathSelection {
     All,
 }
 
+/// Which parts of a shortest-path value downstream consumers read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ShortestPathProjectionMode {
+    /// Materialize full nodes and relationships (default).
+    #[default]
+    Full,
+    /// Only `length(p)` (or nullness) is read; skip decoding all node and
+    /// relationship records.
+    LengthOnly,
+    /// Only selected node properties (e.g. `properties(nodes(p), 'key')`) are
+    /// read; decode only those properties on path nodes and skip relationships.
+    NodeProperties(BTreeSet<String>),
+}
+
 /// `p = shortestPath((source)-[:T*min..max]-(target))` over bound endpoints.
 ///
 /// `min_hops` is 0 or 1. With 0, equal endpoints produce a zero-length path;
@@ -326,6 +340,7 @@ pub struct GraphMatchShortestPath {
     pub max_hops: usize,
     pub bounded: bool,
     pub selection: ShortestPathSelection,
+    pub projection: ShortestPathProjectionMode,
 }
 
 // Retained query ownership: GraphMatchProgram.
@@ -419,8 +434,19 @@ hawdb_core::impl_retained_heap_for_struct!(GraphMatchShortestPath {
     min_hops,
     max_hops,
     bounded,
-    selection
+    selection,
+    projection
 });
+
+// Retained query ownership: ShortestPathProjectionMode.
+impl hawdb_core::RetainedHeapBytes for ShortestPathProjectionMode {
+    fn retained_heap_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Full | Self::LengthOnly => Some(0),
+            Self::NodeProperties(properties) => properties.retained_heap_bytes(),
+        }
+    }
+}
 
 // Retained query ownership: ShortestPathSelection.
 hawdb_core::impl_retained_heap_for_copy!(ShortestPathSelection);

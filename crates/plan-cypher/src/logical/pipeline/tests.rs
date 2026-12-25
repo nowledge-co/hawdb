@@ -187,6 +187,7 @@ fn shortest_path_functions_bind_correlated_steps() {
             max_hops: MAX_SHORTEST_PATH_HOPS,
             bounded: false,
             selection: ShortestPathSelection::Any,
+            projection: ShortestPathProjectionMode::default(),
         }]
     );
     let text = format!("{plan:?}");

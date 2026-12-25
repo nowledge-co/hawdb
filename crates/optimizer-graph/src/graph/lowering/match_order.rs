@@ -825,6 +825,7 @@ mod tests {
                 max_hops: 3,
                 bounded: true,
                 selection: hawdb_plan_cypher::ShortestPathSelection::Any,
+                projection: hawdb_plan_cypher::ShortestPathProjectionMode::default(),
             },
         )));
         assert_eq!(
