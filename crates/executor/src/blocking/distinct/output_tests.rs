@@ -263,7 +263,14 @@ fn assert_capped_output_releases_state(spilled: bool) {
             .unwrap();
             assert_eq!(count, cap);
             assert_eq!(ledger.snapshot().used_bytes, 0);
-            assert_eq!(reports.0.borrow()[0].spill_run_count > 0, spilled);
+            // Early-stop at LIMIT avoids spilling when fewer than 4 distinct
+            // rows fit in the 1024-byte budget (#2341); `cap == 4` still
+            // exercises the spilled capped-output cleanup path.
+            if spilled && cap == 4 {
+                assert!(reports.0.borrow()[0].spill_run_count > 0);
+            } else {
+                assert_eq!(reports.0.borrow()[0].spill_run_count, 0);
+            }
             assert_runs_released(&directory);
         }
     }

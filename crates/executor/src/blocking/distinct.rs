@@ -268,9 +268,22 @@ pub fn stream_distinct_batches<P>(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut operator = DistinctOperator::new(context);
+    if execution_limit.output_rows == Some(0) {
+        return operator.finish(execution_limit, emit);
+    }
+    let output_limit = execution_limit.output_rows;
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         for binding in batch {
             operator.push(binding)?;
+            // Before any spill occurs, `entries` is strictly ordered by first
+            // arrival and deduplicated. Once `limit` distinct rows are buffered,
+            // no later row can displace them or change their order (#2341).
+            if let Some(limit) = output_limit
+                && operator.runs.is_empty()
+                && operator.entries.len() >= limit
+            {
+                return Ok(BatchControl::Stop);
+            }
         }
         Ok(BatchControl::Continue)
     })?;
