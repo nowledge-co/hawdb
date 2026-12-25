@@ -566,6 +566,28 @@ pub unsafe extern "C" fn moonbit_hawdb_write_slow_query_log_jsonl(
     }
 }
 
+fn closed_tagged_err(handle: *mut Handle) -> *mut u8 {
+    let err = fail("closed", "database is closed");
+    save_error(handle, err.clone());
+    tagged_err(err)
+}
+
+fn validate_archive_export_lengths(archive_len: usize, report_len: usize) -> Result<(), Failure> {
+    if i32::try_from(archive_len).is_err() {
+        return Err(fail(
+            "execution",
+            "hawdb: logical dump archive exceeds MoonBit Bytes i32 length limit",
+        ));
+    }
+    if report_len == 0 || i32::try_from(report_len).is_err() {
+        return Err(fail(
+            "execution",
+            "hawdb: logical dump archive report exceeds MoonBit Bytes i32 length limit",
+        ));
+    }
+    Ok(())
+}
+
 /// # Safety
 ///
 /// `handle` must be null or a live database handle, and `statement` / `params`
@@ -579,7 +601,7 @@ pub unsafe extern "C" fn moonbit_hawdb_explain_analyze(
     params_len: i32,
 ) -> *mut u8 {
     let Some(db) = take_database_for_call(handle) else {
-        return tagged_err(fail("closed", "database is closed"));
+        return closed_tagged_err(handle);
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let cypher = unsafe { input(statement, statement_len, "statement") }?;
@@ -607,7 +629,7 @@ pub unsafe extern "C" fn moonbit_hawdb_explain_analyze(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moonbit_hawdb_list_branches(handle: *mut Handle) -> *mut u8 {
     let Some(db) = take_database_for_call(handle) else {
-        return tagged_err(fail("closed", "database is closed"));
+        return closed_tagged_err(handle);
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         db.with_engine(|engine| {
@@ -638,7 +660,7 @@ pub unsafe extern "C" fn moonbit_hawdb_describe_branch(
     selector_len: i32,
 ) -> *mut u8 {
     let Some(db) = take_database_for_call(handle) else {
-        return tagged_err(fail("closed", "database is closed"));
+        return closed_tagged_err(handle);
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let raw = unsafe { input(selector_value, selector_len, "selector") }?;
@@ -680,7 +702,7 @@ pub unsafe extern "C" fn moonbit_hawdb_create_branch(
     owner_len: i32,
 ) -> *mut u8 {
     let Some(db) = take_database_for_call(handle) else {
-        return tagged_err(fail("closed", "database is closed"));
+        return closed_tagged_err(handle);
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let parent_raw = unsafe { input(parent_value, parent_len, "parent") }?;
@@ -732,7 +754,7 @@ pub unsafe extern "C" fn moonbit_hawdb_delete_branch(
     selector_len: i32,
 ) -> *mut u8 {
     let Some(db) = take_database_for_call(handle) else {
-        return tagged_err(fail("closed", "database is closed"));
+        return closed_tagged_err(handle);
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let raw = unsafe { input(selector_value, selector_len, "selector") }?;
@@ -772,6 +794,10 @@ pub unsafe extern "C" fn moonbit_hawdb_export_dump_archive(
         save_error(handle, fail("closed", "database is closed"));
         return to_moonbit_bytes(&[]);
     };
+    if report_out.is_null() {
+        save_error(handle, fail("invalid_argument", "report_out is null"));
+        return to_moonbit_bytes(&[]);
+    }
     let result = catch_unwind(AssertUnwindSafe(|| {
         db.with_engine(|engine| {
             ensure_no_transaction(&engine.db, "export_logical_dump_archive")?;
@@ -782,13 +808,25 @@ pub unsafe extern "C" fn moonbit_hawdb_export_dump_archive(
                 .map_err(|e| engine_error(&e))?;
             let report_bytes = serde_json::to_vec(&export_report_json(&report))
                 .map_err(|e| fail("execution", e.to_string()))?;
+            validate_archive_export_lengths(archive.len(), report_bytes.len())?;
             Ok((archive, report_bytes))
         })
     }));
     match result {
         Ok(Ok((archive, report_bytes))) => {
+            let archive_out = to_moonbit_bytes(&archive);
+            if archive_out.is_null() {
+                save_error(
+                    handle,
+                    fail(
+                        "execution",
+                        "failed to allocate MoonBit Bytes for logical dump archive",
+                    ),
+                );
+                return archive_out;
+            }
             unsafe { write_moonbit_bytes_ref(report_out, &report_bytes) };
-            to_moonbit_bytes(&archive)
+            archive_out
         }
         Ok(Err(err)) => {
             save_error(handle, err);
@@ -944,5 +982,21 @@ mod tests {
         let verify_report = hawdb::verify_logical_dump_archive(&archive).unwrap();
         assert_eq!(verify_report.node_count, 1);
         assert_eq!(verify_report.manifest_sha256, export_report.manifest_sha256);
+    }
+
+    #[test]
+    fn archive_export_length_validation_fails_closed() {
+        let max_len = i32::MAX as usize;
+        assert!(validate_archive_export_lengths(max_len, 1).is_ok());
+        assert!(validate_archive_export_lengths(0, max_len).is_ok());
+
+        let err = validate_archive_export_lengths(max_len + 1, 64).unwrap_err();
+        assert_eq!(err.kind, "execution");
+
+        let err = validate_archive_export_lengths(64, 0).unwrap_err();
+        assert_eq!(err.kind, "execution");
+
+        let err = validate_archive_export_lengths(64, max_len + 1).unwrap_err();
+        assert_eq!(err.kind, "execution");
     }
 }

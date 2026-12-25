@@ -718,6 +718,31 @@ pub unsafe extern "C" fn moonbit_hawdb_open_with_options_json(
     handle
 }
 
+pub(crate) fn build_in_memory_open_options_from_json(
+    options_json: &str,
+) -> Result<HawDBEmbeddedOpenOptions, Failure> {
+    let options = build_open_options_from_json(PathBuf::new(), options_json)?;
+    if options.config.read_only || options.config.relational_only_v9_recovery {
+        return Err(fail(
+            "invalid_argument",
+            "hawdb: in-memory database cannot be opened read_only or in v9 recovery mode",
+        ));
+    }
+    if options.config.namespace_durability_anchor.is_some() {
+        return Err(fail(
+            "invalid_argument",
+            "hawdb: namespace_durability_anchor requires a database path",
+        ));
+    }
+    if options.deployment_profile != EmbeddedDeploymentProfile::SharedHost {
+        return Err(fail(
+            "invalid_argument",
+            "hawdb: in-memory database only supports deployment_profile \"shared_host\"",
+        ));
+    }
+    Ok(options)
+}
+
 /// # Safety
 ///
 /// `options_json` must be readable for `options_len` bytes. MoonBit borrows it
@@ -734,19 +759,7 @@ pub unsafe extern "C" fn moonbit_hawdb_open_in_memory_with_options_json(
     let opened = catch_unwind(AssertUnwindSafe(|| {
         hawdb_binding_zstd::install();
         let raw_options = unsafe { input(options_json, options_len, "options_json") }?;
-        let options = build_open_options_from_json(PathBuf::new(), raw_options)?;
-        if options.config.read_only || options.config.relational_only_v9_recovery {
-            return Err(fail(
-                "invalid_argument",
-                "hawdb: in-memory database cannot be opened read_only or in v9 recovery mode",
-            ));
-        }
-        if options.config.namespace_durability_anchor.is_some() {
-            return Err(fail(
-                "invalid_argument",
-                "hawdb: namespace_durability_anchor requires a database path",
-            ));
-        }
+        let options = build_in_memory_open_options_from_json(raw_options)?;
         let governor = options.runtime_governor_config;
         Ok(HawDBEmbedded::open_in_memory_with_runtime_governor_config(
             options.config,

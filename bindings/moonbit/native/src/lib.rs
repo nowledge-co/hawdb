@@ -1453,8 +1453,8 @@ mod lifecycle_tests {
 
     use super::*;
     use crate::maintenance::{
-        build_open_options, build_open_options_from_json, runtime_governor_config_for_profile,
-        RawOpenOptions,
+        build_in_memory_open_options_from_json, build_open_options, build_open_options_from_json,
+        runtime_governor_config_for_profile, RawOpenOptions,
     };
     use crate::wire::{decode_json_into_value, write_value_json};
 
@@ -1674,6 +1674,28 @@ mod lifecycle_tests {
         )
         .unwrap_err();
         assert_eq!(err.kind, "invalid_argument");
+
+        // In-memory open rejects non-SharedHost deployment profiles, read_only, and anchors.
+        let err =
+            build_in_memory_open_options_from_json(r#"{"deployment_profile": "mobile_embedded"}"#)
+                .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+        let err = build_in_memory_open_options_from_json(
+            r#"{"namespace_durability_anchor": "/sandbox/root"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+        let err = build_in_memory_open_options_from_json(r#"{"read_only": true}"#).unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+        let mem_opts = build_in_memory_open_options_from_json(
+            r#"{"deployment_profile": "shared_host", "max_read_result_rows": 16}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mem_opts.deployment_profile,
+            hawdb::EmbeddedDeploymentProfile::SharedHost
+        );
+        assert_eq!(mem_opts.config.max_read_result_rows, Some(16));
     }
 
     #[test]
