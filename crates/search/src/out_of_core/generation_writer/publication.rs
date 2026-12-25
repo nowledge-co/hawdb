@@ -1015,7 +1015,7 @@ pub(super) fn install_generation(
             requested: generation_bytes,
             used: 0,
             budget: input.max_generation_bytes,
-            budget_option: "SearchOutOfCoreGenerationBuildOptions.max_generation_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxGenerationBytes,
             message: format!(
                 "search generation requires {generation_bytes} published bytes, exceeding {}",
                 input.max_generation_bytes

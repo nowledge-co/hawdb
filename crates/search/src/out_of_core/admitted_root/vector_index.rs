@@ -112,12 +112,12 @@ impl OpenedRoot {
                     0
                 },
                 self.reader.config.max_vector_candidates.get(),
-                "SearchOutOfCoreConfig.max_vector_candidates",
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorCandidates,
             ),
             (
                 request.top_k.get(),
                 self.reader.config.max_score_entries.get(),
-                "SearchOutOfCoreConfig.max_score_entries",
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
             ),
         ] {
             if requested > limit {

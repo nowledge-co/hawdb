@@ -702,7 +702,8 @@ impl LexicalMiniDelta {
                 requested: required,
                 used: 0,
                 budget: config.mini_delta_bytes.get(),
-                budget_option: "LexicalProjectionConfig.mini_delta_bytes",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMiniDeltaBytes,
                 message: format!(
                     "lexical mini-delta requires {required} bytes, exceeding {}",
                     config.mini_delta_bytes
@@ -880,7 +881,8 @@ fn admit_document_source(document: &SearchDocument, config: LexicalProjectionCon
             requested: source_bytes as u64,
             used: 0,
             budget: config.max_document_source_bytes.get(),
-            budget_option: "LexicalProjectionConfig.max_document_source_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxDocumentSourceBytes,
             message: format!(
                 "lexical document {} uses {source_bytes} source bytes, exceeding {}",
                 document.id, config.max_document_source_bytes
@@ -905,7 +907,7 @@ fn admit_term_bytes(bytes: u64, max_term_bytes: NonZeroU64) -> Result<()> {
             requested: bytes,
             used: 0,
             budget: max_term_bytes.get(),
-            budget_option: "LexicalProjectionConfig.max_term_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxTermBytes,
             message: format!("lexical term uses {bytes} bytes, exceeding {max_term_bytes}"),
         }
         .into_error());
@@ -928,7 +930,8 @@ pub(super) fn admit_or_skip_term_bytes(
                     requested: bytes,
                     used: 0,
                     budget: max_term_bytes.get(),
-                    budget_option: "LexicalProjectionConfig.max_term_bytes",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxTermBytes,
                     message: format!("lexical term uses {bytes} bytes, exceeding {max_term_bytes}"),
                 }
                 .into_error())
@@ -1042,7 +1045,8 @@ impl<'a> DocumentAnalysis<'a> {
                 requested: weight as u64,
                 used: u64::from(self.document_len),
                 budget: self.config.max_document_tokens.get() as u64,
-                budget_option: "LexicalProjectionConfig.max_document_tokens",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxDocumentTokens,
                 message: format!(
                     "lexical document {} produced at least {required_tokens} tokens, exceeding {}",
                     self.document_id, self.config.max_document_tokens,
@@ -2093,7 +2097,8 @@ impl LexicalProjectionReader {
             requested,
             used,
             budget: self.config.query_memory_bytes.get(),
-            budget_option: "LexicalProjectionConfig.query_memory_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::LexicalProjectionConfigQueryMemoryBytes,
             message: message.into(),
             retryable: false,
         }
@@ -4003,7 +4008,7 @@ impl<'a> ScoreCollector<'a> {
                         requested: 1,
                         used: scores.len() as u64,
                         budget: self.max_entries as u64,
-                        budget_option: "LexicalProjectionConfig.max_query_score_entries",
+                        budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxQueryScoreEntries,
                         message: "exhaustive lexical scores exceed their entry budget".into(),
                         retryable: false,
                     }
@@ -4662,7 +4667,7 @@ fn checked_spill_bytes(current: u64, additional: u64, limit: NonZeroU64) -> Resu
             requested: additional,
             used: current,
             budget: limit.get(),
-            budget_option: "LexicalProjectionConfig.max_spill_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxSpillBytes,
             message: format!("lexical build requires {required} spill bytes, exceeding {limit}"),
         }
         .into_error());
@@ -4850,7 +4855,8 @@ impl SpillRuns {
                 requested: 1,
                 used: self.sequence as u64,
                 budget: self.config.max_spill_runs.get() as u64,
-                budget_option: "LexicalProjectionConfig.max_spill_runs",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxSpillRuns,
                 message: format!(
                     "lexical build requires {required} spill runs, exceeding {}",
                     self.config.max_spill_runs
@@ -5705,7 +5711,7 @@ mod tests {
         scores.push("a", 1.0).unwrap();
         scores.push("a", 2.0).unwrap();
         assert!(matches!(scores.push("b", 3.0),
-            Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates"));
+            Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates));
         let ScoreStorage::Full(values) = &scores.storage else {
             panic!()
         };

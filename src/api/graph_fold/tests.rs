@@ -246,7 +246,7 @@ fn graph_fold_retained_copies_variable_width_and_intermediates_are_bounded() {
         )
         .unwrap_err();
     assert!(
-        matches!(error, HawDBError::ResourceBudgetExceeded(ref e) if e.budget_option == "GraphReadFoldLimits.state_bytes"),
+        matches!(error, HawDBError::ResourceBudgetExceeded(ref e) if e.budget_option == hawdb_core::ResourceBudgetOption::GraphReadFoldLimitsStateBytes),
         "{error}"
     );
     query.limits.batch_bytes = NonZeroUsize::new(8).unwrap();
@@ -609,7 +609,7 @@ fn graph_fold_admitted_preflight_refuses_before_allocation_on_state_cap_and_gove
         matches!(
             error,
             HawDBError::ResourceBudgetExceeded(ref e)
-                if e.budget_option == "GraphReadFoldLimits.state_bytes" && !e.retryable
+                if e.budget_option == hawdb_core::ResourceBudgetOption::GraphReadFoldLimitsStateBytes && !e.retryable
         ),
         "{error}"
     );
@@ -1220,7 +1220,7 @@ fn graph_fold_admitted_direct_read_transaction_governed_and_ungoverned() {
     assert!(matches!(
         err,
         HawDBError::ResourceBudgetExceeded(ref e)
-            if e.budget_option == "GraphReadFoldLimits.state_bytes"
+            if e.budget_option == hawdb_core::ResourceBudgetOption::GraphReadFoldLimitsStateBytes
     ));
     assert_eq!(allocations, 1);
 
@@ -1387,7 +1387,7 @@ fn graph_fold_admitted_serialization_refuses_long_escaped_keys_before_buffer_gro
         matches!(
             err,
             HawDBError::ResourceBudgetExceeded(ref e)
-                if e.budget_option == "GraphReadFoldLimits.state_bytes"
+                if e.budget_option == hawdb_core::ResourceBudgetOption::GraphReadFoldLimitsStateBytes
         ),
         "expected state_bytes refusal, got {err}"
     );

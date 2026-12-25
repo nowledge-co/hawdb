@@ -1529,7 +1529,7 @@ fn charge_query_work(
                 requested: 1,
                 used: used as u64,
                 budget: options.max_visited as u64,
-                budget_option: "DiskAnnSearchOptions.max_visited",
+                budget_option: hawdb_core::ResourceBudgetOption::DiskAnnSearchOptionsMaxVisited,
                 message: "DiskANN traversal work budget exhausted".into(),
                 retryable: false,
             }

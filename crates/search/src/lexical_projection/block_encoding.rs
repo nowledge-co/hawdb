@@ -182,7 +182,7 @@ pub(super) fn write_block_with_context(
             requested: length,
             used: 0,
             budget: max_bytes,
-            budget_option: "LexicalProjectionConfig.max_block_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxBlockBytes,
             message: format!("lexical build produced a {length} byte block, exceeding {max_bytes}"),
         }
         .into_error()),

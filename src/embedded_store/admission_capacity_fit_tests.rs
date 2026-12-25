@@ -254,7 +254,7 @@ fn cgroup_300m_admits_typed_read_tx_and_search_modes_with_clamped_executor_budge
                 assert_eq!(enforced_result.get() as u64, expected_result);
                 assert_eq!(
                     result_option,
-                    "RuntimeTaskContext.memory_reservation.result_bytes"
+                    hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationResultBytes
                 );
                 let output = snapshot.query_cypher(
                     "MATCH (m:Memory) RETURN count(m) AS memories",

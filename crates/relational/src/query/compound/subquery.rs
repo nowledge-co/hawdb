@@ -195,7 +195,7 @@ impl SubqueryWork<'_> {
             .ok_or_else(|| HawDBError::Execution("subquery work count overflow".into()))?;
         if next > self.limit {
             return Err(super::super::expression::work_budget_exceeded(
-                "max_candidate_work",
+                hawdb_core::ResourceBudgetOption::MaxCandidateWork,
                 self.used,
                 requested,
                 self.limit,

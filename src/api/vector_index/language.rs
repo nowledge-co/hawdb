@@ -82,13 +82,13 @@ impl VectorIndexLanguageBudget {
                 (
                     self.index_working_bytes.get() as u64,
                     grant.memory_bytes(),
-                    "VectorIndexLanguageBudget.index_working_bytes",
+                    hawdb_core::ResourceBudgetOption::VectorIndexLanguageBudgetIndexWorkingBytes,
                 )
             } else {
                 (
                     self.index_result_bytes.get() as u64,
                     grant.result_bytes(),
-                    "VectorIndexLanguageBudget.index_result_bytes",
+                    hawdb_core::ResourceBudgetOption::VectorIndexLanguageBudgetIndexResultBytes,
                 )
             };
             return Err(HawDBError::from(hawdb_core::ResourceBudgetError {
@@ -296,7 +296,8 @@ impl IndexProvider<'_> {
                 requested: coordinate_bytes as u64,
                 used: 0,
                 budget: working,
-                budget_option: "VectorIndexLanguageBudget.index_working_bytes",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::VectorIndexLanguageBudgetIndexWorkingBytes,
                 message: "embedding leaves no working memory for the index".into(),
                 retryable: false,
             })?;

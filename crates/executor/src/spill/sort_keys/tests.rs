@@ -98,7 +98,13 @@ fn encoded_keys_match_binding_keys_without_materializing_wide_payloads() {
     let budget = NonZeroUsize::new(4096).unwrap();
     let ledger = QueryMemoryLedger::new(budget);
     let account = ledger.account(QueryMemoryClass::BlockingState, "encoded keys", budget);
-    let memory = KeyMemory::new(&account, budget, "test", "expressions", "keys");
+    let memory = KeyMemory::new(
+        &account,
+        budget,
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+        "expressions",
+        "keys",
+    );
     let expected = memory
         .sort(&items, &Catalog::default(), &binding, None)
         .unwrap();

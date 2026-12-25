@@ -1737,7 +1737,7 @@ impl SearchMaintenancePermit {
                 requested: u64::try_from(input_bytes).unwrap_or(u64::MAX),
                 used: 0,
                 budget: u64::try_from(self.admitted_input_bytes).unwrap_or(u64::MAX),
-                budget_option: "admit_search_projection_maintenance(input_bytes)",
+                budget_option: hawdb_core::ResourceBudgetOption::AdmitSearchProjectionMaintenanceInputBytes,
                 message: format!(
                     "search maintenance input ({input_bytes} bytes) exceeds admitted permit budget ({} bytes)",
                     self.admitted_input_bytes

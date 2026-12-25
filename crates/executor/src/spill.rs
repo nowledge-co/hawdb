@@ -2147,10 +2147,13 @@ mod tests {
             assert_eq!(cause.resource, ResourceBudgetKind::MemoryBytes);
             assert_eq!(cause.scope, ResourceBudgetScope::Operator);
             assert_eq!(cause.owner, "MergeTest");
-            assert_eq!(cause.memory_class, Some("blocking_state"));
+            assert_eq!(
+                cause.memory_class,
+                Some(hawdb_core::MemoryClass::BlockingState)
+            );
             assert_eq!(
                 cause.budget_option,
-                "ExecutionMemoryConfig.blocking_operator_bytes"
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes
             );
             let expected = if item_limit == decoded * 2 {
                 (decoded * 3, 0, item_limit)
@@ -2660,7 +2663,7 @@ mod tests {
         assert_eq!(details.owner, "Second");
         assert_eq!(
             details.budget_option,
-            "ExecutionMemoryConfig.max_total_spill_bytes"
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxTotalSpillBytes
         );
         assert_eq!(second_budget.used_bytes(), 40);
         second_writer.finish().unwrap();
@@ -2699,7 +2702,7 @@ mod tests {
         assert_eq!((details.requested, details.used, details.budget), (1, 1, 1));
         assert_eq!(
             details.budget_option,
-            "ExecutionMemoryConfig.max_total_spill_runs"
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxTotalSpillRuns
         );
         assert_eq!(second_budget.run_count(), 0);
         drop(first_run);
@@ -2738,7 +2741,7 @@ mod tests {
             );
             assert_eq!(
                 details.budget_option,
-                "ExecutionMemoryConfig.max_spill_bytes"
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxSpillBytes
             );
             let snapshot = memory.spill_pool_snapshot().unwrap();
             assert_eq!(snapshot.active_bytes, 0);
@@ -2843,7 +2846,7 @@ mod tests {
         assert_eq!((details.requested, details.used, details.budget), (1, 1, 1));
         assert_eq!(
             details.budget_option,
-            "ExecutionMemoryConfig.max_spill_runs"
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxSpillRuns
         );
         assert_eq!(tracker.run_count(), 1);
         assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);

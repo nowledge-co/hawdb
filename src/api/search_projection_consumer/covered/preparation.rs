@@ -302,7 +302,8 @@ impl Database {
                 requested: error.requested,
                 used: 0,
                 budget: error.available,
-                budget_option: "RuntimeGovernor.available_retained_memory_bytes",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::RuntimeGovernorAvailableRetainedMemoryBytes,
                 message: error.to_string(),
                 // The governor decided: within its capacity, other work holds the memory.
                 retryable: error.retryable,

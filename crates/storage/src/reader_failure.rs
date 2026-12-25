@@ -114,7 +114,8 @@ pub(crate) mod tests {
                     requested: 8,
                     used: 8,
                     budget: 8,
-                    budget_option: "reader budget",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
                     message: "reader refused".into(),
                     retryable: false,
                 }),

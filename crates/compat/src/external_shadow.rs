@@ -608,11 +608,11 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
                 "resource": cause.resource.as_str(),
                 "scope": cause.scope.as_str(),
                 "owner": cause.owner,
-                "memory_class": cause.memory_class,
+                "memory_class": cause.memory_class.map(hawdb_core::MemoryClass::as_str),
                 "requested": cause.requested,
                 "used": cause.used,
                 "budget": cause.budget,
-                "budget_option": cause.budget_option,
+                "budget_option": cause.budget_option.as_str(),
             });
             response
         }

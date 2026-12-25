@@ -336,10 +336,13 @@ fn assert_node_memory_budget_refusal(
     assert_eq!(error.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
     assert_eq!(error.scope, scope);
     assert_eq!(error.owner, "retained_node");
-    assert_eq!(error.memory_class, Some("result_materialization"));
+    assert_eq!(
+        error.memory_class,
+        Some(hawdb_core::MemoryClass::ResultMaterialization)
+    );
     assert_eq!(error.budget, budget);
     assert!(u128::from(error.used) + u128::from(error.requested) > u128::from(budget));
-    assert_eq!(error.budget_option, budget_option);
+    assert_eq!(error.budget_option.as_str(), budget_option);
 }
 
 fn assert_task_reservation_refusal(error: RetainedQueryError, query_bytes: u64, result_bytes: u64) {
@@ -702,7 +705,7 @@ fn missing_indexed_node_is_storage_integrity_failure_before_admission() {
         QueryMemoryClass::ResultMaterialization,
         "retained_node",
         db.config.execution_memory.query_memory_bytes,
-        "ExecutionMemoryConfig.query_memory_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
     );
     let mut profile = RetainedQueryProfile::default();
     let error = admit_node(

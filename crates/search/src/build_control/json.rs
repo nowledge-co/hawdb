@@ -94,7 +94,7 @@ pub(crate) fn prepare<'a, T: Serialize>(
             requested: length,
             used: 0,
             budget: max_bytes,
-            budget_option: "max_manifest_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::MaxManifestBytes,
             message: format!("{name} requires {length} bytes, exceeding {max_bytes}"),
         }
         .into_error());

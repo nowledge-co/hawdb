@@ -173,7 +173,7 @@ pub(crate) fn write_binary_frame_with_digest_embedding(
             requested: bytes,
             used: 0,
             budget: max_record_bytes,
-            budget_option: "SearchOutOfCoreGenerationBuildOptions.max_record_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxRecordBytes,
             message: "streamed record exceeds encoded byte admission".into(),
         }
         .into_error());
@@ -369,7 +369,7 @@ pub(crate) fn write_frame(
             requested: bytes,
             used: 0,
             budget: max_record_bytes,
-            budget_option: "SearchOutOfCoreGenerationBuildOptions.max_record_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxRecordBytes,
             message: "streamed record exceeds encoded byte admission".into(),
         }
         .into_error());

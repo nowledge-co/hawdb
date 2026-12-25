@@ -198,11 +198,11 @@ fn extra_fields_for_hawdb_error(error: &HawDBError) -> Option<Box<JsonMap<String
                     "resource": budget.resource.as_str(),
                     "scope": budget.scope.as_str(),
                     "owner": budget.owner,
-                    "memory_class": budget.memory_class,
+                    "memory_class": budget.memory_class.map(hawdb::MemoryClass::as_str),
                     "requested": budget.requested,
                     "used": budget.used,
                     "budget": budget.budget,
-                    "budget_option": budget.budget_option,
+                    "budget_option": budget.budget_option.as_str(),
                 }),
             );
         }

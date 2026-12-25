@@ -203,7 +203,7 @@ fn candidate_ordinals_over_working_budget_are_a_typed_refusal() {
         let Err(error) = set.vector_ordinals_for_layer(
             0,
             required - 1,
-            "VectorSearchExecutionOptions.max_working_bytes",
+            hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
             Some(context.task),
             &mut metrics,
         ) else {
@@ -219,7 +219,7 @@ fn candidate_ordinals_over_working_budget_are_a_typed_refusal() {
                 assert_eq!(details.budget, required - 1);
                 assert_eq!(
                     details.budget_option,
-                    "VectorSearchExecutionOptions.max_working_bytes"
+                    hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes
                 );
             }
             other => panic!("{other:?}"),
@@ -238,7 +238,7 @@ fn candidate_ordinals_keep_funding_after_spill_closes() {
             .vector_ordinals_for_layer(
                 0,
                 1024,
-                "SearchOutOfCoreConfig.max_vector_search_working_bytes",
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes,
                 Some(context.task),
                 &mut metrics,
             )

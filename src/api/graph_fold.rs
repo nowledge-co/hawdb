@@ -292,11 +292,11 @@ fn state_budget_error(requested: usize, used: usize, limit: usize) -> HawDBError
         resource: ResourceBudgetKind::MemoryBytes,
         scope: ResourceBudgetScope::Account,
         owner: "graph fold state".into(),
-        memory_class: Some("result_materialization"),
+        memory_class: Some(hawdb_core::MemoryClass::ResultMaterialization),
         requested: requested as u64,
         used: used as u64,
         budget: limit as u64,
-        budget_option: "GraphReadFoldLimits.state_bytes",
+        budget_option: hawdb_core::ResourceBudgetOption::GraphReadFoldLimitsStateBytes,
         message: "graph fold state exceeds its retained memory allowance".into(),
         retryable: false,
     }

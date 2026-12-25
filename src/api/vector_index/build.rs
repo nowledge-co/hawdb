@@ -391,7 +391,7 @@ fn append(
             requested: 1,
             used: *count as u64,
             budget: options.max_documents.get() as u64,
-            budget_option: "VectorIndexBuildOptions.max_documents",
+            budget_option: hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMaxDocuments,
             message: "complete vector source exceeds document admission".into(),
             retryable: false,
         }

@@ -598,7 +598,8 @@ fn working_memory_refusal(
         requested: bytes(requested),
         used: bytes(used),
         budget: bytes(budget),
-        budget_option: "VectorSearchExecutionOptions.max_working_bytes",
+        budget_option:
+            hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
         message,
         retryable: false,
     }

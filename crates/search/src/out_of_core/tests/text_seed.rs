@@ -148,7 +148,7 @@ fn assert_producer_parity(reader: &SearchOutOfCoreReader, documents: &[SearchDoc
             if matches > 0 {
                 assert!(matches!(reader.complete_text_seed_scores_with_context(
                     text, matches - 1, &account, &task, |id| Ok(excluded != Some(id)),
-                ), Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates"));
+                ), Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates));
                 assert_eq!(ledger.snapshot().used_bytes, 0);
             }
         }

@@ -20,8 +20,12 @@ fn discovery_budget_exhausted(
                 && cause.budget == DISCOVERY_CANDIDATE_ROWS as u64 =>
         {
             match cause.budget_option {
-                "max_candidate_work" => caller.max_candidate_work > DISCOVERY_CANDIDATE_ROWS,
-                "max_intermediate_rows" => caller.max_intermediate_rows > DISCOVERY_CANDIDATE_ROWS,
+                hawdb_core::ResourceBudgetOption::MaxCandidateWork => {
+                    caller.max_candidate_work > DISCOVERY_CANDIDATE_ROWS
+                }
+                hawdb_core::ResourceBudgetOption::MaxIntermediateRows => {
+                    caller.max_intermediate_rows > DISCOVERY_CANDIDATE_ROWS
+                }
                 _ => false,
             }
         }

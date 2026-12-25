@@ -7495,7 +7495,7 @@ fn complete_text_native_projection_queries_preserve_scores_and_candidate_coverag
                 );
             if cap == 1 {
                 assert!(
-                    matches!(result, Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates")
+                    matches!(result, Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates)
                 );
                 assert!(rows.is_empty());
             } else {

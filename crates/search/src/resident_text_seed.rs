@@ -357,7 +357,7 @@ pub(crate) fn complete_candidate_budget_error(limit: usize, requested: usize) ->
         requested: requested as u64,
         used: 0,
         budget: limit as u64,
-        budget_option: "text_search.maxCandidates",
+        budget_option: hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates,
         message: "complete lexical domain exceeds its candidate ceiling".into(),
         retryable: false,
     }
@@ -532,7 +532,7 @@ mod tests {
         for cap in [0, 1] {
             assert!(
                 matches!(index.complete_text_seed_scores_with_context("graph", &filters, cap, &memory, &task),
-                Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates" && cause.budget == cap as u64)
+                Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates && cause.budget == cap as u64)
             );
         }
         assert!(index

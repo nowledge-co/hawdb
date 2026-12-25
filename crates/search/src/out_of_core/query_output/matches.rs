@@ -126,7 +126,7 @@ impl Memory<'_> {
                             requested: required,
                             used: limits.used.saturating_add(previous),
                             budget: limits.bytes,
-                            budget_option: "SearchOutOfCoreConfig.max_matched_span_bytes",
+                            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMatchedSpanBytes,
                             message: "search matched-span hydration exceeds its byte budget".into(),
                             retryable: false,
                         }

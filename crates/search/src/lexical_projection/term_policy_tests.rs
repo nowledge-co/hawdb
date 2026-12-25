@@ -200,7 +200,7 @@ fn term_policy_query_and_delta_exact_memory_boundaries() {
                         requested: query_bytes,
                         used: 0,
                         budget: limit,
-                        budget_option: "LexicalProjectionConfig.query_memory_bytes",
+                        budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigQueryMemoryBytes,
                         message: format!(
                             "lexical query streams require {query_bytes} bytes, exceeding {limit}"
                         ),

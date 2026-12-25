@@ -394,7 +394,7 @@ fn configured_sql_row_limits_refuse_work_instead_of_returning_partial_aggregates
                 if cause.resource == ResourceBudgetKind::WorkUnits
                     && cause.scope == ResourceBudgetScope::Query
                     && cause.owner == "relational SQL"
-                    && cause.budget_option == "max_intermediate_rows"
+                    && cause.budget_option == hawdb::ResourceBudgetOption::MaxIntermediateRows
                     && cause.budget == 2),
             "unexpected refusal: {error:?}"
         );
@@ -1482,7 +1482,7 @@ fn assert_host_row_ceiling(error: hawdb::HawDBError) {
             || matches!(&error, hawdb::HawDBError::Execution(message)
                 if message.contains("max_mutation_result_rows 2"))
             || matches!(&error, hawdb::HawDBError::ResourceBudgetExceeded(cause)
-                if cause.budget_option == "MutationLimits.max_result_rows" && cause.budget == 2),
+                if cause.budget_option == hawdb::ResourceBudgetOption::MutationLimitsMaxResultRows && cause.budget == 2),
         "unexpected host-ceiling refusal: {error}"
     );
 }

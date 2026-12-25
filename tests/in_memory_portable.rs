@@ -1010,7 +1010,11 @@ fn json_expression_positions_share_configured_and_runtime_memory_admission() {
                 };
                 assert_eq!(cause.budget, 8192, "{query}");
                 assert!(cause.requested > 8192, "{query}: {cause:?}");
-                assert_eq!(cause.memory_class, Some(*memory_class), "{query}");
+                assert_eq!(
+                    cause.memory_class.map(hawdb::MemoryClass::as_str),
+                    Some(*memory_class),
+                    "{query}"
+                );
                 let (scope, origin) = if configured == 8192 {
                     (
                         ResourceBudgetScope::Account,
@@ -1023,7 +1027,7 @@ fn json_expression_positions_share_configured_and_runtime_memory_admission() {
                     )
                 };
                 assert_eq!(cause.scope, scope, "{query}");
-                assert_eq!(cause.budget_option, origin, "{query}");
+                assert_eq!(cause.budget_option.as_str(), origin, "{query}");
             } else {
                 let result = result.unwrap_or_else(|error| panic!("{query}: {error}"));
                 assert_eq!(

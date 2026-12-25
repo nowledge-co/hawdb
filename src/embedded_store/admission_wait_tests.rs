@@ -1377,7 +1377,10 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
         let HawDBError::ResourceBudgetExceeded(budget) = &error else {
             panic!("a mid-checkpoint refusal must stay typed, got {error:?}");
         };
-        assert_eq!(budget.memory_class, Some("checkpoint_working_memory"));
+        assert_eq!(
+            budget.memory_class,
+            Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+        );
         assert_eq!(error.code(), "resource_budget_exceeded");
         // The charge fits the governor's capacity and other work holds the
         // memory: the governor's decision is retryable (#2091).

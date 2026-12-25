@@ -650,7 +650,7 @@ fn overlapping_compaction_spool_budget_failure_preserves_the_manifest() {
             HawDBError::ResourceBudgetExceeded(budget)
                 if !budget.retryable
                     && budget.resource == hawdb_core::ResourceBudgetKind::SpillBytes
-                    && budget.budget_option == "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes"
+                    && budget.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes
                     && budget.message == "compaction input spool exceeds admission"
         ),
         "expected typed ResourceBudgetExceeded, got {error:?}"

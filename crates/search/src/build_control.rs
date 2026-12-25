@@ -38,7 +38,7 @@ pub(crate) struct ConfiguredBudgetRefusal<'a> {
     pub requested: u64,
     pub used: u64,
     pub budget: u64,
-    pub budget_option: &'static str,
+    pub budget_option: hawdb_core::ResourceBudgetOption,
     pub message: String,
 }
 

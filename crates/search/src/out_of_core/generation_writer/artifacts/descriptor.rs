@@ -267,7 +267,7 @@ impl DescriptorBudget {
                 requested: bytes,
                 used: self.bytes,
                 budget: self.max_bytes,
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_descriptor_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxDescriptorBytes,
                 message: format!(
                     "search generation descriptor working set requires {projected} bytes, exceeding {}",
                     self.max_bytes

@@ -85,7 +85,7 @@ fn check_candidate_budget(resource: ResourceBudgetKind) {
             requested: 44,
             used: 0,
             budget: 43,
-            budget_option: "SearchOutOfCoreConfig.max_candidate_block_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxCandidateBlockBytes,
             message: format!(
                 "search candidate block for layer 0 segment {segment_id} requires 44 bytes, exceeding 43"
             ),
@@ -99,7 +99,7 @@ fn check_candidate_budget(resource: ResourceBudgetKind) {
             requested: 22,
             used: 88,
             budget: 109,
-            budget_option: "SearchOutOfCoreConfig.max_candidate_spill_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxCandidateSpillBytes,
             message: "search candidate spill requires 110 bytes, exceeding 109".to_string(),
             retryable: false,
         },

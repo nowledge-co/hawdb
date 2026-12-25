@@ -251,7 +251,7 @@ impl<'a> RelationalPipelineState<'a> {
         })?;
         if self.candidate_work > self.max_candidate_work {
             return Err(super::expression::work_budget_exceeded(
-                "max_candidate_work",
+                hawdb_core::ResourceBudgetOption::MaxCandidateWork,
                 self.candidate_work - 1,
                 1,
                 self.max_candidate_work,

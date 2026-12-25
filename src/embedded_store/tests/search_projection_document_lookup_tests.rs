@@ -237,7 +237,8 @@ fn out_of_core_lookup_count_refusal_names_max_hydrated_documents() {
             assert_eq!(details.requested, 3, "{details:?}");
             assert_eq!(details.budget, 2, "{details:?}");
             assert_eq!(
-                details.budget_option, "SearchOutOfCoreConfig.max_hydrated_documents",
+                details.budget_option,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedDocuments,
                 "{details:?}"
             );
         }

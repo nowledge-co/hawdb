@@ -583,7 +583,8 @@ fn public_lookup_reports_missing_ids_and_keeps_damage_a_storage_error() {
             assert_eq!(details.requested, 3, "{details:?}");
             assert_eq!(details.budget, 2, "{details:?}");
             assert_eq!(
-                details.budget_option, "SearchOutOfCoreConfig.max_hydrated_documents",
+                details.budget_option,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedDocuments,
                 "{details:?}"
             );
         }
@@ -692,7 +693,7 @@ fn differential_cases(cases: usize) {
                         if details.requested == requested
                             && details.used == required - requested
                             && details.budget == required - 1
-                            && details.budget_option == "SearchOutOfCoreConfig.max_hydrated_bytes"
+                            && details.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes
                 ),
                 "case {case}"
             );
@@ -734,7 +735,7 @@ fn differential_cases(cases: usize) {
                     if details.requested == requested
                         && details.used == previous_hits + span_bytes - requested
                         && details.budget == limit
-                        && details.budget_option == "SearchOutOfCoreConfig.max_matched_span_bytes"
+                        && details.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMatchedSpanBytes
             ),
             "span case {case}"
         );

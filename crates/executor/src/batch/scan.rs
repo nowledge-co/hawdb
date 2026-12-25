@@ -1276,11 +1276,11 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
                 resource: ResourceBudgetKind::MemoryBytes,
                 scope: ResourceBudgetScope::Operator,
                 owner: "AdjacencyExpandExec output".to_string(),
-                memory_class: Some(QueryMemoryClass::PipelineBatch.as_str()),
+                memory_class: Some(hawdb_core::MemoryClass::PipelineBatch),
                 requested: candidate_bytes as u64,
                 used: 0,
                 budget: batch_payload_bytes as u64,
-                budget_option: "ExecutionMemoryConfig.batch_payload_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes,
                 message: format!(
                     "intermediate row uses {candidate_bytes} bytes, exceeding the per-row batch_payload_bytes ceiling {batch_payload_bytes}; releasing buffered rows cannot make this row fit"
                 ),
@@ -1480,13 +1480,16 @@ mod expand_output_tests {
                     assert_eq!(cause.resource, ResourceBudgetKind::MemoryBytes);
                     assert_eq!(cause.scope, ResourceBudgetScope::Operator);
                     assert_eq!(cause.owner, "AdjacencyExpandExec output");
-                    assert_eq!(cause.memory_class, Some("pipeline_batch"));
+                    assert_eq!(
+                        cause.memory_class,
+                        Some(hawdb_core::MemoryClass::PipelineBatch)
+                    );
                     assert_eq!(cause.requested, bytes as u64);
                     assert_eq!(cause.used, 0);
                     assert_eq!(cause.budget, (bytes - 1) as u64);
                     assert_eq!(
                         cause.budget_option,
-                        "ExecutionMemoryConfig.batch_payload_bytes"
+                        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
                     );
                     assert_eq!(copies.get(), 0);
                     assert_eq!(flushes.get(), 0);

@@ -137,7 +137,7 @@ impl selected_body::Consumer for Capture<'_> {
                 requested: bytes,
                 used: *self.spool_bytes,
                 budget: self.writer.options.max_spool_bytes.get(),
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes,
                 message: "compaction input spool exceeds admission".into(),
             }
             .into_error());
@@ -272,7 +272,7 @@ pub(super) fn copy(
                 requested: header_bytes,
                 used: spool_bytes,
                 budget: writer.options.max_spool_bytes.get(),
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes,
                 message: "compaction input spool exceeds admission".into(),
             }
             .into_error());

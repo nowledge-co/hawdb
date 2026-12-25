@@ -580,7 +580,8 @@ impl SpillPool {
                 requested: 1,
                 used: state.active_runs as u64,
                 budget: state.limits.max_total_runs as u64,
-                budget_option: "ExecutionMemoryConfig.max_total_spill_runs",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxTotalSpillRuns,
                 message: format!(
                     "{operator} exceeded shared max_total_spill_runs {}",
                     state.limits.max_total_runs
@@ -615,7 +616,8 @@ impl SpillPool {
                     requested: bytes,
                     used: state.active_bytes,
                     budget: state.limits.max_total_bytes,
-                    budget_option: "ExecutionMemoryConfig.max_total_spill_bytes",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxTotalSpillBytes,
                     message: format!(
                     "{operator} exceeded shared max_total_spill_bytes {} (next active total {})",
                     state.limits.max_total_bytes,
@@ -681,7 +683,7 @@ impl SpillPool {
                     requested: bytes,
                     used: state.unreflected_reserved_bytes,
                     budget: available.saturating_sub(state.limits.min_free_bytes),
-                    budget_option: "ExecutionMemoryConfig.min_spill_free_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMinSpillFreeBytes,
                     message: format!(
                     "{operator} cannot preserve min_spill_free_bytes {}: filesystem has {available} bytes available and {bytes} bytes were requested",
                     state.limits.min_free_bytes
@@ -1027,7 +1029,7 @@ mod tests {
         assert_eq!((details.requested, details.used, details.budget), (8, 0, 7));
         assert_eq!(
             details.budget_option,
-            "ExecutionMemoryConfig.min_spill_free_bytes"
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMinSpillFreeBytes
         );
         assert_eq!(pool.snapshot().active_bytes, 0);
         assert_eq!(pool.snapshot().free_space_probe_count, 2);

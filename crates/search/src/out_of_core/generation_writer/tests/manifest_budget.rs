@@ -353,7 +353,7 @@ fn configured_build_budgets_refuse_with_typed_non_poisoning_errors() {
             panic!("{label}: expected ResourceBudgetExceeded, got {error:?}");
         };
         assert_eq!(refusal.resource, *expected_kind, "{label}");
-        assert_eq!(refusal.budget_option, *expected_option, "{label}");
+        assert_eq!(refusal.budget_option.as_str(), *expected_option, "{label}");
         assert!(!refusal.retryable, "{label}");
         assert!(!error.is_retryable(), "{label}");
         assert!(

@@ -241,7 +241,7 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
         let key_memory = KeyMemory::new(
             &blocking_account,
             context.memory.query_memory_bytes,
-            "ExecutionMemoryConfig.query_memory_bytes",
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             "SortExec expressions",
             "SortExec keys",
         );
@@ -522,7 +522,7 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
         let key_memory = KeyMemory::new(
             &blocking_account,
             context.memory.query_memory_bytes,
-            "ExecutionMemoryConfig.query_memory_bytes",
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             "TopNExec expressions",
             "TopNExec keys",
         );
@@ -1028,7 +1028,7 @@ fn merge_sort_run_pair(
     let key_memory = KeyMemory::new(
         blocking_account,
         memory.query_memory_bytes,
-        "ExecutionMemoryConfig.query_memory_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
         "SortExec merge expressions",
         "SortExec merge keys",
     );
@@ -1103,7 +1103,7 @@ pub fn merge_sort_runs(
     let key_memory = KeyMemory::new(
         blocking_account,
         memory_budget,
-        "merge_sort_runs(memory_budget)",
+        hawdb_core::ResourceBudgetOption::MergeSortRunsMemoryBudget,
         "SortExec merge expressions",
         "SortExec merge keys",
     );

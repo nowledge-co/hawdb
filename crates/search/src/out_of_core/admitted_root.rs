@@ -172,7 +172,7 @@ impl OpenedRoot {
                 requested: metadata_bytes,
                 used: 0,
                 budget,
-                budget_option: "RuntimePermit.request.memory_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::RuntimePermitRequestMemoryBytes,
                 message: "search query metadata exceeds working admission".into(),
                 retryable: false,
             }

@@ -678,7 +678,7 @@ fn out_of_core_exact_vector_window_and_hydration_caps_are_typed_budget_errors() 
             HawDBError::ResourceBudgetExceeded(details) => {
                 assert_eq!(details.resource, ResourceBudgetKind::MetadataEntries);
                 assert_eq!(details.budget, budget, "{details:?}");
-                assert_eq!(details.budget_option, option, "{details:?}");
+                assert_eq!(details.budget_option.as_str(), option, "{details:?}");
             }
             other => panic!("{other:?}"),
         }
@@ -866,7 +866,7 @@ fn check_vector_execution_options(diskann: bool) {
                 if details.resource == hawdb_core::ResourceBudgetKind::MetadataEntries
                     && details.budget == 0
                     && details.budget_option
-                        == "VectorSearchExecutionOptions.max_working_bytes"),
+                        == hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes),
             "{memory_error:?}"
         );
         assert!(memory_error
@@ -999,7 +999,7 @@ fn out_of_core_hydration_and_candidate_budgets_fail_closed() {
     assert!(matches!(
         error,
         HawDBError::ResourceBudgetExceeded(details)
-            if details.budget_option == "SearchOutOfCoreConfig.max_hydrated_bytes"
+            if details.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes
     ));
 
     let span_config = SearchOutOfCoreConfig {
@@ -2243,7 +2243,7 @@ fn mutation_rabitq_budget_fallback_is_exact_observable_and_failure_specific() {
     let assert_allowlist_refusal = |error: HawDBError, budget_option: &str| match error {
         HawDBError::ResourceBudgetExceeded(details) => {
             assert_eq!(details.resource, ResourceBudgetKind::MemoryBytes);
-            assert_eq!(details.budget_option, budget_option, "{details:?}");
+            assert_eq!(details.budget_option.as_str(), budget_option, "{details:?}");
             assert!(details.requested > details.budget, "{details:?}");
         }
         other => panic!("{other:?}"),
@@ -2947,7 +2947,7 @@ fn out_of_core_mutation_working_budget_is_enforced_only_for_mutation_closures() 
                 && cause.scope == hawdb_core::ResourceBudgetScope::Operator
                 && cause.owner == "search mutation-run reader"
                 && cause.budget == 1
-                && cause.budget_option == "SearchOutOfCoreConfig.max_mutation_working_bytes"),
+                && cause.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMutationWorkingBytes),
         "{error}"
     );
     fs::remove_dir_all(path).unwrap();

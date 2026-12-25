@@ -93,7 +93,8 @@ pub fn explicit_checkpoint_refusal_is_retryable(error: &hawdb::HawDBError) -> bo
     match error {
         hawdb::HawDBError::RuntimeAdmissionRefused(refusal) => refusal.retryable,
         hawdb::HawDBError::ResourceBudgetExceeded(budget) => {
-            budget.memory_class == Some("checkpoint_working_memory") && budget.retryable
+            budget.memory_class == Some(hawdb::MemoryClass::CheckpointWorkingMemory)
+                && budget.retryable
         }
         _ => false,
     }

@@ -1071,7 +1071,7 @@ impl PreflightPredicateMemory {
                 crate::QueryMemoryClass::ExternalRead,
                 "mutation preflight predicate",
                 memory.query_memory_bytes,
-                "ExecutionMemoryConfig.query_memory_bytes",
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             ),
         }
     }

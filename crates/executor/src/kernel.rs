@@ -34,7 +34,7 @@ pub struct OperatorMemoryTracker {
     pub used_bytes: usize,
     pub peak_bytes: usize,
     lease: Option<QueryMemoryLease>,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     soft_target_bytes: usize,
     target_checks_remaining: u8,
 }
@@ -46,7 +46,7 @@ impl OperatorMemoryTracker {
             used_bytes: 0,
             peak_bytes: 0,
             lease: None,
-            budget_option: "OperatorMemoryTracker::new(budget_bytes)",
+            budget_option: hawdb_core::ResourceBudgetOption::OperatorMemoryTrackerNewBudgetBytes,
             soft_target_bytes: budget_bytes.get(),
             target_checks_remaining: 0,
         }
@@ -62,7 +62,8 @@ impl OperatorMemoryTracker {
                     .reserve(0)
                     .expect("zero-byte query memory reservation cannot fail"),
             ),
-            budget_option: "OperatorMemoryTracker::with_account(budget_bytes)",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::OperatorMemoryTrackerWithAccountBudgetBytes,
             soft_target_bytes: budget_bytes.get(),
             target_checks_remaining: 0,
         }
@@ -73,7 +74,8 @@ impl OperatorMemoryTracker {
         account: QueryMemoryAccount,
     ) -> Self {
         Self {
-            budget_option: "ExecutionMemoryConfig.blocking_operator_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
             ..Self::with_account(budget_bytes, account)
         }
     }
@@ -121,7 +123,7 @@ impl OperatorMemoryTracker {
                 requested,
                 self.used_bytes,
                 self.budget_bytes,
-                "ExecutionMemoryConfig.blocking_operator_bytes",
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
                 message,
             );
         }
@@ -727,7 +729,8 @@ impl SpillBudgetTracker {
                     requested: 1,
                     used: current as u64,
                     budget: self.max_runs as u64,
-                    budget_option: "ExecutionMemoryConfig.max_spill_runs",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxSpillRuns,
                     message: format!(
                         "{} exceeded max_spill_runs {}",
                         self.operator, self.max_runs
@@ -774,7 +777,8 @@ impl SpillBudgetTracker {
                     requested: bytes,
                     used: current,
                     budget: self.max_bytes,
-                    budget_option: "ExecutionMemoryConfig.max_spill_bytes",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigMaxSpillBytes,
                     message,
                     retryable: false,
                 })
@@ -1070,11 +1074,14 @@ mod tests {
         assert_eq!(cause.resource, ResourceBudgetKind::MemoryBytes);
         assert_eq!(cause.scope, ResourceBudgetScope::Operator);
         assert_eq!(cause.owner, "custom operator");
-        assert_eq!(cause.memory_class, Some("blocking_state"));
+        assert_eq!(
+            cause.memory_class,
+            Some(hawdb_core::MemoryClass::BlockingState)
+        );
         assert_eq!((cause.requested, cause.used, cause.budget), (1, 8, 8));
         assert_eq!(
             cause.budget_option,
-            "OperatorMemoryTracker::with_account(budget_bytes)"
+            hawdb_core::ResourceBudgetOption::OperatorMemoryTrackerWithAccountBudgetBytes
         );
         assert_eq!((tracker.used_bytes, tracker.peak_bytes), (8, 8));
         assert_eq!(ledger.snapshot().used_bytes, 8);
@@ -1092,7 +1099,7 @@ mod tests {
         let cause = refusal(tracker.try_charge(1).unwrap_err());
         assert_eq!(
             cause.budget_option,
-            "OperatorMemoryTracker::new(budget_bytes)"
+            hawdb_core::ResourceBudgetOption::OperatorMemoryTrackerNewBudgetBytes
         );
         assert_eq!(cause.memory_class, None);
         assert_eq!(cause.requested, 1);
@@ -1129,11 +1136,14 @@ mod tests {
         target.try_charge(2).unwrap();
         let cause = refusal(source.transfer_to(4, &mut target, 3).unwrap_err());
         assert_eq!(cause.owner, "target");
-        assert_eq!(cause.memory_class, Some("blocking_state"));
+        assert_eq!(
+            cause.memory_class,
+            Some(hawdb_core::MemoryClass::BlockingState)
+        );
         assert_eq!((cause.requested, cause.used, cause.budget), (3, 2, 4));
         assert_eq!(
             cause.budget_option,
-            "ExecutionMemoryConfig.blocking_operator_bytes"
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes
         );
         assert_eq!((source.used_bytes, target.used_bytes), (6, 2));
         assert_eq!(ledger.snapshot().used_bytes, 8);

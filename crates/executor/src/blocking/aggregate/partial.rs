@@ -157,7 +157,7 @@ pub(super) fn stream_partial_aggregate_batches(
     let key_memory = KeyMemory::new(
         &blocking_account,
         memory.query_memory_bytes,
-        "ExecutionMemoryConfig.query_memory_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
         "AggregateExec expressions",
         "AggregateExec keys",
     );

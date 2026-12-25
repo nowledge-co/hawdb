@@ -125,7 +125,7 @@ impl<'a> QueryOutputAccumulator<'a> {
             limits,
             result_memory_budget,
             memory_ledger,
-            "QueryMemoryLedger::account(budget_bytes)",
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
             memory_mode,
             consumer,
         )
@@ -135,7 +135,7 @@ impl<'a> QueryOutputAccumulator<'a> {
         limits: OutputLimits,
         result_memory_budget: NonZeroUsize,
         memory_ledger: &QueryMemoryLedger,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         memory_mode: ConsumerMemoryMode,
         consumer: &'a mut dyn FnMut(Row) -> Result<()>,
     ) -> Result<Self> {
@@ -168,7 +168,7 @@ impl<'a> QueryOutputAccumulator<'a> {
             limits,
             result_memory_budget,
             memory_ledger,
-            "QueryMemoryLedger::account(budget_bytes)",
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
         )
     }
 
@@ -176,7 +176,7 @@ impl<'a> QueryOutputAccumulator<'a> {
         limits: OutputLimits,
         result_memory_budget: NonZeroUsize,
         memory_ledger: &QueryMemoryLedger,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
     ) -> Result<Self> {
         let result_account = memory_ledger.account_with_budget_option(
             QueryMemoryClass::ResultMaterialization,
@@ -203,7 +203,7 @@ impl<'a> QueryOutputAccumulator<'a> {
         limits: OutputLimits,
         result_memory_budget: NonZeroUsize,
         memory_ledger: &QueryMemoryLedger,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         delivery: StreamDelivery,
         consumer: &'a mut BorrowedRowConsumer<'a>,
     ) -> Result<Self> {

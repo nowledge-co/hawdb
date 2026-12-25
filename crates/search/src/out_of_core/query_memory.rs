@@ -57,11 +57,11 @@ impl Working {
         let (bytes, option) = match reservation {
             Some(reserved) if reserved < max_working_bytes => (
                 reserved,
-                "RuntimeTaskContext.memory_reservation.memory_bytes",
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
             ),
             _ => (
                 max_working_bytes,
-                "VectorSearchExecutionOptions.max_working_bytes",
+                hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
             ),
         };
         let bytes = NonZeroUsize::new(bytes)
@@ -407,7 +407,7 @@ impl SearchOutOfCoreReader {
                     BoundedScoreCollector::with_context(
                         Some(limit),
                         self.config.max_score_entries.get(),
-                        MAX_SCORE_ENTRIES_OPTION,
+                        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
                         context,
                     )
                 })

@@ -88,7 +88,7 @@ fn byte_admission_checks_the_entire_batch_before_any_output() {
     assert!(matches!(error, HawDBError::ResourceBudgetExceeded(ref e)
         if e.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
         && e.scope == hawdb_core::ResourceBudgetScope::Operator
-        && e.budget_option == "ExecutionMemoryConfig.batch_payload_bytes"
+        && e.budget_option == hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
         && e.budget == limit as u64 && e.requested > e.budget));
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }

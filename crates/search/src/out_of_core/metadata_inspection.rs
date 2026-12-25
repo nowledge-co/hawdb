@@ -122,7 +122,7 @@ pub(super) fn inspect(
             ResourceBudgetKind::MemoryBytes,
             length,
             limits.max_manifest_bytes.get(),
-            "SearchMetadataInspectionLimits.max_manifest_bytes",
+            hawdb_core::ResourceBudgetOption::SearchMetadataInspectionLimitsMaxManifestBytes,
         )?;
     }
     let bytes = admission.read_unbound_file(&head, limits.max_manifest_bytes.get())?;
@@ -132,7 +132,7 @@ pub(super) fn inspect(
         ResourceBudgetKind::MemoryBytes,
         decode_bytes as u64,
         limits.max_decoded_bytes.get() as u64,
-        "SearchMetadataInspectionLimits.max_decoded_bytes",
+        hawdb_core::ResourceBudgetOption::SearchMetadataInspectionLimitsMaxDecodedBytes,
     )?;
     let _decode = admission.scratch(decode_bytes)?;
     let manifest = SearchOutOfCoreManifestBody::decode_with_context(&bytes, Some(&task))?;
@@ -145,7 +145,7 @@ pub(super) fn inspect(
         ResourceBudgetKind::MetadataEntries,
         entries as u64,
         limits.max_manifest_entries.get() as u64,
-        "SearchMetadataInspectionLimits.max_manifest_entries",
+        hawdb_core::ResourceBudgetOption::SearchMetadataInspectionLimitsMaxManifestEntries,
     )?;
     crate::build_control::checkpoint(&task)?;
     let report = SearchMetadataInspectionReport {
@@ -173,7 +173,7 @@ fn require_limit(
     resource: ResourceBudgetKind,
     requested: u64,
     budget: u64,
-    option: &'static str,
+    option: hawdb_core::ResourceBudgetOption,
 ) -> Result<()> {
     if requested <= budget {
         return Ok(());

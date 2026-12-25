@@ -1197,13 +1197,16 @@ fn legacy_merge_refusal_preserves_explicit_budget_origin_and_releases_state() {
             assert_eq!(cause.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
             assert_eq!(cause.scope, hawdb_core::ResourceBudgetScope::Operator);
             assert_eq!(cause.owner, "legacy merge");
-            assert_eq!(cause.memory_class, Some("blocking_state"));
+            assert_eq!(
+                cause.memory_class,
+                Some(hawdb_core::MemoryClass::BlockingState)
+            );
             assert_eq!(cause.budget, budget as u64);
             assert_eq!(cause.used, key_bytes as u64);
             assert_eq!(cause.requested, key_bytes as u64);
             assert_eq!(
                 cause.budget_option,
-                "OperatorMemoryTracker::with_account(budget_bytes)"
+                hawdb_core::ResourceBudgetOption::OperatorMemoryTrackerWithAccountBudgetBytes
             );
             assert!(output.is_empty());
         }
@@ -1238,7 +1241,7 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
             let key_memory = KeyMemory::new(
                 &account,
                 memory.query_memory_bytes,
-                "ExecutionMemoryConfig.query_memory_bytes",
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
                 "merge expressions",
                 "merge keys",
             );
@@ -1344,9 +1347,12 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
                 assert!(cause.requested > 8192);
                 assert_eq!(
                     cause.budget_option,
-                    "ExecutionMemoryConfig.query_memory_bytes"
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes
                 );
-                assert_eq!(cause.memory_class, Some("blocking_state"));
+                assert_eq!(
+                    cause.memory_class,
+                    Some(hawdb_core::MemoryClass::BlockingState)
+                );
                 assert!(output.is_empty());
             } else {
                 result.unwrap();

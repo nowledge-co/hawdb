@@ -153,11 +153,11 @@ impl RelationalState {
                     resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
                     scope: hawdb_core::ResourceBudgetScope::Query,
                     owner: "canonical point decode".into(),
-                    memory_class: Some("pipeline_batch"),
+                    memory_class: Some(hawdb_core::MemoryClass::PipelineBatch),
                     requested: requested_bytes,
                     used: 0,
                     budget: available_bytes,
-                    budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
                     message: "canonical point decode exceeded remaining allocation admission"
                         .into(),
                     // Only a governor denial within its capacity can pass on retry.

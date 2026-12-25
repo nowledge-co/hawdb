@@ -24,7 +24,8 @@ fn assert_memory_refusal(
             requested,
             used,
             budget,
-            budget_option: "LexicalProjectionConfig.query_memory_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::LexicalProjectionConfigQueryMemoryBytes,
             message: message.into(),
             retryable: false,
         }

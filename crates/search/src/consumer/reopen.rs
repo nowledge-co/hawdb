@@ -61,7 +61,7 @@ impl ConsumerReadSlot {
                 requested: CONSUMER_REOPEN_MEMORY_BOUND,
                 used: 0,
                 budget,
-                budget_option: "RuntimePermit.request.memory_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::RuntimePermitRequestMemoryBytes,
                 message: "Consumer reopen control exceeds working admission".into(),
                 retryable: false,
             }

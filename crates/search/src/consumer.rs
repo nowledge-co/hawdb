@@ -743,7 +743,7 @@ impl ConsumerCandidateOutput<'_, '_> {
                     requested: length,
                     used: 0,
                     budget: self.remaining_bytes,
-                    budget_option: "ConsumerCandidateSession.remaining_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::ConsumerCandidateSessionRemainingBytes,
                     message: format!(
                         "consumer candidate artifact requires {length} bytes, exceeding remaining {}",
                         self.remaining_bytes
@@ -857,7 +857,7 @@ impl ConsumerCandidateOutput<'_, '_> {
                 requested: length_u64,
                 used: 0,
                 budget: self.remaining_bytes,
-                budget_option: "ConsumerCandidateSession.remaining_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::ConsumerCandidateSessionRemainingBytes,
                 message: format!(
                     "consumer generation metadata requires {length_u64} bytes, exceeding remaining {}",
                     self.remaining_bytes

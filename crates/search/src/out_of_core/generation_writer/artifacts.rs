@@ -658,7 +658,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
                     requested: length as u64,
                     used: 0,
                     budget: limit,
-                    budget_option: "SearchOutOfCoreGenerationBuildOptions.max_vector_segment_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxVectorSegmentBytes,
                     message: format!(
                         "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
                     ),
@@ -705,7 +705,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
                 requested: length as u64,
                 used: 0,
                 budget: limit,
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_vector_segment_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxVectorSegmentBytes,
                 message: format!(
                     "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
                 ),

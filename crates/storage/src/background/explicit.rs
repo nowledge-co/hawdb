@@ -647,11 +647,12 @@ pub fn checkpoint_memory_refusal(error: &CheckpointWorkError, owner: &str) -> Ha
         resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
         scope: hawdb_core::ResourceBudgetScope::Operator,
         owner: owner.into(),
-        memory_class: Some("checkpoint_working_memory"),
+        memory_class: Some(hawdb_core::MemoryClass::CheckpointWorkingMemory),
         requested,
         used: 0,
         budget,
-        budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+        budget_option:
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
         message: format!("{owner} exceeded the checkpoint memory reservation: {error}"),
         retryable,
     }

@@ -421,7 +421,7 @@ fn read_selected_blocks(
                             requested: vector_bytes,
                             used: previous_used,
                             budget: limit,
-                            budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+                            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
                             message: format!(
                                 "search hydration requires {total} bytes, exceeding {limit}"
                             ),
@@ -511,7 +511,8 @@ fn select_block_records(
                 requested: bytes,
                 used: budget.used.saturating_add(previous_bytes),
                 budget: budget.limit,
-                budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
                 message: "selected documents exceed hydration byte budget".into(),
                 retryable: false,
             }
@@ -611,7 +612,8 @@ fn select_records(
                     requested: bytes,
                     used: budget.used.saturating_add(previous_bytes),
                     budget: budget.limit,
-                    budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
                     message: "selected documents exceed hydration byte budget".into(),
                     retryable: false,
                 }

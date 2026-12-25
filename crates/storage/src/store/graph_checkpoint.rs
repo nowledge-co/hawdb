@@ -559,12 +559,11 @@ impl GraphStore {
                     resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
                     scope: hawdb_core::ResourceBudgetScope::Operator,
                     owner: "relational row-page compaction".to_string(),
-                    memory_class: Some("materialized_checkpoint_sidecars"),
+                    memory_class: Some(hawdb_core::MemoryClass::MaterializedCheckpointSidecars),
                     requested: materialized_estimate,
                     used: 0,
                     budget: limit,
-                    budget_option:
-                        "RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::RelationalRowPageCompactionConfigMaxMaterializedCheckpointBytes,
                     message: format!(
                         "row-page compaction exceeds its materialized checkpoint allowance: \
                          estimated {materialized_estimate} bytes exceeds limit {limit} bytes \

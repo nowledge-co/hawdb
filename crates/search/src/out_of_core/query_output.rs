@@ -188,7 +188,7 @@ impl<'a> Frame<'a> {
                 requested: bytes as u64,
                 used: memory.bytes() as u64,
                 budget: self.limit as u64,
-                budget_option: "RuntimePermit.request.result_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::RuntimePermitRequestResultBytes,
                 message: "search output exceeds admitted retained capacity".into(),
                 retryable: false,
             }

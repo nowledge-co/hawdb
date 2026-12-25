@@ -159,7 +159,7 @@ impl AppendTableError {
             requested: 0,
             used: 0,
             budget: 0,
-            budget_option: "AppendMutationLimits",
+            budget_option: hawdb_core::ResourceBudgetOption::AppendMutationLimits,
             message: self.to_string(),
             retryable: false,
         })

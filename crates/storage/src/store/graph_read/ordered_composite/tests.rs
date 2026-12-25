@@ -202,11 +202,11 @@ fn ordered_composite_large_prefix_shares_borrowed_bounds_under_tight_scratch_cap
             resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
             scope: hawdb_core::ResourceBudgetScope::Query,
             owner: "test_ordered_composite_admission".to_string(),
-            memory_class: Some("scratch"),
+            memory_class: Some(hawdb_core::MemoryClass::Scratch),
             requested: requested as u64,
             used: requested as u64,
             budget: budget as u64,
-            budget_option: "test_cap",
+            budget_option: hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             message: format!("memory budget exceeded: {requested} > {budget}"),
             retryable: false,
         }))

@@ -55,7 +55,7 @@ pub(super) struct BoundedScoreCollector {
     storage: Storage,
     pub(super) matching_count: usize,
     max_entries: usize,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     memory: Option<QueryMemoryLease>,
 }
 
@@ -65,7 +65,7 @@ impl BoundedScoreCollector {
     pub(super) fn with_context(
         limit: Option<usize>,
         max_entries: usize,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         context: Option<QueryContext<'_>>,
     ) -> Result<Self> {
         if let Some(limit) = limit.filter(|limit| *limit > max_entries) {
@@ -245,7 +245,7 @@ pub(super) fn score_entries_refusal(
     requested: usize,
     used: usize,
     budget: usize,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     message: String,
 ) -> HawDBError {
     let entries = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);

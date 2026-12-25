@@ -58,10 +58,10 @@ pub fn enforced_result_memory_budget(
 pub fn enforced_result_memory_budget_with_option(
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
-) -> Result<(NonZeroUsize, &'static str)> {
+) -> Result<(NonZeroUsize, hawdb_core::ResourceBudgetOption)> {
     let configured = (
         memory.query_memory_bytes,
-        "ExecutionMemoryConfig.query_memory_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
     );
     let Some(reservation) = task_context.and_then(RuntimeTaskContext::memory_reservation) else {
         return Ok(configured);
@@ -70,7 +70,7 @@ pub fn enforced_result_memory_budget_with_option(
     if admitted <= memory.query_memory_bytes {
         Ok((
             admitted,
-            "RuntimeTaskContext.memory_reservation.result_bytes",
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationResultBytes,
         ))
     } else {
         Ok(configured)
@@ -425,18 +425,26 @@ mod tests {
                 enforced_result_memory_budget_with_option(&memory, context).unwrap(),
                 (
                     memory.query_memory_bytes,
-                    "ExecutionMemoryConfig.query_memory_bytes"
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes
                 )
             );
         }
         for (grant, expected, origin) in [
-            (64, 64, "RuntimeTaskContext.memory_reservation.result_bytes"),
+            (
+                64,
+                64,
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationResultBytes,
+            ),
             (
                 128,
                 128,
-                "RuntimeTaskContext.memory_reservation.result_bytes",
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationResultBytes,
             ),
-            (256, 128, "ExecutionMemoryConfig.query_memory_bytes"),
+            (
+                256,
+                128,
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+            ),
         ] {
             let context = RuntimeTaskContext::default()
                 .with_memory_reservation(RuntimeMemoryReservation::new(1024, grant));
