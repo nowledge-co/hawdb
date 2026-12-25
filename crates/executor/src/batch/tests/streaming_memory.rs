@@ -2258,3 +2258,568 @@ fn relationship_seeded_node_scan_plan_analysis_and_fallback_prune_wide_propertie
         whole_snap.peak_bytes
     );
 }
+
+#[test]
+fn deferred_hydration_applies_to_seed_vector_and_relationship_scans() {
+    use std::collections::BTreeSet;
+
+    struct MockVectorOutput(Vec<crate::external::VectorIndexExecutionRow>);
+    impl crate::external::VectorIndexExecutionOutput for MockVectorOutput {
+        fn row_count(&self) -> usize {
+            self.0.len()
+        }
+        fn row(&self, ordinal: usize) -> Result<crate::external::VectorIndexExecutionRow> {
+            Ok(self.0[ordinal])
+        }
+    }
+    struct MockVectorExternal(Vec<crate::external::VectorIndexExecutionRow>);
+    impl crate::external::ExternalReadOperator for MockVectorExternal {
+        fn execute_vector_index(
+            &mut self,
+            _request: crate::external::VectorIndexExecutionRequest<'_>,
+        ) -> Result<Box<dyn crate::external::VectorIndexExecutionOutput>> {
+            Ok(Box::new(MockVectorOutput(self.0.clone())))
+        }
+        fn execute_vector_seed(
+            &mut self,
+            _request: crate::external::VectorSeedExecutionRequest<'_>,
+        ) -> Result<crate::external::VectorSeedExecutionOutput> {
+            Err(HawDBError::Execution("unexpected vector seed call".into()))
+        }
+    }
+
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Doc");
+    let wide_blob = "b".repeat(16 * 1024);
+    let store = store::ReadFixture {
+        supports_projected_node_scans: true,
+        nodes: (0..8)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    ("rank".into(), Value::Int(id as i64)),
+                    ("title".into(), Value::String("needle".into())),
+                    (
+                        "tenant".into(),
+                        Value::String(if id % 2 == 0 { "t1" } else { "t2" }.into()),
+                    ),
+                    ("embedding_blob".into(), Value::String(wide_blob.clone())),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(512 * 1024),
+        blocking_operator_bytes: nz(128 * 1024),
+        batch_rows: nz(8),
+        batch_payload_bytes: nz(64 * 1024),
+        ..Default::default()
+    };
+    let vec_candidates: Vec<_> = (0..8)
+        .map(|id| crate::external::VectorIndexExecutionRow {
+            node_id: NodeId(id),
+            distance: 0.1 * (id as f64),
+        })
+        .collect();
+    let params = BTreeMap::from([
+        ("query".into(), Value::String("needle".into())),
+        (
+            "q".into(),
+            Value::Vector(hawdb_core::Vector::new(&[1.0, 0.0]).unwrap()),
+        ),
+    ]);
+    let rank_desc = vec![SortItem {
+        key: SortKey::Property {
+            variable: "n".into(),
+            property: "rank".into(),
+        },
+        direction: SortDirection::Desc,
+    }];
+    let project_blob = |input: PhysicalPlan, extra: Option<&str>| {
+        let mut items = vec![
+            Projection {
+                name: "id".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+            },
+            Projection {
+                name: "blob".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "embedding_blob".into(),
+                },
+            },
+        ];
+        if let Some(col) = extra {
+            items.push(Projection {
+                name: col.into(),
+                expression: ProjectionExpression::Column(col.into()),
+            });
+        }
+        PhysicalPlan::ProjectExec {
+            items,
+            input: Box::new(input),
+        }
+    };
+    let run = |plan: &PhysicalPlan, ledger: &QueryMemoryLedger| {
+        let mut external = MockVectorExternal(vec_candidates.clone());
+        let external = BatchExternalReadAdapter::new(&mut external);
+        let observer = QueryExecutionObserver::new(plan);
+        let mut rows = Vec::new();
+        execute_binding_batches(
+            plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &store,
+                memory: &memory,
+                memory_ledger: ledger,
+                parameters: &params,
+                external: &external,
+                observer: &observer,
+                host_scorer: None,
+                task_context: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                rows.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        (rows, observer.into_reports())
+    };
+    let expected_topn_ids = vec![Value::Int(6), Value::Int(4)];
+
+    // 1. GraphSeedScan -> TopNExec -> ProjectExec(n.id, n.embedding_blob, score)
+    let seed_plan = project_blob(
+        PhysicalPlan::TopNExec {
+            items: rank_desc.clone(),
+            offset: 0,
+            limit: 2,
+            input: Box::new(PhysicalPlan::GraphSeedScan {
+                query_parameter: "query".into(),
+                label: "Doc".into(),
+                variable: "n".into(),
+                score_column: "score".into(),
+                top_k: 8,
+                node_visibility_predicate: Some(Predicate::PropertyEq {
+                    variable: "n".into(),
+                    property: "tenant".into(),
+                    value: Value::String("t1".into()),
+                }),
+            }),
+        },
+        Some("score"),
+    );
+    let seed_ann =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&seed_plan, &catalog, &store, true);
+    let PhysicalPlan::ProjectExec { input: topn, .. } = &seed_plan else {
+        unreachable!()
+    };
+    let PhysicalPlan::TopNExec { input: scan, .. } = topn.as_ref() else {
+        unreachable!()
+    };
+    let seed_deferred = seed_ann.deferred_hydration(topn).expect("deferred on TopN");
+    assert_eq!(
+        seed_deferred.nodes.get("n"),
+        Some(&Some(BTreeSet::from([
+            "id".to_string(),
+            "embedding_blob".to_string()
+        ])))
+    );
+    let seed_proj = seed_ann
+        .node_property_projection(scan)
+        .expect("projected GraphSeedScan");
+    assert!(seed_proj.contains("tenant"));
+    assert!(seed_proj.contains("rank"));
+    assert!(!seed_proj.contains("embedding_blob"));
+    for prop in crate::graph_seed::SCORED_PROPERTIES {
+        assert!(seed_proj.contains(*prop));
+    }
+    store.projected_node_reads.set(0);
+    let seed_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let (seed_rows, seed_reports) = run(&seed_plan, &seed_ledger);
+    assert_eq!(
+        seed_rows
+            .iter()
+            .map(|r| r.values["id"].clone())
+            .collect::<Vec<_>>(),
+        expected_topn_ids
+    );
+    assert!(seed_rows.iter().all(|r| {
+        r.values["blob"] == Value::String(wide_blob.clone())
+            && matches!(r.values["score"], Value::Float(s) if s > 0.0)
+    }));
+    assert_eq!(store.projected_node_reads.get(), 2);
+    assert_eq!(seed_ledger.snapshot().used_bytes, 0);
+    let seed_topn_peak = seed_reports
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "TopNExec")
+        .unwrap()
+        .peak_tracked_bytes;
+    assert!(seed_topn_peak < 8 * 1024, "TopN peak {seed_topn_peak}");
+
+    // Aliasing guard: score_column == variable declines deferred hydration.
+    let aliased_seed_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "blob".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "embedding_blob".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::TopNExec {
+            items: rank_desc.clone(),
+            offset: 0,
+            limit: 2,
+            input: Box::new(PhysicalPlan::GraphSeedScan {
+                query_parameter: "query".into(),
+                label: "Doc".into(),
+                variable: "n".into(),
+                score_column: "n".into(),
+                top_k: 8,
+                node_visibility_predicate: None,
+            }),
+        }),
+    };
+    let aliased_seed_ann = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &aliased_seed_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    let PhysicalPlan::ProjectExec { input: topn, .. } = &aliased_seed_plan else {
+        unreachable!()
+    };
+    assert!(aliased_seed_ann.deferred_hydration(topn).is_none());
+
+    // GraphSeedScan -> AdjacencyExpandExec(n -> m) -> TopNExec defers both n and m.
+    let expanded_seed_plan = PhysicalPlan::ProjectExec {
+        items: vec![
+            Projection {
+                name: "n_blob".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "embedding_blob".into(),
+                },
+            },
+            Projection {
+                name: "m_blob".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "m".into(),
+                    property: "embedding_blob".into(),
+                },
+            },
+            Projection {
+                name: "score".into(),
+                expression: ProjectionExpression::Column("score".into()),
+            },
+        ],
+        input: Box::new(PhysicalPlan::TopNExec {
+            items: vec![SortItem {
+                key: SortKey::Property {
+                    variable: "m".into(),
+                    property: "rank".into(),
+                },
+                direction: SortDirection::Desc,
+            }],
+            offset: 0,
+            limit: 1,
+            input: Box::new(PhysicalPlan::AdjacencyExpandExec {
+                source_variable: "n".into(),
+                source_label: "Doc".into(),
+                rel_variable: None,
+                rel_type: "LINKS".into(),
+                rel_properties: BTreeMap::new(),
+                direction: RelationshipDirection::Outgoing,
+                target_variable: "m".into(),
+                target_label: "Doc".into(),
+                min_hops: 1,
+                max_hops: 1,
+                optional: false,
+                graph_budget: None,
+                input: Box::new(PhysicalPlan::GraphSeedScan {
+                    query_parameter: "query".into(),
+                    label: "Doc".into(),
+                    variable: "n".into(),
+                    score_column: "score".into(),
+                    top_k: 8,
+                    node_visibility_predicate: None,
+                }),
+            }),
+        }),
+    };
+    let expanded_ann = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &expanded_seed_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    let PhysicalPlan::ProjectExec { input: topn, .. } = &expanded_seed_plan else {
+        unreachable!()
+    };
+    let expanded_deferred = expanded_ann
+        .deferred_hydration(topn)
+        .expect("deferred on expanded TopN");
+    assert_eq!(
+        expanded_deferred.nodes.get("n"),
+        Some(&Some(BTreeSet::from(["embedding_blob".to_string()])))
+    );
+    assert_eq!(
+        expanded_deferred.nodes.get("m"),
+        Some(&Some(BTreeSet::from(["embedding_blob".to_string()])))
+    );
+
+    // 2. VectorIndexScan -> TopNExec -> ProjectExec(n.id, n.embedding_blob, distance)
+    let vec_plan = project_blob(
+        PhysicalPlan::TopNExec {
+            items: rank_desc.clone(),
+            offset: 0,
+            limit: 2,
+            input: Box::new(PhysicalPlan::VectorIndexScan(Box::new(
+                hawdb_plan_cypher::VectorIndexScan {
+                    metric: Some(hawdb_core::VectorDistance::Cosine),
+                    index: "docs_vec".into(),
+                    embedding_parameter: "q".into(),
+                    candidate_limit: 8,
+                    top_k: 8,
+                    variable: "n".into(),
+                    distance_column: "distance".into(),
+                    node_visibility_predicate: Some(Predicate::PropertyEq {
+                        variable: "n".into(),
+                        property: "tenant".into(),
+                        value: Value::String("t1".into()),
+                    }),
+                    mode: hawdb_core::VectorIndexQueryMode::AnnWindow,
+                    eligible_variable: None,
+                    max_work: 0,
+                    input: None,
+                },
+            ))),
+        },
+        Some("distance"),
+    );
+    let vec_ann =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&vec_plan, &catalog, &store, true);
+    let PhysicalPlan::ProjectExec { input: topn, .. } = &vec_plan else {
+        unreachable!()
+    };
+    let PhysicalPlan::TopNExec { input: scan, .. } = topn.as_ref() else {
+        unreachable!()
+    };
+    assert_eq!(
+        vec_ann
+            .deferred_hydration(topn)
+            .expect("deferred on Vector TopN")
+            .nodes
+            .get("n"),
+        Some(&Some(BTreeSet::from([
+            "id".to_string(),
+            "embedding_blob".to_string()
+        ])))
+    );
+    assert_eq!(
+        vec_ann.node_property_projection(scan),
+        Some(&BTreeSet::from(["rank".to_string(), "tenant".to_string()]))
+    );
+    store.projected_node_reads.set(0);
+    let vec_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let (vec_rows, vec_reports) = run(&vec_plan, &vec_ledger);
+    assert_eq!(
+        vec_rows
+            .iter()
+            .map(|r| r.values["id"].clone())
+            .collect::<Vec<_>>(),
+        expected_topn_ids
+    );
+    assert_eq!(
+        vec_rows
+            .iter()
+            .map(|r| r.values["distance"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Float(0.1 * 6.0), Value::Float(0.1 * 4.0)]
+    );
+    assert!(vec_rows
+        .iter()
+        .all(|r| r.values["blob"] == Value::String(wide_blob.clone())));
+    // 8 narrow scan reads + 2 deferred hydrations for surviving rows.
+    assert_eq!(store.projected_node_reads.get(), 10);
+    assert_eq!(vec_ledger.snapshot().used_bytes, 0);
+    let vec_topn_peak = vec_reports
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "TopNExec")
+        .unwrap()
+        .peak_tracked_bytes;
+    assert!(vec_topn_peak < 8 * 1024, "Vector TopN peak {vec_topn_peak}");
+
+    // Aliasing guard: distance_column == variable declines deferred hydration.
+    let aliased_vec_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "blob".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "embedding_blob".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::TopNExec {
+            items: rank_desc.clone(),
+            offset: 0,
+            limit: 2,
+            input: Box::new(PhysicalPlan::VectorIndexScan(Box::new(
+                hawdb_plan_cypher::VectorIndexScan {
+                    metric: Some(hawdb_core::VectorDistance::Cosine),
+                    index: "docs_vec".into(),
+                    embedding_parameter: "q".into(),
+                    candidate_limit: 8,
+                    top_k: 8,
+                    variable: "n".into(),
+                    distance_column: "n".into(),
+                    node_visibility_predicate: None,
+                    mode: hawdb_core::VectorIndexQueryMode::AnnWindow,
+                    eligible_variable: None,
+                    max_work: 0,
+                    input: None,
+                },
+            ))),
+        }),
+    };
+    let aliased_vec_ann = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &aliased_vec_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    let PhysicalPlan::ProjectExec { input: topn, .. } = &aliased_vec_plan else {
+        unreachable!()
+    };
+    assert!(aliased_vec_ann.deferred_hydration(topn).is_none());
+
+    // 3. RelationshipSeededNodeScan -> TopNExec and LimitExec(offset, limit)
+    let rel_scan = || PhysicalPlan::RelationshipSeededNodeScan {
+        variable: "n".into(),
+        label: "Doc".into(),
+        rel_type: "LINKS".into(),
+        rel_properties: BTreeMap::from([("tag".into(), Value::String("hot".into()))]),
+        rel_property_in: None,
+        direction: RelationshipDirection::Outgoing,
+    };
+    let rel_topn_plan = project_blob(
+        PhysicalPlan::TopNExec {
+            items: rank_desc,
+            offset: 0,
+            limit: 2,
+            input: Box::new(rel_scan()),
+        },
+        None,
+    );
+    let rel_topn_ann = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &rel_topn_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    let PhysicalPlan::ProjectExec { input: topn, .. } = &rel_topn_plan else {
+        unreachable!()
+    };
+    let PhysicalPlan::TopNExec { input: scan, .. } = topn.as_ref() else {
+        unreachable!()
+    };
+    assert_eq!(
+        rel_topn_ann
+            .deferred_hydration(topn)
+            .expect("deferred on rel-seeded TopN")
+            .nodes
+            .get("n"),
+        Some(&Some(BTreeSet::from([
+            "id".to_string(),
+            "embedding_blob".to_string()
+        ])))
+    );
+    assert_eq!(
+        rel_topn_ann.node_property_projection(scan),
+        Some(&BTreeSet::from(["rank".to_string()]))
+    );
+    store.projected_node_reads.set(0);
+    let rel_topn_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let (rel_topn_rows, rel_topn_reports) = run(&rel_topn_plan, &rel_topn_ledger);
+    assert_eq!(
+        rel_topn_rows
+            .iter()
+            .map(|r| r.values["id"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(7), Value::Int(6)]
+    );
+    assert!(rel_topn_rows
+        .iter()
+        .all(|r| r.values["blob"] == Value::String(wide_blob.clone())));
+    assert_eq!(store.projected_node_reads.get(), 2);
+    assert_eq!(rel_topn_ledger.snapshot().used_bytes, 0);
+    let rel_topn_peak = rel_topn_reports
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "TopNExec")
+        .unwrap()
+        .peak_tracked_bytes;
+    assert!(
+        rel_topn_peak < 8 * 1024,
+        "Rel-seeded TopN peak {rel_topn_peak}"
+    );
+
+    let rel_limit_plan = project_blob(
+        PhysicalPlan::LimitExec {
+            offset: 4,
+            limit: Some(2),
+            input: Box::new(rel_scan()),
+        },
+        None,
+    );
+    let rel_limit_ann = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &rel_limit_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    let PhysicalPlan::ProjectExec { input: limit, .. } = &rel_limit_plan else {
+        unreachable!()
+    };
+    let PhysicalPlan::LimitExec { input: scan, .. } = limit.as_ref() else {
+        unreachable!()
+    };
+    assert_eq!(
+        rel_limit_ann
+            .deferred_hydration(limit)
+            .expect("deferred on rel-seeded Limit")
+            .nodes
+            .get("n"),
+        Some(&Some(BTreeSet::from([
+            "id".to_string(),
+            "embedding_blob".to_string()
+        ])))
+    );
+    assert_eq!(
+        rel_limit_ann.node_property_projection(scan),
+        Some(&BTreeSet::new())
+    );
+    store.projected_node_reads.set(0);
+    let rel_limit_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let (rel_limit_rows, _) = run(&rel_limit_plan, &rel_limit_ledger);
+    assert_eq!(
+        rel_limit_rows
+            .iter()
+            .map(|r| r.values["id"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(4), Value::Int(5)]
+    );
+    assert!(rel_limit_rows
+        .iter()
+        .all(|r| r.values["blob"] == Value::String(wide_blob.clone())));
+    assert_eq!(store.projected_node_reads.get(), 2);
+    assert_eq!(rel_limit_ledger.snapshot().used_bytes, 0);
+}

@@ -514,6 +514,7 @@ fn collect_native_graph_vars(
 ) -> bool {
     match plan {
         PhysicalPlan::SeqNodeScan { variable, .. }
+        | PhysicalPlan::RelationshipSeededNodeScan { variable, .. }
         | PhysicalPlan::IndexNodeSeek { variable, .. }
         | PhysicalPlan::IndexNodeMultiSeek { variable, .. }
         | PhysicalPlan::IndexNodeCompositeSeek { variable, .. }
@@ -522,6 +523,24 @@ fn collect_native_graph_vars(
         | PhysicalPlan::IndexNodeTextSeek { variable, .. }
         | PhysicalPlan::IndexNodeUnionSeek { variable, .. } => {
             nodes.insert(variable.clone());
+            true
+        }
+        PhysicalPlan::GraphSeedScan {
+            variable,
+            score_column,
+            ..
+        } => {
+            if variable == score_column {
+                return false;
+            }
+            nodes.insert(variable.clone());
+            true
+        }
+        PhysicalPlan::VectorIndexScan(scan) => {
+            if scan.variable == scan.distance_column {
+                return false;
+            }
+            nodes.insert(scan.variable.clone());
             true
         }
         PhysicalPlan::AdjacencyExpandExec {
