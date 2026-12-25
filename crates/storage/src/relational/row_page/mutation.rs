@@ -240,34 +240,52 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
             &mut change_memory,
         )?;
         let distinct_changes = changes.len();
-        let mut groups: BTreeMap<Vec<u8>, MutationGroup> = BTreeMap::new();
+        let mut groups: Vec<MutationGroup> = Vec::new();
         let mut bootstrap_changes = BTreeMap::new();
 
         if base_table.is_some_and(|root| root.page_count > 0) {
             let base = self.base.expect("base table implies a base reader");
-            let mut current_descriptor: Option<RelationalRowPageRootDescriptor> = None;
+            let mut session = base.descriptor_session();
+            let mut start_ordinal = 0u64;
+            let mut current_group: Option<(u64, MutationGroup)> = None;
             for (encoded_key, change) in changes {
-                let descriptor = match current_descriptor.as_ref().filter(|descriptor| {
-                    descriptor.upper_bound.as_slice() >= encoded_key.as_slice()
-                }) {
-                    Some(descriptor) => descriptor.clone(),
-                    None => base
-                        .find_table_page_descriptor(table, &change.primary_key)?
-                        .ok_or_else(|| {
-                            RelationalRowPageMutationError::Corrupt(format!(
-                                "table {table} has a non-empty root without a target leaf"
-                            ))
-                        })?,
-                };
-                current_descriptor = Some(descriptor.clone());
-                groups
-                    .entry(descriptor.lower_bound.clone())
-                    .or_insert_with(|| MutationGroup {
+                if let Some((_, group)) = current_group.as_mut()
+                    && group.descriptor.upper_bound.as_slice() >= encoded_key.as_slice()
+                {
+                    group.changes.insert(encoded_key, change);
+                    continue;
+                }
+                let (found, _) = base.find_table_page_descriptor_from_ordinal(
+                    table,
+                    &encoded_key,
+                    start_ordinal,
+                    &mut session,
+                )?;
+                let (ordinal, descriptor) = found.ok_or_else(|| {
+                    RelationalRowPageMutationError::Corrupt(format!(
+                        "table {table} has a non-empty root without a target leaf"
+                    ))
+                })?;
+                if let Some((last_ordinal, group)) = current_group.as_mut()
+                    && *last_ordinal == ordinal
+                {
+                    group.changes.insert(encoded_key, change);
+                    continue;
+                }
+                if let Some((_, previous)) = current_group.take() {
+                    groups.push(previous);
+                }
+                start_ordinal = ordinal;
+                current_group = Some((
+                    ordinal,
+                    MutationGroup {
                         descriptor,
-                        changes: BTreeMap::new(),
-                    })
-                    .changes
-                    .insert(encoded_key, change);
+                        changes: BTreeMap::from([(encoded_key, change)]),
+                    },
+                ));
+            }
+            if let Some((_, group)) = current_group {
+                groups.push(group);
             }
         } else {
             bootstrap_changes = changes;
@@ -278,7 +296,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
         let mut deleted_page_ids = BTreeSet::new();
         let mut base_pages_read = 0usize;
         let mut split_pages = 0usize;
-        for group in groups.into_values() {
+        for group in groups {
             let base = self.base.expect("mutation group implies a base reader");
             let page = base.read_page(&group.descriptor)?;
             base_pages_read = base_pages_read.checked_add(1).ok_or_else(|| {
@@ -340,12 +358,9 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
             split_pages = dirty_pages.len().saturating_sub(1);
         }
 
-        dirty_pages.sort_by(|left, right| {
-            let left = encode_ordered_relational_key(&left.rows[0].primary_key)
-                .expect("planned row-page key was validated");
-            let right = encode_ordered_relational_key(&right.rows[0].primary_key)
-                .expect("planned row-page key was validated");
-            left.cmp(&right)
+        dirty_pages.sort_by_cached_key(|page| {
+            encode_ordered_relational_key(&page.rows[0].primary_key)
+                .expect("planned row-page key was validated")
         });
         let deleted_pages = deleted_page_ids.len();
         let dirty_page_count = dirty_pages.len();
@@ -500,7 +515,7 @@ const PLANNED_ENTRY_BYTES: usize = std::mem::size_of::<Vec<u8>>()
     + 4 * std::mem::size_of::<usize>();
 
 struct MutationGroup {
-    descriptor: RelationalRowPageRootDescriptor,
+    descriptor: std::sync::Arc<RelationalRowPageRootDescriptor>,
     changes: BTreeMap<Vec<u8>, PlannedChange>,
 }
 
