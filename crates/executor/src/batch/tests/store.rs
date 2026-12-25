@@ -41,6 +41,8 @@ pub(crate) struct ReadFixture {
     pub(crate) adjacency_cancellation: Option<hawdb_core::RuntimeCancellationToken>,
     pub(crate) node_cancellation: Option<hawdb_core::RuntimeCancellationToken>,
     pub(crate) node_admissions: Cell<usize>,
+    pub(crate) node_with_allocation_calls: Cell<usize>,
+    pub(crate) node_with_allocation_decodes: Cell<usize>,
     pub(crate) node_copies: Cell<usize>,
     pub(crate) relationship_copies: Cell<usize>,
     pub(crate) adjacency_entry_reads: Cell<usize>,
@@ -111,12 +113,16 @@ impl GraphExecutionRead for ReadFixture {
         admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
     ) -> Result<hawdb_storage_contracts::read_view::AdmittedNodeRead> {
         use hawdb_storage_contracts::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
+        self.node_with_allocation_calls
+            .set(self.node_with_allocation_calls.get() + 1);
         let Some(node) = self.nodes.iter().find(|node| node.id == id) else {
             return Ok(AdmittedNodeRead::Missing);
         };
         if !crate::predicate::node_matches_label_pattern(node, label_ids) {
             return Ok(AdmittedNodeRead::Missing);
         }
+        self.node_with_allocation_decodes
+            .set(self.node_with_allocation_decodes.get() + 1);
         let Some(allocation) = admit.reserve(hawdb_core::ids::node_allocation_bytes(node))? else {
             return Ok(AdmittedNodeRead::Stopped);
         };

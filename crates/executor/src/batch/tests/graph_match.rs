@@ -1266,3 +1266,249 @@ fn moved_projection_and_match_rows_preserve_results_and_settle_the_ledger() {
         }
     });
 }
+
+#[test]
+fn filtered_trail_materialize_path_decodes_nodes_lazily() {
+    use crate::batch::tests::store::ReadFixture;
+    use crate::observer::NoopExecutionObserver;
+    use crate::traversal::{
+        visit_bounded_expand_filtered_trails, BoundedTrailSpec, FilteredTrailHooks,
+        FilteredTrailOptions,
+    };
+    use hawdb_core::{LabelId, RelTypeId};
+    use hawdb_storage_contracts::{RelId, RelRecord};
+    use std::collections::BTreeSet;
+
+    struct CapturePaths {
+        paths: Vec<(NodeId, usize, Vec<RelId>, Vec<NodeId>)>,
+    }
+
+    impl FilteredTrailHooks for CapturePaths {
+        fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>> {
+            Ok(Some(relationship))
+        }
+        fn on_match(
+            &mut self,
+            target: NodeRecord,
+            hop: usize,
+            trail: &[RelId],
+            _records: &[RelRecord],
+            path_nodes: &[NodeRecord],
+        ) -> Result<ScanControl> {
+            self.paths.push((
+                target.id,
+                hop,
+                trail.to_vec(),
+                path_nodes.iter().map(|n| n.id).collect(),
+            ));
+            Ok(ScanControl::Continue)
+        }
+    }
+
+    let start_label = LabelId(1);
+    let dead_label = LabelId(2);
+    let target_label = LabelId(3);
+    let rel_type = RelTypeId(1);
+    let wide_payload = "x".repeat(4096);
+    let mk_node = |id: u64, label: LabelId| NodeRecord {
+        id: NodeId(id),
+        labels: BTreeSet::from([label]),
+        properties: BTreeMap::from([("bio".to_string(), Value::String(wide_payload.clone()))]),
+    };
+
+    let mut nodes = vec![mk_node(0, start_label)];
+    let mut relationships = Vec::new();
+    let mut next_node = 1u64;
+    let mut next_rel = 1u64;
+    // 100 depth-2 dead-end branches with wide properties (200 non-matching nodes).
+    for _ in 0..100 {
+        let mid = next_node;
+        let leaf = next_node + 1;
+        next_node += 2;
+        nodes.push(mk_node(mid, dead_label));
+        nodes.push(mk_node(leaf, dead_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(0),
+            target: NodeId(mid),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(mid),
+            target: NodeId(leaf),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    // 1 matching depth-2 path: 0 -> good_mid -> good_target.
+    let good_mid = next_node;
+    let good_target = next_node + 1;
+    nodes.push(mk_node(good_mid, dead_label));
+    nodes.push(mk_node(good_target, target_label));
+    let r_good_1 = RelId(next_rel);
+    let r_good_2 = RelId(next_rel + 1);
+    relationships.push(RelRecord {
+        id: r_good_1,
+        source: NodeId(0),
+        target: NodeId(good_mid),
+        rel_type,
+        properties: BTreeMap::new(),
+    });
+    relationships.push(RelRecord {
+        id: r_good_2,
+        source: NodeId(good_mid),
+        target: NodeId(good_target),
+        rel_type,
+        properties: BTreeMap::new(),
+    });
+
+    let fixture = ReadFixture {
+        nodes,
+        relationships,
+        ..ReadFixture::default()
+    };
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "test filtered trail",
+        memory.blocking_operator_bytes,
+    );
+    let excluded = BTreeSet::new();
+    let empty_props = BTreeMap::new();
+    let observer = NoopExecutionObserver;
+    let mut hooks = CapturePaths { paths: Vec::new() };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 2,
+            max_hops: 2,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut hooks,
+    )
+    .unwrap();
+    assert_eq!(fixture.node_with_allocation_calls.get(), 102);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 2);
+    assert_eq!(
+        hooks.paths,
+        vec![(
+            NodeId(good_target),
+            2,
+            vec![r_good_1, r_good_2],
+            vec![NodeId(0), NodeId(good_mid), NodeId(good_target)],
+        )]
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Zero-hop match case: source itself matches target label when min_hops = 0.
+    let mut zero_hooks = CapturePaths { paths: Vec::new() };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[start_label]),
+            min_hops: 0,
+            max_hops: 0,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut zero_hooks,
+    )
+    .unwrap();
+    assert_eq!(
+        zero_hooks.paths,
+        vec![(NodeId(0), 0, vec![], vec![NodeId(0)])]
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Missing interior node skips emitting a broken path.
+    let broken_fixture = ReadFixture {
+        nodes: vec![mk_node(0, start_label), mk_node(2, target_label)],
+        relationships: vec![
+            RelRecord {
+                id: RelId(1),
+                source: NodeId(0),
+                target: NodeId(999),
+                rel_type,
+                properties: BTreeMap::new(),
+            },
+            RelRecord {
+                id: RelId(2),
+                source: NodeId(999),
+                target: NodeId(2),
+                rel_type,
+                properties: BTreeMap::new(),
+            },
+        ],
+        ..ReadFixture::default()
+    };
+    let mut missing_hooks = CapturePaths { paths: Vec::new() };
+    visit_bounded_expand_filtered_trails(
+        &broken_fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 2,
+            max_hops: 2,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&broken_fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut missing_hooks,
+    )
+    .unwrap();
+    assert!(missing_hooks.paths.is_empty());
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
