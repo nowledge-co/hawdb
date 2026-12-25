@@ -587,6 +587,49 @@ fn assert_order_lines(db: &mut Database, lines: i64) {
     }
 }
 
+/// Stay well below the 900s `hawdb_unit_checkpoint_headroom_tests` lane timeout
+/// so a slow drain or stall fails with structured diagnostics instead of being
+/// killed silently (#1512).
+const STEADY_INSERT_MAX_ELAPSED: Duration = Duration::from_secs(300);
+/// Matches the post-recovery growing-table drain guard in this module (`32 * 5s`
+/// worst-case capacity waits instead of `100 * 5s = 500s`).
+const STEADY_INSERT_MAX_BUSY_RETRIES: usize = 32;
+
+struct SteadyInsertMetrics {
+    started: Instant,
+    initial_progress: u64,
+    commits: i64,
+    busy_retries: usize,
+    consecutive_busy_retries: usize,
+    max_commit_elapsed: Duration,
+    last_drain_elapsed: Option<Duration>,
+}
+
+fn steady_insert_snapshot(db: &Database, metrics: &SteadyInsertMetrics) -> String {
+    let control = db.runtime.checkpoint_control_for_test();
+    let diagnostics = {
+        let state = control.state.try_lock().ok();
+        wait_diagnostics(
+            &control,
+            state.as_deref(),
+            metrics.started,
+            metrics.initial_progress,
+        )
+    };
+    format!(
+        "commits={}, busy_retries={}, consecutive_busy_retries={}, \
+         max_commit_elapsed={:?}, last_drain_elapsed={:?}; \
+         {diagnostics}; report={:?}; live={:?}",
+        metrics.commits,
+        metrics.busy_retries,
+        metrics.consecutive_busy_retries,
+        metrics.max_commit_elapsed,
+        metrics.last_drain_elapsed,
+        db.automatic_checkpoint_report(),
+        debt(db).relational_live,
+    )
+}
+
 #[test]
 fn steady_inserts_into_a_growing_table_keep_draining_the_live_overlay() {
     let fixture = Fixture::new();
@@ -602,14 +645,39 @@ fn steady_inserts_into_a_growing_table_keep_draining_the_live_overlay() {
     let mut peak_live_debt = [0u64; 4];
     let mut max_delta_entries = 0;
     let mut busy_retries = 0;
+    let mut consecutive_busy_retries = 0;
+    let mut max_commit_elapsed = Duration::ZERO;
     let started = Instant::now();
     let mut last_log = started;
+    let mut last_drain_started = started;
+    let mut last_drain_elapsed = None;
+    let mut commits_in_drain = 0i64;
+    let mut retries_in_drain = 0usize;
     let mut logged_checkpoints = initial;
     let initial_progress = db
         .runtime
         .checkpoint_control_for_test()
         .work_progress
         .load(Ordering::Relaxed);
+    let snapshot = |db: &Database,
+                    commits: i64,
+                    busy_retries: usize,
+                    consecutive_busy_retries: usize,
+                    max_commit_elapsed: Duration,
+                    last_drain_elapsed: Option<Duration>| {
+        steady_insert_snapshot(
+            db,
+            &SteadyInsertMetrics {
+                started,
+                initial_progress,
+                commits,
+                busy_retries,
+                consecutive_busy_retries,
+                max_commit_elapsed,
+                last_drain_elapsed,
+            },
+        )
+    };
     // Each drain folds about 47,000 lines (70% of the resident-byte envelope).
     // On c8d767cd the second drain's capture of the recovery delta plus the
     // live overlay is rejected three times, which stops automatic retries;
@@ -617,29 +685,78 @@ fn steady_inserts_into_a_growing_table_keep_draining_the_live_overlay() {
     while {
         let report = db.automatic_checkpoint_report().unwrap().unwrap();
         let continuing = report.completed_checkpoints < initial + 5;
-        if continuing
-            && (commits == 0
-                || report.completed_checkpoints != logged_checkpoints
-                || last_log.elapsed() >= Duration::from_secs(5))
-        {
-            let control = db.runtime.checkpoint_control_for_test();
-            let diagnostics = {
-                let state = control.state.try_lock().ok();
-                wait_diagnostics(&control, state.as_deref(), started, initial_progress)
-            };
+        if report.completed_checkpoints != logged_checkpoints {
+            let drain_elapsed = last_drain_started.elapsed();
+            last_drain_elapsed = Some(drain_elapsed);
             eprintln!(
-                "steady insert commits={commits}, busy_retries={busy_retries}; {diagnostics}; \
-                 report={report:?}; live={:?}",
-                debt(&db).relational_live,
+                "steady insert drain #{} completed in {drain_elapsed:?} \
+                 (commits_in_drain={commits_in_drain}, retries_in_drain={retries_in_drain}); {}",
+                report.completed_checkpoints - initial,
+                snapshot(
+                    &db,
+                    commits,
+                    busy_retries,
+                    consecutive_busy_retries,
+                    max_commit_elapsed,
+                    last_drain_elapsed,
+                ),
+            );
+            last_drain_started = Instant::now();
+            last_log = last_drain_started;
+            commits_in_drain = 0;
+            retries_in_drain = 0;
+            logged_checkpoints = report.completed_checkpoints;
+        } else if continuing && (commits == 0 || last_log.elapsed() >= Duration::from_secs(5)) {
+            eprintln!(
+                "steady insert progress (drain_elapsed={:?}, commits_in_drain={commits_in_drain}, \
+                 retries_in_drain={retries_in_drain}); {}",
+                last_drain_started.elapsed(),
+                snapshot(
+                    &db,
+                    commits,
+                    busy_retries,
+                    consecutive_busy_retries,
+                    max_commit_elapsed,
+                    last_drain_elapsed,
+                ),
             );
             last_log = Instant::now();
-            logged_checkpoints = report.completed_checkpoints;
         }
         continuing
     } {
-        assert!(commits < 240, "live-overlay pressure must drain five times");
+        assert!(
+            started.elapsed() < STEADY_INSERT_MAX_ELAPSED,
+            "steady insert exceeded total budget {STEADY_INSERT_MAX_ELAPSED:?} (#1512): {}",
+            snapshot(
+                &db,
+                commits,
+                busy_retries,
+                consecutive_busy_retries,
+                max_commit_elapsed,
+                last_drain_elapsed,
+            ),
+        );
+        assert!(
+            commits < 240,
+            "live-overlay pressure must drain five times: {}",
+            snapshot(
+                &db,
+                commits,
+                busy_retries,
+                consecutive_busy_retries,
+                max_commit_elapsed,
+                last_drain_elapsed,
+            ),
+        );
+        let attempt_started = Instant::now();
         match insert_order_lines(&mut db, commits) {
-            Ok(()) => commits += 1,
+            Ok(()) => {
+                let attempt_elapsed = attempt_started.elapsed();
+                max_commit_elapsed = max_commit_elapsed.max(attempt_elapsed);
+                commits += 1;
+                commits_in_drain += 1;
+                consecutive_busy_retries = 0;
+            }
             // Near the envelope a writer waits for the running drain. When
             // that drain makes no builder progress for the bounded wait (an
             // unoptimized build can take that long between work units), the
@@ -648,11 +765,39 @@ fn steady_inserts_into_a_growing_table_keep_draining_the_live_overlay() {
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
                 ..
-            }) if busy_retries < 100 => busy_retries += 1,
+            }) if busy_retries < STEADY_INSERT_MAX_BUSY_RETRIES => {
+                let attempt_elapsed = attempt_started.elapsed();
+                busy_retries += 1;
+                retries_in_drain += 1;
+                consecutive_busy_retries += 1;
+                if busy_retries <= 5 || busy_retries % 5 == 0 {
+                    eprintln!(
+                        "steady insert busy retry #{busy_retries}/{STEADY_INSERT_MAX_BUSY_RETRIES} \
+                         (attempt_elapsed={attempt_elapsed:?}, drain_elapsed={:?}); {}",
+                        last_drain_started.elapsed(),
+                        snapshot(
+                            &db,
+                            commits,
+                            busy_retries,
+                            consecutive_busy_retries,
+                            max_commit_elapsed,
+                            last_drain_elapsed,
+                        ),
+                    );
+                }
+            }
             Err(error) => panic!(
-                "commit {commits} failed after {busy_retries} busy retries: {error}; {:?}; {:?}",
-                debt(&db).relational_live,
-                db.automatic_checkpoint_report()
+                "commit {commits} failed after {busy_retries} busy retries \
+                 (attempt_elapsed={:?}): {error}; {}",
+                attempt_started.elapsed(),
+                snapshot(
+                    &db,
+                    commits,
+                    busy_retries,
+                    consecutive_busy_retries,
+                    max_commit_elapsed,
+                    last_drain_elapsed,
+                ),
             ),
         }
         let live = live_rows(&db);
