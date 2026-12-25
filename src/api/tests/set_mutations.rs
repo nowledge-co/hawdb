@@ -261,3 +261,75 @@ fn set_updates_node_property_and_property_index() {
         .unwrap();
     assert!(output.rows.is_empty());
 }
+
+#[test]
+fn backtick_escaped_identifiers_work_end_to_end() {
+    let mut db = Database::new();
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("id".to_string(), Value::String("m1".to_string()));
+    params.insert("v".to_string(), Value::String("first".to_string()));
+    params.insert("w".to_string(), Value::String("updated".to_string()));
+    params.insert("esc".to_string(), Value::String("ticked".to_string()));
+
+    db.query_with_params(
+        "CREATE (m:Memory {`id`: $id, `content`: $v, `order`: 1, `a``b`: $esc})",
+        &params,
+    )
+    .unwrap();
+
+    db.query_with_params("MATCH (m:Memory {id: $id}) SET m.`content` = $w", &params)
+        .unwrap();
+
+    let output = db
+        .query_with_params(
+            "MATCH (m:Memory {`id`: $id}) WHERE m.`order` = 1 \
+             RETURN m.`content` AS `content`, m.`a``b` AS `esc`, {`content`: m.`content`, `match`: m.`order`} AS `payload`",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(output.rows.len(), 1);
+    assert_eq!(
+        output.rows[0].get("content"),
+        Some(&Value::String("updated".to_string()))
+    );
+    assert_eq!(
+        output.rows[0].get("esc"),
+        Some(&Value::String("ticked".to_string()))
+    );
+    let Some(Value::Map(payload)) = output.rows[0].get("payload") else {
+        panic!(
+            "expected payload map, got {:?}",
+            output.rows[0].get("payload")
+        );
+    };
+    assert_eq!(
+        payload.get("content"),
+        Some(&Value::String("updated".to_string()))
+    );
+    assert_eq!(payload.get("match"), Some(&Value::Int(1)));
+
+    // MERGE with backtick-escaped key and ON MATCH SET.
+    db.query_with_params(
+        "MERGE (m:Memory {`id`: $id}) ON MATCH SET m.`order` = 2",
+        &params,
+    )
+    .unwrap();
+    let merged = db
+        .query_with_params(
+            "MATCH (m:Memory {`id`: $id}) RETURN m.`order` AS `ord`",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(merged.rows.len(), 1);
+    assert_eq!(merged.rows[0].get("ord"), Some(&Value::Int(2)));
+
+    // Empty and unclosed backticks fail cleanly as Parse errors.
+    assert!(matches!(
+        db.query("MATCH (m:Memory) SET m.`` = 1"),
+        Err(crate::HawDBError::Parse(_))
+    ));
+    assert!(matches!(
+        db.query("MATCH (m:Memory) SET m.`content = 1"),
+        Err(crate::HawDBError::Parse(_))
+    ));
+}

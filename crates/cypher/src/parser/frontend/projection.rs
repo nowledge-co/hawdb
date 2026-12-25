@@ -69,8 +69,8 @@ impl Transformer<'_> {
     pub(super) fn projection_item(&mut self, item: NodeId, depth: usize) -> Result<ReturnItem> {
         let expression = self.projection_expression(item, depth)?;
         let alias = self.tree.child(item, rule_id!("r_alias")).map(|id| {
-            self.text(self.tree.required(id, rule_id!("v_identifier")))
-                .to_owned()
+            self.ident(self.tree.required(id, rule_id!("v_identifier")))
+                .into_owned()
         });
         Ok(self.source(item, ReturnItemKind { expression, alias }))
     }
@@ -355,8 +355,8 @@ impl Transformer<'_> {
                 } else {
                     ShortestPathReturnExpression::Length {
                         path_variable: self
-                            .text(self.tree.required(selected, rule_id!("v_identifier")))
-                            .to_owned(),
+                            .ident(self.tree.required(selected, rule_id!("v_identifier")))
+                            .into_owned(),
                     }
                 };
                 ReturnExpressionKind::Path(path)
@@ -526,15 +526,18 @@ impl Transformer<'_> {
         let arg = self.tree.required(contents, rule_id!("r_sum"));
         let tokens = &self.tokens[self.tree.node(arg).start..self.tree.node(arg).end];
         let ordinary_word = |token: &super::lexer::Token| {
-            token.kind == T::Word
-                && !["true", "false", "null"]
-                    .iter()
-                    .any(|word| token.is_keyword(self.input, word))
+            token.kind == T::QuotedIdentifier
+                || (token.kind == T::Word
+                    && !["true", "false", "null"]
+                        .iter()
+                        .any(|word| token.is_keyword(self.input, word)))
         };
         let simple = match tokens {
             [token] => ordinary_word(token),
             [left, dot, right] => {
-                ordinary_word(left) && dot.kind == T::Dot && right.kind == T::Word
+                ordinary_word(left)
+                    && dot.kind == T::Dot
+                    && matches!(right.kind, T::Word | T::QuotedIdentifier)
             }
             _ => false,
         };
@@ -545,8 +548,11 @@ impl Transformer<'_> {
                     AggregateFunctionName::Count | AggregateFunctionName::Collect
                 ))
         {
-            let variable = tokens[0].text(self.input).to_owned();
-            let property = tokens.get(2).map(|token| token.text(self.input).to_owned());
+            let variable =
+                super::lexer::unquote_identifier(tokens[0].text(self.input)).into_owned();
+            let property = tokens
+                .get(2)
+                .map(|token| super::lexer::unquote_identifier(token.text(self.input)).into_owned());
             let fixed = match (function, property) {
                 (AggregateFunctionName::Count, Some(property)) => {
                     Some(AggregateExpression::CountProperty {

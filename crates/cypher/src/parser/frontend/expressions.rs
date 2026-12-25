@@ -33,7 +33,7 @@ impl Transformer<'_> {
                 self.expression_budget(postfix, depth.max(2) + index)?;
                 let kind = ScalarExpressionKind::PropertyAccess {
                     expression: Box::new(expression),
-                    key: self.text(key).to_owned(),
+                    key: self.ident(key).into_owned(),
                 };
                 expression = AstNode::from_source(
                     kind,
@@ -102,8 +102,8 @@ impl Transformer<'_> {
             "x_temporal" => self.temporal_scalar(node, depth)?,
             "x_map" => ScalarExpressionKind::MapLiteral(self.scalar_map(node, depth)?),
             "x_variable" => ScalarExpressionKind::Variable(
-                self.text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned(),
+                self.ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned(),
             ),
             "x_ref" => {
                 let (variable, property) = self.identifier_pair(node);
@@ -119,8 +119,8 @@ impl Transformer<'_> {
             }
             "x_identity" => {
                 let variable = self
-                    .text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned();
+                    .ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned();
                 let name = self.text(self.tree.required(node, rule_id!("x_identity_name")));
                 if name.eq_ignore_ascii_case("ID") {
                     ScalarExpressionKind::Id(variable)
@@ -332,8 +332,8 @@ impl Transformer<'_> {
                     }
                     Some("x_comprehension") => {
                         let variable = self
-                            .text(self.tree.required(list, rule_id!("v_identifier")))
-                            .to_owned();
+                            .ident(self.tree.required(list, rule_id!("v_identifier")))
+                            .into_owned();
                         let contents = self
                             .tree
                             .required(list, rule_id!("x_comprehension_contents"));
@@ -386,8 +386,8 @@ impl Transformer<'_> {
         depth: usize,
     ) -> Result<ShortestPathReturnExpression> {
         let variable = self
-            .text(self.tree.required(node, rule_id!("v_identifier")))
-            .to_owned();
+            .ident(self.tree.required(node, rule_id!("v_identifier")))
+            .into_owned();
         if self.tree.rule_id(node) == rule_id!("x_path_properties") {
             let value = self.value(self.tree.required(node, rule_id!("v_value")), depth)?;
             let ValueExpressionKind::Literal(Value::String(property)) = value.kind else {
@@ -458,7 +458,7 @@ impl Transformer<'_> {
         let variable = self
             .iter_named_children(node, rule_id!("v_identifier"))
             .next()
-            .map(|id| self.text(id).to_owned());
+            .map(|id| self.ident(id).into_owned());
         let list = self
             .iter_named_children(node, rule_id!("x_case_scalar"))
             .next();
@@ -483,7 +483,7 @@ impl Transformer<'_> {
     fn reduce(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpressionKind> {
         let names = self
             .iter_named_children(node, rule_id!("v_identifier"))
-            .map(|id| self.text(id).to_owned())
+            .map(|id| self.ident(id).into_owned())
             .collect::<Vec<_>>();
         let operands = self
             .iter_named_children(node, rule_id!("x_case_scalar"))
@@ -865,8 +865,8 @@ impl Transformer<'_> {
             };
             let mut names = self.iter_named_children(reference, rule_id!("v_identifier"));
             let pair = (
-                self.text(names.next().expect("matched variable")),
-                self.text(names.next().expect("matched property")),
+                self.ident(names.next().expect("matched variable")),
+                self.ident(names.next().expect("matched property")),
             );
             if binding.is_some_and(|old| old != pair) {
                 return Ok(None);
