@@ -1289,14 +1289,19 @@ fn filtered_trail_materialize_path_decodes_nodes_lazily() {
         }
         fn on_match(
             &mut self,
-            target: NodeRecord,
+            target: Option<NodeRecord>,
             hop: usize,
             trail: &[RelId],
             _records: &[RelRecord],
             path_nodes: &[NodeRecord],
         ) -> Result<ScanControl> {
+            let target_id = target
+                .as_ref()
+                .or_else(|| path_nodes.last())
+                .expect("match callback provides target")
+                .id;
             self.paths.push((
-                target.id,
+                target_id,
                 hop,
                 trail.to_vec(),
                 path_nodes.iter().map(|n| n.id).collect(),
@@ -1536,14 +1541,19 @@ fn filtered_trail_materialize_path_caches_shared_prefix_and_releases_on_stop() {
         }
         fn on_match(
             &mut self,
-            target: NodeRecord,
+            target: Option<NodeRecord>,
             hop: usize,
             trail: &[RelId],
             _records: &[RelRecord],
             path_nodes: &[NodeRecord],
         ) -> Result<ScanControl> {
+            let target_id = target
+                .as_ref()
+                .or_else(|| path_nodes.last())
+                .expect("match callback provides target")
+                .id;
             self.paths.push((
-                target.id,
+                target_id,
                 hop,
                 trail.to_vec(),
                 path_nodes.iter().map(|n| n.id).collect(),
@@ -1694,5 +1704,174 @@ fn filtered_trail_materialize_path_caches_shared_prefix_and_releases_on_stop() {
     assert_eq!(stop_hooks.paths, expected_paths[..5]);
     assert_eq!(fixture.node_with_allocation_calls.get(), 12);
     assert_eq!(fixture.node_with_allocation_decodes.get(), 12);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn filtered_trail_wide_prefix_borrows_slice_without_per_match_clones() {
+    use crate::traversal::{
+        visit_bounded_expand_filtered_trails, BoundedTrailSpec, FilteredTrailHooks,
+        FilteredTrailOptions,
+    };
+    use hawdb_core::{LabelId, RelTypeId};
+    use hawdb_storage_contracts::{RelId, RelRecord};
+    use std::collections::BTreeSet;
+
+    struct VerifyBorrowedPrefix {
+        matches: usize,
+        slice_ptr: Option<*const NodeRecord>,
+        prefix_bio_ptrs: Option<Vec<*const u8>>,
+    }
+
+    impl FilteredTrailHooks for VerifyBorrowedPrefix {
+        fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>> {
+            Ok(Some(relationship))
+        }
+        fn on_match(
+            &mut self,
+            target: Option<NodeRecord>,
+            hop: usize,
+            trail: &[RelId],
+            _records: &[RelRecord],
+            path_nodes: &[NodeRecord],
+        ) -> Result<ScanControl> {
+            assert!(
+                target.is_none(),
+                "materialize_path must borrow endpoint from path_nodes instead of cloning"
+            );
+            assert_eq!(hop, 8);
+            assert_eq!(trail.len(), 8);
+            assert_eq!(path_nodes.len(), 9);
+            for (idx, node) in path_nodes[..8].iter().enumerate() {
+                assert_eq!(node.id, NodeId(idx as u64));
+            }
+            let bio_ptrs: Vec<*const u8> = path_nodes[..8]
+                .iter()
+                .map(|node| match node.properties.get("bio") {
+                    Some(Value::String(s)) => {
+                        assert_eq!(s.len(), 16 * 1024);
+                        s.as_ptr()
+                    }
+                    other => panic!("expected wide String bio, got {other:?}"),
+                })
+                .collect();
+            let ptr = path_nodes.as_ptr();
+            match (self.slice_ptr, &self.prefix_bio_ptrs) {
+                (None, None) => {
+                    self.slice_ptr = Some(ptr);
+                    self.prefix_bio_ptrs = Some(bio_ptrs);
+                }
+                (Some(expected_ptr), Some(expected_bios)) => {
+                    assert_eq!(
+                        ptr, expected_ptr,
+                        "path_nodes slice must be reused without reallocating per match"
+                    );
+                    assert_eq!(
+                        &bio_ptrs, expected_bios,
+                        "prefix NodeRecord bio buffers must never be cloned per match"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            self.matches += 1;
+            Ok(ScanControl::Continue)
+        }
+    }
+
+    let start_label = LabelId(1);
+    let mid_label = LabelId(2);
+    let target_label = LabelId(3);
+    let rel_type = RelTypeId(1);
+    let wide = "w".repeat(16 * 1024);
+    let mk_node = |id: u64, label: LabelId| NodeRecord {
+        id: NodeId(id),
+        labels: BTreeSet::from([label]),
+        properties: BTreeMap::from([("bio".to_string(), Value::String(wide.clone()))]),
+    };
+
+    let mut nodes = vec![mk_node(0, start_label)];
+    let mut relationships = Vec::new();
+    let mut next_rel = 1u64;
+    for id in 1..=7u64 {
+        nodes.push(mk_node(id, mid_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(id - 1),
+            target: NodeId(id),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    for leaf in 8..108u64 {
+        nodes.push(mk_node(leaf, target_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(7),
+            target: NodeId(leaf),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    let fixture = store::ReadFixture {
+        nodes,
+        relationships,
+        ..Default::default()
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
+        batch_rows: NonZeroUsize::new(16).unwrap(),
+        ..Default::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "FilteredTrail wide prefix test",
+        memory.blocking_operator_bytes,
+    );
+    let observer = QueryExecutionObserver::new(&PhysicalPlan::EmptyExec);
+    let excluded = BTreeSet::new();
+    let empty_props = BTreeMap::new();
+    let mut hooks = VerifyBorrowedPrefix {
+        matches: 0,
+        slice_ptr: None,
+        prefix_bio_ptrs: None,
+    };
+
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 8,
+            max_hops: 8,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut hooks,
+    )
+    .unwrap();
+
+    assert_eq!(hooks.matches, 100);
+    assert_eq!(fixture.node_with_allocation_calls.get(), 107);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 107);
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }

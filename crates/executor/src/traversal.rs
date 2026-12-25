@@ -1037,13 +1037,14 @@ pub(crate) trait FilteredTrailHooks {
     /// Returns `Some(rel)` to accept the hop, or `None` to prune it before
     /// target hydration and recursion.
     fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>>;
-    /// Receives a matched endpoint, hop count, trail `RelId`s, (when
-    /// `materialize_relationships || materialize_path`) the trail's
-    /// `RelRecord`s, and (only when `materialize_path`) the full node sequence
-    /// including source and target.
+    /// Receives a matched endpoint (or `None` when `materialize_path` is true,
+    /// in which case `path_nodes.last()` is the endpoint), hop count, trail
+    /// `RelId`s, (when `materialize_relationships || materialize_path`) the
+    /// trail's `RelRecord`s, and (only when `materialize_path`) a borrowed
+    /// slice of the contiguous node sequence including source and target.
     fn on_match(
         &mut self,
-        target: NodeRecord,
+        target: Option<NodeRecord>,
         hop: usize,
         trail: &[RelId],
         records: &[RelRecord],
@@ -1441,12 +1442,6 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
         )));
     }
 
-    struct CachedPathNode {
-        id: NodeId,
-        record: Option<NodeRecord>,
-        _lease: Option<crate::QueryMemoryLease>,
-    }
-
     struct FilteredTrail<'a, 'b, H: FilteredTrailHooks> {
         store: &'a dyn GraphExecutionRead,
         spec: BoundedTrailSpec<'a>,
@@ -1457,7 +1452,13 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
         relationships: Vec<RelId>,
         records: Vec<RelRecord>,
         record_leases: Vec<crate::QueryMemoryLease>,
-        path_nodes: Vec<CachedPathNode>,
+        /// Full DFS node-ID stack (`[source, n1, ..., n_depth]`).
+        path_node_ids: Vec<NodeId>,
+        /// Contiguous lazily-decoded prefix of `path_node_ids` (`len <= path_node_ids.len()`),
+        /// extended on match and truncated on backtrack so `on_match` borrows directly
+        /// without cloning prefix nodes (#2341).
+        path_nodes: Vec<NodeRecord>,
+        path_node_leases: Vec<crate::QueryMemoryLease>,
         unbounded_depth_limit: Option<usize>,
     }
 
@@ -1471,6 +1472,8 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                 .options
                 .source_node
                 .expect("materialized path traversal requires a source node");
+            let memory = self.memory;
+            let task_context = self.task_context;
             if depth == 0 {
                 if !crate::predicate::node_matches_label_pattern(
                     source_node,
@@ -1478,104 +1481,106 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                 ) {
                     return Ok(ScanControl::Continue);
                 }
+                if self.path_nodes.is_empty() {
+                    if let Some(account) = memory.account {
+                        self.path_node_leases
+                            .push(account.reserve(node_memory_bytes(source_node))?);
+                    }
+                    self.path_nodes.push(source_node.clone());
+                }
                 return self.hooks.on_match(
-                    source_node.clone(),
+                    None,
                     0,
                     &self.relationships,
                     &self.records,
-                    std::slice::from_ref(source_node),
+                    &self.path_nodes,
                 );
             }
-            let memory = self.memory;
-            let task_context = self.task_context;
-            let path_len = self.path_nodes.len();
+            let path_len = self.path_node_ids.len();
             let last_idx = path_len - 1;
-            // Decode and cache the endpoint first (with target_label_ids) so
-            // non-matching endpoints never decode any intermediate prefix node.
-            if let Some(cached) = self.path_nodes[last_idx].record.as_ref() {
-                if !crate::predicate::node_matches_label_pattern(cached, self.spec.target_label_ids)
-                {
+            if self.path_nodes.len() == path_len {
+                if !crate::predicate::node_matches_label_pattern(
+                    &self.path_nodes[last_idx],
+                    self.spec.target_label_ids,
+                ) {
                     return Ok(ScanControl::Continue);
                 }
             } else {
-                let mut admit_node = |bytes| {
-                    memory
-                        .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
-                        .map(Some)
-                };
-                match self.store.node_with_allocation(
-                    current,
-                    self.spec.target_label_ids,
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit_node,
-                        task_context,
-                    ),
-                )? {
-                    AdmittedNodeRead::Node(node) => {
-                        let (node, _allocation) = node.into_parts();
-                        let lease = match memory.account {
-                            Some(account) => Some(account.reserve(node_memory_bytes(&node))?),
-                            None => None,
-                        };
-                        self.path_nodes[last_idx].record = Some(node);
-                        self.path_nodes[last_idx]._lease = lease;
+                // Decode the endpoint first (with target_label_ids) so
+                // non-matching endpoints never decode any intermediate prefix node.
+                let (endpoint, endpoint_lease) = {
+                    let mut admit_node = |bytes| {
+                        memory
+                            .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                            .map(Some)
+                    };
+                    match self.store.node_with_allocation(
+                        current,
+                        self.spec.target_label_ids,
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit_node,
+                            task_context,
+                        ),
+                    )? {
+                        AdmittedNodeRead::Node(node) => {
+                            let (node, _allocation) = node.into_parts();
+                            let lease = match memory.account {
+                                Some(account) => Some(account.reserve(node_memory_bytes(&node))?),
+                                None => None,
+                            };
+                            (node, lease)
+                        }
+                        AdmittedNodeRead::Missing => return Ok(ScanControl::Continue),
+                        AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
                     }
-                    AdmittedNodeRead::Missing => return Ok(ScanControl::Continue),
-                    AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
-                }
-            }
-            // Populate any uncached intermediate prefix nodes and retain them
-            // on the DFS stack until backtracking leaves each depth (#2341).
-            for slot in &mut self.path_nodes[1..last_idx] {
-                if slot.record.is_some() {
-                    continue;
-                }
-                let mut admit_node = |bytes| {
-                    memory
-                        .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
-                        .map(Some)
                 };
-                match self.store.node_with_allocation(
-                    slot.id,
-                    None,
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit_node,
-                        task_context,
-                    ),
-                )? {
-                    AdmittedNodeRead::Node(node) => {
-                        let (node, _allocation) = node.into_parts();
-                        let lease = match memory.account {
-                            Some(account) => Some(account.reserve(node_memory_bytes(&node))?),
-                            None => None,
-                        };
-                        slot.record = Some(node);
-                        slot._lease = lease;
+                // Lazily extend the contiguous decoded prefix and retain it on
+                // the DFS stack until backtracking truncates past each depth (#2341).
+                if self.path_nodes.is_empty() {
+                    if let Some(account) = memory.account {
+                        self.path_node_leases
+                            .push(account.reserve(node_memory_bytes(source_node))?);
                     }
-                    AdmittedNodeRead::Missing => return Ok(ScanControl::Continue),
-                    AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
+                    self.path_nodes.push(source_node.clone());
                 }
+                while self.path_nodes.len() < last_idx {
+                    let node_id = self.path_node_ids[self.path_nodes.len()];
+                    let mut admit_node = |bytes| {
+                        memory
+                            .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                            .map(Some)
+                    };
+                    match self.store.node_with_allocation(
+                        node_id,
+                        None,
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit_node,
+                            task_context,
+                        ),
+                    )? {
+                        AdmittedNodeRead::Node(node) => {
+                            let (node, _allocation) = node.into_parts();
+                            if let Some(account) = memory.account {
+                                self.path_node_leases
+                                    .push(account.reserve(node_memory_bytes(&node))?);
+                            }
+                            self.path_nodes.push(node);
+                        }
+                        AdmittedNodeRead::Missing => return Ok(ScanControl::Continue),
+                        AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
+                    }
+                }
+                if let Some(lease) = endpoint_lease {
+                    self.path_node_leases.push(lease);
+                }
+                self.path_nodes.push(endpoint);
             }
-            let _source_lease = match memory.account {
-                Some(account) => Some(account.reserve(node_memory_bytes(source_node))?),
-                None => None,
-            };
-            let mut materialized = Vec::with_capacity(path_len);
-            materialized.push(source_node.clone());
-            for slot in &self.path_nodes[1..path_len] {
-                materialized.push(slot.record.as_ref().expect("slot materialized").clone());
-            }
-            let endpoint = self.path_nodes[last_idx]
-                .record
-                .as_ref()
-                .expect("endpoint materialized")
-                .clone();
             self.hooks.on_match(
-                endpoint,
+                None,
                 depth,
                 &self.relationships,
                 &self.records,
-                &materialized,
+                &self.path_nodes,
             )
         }
 
@@ -1601,7 +1606,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                             },
                             task_context,
                         )? && self.hooks.on_match(
-                            node,
+                            Some(node),
                             depth,
                             &self.relationships,
                             &self.records,
@@ -1627,7 +1632,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                             AdmittedNodeRead::Node(node) => {
                                 let (node, _allocation) = node.into_parts();
                                 if self.hooks.on_match(
-                                    node,
+                                    Some(node),
                                     depth,
                                     &self.relationships,
                                     &self.records,
@@ -1688,11 +1693,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                         )));
                     }
                     let pushed_node = if self.options.materialize_path {
-                        self.path_nodes.push(CachedPathNode {
-                            id: neighbor_id,
-                            record: None,
-                            _lease: None,
-                        });
+                        self.path_node_ids.push(neighbor_id);
                         true
                     } else {
                         false
@@ -1721,7 +1722,12 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                         }
                     }
                     if pushed_node {
-                        self.path_nodes.pop();
+                        self.path_node_ids.pop();
+                        let new_len = self.path_node_ids.len();
+                        if self.path_nodes.len() > new_len {
+                            self.path_nodes.truncate(new_len);
+                            self.path_node_leases.truncate(new_len);
+                        }
                     }
                     control
                 },
@@ -1731,17 +1737,18 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
 
     let keep_records = options.materialize_relationships || options.materialize_path;
     let record_cap = if keep_records { depth_limit } else { 0 };
+    let mut path_node_ids = Vec::new();
     let mut path_nodes = Vec::new();
+    let mut path_node_leases = Vec::new();
     if options.materialize_path {
         let source_node = options.source_node.ok_or_else(|| {
             HawDBError::Execution("materialized path traversal requires a source node".into())
         })?;
-        path_nodes.reserve(depth_limit.saturating_add(1));
-        path_nodes.push(CachedPathNode {
-            id: source_node.id,
-            record: None,
-            _lease: None,
-        });
+        let node_cap = depth_limit.saturating_add(1);
+        path_node_ids.reserve(node_cap);
+        path_node_ids.push(source_node.id);
+        path_nodes.reserve(node_cap);
+        path_node_leases.reserve(node_cap);
     }
     FilteredTrail {
         store,
@@ -1753,7 +1760,9 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
         relationships: Vec::with_capacity(depth_limit),
         records: Vec::with_capacity(record_cap),
         record_leases: Vec::with_capacity(record_cap),
+        path_node_ids,
         path_nodes,
+        path_node_leases,
         unbounded_depth_limit: unbounded.then_some(depth_limit),
     }
     .visit_depth(spec.source)
