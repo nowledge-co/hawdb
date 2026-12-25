@@ -838,14 +838,18 @@ fn readonly_case() -> Bool {
   }
   let blocked = match db.query("CREATE (:ReadonlyViolation {id: 1})", {}) {
     Ok(_) => false
-    Err(_) => true
+    Err(e) => e.is_read_only()
   }
+  let err_json = db.last_error_json()
   db.close()
-  if blocked {
+  if blocked && err_json.contains("\"kind\":\"read_only\"") {
     println("CASE_PASS readonly.reopen_write_refusal")
     true
   } else {
-    failed("readonly.refusal", "read-only database accepted mutation")
+    failed(
+      "readonly.refusal",
+      "read-only database did not return typed read_only error: " + err_json,
+    )
   }
 }
 
@@ -1746,6 +1750,57 @@ fn open_options_and_explain_case() -> Bool {
       return failed("opts.invalid_mem", "read_only in-memory open succeeded")
     }
   }
+  // Invalid in-memory anchor must be rejected (matches Python/FFI).
+  match
+    @hawdb.open_in_memory_with_options({
+      ..@hawdb.OpenOptions::default(),
+      namespace_durability_anchor: Some("."),
+    }) {
+    Err(err) =>
+      if err.code() != "invalid_argument" {
+        return failed("opts.invalid_anchor", "wrong error code: " + err.code())
+      }
+    Ok(db) => {
+      db.close()
+      return failed(
+        "opts.invalid_anchor", "in-memory open with anchor succeeded",
+      )
+    }
+  }
+  // Invalid disk_capacity_policy must fail closed.
+  match @hawdb.DiskCapacityPolicy::new(20, 10, 30) {
+    Err(err) =>
+      if err.code() != "invalid_argument" {
+        return failed("opts.invalid_disk_policy", err.describe())
+      }
+    Ok(_) =>
+      return failed("opts.invalid_disk_policy", "invalid disk policy accepted")
+  }
+  let valid_disk_policy = match
+    @hawdb.DiskCapacityPolicy::new(1, 2, 3, max_bytes=Some(1048576UL)) {
+    Ok(v) => v
+    Err(e) => return failed("opts.valid_disk_policy", e.describe())
+  }
+  // Open persistent DB with MobileEmbedded profile, anchor, and disk policy.
+  let anchored_path = "./tests/conformance-maint-anchored"
+  let anchored_opts : @hawdb.OpenOptions = {
+    ..@hawdb.OpenOptions::mobile(),
+    namespace_durability_anchor: Some("."),
+    disk_capacity_policy: Some(valid_disk_policy),
+  }
+  let anchored_db = match
+    @hawdb.open_with_options(anchored_path, anchored_opts) {
+    Ok(v) => v
+    Err(e) => return failed("opts.anchored_open", e.describe())
+  }
+  match anchored_db.query("CREATE (:Anchored {id: 1})", {}) {
+    Ok(_) => ()
+    Err(e) => {
+      anchored_db.close()
+      return failed("opts.anchored_write", e.describe())
+    }
+  }
+  anchored_db.close()
   let opts : @hawdb.OpenOptions = {
     ..@hawdb.OpenOptions::default(),
     max_read_result_rows: Some(2),

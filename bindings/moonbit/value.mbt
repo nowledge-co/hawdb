@@ -75,6 +75,26 @@ pub fn HawdbError::is_schema_migration_required(self : HawdbError) -> Bool {
 }
 
 ///|
+/// Whether the engine refused a write or maintenance mutation because the
+/// database handle was opened read-only (`read_only`).
+pub fn HawdbError::is_read_only(self : HawdbError) -> Bool {
+  match self {
+    HawdbError::Engine("read_only", _) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether the engine refused or failed an operation due to volume disk
+/// capacity admission or storage-full pressure (`disk_capacity`).
+pub fn HawdbError::is_disk_capacity(self : HawdbError) -> Bool {
+  match self {
+    HawdbError::Engine("disk_capacity", _) => true
+    _ => false
+  }
+}
+
+///|
 /// Per-statement Cypher write counters (all zero for reads, SQL statements,
 /// and transaction commits).
 #derive(Debug, Eq)

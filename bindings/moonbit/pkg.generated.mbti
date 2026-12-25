@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "nowledge-co/hawdb"
 
 import {
@@ -43,6 +43,8 @@ pub(all) suberror HawdbError {
 }
 pub fn HawdbError::code(Self) -> String
 pub fn HawdbError::describe(Self) -> String
+pub fn HawdbError::is_disk_capacity(Self) -> Bool
+pub fn HawdbError::is_read_only(Self) -> Bool
 pub fn HawdbError::is_schema_migration_required(Self) -> Bool
 pub fn HawdbError::is_unsupported_storage_format(Self) -> Bool
 
@@ -84,6 +86,7 @@ pub fn Database::execute_sql_or_raise(Self, String, Array[Value]) -> QueryExecut
 pub fn Database::explain(Self, String, Map[String, Value]) -> Result[String, HawdbError]
 pub fn Database::export_logical_dump(Self, String) -> Result[LogicalDumpExportReport, HawdbError]
 pub fn Database::is_open(Self) -> Bool
+pub fn Database::last_error_json(Self) -> String
 pub fn Database::last_error_retryable(Self) -> Bool
 pub fn Database::query(Self, String, Map[String, Value]) -> Result[QueryResult, HawdbError]
 pub fn Database::query_or_raise(Self, String, Map[String, Value]) -> QueryResult raise HawdbError
@@ -96,6 +99,21 @@ pub fn Database::scrub_storage(Self) -> Result[ScrubReport, HawdbError]
 pub fn Database::settle_pending_schema_checkpoints(Self) -> Result[Bool, HawdbError]
 pub fn[T] Database::with_read_transaction(Self, (Transaction) -> Result[T, HawdbError]) -> Result[T, HawdbError]
 pub fn[T] Database::with_transaction(Self, (Transaction) -> Result[T, HawdbError]) -> Result[T, HawdbError]
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DeploymentProfile {
+  SharedHost
+  MobileEmbedded
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DiskCapacityPolicy {
+  stop_percent : Int32
+  warning_percent : Int32
+  recovery_percent : Int32
+  max_bytes : UInt64?
+}
+pub fn DiskCapacityPolicy::new(Int32, Int32, Int32, max_bytes? : UInt64?) -> Result[Self, HawdbError]
 
 #derive(Eq, @debug.Debug)
 pub(all) enum DurabilityPolicy {
@@ -164,8 +182,12 @@ pub(all) struct OpenOptions {
   relational_monotonic_append_fast_path : Bool
   relational_only_v9_recovery : Bool
   release_mapped_pages_after_search : Bool
+  deployment_profile : DeploymentProfile
+  namespace_durability_anchor : String?
+  disk_capacity_policy : DiskCapacityPolicy?
 }
 pub fn OpenOptions::default() -> Self
+pub fn OpenOptions::mobile() -> Self
 pub fn OpenOptions::read_only() -> Self
 pub fn OpenOptions::relational_only_v9_recovery() -> Self
 
@@ -287,6 +309,7 @@ pub fn Transaction::execute_or_raise(Self, String, Map[String, Value]) -> QueryE
 pub fn Transaction::execute_sql(Self, String, Array[Value]) -> Result[QueryExecution, HawdbError]
 pub fn Transaction::execute_sql_or_raise(Self, String, Array[Value]) -> QueryExecution raise HawdbError
 pub fn Transaction::is_open(Self) -> Bool
+pub fn Transaction::last_error_json(Self) -> String
 pub fn Transaction::last_error_retryable(Self) -> Bool
 pub fn Transaction::query(Self, String, Map[String, Value]) -> Result[QueryResult, HawdbError]
 pub fn Transaction::query_or_raise(Self, String, Map[String, Value]) -> QueryResult raise HawdbError

@@ -17,7 +17,7 @@ async fn main {
   let (name, system_flags) = match @env.get_env_var("MOON_HOST_OS") {
     Some("macos") =>
       (
-        "libhawdb_moonbit.a", "-ldl -lpthread -framework CoreFoundation -framework IOKit",
+        "libhawdb_moonbit.a", "-ldl -lpthread -framework CoreFoundation -framework Security -framework IOKit",
       )
     Some("linux") => ("libhawdb_moonbit.a", "-ldl -lpthread -lm")
     Some("windows") =>

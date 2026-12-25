@@ -114,6 +114,14 @@ pub fn Transaction::last_error_retryable(self : Transaction) -> Bool {
 }
 
 ///|
+/// Structured JSON envelope of the most recent error reported on this
+/// transaction handle (including additive engine metadata), or `""` when no
+/// error is recorded.
+pub fn Transaction::last_error_json(self : Transaction) -> String {
+  @utf8.decode_lossy(ffi_tx_error(self.native))
+}
+
+///|
 /// Cypher with typed, named parameters inside this transaction, returning
 /// owned typed rows and per-statement execution metadata.
 pub fn Transaction::execute(
