@@ -1216,3 +1216,202 @@ fn multi_label_scans_bypass_single_label_projected_routing_and_match_exact_rows(
     assert_eq!(all_codes.len(), 6);
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn distinct_with_limit_stops_early_and_bounds_peak_memory() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Item");
+    let count = 512usize;
+    let payload = "p".repeat(512);
+    let store = store::ReadFixture {
+        nodes: (0..count)
+            .map(|id| NodeRecord {
+                id: NodeId(id as u64),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    (
+                        "payload".into(),
+                        Value::String(format!("{id:04}:{payload}")),
+                    ),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let plan = PhysicalPlan::DistinctExec {
+        input: Box::new(PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                name: "payload".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "payload".into(),
+                },
+            }],
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "n".into(),
+                label: "Item".into(),
+            }),
+        }),
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(4 * 1024 * 1024),
+        blocking_operator_bytes: nz(16 * 1024),
+        batch_payload_bytes: nz(64 * 1024),
+        batch_rows: nz(16),
+        ..Default::default()
+    };
+
+    // LIMIT 0 reads no input rows and reserves zero bytes.
+    let ledger_zero = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer_zero = QueryExecutionObserver::new(&plan);
+    let mut zero_rows = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger_zero,
+            observer: &observer_zero,
+            host_scorer: None,
+            execution_limit: ExecutionLimit {
+                output_rows: Some(0),
+            },
+        },
+        &mut |batch| {
+            zero_rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert!(zero_rows.is_empty());
+    assert_eq!(ledger_zero.snapshot().used_bytes, 0);
+    assert_eq!(ledger_zero.snapshot().peak_bytes, 0);
+
+    // Measure full in-memory baseline (no LIMIT, ample budget) on the same 512 rows.
+    let large_memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(4 * 1024 * 1024),
+        blocking_operator_bytes: nz(4 * 1024 * 1024),
+        batch_payload_bytes: nz(1024 * 1024),
+        batch_rows: nz(16),
+        ..Default::default()
+    };
+    let baseline_ledger = QueryMemoryLedger::new(large_memory.query_memory_bytes);
+    let baseline_observer = QueryExecutionObserver::new(&plan);
+    let mut baseline_count = 0usize;
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &large_memory,
+            ledger: &baseline_ledger,
+            observer: &baseline_observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            baseline_count += batch.len();
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(baseline_count, count);
+    let baseline_report = baseline_observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "DistinctExec")
+        .unwrap();
+
+    // Tight 16 KiB budget WITHOUT LIMIT must spill.
+    let spill_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let spill_observer = QueryExecutionObserver::new(&plan);
+    let mut spill_count = 0usize;
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &spill_ledger,
+            observer: &spill_observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            spill_count += batch.len();
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(spill_count, count);
+    let spill_report = spill_observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "DistinctExec")
+        .unwrap();
+    assert!(spill_report.spill_run_count > 0);
+
+    // LIMIT 8 stops after the first 8 distinct rows without spilling or
+    // reading the remaining 504 rows.
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&plan);
+    let mut rows = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit {
+                output_rows: Some(8),
+            },
+        },
+        &mut |batch| {
+            for row in batch {
+                rows.push(row.values["payload"].clone());
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[0], Value::String(format!("0000:{payload}")));
+    assert_eq!(rows[7], Value::String(format!("0007:{payload}")));
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    let report = observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "DistinctExec")
+        .unwrap();
+    eprintln!(
+        "distinct_baseline_512_mem: input_rows={} peak_tracked_bytes={} spill_run_count={} spilled_rows={}",
+        baseline_report.input_rows,
+        baseline_report.peak_tracked_bytes,
+        baseline_report.spill_run_count,
+        baseline_report.spilled_rows
+    );
+    eprintln!(
+        "distinct_baseline_512_spill: input_rows={} peak_tracked_bytes={} spill_run_count={} spilled_rows={}",
+        spill_report.input_rows,
+        spill_report.peak_tracked_bytes,
+        spill_report.spill_run_count,
+        spill_report.spilled_rows
+    );
+    eprintln!(
+        "distinct_limit_8: input_rows={} peak_tracked_bytes={} spill_run_count={} spilled_rows={}",
+        report.input_rows, report.peak_tracked_bytes, report.spill_run_count, report.spilled_rows
+    );
+    assert_eq!(report.input_rows, 8);
+    assert_eq!(report.spill_run_count, 0);
+    assert_eq!(report.spilled_rows, 0);
+    assert!(report.peak_tracked_bytes < 16 * 1024);
+    assert!(report.peak_tracked_bytes * 16 < baseline_report.peak_tracked_bytes);
+}
