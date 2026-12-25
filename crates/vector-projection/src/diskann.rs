@@ -469,6 +469,8 @@ struct Scratch {
     seen: Seen,
     bridges: Bridges,
     beam: Vec<Neighbor>,
+    /// Lower bound on the first unexpanded entry in `beam` during `walk`.
+    next_unexpanded: usize,
     /// Construction needs all visited candidates, not just the final beam.
     visited: Vec<u32>,
     collect_visited: bool,
@@ -482,6 +484,7 @@ impl Scratch {
             seen: Seen::new(count, beam, max_visited)?,
             bridges: Bridges::new(count.min(max_visited)),
             beam: Vec::with_capacity(beam),
+            next_unexpanded: 0,
             visited: Vec::new(),
             collect_visited: false,
             #[cfg(test)]
@@ -501,6 +504,7 @@ impl Scratch {
             seen: Seen::new_dense(count),
             bridges: Bridges::new(count),
             beam: Vec::with_capacity(beam),
+            next_unexpanded: 0,
             visited: Vec::with_capacity(count),
             collect_visited: true,
             #[cfg(test)]
@@ -567,6 +571,7 @@ impl Scratch {
         self.seen.reset(task)?;
         self.bridges.clear();
         self.beam.clear();
+        self.next_unexpanded = 0;
         self.visited.clear();
         Ok(())
     }
@@ -1262,7 +1267,11 @@ fn walk(
         checkpoint(options.task)?;
         let (ordinal, bridge) = if let Some(bridge) = scratch.bridges.pop() {
             (bridge, true)
-        } else if let Some(rank) = scratch.beam.iter().position(|value| !value.expanded) {
+        } else if let Some(offset) = scratch.beam[scratch.next_unexpanded..]
+            .iter()
+            .position(|value| !value.expanded)
+        {
+            let rank = scratch.next_unexpanded + offset;
             if probe
                 .as_ref()
                 .is_some_and(|probe| probe.should_scan(eligible_expansions, &report, options))
@@ -1280,6 +1289,7 @@ fn walk(
             eligible_expansions += 1;
             let neighbor = &mut scratch.beam[rank];
             neighbor.expanded = true;
+            scratch.next_unexpanded = rank + 1;
             (neighbor.ordinal, false)
         } else {
             break;
@@ -1596,6 +1606,9 @@ fn retain(
             scratch.beam.pop();
         }
         scratch.beam.insert(position, neighbor);
+        if position < scratch.next_unexpanded {
+            scratch.next_unexpanded = position;
+        }
     }
     Ok(())
 }

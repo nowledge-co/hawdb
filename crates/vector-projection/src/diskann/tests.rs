@@ -2121,3 +2121,54 @@ fn diskann_candidate_filter_matches_binary_search_for_all_domain_shapes() {
     );
     assert!(matches!(exhausted, Err(ProjectionError::Admission(_))));
 }
+
+#[test]
+fn beam_next_unexpanded_cursor_tracks_front_inserts_and_resets() {
+    let index = DiskAnnIndex::build(
+        2,
+        VectorDistance::Cosine,
+        vec![
+            (0, vec![1.0, 0.0]),
+            (1, vec![0.9, 0.1]),
+            (2, vec![0.8, 0.2]),
+            (3, vec![0.7, 0.3]),
+        ],
+        DiskAnnBuildConfig::default(),
+        None,
+    )
+    .unwrap();
+    let mut scratch = Scratch::new(4, 4, 32).unwrap();
+    let opts = options(4);
+    let mut report = DiskAnnSearchReport::default();
+
+    // Populate beam with two entries and mark both expanded.
+    retain(&index, 2, 2, 0.3, &mut scratch, opts, &mut report).unwrap();
+    retain(&index, 3, 3, 0.4, &mut scratch, opts, &mut report).unwrap();
+    scratch.beam[0].expanded = true;
+    scratch.beam[1].expanded = true;
+    scratch.next_unexpanded = 2;
+
+    // Front insertion rewinds next_unexpanded to the newly inserted slot.
+    retain(&index, 1, 1, 0.2, &mut scratch, opts, &mut report).unwrap();
+    assert_eq!(scratch.next_unexpanded, 0);
+    assert_eq!(scratch.beam[0].id, 1);
+    assert!(!scratch.beam[0].expanded);
+
+    // Inserting strictly after expanded prefix leaves next_unexpanded unchanged.
+    scratch.beam[0].expanded = true;
+    scratch.next_unexpanded = 1;
+    retain(&index, 0, 0, 0.25, &mut scratch, opts, &mut report).unwrap();
+    assert_eq!(scratch.next_unexpanded, 1);
+    assert_eq!(scratch.beam[1].id, 0);
+
+    // Full-beam eviction past cursor keeps cursor intact.
+    scratch.beam[1].expanded = true;
+    scratch.next_unexpanded = 2;
+    retain(&index, 3, 99, 0.35, &mut scratch, opts, &mut report).unwrap();
+    assert_eq!(scratch.next_unexpanded, 2);
+
+    // Reset clears both beam and cursor.
+    scratch.reset(None).unwrap();
+    assert!(scratch.beam.is_empty());
+    assert_eq!(scratch.next_unexpanded, 0);
+}
