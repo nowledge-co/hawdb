@@ -169,6 +169,84 @@ fn level_three_native_allocations_fit_search_workspace_admission() {
 }
 
 #[test]
+fn qualified_levels_native_allocations_fit_workspace_admission() {
+    assert_eq!(
+        encoder_workspace_bytes(DEFAULT_COMPRESSION_LEVEL).unwrap(),
+        8 * 1024 * 1024
+    );
+    assert_eq!(
+        encoder_workspace_bytes(ARCHIVE_COMPRESSION_LEVEL).unwrap(),
+        52 * 1024 * 1024
+    );
+    for invalid in [i32::MIN, -1, 0, 20, 22, i32::MAX] {
+        let err = encoder_workspace_bytes(invalid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "level={invalid}");
+    }
+
+    let mut state = 42u64;
+    let payload: Vec<u8> = (0..128 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let structured = br#"{"kind":"memory","tenant":"acme","tags":["rust","zstd"],"body":"Structured archive payload for qualified compression level verification."}"#.repeat(16);
+
+    for level in MIN_QUALIFIED_COMPRESSION_LEVEL..=MAX_QUALIFIED_COMPRESSION_LEVEL {
+        let bound = encoder_workspace_bytes(level).unwrap();
+        // Unknown-size (unpledged) streams always allocate the full worst-case
+        // native CCtx workspace for the level's largest window/table row.
+        for &(slice, pledged) in &[
+            (&[][..], false),
+            (&payload[..1024], false),
+            (structured.as_slice(), false),
+            (structured.as_slice(), true),
+            (payload.as_slice(), true),
+        ] {
+            let (encoded, activity) = observe(None, || {
+                if pledged {
+                    encode_slice(slice, level).unwrap()
+                } else {
+                    encode_all(slice, level).unwrap()
+                }
+            });
+            assert!(
+                activity.peak_bytes <= bound,
+                "level={level} pledged={pledged} len={} peak={} bound={bound}",
+                slice.len(),
+                activity.peak_bytes
+            );
+            assert_eq!(zstd::stream::decode_all(encoded.as_slice()).unwrap(), slice);
+        }
+
+        // Verify FrameEncoder workspace growth/reuse stays within the same bound.
+        let (_, reuse) = observe(None, || {
+            let mut encoder = FrameEncoder::new(level).unwrap();
+            for &(slice, pledged) in &[
+                (&structured[..64], true),
+                (structured.as_slice(), true),
+                (&payload[..1024], false),
+            ] {
+                let mut frame = encoder
+                    .frame(pledged.then_some(slice.len() as u64), Vec::new())
+                    .unwrap();
+                frame.write_all(slice).unwrap();
+                let encoded = frame.finish().unwrap();
+                assert_eq!(zstd::stream::decode_all(encoded.as_slice()).unwrap(), slice);
+            }
+            encoder.close().unwrap();
+        });
+        assert!(
+            reuse.peak_bytes <= bound,
+            "level={level} reuse peak={} bound={bound}",
+            reuse.peak_bytes
+        );
+    }
+}
+
+#[test]
 fn tiny_io_buffers_support_flush_concatenation_and_skippable_frames() {
     let mut encoder = Encoder::new(Vec::new(), 3).unwrap();
     encoder.write_all(b"first").unwrap();

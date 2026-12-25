@@ -119,7 +119,9 @@ pub mod compression {
     pub use hawdb_storage::compression::{
         install_compression_backend, parse_frame_header, CodecProgress, CompressionBackend,
         CompressionBackendAlreadyInitialized, CompressionDecoder, CompressionEncoder, DecoderState,
-        EncodeOperation, EncoderState, FrameHeader,
+        EncodeOperation, EncoderState, FrameHeader, ARCHIVE_COMPRESSION_LEVEL,
+        DEFAULT_COMPRESSION_LEVEL, MAX_QUALIFIED_COMPRESSION_LEVEL,
+        MIN_QUALIFIED_COMPRESSION_LEVEL,
     };
 }
 

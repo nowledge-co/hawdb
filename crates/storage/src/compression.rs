@@ -39,6 +39,22 @@ use session::CompressionContext;
 pub use session::DecompressionContext;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+/// Balanced default Zstd compression level used across HawDB storage paths.
+pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
+/// High-ratio Zstd compression level recommended for immutable/cold storage
+/// artifacts (column groups, append-table segments, overflow envelopes).
+///
+/// Emits ordinary Zstd frames readable by every existing decoder with fast
+/// decompression, trading extra write CPU and encoder workspace for smaller
+/// on-disk artifacts.
+pub const ARCHIVE_COMPRESSION_LEVEL: i32 = 12;
+/// Lowest standard Zstd compression level qualified for workspace memory
+/// admission by HawDB's test and binding Zstd backends.
+pub const MIN_QUALIFIED_COMPRESSION_LEVEL: i32 = 1;
+/// Highest standard Zstd compression level qualified for workspace memory
+/// admission by HawDB's test and binding Zstd backends.
+pub const MAX_QUALIFIED_COMPRESSION_LEVEL: i32 = 19;
+
 const FRAME_STAGING_BYTES: usize = 32 * 1024;
 
 fn staging(capacity: usize) -> io::Result<Vec<u8>> {

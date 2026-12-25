@@ -73,6 +73,17 @@ impl Default for RelationalOverflowConfig {
     }
 }
 
+impl RelationalOverflowConfig {
+    /// Returns an immutable-archive configuration using
+    /// [`crate::compression::ARCHIVE_COMPRESSION_LEVEL`] (`12`).
+    pub fn archive() -> Self {
+        Self {
+            compression_level: crate::compression::ARCHIVE_COMPRESSION_LEVEL,
+            ..Self::default()
+        }
+    }
+}
+
 pub use hawdb_storage_contracts::relational::RelationalOverflowRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

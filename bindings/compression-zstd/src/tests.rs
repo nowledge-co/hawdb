@@ -156,3 +156,109 @@ fn binding_codec_streaming_and_reuse() {
         size_of::<Decoder>() + DECODER_NATIVE_BYTES < ZstdBackend.decoder_context_bytes().unwrap()
     );
 }
+
+#[test]
+fn binding_qualified_levels_fit_bounds_and_admit_checkpoint_memory() {
+    install();
+    assert_eq!(
+        ZstdBackend
+            .encoder_workspace_bytes(DEFAULT_COMPRESSION_LEVEL)
+            .unwrap(),
+        8 * MIB
+    );
+    assert_eq!(
+        ZstdBackend
+            .encoder_workspace_bytes(ARCHIVE_COMPRESSION_LEVEL)
+            .unwrap(),
+        52 * MIB
+    );
+    for invalid in [-1, 0, 20, 22] {
+        let err = ZstdBackend
+            .encoder(invalid, None)
+            .err()
+            .expect("unqualified level must fail");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "level={invalid}");
+        let err = ZstdBackend.encoder_workspace_bytes(invalid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "level={invalid}");
+    }
+
+    let sample = br#"{"id":42,"kind":"archive","payload":"Structured text for high-level Zstd binding qualification."}"#.repeat(256);
+    for level in MIN_QUALIFIED_COMPRESSION_LEVEL..=MAX_QUALIFIED_COMPRESSION_LEVEL {
+        let native_bound = encoder_native_bytes(level).unwrap();
+        let workspace_bound = ZstdBackend.encoder_workspace_bytes(level).unwrap();
+        assert!(
+            native_bound + size_of::<Encoder>() <= workspace_bound,
+            "level={level}"
+        );
+
+        // Verify live CCtx native footprint on an unpledged stream fits inside
+        // the admitted native bound for every qualified level.
+        let mut context = safe::CCtx::try_create().unwrap();
+        native(context.set_parameter(safe::CParameter::CompressionLevel(level))).unwrap();
+        let mut encoded = vec![0u8; safe::compress_bound(sample.len()) + 64];
+        let mut input = InBuffer::around(&sample);
+        let mut output = OutBuffer::around(&mut encoded);
+        let remaining = native(context.compress_stream2(
+            &mut output,
+            &mut input,
+            safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
+        ))
+        .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(
+            context.sizeof() <= native_bound,
+            "level={level} sizeof={} native_bound={native_bound}",
+            context.sizeof()
+        );
+        let written = output.pos();
+        encoded.truncate(written);
+        assert_eq!(
+            zstd::stream::decode_all(encoded.as_slice()).unwrap(),
+            sample
+        );
+    }
+
+    // Verify high-level streaming interoperability and strict checkpoint
+    // reservation (including one-byte-short refusal and full refund).
+    let encoded_default = codec::encode_all(sample.as_slice(), DEFAULT_COMPRESSION_LEVEL).unwrap();
+    let encoded_archive = codec::encode_all(sample.as_slice(), ARCHIVE_COMPRESSION_LEVEL).unwrap();
+    assert!(encoded_archive.len() <= encoded_default.len());
+    let mut decoded = Vec::new();
+    codec::Decoder::new(encoded_archive.as_slice())
+        .unwrap()
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, sample);
+
+    let archive_native = encoder_native_bytes(ARCHIVE_COMPRESSION_LEVEL).unwrap();
+    let short_ledger = Arc::new(Ledger {
+        live: Arc::new(AtomicUsize::new(0)),
+        limit: archive_native - 1,
+        panic_release: Arc::new(AtomicBool::new(false)),
+    });
+    let short_work = CheckpointWorkContext::new(
+        hawdb::RuntimeTaskContext::default().with_memory_controller(short_ledger.clone()),
+    );
+    assert!(ZstdBackend
+        .encoder(ARCHIVE_COMPRESSION_LEVEL, Some(&short_work))
+        .is_err());
+    assert_eq!(short_ledger.live.load(Ordering::SeqCst), 0);
+
+    let exact_ledger = Arc::new(Ledger {
+        live: Arc::new(AtomicUsize::new(0)),
+        limit: archive_native + size_of::<Encoder>(),
+        panic_release: Arc::new(AtomicBool::new(false)),
+    });
+    let exact_work = CheckpointWorkContext::new(
+        hawdb::RuntimeTaskContext::default().with_memory_controller(exact_ledger.clone()),
+    );
+    let state = ZstdBackend
+        .encoder(ARCHIVE_COMPRESSION_LEVEL, Some(&exact_work))
+        .expect("exact budget must admit archive encoder");
+    assert_eq!(
+        exact_ledger.live.load(Ordering::SeqCst),
+        archive_native + size_of::<Encoder>()
+    );
+    drop(state);
+    assert_eq!(exact_ledger.live.load(Ordering::SeqCst), 0);
+}

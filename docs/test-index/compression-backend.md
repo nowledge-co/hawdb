@@ -20,14 +20,17 @@ truncated input rejection, abandoned frames, poisoned stream reuse, exact and
 one-byte-short decoder admission, and boxed-state memory callback failures.
 Storage's level-three peak-allocation case counts simultaneous native
 allocations including Rust callback headers against the 8-MiB native
-allowance; Search separately reserves its 32-KiB writer buffer and checks
-retained decoder memory. Storage unit regressions also reject a provider that
-reports frame completion before consuming the complete buffered frame header
-(split and unsplit prefixes, followed by a valid reset) and pin exact
-decoder-context accounting: `retained_bytes` excludes the boxed Rust decoder state, and a
-provider that folds `size_of::<Self>()` into it is shown to exceed the bound.
-Both versions remain pinned; other Zstd versions are
-rejected until requalified. See
+allowance; `qualified_levels_native_allocations_fit_workspace_admission`
+extends that qualification across standard levels `1..=19` (including
+`ARCHIVE_COMPRESSION_LEVEL = 12` at 52 MiB) while rejecting non-positive and
+ultra (`>= 20`) levels. Search separately reserves its 32-KiB writer buffer and
+checks retained decoder memory. Storage unit regressions also reject a provider
+that reports frame completion before consuming the complete buffered frame
+header (split and unsplit prefixes, followed by a valid reset) and pin exact
+decoder-context accounting: `retained_bytes` excludes the boxed Rust decoder
+state, and a provider that folds `size_of::<Self>()` into it is shown to exceed
+the bound. Both versions remain pinned; other Zstd versions are rejected until
+requalified. See
 [allocator qualification](../ALLOCATORS.md#zstd-160-qualification-1988).
 
 The injectable consumer covers absent-provider SQL refusal, concurrent
@@ -35,9 +38,11 @@ installation, native host encode/decode interoperability, invalid progress and
 failure fencing, fallible CJK dictionary initialization with retry, and
 three-process checkpoint interoperability for both an independent host and
 the production binding adapter. The binding adapter also covers byte-split
-streaming, concatenated/skippable/truncated frames, pre-growth resource
-refusal, retained permit release and cleanup panic classification. These
-fixtures are unpublished independent workspaces excluded from library
-archives. Ordinary locked CI retains Zstd 1.5.7 coverage; the workflow's
-ephemeral 1.6.0 lock is evidence only and must not replace fresh resolution.
+streaming, concatenated/skippable/truncated frames, live `CCtx::sizeof()` and
+exact/one-byte-short checkpoint reservation across qualified levels `1..=19`,
+unqualified-level refusal, pre-growth resource refusal, retained permit release
+and cleanup panic classification. These fixtures are unpublished independent
+workspaces excluded from library archives. Ordinary locked CI retains Zstd
+1.5.7 coverage; the workflow's ephemeral 1.6.0 lock is evidence only and must
+not replace fresh resolution.
 See [compression backends](../ALLOCATORS.md#host-provided-compression).

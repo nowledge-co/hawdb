@@ -32,8 +32,9 @@
 use super::deletion::DeletionVector;
 use super::encoding::{
     bits_for, decode_byte_chunk_with, decode_chunk, encode_byte_chunk_auto_with_encoder,
-    encode_chunk_auto_with_encoder, pack_values, unpack_values, validate_writable_decoded_bytes,
-    value_decoded_footprint_bytes, ChunkEncoding, Cursor, MAX_CHUNK_DECODED_BYTES,
+    encode_chunk_auto_with_encoder, pack_values, unpack_values, validate_compression_level,
+    validate_writable_decoded_bytes, value_decoded_footprint_bytes, ChunkEncoding, Cursor,
+    MAX_CHUNK_DECODED_BYTES,
 };
 use super::zone::{ChunkZoneMap, ZONE_MAP_RECORD_BYTES};
 #[cfg(test)]
@@ -69,6 +70,15 @@ pub struct ColumnGroupConfig {
     pub row_capacity: u32,
     /// Whether chunk bodies may be zstd-compressed.
     pub compress: bool,
+    /// Zstd compression level used when `compress` is `true`.
+    ///
+    /// Defaults to [`crate::compression::DEFAULT_COMPRESSION_LEVEL`] (`3`).
+    /// Higher qualified levels such as
+    /// [`crate::compression::ARCHIVE_COMPRESSION_LEVEL`] (`12`) trade extra
+    /// write CPU and encoder workspace for smaller immutable `.colgrp`
+    /// artifacts while emitting standard Zstd frames (`flags = 1`) readable by
+    /// every existing reader.
+    pub compression_level: i32,
 }
 
 impl Default for ColumnGroupConfig {
@@ -76,7 +86,27 @@ impl Default for ColumnGroupConfig {
         Self {
             row_capacity: DEFAULT_GROUP_ROW_CAPACITY,
             compress: true,
+            compression_level: crate::compression::DEFAULT_COMPRESSION_LEVEL,
         }
+    }
+}
+
+impl ColumnGroupConfig {
+    /// Returns a configuration using
+    /// [`crate::compression::ARCHIVE_COMPRESSION_LEVEL`] (`12`) for cold or
+    /// immutable column groups.
+    pub const fn archive() -> Self {
+        Self {
+            row_capacity: DEFAULT_GROUP_ROW_CAPACITY,
+            compress: true,
+            compression_level: crate::compression::ARCHIVE_COMPRESSION_LEVEL,
+        }
+    }
+
+    /// Overrides the Zstd compression level used when `compress` is `true`.
+    pub const fn with_compression_level(mut self, compression_level: i32) -> Self {
+        self.compression_level = compression_level;
+        self
     }
 }
 
@@ -516,6 +546,9 @@ impl ColumnGroupWriter {
         columns: &[(PropertyId, &[Value])],
         byte_columns: &[(PropertyId, &[Option<Vec<u8>>])],
     ) -> Result<(), ColumnGroupError> {
+        if self.config.compress {
+            validate_compression_level(self.config.compression_level)?;
+        }
         if ids.len() > self.config.row_capacity as usize {
             return Err(unsupported(format!(
                 "group holds {} rows, exceeding its {} row capacity",
@@ -602,6 +635,7 @@ impl ColumnGroupWriter {
                     encode_chunk_auto_with_encoder(
                         values,
                         self.config.compress,
+                        self.config.compression_level,
                         Some(&mut frame_encoder),
                     )?,
                     ChunkZoneMap::build(values),
@@ -621,6 +655,7 @@ impl ColumnGroupWriter {
                         encode_byte_chunk_auto_with_encoder(
                             rows,
                             self.config.compress,
+                            self.config.compression_level,
                             Some(&mut frame_encoder),
                         )?,
                         ChunkZoneMap::build(&presence),
@@ -1568,6 +1603,7 @@ mod tests {
         let small = ColumnGroupWriter::new(ColumnGroupConfig {
             row_capacity: 2,
             compress: false,
+            ..ColumnGroupConfig::default()
         });
         assert!(matches!(
             small.write(&path, 1, ManifestGeneration(1), &[1, 2, 3], &[]),
@@ -2228,6 +2264,7 @@ mod tests {
             let writer = ColumnGroupWriter::new(ColumnGroupConfig {
                 row_capacity: 512,
                 compress,
+                ..ColumnGroupConfig::default()
             });
             writer
                 .write(&path, 1, ManifestGeneration(3), &ids, &columns)
@@ -2477,6 +2514,7 @@ mod tests {
             let writer = ColumnGroupWriter::new(ColumnGroupConfig {
                 row_capacity: 512,
                 compress,
+                ..ColumnGroupConfig::default()
             });
             writer
                 .write_with_byte_columns(
@@ -2601,5 +2639,125 @@ mod tests {
 
             fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn archive_compression_level_round_trips_shrinks_artifact_and_rejects_invalid_levels() {
+        let rows = 512usize;
+        let ids = (0..rows as u64).map(|i| i * 3 + 10).collect::<Vec<_>>();
+        let topics = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let value_columns = vec![
+            (
+                PropertyId(20),
+                (0..rows)
+                    .map(|i| Value::Float(((i as f64) * 0.0125).sin() * 100.0))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                PropertyId(21),
+                (0..rows)
+                    .map(|i| {
+                        Value::String(format!(
+                            "{{\"id\":{i},\"topic\":\"{}\",\"bucket\":{},\"note\":\"immutable-column-group-archive-payload-{}\"}}",
+                            topics[i % topics.len()],
+                            i % 23,
+                            (i * 37) % 97
+                        ))
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        ];
+        let byte_columns = vec![(
+            PropertyId(22),
+            (0..rows)
+                .map(|i| {
+                    if i % 13 == 0 {
+                        None
+                    } else {
+                        Some(
+                            format!(
+                                "{{\"row\":{i},\"kind\":\"{}\",\"meta\":\"opaque-archive-blob-{}\"}}",
+                                topics[i % topics.len()],
+                                i % 29
+                            )
+                            .into_bytes(),
+                        )
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )];
+
+        let default_path = unique_path("archive_level_default");
+        let archive_path = unique_path("archive_level_12");
+        let default_dir = ColumnGroupWriter::default()
+            .write_with_byte_columns(
+                &default_path,
+                10,
+                ManifestGeneration(5),
+                &ids,
+                &value_columns,
+                &byte_columns,
+            )
+            .unwrap();
+        let archive_dir = ColumnGroupWriter::new(ColumnGroupConfig::archive())
+            .write_with_byte_columns(
+                &archive_path,
+                10,
+                ManifestGeneration(5),
+                &ids,
+                &value_columns,
+                &byte_columns,
+            )
+            .unwrap();
+
+        let default_bytes = fs::read(&default_path).unwrap().len();
+        let archive_bytes = fs::read(&archive_path).unwrap().len();
+        assert!(
+            archive_bytes < default_bytes,
+            "archive level 12 ({archive_bytes} B) should shrink .colgrp below level 3 ({default_bytes} B)"
+        );
+        assert_eq!(archive_dir.row_count, default_dir.row_count);
+
+        // Standard ColumnGroupReader opens and decodes both identically (flags=1).
+        let reader = ColumnGroupReader::open_path(&archive_path).unwrap();
+        assert_eq!(reader.read_ids().unwrap(), ids);
+        for (prop, expected) in &value_columns {
+            assert!(reader.directory().column(*prop).unwrap().compressed);
+            let actual = reader.read_column(*prop, None).unwrap();
+            assert_eq!(actual, *expected);
+        }
+        assert!(
+            reader
+                .directory()
+                .column(PropertyId(22))
+                .unwrap()
+                .compressed
+        );
+        assert_eq!(
+            reader.read_byte_column(PropertyId(22)).unwrap(),
+            byte_columns[0].1
+        );
+
+        // Invalid compression levels fail closed before creating any artifact.
+        let invalid_path = unique_path("archive_level_invalid");
+        for invalid in [-1, 0, 20, 22] {
+            let writer = ColumnGroupWriter::new(
+                ColumnGroupConfig::default().with_compression_level(invalid),
+            );
+            assert!(matches!(
+                writer.write(
+                    &invalid_path,
+                    11,
+                    ManifestGeneration(6),
+                    &ids[..2],
+                    &[(PropertyId(1), vec![Value::Int(1), Value::Int(2)])],
+                ),
+                Err(ColumnGroupError::Unsupported(_))
+            ));
+            assert!(!invalid_path.exists());
+        }
+
+        fs::remove_file(&default_path).unwrap();
+        fs::remove_file(&archive_path).unwrap();
     }
 }

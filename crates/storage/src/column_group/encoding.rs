@@ -62,7 +62,7 @@ const SPLIT_TABLE_PROBE_MAX_BYTES: usize = 8 * 1024;
 /// Skip split-stream probing for tables whose average row exceeds this size,
 /// where 4-byte length metadata is negligible compared to blob bytes.
 const SPLIT_TABLE_MAX_AVG_ROW_BYTES: usize = 2048;
-const ZSTD_LEVEL: i32 = 3;
+const ZSTD_LEVEL: i32 = crate::compression::DEFAULT_COMPRESSION_LEVEL;
 
 /// Physical encoding identifiers recorded in the group directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -247,30 +247,69 @@ fn assemble_chunk_body(
     body
 }
 
-/// Encodes with one specific encoding and optionally compresses the body.
+pub(super) fn validate_compression_level(compression_level: i32) -> Result<(), ColumnGroupError> {
+    crate::compression::encoder_workspace_bytes(compression_level).map_err(|error| {
+        unsupported(format!(
+            "unsupported column group compression level {compression_level}: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Encodes with one specific encoding and optionally compresses the body using
+/// [`crate::compression::DEFAULT_COMPRESSION_LEVEL`].
 pub fn encode_chunk_with(
     values: &[Value],
     encoding: ChunkEncoding,
     compress: bool,
 ) -> Result<EncodedChunk, ColumnGroupError> {
+    encode_chunk_with_level(values, encoding, compress, ZSTD_LEVEL)
+}
+
+/// Encodes with one specific encoding and optionally compresses the body using
+/// an explicit Zstd `compression_level`.
+pub fn encode_chunk_with_level(
+    values: &[Value],
+    encoding: ChunkEncoding,
+    compress: bool,
+    compression_level: i32,
+) -> Result<EncodedChunk, ColumnGroupError> {
+    if compress {
+        validate_compression_level(compression_level)?;
+    }
     let body = encode_chunk_body(values, encoding)?;
-    finish_chunk(encoding, body, compress, None)
+    finish_chunk(encoding, body, compress, compression_level, None)
 }
 
 /// Picks the smallest valid physical encoding for `values`, optionally
-/// compressing the winner (§3.5.1: encoding choice is per chunk).
+/// compressing the winner (§3.5.1: encoding choice is per chunk) using
+/// [`crate::compression::DEFAULT_COMPRESSION_LEVEL`].
 pub fn encode_chunk_auto(
     values: &[Value],
     compress: bool,
 ) -> Result<EncodedChunk, ColumnGroupError> {
-    encode_chunk_auto_with_encoder(values, compress, None)
+    encode_chunk_auto_with_level(values, compress, ZSTD_LEVEL)
+}
+
+/// Picks the smallest valid physical encoding for `values`, optionally
+/// compressing the winner using an explicit Zstd `compression_level`.
+pub fn encode_chunk_auto_with_level(
+    values: &[Value],
+    compress: bool,
+    compression_level: i32,
+) -> Result<EncodedChunk, ColumnGroupError> {
+    encode_chunk_auto_with_encoder(values, compress, compression_level, None)
 }
 
 pub(super) fn encode_chunk_auto_with_encoder(
     values: &[Value],
     compress: bool,
+    compression_level: i32,
     mut encoder: Option<&mut Option<FrameEncoder>>,
 ) -> Result<EncodedChunk, ColumnGroupError> {
+    if compress {
+        validate_compression_level(compression_level)?;
+    }
     let row_count = u32::try_from(values.len())
         .ok()
         .filter(|count| *count <= MAX_CHUNK_ROWS)
@@ -284,7 +323,13 @@ pub(super) fn encode_chunk_auto_with_encoder(
     validate_writable_decoded_bytes(values.len(), stats.total_heap_bytes, "chunk")?;
     if stats.dense.is_empty() {
         let body = assemble_chunk_body(values, row_count, 0, &[]);
-        return finish_chunk(ChunkEncoding::PlainInt, body, compress, encoder);
+        return finish_chunk(
+            ChunkEncoding::PlainInt,
+            body,
+            compress,
+            compression_level,
+            encoder,
+        );
     }
     let dense = &stats.dense;
     let value_count = dense.len() as u32;
@@ -308,25 +353,40 @@ pub(super) fn encode_chunk_auto_with_encoder(
                     let base_payload = encode_plain_float(dense)?;
                     let base_body =
                         assemble_chunk_body(values, row_count, value_count, &base_payload);
-                    let base_chunk =
-                        finish_chunk(ChunkEncoding::PlainFloat, base_body, true, Some(enc))?;
+                    let base_chunk = finish_chunk(
+                        ChunkEncoding::PlainFloat,
+                        base_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
 
                     let split_payload = encode_float_byte_split(dense)?;
                     let split_body =
                         assemble_chunk_body(values, row_count, value_count, &split_payload);
-                    let split_chunk =
-                        finish_chunk(ChunkEncoding::FloatByteSplit, split_body, true, Some(enc))?;
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::FloatByteSplit,
+                        split_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
                     if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
                         return Ok(split_chunk);
                     }
                     return Ok(base_chunk);
                 }
-                if probe_float_split_wins(dense, enc)? {
+                if probe_float_split_wins(dense, compression_level, enc)? {
                     let split_payload = encode_float_byte_split(dense)?;
                     let split_body =
                         assemble_chunk_body(values, row_count, value_count, &split_payload);
-                    let split_chunk =
-                        finish_chunk(ChunkEncoding::FloatByteSplit, split_body, true, Some(enc))?;
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::FloatByteSplit,
+                        split_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
                     if split_chunk.compressed {
                         return Ok(split_chunk);
                     }
@@ -338,14 +398,24 @@ pub(super) fn encode_chunk_auto_with_encoder(
                     let base_payload = encode_string_table(dense)?;
                     let base_body =
                         assemble_chunk_body(values, row_count, value_count, &base_payload);
-                    let base_chunk =
-                        finish_chunk(ChunkEncoding::StringTable, base_body, true, Some(enc))?;
+                    let base_chunk = finish_chunk(
+                        ChunkEncoding::StringTable,
+                        base_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
 
                     let split_payload = encode_string_table_split(dense)?;
                     let split_body =
                         assemble_chunk_body(values, row_count, value_count, &split_payload);
-                    let split_chunk =
-                        finish_chunk(ChunkEncoding::StringTableSplit, split_body, true, Some(enc))?;
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::StringTableSplit,
+                        split_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
                     if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
                         return Ok(split_chunk);
                     }
@@ -358,13 +428,19 @@ pub(super) fn encode_chunk_auto_with_encoder(
                         Value::String(s) => s.as_bytes(),
                         _ => unreachable!("StringTable plan only holds strings"),
                     },
+                    compression_level,
                     enc,
                 ) {
                     let split_payload = encode_string_table_split(dense)?;
                     let split_body =
                         assemble_chunk_body(values, row_count, value_count, &split_payload);
-                    let split_chunk =
-                        finish_chunk(ChunkEncoding::StringTableSplit, split_body, true, Some(enc))?;
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::StringTableSplit,
+                        split_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
                     if split_chunk.compressed {
                         return Ok(split_chunk);
                     }
@@ -376,14 +452,24 @@ pub(super) fn encode_chunk_auto_with_encoder(
                     let base_payload = encode_binary_table(dense)?;
                     let base_body =
                         assemble_chunk_body(values, row_count, value_count, &base_payload);
-                    let base_chunk =
-                        finish_chunk(ChunkEncoding::ByteTable, base_body, true, Some(enc))?;
+                    let base_chunk = finish_chunk(
+                        ChunkEncoding::ByteTable,
+                        base_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
 
                     let split_payload = encode_binary_table_split(dense)?;
                     let split_body =
                         assemble_chunk_body(values, row_count, value_count, &split_payload);
-                    let split_chunk =
-                        finish_chunk(ChunkEncoding::ByteTableSplit, split_body, true, Some(enc))?;
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::ByteTableSplit,
+                        split_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
                     if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
                         return Ok(split_chunk);
                     }
@@ -396,13 +482,19 @@ pub(super) fn encode_chunk_auto_with_encoder(
                         Value::Binary(b) => b.as_slice(),
                         _ => unreachable!("ByteTable plan only holds binaries"),
                     },
+                    compression_level,
                     enc,
                 ) {
                     let split_payload = encode_binary_table_split(dense)?;
                     let split_body =
                         assemble_chunk_body(values, row_count, value_count, &split_payload);
-                    let split_chunk =
-                        finish_chunk(ChunkEncoding::ByteTableSplit, split_body, true, Some(enc))?;
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::ByteTableSplit,
+                        split_body,
+                        true,
+                        compression_level,
+                        Some(enc),
+                    )?;
                     if split_chunk.compressed {
                         return Ok(split_chunk);
                     }
@@ -428,7 +520,8 @@ pub(super) fn encode_chunk_auto_with_encoder(
                         encode_selected_plan(SelectedPlan::Encoding(int_encoding), dense)?.1;
                     let base_body =
                         assemble_chunk_body(values, row_count, value_count, &base_payload);
-                    let base_chunk = finish_chunk(int_encoding, base_body, true, Some(enc))?;
+                    let base_chunk =
+                        finish_chunk(int_encoding, base_body, true, compression_level, Some(enc))?;
 
                     let split_payload = encode_delta_int_byte_split(dense)?;
                     let split_body =
@@ -437,6 +530,7 @@ pub(super) fn encode_chunk_auto_with_encoder(
                         ChunkEncoding::DeltaIntByteSplit,
                         split_body,
                         true,
+                        compression_level,
                         Some(enc),
                     )?;
                     if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
@@ -444,7 +538,14 @@ pub(super) fn encode_chunk_auto_with_encoder(
                     }
                     return Ok(base_chunk);
                 }
-                if probe_delta_int_split_wins(dense, int_encoding, stats.min_int, width, enc)? {
+                if probe_delta_int_split_wins(
+                    dense,
+                    int_encoding,
+                    stats.min_int,
+                    width,
+                    compression_level,
+                    enc,
+                )? {
                     let split_payload = encode_delta_int_byte_split(dense)?;
                     let split_body =
                         assemble_chunk_body(values, row_count, value_count, &split_payload);
@@ -452,6 +553,7 @@ pub(super) fn encode_chunk_auto_with_encoder(
                         ChunkEncoding::DeltaIntByteSplit,
                         split_body,
                         true,
+                        compression_level,
                         Some(enc),
                     )?;
                     if split_chunk.compressed && split_chunk.bytes.len() < base_uncompressed_len {
@@ -470,7 +572,7 @@ pub(super) fn encode_chunk_auto_with_encoder(
         None if local_encoder.is_some() => Some(&mut local_encoder),
         None => None,
     };
-    finish_chunk(encoding, body, compress, fallback_enc)
+    finish_chunk(encoding, body, compress, compression_level, fallback_enc)
 }
 
 /// Decodes a stored chunk back to one `Value` per row, with `Value::Null`
@@ -534,6 +636,7 @@ fn finish_chunk(
     encoding: ChunkEncoding,
     body: Vec<u8>,
     compress: bool,
+    compression_level: i32,
     encoder: Option<&mut Option<FrameEncoder>>,
 ) -> Result<EncodedChunk, ColumnGroupError> {
     // The limit describes the logical, uncompressed body. Enforce it before
@@ -543,9 +646,8 @@ fn finish_chunk(
     // Require a meaningful compression win (>= 64 B and >= 10% reduction) so
     // incompressible or already-bitpacked chunks skip zstd decompression on read.
     if compress && body.len() >= MIN_COMPRESS_BYTES {
-        let packed = compress_chunk_body(body.as_slice(), encoder);
-        if let Ok(packed) = packed
-            && body.len().saturating_sub(packed.len()) >= 64
+        let packed = compress_chunk_body(body.as_slice(), compression_level, encoder)?;
+        if body.len().saturating_sub(packed.len()) >= 64
             && packed.len().saturating_mul(10) <= body.len().saturating_mul(9)
         {
             return Ok(EncodedChunk {
@@ -564,11 +666,12 @@ fn finish_chunk(
 
 fn compress_chunk_body(
     body: &[u8],
+    compression_level: i32,
     encoder: Option<&mut Option<FrameEncoder>>,
 ) -> std::io::Result<Vec<u8>> {
     if let Some(slot) = encoder {
         if slot.is_none() {
-            *slot = Some(FrameEncoder::new(ZSTD_LEVEL)?);
+            *slot = Some(FrameEncoder::new(compression_level)?);
         }
         let Some(frame_encoder) = slot.as_mut() else {
             unreachable!("initialized above");
@@ -585,7 +688,7 @@ fn compress_chunk_body(
         }
         return result;
     }
-    crate::compression::encode_slice(body, ZSTD_LEVEL)
+    crate::compression::encode_slice(body, compression_level)
 }
 
 fn chunk_body_len_u64(body_len: usize) -> u64 {
@@ -719,7 +822,17 @@ pub fn encode_byte_chunk(
     rows: &[Option<Vec<u8>>],
     compress: bool,
 ) -> Result<EncodedChunk, ColumnGroupError> {
-    encode_byte_chunk_inner(rows, compress, false, None)
+    encode_byte_chunk_with_level(rows, compress, ZSTD_LEVEL)
+}
+
+/// Encodes a [`ChunkEncoding::ByteTable`] chunk with an explicit Zstd
+/// `compression_level` when `compress` is `true`.
+pub fn encode_byte_chunk_with_level(
+    rows: &[Option<Vec<u8>>],
+    compress: bool,
+    compression_level: i32,
+) -> Result<EncodedChunk, ColumnGroupError> {
+    encode_byte_chunk_inner(rows, compress, compression_level, false, None)
 }
 
 /// Encodes an opaque byte-table chunk, selecting [`ChunkEncoding::ByteTableSplit`]
@@ -729,23 +842,39 @@ pub fn encode_byte_chunk_auto(
     rows: &[Option<Vec<u8>>],
     compress: bool,
 ) -> Result<EncodedChunk, ColumnGroupError> {
-    encode_byte_chunk_auto_with_encoder(rows, compress, None)
+    encode_byte_chunk_auto_with_level(rows, compress, ZSTD_LEVEL)
+}
+
+/// Encodes an opaque byte-table chunk with an explicit Zstd `compression_level`,
+/// selecting [`ChunkEncoding::ByteTableSplit`] when zstd compression is enabled
+/// and shrinks the split-stream representation.
+pub fn encode_byte_chunk_auto_with_level(
+    rows: &[Option<Vec<u8>>],
+    compress: bool,
+    compression_level: i32,
+) -> Result<EncodedChunk, ColumnGroupError> {
+    encode_byte_chunk_auto_with_encoder(rows, compress, compression_level, None)
 }
 
 pub(super) fn encode_byte_chunk_auto_with_encoder(
     rows: &[Option<Vec<u8>>],
     compress: bool,
+    compression_level: i32,
     encoder: Option<&mut Option<FrameEncoder>>,
 ) -> Result<EncodedChunk, ColumnGroupError> {
-    encode_byte_chunk_inner(rows, compress, true, encoder)
+    encode_byte_chunk_inner(rows, compress, compression_level, true, encoder)
 }
 
 fn encode_byte_chunk_inner(
     rows: &[Option<Vec<u8>>],
     compress: bool,
+    compression_level: i32,
     allow_split: bool,
     mut encoder: Option<&mut Option<FrameEncoder>>,
 ) -> Result<EncodedChunk, ColumnGroupError> {
+    if compress {
+        validate_compression_level(compression_level)?;
+    }
     let row_count = u32::try_from(rows.len())
         .ok()
         .filter(|count| *count <= MAX_CHUNK_ROWS)
@@ -821,12 +950,14 @@ fn encode_byte_chunk_inner(
                 ChunkEncoding::ByteTable,
                 build_plain_body(),
                 true,
+                compression_level,
                 Some(enc),
             )?;
             let split_chunk = finish_chunk(
                 ChunkEncoding::ByteTableSplit,
                 build_split_body(),
                 true,
+                compression_level,
                 Some(enc),
             )?;
             if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
@@ -834,11 +965,18 @@ fn encode_byte_chunk_inner(
             }
             return Ok(base_chunk);
         }
-        if probe_indexed_slices_split_wins(dense.len(), blob_bytes, |i| dense[i].as_slice(), enc) {
+        if probe_indexed_slices_split_wins(
+            dense.len(),
+            blob_bytes,
+            |i| dense[i].as_slice(),
+            compression_level,
+            enc,
+        ) {
             let split_chunk = finish_chunk(
                 ChunkEncoding::ByteTableSplit,
                 build_split_body(),
                 true,
+                compression_level,
                 Some(enc),
             )?;
             if split_chunk.compressed {
@@ -856,6 +994,7 @@ fn encode_byte_chunk_inner(
         ChunkEncoding::ByteTable,
         build_plain_body(),
         compress,
+        compression_level,
         fallback_enc,
     )
 }
@@ -1816,6 +1955,7 @@ fn sample_window_ranges(len: usize) -> [(usize, usize); SPLIT_PROBE_WINDOWS] {
 
 fn probe_float_split_wins(
     dense: &[&Value],
+    compression_level: i32,
     encoder: &mut Option<FrameEncoder>,
 ) -> Result<bool, ColumnGroupError> {
     let sample_count = SPLIT_PROBE_WINDOWS * SPLIT_PROBE_WINDOW_LEN;
@@ -1837,10 +1977,10 @@ fn probe_float_split_wins(
             out_idx += 1;
         }
     }
-    let Ok(plain_z) = compress_chunk_body(&plain_sample, Some(encoder)) else {
+    let Ok(plain_z) = compress_chunk_body(&plain_sample, compression_level, Some(encoder)) else {
         return Ok(false);
     };
-    let Ok(split_z) = compress_chunk_body(&split_sample, Some(encoder)) else {
+    let Ok(split_z) = compress_chunk_body(&split_sample, compression_level, Some(encoder)) else {
         return Ok(false);
     };
     let best_plain = plain_sample.len().min(plain_z.len());
@@ -1855,6 +1995,7 @@ fn probe_delta_int_split_wins(
     int_encoding: ChunkEncoding,
     min_int: i64,
     width: u8,
+    compression_level: i32,
     encoder: &mut Option<FrameEncoder>,
 ) -> Result<bool, ColumnGroupError> {
     let sample_count = SPLIT_PROBE_WINDOWS * SPLIT_PROBE_WINDOW_LEN;
@@ -1895,10 +2036,10 @@ fn probe_delta_int_split_wins(
         }
         _ => unreachable!("probe_delta_int_split_wins only accepts PlainInt or BitPackedInt"),
     };
-    let Ok(base_z) = compress_chunk_body(&base_sample, Some(encoder)) else {
+    let Ok(base_z) = compress_chunk_body(&base_sample, compression_level, Some(encoder)) else {
         return Ok(false);
     };
-    let Ok(split_z) = compress_chunk_body(&split_sample, Some(encoder)) else {
+    let Ok(split_z) = compress_chunk_body(&split_sample, compression_level, Some(encoder)) else {
         return Ok(false);
     };
     let best_base = base_sample.len().min(base_z.len());
@@ -1912,6 +2053,7 @@ fn probe_indexed_slices_split_wins<'a, F>(
     count: usize,
     total_bytes: usize,
     slice_at: F,
+    compression_level: i32,
     encoder: &mut Option<FrameEncoder>,
 ) -> bool
 where
@@ -1981,10 +2123,10 @@ where
         split_sample.extend_from_slice(slice);
     }
 
-    let Ok(base_z) = compress_chunk_body(&base_sample, Some(encoder)) else {
+    let Ok(base_z) = compress_chunk_body(&base_sample, compression_level, Some(encoder)) else {
         return false;
     };
-    let Ok(split_z) = compress_chunk_body(&split_sample, Some(encoder)) else {
+    let Ok(split_z) = compress_chunk_body(&split_sample, compression_level, Some(encoder)) else {
         return false;
     };
     let best_base = base_sample.len().min(base_z.len());
@@ -4043,11 +4185,21 @@ pub(super) mod tests {
             let leg_dec_us = t_ld.elapsed().as_micros() / iters;
 
             let t_ae = Instant::now();
-            let mut auto =
-                encode_chunk_auto_with_encoder(values, true, Some(&mut enc_slot)).unwrap();
+            let mut auto = encode_chunk_auto_with_encoder(
+                values,
+                true,
+                crate::compression::DEFAULT_COMPRESSION_LEVEL,
+                Some(&mut enc_slot),
+            )
+            .unwrap();
             for _ in 1..iters {
-                auto = encode_chunk_auto_with_encoder(black_box(values), true, Some(&mut enc_slot))
-                    .unwrap();
+                auto = encode_chunk_auto_with_encoder(
+                    black_box(values),
+                    true,
+                    crate::compression::DEFAULT_COMPRESSION_LEVEL,
+                    Some(&mut enc_slot),
+                )
+                .unwrap();
             }
             let auto_enc_us = t_ae.elapsed().as_micros() / iters;
             let t_ad = Instant::now();
@@ -4057,8 +4209,39 @@ pub(super) mod tests {
                 black_box(d);
             }
             let auto_dec_us = t_ad.elapsed().as_micros() / iters;
+
+            let mut archive_slot: Option<FrameEncoder> = None;
+            let t_he = Instant::now();
+            let mut archive = encode_chunk_auto_with_encoder(
+                values,
+                true,
+                crate::compression::ARCHIVE_COMPRESSION_LEVEL,
+                Some(&mut archive_slot),
+            )
+            .unwrap();
+            for _ in 1..iters {
+                archive = encode_chunk_auto_with_encoder(
+                    black_box(values),
+                    true,
+                    crate::compression::ARCHIVE_COMPRESSION_LEVEL,
+                    Some(&mut archive_slot),
+                )
+                .unwrap();
+            }
+            let archive_enc_us = t_he.elapsed().as_micros() / iters;
+            let t_hd = Instant::now();
+            for _ in 0..iters {
+                let d = decode_chunk(
+                    black_box(&archive.bytes),
+                    archive.encoding,
+                    archive.compressed,
+                )
+                .unwrap();
+                black_box(d);
+            }
+            let archive_dec_us = t_hd.elapsed().as_micros() / iters;
             println!(
-                "{label} raw={}B legacy({:?})={}B (enc={}us dec={}us) auto({:?})={}B (enc={}us dec={}us)",
+                "{label} raw={}B legacy_L3({:?})={}B (enc={}us dec={}us) auto_L3({:?})={}B (enc={}us dec={}us) auto_L12({:?})={}B (enc={}us dec={}us)",
                 raw.bytes.len(),
                 leg.encoding,
                 leg.bytes.len(),
@@ -4068,6 +4251,10 @@ pub(super) mod tests {
                 auto.bytes.len(),
                 auto_enc_us,
                 auto_dec_us,
+                archive.encoding,
+                archive.bytes.len(),
+                archive_enc_us,
+                archive_dec_us,
             );
         };
 
@@ -4948,6 +5135,157 @@ pub(super) mod tests {
                 decode_chunk(&auto_str.bytes, auto_str.encoding, auto_str.compressed).unwrap(),
                 small_strings
             );
+        }
+    }
+
+    #[test]
+    fn high_level_zstd_chunk_encoding_round_trips_and_rejects_unqualified_levels() {
+        use crate::compression::{
+            ARCHIVE_COMPRESSION_LEVEL, DEFAULT_COMPRESSION_LEVEL, MAX_QUALIFIED_COMPRESSION_LEVEL,
+        };
+
+        // Structured strings and JSON blobs where higher Zstd levels find
+        // denser matches across the split-stream payload.
+        let topics = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let strings: Vec<Value> = (0..1024usize)
+            .map(|i| {
+                Value::String(format!(
+                    "{{\"id\":{i},\"topic\":\"{}\",\"bucket\":{},\"note\":\"archive-entry-{}-shared-context-phrase\"}}",
+                    topics[i % topics.len()],
+                    i % 29,
+                    (i * 37) % 113
+                ))
+            })
+            .collect();
+        let floats: Vec<Value> = (0..1024usize)
+            .map(|i| Value::Float(((i as f64) * 0.0125).sin() * 100.0))
+            .collect();
+        let byte_rows: Vec<Option<Vec<u8>>> = (0..512usize)
+            .map(|i| {
+                if i % 11 == 0 {
+                    None
+                } else {
+                    Some(
+                        format!(
+                            "{{\"row\":{i},\"kind\":\"{}\",\"payload\":\"repeated-structured-bytes-{}\"}}",
+                            topics[i % topics.len()],
+                            i % 31
+                        )
+                        .into_bytes(),
+                    )
+                }
+            })
+            .collect();
+
+        let str_default =
+            encode_chunk_auto_with_level(&strings, true, DEFAULT_COMPRESSION_LEVEL).unwrap();
+        let str_archive =
+            encode_chunk_auto_with_level(&strings, true, ARCHIVE_COMPRESSION_LEVEL).unwrap();
+        let str_max =
+            encode_chunk_auto_with_level(&strings, true, MAX_QUALIFIED_COMPRESSION_LEVEL).unwrap();
+        assert!(str_archive.compressed);
+        assert!(str_max.compressed);
+        assert!(
+            str_archive.bytes.len() < str_default.bytes.len(),
+            "archive level {} ({} B) should shrink strings below default level {} ({} B)",
+            ARCHIVE_COMPRESSION_LEVEL,
+            str_archive.bytes.len(),
+            DEFAULT_COMPRESSION_LEVEL,
+            str_default.bytes.len()
+        );
+        assert_eq!(
+            decode_chunk(
+                &str_archive.bytes,
+                str_archive.encoding,
+                str_archive.compressed
+            )
+            .unwrap(),
+            strings
+        );
+        assert_eq!(
+            decode_chunk(&str_max.bytes, str_max.encoding, str_max.compressed).unwrap(),
+            strings
+        );
+
+        let float_archive =
+            encode_chunk_auto_with_level(&floats, true, ARCHIVE_COMPRESSION_LEVEL).unwrap();
+        assert_eq!(float_archive.encoding, ChunkEncoding::FloatByteSplit);
+        assert!(float_archive.compressed);
+        assert_eq!(
+            decode_chunk(
+                &float_archive.bytes,
+                float_archive.encoding,
+                float_archive.compressed
+            )
+            .unwrap(),
+            floats
+        );
+
+        let explicit_str = encode_chunk_with_level(
+            &strings,
+            ChunkEncoding::StringTable,
+            true,
+            ARCHIVE_COMPRESSION_LEVEL,
+        )
+        .unwrap();
+        assert_eq!(explicit_str.encoding, ChunkEncoding::StringTable);
+        assert!(explicit_str.compressed);
+        assert_eq!(
+            decode_chunk(
+                &explicit_str.bytes,
+                explicit_str.encoding,
+                explicit_str.compressed
+            )
+            .unwrap(),
+            strings
+        );
+
+        let bytes_default =
+            encode_byte_chunk_auto_with_level(&byte_rows, true, DEFAULT_COMPRESSION_LEVEL).unwrap();
+        let bytes_archive =
+            encode_byte_chunk_auto_with_level(&byte_rows, true, ARCHIVE_COMPRESSION_LEVEL).unwrap();
+        assert!(bytes_archive.compressed);
+        assert!(bytes_archive.bytes.len() <= bytes_default.bytes.len());
+        assert_eq!(
+            decode_byte_chunk_with(
+                &bytes_archive.bytes,
+                bytes_archive.encoding,
+                bytes_archive.compressed
+            )
+            .unwrap(),
+            byte_rows
+        );
+        let bytes_plain_archive =
+            encode_byte_chunk_with_level(&byte_rows, true, ARCHIVE_COMPRESSION_LEVEL).unwrap();
+        assert_eq!(bytes_plain_archive.encoding, ChunkEncoding::ByteTable);
+        assert_eq!(
+            decode_byte_chunk(&bytes_plain_archive.bytes, bytes_plain_archive.compressed).unwrap(),
+            byte_rows
+        );
+
+        // Unqualified levels must fail closed even on tiny chunks below MIN_COMPRESS_BYTES.
+        let tiny = vec![Value::Int(1), Value::Int(2)];
+        let tiny_bytes = vec![Some(b"a".to_vec())];
+        for invalid in [-1, 0, 20, 22] {
+            assert!(matches!(
+                encode_chunk_auto_with_level(&tiny, true, invalid),
+                Err(ColumnGroupError::Unsupported(_))
+            ));
+            assert!(matches!(
+                encode_chunk_with_level(&tiny, ChunkEncoding::PlainInt, true, invalid),
+                Err(ColumnGroupError::Unsupported(_))
+            ));
+            assert!(matches!(
+                encode_byte_chunk_auto_with_level(&tiny_bytes, true, invalid),
+                Err(ColumnGroupError::Unsupported(_))
+            ));
+            assert!(matches!(
+                encode_byte_chunk_with_level(&tiny_bytes, true, invalid),
+                Err(ColumnGroupError::Unsupported(_))
+            ));
+            // Disabled compression does not require a qualified level.
+            assert!(encode_chunk_auto_with_level(&tiny, false, invalid).is_ok());
+            assert!(encode_byte_chunk_auto_with_level(&tiny_bytes, false, invalid).is_ok());
         }
     }
 }
