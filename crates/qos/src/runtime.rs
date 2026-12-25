@@ -523,8 +523,24 @@ pub struct RuntimeGovernorSnapshot {
     /// governor (#1855).
     pub superseded_resident_charges: u64,
     pub queued_admission_waiters: usize,
+    /// Gauge: queued admission waiters ranked in the Foreground class (#2022).
+    pub queued_foreground_waiters: usize,
+    /// Gauge: queued admission waiters ranked in the Background class (#2022).
+    pub queued_background_waiters: usize,
     pub admissions: u64,
     pub admission_waits: u64,
+    /// Counter: Foreground-ranked admission waits recorded (#2022).
+    pub foreground_admission_waits: u64,
+    /// Counter: Background-ranked admission waits recorded (#2022).
+    pub background_admission_waits: u64,
+    /// Counter: cumulative microseconds waited by Foreground-ranked callers (#2022).
+    pub foreground_admission_wait_micros_total: u64,
+    /// Counter: cumulative microseconds waited by Background-ranked callers (#2022).
+    pub background_admission_wait_micros_total: u64,
+    /// High-water mark: longest Foreground-ranked wait in microseconds (#2022).
+    pub foreground_admission_wait_micros_max: u64,
+    /// High-water mark: longest Background-ranked wait in microseconds (#2022).
+    pub background_admission_wait_micros_max: u64,
     pub admission_rejections: u64,
     pub retryable_admission_rejections: u64,
     pub completions: u64,
@@ -645,6 +661,12 @@ struct RuntimeGovernorState {
     foreground_preempts_queued_background: bool,
     admissions: u64,
     admission_waits: u64,
+    foreground_admission_waits: u64,
+    background_admission_waits: u64,
+    foreground_admission_wait_micros_total: u64,
+    background_admission_wait_micros_total: u64,
+    foreground_admission_wait_micros_max: u64,
+    background_admission_wait_micros_max: u64,
     admission_rejections: u64,
     retryable_admission_rejections: u64,
     completions: u64,
@@ -1018,6 +1040,12 @@ impl RuntimeGovernor {
                     foreground_preempts_queued_background: false,
                     admissions: 0,
                     admission_waits: 0,
+                    foreground_admission_waits: 0,
+                    background_admission_waits: 0,
+                    foreground_admission_wait_micros_total: 0,
+                    background_admission_wait_micros_total: 0,
+                    foreground_admission_wait_micros_max: 0,
+                    background_admission_wait_micros_max: 0,
                     admission_rejections: 0,
                     retryable_admission_rejections: 0,
                     completions: 0,
@@ -1561,7 +1589,7 @@ impl RuntimeGovernor {
             waited.map(|(_, code)| {
                 let queued = started.elapsed();
                 let elapsed = u64::try_from(queued.as_micros()).unwrap_or(u64::MAX);
-                self.record_admission_wait(request, code, elapsed);
+                self.record_admission_wait_ranked(request, waiter.rank, code, elapsed);
                 queued
             })
         };
@@ -1650,9 +1678,41 @@ impl RuntimeGovernor {
         code: RuntimeAdmissionCode,
         elapsed_micros: u64,
     ) {
+        self.record_admission_wait_ranked(request, request.priority, code, elapsed_micros);
+    }
+
+    fn record_admission_wait_ranked(
+        &self,
+        request: RuntimeWorkRequest,
+        rank: RuntimeWorkPriority,
+        code: RuntimeAdmissionCode,
+        elapsed_micros: u64,
+    ) {
         {
             let mut state = mutex_lock(&self.inner.state);
             state.admission_waits = state.admission_waits.saturating_add(1);
+            match rank {
+                RuntimeWorkPriority::Foreground => {
+                    state.foreground_admission_waits =
+                        state.foreground_admission_waits.saturating_add(1);
+                    state.foreground_admission_wait_micros_total = state
+                        .foreground_admission_wait_micros_total
+                        .saturating_add(elapsed_micros);
+                    state.foreground_admission_wait_micros_max = state
+                        .foreground_admission_wait_micros_max
+                        .max(elapsed_micros);
+                }
+                RuntimeWorkPriority::Background => {
+                    state.background_admission_waits =
+                        state.background_admission_waits.saturating_add(1);
+                    state.background_admission_wait_micros_total = state
+                        .background_admission_wait_micros_total
+                        .saturating_add(elapsed_micros);
+                    state.background_admission_wait_micros_max = state
+                        .background_admission_wait_micros_max
+                        .max(elapsed_micros);
+                }
+            }
         }
         self.inner.record(RuntimeTelemetryEvent {
             kind: RuntimeTelemetryEventKind::AdmissionWait,
@@ -1813,6 +1873,14 @@ impl RuntimeGovernor {
 
     pub fn snapshot(&self) -> RuntimeGovernorSnapshot {
         let state = mutex_lock(&self.inner.state);
+        let mut queued_foreground_waiters = 0usize;
+        let mut queued_background_waiters = 0usize;
+        for entry in &state.admission_waiters {
+            match entry.rank {
+                RuntimeWorkPriority::Foreground => queued_foreground_waiters += 1,
+                RuntimeWorkPriority::Background => queued_background_waiters += 1,
+            }
+        }
         RuntimeGovernorSnapshot {
             resources: state.resources,
             limits: state.limits,
@@ -1827,8 +1895,16 @@ impl RuntimeGovernor {
             superseded_resident_generations: state.superseded_resident_generations,
             superseded_resident_charges: state.superseded_resident_charges,
             queued_admission_waiters: state.admission_waiters.len(),
+            queued_foreground_waiters,
+            queued_background_waiters,
             admissions: state.admissions,
             admission_waits: state.admission_waits,
+            foreground_admission_waits: state.foreground_admission_waits,
+            background_admission_waits: state.background_admission_waits,
+            foreground_admission_wait_micros_total: state.foreground_admission_wait_micros_total,
+            background_admission_wait_micros_total: state.background_admission_wait_micros_total,
+            foreground_admission_wait_micros_max: state.foreground_admission_wait_micros_max,
+            background_admission_wait_micros_max: state.background_admission_wait_micros_max,
             admission_rejections: state.admission_rejections,
             retryable_admission_rejections: state.retryable_admission_rejections,
             completions: state.completions,

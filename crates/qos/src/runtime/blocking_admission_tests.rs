@@ -1172,3 +1172,76 @@ fn single_cpu_foreground_wait_returns_bounded_refusal_within_window() {
     );
     drop(holder);
 }
+
+#[test]
+fn per_class_queue_depth_and_wait_time_metrics_track_foreground_and_background_waiters() {
+    let governor = one_cpu_governor();
+    let held = governor
+        .try_admit(request(RuntimeWorkPriority::Foreground))
+        .unwrap();
+
+    // A Foreground-pool request lowered to Background queue rank counts in the
+    // Background queue class, matching waiter selection (#2022).
+    let bg_context = RuntimeTaskContext::default()
+        .with_admission_queue_priority(RuntimeWorkPriority::Background);
+    let bg_waiter = thread::spawn({
+        let governor = governor.clone();
+        move || governor.admit_waiting(request(RuntimeWorkPriority::Foreground), &bg_context, None)
+    });
+    wait_for_queue(&governor, 1);
+
+    let fg_waiter = thread::spawn({
+        let governor = governor.clone();
+        move || {
+            governor.admit_waiting(
+                request(RuntimeWorkPriority::Foreground),
+                &RuntimeTaskContext::default(),
+                None,
+            )
+        }
+    });
+    wait_for_queue(&governor, 2);
+
+    let mid = governor.snapshot();
+    assert_eq!(mid.queued_admission_waiters, 2);
+    assert_eq!(mid.queued_foreground_waiters, 1);
+    assert_eq!(mid.queued_background_waiters, 1);
+
+    thread::sleep(Duration::from_millis(15));
+    drop(held);
+
+    let fg_permit = fg_waiter.join().unwrap().unwrap();
+    drop(fg_permit);
+    let bg_permit = bg_waiter.join().unwrap().unwrap();
+    drop(bg_permit);
+
+    // Non-retryable hard memory refusal must not leave queued waiters behind.
+    let too_large = request(RuntimeWorkPriority::Foreground).with_memory_bytes(u64::MAX);
+    let refusal = governor
+        .admit_waiting(too_large, &RuntimeTaskContext::default(), None)
+        .unwrap_err();
+    assert!(matches!(
+        refusal,
+        RuntimeAdmissionWaitError::Refused { ref error, waited: None } if !error.is_retryable()
+    ));
+
+    let after = governor.snapshot();
+    assert_eq!(after.queued_admission_waiters, 0);
+    assert_eq!(after.queued_foreground_waiters, 0);
+    assert_eq!(after.queued_background_waiters, 0);
+    assert_eq!(after.foreground_admission_waits, 1);
+    assert_eq!(after.background_admission_waits, 1);
+    assert_eq!(
+        after.foreground_admission_waits + after.background_admission_waits,
+        after.admission_waits
+    );
+    assert!(after.foreground_admission_wait_micros_total > 0);
+    assert!(after.background_admission_wait_micros_total > 0);
+    assert!(
+        after.foreground_admission_wait_micros_total >= after.foreground_admission_wait_micros_max
+    );
+    assert!(
+        after.background_admission_wait_micros_total >= after.background_admission_wait_micros_max
+    );
+    assert_eq!(after.admission_rejections, 1);
+}

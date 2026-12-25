@@ -1832,3 +1832,84 @@ fn rebuild_host_query_result_bytes_are_admitted_with_the_work_memory() {
     }
     let _ = std::fs::remove_dir_all(&target);
 }
+
+/// Kernel-level starvation regression (#2022): a 2s-budget foreground read
+/// arriving during a 256-statement background-ranked replay on a one-CPU
+/// governor completes within its budget without any host `before_admission`
+/// hook, while per-class queue depth and wait-time metrics stay consistent.
+#[test]
+fn foreground_read_with_2s_budget_completes_during_256_statement_background_replay_without_hook() {
+    const STATEMENTS: usize = 256;
+    let governor = one_cpu_governor();
+    let handle = handle(&governor);
+    let committed = Arc::new(AtomicUsize::new(0));
+    let replay_done = Arc::new(AtomicBool::new(false));
+    let replay_thread = thread::spawn({
+        let handle = handle.clone();
+        let committed = Arc::clone(&committed);
+        let replay_done = Arc::clone(&replay_done);
+        move || {
+            let replay = background_replay();
+            for statement in 0..STATEMENTS {
+                handle
+                    .with_transaction_context(&replay, |tx| {
+                        tx.query_with_params(
+                            "CREATE (:Memory {id: $id})",
+                            &BTreeMap::from([("id".to_string(), Value::Int(statement as i64))]),
+                        )
+                        .map(|_| ())
+                    })
+                    .unwrap_or_else(|error| panic!("replay statement {statement} failed: {error}"));
+                committed.fetch_add(1, Ordering::Release);
+            }
+            replay_done.store(true, Ordering::Release);
+        }
+    });
+
+    let wait_start = Instant::now();
+    while committed.load(Ordering::Acquire) < 8 {
+        assert!(wait_start.elapsed() < PROMPT, "replay did not start");
+        thread::yield_now();
+    }
+
+    let read_budget = Duration::from_secs(2);
+    let trace = RuntimeAdmissionTrace::new();
+    let foreground = RuntimeTaskContext::default()
+        .with_admission_wait(read_budget)
+        .with_admission_trace(trace.clone());
+    let read_started = Instant::now();
+    let observed = count_memories(&handle, &foreground)
+        .expect("foreground read must complete within its 2s budget during background replay");
+    let read_elapsed = read_started.elapsed();
+    assert!(
+        read_elapsed < read_budget,
+        "foreground read exceeded 2s budget: {read_elapsed:?}"
+    );
+    assert!(observed >= 9, "observed fewer than 9 memories: {observed}");
+    assert_eq!(trace.admissions(), 1);
+
+    replay_thread.join().unwrap();
+    assert!(replay_done.load(Ordering::Acquire));
+    assert_eq!(
+        count_memories(&handle, &RuntimeTaskContext::default()).unwrap(),
+        STATEMENTS + 1
+    );
+
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.queued_admission_waiters, 0);
+    assert_eq!(snapshot.queued_foreground_waiters, 0);
+    assert_eq!(snapshot.queued_background_waiters, 0);
+    assert_eq!(
+        snapshot.foreground_admission_waits + snapshot.background_admission_waits,
+        snapshot.admission_waits
+    );
+    assert!(
+        snapshot.foreground_admission_wait_micros_total
+            >= snapshot.foreground_admission_wait_micros_max
+    );
+    assert!(
+        snapshot.background_admission_wait_micros_total
+            >= snapshot.background_admission_wait_micros_max
+    );
+    assert_idle(&governor);
+}
