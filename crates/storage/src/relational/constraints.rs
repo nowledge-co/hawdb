@@ -37,55 +37,83 @@ struct TransactionConstraintOverlay {
     deleted_keys: BTreeMap<String, BTreeMap<String, BTreeSet<RelationalKey>>>,
 }
 
+/// Returns `(logical_columns, included_columns)` for `index_name` matching
+/// `RelationalTableSchema::required_index_definitions()` without cloning the
+/// table's index, constraint, or predicate definitions.
+fn index_key_widths(schema: &RelationalTableSchema, index_name: &str) -> Option<(usize, usize)> {
+    if !schema.primary_key.is_empty() && index_name == RELATIONAL_PRIMARY_INDEX_NAME {
+        return Some((schema.primary_key.len(), 0));
+    }
+    if let Some(rest) = index_name.strip_prefix(RELATIONAL_UNIQUE_INDEX_PREFIX)
+        && let Ok(ordinal) = rest.parse::<usize>()
+        && relational_unique_index_name(ordinal) == index_name
+        && let Some(columns) = schema.unique_constraints.get(ordinal)
+    {
+        return Some((columns.len(), 0));
+    }
+    if let Some(index) = schema.indexes.iter().find(|index| index.name == index_name) {
+        return Some((index.columns.len(), index.included_columns.len()));
+    }
+    if let Some(rest) = index_name.strip_prefix(RELATIONAL_FOREIGN_KEY_INDEX_PREFIX)
+        && let Ok(ordinal) = rest.parse::<usize>()
+        && relational_foreign_key_index_name(ordinal) == index_name
+        && let Some(foreign_key) = schema.foreign_keys.get(ordinal)
+    {
+        return Some((foreign_key.columns.len(), 0));
+    }
+    None
+}
+
 impl TransactionConstraintOverlay {
     fn new(
         state: &RelationalState,
         changes: &[RelationalIndexChange],
     ) -> Result<Self, RelationalError> {
-        let mut postings = BTreeMap::<_, ConstraintTableOverlay>::new();
+        let mut postings = BTreeMap::<String, ConstraintTableOverlay>::new();
+        let mut index_widths = std::collections::HashMap::<(&str, &str), (usize, usize)>::new();
         for change in changes {
-            let schema = state.table_schema(&change.table).ok_or_else(|| {
-                RelationalError::Corruption(format!(
-                    "authoritative index change references unknown table {}",
-                    change.table
-                ))
-            })?;
-            let definition = schema
-                .required_index_definitions()
-                .into_iter()
-                .find(|definition| definition.name == change.index)
-                .ok_or_else(|| {
+            let (logical_len, included_len) = if let Some(&widths) =
+                index_widths.get(&(change.table.as_str(), change.index.as_str()))
+            {
+                widths
+            } else {
+                let schema = state.table_schema(&change.table).ok_or_else(|| {
+                    RelationalError::Corruption(format!(
+                        "authoritative index change references unknown table {}",
+                        change.table
+                    ))
+                })?;
+                let widths = index_key_widths(schema, &change.index).ok_or_else(|| {
                     RelationalError::Corruption(format!(
                         "authoritative index change references unknown index {}.{}",
                         change.table, change.index
                     ))
                 })?;
-            if change.index_key.0.len()
-                != definition
-                    .columns
-                    .len()
-                    .saturating_add(definition.included_columns.len())
-            {
+                index_widths.insert((change.table.as_str(), change.index.as_str()), widths);
+                widths
+            };
+            if change.index_key.0.len() != logical_len.saturating_add(included_len) {
                 return Err(RelationalError::Corruption(format!(
                     "authoritative index change {}.{} has an invalid physical key width",
                     change.table, change.index
                 )));
             }
-            let logical_key =
-                RelationalKey(change.index_key.0[..definition.columns.len()].to_vec());
-            let logical_postings = postings
-                .entry(change.table.clone())
-                .or_default()
-                .entry(change.index.clone())
-                .or_default()
-                .entry(logical_key.clone())
-                .or_default();
+            let logical_key = RelationalKey(change.index_key.0[..logical_len].to_vec());
+            let table_overlay = match postings.get_mut(&change.table) {
+                Some(overlay) => overlay,
+                None => postings.entry(change.table.clone()).or_default(),
+            };
+            let index_overlay = match table_overlay.get_mut(&change.index) {
+                Some(overlay) => overlay,
+                None => table_overlay.entry(change.index.clone()).or_default(),
+            };
+            let logical_postings = index_overlay.entry(logical_key).or_default();
             match logical_postings.entry(change.primary_key.clone()) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(change.kind);
                 }
                 std::collections::btree_map::Entry::Occupied(entry)
-                    if !definition.included_columns.is_empty()
+                    if included_len > 0
                         && *entry.get() == RelationalIndexChangeKind::Delete
                         && change.kind == RelationalIndexChangeKind::Insert =>
                 {
@@ -103,22 +131,25 @@ impl TransactionConstraintOverlay {
                 }
             }
         }
-        let mut deleted_keys = BTreeMap::<_, BTreeMap<_, BTreeSet<_>>>::new();
+        let mut deleted_keys = BTreeMap::<String, BTreeMap<String, BTreeSet<RelationalKey>>>::new();
         for (table, indexes) in &postings {
+            let mut deleted_indexes = BTreeMap::<String, BTreeSet<RelationalKey>>::new();
             for (index, keys) in indexes {
+                let mut deleted_index_keys = BTreeSet::new();
                 for (key, primary_keys) in keys {
                     if primary_keys
                         .values()
                         .any(|kind| *kind == RelationalIndexChangeKind::Delete)
                     {
-                        deleted_keys
-                            .entry(table.clone())
-                            .or_default()
-                            .entry(index.clone())
-                            .or_default()
-                            .insert(key.clone());
+                        deleted_index_keys.insert(key.clone());
                     }
                 }
+                if !deleted_index_keys.is_empty() {
+                    deleted_indexes.insert(index.clone(), deleted_index_keys);
+                }
+            }
+            if !deleted_indexes.is_empty() {
+                deleted_keys.insert(table.clone(), deleted_indexes);
             }
         }
         Ok(Self {
@@ -528,4 +559,124 @@ fn validate_authoritative_postings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constraint_overlay_matches_index_widths_and_tracks_deletes() {
+        let mut state = RelationalState::default();
+        let schema = RelationalTableSchema {
+            name: "items".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "tenant".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "code".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "payload".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: false,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: vec![vec!["tenant".to_string(), "code".to_string()]],
+            foreign_keys: vec![RelationalForeignKeySchema {
+                columns: vec!["tenant".to_string()],
+                referenced_table: "tenants".to_string(),
+                referenced_columns: vec!["id".to_string()],
+                on_delete: RelationalReferentialAction::Restrict,
+                on_update: RelationalReferentialAction::Restrict,
+            }],
+            indexes: vec![RelationalIndexSchema {
+                name: "idx_code_cover".to_string(),
+                columns: vec!["code".to_string()],
+                included_columns: vec!["payload".to_string()],
+                unique: false,
+                predicate: None,
+            }],
+            materialized_view: None,
+        };
+        for def in schema.required_index_definitions() {
+            assert_eq!(
+                index_key_widths(&schema, &def.name),
+                Some((def.columns.len(), def.included_columns.len()))
+            );
+        }
+        assert_eq!(
+            index_key_widths(&schema, &format!("{RELATIONAL_UNIQUE_INDEX_PREFIX}00")),
+            None
+        );
+        assert_eq!(
+            index_key_widths(&schema, &format!("{RELATIONAL_FOREIGN_KEY_INDEX_PREFIX}+0")),
+            None
+        );
+        assert_eq!(index_key_widths(&schema, "missing"), None);
+
+        state.schemas.insert(
+            "items".to_string(),
+            Arc::new(RelationalSchemaData::from(schema)),
+        );
+
+        let pk1 = RelationalKey(vec![RelationalValue::BigInt(1)]);
+        let pk2 = RelationalKey(vec![RelationalValue::BigInt(2)]);
+        let changes = vec![
+            // Covering delete+insert on the same logical key cancel out.
+            RelationalIndexChange {
+                table: "items".to_string(),
+                index: "idx_code_cover".to_string(),
+                index_key: RelationalKey(vec![
+                    RelationalValue::Text("c-1".to_string()),
+                    RelationalValue::Text("old".to_string()),
+                ]),
+                primary_key: pk1.clone(),
+                kind: RelationalIndexChangeKind::Delete,
+            },
+            RelationalIndexChange {
+                table: "items".to_string(),
+                index: "idx_code_cover".to_string(),
+                index_key: RelationalKey(vec![
+                    RelationalValue::Text("c-1".to_string()),
+                    RelationalValue::Text("new".to_string()),
+                ]),
+                primary_key: pk1,
+                kind: RelationalIndexChangeKind::Insert,
+            },
+            // Unpaired delete remains tracked in deleted_keys.
+            RelationalIndexChange {
+                table: "items".to_string(),
+                index: "idx_code_cover".to_string(),
+                index_key: RelationalKey(vec![
+                    RelationalValue::Text("c-2".to_string()),
+                    RelationalValue::Text("gone".to_string()),
+                ]),
+                primary_key: pk2,
+                kind: RelationalIndexChangeKind::Delete,
+            },
+        ];
+
+        let overlay = TransactionConstraintOverlay::new(&state, &changes).unwrap();
+        let deleted = &overlay.deleted_keys["items"]["idx_code_cover"];
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted.contains(&RelationalKey(vec![RelationalValue::Text(
+            "c-2".to_string()
+        )])));
+    }
 }
