@@ -827,7 +827,10 @@ where
             self,
             mut score: F,
         ) -> Result<SegmentSearchResult> {
-            let query_sum = self.query.transformed.iter().sum::<f32>();
+            let query_sum_f64 = f64::from(self.query.transformed.iter().sum::<f32>());
+            let query_norm = self.query.norm;
+            let query_norm_sq = query_norm * query_norm;
+            let two_query_norm = 2.0 * query_norm;
             let top = self.top;
             let mut scored_document_count = 0usize;
             let mut scanned_block_count = 0usize;
@@ -869,12 +872,11 @@ where
                         &self.codes[start..start + self.bytes_per_vector],
                         self.query.transformed,
                     )) * f64::from(scale)
-                        + f64::from(offset) * f64::from(query_sum);
+                        + f64::from(offset) * query_sum_f64;
                     let row_score = match self.query.metric {
                         ProjectionMetric::Cosine => similarity,
                         ProjectionMetric::SquaredL2 => {
-                            -(norm * norm + self.query.norm * self.query.norm
-                                - 2.0 * norm * self.query.norm * similarity)
+                            -(norm * norm + query_norm_sq - norm * two_query_norm * similarity)
                         }
                     };
                     if !row_score.is_finite() {
@@ -954,6 +956,26 @@ where
     let end = allowed[start..].partition_point(|id| *id <= last_id) + start;
     let overlap = &allowed[start..end];
     if overlap.is_empty() {
+        return;
+    }
+    // Segment IDs are strictly increasing and unique, so a span of `rows - 1`
+    // implies `id_at(row) == first_id + row` and avoids per-row ID lookups.
+    if last_id
+        .checked_sub(first_id)
+        .is_some_and(|span| span == (rows - 1) as u64)
+    {
+        if overlap.len() == rows {
+            words.fill(u64::MAX);
+            let rem = rows % u64::BITS as usize;
+            if rem != 0 {
+                words[word_count - 1] = (1u64 << rem) - 1;
+            }
+            return;
+        }
+        for &target in overlap {
+            let row = (target - first_id) as usize;
+            words[row / u64::BITS as usize] |= 1u64 << (row % u64::BITS as usize);
+        }
         return;
     }
     // When allowlist overlap is sparse, binary-search `id_at` per allowed id
@@ -1313,6 +1335,75 @@ mod tests {
         })
         .unwrap();
         assert_eq!(dense, (5..70).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fill_allowed_mask_contiguous_fast_paths_skip_per_row_id_lookups() {
+        for rows in [1usize, 63, 64, 65, 128, 130] {
+            let base = 1_000u64;
+            let full_allowed: Vec<u64> = (base - 2..base + rows as u64 + 3).collect();
+            let calls = std::cell::Cell::new(0usize);
+            let mut mask = Vec::new();
+            fill_allowed_mask(
+                rows,
+                &|row| {
+                    calls.set(calls.get() + 1);
+                    base + row as u64
+                },
+                &full_allowed,
+                &mut mask,
+            );
+            assert_eq!(calls.get(), 2, "rows={rows} full hit");
+            let mut selected = Vec::new();
+            for_each_selected_row(&mask, 0, rows, &mut |row| {
+                selected.push(row);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(selected, (0..rows).collect::<Vec<_>>(), "rows={rows}");
+            // Bits past `rows` in the tail word must stay cleared.
+            let rem = rows % u64::BITS as usize;
+            if rem != 0 {
+                assert_eq!(*mask.last().unwrap() >> rem, 0, "rows={rows} tail bits");
+            }
+        }
+
+        // Partial contiguous overlap: still only 2 id_at calls (first and last).
+        let rows = 130usize;
+        let base = 500u64;
+        let partial: Vec<u64> = [400u64, 500, 503, 563, 564, 629, 700].into_iter().collect();
+        let calls = std::cell::Cell::new(0usize);
+        let mut mask = Vec::new();
+        fill_allowed_mask(
+            rows,
+            &|row| {
+                calls.set(calls.get() + 1);
+                base + row as u64
+            },
+            &partial,
+            &mut mask,
+        );
+        assert_eq!(calls.get(), 2);
+        let mut selected = Vec::new();
+        for_each_selected_row(&mask, 0, rows, &mut |row| {
+            selected.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(selected, vec![0, 3, 63, 64, 129]);
+
+        // Non-contiguous segment falls back cleanly and matches exact IDs.
+        let gapped: Vec<u64> = (0..100u64).map(|i| i * 2).collect();
+        let wanted: Vec<u64> = [0u64, 1, 2, 10, 11, 198, 200].into_iter().collect();
+        let mut gapped_mask = Vec::new();
+        fill_allowed_mask(gapped.len(), &|row| gapped[row], &wanted, &mut gapped_mask);
+        let mut gapped_selected = Vec::new();
+        for_each_selected_row(&gapped_mask, 0, gapped.len(), &mut |row| {
+            gapped_selected.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(gapped_selected, vec![0, 1, 5, 99]);
     }
 
     #[test]
