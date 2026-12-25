@@ -7531,30 +7531,43 @@ impl SearchFilterSegmentSummary {
         let mut values = BTreeMap::<String, BTreeSet<String>>::new();
         let mut numeric_ranges = BTreeMap::<String, SearchNumericRange>::new();
         let mut timestamp_ranges = BTreeMap::<String, SearchTimestampRange>::new();
-        for document in documents {
-            for field in fields {
+        // Loop fields outside documents so each field key is cloned and looked
+        // up in the output maps at most once instead of on every doc value.
+        for field in fields {
+            let mut present_count = 0usize;
+            let mut field_values = BTreeSet::new();
+            let mut numeric_range: Option<SearchNumericRange> = None;
+            let mut timestamp_range: Option<SearchTimestampRange> = None;
+            for document in documents {
                 let actual_values = search_document_field_values(document, field);
                 if actual_values.is_empty() {
                     continue;
                 }
-                *present_counts.entry(field.clone()).or_insert(0) += 1;
+                present_count += 1;
                 for value in actual_values {
-                    values
-                        .entry(field.clone())
-                        .or_default()
-                        .insert(search_segment_summary_value(field, value.as_ref()));
+                    field_values.insert(search_segment_summary_value(field, value.as_ref()));
                     if let Some(number) = metadata_numeric_value(value.as_ref()) {
-                        numeric_ranges
-                            .entry(field.clone())
-                            .and_modify(|range| *range = range.with_value(number))
-                            .or_insert_with(|| SearchNumericRange::point(number));
+                        numeric_range = Some(match numeric_range {
+                            Some(range) => range.with_value(number),
+                            None => SearchNumericRange::point(number),
+                        });
                     }
                     if let Some(timestamp) = metadata_timestamp_value(value.as_ref()) {
-                        timestamp_ranges
-                            .entry(field.clone())
-                            .and_modify(|range| *range = range.with_value(timestamp))
-                            .or_insert_with(|| SearchTimestampRange::point(timestamp));
+                        timestamp_range = Some(match timestamp_range {
+                            Some(range) => range.with_value(timestamp),
+                            None => SearchTimestampRange::point(timestamp),
+                        });
                     }
+                }
+            }
+            if present_count > 0 {
+                present_counts.insert(field.clone(), present_count);
+                values.insert(field.clone(), field_values);
+                if let Some(range) = numeric_range {
+                    numeric_ranges.insert(field.clone(), range);
+                }
+                if let Some(range) = timestamp_range {
+                    timestamp_ranges.insert(field.clone(), range);
                 }
             }
         }
@@ -7902,27 +7915,29 @@ impl SearchSegmentDescriptorEntry {
             .last()
             .map(|document| document.id.clone())
             .unwrap_or_default();
-        let mut metadata = fields
-            .iter()
-            .map(|field| (field.clone(), SearchSegmentFieldSummary::default()))
-            .collect::<BTreeMap<_, _>>();
+        let mut metadata = BTreeMap::new();
         let mut typed_synopsis = BTreeMap::<String, typed_predicates::TypedFieldSynopsis>::new();
-        for document in documents {
-            for field in fields {
-                if has_typed_synopsis
-                    && !matches!(field.as_str(), SEARCH_DOCUMENT_ID_FIELD | "space_id")
+        // Loop fields outside documents so each field key is cloned and
+        // inserted once instead of looked up via `entry(field.clone())` on
+        // every document.
+        for field in fields {
+            let observe_typed = has_typed_synopsis
+                && !matches!(field.as_str(), SEARCH_DOCUMENT_ID_FIELD | "space_id");
+            let mut field_synopsis =
+                observe_typed.then(typed_predicates::TypedFieldSynopsis::default);
+            let mut observed_typed = false;
+            let mut summary = SearchSegmentFieldSummary::default();
+            for document in documents {
+                if let Some(synopsis) = field_synopsis.as_mut()
                     && let Some(raw) = document.metadata.get(field)
                 {
-                    typed_synopsis
-                        .entry(field.clone())
-                        .or_default()
-                        .observe_raw(raw);
+                    observed_typed = true;
+                    synopsis.observe_raw(raw);
                 }
                 let values = search_document_field_values(document, field);
                 if values.is_empty() {
                     continue;
                 }
-                let summary = metadata.entry(field.clone()).or_default();
                 summary.present_count += 1;
                 for value in values {
                     summary
@@ -7931,10 +7946,10 @@ impl SearchSegmentDescriptorEntry {
                     summary.update_range_summaries(value.as_ref());
                 }
             }
-        }
-        if has_typed_synopsis {
-            for syn in typed_synopsis.values_mut() {
-                syn.finalize_document_count(documents.len());
+            metadata.insert(field.clone(), summary);
+            if observed_typed && let Some(mut synopsis) = field_synopsis {
+                synopsis.finalize_document_count(documents.len());
+                typed_synopsis.insert(field.clone(), synopsis);
             }
         }
         Self {

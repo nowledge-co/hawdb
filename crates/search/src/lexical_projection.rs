@@ -1345,10 +1345,13 @@ impl LexicalCorpusStatistics {
             .ok_or_else(|| HawDBError::Storage("lexical corpus length overflow".into()))?;
         for term in query_terms {
             if term_frequencies.contains_key(term) {
-                let entry = self.document_frequencies.entry(term.clone()).or_insert(0);
-                *entry = entry.checked_add(1).ok_or_else(|| {
-                    HawDBError::Storage("lexical corpus document frequency overflow".into())
-                })?;
+                if let Some(entry) = self.document_frequencies.get_mut(term) {
+                    *entry = entry.checked_add(1).ok_or_else(|| {
+                        HawDBError::Storage("lexical corpus document frequency overflow".into())
+                    })?;
+                } else {
+                    self.document_frequencies.insert(term.clone(), 1);
+                }
             }
         }
         Ok(())
@@ -6685,5 +6688,34 @@ mod tests {
             baseline.matching_document_count
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overlay_document_terms_counts_new_and_repeated_terms() {
+        let mut stats = LexicalCorpusStatistics::default();
+        let query_terms: BTreeSet<String> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let doc1: BTreeMap<String, u32> = [("alpha".to_string(), 2), ("beta".to_string(), 1)]
+            .into_iter()
+            .collect();
+        let doc2: BTreeMap<String, u32> = [("alpha".to_string(), 3), ("gamma".to_string(), 4)]
+            .into_iter()
+            .collect();
+
+        stats
+            .add_overlay_document_terms(3, &query_terms, &doc1)
+            .unwrap();
+        stats
+            .add_overlay_document_terms(7, &query_terms, &doc2)
+            .unwrap();
+
+        assert_eq!(stats.document_count(), 2);
+        assert_eq!(stats.total_document_len, 10);
+        assert_eq!(stats.document_frequency("alpha"), 2);
+        assert_eq!(stats.document_frequency("beta"), 1);
+        assert_eq!(stats.document_frequency("gamma"), 1);
+        assert_eq!(stats.document_frequency("missing"), 0);
     }
 }

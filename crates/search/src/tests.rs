@@ -8007,3 +8007,75 @@ fn search_index_max_lexical_query_terms_works_across_checkpoint_and_scales_analy
     drop(reopened);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn search_summary_builders_preserve_present_absent_and_typed_synopsis() {
+    let docs: Vec<SearchDocument> = (0..32)
+        .map(|i| {
+            let mut metadata = BTreeMap::new();
+            metadata.insert("space_id".to_string(), format!("space-{}", i % 4));
+            metadata.insert("kind".to_string(), format!("kind-{}", i % 8));
+            metadata.insert(
+                "importance".to_string(),
+                format!("{:.2}", (i % 10) as f64 / 2.0),
+            );
+            metadata.insert(
+                "created_at".to_string(),
+                format!("2026-12-{:02}T00:00:00Z", (i % 28) + 1),
+            );
+            metadata.insert("source_tag".to_string(), format!("src-{}", i % 6));
+            if i % 2 == 0 {
+                metadata.insert("optional_flag".to_string(), "true".to_string());
+            }
+            SearchDocument {
+                id: format!("doc-{i:06}"),
+                title: format!("title {i}"),
+                content: String::new(),
+                embedding: None,
+                metadata,
+            }
+        })
+        .collect();
+    let doc_refs: Vec<&SearchDocument> = docs.iter().collect();
+    let fields: BTreeSet<String> = [
+        "space_id",
+        "kind",
+        "importance",
+        "created_at",
+        "source_tag",
+        "optional_flag",
+        "absent_field",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let filter = SearchFilterSegmentSummary::from_documents(&doc_refs, &fields);
+    assert_eq!(filter.document_count, 32);
+    assert_eq!(filter.present_counts.get("space_id"), Some(&32));
+    assert_eq!(filter.present_counts.get("optional_flag"), Some(&16));
+    assert!(!filter.present_counts.contains_key("absent_field"));
+    assert!(!filter.values.contains_key("absent_field"));
+    assert!(filter.numeric_ranges.contains_key("importance"));
+    assert!(filter.timestamp_ranges.contains_key("created_at"));
+    assert_eq!(filter.values["space_id"].len(), 4);
+    assert_eq!(filter.values["kind"].len(), 8);
+
+    let entry = SearchSegmentDescriptorEntry::from_documents_with_typed_synopsis(
+        7, &doc_refs, &fields, true,
+    );
+    assert_eq!(entry.segment_id, 7);
+    assert_eq!(entry.first_document_id, "doc-000000");
+    assert_eq!(entry.last_document_id, "doc-000031");
+    assert_eq!(entry.document_count, 32);
+    assert!(entry.has_typed_synopsis);
+    assert!(entry.metadata.contains_key("absent_field"));
+    assert_eq!(entry.metadata["absent_field"].present_count, 0);
+    assert_eq!(entry.metadata["optional_flag"].present_count, 16);
+    assert!(entry.metadata["importance"].numeric_range.is_some());
+    assert!(entry.metadata["created_at"].timestamp_range.is_some());
+    assert!(!entry.typed_synopsis.contains_key("space_id"));
+    assert!(!entry.typed_synopsis.contains_key("absent_field"));
+    assert!(entry.typed_synopsis.contains_key("importance"));
+    assert!(entry.typed_synopsis.contains_key("optional_flag"));
+}
