@@ -426,6 +426,7 @@ impl ExpectedErrorClass {
             HawDBError::Semantic(_) => Self::Semantic,
             HawDBError::FileDescriptors(_) => Self::FileDescriptors,
             HawDBError::UnsupportedStorageFormat(_)
+            | HawDBError::StorageUpgrade(_)
             | HawDBError::Storage(_)
             | HawDBError::StoragePermissionDenied { .. }
             | HawDBError::StorageWritesFenced { .. }

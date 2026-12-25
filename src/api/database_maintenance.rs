@@ -1109,6 +1109,30 @@ impl Database {
         probe_storage(path)
     }
 
+    /// Pure read-only pre-upgrade status check built on [`Self::probe_storage`] (#2008).
+    pub fn upgrade_status(
+        path: impl AsRef<Path>,
+        backup_dir: Option<&Path>,
+    ) -> Result<hawdb_storage::upgrade::StorageUpgradeStatus> {
+        hawdb_storage::upgrade::upgrade_status(path, backup_dir)
+    }
+
+    /// Verifies a pre-upgrade backup's `COMPLETE` marker, manifest SHA-256,
+    /// and every file's checksum (#2008).
+    pub fn verify_upgrade_backup(
+        backup_path: impl AsRef<Path>,
+    ) -> Result<hawdb_storage::upgrade::UpgradeBackupMetadata> {
+        hawdb_storage::upgrade::verify_upgrade_backup(backup_path)
+    }
+
+    /// Restores a verified pre-upgrade backup to `destination` (#2008).
+    pub fn restore_upgrade_backup(
+        backup_path: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<hawdb_storage::upgrade::UpgradeBackupMetadata> {
+        hawdb_storage::upgrade::restore_upgrade_backup(backup_path, destination)
+    }
+
     /// Shadow write-amplification evidence of the most recent checkpoint,
     /// `None` while `graph_columnar_shadow_checkpoint` is off or before the first
     /// derived shadow checkpoint.

@@ -25,7 +25,7 @@ use hawdb_storage::sealed_root::SealedRoot;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, (bool, u64, i128)> {
+pub(super) fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, (bool, u64, i128)> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (bool, u64, i128)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
@@ -92,7 +92,7 @@ fn rewrite_manifest_text_revision(original: &str, target_revision: u32) -> Strin
 /// republishing the manifest object, sealed-root object, branch.head, and
 /// catalog base_root_digest so the directory is a valid older-release project.
 /// Returns the published `ObjectReference` for the rewritten durable manifest.
-fn downgrade_main_branch_manifest(root: &Path, target_revision: u32) -> ObjectReference {
+pub(super) fn downgrade_main_branch_manifest(root: &Path, target_revision: u32) -> ObjectReference {
     let ProjectManifest::Branch(selector) = inspect_project_manifest(root).unwrap() else {
         panic!("expected branch project at {}", root.display());
     };

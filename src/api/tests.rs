@@ -235,6 +235,7 @@ mod statistics;
 mod statistics_refresh_policy;
 mod storage_probe;
 mod storage_recovery;
+mod storage_upgrade;
 mod synthesized_source_reads;
 mod system_introspection;
 mod system_schema_cypher;

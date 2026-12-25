@@ -103,6 +103,7 @@ pub mod graph_overlay;
 #[doc(hidden)]
 #[cfg(test)]
 mod storage_perf_2204_tests;
+pub mod upgrade;
 pub use hawdb_core::ids;
 pub use hawdb_core::ids::{NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord};
 mod immutable_files;

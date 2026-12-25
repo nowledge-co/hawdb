@@ -14,11 +14,12 @@ sidebar_position: 1
 
 ## `DatabaseConfig`
 
-Total exported fields: **58**.
+Total exported fields: **59**.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `read_only` | `bool` | `false` | See `src/api/config.rs`. |
+| `storage_upgrade_policy` | `StorageUpgradePolicy` | `StorageUpgradePolicy::default()` | Explicit policy governing writable opens of older supported storage manifest revisions whose first checkpoint upgrades the format one-way (#2008). Defaults to `hawdb_storage::upgrade::StorageUpgradePolicy::Upgrade` for backward compatibility. |
 | `relational_only_v9_recovery` | `bool` | `false` | Strictly read-only recovery opt-in that tolerates planned format-v9 graph checkpoint artifacts (canonical segments, canonical adjacency, and checkpoint blocks) while still validating the outer manifest, relational artifacts, and WAL integrity and replaying non-graph WAL records in memory. Requires `read_only = true` and `recovery_mode = RecoveryMode::Strict`. Graph/Cypher operations and writes fail closed, and no files in the database directory are created or modified. |
 | `namespace_durability_anchor` | `Option<PathBuf>` | `None` | An existing, already durable ancestor whose own name and ancestry are guaranteed by the host. Writable open synchronizes every directory from the project through this anchor, inclusive. The host must keep that namespace stable while the project is open; existence is not proof. `None` retains the default walk through the existing filesystem mount. On Windows this includes the volume root and requires writable directory handles at every level. Ordinary user-profile storage should select an explicit host-guaranteed anchor; access denial never supplies one. Concurrent opens of one project must use the same canonical anchor. |
 | `automatic_checkpoint_max_age` | `Duration` | `Duration::from_secs(60)` | Maximum monotonic age of uncheckpointed data in an admitted persistent writer. The background-maintenance capability controls worker creation. |

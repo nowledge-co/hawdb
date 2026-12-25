@@ -155,6 +155,7 @@ pub fn nowledge_query_fuzz_harness_report(
 pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str {
     match error {
         HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+        HawDBError::StorageUpgrade(_) => "storage_upgrade",
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Execution(_)
