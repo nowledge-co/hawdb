@@ -658,7 +658,7 @@ def render_storage_format(version: int, rows: list[tuple[str, str]]) -> str:
         "",
         "# Persistent Storage Format",
         "",
-        f"HawDB currently tracks persistent format version **`{version}`**. HawDB's on-disk format carries **no backward-compatibility promise** until one is explicitly declared; when the format version changes, export data with the older release using [Logical Dump](/operations/storage-and-durability/#logical-dump-and-upgrades) and import into the newer release.",
+        f"HawDB currently tracks persistent format version **`{version}`**. HawDB guarantees backward compatibility from v0.56.0 for supported public APIs, language bindings, query behavior and stored data. A newer release must read existing data directly or provide a tested, lossless migration. See [Backup and upgrades](/operations/backup-and-upgrade/).",
         "",
         banner(["docs/persistent-format.lock"]),
     ]

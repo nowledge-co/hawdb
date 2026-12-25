@@ -65,9 +65,12 @@ than the desktop release archives. See the
 [platform matrix](docs/PREBUILT_LIBRARIES.md#platform-matrix) and binding guides
 for minimum OS versions and linking requirements.
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one. When the persistent format changes, export with the old engine and import
-with the new engine; see [logical dumps](docs/LOGICAL_DUMP.md).
+## Backward compatibility
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](docs/COMPATIBILITY.md). See also [upgrade instructions](docs/LOGICAL_DUMP.md).
 
 ## Open a database
 

@@ -7,9 +7,10 @@ without compiling Rust. The same libraries are published to npm for the
 C ABI still need their own build, and the `hawdb` CLI binary is not an embedding
 artifact.
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one: a database written by one release may need to be recreated to open with a
-later one, stable releases included.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](COMPATIBILITY.md).
 
 ## Release modes
 
@@ -103,12 +104,11 @@ link-qualified.
 
 ### ABI compatibility
 
-HawDB is pre-1.0. The ordinary C ABI is versioned with the release and may
-change between minor versions. Compile against the header from the same
-archive, load only that library, and treat a version change as a rebuild of
-the host. `hawdb_version()` returns `hawdb <version>`; check it at startup if
-the library is located at run time. The `hawdb_retained_*` exports are
-experimental (retained descriptor ABI version 1).
+Starting with v0.56.0, stable libraries preserve the ordinary C ABI for
+existing callers on the same supported platform. New symbols require a
+library that provides them. Use the matching archive header when building a
+host. Check `hawdb_version()` at runtime when selecting a library.
+The `hawdb_retained_*` exports are experimental (retained descriptor ABI version 1).
 
 ## Download and verify
 

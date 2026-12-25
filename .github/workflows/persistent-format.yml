@@ -93,7 +93,7 @@ jobs:
             elif [ "$before" = "$current" ]; then
               line="Persistent format changed: no (format version ${current}, same as ${previous})"
             else
-              line="Persistent format changed: yes (format version ${before} in ${previous} -> ${current} in ${RELEASE_TAG}; export with the old library and import with the new one, see docs/LOGICAL_DUMP.md)"
+              line="Persistent format changed: yes (format version ${before} in ${previous} -> ${current} in ${RELEASE_TAG}; follow the release migration guide and docs/LOGICAL_DUMP.md)"
             fi
           fi
           echo "$line"

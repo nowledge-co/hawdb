@@ -52,8 +52,10 @@ Static linking instead requires the platform-specific native dependencies
 listed in the archive's manifest. For iOS, use the static XCFramework package
 below. watchOS, tvOS, visionOS, Mac Catalyst, and Windows are outside this scope.
 
-HawDB's on-disk format carries **no compatibility promise** until HawDB declares
-one. An engine upgrade may require recreating development databases.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 ## iOS and XCFramework
 

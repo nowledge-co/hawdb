@@ -135,6 +135,9 @@ class PackagingTests(unittest.TestCase):
         )
         self.assertEqual(manifest["engine_revision"], "a" * 40)
         self.assertEqual(manifest["abi"]["library_version"], "hawdb 0.30.0")
+        self.assertIn("v0.56.0", manifest["abi"]["compatibility"])
+        self.assertIn("preserve the ordinary C ABI", manifest["abi"]["compatibility"])
+        self.assertIn("hawdb_retained_* exports are experimental", manifest["abi"]["compatibility"])
         self.assertEqual(manifest["feature_profile"]["features"], packager.default_features())
         self.assertEqual(set(manifest["files"]), {
             "LICENSE", "include/hawdb_ffi.h", "lib/libhawdb_ffi.a", "lib/libhawdb_ffi.so",

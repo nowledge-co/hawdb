@@ -333,6 +333,11 @@ existing, relevant issue and that each `close` or `ref` relationship matches
 the delivered scope. Request an issue or a corrected relationship when this
 requirement is not met; documentation and maintenance PRs follow the same rule.
 
+Apply the [backward compatibility policy](docs/COMPATIBILITY.md) from v0.56.0.
+Compare against the baseline and the last stable release. Record the old
+consumer or database tested, the result, and any remaining coverage gaps.
+A release note alone cannot replace a working upgrade path.
+
 On every PR, verify binding compatibility across all affected packages under
 `bindings/` (C ABI, Python, Node, Bun, Go, Swift, MoonBit, and compression
 adapters), including exported types, struct-literal and pattern-matching

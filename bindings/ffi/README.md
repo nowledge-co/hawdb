@@ -35,7 +35,12 @@ prebuilt Cargo artifact is required.
 Stable releases and development prereleases also ship these libraries
 prebuilt for macOS, Linux (glibc) and Windows, with the header, a manifest and
 checksums; see [Prebuilt C ABI libraries](../../docs/PREBUILT_LIBRARIES.md).
-The on-disk format carries no compatibility promise until HawDB declares one.
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
+
 [`examples/embed.c`](examples/embed.c) is a minimal linked host.
 
 ## Owned-result boundary conventions

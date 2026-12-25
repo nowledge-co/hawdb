@@ -227,9 +227,16 @@ jobs:
           path: artifacts/
           if-no-files-found: error
 
+  compatibility:
+    needs: source
+    if: needs.source.outputs.mode == 'release'
+    uses: ./.github/workflows/backward-compatibility.yml
+    with:
+      candidate: ${{ needs.source.outputs.sha }}
+
   npm:
     name: Publish Node npm packages
-    needs: [source, build]
+    needs: [source, build, compatibility]
     if: needs.source.outputs.mode == 'release' && vars.NPM_NODE_TRUSTED_PUBLISHING == 'enabled'
     runs-on: ubuntu-24.04
     environment: npm

@@ -8,8 +8,8 @@ slug: /get-started
 
 本指南帮助你在几分钟内在应用进程中运行一个持久化 HawDB 数据库。
 
-:::warning 磁盘格式兼容性
-HawDB 目前尚未承诺磁盘格式向后兼容。当持久化格式版本变化时，请使用 [备份、逻辑导出与升级](/operations/backup-and-upgrade/) 完成数据迁移。
+:::info 磁盘格式兼容性
+HawDB v0.56.0+ 承诺磁盘格式向后兼容。当持久化格式版本变化时，请使用 [备份、逻辑导出与升级](/operations/backup-and-upgrade/) 完成数据迁移。
 :::
 
 ## Rust

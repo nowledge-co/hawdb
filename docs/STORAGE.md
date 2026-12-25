@@ -1,5 +1,13 @@
 # Storage Design
 
+## Backward compatibility
+
+From v0.56.0 onward, stable releases must open supported databases directly
+or supply a tested, lossless migration. An incompatible format must be refused
+before mutation. A one-way upgrade requires explicit host authorization.
+See the [compatibility policy](COMPATIBILITY.md) and [upgrade procedure](LOGICAL_DUMP.md).
+Earlier format transitions described below are historical.
+
 ## Current V1 Storage
 
 The current storage implementation is a small durable graph store slice. It is
@@ -100,7 +108,7 @@ before its body is interpreted; it is not reported as `StorageIntegrity`, and
 the open does not quarantine or rewrite database files. Only a header outside
 that family, a non-digit version or version 0 is corrupt.
 
-Row-page formats are not backward compatible. HawDB 0.37 writes row-page
+Historical downgrade limit: HawDB 0.37 writes row-page
 format v5 on its next row-page publication, which 0.36.x (row-page v2 only)
 cannot read. Releases before this classification report a newer manifest
 magic as corruption; 0.36.x therefore reports a database checkpointed by 0.37
@@ -177,8 +185,8 @@ for invariants, recovery boundaries and qualification limits.
 Upgrade the reader to a release that supports the writer's codecs and features;
 do not downgrade a database containing features that the older reader lacks.
 Older binaries cannot acquire this classification retroactively and may still
-report corruption. Development-only databases may be explicitly recreated when
-their baseline changes, but an open or doctor refusal must not do that implicitly.
+report corruption. Only explicitly disposable test fixtures may be recreated.
+Never recreate user data after an open or doctor refusal.
 No compatibility migration, stable Mem inclusion, or production activation is
 authorized by this error-classification change. Retain the original database and
 recovery evidence when a reader refuses it.
@@ -340,8 +348,8 @@ values. `CREATE INDEX ... INCLUDE` rejects atomically when an existing included
 value has already been externalized; rewrite that value inline before creating
 the index. This avoids turning an overflow reference into an implicit second
 fetch behind an index-only plan.
-Covering columns can precede a partial-index `WHERE` clause. HawDB still makes no production on-disk compatibility promise;
-logical dump format 1 carries `included_columns` while old dumps omit it and
+Covering columns can precede a partial-index `WHERE` clause.
+Logical dump format 1 carries `included_columns` while old dumps omit it and
 continue to import as an empty list.
 
 Recovery:

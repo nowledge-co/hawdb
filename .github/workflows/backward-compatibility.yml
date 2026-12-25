@@ -1,0 +1,44 @@
+# Copyright 2026 Nowledge
+# SPDX-License-Identifier: Apache-2.0
+name: Stable upgrade
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      candidate:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Old release tags do not contain the probe. Use the reviewed workflow revision.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: upgrade-tools
+          sparse-checkout: scripts/compatibility
+          persist-credentials: false
+      - name: Check the resolved candidate against v0.56.0
+        env:
+          CANDIDATE: ${{ inputs.candidate || github.sha }}
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          # Preserve manual retries for releases predating the commitment.
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          if dpkg --compare-versions "$version" lt 0.56.0; then
+            echo "HawDB $version predates the compatibility baseline"
+            exit 0
+          fi
+          bash upgrade-tools/scripts/compatibility/check.sh

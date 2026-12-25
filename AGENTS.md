@@ -15,6 +15,9 @@
 
 ## Compatibility and Breaking Changes
 
+- Enforce the [v0.56.0 backward compatibility commitment](docs/COMPATIBILITY.md)
+  across supported stable releases. Include prior-version fixtures for affected
+  persistence paths and block release on a missing or failed upgrade path.
 - Preserve compatibility with existing supported behavior by default. Consider
   public APIs, query behavior, configuration, bindings, protocols, and persisted
   data when designing and reviewing changes.
@@ -47,7 +50,7 @@
 
 ## Mem Release Modes and Full Verification
 
-- During the current development phase, HawDB code must not appear in any stable or GA Mem release. Mem's stable release artifacts and its public release dependency graph must exclude HawDB crates, features, binaries, bundled source, and transitive HawDB dependencies. This rule governs Mem, the product that embeds HawDB, not HawDB's own release artifacts: HawDB crates, PyPI wheels, npm packages, and prebuilt C ABI libraries may be published as stable releases, and their documentation must state that the on-disk format carries no compatibility promise until HawDB declares one.
+- During the current development phase, HawDB code must not appear in any stable or GA Mem release. Mem's stable release artifacts and its public release dependency graph must exclude HawDB crates, features, binaries, bundled source, and transitive HawDB dependencies. This rule governs Mem, the product that embeds HawDB, not HawDB's own release artifacts: HawDB crates, PyPI wheels, npm packages, and prebuilt C ABI libraries may be published as stable releases, and their documentation must reflect the [backward compatibility policy](docs/COMPATIBILITY.md) starting at v0.56.0.
 - Every Mem App persistence-schema change must update the HawDB integration contract in the same delivery. Canonical data changes require matching HawDB DDL, import or dual-write mapping, and full-verification coverage. Source-only migration or operational tables must be named explicitly with a rationale and an exclusion test; they must not disappear from the contract merely because HawDB does not store them.
 - Apply the compatibility and migration requirements above to HawDB App schema evolution, including development databases. Never apply destructive replacement to an authoritative legacy or Cloud datastore.
 - Only nightly or development Mem builds may compile, bundle, or execute HawDB during this phase. The stable dual-write and full-activation rules below remain inactive until a separate explicit release-policy decision authorizes HawDB code in stable Mem artifacts.

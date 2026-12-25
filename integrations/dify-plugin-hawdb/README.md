@@ -7,8 +7,12 @@ database in its own process with the `hawdb` Python binding; there is no
 HawDB server or network protocol.
 
 The plugin is not published on the Dify Marketplace. Package it from a
-checkout of this repository. HawDB does not yet promise on-disk compatibility
-between releases, so keep a backup of any database you cannot recreate.
+checkout of this repository.
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 ## Versions
 

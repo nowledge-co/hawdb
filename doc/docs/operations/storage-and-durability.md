@@ -76,7 +76,7 @@ When disk capacity enters `Low` or `Stopped`, `EmbeddedStoreHandle` exposes two 
 
 ## Logical dump and upgrades
 
-HawDB's on-disk format carries no backward-compatibility promise until one is declared. Whenever [Persistent Storage Format](/reference/storage-format/) increments across releases:
+HawDB guarantees backward compatibility from v0.56.0 for supported public APIs, language bindings, query behavior and stored data. A newer release must read existing data directly or provide a tested, lossless migration. See [Backup and upgrades](/operations/backup-and-upgrade/). For a logical migration, follow these steps.
 
 1. Export the database with the **old** HawDB version using logical dump.
 2. Open a fresh database directory with the **new** HawDB version and import the dump.
