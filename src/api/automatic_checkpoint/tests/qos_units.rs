@@ -208,3 +208,56 @@ fn commit_wait_counters_count_the_barrier_and_no_local_qos_admission() {
         crate::unstable::AutomaticCheckpointThreadWaits::default()
     );
 }
+
+#[test]
+fn preparation_groups_qos_units_to_reduce_accounted_overhead() {
+    let fixture = Fixture::new();
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
+    let body = "p".repeat(512);
+    for id in 0..500_i64 {
+        store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                std::collections::BTreeMap::from([
+                    ("id".into(), crate::Value::Int(id)),
+                    ("body".into(), crate::Value::String(body.clone())),
+                ]),
+            )
+            .unwrap();
+    }
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy {
+        max_background_operations: Some(1),
+        max_total_background_operations: Some(1),
+        ..LocalQosPolicy::default()
+    });
+    let units = Arc::new(Units::default());
+    scheduler.set_telemetry_sink(Some(units.clone()));
+    let resources = governor(512 * 1024 * 1024);
+    let task = RuntimeTaskContext::default();
+    let mut source = super::Source::capture(&store, &catalog);
+    let mut report = super::PreparationReport::default();
+    let outcome =
+        super::preparation::prepare(&mut source, &scheduler, &resources, &task, &mut report)
+            .unwrap();
+    assert!(outcome.is_some());
+    let qos_started = units.started.load(Ordering::SeqCst);
+    let qos_ended = units.ended.load(Ordering::SeqCst);
+    let qos_admitted = units.admitted.load(Ordering::SeqCst);
+    // Without grouping, preparing 500 512B nodes starts ~45,071 accounted units.
+    // Grouping by CHECKPOINT_UNITS_PER_GROUP (16) cuts accounted units by >10x.
+    assert!(
+        qos_started > 0 && qos_started < 8_000,
+        "qos_started={qos_started}"
+    );
+    assert_eq!(qos_started, qos_ended);
+    assert!(qos_admitted >= 1 && qos_admitted <= qos_started);
+    assert_eq!(units.denied.load(Ordering::SeqCst), 0);
+    assert_eq!(units.oversized.load(Ordering::SeqCst), 0);
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    drop(outcome);
+    drop(source);
+    drop(store);
+    assert_eq!(resources.snapshot().admitted_memory_bytes, 0);
+}
