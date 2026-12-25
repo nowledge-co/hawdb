@@ -27,6 +27,7 @@ use super::{
     RELATIONAL_ROW_PAGE_MAX_ENTRIES, RELATIONAL_ROW_PAGE_TARGET_BYTES,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// An ordered row map backed by immutable COW pages.
 ///
@@ -42,6 +43,15 @@ pub(super) struct RelationalRowPages {
     pages: RelationalRowDirectory,
     len: usize,
     entry_bytes: u128,
+    /// Per-page byte totals maintained lazily on the non-checkpoint commit
+    /// paths (`insert`, `remove`, `from_map`, `append_value_to_all`) so page
+    /// split checks run in O(1) instead of rescanning up to 256 rows on every
+    /// mutation (#2163). Left `None` inside checkpoint-accounted methods so
+    /// exact `CheckpointDecodeContext` reservations are unchanged.
+    page_bytes: Option<Arc<Vec<usize>>>,
+    /// Inline byte total of the last page for O(1) sorted appends inside
+    /// `push_sorted_with_allocations` (zero heap allocation).
+    last_page_bytes: Option<usize>,
 }
 
 impl RelationalRowPages {
@@ -108,6 +118,8 @@ impl RelationalRowPages {
             pages,
             len: 0,
             entry_bytes: 0,
+            page_bytes: None,
+            last_page_bytes: Some(0),
         }
     }
 
@@ -123,6 +135,8 @@ impl RelationalRowPages {
             pages: pages.into(),
             len,
             entry_bytes,
+            page_bytes: None,
+            last_page_bytes: None,
         };
         #[cfg(debug_assertions)]
         {
@@ -143,14 +157,21 @@ impl RelationalRowPages {
     ) -> Result<Option<RelationalRow>, RelationalError> {
         let admission = RelationalError::from_admission;
         let entry_bytes = relational_row_entry_bytes(&key, &row);
+        let prev_last_bytes = if let Some(page) = self.pages.last() {
+            if page.is_empty() {
+                0
+            } else if let Some(bytes) = self.last_page_bytes {
+                bytes
+            } else {
+                page_entry_bytes(page)
+            }
+        } else {
+            0
+        };
         let new_page = self.pages.last().is_none_or(|page| {
             page.len() >= RELATIONAL_ROW_PAGE_MAX_ENTRIES
                 || (!page.is_empty()
-                    && page
-                        .iter()
-                        .map(|(key, row)| relational_row_entry_bytes(key, row))
-                        .sum::<usize>()
-                        .saturating_add(entry_bytes)
+                    && prev_last_bytes.saturating_add(entry_bytes)
                         > RELATIONAL_ROW_PAGE_TARGET_BYTES)
         });
         context
@@ -191,6 +212,13 @@ impl RelationalRowPages {
         let (removed, added) = Self::insert_entry_bytes(page, &key, &row);
         let replaced = page.insert(key, row);
         self.account_entry(removed, Some(added));
+        let base_bytes = if new_page { 0 } else { prev_last_bytes };
+        self.last_page_bytes = Some(
+            base_bytes
+                .saturating_sub(removed.unwrap_or(0))
+                .saturating_add(added),
+        );
+        self.page_bytes = None;
         unit.finish();
         Ok(replaced)
     }
@@ -327,8 +355,10 @@ impl RelationalRowPages {
             .ok_or_else(|| RelationalError::Admission("row page growth overflow".into()))?;
         page_context.reserve(bytes).map_err(admission)?;
         let mut rows = BTreeMap::new();
+        let mut page_bytes = 0usize;
         if let Some(page) = self.pages.get(index) {
             for (key, row) in page.iter() {
+                page_bytes = page_bytes.saturating_add(relational_row_entry_bytes(key, row));
                 let key = key.clone_with_allocations(&page_context)?;
                 let unit = work.start_unit().map_err(RelationalError::from_work)?;
                 rows.insert(key, row.clone());
@@ -340,12 +370,14 @@ impl RelationalRowPages {
         let unit = work.start_unit().map_err(RelationalError::from_work)?;
         let previous = rows.insert(key, row);
         unit.finish();
-        let mut page_bytes = 0usize;
-        for (key, row) in &rows {
-            let unit = work.start_unit().map_err(RelationalError::from_work)?;
-            page_bytes = page_bytes.saturating_add(relational_row_entry_bytes(key, row));
-            unit.finish();
-        }
+        page_bytes = page_bytes
+            .saturating_sub(removed_bytes.unwrap_or(0))
+            .saturating_add(added_bytes);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            page_bytes,
+            super::without_row_entry_byte_probe(|| page_entry_bytes(&rows))
+        );
         let right = if rows.len() > 1
             && (rows.len() > RELATIONAL_ROW_PAGE_MAX_ENTRIES
                 || page_bytes > RELATIONAL_ROW_PAGE_TARGET_BYTES)
@@ -380,6 +412,8 @@ impl RelationalRowPages {
             directory,
             directory_context.memory.into_inner(),
         );
+        self.page_bytes = None;
+        self.last_page_bytes = None;
         self.account_entry(removed_bytes, Some(added_bytes));
         Ok(previous)
     }
@@ -387,6 +421,7 @@ impl RelationalRowPages {
     pub(super) fn from_map(rows: BTreeMap<RelationalKey, RelationalRow>) -> Self {
         let len = rows.len();
         let mut pages = Vec::new();
+        let mut per_page_bytes = Vec::new();
         let mut page = BTreeMap::new();
         let mut page_bytes = 0usize;
         let mut total_entry_bytes = 0u128;
@@ -398,6 +433,7 @@ impl RelationalRowPages {
                     || page_bytes.saturating_add(entry_bytes) > RELATIONAL_ROW_PAGE_TARGET_BYTES)
             {
                 pages.push(crate::cow::CowSegment::from(std::mem::take(&mut page)));
+                per_page_bytes.push(page_bytes);
                 page_bytes = 0;
             }
             page_bytes = page_bytes.saturating_add(entry_bytes);
@@ -405,11 +441,15 @@ impl RelationalRowPages {
         }
         if !page.is_empty() {
             pages.push(crate::cow::CowSegment::from(page));
+            per_page_bytes.push(page_bytes);
         }
+        let last_page_bytes = per_page_bytes.last().copied();
         Self {
             pages: pages.into(),
             len,
             entry_bytes: total_entry_bytes,
+            page_bytes: Some(Arc::new(per_page_bytes)),
+            last_page_bytes,
         }
     }
 
@@ -571,22 +611,46 @@ impl RelationalRowPages {
         work.checkpoint().map_err(RelationalError::from_work)?;
         self.pages = replacement;
         self.entry_bytes = entry_bytes;
+        self.page_bytes = None;
+        self.last_page_bytes = None;
         Ok(())
     }
 
     pub(super) fn append_value_to_all(&mut self, value: &RelationalValue) {
         // Every row gains a value, so the total is rebuilt alongside the rows.
         let mut entry_bytes = 0u128;
+        let mut per_page_bytes = Vec::with_capacity(self.pages.len());
         let pages = &mut *self.pages;
         for page in pages {
+            let mut this_page_bytes = 0usize;
             for (key, row) in page.iter_mut() {
                 let mut values = row.values().to_vec();
                 values.push(value.clone());
                 *row = RelationalRow::new(values);
-                entry_bytes += relational_row_entry_bytes(key, row) as u128;
+                let bytes = relational_row_entry_bytes(key, row);
+                this_page_bytes = this_page_bytes.saturating_add(bytes);
+                entry_bytes += bytes as u128;
             }
+            per_page_bytes.push(this_page_bytes);
         }
         self.entry_bytes = entry_bytes;
+        self.last_page_bytes = per_page_bytes.last().copied();
+        self.page_bytes = Some(Arc::new(per_page_bytes));
+    }
+
+    fn ensure_page_bytes(&mut self) -> &mut Vec<usize> {
+        if self.page_bytes.is_none() {
+            let computed = if self.pages.len() == 1 {
+                vec![usize::try_from(self.entry_bytes).unwrap_or(usize::MAX)]
+            } else {
+                self.pages
+                    .iter()
+                    .map(|page| page_entry_bytes(page))
+                    .collect()
+            };
+            self.page_bytes = Some(Arc::new(computed));
+        }
+        Arc::make_mut(self.page_bytes.as_mut().expect("initialized page_bytes"))
     }
 
     pub(super) fn insert(
@@ -599,15 +663,37 @@ impl RelationalRowPages {
             self.pages = vec![crate::cow::CowSegment::from(BTreeMap::from([(key, row)]))].into();
             self.len = 1;
             self.entry_bytes = added as u128;
+            self.page_bytes = Some(Arc::new(vec![added]));
+            self.last_page_bytes = Some(added);
             return None;
         }
         let index = self
             .page_index(&key)
             .expect("non-empty relational row pages have a target page");
         let (removed, added) = Self::insert_entry_bytes(&self.pages[index], &key, &row);
+        let new_page_bytes = {
+            let pb = self.ensure_page_bytes();
+            pb[index]
+                .saturating_sub(removed.unwrap_or(0))
+                .saturating_add(added)
+        };
         let pages = &mut *self.pages;
         let previous = pages[index].insert(key, row);
-        split_relational_row_page(pages, index);
+        let split_right_bytes = split_relational_row_page(pages, index, new_page_bytes);
+        let pb = Arc::make_mut(self.page_bytes.as_mut().expect("initialized page_bytes"));
+        if let Some(right_bytes) = split_right_bytes {
+            let left_bytes = new_page_bytes.saturating_sub(right_bytes);
+            pb[index] = left_bytes;
+            pb.insert(index + 1, right_bytes);
+        } else {
+            pb[index] = new_page_bytes;
+        }
+        self.last_page_bytes = pb.last().copied();
+        #[cfg(debug_assertions)]
+        super::without_row_entry_byte_probe(|| {
+            debug_assert_eq!(pb.len(), self.pages.len());
+            debug_assert_eq!(pb[index], page_entry_bytes(&self.pages[index]));
+        });
         self.account_entry(removed, Some(added));
         previous
     }
@@ -619,10 +705,23 @@ impl RelationalRowPages {
         }
         let pages = &mut *self.pages;
         let (stored, removed) = pages[index].remove_entry(key)?;
-        if pages[index].is_empty() {
+        let removed_bytes = relational_row_entry_bytes(&stored, &removed);
+        let removed_page = pages[index].is_empty();
+        if removed_page {
             pages.remove(index);
         }
-        self.account_entry(Some(relational_row_entry_bytes(&stored, &removed)), None);
+        if let Some(ref mut pb_arc) = self.page_bytes {
+            let pb = Arc::make_mut(pb_arc);
+            if removed_page {
+                pb.remove(index);
+            } else {
+                pb[index] = pb[index].saturating_sub(removed_bytes);
+            }
+            self.last_page_bytes = pb.last().copied();
+        } else if removed_page || index + 1 == self.pages.len() {
+            self.last_page_bytes = None;
+        }
+        self.account_entry(Some(removed_bytes), None);
         Some(removed)
     }
 
@@ -645,17 +744,27 @@ impl RelationalRowPages {
     }
 }
 
-fn split_relational_row_page(pages: &mut Vec<RelationalRowPage>, index: usize) {
-    let page = &mut *pages[index];
-    let page_bytes = page
-        .iter()
+fn page_entry_bytes(page: &BTreeMap<RelationalKey, RelationalRow>) -> usize {
+    page.iter()
         .map(|(key, row)| relational_row_entry_bytes(key, row))
-        .sum::<usize>();
+        .sum::<usize>()
+}
+
+/// Splits `pages[index]` when it exceeds either page bound using the
+/// incrementally tracked `page_bytes`. Returns `Some(right_bytes)` when a split
+/// occurred so the caller updates the per-page byte cache without rescanning
+/// the page on the common non-split path.
+fn split_relational_row_page(
+    pages: &mut Vec<RelationalRowPage>,
+    index: usize,
+    page_bytes: usize,
+) -> Option<usize> {
+    let page = &mut *pages[index];
     if page.len() <= 1
         || (page.len() <= RELATIONAL_ROW_PAGE_MAX_ENTRIES
             && page_bytes <= RELATIONAL_ROW_PAGE_TARGET_BYTES)
     {
-        return;
+        return None;
     }
     let split_key = page
         .keys()
@@ -663,5 +772,69 @@ fn split_relational_row_page(pages: &mut Vec<RelationalRowPage>, index: usize) {
         .cloned()
         .expect("oversized relational row page is non-empty");
     let right = page.split_off(&split_key);
+    let right_bytes = page_entry_bytes(&right);
     pages.insert(index + 1, right.into());
+    Some(right_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relational::row_entry_byte_probe;
+
+    fn key(id: i64) -> RelationalKey {
+        RelationalKey(vec![RelationalValue::BigInt(id)])
+    }
+
+    fn row(id: i64, text: &str) -> RelationalRow {
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(id),
+            RelationalValue::Text(text.to_string()),
+        ])
+    }
+
+    #[test]
+    fn insert_and_update_do_not_rescan_full_row_pages() {
+        let mut pages = RelationalRowPages::default();
+        for id in 0..1_024i64 {
+            pages.insert(key(id), row(id, "payload"));
+        }
+        assert!(pages.page_count() >= 4);
+        let snapshot = pages.clone();
+
+        // Updating every row must perform O(1) entry-byte sizings per row
+        // (2 for old+new on insert_entry_bytes) rather than rescanning up to
+        // 256 rows per update (~260,000+ visits).
+        let before = row_entry_byte_probe::visits();
+        for id in 0..1_024i64 {
+            pages.insert(key(id), row(id, "updated-payload"));
+        }
+        let visits = row_entry_byte_probe::visits() - before;
+        assert!(
+            visits <= 1_024 * 4,
+            "expected O(1) entry-byte accounting per update, got {visits} visits for 1024 updates"
+        );
+        assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
+        assert_eq!(snapshot.entry_bytes(), snapshot.recomputed_entry_bytes());
+
+        // Verify cached per-page totals match exact recomputation on both
+        // mutated pages and the CoW snapshot.
+        for (target, label) in [(&pages, "mutated"), (&snapshot, "snapshot")] {
+            let cached = target.page_bytes.as_deref().expect("cached page_bytes");
+            assert_eq!(cached.len(), target.pages.len(), "{label}");
+            for (idx, (&got, page)) in cached.iter().zip(target.pages.iter()).enumerate() {
+                assert_eq!(got, page_entry_bytes(page), "{label} page {idx}");
+            }
+        }
+        // Remove rows across page boundaries and verify cache stays exact.
+        for id in (0..1_024i64).step_by(3) {
+            assert!(pages.remove(&key(id)).is_some());
+        }
+        let cached = pages.page_bytes.as_deref().expect("cached page_bytes");
+        assert_eq!(cached.len(), pages.pages.len());
+        for (idx, (&got, page)) in cached.iter().zip(pages.pages.iter()).enumerate() {
+            assert_eq!(got, page_entry_bytes(page), "after remove page {idx}");
+        }
+        assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
+    }
 }
