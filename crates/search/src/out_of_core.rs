@@ -5283,9 +5283,8 @@ impl SearchOutOfCoreReader {
             if !self.visibility.is_visible(artifact.content_segment_id, id) {
                 continue;
             }
-            let Some(segment) = artifact.descriptor.segments.iter().find(|segment| {
-                segment.first_document_id.as_str() <= id && id <= segment.last_document_id.as_str()
-            }) else {
+            let Some(segment) = descriptor_segment_for_document(&artifact.descriptor.segments, id)
+            else {
                 continue;
             };
             let Some(projection) = artifact.rabitq_projection.as_ref() else {
@@ -5526,22 +5525,11 @@ impl SearchOutOfCoreReader {
                 if !self.visibility.is_visible(artifact.content_segment_id, id) {
                     continue;
                 }
-                let Ok(index) = artifact.descriptor.segments.binary_search_by(|segment| {
-                    if segment.last_document_id.as_str() < *id {
-                        CmpOrdering::Less
-                    } else if segment.first_document_id.as_str() > *id {
-                        CmpOrdering::Greater
-                    } else {
-                        CmpOrdering::Equal
-                    }
-                }) else {
+                let Some(segment) =
+                    descriptor_segment_for_document(&artifact.descriptor.segments, id)
+                else {
                     continue;
                 };
-                let segment = artifact
-                    .descriptor
-                    .segments
-                    .get(index)
-                    .expect("binary search returned an existing descriptor segment");
                 let probe = prober.probe(id)?;
                 if probe.bytes_read > 0 {
                     metrics.lexical_document_block_reads =
@@ -5598,22 +5586,10 @@ impl SearchOutOfCoreReader {
             if !self.visibility.is_visible(artifact.content_segment_id, id) {
                 continue;
             }
-            let Ok(index) = artifact.descriptor.segments.binary_search_by(|segment| {
-                if segment.last_document_id.as_str() < id {
-                    CmpOrdering::Less
-                } else if segment.first_document_id.as_str() > id {
-                    CmpOrdering::Greater
-                } else {
-                    CmpOrdering::Equal
-                }
-            }) else {
+            let Some(segment) = descriptor_segment_for_document(&artifact.descriptor.segments, id)
+            else {
                 continue;
             };
-            let segment = artifact
-                .descriptor
-                .segments
-                .get(index)
-                .expect("binary search returned an existing descriptor segment");
             let probe = if let Some(slot) = probers.get_mut(artifact_index) {
                 let prober = slot
                     .get_or_insert_with(|| artifact.lexical_projection.document_id_prober(context));
@@ -8692,6 +8668,24 @@ fn read_search_range(file: &File, offset: u64, bytes: &mut [u8]) -> Result<()> {
             "search out-of-core range reads are unsupported on this platform".to_string(),
         ))
     }
+}
+
+fn descriptor_segment_for_document<'a>(
+    segments: &'a [SearchSegmentDescriptorEntry],
+    id: &str,
+) -> Option<&'a SearchSegmentDescriptorEntry> {
+    let index = segments
+        .binary_search_by(|segment| {
+            if segment.last_document_id.as_str() < id {
+                CmpOrdering::Less
+            } else if segment.first_document_id.as_str() > id {
+                CmpOrdering::Greater
+            } else {
+                CmpOrdering::Equal
+            }
+        })
+        .ok()?;
+    segments.get(index)
 }
 
 #[cfg(feature = "vector-search")]
