@@ -663,7 +663,10 @@ impl AppendGenerationReader {
                         descriptor.table
                     )));
                 }
-                let partition_watermarks = watermarks.entry(descriptor.table.clone()).or_default();
+                let partition_watermarks = match watermarks.get_mut(&descriptor.table) {
+                    Some(partitions) => partitions,
+                    None => watermarks.entry(descriptor.table.clone()).or_default(),
+                };
                 let prior = partition_watermarks.get(&descriptor.partition_key);
                 if prior.is_some_and(|prior| prior >= &descriptor.min_order_key) {
                     return Err(AppendTableError::Corruption(format!(
@@ -846,13 +849,14 @@ impl AppendGenerationReader {
             BTreeMap::new();
         for reader in self.segments.iter() {
             for descriptor in reader.descriptors() {
-                watermarks
-                    .entry(descriptor.table.clone())
-                    .or_default()
-                    .insert(
-                        descriptor.partition_key.clone(),
-                        descriptor.max_order_key.clone(),
-                    );
+                let partitions = match watermarks.get_mut(&descriptor.table) {
+                    Some(partitions) => partitions,
+                    None => watermarks.entry(descriptor.table.clone()).or_default(),
+                };
+                partitions.insert(
+                    descriptor.partition_key.clone(),
+                    descriptor.max_order_key.clone(),
+                );
             }
         }
         watermarks
@@ -941,20 +945,37 @@ fn validate_publication_request(
     Ok(())
 }
 
+fn record_watermark(
+    watermarks: &mut BTreeMap<String, BTreeMap<RelationalKey, RelationalKey>>,
+    table: &str,
+    partition_key: &RelationalKey,
+    order_key: &RelationalKey,
+) {
+    let partitions = match watermarks.get_mut(table) {
+        Some(partitions) => partitions,
+        None => watermarks.entry(table.to_owned()).or_default(),
+    };
+    if let Some(watermark) = partitions.get_mut(partition_key) {
+        if order_key > watermark {
+            *watermark = order_key.clone();
+        }
+    } else {
+        partitions.insert(partition_key.clone(), order_key.clone());
+    }
+}
+
 fn effective_publication_watermarks(
     previous: Option<&AppendGenerationReader>,
     rows: &[AppendTableRow],
 ) -> BTreeMap<String, BTreeMap<RelationalKey, RelationalKey>> {
     let mut watermarks = previous.map_or_else(BTreeMap::new, AppendGenerationReader::watermarks);
     for row in rows {
-        let watermark = watermarks
-            .entry(row.table.clone())
-            .or_default()
-            .entry(row.partition_key.clone())
-            .or_insert_with(|| row.order_key.clone());
-        if row.order_key > *watermark {
-            *watermark = row.order_key.clone();
-        }
+        record_watermark(
+            &mut watermarks,
+            &row.table,
+            &row.partition_key,
+            &row.order_key,
+        );
     }
     watermarks
 }
@@ -1801,5 +1822,57 @@ mod tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn effective_publication_watermarks_tracks_max_per_table_and_partition() {
+        let rows = vec![
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(10)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(10)]),
+            },
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(5)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(5)]),
+            },
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(20)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(20)]),
+            },
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("b".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(7)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(7)]),
+            },
+            AppendTableRow {
+                table: "logs".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(3)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(3)]),
+            },
+        ];
+
+        let watermarks = effective_publication_watermarks(None, &rows);
+        assert_eq!(watermarks.len(), 2);
+        assert_eq!(watermarks["events"].len(), 2);
+        assert_eq!(
+            watermarks["events"][&RelationalKey(vec![RelationalValue::Text("a".to_string())])],
+            RelationalKey(vec![RelationalValue::BigInt(20)])
+        );
+        assert_eq!(
+            watermarks["events"][&RelationalKey(vec![RelationalValue::Text("b".to_string())])],
+            RelationalKey(vec![RelationalValue::BigInt(7)])
+        );
+        assert_eq!(
+            watermarks["logs"][&RelationalKey(vec![RelationalValue::Text("a".to_string())])],
+            RelationalKey(vec![RelationalValue::BigInt(3)])
+        );
     }
 }
