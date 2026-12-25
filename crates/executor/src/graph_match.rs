@@ -1252,10 +1252,10 @@ impl MatchRuntime<'_> {
                 if bounded {
                     // Trails exclude relationships bound earlier in the
                     // pattern, and later steps exclude the trail's own.
-                    let excluded = used.clone();
                     let _excluded = self
                         .account
-                        .reserve(excluded.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
+                        .reserve(used.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
+                    let excluded = used.clone();
                     // Validation rejects untyped bounded steps before any row.
                     let Some(rel_type_ids) = rel_type_ids else {
                         return Err(HawDBError::Execution(
@@ -1308,8 +1308,12 @@ impl MatchRuntime<'_> {
                         .as_deref()
                         .filter(|_| !*materialize_relationships && path_variable.is_none())
                         .and_then(|name| self.relationship_projection(name));
-                    let source_node = if path_variable.is_some() {
-                        row.nodes.get(source).cloned()
+                    let mut _source_node_lease = None;
+                    let source_node = if path_variable.is_some()
+                        && let Some(node) = row.nodes.get(source)
+                    {
+                        _source_node_lease = Some(self.account.reserve(node_memory_bytes(node))?);
+                        Some(node.clone())
                     } else {
                         None
                     };
@@ -2614,5 +2618,146 @@ mod label_cache_tests {
         assert!(!len_map.contains_key(PATH_RELATIONSHIPS_KEY));
         assert!(len_peak < props_peak);
         assert!(props_peak < full_peak);
+    }
+
+    #[test]
+    fn bounded_hop_reserves_excluded_and_source_node_before_cloning() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::observer::NoopExecutionObserver;
+        use crate::ExecutionMemoryConfig;
+        use hawdb_core::{Catalog, RelationshipDirection};
+        use hawdb_plan_cypher::GraphMatchNode;
+        use hawdb_storage_contracts::RelRecord;
+
+        let mut catalog = Catalog::default();
+        let label_id = catalog.get_or_create_label("Person");
+        let rel_type_id = catalog.get_or_create_rel_type("KNOWS");
+        let wide = "x".repeat(16 * 1024);
+        let source_node = NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([label_id]),
+            properties: BTreeMap::from([("bio".to_string(), Value::String(wide))]),
+        };
+        let target_node = NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([label_id]),
+            properties: BTreeMap::new(),
+        };
+        let edge = RelRecord {
+            id: RelId(10),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type: rel_type_id,
+            properties: BTreeMap::new(),
+        };
+        let fixture = ReadFixture {
+            nodes: vec![source_node.clone(), target_node],
+            relationships: vec![edge],
+            ..ReadFixture::default()
+        };
+
+        let run_case = |blocking_bytes: usize,
+                        path_variable: Option<String>,
+                        used_count: usize|
+         -> (Result<ScanControl>, usize, usize) {
+            let program = GraphMatchProgram {
+                imports: Vec::new(),
+                introduced: vec!["b".to_string()],
+                projected_nodes: BTreeMap::new(),
+                projected_relationships: BTreeMap::new(),
+                steps: vec![GraphMatchStep::Expand {
+                    source: "a".to_string(),
+                    relationship: None,
+                    rel_type: "KNOWS".to_string(),
+                    rel_types: Vec::new(),
+                    properties: BTreeMap::new(),
+                    direction: RelationshipDirection::Outgoing,
+                    min_hops: 1,
+                    max_hops: 2,
+                    target: GraphMatchNode {
+                        variable: "b".to_string(),
+                        label: "Person".to_string(),
+                        properties: BTreeMap::new(),
+                    },
+                    hop_predicate: None,
+                    materialize_relationships: false,
+                    path_variable,
+                }],
+                predicate: None,
+                predicate_steps: Vec::new(),
+                edge_predicates: Vec::new(),
+                optional: false,
+                hash_join: None,
+                id_set_conjuncts: Vec::new(),
+                seeded_union: Vec::new(),
+            };
+            let placed = PlacedPredicate::new(&program).unwrap();
+            let blocking_budget = std::num::NonZeroUsize::new(blocking_bytes).unwrap();
+            let memory = ExecutionMemoryConfig {
+                blocking_operator_bytes: blocking_budget,
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = crate::QueryMemoryLedger::new(memory.query_memory_bytes);
+            let account = ledger.account(
+                QueryMemoryClass::BlockingState,
+                "test state",
+                blocking_budget,
+            );
+            let source_account = ledger.source_account_retaining(
+                "test source",
+                memory.query_memory_bytes,
+                account.clone(),
+            );
+            let observer = NoopExecutionObserver;
+            let context = MatchContext {
+                spill: None,
+                catalog: &catalog,
+                observer: &observer,
+                query_memory_bytes: memory.query_memory_bytes,
+                blocking_operator_bytes: blocking_budget,
+                task_context: None,
+            };
+            let runtime = MatchRuntime {
+                program: &program,
+                placed,
+                prepared_predicate: None,
+                resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                deferred: Cell::new(false),
+                store: &fixture,
+                context,
+                account: &account,
+                source_account: &source_account,
+                indexed: indexed_node::IndexedNodeStats::default(),
+                scoring: false,
+                candidate: None,
+                memberships: membership::MembershipSets::default(),
+            };
+            let mut row = Binding::values(BTreeMap::new());
+            row.nodes.insert("a".to_string(), source_node.clone());
+            let mut used: BTreeSet<RelId> = (100..100 + used_count as u64).map(RelId).collect();
+            let result = runtime.visit(0, &mut row, &mut used, &mut |_| Ok(ScanControl::Continue));
+            drop(runtime);
+            drop(source_account);
+            drop(account);
+            let snap = ledger.snapshot();
+            (result, snap.used_bytes, snap.peak_bytes)
+        };
+
+        // Tight budget refuses before cloning `excluded`.
+        let (err_excluded, used_after, _) = run_case(32, None, 8);
+        assert!(err_excluded.is_err());
+        assert_eq!(used_after, 0);
+
+        // Budget fits `excluded` but refuses before cloning wide `source_node`.
+        let (err_source, used_after, peak_refused) = run_case(1024, Some("p".to_string()), 1);
+        assert!(err_source.is_err());
+        assert_eq!(used_after, 0);
+        assert!(peak_refused < 1024);
+
+        // Generous budget succeeds and releases every lease.
+        let (ok, used_after, peak_ok) = run_case(128 * 1024, Some("p".to_string()), 1);
+        assert!(matches!(ok, Ok(ScanControl::Continue)));
+        assert_eq!(used_after, 0);
+        assert!(peak_ok >= node_memory_bytes(&source_node));
     }
 }
