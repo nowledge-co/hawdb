@@ -245,11 +245,38 @@ impl Drop for EmbeddedStoreWriteGuard<'_> {
                 return;
             }
         };
-        self.retired = self
-            .published
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .replace(next);
+        let new_resident_generation = match &next.search_projection {
+            Some(PublishedSearchProjection::Resident(published)) => {
+                Some(published.snapshot().page_generation())
+            }
+            _ => None,
+        };
+        let (retired, previous_resident_generation, governor) = {
+            let mut published = self
+                .published
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous =
+                published
+                    .as_ref()
+                    .and_then(|current| match &current.search_projection {
+                        Some(PublishedSearchProjection::Resident(published)) => {
+                            Some(published.snapshot().page_generation())
+                        }
+                        _ => None,
+                    });
+            let governor = next.governor.clone();
+            (published.replace(next), previous, governor)
+        };
+        self.retired = retired;
+        // Drop the superseded publication before refreshing host resources,
+        // and always outside the publication critical section (#1855).
+        if new_resident_generation.is_some()
+            && new_resident_generation != previous_resident_generation
+        {
+            drop(self.retired.take());
+            governor.refresh_from_host_if_enabled();
+        }
         // Releasing the last generation pin can acquire the pin registry lock.
         // Keep that destructor outside the publication critical section.
     }

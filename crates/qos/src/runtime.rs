@@ -354,6 +354,15 @@ pub struct RuntimeGovernorConfig {
     /// a checkpoint catch-up tail once a store serves it, is bounded by the
     /// storage's `max_out_of_core_delta_bytes` instead, so a process holds at
     /// most this budget plus that limit (#2124).
+    ///
+    /// Under dynamic budgets (`None`, using host/cgroup probing), a published
+    /// resident search-projection generation is implicitly accounted for by
+    /// the host memory sample. Under a fixed budget (`Some(...)`) or when
+    /// resource probing is disabled/pinned (`resources_pinned == true`), the
+    /// published resident index itself is not charged here; only superseded
+    /// generations still pinned by live readers are charged. Hosts running
+    /// large resident search projections should prefer dynamic budgets so
+    /// admission observes the resident index footprint (#1855).
     pub memory_budget_bytes: Option<u64>,
     pub memory_fraction_per_million: u32,
     pub fallback_memory_budget_bytes: u64,
@@ -422,6 +431,7 @@ pub enum RuntimeTelemetryEventKind {
     DeadlineExceeded,
     ResourcesAdjusted,
     HeadroomDrainWait,
+    ResidentGenerationCharged,
 }
 
 impl RuntimeTelemetryEventKind {
@@ -435,6 +445,7 @@ impl RuntimeTelemetryEventKind {
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::ResourcesAdjusted => "resources_adjusted",
             Self::HeadroomDrainWait => "headroom_drain_wait",
+            Self::ResidentGenerationCharged => "resident_generation_charged",
         }
     }
 }
@@ -500,6 +511,17 @@ pub struct RuntimeGovernorSnapshot {
     /// in the storage pressure snapshot's `delta_bytes`, like
     /// foreground-written delta.
     pub admitted_memory_bytes: u64,
+    /// Gauge: bytes currently charged via
+    /// [`RuntimeRetainedMemory::charge_resident`] for superseded resident
+    /// generations kept alive by live readers (#1855).
+    pub superseded_resident_bytes: u64,
+    /// Gauge: active [`RuntimeRetainedMemory`] owners currently holding
+    /// non-zero superseded resident generation bytes (#1855).
+    pub superseded_resident_generations: usize,
+    /// Counter: cumulative non-zero
+    /// [`RuntimeRetainedMemory::charge_resident`] operations recorded by this
+    /// governor (#1855).
+    pub superseded_resident_charges: u64,
     pub queued_admission_waiters: usize,
     pub admissions: u64,
     pub admission_waits: u64,
@@ -610,6 +632,9 @@ struct RuntimeGovernorState {
     active_foreground_io_slots: usize,
     active_background_io_slots: usize,
     admitted_memory_bytes: u64,
+    superseded_resident_bytes: u64,
+    superseded_resident_generations: usize,
+    superseded_resident_charges: u64,
     retained_results: RuntimeRetainedResultSnapshot,
     next_admission_waiter_id: u64,
     /// Background-pool permits currently admitted (small: bounded by the
@@ -982,6 +1007,9 @@ impl RuntimeGovernor {
                     active_foreground_io_slots: 0,
                     active_background_io_slots: 0,
                     admitted_memory_bytes: 0,
+                    superseded_resident_bytes: 0,
+                    superseded_resident_generations: 0,
+                    superseded_resident_charges: 0,
                     retained_results: RuntimeRetainedResultSnapshot::default(),
                     next_admission_waiter_id: 1,
                     active_background: Vec::new(),
@@ -1694,6 +1722,16 @@ impl RuntimeGovernor {
         }
     }
 
+    /// Refreshes host/cgroup resources only on governors created with
+    /// automatic host probing (`detect*`) and not pinned. Governors built
+    /// with an explicit snapshot (`new*`) are left untouched (#1855).
+    pub fn refresh_from_host_if_enabled(&self) -> bool {
+        if self.inner.host_refresh.is_none() {
+            return false;
+        }
+        self.refresh_from_host()
+    }
+
     pub fn refresh_from_host(&self) -> bool {
         if mutex_lock(&self.inner.state).resources_pinned {
             return false;
@@ -1785,6 +1823,9 @@ impl RuntimeGovernor {
             active_foreground_io_slots: state.active_foreground_io_slots,
             active_background_io_slots: state.active_background_io_slots,
             admitted_memory_bytes: state.admitted_memory_bytes,
+            superseded_resident_bytes: state.superseded_resident_bytes,
+            superseded_resident_generations: state.superseded_resident_generations,
+            superseded_resident_charges: state.superseded_resident_charges,
             queued_admission_waiters: state.admission_waiters.len(),
             admissions: state.admissions,
             admission_waits: state.admission_waits,
