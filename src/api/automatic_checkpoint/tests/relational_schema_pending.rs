@@ -15,6 +15,8 @@
 //! A required schema checkpoint that cannot fit its dirty budget stays
 //! pending (#1593). Background checkpoints must not retry it in a loop.
 
+#![cfg(feature = "test-support")]
+
 use super::*;
 use crate::Value;
 use hawdb_storage::relational::RelationalRowPagePublicationConfig;

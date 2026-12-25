@@ -58,12 +58,11 @@ pub(super) use hawdb_storage::relational::{
     RelationalRowLiveUnavailable, RelationalRowPageServingResources, RelationalRowPageState,
 };
 
-// Test hooks stay compiled in every build, like the other `*_for_test`
-// storage hooks, because Bazel builds root tests against the non-test
-// storage library. The fast path is one acquire load.
+#[cfg(any(test, feature = "test-support"))]
 static ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(any(test, feature = "test-support"))]
 static ROW_PUBLICATION_CONFIG_OVERRIDES: std::sync::Mutex<
     Vec<(std::path::PathBuf, RelationalRowPagePublicationConfig)>,
 > = std::sync::Mutex::new(Vec::new());
@@ -71,6 +70,7 @@ static ROW_PUBLICATION_CONFIG_OVERRIDES: std::sync::Mutex<
 /// Overrides the canonical checkpoint row-page publication config for
 /// databases below `directory`, or removes the override. Test support only:
 /// it lets tests force a small dirty budget for one database (#1593).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_relational_row_publication_config_override_for_test(
     directory: &std::path::Path,
@@ -88,6 +88,7 @@ pub fn set_relational_row_publication_config_override_for_test(
 }
 
 /// The row-page publication config of an ordinary canonical checkpoint.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn canonical_row_publication_config(
     root: &std::path::Path,
 ) -> RelationalRowPagePublicationConfig {
@@ -100,6 +101,15 @@ pub(super) fn canonical_row_publication_config(
     {
         return *config;
     }
+    RelationalRowPagePublicationConfig::default()
+}
+
+/// The row-page publication config of an ordinary canonical checkpoint.
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(super) fn canonical_row_publication_config(
+    _root: &std::path::Path,
+) -> RelationalRowPagePublicationConfig {
     RelationalRowPagePublicationConfig::default()
 }
 
