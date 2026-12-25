@@ -574,6 +574,54 @@ pub(crate) struct ElasticSyncExecution<'a> {
     pub(crate) deadline: Instant,
 }
 
+trait ElasticSyncTarget {
+    fn prepare_elastic_request(
+        &mut self,
+        request: QueryRequest<'_>,
+    ) -> Result<crate::api::PreparedRuntimeQuery, HawDBError>;
+
+    fn execute_elastic_prepared(
+        &mut self,
+        prepared: crate::api::PreparedRuntimeQuery,
+        request: QueryRequest<'_>,
+    ) -> Result<(QueryOutput, crate::api::QueryExecutionTrace), HawDBError>;
+}
+
+impl ElasticSyncTarget for Database {
+    fn prepare_elastic_request(
+        &mut self,
+        request: QueryRequest<'_>,
+    ) -> Result<crate::api::PreparedRuntimeQuery, HawDBError> {
+        self.prepare_runtime_request(request)
+    }
+
+    fn execute_elastic_prepared(
+        &mut self,
+        prepared: crate::api::PreparedRuntimeQuery,
+        request: QueryRequest<'_>,
+    ) -> Result<(QueryOutput, crate::api::QueryExecutionTrace), HawDBError> {
+        self.query_prepared_request_profile(prepared, request)
+    }
+}
+
+impl ElasticSyncTarget for crate::api::DatabaseReadTransaction {
+    fn prepare_elastic_request(
+        &mut self,
+        request: QueryRequest<'_>,
+    ) -> Result<crate::api::PreparedRuntimeQuery, HawDBError> {
+        self.prepare_runtime_request(request)
+    }
+
+    fn execute_elastic_prepared(
+        &mut self,
+        prepared: crate::api::PreparedRuntimeQuery,
+        request: QueryRequest<'_>,
+    ) -> Result<(QueryOutput, crate::api::QueryExecutionTrace), HawDBError> {
+        let mut external = crate::executor::NoExternalReadOperator;
+        self.query_prepared_request_traced(prepared, request, false, &mut external)
+    }
+}
+
 pub(crate) fn execute_prepared_elastic_sync(
     database: &mut Database,
     prepared: crate::api::PreparedRuntimeQuery,
@@ -581,6 +629,66 @@ pub(crate) fn execute_prepared_elastic_sync(
     request: QueryRequest<'_>,
     context: RuntimeTaskContext,
     exec: ElasticSyncExecution<'_>,
+    observation: &mut ObservationGuard,
+) -> Result<ElasticQueryOutput, ElasticQueryError> {
+    let output_limits = elastic_output_limits(database.config(), exec.pool);
+    execute_prepared_elastic_sync_with(
+        database,
+        prepared,
+        requirements,
+        request,
+        context,
+        exec,
+        output_limits,
+        observation,
+    )
+}
+
+pub(crate) fn execute_prepared_elastic_sync_read_tx(
+    transaction: &mut crate::api::DatabaseReadTransaction,
+    prepared: crate::api::PreparedRuntimeQuery,
+    requirements: ExecutionMemoryRequirements,
+    request: QueryRequest<'_>,
+    context: RuntimeTaskContext,
+    exec: ElasticSyncExecution<'_>,
+    observation: &mut ObservationGuard,
+) -> Result<ElasticQueryOutput, ElasticQueryError> {
+    let output_limits = elastic_output_limits(transaction.config(), exec.pool);
+    execute_prepared_elastic_sync_with(
+        transaction,
+        prepared,
+        requirements,
+        request,
+        context,
+        exec,
+        output_limits,
+        observation,
+    )
+}
+
+fn elastic_output_limits(
+    config: &crate::DatabaseConfig,
+    pool: &ElasticMemoryPool,
+) -> Option<crate::QueryStreamOptions> {
+    pool.governor().map(|governor| {
+        let max_payload_bytes =
+            crate::api::runtime_result_memory_budget(config, governor.result_budget_bytes());
+        crate::QueryStreamOptions {
+            max_rows: config.read_result_row_limit(),
+            max_payload_bytes: Some(usize::try_from(max_payload_bytes).unwrap_or(usize::MAX)),
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_prepared_elastic_sync_with<T: ElasticSyncTarget>(
+    target: &mut T,
+    prepared: crate::api::PreparedRuntimeQuery,
+    requirements: ExecutionMemoryRequirements,
+    request: QueryRequest<'_>,
+    context: RuntimeTaskContext,
+    exec: ElasticSyncExecution<'_>,
+    output_limits: Option<crate::QueryStreamOptions>,
     observation: &mut ObservationGuard,
 ) -> Result<ElasticQueryOutput, ElasticQueryError> {
     let ElasticSyncExecution {
@@ -700,8 +808,8 @@ pub(crate) fn execute_prepared_elastic_sync(
                     let planning_memory = permit
                         .take_retained_memory()
                         .ok_or(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))?;
-                    let rebuilt = database
-                        .prepare_runtime_request(request)
+                    let rebuilt = target
+                        .prepare_elastic_request(request)
                         .map_err(ElasticQueryError::Query)?
                         .with_planning_memory(planning_memory);
                     if !rebuilt.uses_read_snapshot() || rebuilt.uses_external_seed() {
@@ -724,23 +832,15 @@ pub(crate) fn execute_prepared_elastic_sync(
         ),
     }
     .map_err(ElasticQueryError::Memory)?;
-    let request = if let Some(governor) = pool.governor() {
-        let max_payload_bytes = crate::api::runtime_result_memory_budget(
-            database.config(),
-            governor.result_budget_bytes(),
-        );
-        request
+    let request = match output_limits {
+        Some(limits) => request
             .with_task_context(&task)
-            .with_restrictive_output_limits(crate::QueryStreamOptions {
-                max_rows: database.config().read_result_row_limit(),
-                max_payload_bytes: Some(usize::try_from(max_payload_bytes).unwrap_or(usize::MAX)),
-            })
-    } else {
-        request.with_task_context(&task)
+            .with_restrictive_output_limits(limits),
+        None => request.with_task_context(&task),
     };
     observation.phase(ElasticQueryPhase::Running);
-    let (output, trace) = database
-        .query_prepared_request_profile(prepared, request)
+    let (output, trace) = target
+        .execute_elastic_prepared(prepared, request)
         .map_err(ElasticQueryError::Query)?;
     if let Some(profile) = trace.execution_profile {
         observation.execution(profile);
