@@ -207,7 +207,8 @@ take file names from the manifest, never by listing the directory.
 - A table may list `search_indexes`, the definitions of BM25 SQL search
   indexes over its `text` columns:
   `[{"name": "events_text", "column": "text", "analyzer": "cjk_ngram"}]`
-  (or `"unicode_fold"`).
+  (or `"unicode_fold"`, `"english"`, `"german"`, `"french"`, `"spanish"`,
+  `"italian"`, `"portuguese"`, `"dutch"`, or `"swedish"`).
   The field is omitted when a table has none. An index name shares the
   relation namespace, so it never equals a table name or another search
   index's name; `verify` refuses a dump that breaks this or names a column

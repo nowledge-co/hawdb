@@ -106,6 +106,20 @@ pub(crate) fn visit_admitted_token_list(
     control: Control<'_>,
     mut emit: impl FnMut(Term, TokenOccurrence) -> Result<()>,
 ) -> Result<()> {
+    if let Some(language) = analyzer.shared_language() {
+        let checkpoints = CheckpointThrottle::new();
+        visit_language_chunks(
+            analyzer,
+            language,
+            control.with_checkpoint_throttle(&checkpoints),
+            |consume| {
+                consume(text)?;
+                Ok(text.len() as u64)
+            },
+            |_, _, term| emit(term, TokenOccurrence::Repeated),
+        )?;
+        return Ok(());
+    }
     let mut current_scope = None;
     let mut seen = Dedup::new();
     let checkpoints = CheckpointThrottle::new();
@@ -183,7 +197,8 @@ pub(super) fn collect_token_list(text: &str, analyzer: &SearchAnalyzerLexicon) -
 }
 
 /// Visits a field's analyzed tokens with the raw word that produced each
-/// one, in one pass. A word is a maximal run of alphanumeric or `_`
+/// one, in one pass. Shared language analyzers can emit overlapping raw
+/// spans. For legacy analyzers a word is a maximal run of alphanumeric or `_`
 /// characters. Its identifier tokens (`phrase == false`) are exactly
 /// [`identifier_tokens`] of the word before deduplication; phrase tokens
 /// (`phrase == true`) join it with the previous word's last part. Every token
@@ -306,12 +321,91 @@ pub(crate) fn visit_raw_words<'a>(
     Ok(())
 }
 
+/// Reserve bounded word, output and transient Snowball buffers before scanning.
+/// The raw cap is twice the final bound. Allow growth for UTF-8 expansion
+/// and the temporary character vector while its allocation is replaced.
+fn visit_language_chunks(
+    analyzer: &SearchAnalyzerLexicon,
+    language: crate::SearchLanguage,
+    control: Control<'_>,
+    source: impl FnOnce(&mut dyn FnMut(&str) -> Result<()>) -> Result<u64>,
+    mut emit: impl FnMut(usize, std::ops::Range<usize>, Term) -> Result<()>,
+) -> Result<u64> {
+    use hawdb_core::text_analysis::{TokenScanner, MAX_TOKEN_BYTES};
+    let _scratch = control
+        .memory
+        .map(|m| {
+            m.input()
+                .reserve(2 * MAX_TOKEN_BYTES * (4 + 3 * size_of::<char>()))
+        })
+        .transpose()?;
+    let mut scanner = TokenScanner::new(Some(language), true, control.query);
+    // Zero is the collector's unseen marker. Overlapping CJK tokens share
+    // offsets, but only aliases from one scanner event share an identifier.
+    let mut identifier = 0;
+    let mut token = |span: std::ops::Range<usize>, word: &str| -> Result<()> {
+        identifier += 1;
+        let mut aliases = analyzer.semantic_alias_slices(word).peekable();
+        if aliases.peek().is_none() {
+            if !analyzer.is_stopword(word)
+                && control
+                    .skip_term_bytes_above
+                    .is_none_or(|n| word.len() as u64 <= n.get())
+            {
+                emit(identifier, span, control.copy(word)?)?;
+            }
+            return Ok(());
+        }
+        let mut seen = Dedup::new();
+        for term in std::iter::once(word).chain(aliases) {
+            control.check()?;
+            if !analyzer.is_stopword(term)
+                && !control
+                    .skip_term_bytes_above
+                    .is_some_and(|n| term.len() as u64 > n.get())
+                && let Some(term) = seen.insert(Text::Borrowed(term), control)?
+            {
+                emit(identifier, span.clone(), term)?;
+            }
+        }
+        Ok(())
+    };
+    let bytes = source(&mut |chunk| {
+        for ch in chunk.chars() {
+            control.check()?;
+            scanner.push(ch, &mut token)?;
+        }
+        Ok(())
+    })?;
+    scanner.finish(token)?;
+    Ok(bytes)
+}
+
 fn visit_word_token_events<'a>(
     text: &'a str,
     analyzer: &'a SearchAnalyzerLexicon,
     control: Control<'_>,
     mut emit: impl FnMut(&'a str, Text<'a>, TokenScope) -> Result<()>,
 ) -> Result<()> {
+    if let Some(language) = analyzer.shared_language() {
+        visit_language_chunks(
+            analyzer,
+            language,
+            control,
+            |consume| {
+                consume(text)?;
+                Ok(text.len() as u64)
+            },
+            |identifier, span, term| {
+                emit(
+                    &text[span],
+                    Text::Owned(term),
+                    TokenScope::Identifier(identifier),
+                )
+            },
+        )?;
+        return Ok(());
+    }
     let mut previous_part = None::<PhrasePart<'_>>;
     let mut identifier = 0;
     let unicode_folding = analyzer.unicode_folding();
@@ -519,10 +613,18 @@ fn visit_identifier_tokens<'a>(
         }
     }
     // English suffix stemming can shorten a token by at most 4 UTF-8 bytes
-    // (e.g., stripping "-ing" plus one doubled consonant).
-    let part_alloc_bound = control
-        .skip_term_bytes_above
-        .map(|limit| limit.get().saturating_add(4).max(max_alias));
+    // (e.g., stripping "-ing" plus one doubled consonant). Language stemmers
+    // compute their exact pre-stem folded bound via
+    // `SearchLanguage::max_folded_bytes_for_stem_limit` (accounting for German
+    // 2:1 `ae`/`oe`/`ue` orthographic folding as well as suffix shrinkage).
+    let part_alloc_bound = control.skip_term_bytes_above.map(|limit| {
+        let base = limit.get().max(max_alias);
+        if let Some(language) = analyzer.analyzer_language() {
+            language.max_folded_bytes_for_stem_limit(base)
+        } else {
+            limit.get().saturating_add(4).max(max_alias)
+        }
+    });
     for part in parts.clone() {
         if let Some(bound) = part_alloc_bound
             && lowercased_exceeds_bytes(part, bound)
@@ -531,7 +633,14 @@ fn visit_identifier_tokens<'a>(
                 && let Some(folded_len) = FoldSource::Raw(part).folded_len_up_to(bound, control)?
                 && folded_len > 0
             {
-                tokens.emit_with_expansions(Text::fold_from_raw(part, folded_len, control)?)?;
+                let folded = Text::fold_from_raw(part, folded_len, control)?;
+                tokens.emit_with_expansions(folded.clone())?;
+                if let Some(language) = analyzer.analyzer_language()
+                    && let Some(stemmed) = Text::stem_from_raw(part, language, folded_len, control)?
+                    && stemmed.as_str() != folded.as_str()
+                {
+                    tokens.emit_with_expansions(stemmed)?;
+                }
             }
             continue;
         }
@@ -620,11 +729,13 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
 
     fn emit_with_expansions(&mut self, token: Text<'text>) -> Result<()> {
         self.emit_token(token.clone())?;
-        for (stem, tail) in crate::english_suffix_parts(token.as_str())
-            .into_iter()
-            .flatten()
-        {
-            self.emit_token(token.suffix(stem.len(), tail, self.control)?)?;
+        if self.analyzer.analyzer_language().is_none() {
+            for (stem, tail) in crate::english_suffix_parts(token.as_str())
+                .into_iter()
+                .flatten()
+            {
+                self.emit_token(token.suffix(stem.len(), tail, self.control)?)?;
+            }
         }
         for alias in self.analyzer.semantic_alias_slices(token.as_str()) {
             self.emit_token(Text::Borrowed(alias))?;
@@ -634,10 +745,20 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
 
     fn analyzed(&mut self, token: Text<'text>) -> Result<()> {
         self.emit_with_expansions(token.clone())?;
+        let mut folded_text = None;
         if self.analyzer.unicode_folding()
             && let Some(folded) = token.fold_diacritics(self.control)?
         {
-            self.emit_with_expansions(folded)?;
+            self.emit_with_expansions(folded.clone())?;
+            folded_text = Some(folded);
+        }
+        if let Some(language) = self.analyzer.analyzer_language()
+            && let Some(stemmed) = token.stem_language(language, self.control)?
+            && folded_text
+                .as_ref()
+                .is_none_or(|folded| stemmed.as_str() != folded.as_str())
+        {
+            self.emit_with_expansions(stemmed)?;
         }
         Ok(())
     }

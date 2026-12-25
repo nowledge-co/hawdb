@@ -962,6 +962,12 @@ struct SearchOutOfCoreManifestBody<S = String> {
         skip_serializing_if = "crate::SearchLexicalAnalyzerMode::is_default"
     )]
     lexical_analyzer_mode: crate::SearchLexicalAnalyzerMode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::cjk_tokenizer::serde_option_search_language"
+    )]
+    analyzer_language: Option<crate::SearchLanguage>,
 }
 
 /// One immutable artifact closure selected by an out-of-core manifest.
@@ -1252,7 +1258,9 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self
+        if self.analyzer_language.is_some() {
+            manifest_version::LANGUAGE_ANALYZER_VERSION
+        } else if self
             .segments
             .iter()
             .any(|segment| segment.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION))
@@ -1507,6 +1515,22 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
         if self.resident_snapshot_absent && self.resident_snapshot.is_some() {
             return Err(HawDBError::StorageIntegrity(
                 "conflicting resident snapshot ownership states".into(),
+            ));
+        }
+        if self.analyzer_language.is_some()
+            && self.lexical_analyzer_mode != crate::SearchLexicalAnalyzerMode::UnicodeFold
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets analyzer_language without unicode_fold lexical_analyzer_mode"
+                    .to_string(),
+            ));
+        }
+        if self.analyzer_language.is_some()
+            && self.min_reader_version < manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets analyzer_language below minimum reader version"
+                    .to_string(),
             ));
         }
         if let Some(content) = self.content_source_graph_commit_epoch
@@ -2976,6 +3000,10 @@ impl SearchOutOfCoreReader {
 
     pub fn lexical_analyzer_mode(&self) -> crate::SearchLexicalAnalyzerMode {
         self.manifest.lexical_analyzer_mode
+    }
+
+    pub fn analyzer_language(&self) -> Option<crate::SearchLanguage> {
+        self.manifest.analyzer_language
     }
 
     /// Changes admission for subsequent queries and prepared updates.
@@ -6318,9 +6346,17 @@ fn validate_closure_analyzer_mode(
 ) -> Result<()> {
     let expected = manifest.lexical_analyzer_mode;
     let actual = analyzer_lexicon.lexical_analyzer_mode();
-    if expected != actual {
+    let expected_lang = manifest.analyzer_language;
+    let actual_lang = analyzer_lexicon.analyzer_language();
+    if expected_lang.is_some()
+        && (manifest.min_reader_version == manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION)
+            != analyzer_lexicon.legacy_language
+    {
+        return Err(HawDBError::Semantic("language projection analyzer version mismatch; run an authorized startup migration or rebuild into a new directory".into()));
+    }
+    if expected != actual || expected_lang != actual_lang {
         return Err(HawDBError::Semantic(format!(
-            "search projection uses lexical analyzer mode {expected:?}, but {actual:?} was requested; reopen with matching mode, run an authorized startup migration, or rebuild into a new directory with EmbeddedStoreHandle::rebuild_out_of_core_search_projection"
+            "search projection uses lexical analyzer ({expected:?}, {expected_lang:?}), but ({actual:?}, {actual_lang:?}) was requested; reopen with matching mode/language, run an authorized startup migration, or rebuild into a new directory with EmbeddedStoreHandle::rebuild_out_of_core_search_projection"
         )));
     }
     Ok(())
@@ -7433,6 +7469,7 @@ fn publish_out_of_core_projection(
         vector_scoring: index.vector_scoring,
         vector_quantization: SearchVectorQuantizationMode::default(),
         lexical_analyzer_mode: index.analyzer_lexicon.lexical_analyzer_mode(),
+        analyzer_language: index.analyzer_lexicon.analyzer_language(),
         vector_index_binding: index
             .vector_index_descriptor
             .as_ref()

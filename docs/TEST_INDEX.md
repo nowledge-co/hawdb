@@ -1654,9 +1654,10 @@ The family belongs to the
 existing root general unit lane and Cargo library tests; the reopen/mode case
 takes about 25 seconds locally and the admission case about 5 seconds. Replay:
 `cargo test --locked -p hawdb --lib api::tests::search_indexes`. The storage
-unit lane owns the `cjk_ngram` and `unicode_fold` analyzer cases (including
+unit lane owns the `cjk_ngram`, `unicode_fold`, and language stemming analyzer cases (including
 `unicode_fold_normalizes_multilingual_text_and_preserves_cjk`,
 `unicode_fold_streams_document_terms_and_refuses_oversized_cjk`,
+`language_analyzers_stem_multilingual_text_and_preserve_nfd_and_cjk`,
 `analyzer_streams_document_terms_and_matches_materialized_tokens` and
 `analyzer_refuses_large_cjk_document_before_expanding_it`, which observes the
 thread's allocations with `test_allocator` and requires refusal of a

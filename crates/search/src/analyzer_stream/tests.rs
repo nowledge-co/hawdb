@@ -37,6 +37,7 @@ fn admitted_tokenizer_throttles_deadline_checks() {
                 memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
                 task: Some(&task),
                 workspace: None,
+                query: false,
                 checkpoint_throttle: None,
                 skip_term_bytes_above: None,
             },
@@ -500,4 +501,413 @@ fn skip_accounts_for_folding_shrinkage_without_unbounded_allocation() {
             }
         }
     }
+}
+
+#[test]
+fn analyzer_language_stems_german_and_english_with_skip_shrinkage() {
+    let german =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    assert!(german.unicode_folding());
+    assert_eq!(
+        german.analyzer_language(),
+        Some(crate::SearchLanguage::German)
+    );
+    // Selecting Legacy clears language.
+    let cleared = german
+        .clone()
+        .with_lexical_analyzer_mode(crate::SearchLexicalAnalyzerMode::Legacy);
+    assert_eq!(cleared.analyzer_language(), None);
+    assert!(!cleared.unicode_folding());
+
+    for (input, expected) in [
+        ("Rechnungen", "rechnung"),
+        ("verlängern", "verlang"),
+        ("verla\u{0308}ngern", "verlang"),
+        ("verlaengern", "verlang"),
+        ("Straße", "strass"),
+        ("Quelle", "quell"),
+    ] {
+        let tokens = collect_token_list(input, &german);
+        assert!(
+            tokens.iter().any(|t| t == expected),
+            "input={input:?} expected={expected:?} tokens={tokens:?}"
+        );
+    }
+    let english =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::English);
+    let en_tokens = collect_token_list("invoices ﬁles running", &english);
+    for expected in ["invoic", "file", "run"] {
+        assert!(
+            en_tokens.iter().any(|t| t == expected),
+            "expected={expected:?} tokens={en_tokens:?}"
+        );
+    }
+
+    // Skip policy preserves stems that shrink into the limit and matches the
+    // full-analysis filter oracle, including combining-mark floods.
+    let corpus = [
+        "Rechnungen",
+        "verla\u{0308}ngern",
+        "verlaengern",
+        "Straße",
+        "invoices running",
+        "foo_bar Rechnungen",
+        "数据库 Rechnungen",
+    ];
+    for lexicon in [&german, &english] {
+        for limit in [6u64, 8, 12] {
+            for text in corpus {
+                let mut full_filtered = Vec::new();
+                visit_admitted_token_list(text, lexicon, Control::default(), |term, occ| {
+                    let s = term.into_untracked()?;
+                    if s.len() as u64 <= limit {
+                        full_filtered.push((s, occ));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let mut skipped = Vec::new();
+                visit_admitted_token_list(
+                    text,
+                    lexicon,
+                    Control {
+                        skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+                        ..Default::default()
+                    },
+                    |term, occ| {
+                        skipped.push((term.into_untracked()?, occ));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(skipped, full_filtered, "limit={limit} text={text:?}");
+            }
+        }
+    }
+    // Combining-mark flood with language stemmer stays bounded inside 64 KiB.
+    let budget = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "language skip budget",
+        budget,
+    );
+    let flood = format!("x{} Rechnungen", "\u{0308}".repeat(256 * 1024));
+    let mut emitted = Vec::new();
+    visit_admitted_token_list(
+        &flood,
+        &german,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(8).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(emitted.iter().any(|t| t == "rechnung"), "{emitted:?}");
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn analyzer_language_skip_parity() {
+    let german =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    let french =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::French);
+    let portuguese =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Portuguese);
+
+    let german_ae = "ae".repeat(35);
+    let french_nfd = format!("{}{}ité", "ab".repeat(10), "e\u{0301}".repeat(25));
+    let portuguese_nfd = format!("{}{}bações", "ab".repeat(17), "e\u{0301}".repeat(20));
+
+    for (lexicon, limit, text, must_contain) in [
+        (&german, 35u64, german_ae.as_str(), "a".repeat(35)),
+        (
+            &french,
+            46u64,
+            french_nfd.as_str(),
+            format!("{}{}", "ab".repeat(10), "e".repeat(25)),
+        ),
+        (
+            &portuguese,
+            56u64,
+            portuguese_nfd.as_str(),
+            format!("{}{}b", "ab".repeat(17), "e".repeat(20)),
+        ),
+    ] {
+        let mut full_filtered = Vec::new();
+        visit_admitted_token_list(text, lexicon, Control::default(), |term, occ| {
+            let s = term.into_untracked()?;
+            if s.len() as u64 <= limit {
+                full_filtered.push((s, occ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            full_filtered.iter().any(|(t, _)| t == &must_contain),
+            "oracle missing {must_contain:?} in {full_filtered:?}"
+        );
+        let mut skipped = Vec::new();
+        visit_admitted_token_list(
+            text,
+            lexicon,
+            Control {
+                skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+                ..Default::default()
+            },
+            |term, occ| {
+                skipped.push((term.into_untracked()?, occ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(skipped, full_filtered, "limit={limit} text={text:?}");
+    }
+
+    // Oversized German `ae` word skips cleanly under tight memory budget.
+    let budget = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "german skip bound",
+        budget,
+    );
+    let oversized_ae = "ae".repeat(1000);
+    let mut emitted = Vec::new();
+    visit_admitted_token_list(
+        &oversized_ae,
+        &german,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(35).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(emitted.is_empty(), "{emitted:?}");
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // The old projection emitted a folded prefix. The shared scanner drops the oversized word.
+    let zalgo = format!("x{}", "\u{0308}".repeat(20_000));
+    let mut emitted = Vec::new();
+    visit_admitted_token_list(
+        &zalgo,
+        &german,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(35).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(emitted.is_empty());
+    let mut legacy = german.clone();
+    legacy.legacy_language = true;
+    assert!(collect_token_list(&zalgo, &legacy).contains(&"x".to_owned()));
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // When folded and stemmed tokens match (e.g., German "café" -> "cafe"),
+    // `visit_word_tokens` does not emit an extra duplicate stemmed event beyond
+    // `UnicodeFold`.
+    assert_eq!(collect_token_list("café", &german), ["cafe"]);
+    let unicode_fold = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    let collect_word_events = |lexicon: &SearchAnalyzerLexicon| {
+        let mut events = Vec::new();
+        visit_word_tokens("café", lexicon, Control::default(), |_, token, phrase| {
+            if !phrase {
+                events.push(token.to_owned());
+            }
+            Ok(())
+        })
+        .unwrap();
+        events
+    };
+    assert_eq!(
+        collect_word_events(&legacy),
+        collect_word_events(&unicode_fold)
+    );
+}
+
+#[test]
+fn german_stem_scratch_is_admitted_and_released_for_both_input_paths() {
+    use crate::analyzer_memory::Memory;
+    use crate::{HawDBError, SearchLanguage};
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+
+    let word = "rechnungen".repeat(128);
+    for raw in [false, true] {
+        for (factor, succeeds) in [(2, false), (4, false), (6, true)] {
+            let budget = std::num::NonZeroUsize::new(word.len() * factor).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let account = ledger.account(QueryMemoryClass::ExternalRead, "stemming", budget);
+            let control = Control {
+                memory: Some(Memory::Query(&account)),
+                ..Default::default()
+            };
+            // Exercise refusal both before scratch admission and while reserving the output.
+            let result = if raw {
+                Text::stem_from_raw(&word, SearchLanguage::German, word.len(), control)
+            } else {
+                Text::Borrowed(&word).stem_language(SearchLanguage::German, control)
+            };
+            if succeeds {
+                let term = result.unwrap().expect("German plural should stem");
+                // In this long word both -en and -ung are in the suffix regions.
+                assert_eq!(term.as_str(), word.strip_suffix("ungen").unwrap());
+                let snapshot = ledger.snapshot();
+                assert!(snapshot.peak_bytes >= word.len() * (size_of::<char>() + 1));
+                assert!(snapshot.used_bytes > 0 && snapshot.used_bytes < 2 * word.len());
+            } else {
+                assert!(
+                    matches!(result, Err(HawDBError::ResourceBudgetExceeded(ref error))
+                    if error.resource == hawdb_core::ResourceBudgetKind::MemoryBytes)
+                );
+            }
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+    }
+}
+
+#[test]
+fn shared_language_terms_preserve_ranges_frequency_and_chunk_boundaries() {
+    use crate::SearchLanguage::*;
+    for (language, input) in [
+        (English, "running"),
+        (German, "Rechnungen"),
+        (French, "factures"),
+        (Spanish, "facturas"),
+        (Italian, "fatture"),
+        (Portuguese, "informações"),
+        (Dutch, "rekeningen"),
+        (Swedish, "räkning"),
+    ] {
+        let analyzer = SearchAnalyzerLexicon::empty().with_analyzer_language(language);
+        let sql = hawdb_storage::relational::SearchIndexAnalyzer::from_language(language);
+        let text = format!("{input}_{input} \u{6570}\u{636e} \u{ff11}");
+        let terms = collect_token_list(&text, &analyzer);
+        let expected = &terms[0];
+        assert_eq!(terms, sql.index_tokens(&text));
+        assert_eq!(
+            terms,
+            [
+                expected.as_str(),
+                expected.as_str(),
+                "\u{6570}",
+                "\u{6570}\u{636e}",
+                "\u{636e}",
+                "1"
+            ],
+            "{language:?}"
+        );
+        if language == English {
+            assert_eq!(expected, "run");
+        }
+        let query = crate::tokenize(&text, &analyzer);
+        assert_eq!(query, sql.query_terms(&text).into_iter().collect());
+        assert_eq!(query.len(), 3);
+        for n in [128, 129, 256, 257] {
+            let boundary = format!("{} {input}", "x".repeat(n));
+            assert_eq!(
+                collect_token_list(&boundary, &analyzer),
+                sql.index_tokens(&boundary)
+            );
+        }
+        let mut reader_terms = Vec::new();
+        let mut reader = text.as_bytes();
+        reader::visit_reader(
+            &mut reader,
+            &analyzer,
+            Control::default(),
+            text.len() as u64,
+            text.len(),
+            |term, _| {
+                reader_terms.push(term.into_untracked()?);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reader_terms, terms);
+        let mut spans = Vec::new();
+        visit_word_tokens(&text, &analyzer, Control::default(), |raw, term, _| {
+            spans.push(raw);
+            if term == expected {
+                assert_eq!(raw, input);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            spans,
+            [
+                input,
+                input,
+                "\u{6570}",
+                "\u{6570}\u{636e}",
+                "\u{636e}",
+                "\u{ff11}"
+            ]
+        );
+    }
+}
+
+#[test]
+fn shared_language_terms_german_final_accent_preserves_recall() {
+    let analyzer =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    let sql = hawdb_storage::relational::SearchIndexAnalyzer::German;
+    for text in ["cafe", "caf\u{e9}", "cafe\u{301}"] {
+        assert_eq!(collect_token_list(text, &analyzer).len(), 1);
+        assert_eq!(sql.index_tokens(text), collect_token_list(text, &analyzer));
+        assert_eq!(sql.query_terms(text), ["caf", "cafe"]);
+        assert_eq!(
+            crate::tokenize(text, &analyzer),
+            sql.query_terms(text).into_iter().collect()
+        );
+    }
+}
+
+#[test]
+fn shared_language_cjk_alias_dedup_is_local_to_each_emission() {
+    let first = "\u{6570}";
+    let pair = "\u{6570}\u{636e}";
+    let analyzer = SearchAnalyzerLexicon::empty()
+        .with_analyzer_language(crate::SearchLanguage::English)
+        .with_alias_rule([first], [pair, pair, first]);
+    let expected = [first, pair, pair, "\u{636e}"];
+    let mut admitted = Vec::new();
+    visit_admitted_token_list(pair, &analyzer, Control::default(), |term, _| {
+        admitted.push(term.into_untracked()?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(admitted, expected);
+    let mut streamed = Vec::new();
+    reader::visit_reader(
+        &mut pair.as_bytes(),
+        &analyzer,
+        Control::default(),
+        pair.len() as u64,
+        pair.len(),
+        |term, _| {
+            streamed.push(term.into_untracked()?);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(streamed, expected);
+    assert_eq!(collect_token_list(pair, &analyzer), expected);
 }

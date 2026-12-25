@@ -1414,6 +1414,7 @@ impl SearchOutOfCoreGenerationWriter {
             storage_format: self.options.storage_format(),
             vector_quantization: self.options.vector_quantization,
             lexical_analyzer_mode: self.options.analyzer_lexicon.lexical_analyzer_mode(),
+            analyzer_language: self.options.analyzer_lexicon.analyzer_language(),
             min_reader_version_floor: self.options.min_reader_version_floor(),
         };
         let published = match presealed {

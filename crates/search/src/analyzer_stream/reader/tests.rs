@@ -415,6 +415,7 @@ fn streamed_chinese_analysis_retains_qualified_workspace_until_worker_exit() {
                 memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
                 task: Some(&task),
                 workspace: Some(workspace),
+                query: false,
                 checkpoint_throttle: None,
                 skip_term_bytes_above: None,
             },
@@ -496,6 +497,95 @@ fn streamed_skip_matches_folded_byte_limit_across_splits() {
             visit_reader(
                 &mut input,
                 &analyzer,
+                control,
+                text.len() as u64,
+                1024,
+                |term, occ| {
+                    actual.push((term.into_untracked()?, occ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                actual, expected,
+                "text={text:?} limit={limit} split={split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reader_language_stemming_matches_slice_across_nfd_splits() {
+    let german =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    for text in [
+        "Rechnungen verla\u{0308}ngern",
+        "verlaengern Straße Quelle",
+        "数\u{0345}据 Rechnungen",
+    ] {
+        let mut expected = Vec::new();
+        visit_admitted_token_list(text, &german, Control::default(), |term, occ| {
+            expected.push((term.into_untracked()?, occ));
+            Ok(())
+        })
+        .unwrap();
+        for split in 1..=text.len() {
+            let mut input = ShortReads {
+                remaining: text.as_bytes(),
+                first: split,
+                width: 1,
+            };
+            let mut actual = Vec::new();
+            visit_reader(
+                &mut input,
+                &german,
+                Control::default(),
+                text.len() as u64,
+                1024,
+                |term, occ| {
+                    actual.push((term.into_untracked()?, occ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "text={text:?} split={split}");
+        }
+    }
+}
+
+#[test]
+fn reader_language_skip_parity_across_splits() {
+    let german =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    let french =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::French);
+    let german_ae = "ae".repeat(35);
+    let french_nfd = format!("{}{}ité", "ab".repeat(10), "e\u{0301}".repeat(25));
+    for (analyzer, limit, text) in [
+        (&german, 35u64, german_ae.as_str()),
+        (&french, 46u64, french_nfd.as_str()),
+    ] {
+        let control = Control {
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        visit_admitted_token_list(text, analyzer, control, |term, occ| {
+            expected.push((term.into_untracked()?, occ));
+            Ok(())
+        })
+        .unwrap();
+        assert!(!expected.is_empty(), "text={text:?} limit={limit}");
+        for split in [1, 2, 3, text.len() / 2, text.len()] {
+            let mut input = ShortReads {
+                remaining: text.as_bytes(),
+                first: split,
+                width: 3,
+            };
+            let mut actual = Vec::new();
+            visit_reader(
+                &mut input,
+                analyzer,
                 control,
                 text.len() as u64,
                 1024,

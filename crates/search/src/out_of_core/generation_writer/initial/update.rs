@@ -84,10 +84,15 @@ pub(super) fn prepare(
     if active.generation != expected {
         return Err(generation_changed(expected, active.generation));
     }
-    if active.lexical_analyzer_mode != prepared.manifest.lexical_analyzer_mode {
+    if active.lexical_analyzer_mode != prepared.manifest.lexical_analyzer_mode
+        || active.analyzer_language != prepared.manifest.analyzer_language
+    {
         return Err(HawDBError::Semantic(format!(
-            "search generation update lexical analyzer mode {:?} disagrees with active generation {:?}",
-            prepared.manifest.lexical_analyzer_mode, active.lexical_analyzer_mode
+            "search generation update lexical analyzer ({:?}, {:?}) disagrees with active generation ({:?}, {:?})",
+            prepared.manifest.lexical_analyzer_mode,
+            prepared.manifest.analyzer_language,
+            active.lexical_analyzer_mode,
+            active.analyzer_language
         )));
     }
     let manifest = &mut prepared.manifest;

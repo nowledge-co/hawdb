@@ -554,3 +554,121 @@ fn governed_manifest_decode_cancels_while_splitting_a_malformed_envelope() {
         "an existing governed decoder must observe scan cancellation: {result:?}"
     );
 }
+
+#[test]
+fn typed_language_and_combined_selectors_enforce_distinct_reader_versions() {
+    use crate::{SearchAnalyzerLexicon, SearchLanguage, SearchLexicalAnalyzerMode};
+
+    let build_case = |name: &str, typed: bool, language: Option<SearchLanguage>| -> Vec<u8> {
+        let root = Dir::new(name);
+        let path = root.search();
+        let mut options = SearchOutOfCoreGenerationBuildOptions {
+            source_graph_commit_epoch: Some(4),
+            ..Default::default()
+        };
+        if let Some(lang) = language {
+            options.analyzer_lexicon =
+                SearchAnalyzerLexicon::default().with_analyzer_language(lang);
+        }
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&path, options)
+            .unwrap()
+            .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible)
+            .with_typed_metadata_synopsis(typed);
+        let mut doc = row("a", "Rechnungen verlängern");
+        doc.metadata.insert("valid_from".into(), "100".into());
+        doc.metadata.insert("valid_to".into(), "200".into());
+        writer.push(doc.into_document()).unwrap();
+        writer.finish().unwrap();
+        selector(&path)
+    };
+
+    // 1. Typed-only selector pins v10: v10 and v12 accept; v1..=v9 refuse.
+    let typed_only = build_case("typed-only-v10", true, None);
+    let typed_manifest = read_as(&typed_only, TYPED_METADATA_SYNOPSIS_VERSION).unwrap();
+    assert_eq!(
+        typed_manifest.min_reader_version,
+        TYPED_METADATA_SYNOPSIS_VERSION
+    );
+    assert_eq!(typed_manifest.format_version, READER_VERSION);
+    assert_eq!(typed_manifest.analyzer_language, None);
+    assert_eq!(
+        typed_manifest.lexical_analyzer_mode,
+        SearchLexicalAnalyzerMode::Legacy
+    );
+    assert!(typed_manifest.segments.iter().all(|s| {
+        s.descriptor_version == Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+    }));
+    assert_eq!(
+        read_as(&typed_only, READER_VERSION).unwrap(),
+        typed_manifest
+    );
+    for supported in BASE_VERSION..TYPED_METADATA_SYNOPSIS_VERSION {
+        assert_refused(
+            read_as(&typed_only, supported).unwrap_err(),
+            TYPED_METADATA_SYNOPSIS_VERSION,
+            supported,
+        );
+    }
+
+    // 2. Language-only selector pins v12: v12 accepts; v1..=v11 (including
+    //    typed-only v10 readers) refuse with UnsupportedVersion.
+    let language_only = build_case("language-only-v12", false, Some(SearchLanguage::German));
+    let lang_manifest = read_as(&language_only, READER_VERSION).unwrap();
+    assert_eq!(lang_manifest.min_reader_version, LANGUAGE_ANALYZER_VERSION);
+    assert_eq!(lang_manifest.format_version, READER_VERSION);
+    assert_eq!(
+        lang_manifest.analyzer_language,
+        Some(SearchLanguage::German)
+    );
+    assert_eq!(
+        lang_manifest.lexical_analyzer_mode,
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert!(lang_manifest.segments.iter().all(|s| {
+        s.descriptor_version != Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+    }));
+    for supported in BASE_VERSION..LANGUAGE_ANALYZER_VERSION {
+        assert_refused(
+            read_as(&language_only, supported).unwrap_err(),
+            LANGUAGE_ANALYZER_VERSION,
+            supported,
+        );
+    }
+
+    // 3. Combined typed + language selector pins v12 while preserving V5
+    //    descriptors: v12 accepts; v1..=v11 refuse.
+    let combined = build_case("combined-v12", true, Some(SearchLanguage::German));
+    let combined_manifest = read_as(&combined, READER_VERSION).unwrap();
+    assert_eq!(
+        combined_manifest.min_reader_version,
+        LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(combined_manifest.format_version, READER_VERSION);
+    assert_eq!(
+        combined_manifest.analyzer_language,
+        Some(SearchLanguage::German)
+    );
+    assert!(combined_manifest.segments.iter().all(|s| {
+        s.descriptor_version == Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+    }));
+    for supported in BASE_VERSION..LANGUAGE_ANALYZER_VERSION {
+        assert_refused(
+            read_as(&combined, supported).unwrap_err(),
+            LANGUAGE_ANALYZER_VERSION,
+            supported,
+        );
+    }
+
+    // 4. A broken/forged selector that pairs `analyzer_language` with a
+    //    v10 `min_reader_version` fails strict decode as `Storage`.
+    let forged_v10_lang = future_selector(&language_only, |body| {
+        body.insert(
+            "min_reader_version".into(),
+            TYPED_METADATA_SYNOPSIS_VERSION.into(),
+        );
+    });
+    assert!(matches!(
+        read_as(&forged_v10_lang, READER_VERSION),
+        Err(HawDBError::Storage(_))
+    ));
+}

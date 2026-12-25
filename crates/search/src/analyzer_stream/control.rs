@@ -29,6 +29,8 @@ const CHECKPOINT_STRIDE: usize = 1024;
 pub(crate) struct Control<'a> {
     pub(crate) memory: Option<Memory<'a>>,
     pub(crate) task: Option<&'a RuntimeTaskContext>,
+    /// Query-only alternatives and selective CJK bigrams. Never set for postings or spans.
+    pub(crate) query: bool,
     pub(crate) workspace: Option<&'a crate::analyzer_workspace::Workspace>,
     pub(crate) checkpoint_throttle: Option<&'a CheckpointThrottle>,
     /// When `Some(limit)`, analyzed tokens longer than `limit` UTF-8 bytes are

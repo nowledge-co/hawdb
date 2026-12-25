@@ -10,6 +10,14 @@
 
 use unicode_normalization::char::decompose_canonical;
 
+mod scanner;
+pub use scanner::{TokenScanner, MAX_TOKEN_BYTES};
+mod stemmer;
+pub use stemmer::{
+    stem_lowercased_word, stem_lowercased_word_into, stem_raw_word, SearchLanguage,
+    MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE, MAX_STEM_SHRINK_BYTES,
+};
+
 /// Tight upper bound on UTF-8 bytes emitted by [`fold_lowercased_char_into`]
 /// per UTF-8 input byte, verified exhaustively across `0..=0x10FFFF`.
 pub const MAX_FOLD_LOWERCASED_BYTES_PER_INPUT_BYTE: usize = 1;

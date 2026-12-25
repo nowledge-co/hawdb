@@ -71,9 +71,12 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/search/src/cjk_tokenizer.rs` | `pub(super) const ANALYZER_FORMAT_VERSION: &[u8] = b"hawdb-search-analyzer-v3-no-jieba-search-han-ngrams";` |
 | `crates/search/src/cjk_tokenizer.rs` | `pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] = b"hawdb-search-analyzer-v4-jieba-0.11.0-search-han-ngrams-unicode-fold";` |
 | `crates/search/src/cjk_tokenizer.rs` | `pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] = b"hawdb-search-analyzer-v4-no-jieba-search-han-ngrams-unicode-fold";` |
+| `crates/search/src/cjk_tokenizer.rs` | `pub(super) const LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX: &[u8] = b"hawdb-search-analyzer-v5-jieba-0.11.0-search-han-ngrams-unicode-fold-lang:";` |
+| `crates/search/src/cjk_tokenizer.rs` | `pub(super) const LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX: &[u8] = b"hawdb-search-analyzer-v5-no-jieba-search-han-ngrams-unicode-fold-lang:";` |
 | `crates/search/src/consumer/generation_metadata.rs` | `const MAGIC_PREFIX: &[u8; 6] = b"HAWCGM";` |
 | `crates/search/src/consumer/generation_metadata.rs` | `const MAGIC: &[u8; 8] = b"HAWCGM02";` |
 | `crates/search/src/consumer/generation_metadata.rs` | `const FORMAT_VERSION: u16 = 2;` |
+| `crates/search/src/lexical_projection.rs` | `const SINGLE_STEM_FORMAT_VERSION_PREFIX: &[u8] = b"hawdb-search-analyzer-v6-single-stem-sql-ngram-lang:";` |
 | `crates/search/src/lexical_readiness.rs` | `pub const SEARCH_LEXICAL_QUALIFICATION_PROTOCOL_VERSION: u64 = 2;` |
 | `crates/search/src/out_of_core/content_blocks/frames.rs` | `const FRAME_MAGIC: u32 = 0xfd2f_b528;` |
 | `crates/search/src/out_of_core/content_blocks.rs` | `pub(super) const MAGIC: &[u8; 8] = b"HDCBLK01";` |
@@ -89,7 +92,9 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const QUANTIZED_RABITQ_4BIT_ONLY_VERSION: u16 = 8;` |
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const UNICODE_FOLD_ANALYZER_VERSION: u16 = 9;` |
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const TYPED_METADATA_SYNOPSIS_VERSION: u16 = 10;` |
-| `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const READER_VERSION: u16 = TYPED_METADATA_SYNOPSIS_VERSION;` |
+| `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const LEGACY_LANGUAGE_ANALYZER_VERSION: u16 = 11;` |
+| `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 12;` |
+| `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const READER_VERSION: u16 = LANGUAGE_ANALYZER_VERSION;` |
 | `crates/search/src/out_of_core/metadata_blocks.rs` | `pub(super) const MAGIC: &[u8; 8] = b"HDMBLK01";` |
 | `crates/search/src/out_of_core/metadata_blocks.rs` | `pub(super) const LAYOUT_VERSION: u16 = 1;` |
 | `crates/search/src/out_of_core/mutation_run.rs` | `pub(super) const MUTATION_RUN_FORMAT: &str = "HAWDB_SEARCH_MUTATION_RUN_V1";` |

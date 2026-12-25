@@ -333,6 +333,23 @@ impl Options {
                 .max(floor_version);
             self.min_reader_version_floor = Some(floor);
         }
+        if reader.manifest.segments.iter().any(|segment| {
+            segment.descriptor_version
+                == Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+        }) {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(crate::out_of_core::manifest_version::TYPED_METADATA_SYNOPSIS_VERSION);
+            self.min_reader_version_floor = Some(floor);
+        }
+        if reader.analyzer_language().is_some() {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(crate::out_of_core::manifest_version::LANGUAGE_ANALYZER_VERSION);
+            self.min_reader_version_floor = Some(floor);
+        }
         Ok(())
     }
 

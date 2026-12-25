@@ -174,6 +174,73 @@ impl<'a> Text<'a> {
         }
     }
 
+    fn build_stem(
+        control: Control<'_>,
+        language: crate::SearchLanguage,
+        input_bytes: usize,
+        build: impl FnOnce() -> String,
+    ) -> Result<Term> {
+        // The output is preallocated once. Keep the transient char buffer
+        // on the input account only until the stemmer returns.
+        let output_capacity = checked_mul(
+            input_bytes,
+            hawdb_core::text_analysis::MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE,
+        )?;
+        let _scratch = control
+            .memory
+            .map(|memory| {
+                let bytes = if language == crate::SearchLanguage::German {
+                    // German expands and compacts in place, one char slot per byte.
+                    checked_mul(input_bytes, size_of::<char>())?
+                } else {
+                    growing_bytes(input_bytes, size_of::<char>()).ok_or_else(|| {
+                        HawDBError::Execution("search stem scratch overflow".into())
+                    })?
+                };
+                memory.input().reserve(bytes)
+            })
+            .transpose()?;
+        control.build(output_capacity, build)
+    }
+
+    pub(super) fn stem_language(
+        &self,
+        language: crate::SearchLanguage,
+        control: Control<'_>,
+    ) -> Result<Option<Self>> {
+        let text = self.as_str();
+        if text.is_empty() || text.contains('_') || text.chars().any(|ch| ch.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let stemmed = Self::build_stem(control, language, text.len(), || {
+            hawdb_core::text_analysis::stem_lowercased_word(language, text)
+        })?;
+        if stemmed.as_str().is_empty() || stemmed.as_str() == text {
+            Ok(None)
+        } else {
+            Ok(Some(Self::Owned(stemmed)))
+        }
+    }
+
+    pub(super) fn stem_from_raw(
+        raw: &str,
+        language: crate::SearchLanguage,
+        exact_folded_bytes: usize,
+        control: Control<'_>,
+    ) -> Result<Option<Self>> {
+        if raw.is_empty() || raw.contains('_') || raw.chars().any(|ch| ch.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let stemmed = Self::build_stem(control, language, exact_folded_bytes, || {
+            hawdb_core::text_analysis::stem_raw_word(language, raw, exact_folded_bytes)
+        })?;
+        if stemmed.as_str().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Self::Owned(stemmed)))
+        }
+    }
+
     pub(super) fn fold_from_raw(
         raw: &str,
         exact_folded_bytes: usize,

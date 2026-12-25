@@ -1802,3 +1802,118 @@ fn search_index_unicode_fold_include_deferred_backfill_and_reopen() {
 
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+#[test]
+fn search_index_german_include_deferred_backfill_and_reopen() {
+    use crate::SearchIndexBackfillOptions;
+
+    let path = unique_test_dir("german-include-deferred-backfill");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, status TEXT, body TEXT)",
+        )
+        .unwrap();
+        let values = (1..=16)
+            .map(|id| {
+                let tenant = if id % 2 == 0 { "t1" } else { "t2" };
+                let status = if id % 4 == 0 { "NULL" } else { "'active'" };
+                let body = match id % 3 {
+                    0 => format!("Rechnungen verla\u{0308}ngern Berliner Straße doc{id}"),
+                    1 => format!("Rechnung verlaengern Hauptstrasse doc{id}"),
+                    _ => format!("Rechnungen verlängern Quelle Datenbank doc{id}"),
+                };
+                format!("({id}, '{tenant}', {status}, '{body}')")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.query_sql(&format!(
+            "INSERT INTO docs (id, tenant, status, body) VALUES {values}"
+        ))
+        .unwrap();
+        db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body) WITH (analyzer = 'german')")
+            .unwrap();
+        db.create_search_index_deferred(
+            "CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant, status) WITH (analyzer = 'german')",
+        )
+        .unwrap();
+        assert!(db.search_index_backfill_pending("docs_filtered").unwrap());
+        let step1 = db
+            .backfill_search_index_chunk(
+                "docs_filtered",
+                SearchIndexBackfillOptions {
+                    chunk_rows: 5,
+                    chunk_work_units: 1000,
+                },
+            )
+            .unwrap();
+        assert!(!step1.completed);
+        db.query_sql(
+            "INSERT INTO docs (id, tenant, status, body) VALUES (17, 't1', 'active', 'Rechnungen verla\u{0308}ngern')",
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+    {
+        let mut db = Database::open(&path).unwrap();
+        assert!(db.search_index_backfill_pending("docs_filtered").unwrap());
+        loop {
+            let step = db
+                .backfill_search_index_chunk(
+                    "docs_filtered",
+                    SearchIndexBackfillOptions {
+                        chunk_rows: 6,
+                        chunk_work_units: 1000,
+                    },
+                )
+                .unwrap();
+            if step.completed {
+                break;
+            }
+        }
+        db.checkpoint().unwrap();
+    }
+    {
+        let mut db = Database::open(&path).unwrap();
+        let defs = db
+            .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'docs_filtered'")
+            .unwrap();
+        assert_eq!(
+            defs.rows[0]["indexdef"],
+            Value::String(
+                "CREATE SEARCH INDEX \"docs_filtered\" ON public.\"docs\" (\"body\") INCLUDE (\"tenant\", \"status\") WITH (analyzer = 'german')"
+                    .into()
+            )
+        );
+        for query in ["Rechnung", "verlangern", "strasse"] {
+            let where_clause = "tenant = 't1' AND status = 'active'";
+            let plain_sql = format!(
+                "SELECT id, score FROM text_search('docs_plain', '{query}', top_k => 50) WHERE {where_clause}"
+            );
+            let filtered_sql = format!(
+                "SELECT id, score FROM text_search('docs_filtered', '{query}', top_k => 50) WHERE {where_clause}"
+            );
+            let pairs = |db: &mut Database, sql: &str| -> Vec<(i64, f64)> {
+                db.query_sql(sql)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect()
+            };
+            let plain = pairs(&mut db, &plain_sql);
+            let filtered = pairs(&mut db, &filtered_sql);
+            assert!(!filtered.is_empty(), "query={query}");
+            assert_bit_exact(&filtered, &plain, query);
+            let ev = scan_evidence(&mut db, &filtered_sql, &[]);
+            assert_eq!(number(&ev, "pushed_filters"), 2, "{query}: {ev:?}");
+        }
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+}

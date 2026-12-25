@@ -502,6 +502,86 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         folded_decoded.rows("events_fold").collect::<Vec<_>>(),
         folded_state.rows("events_fold").collect::<Vec<_>>()
     );
+    // Tags 3..=10 (Snowball language analyzers) round-trip through WAL and checkpoint.
+    for analyzer in [
+        SearchIndexAnalyzer::English,
+        SearchIndexAnalyzer::German,
+        SearchIndexAnalyzer::French,
+        SearchIndexAnalyzer::Spanish,
+        SearchIndexAnalyzer::Italian,
+        SearchIndexAnalyzer::Portuguese,
+        SearchIndexAnalyzer::Dutch,
+        SearchIndexAnalyzer::Swedish,
+    ] {
+        let name = format!("events_{}", analyzer.name());
+        let lang_index = MaterializedViewDefinition {
+            source: "events".into(),
+            columns: vec![],
+            group_by: vec![],
+            filter: None,
+            search: Some(SearchIndexSpec {
+                column: "search_body_column".into(),
+                analyzer,
+                filter_columns: vec![],
+                backfill_pending: false,
+            }),
+        }
+        .table_schema(name.clone(), &base_for_fold())
+        .unwrap();
+        let tx = RelationalTransaction {
+            writes: vec![
+                RelationalWrite::CreateTable(base_for_fold()),
+                RelationalWrite::CreateTable(lang_index.clone()),
+                RelationalWrite::Insert {
+                    table: "events".into(),
+                    rows: vec![RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::Text("Rechnungen verla\u{0308}ngern invoices".into()),
+                    ])],
+                    mode: RelationalInsertMode::Error,
+                },
+            ],
+        };
+        let state = RelationalState::default()
+            .stage_transaction(tx.clone(), Default::default(), Default::default())
+            .unwrap();
+        let wal = encode_relational_wal_batch(1, &tx).unwrap();
+        assert_eq!(
+            decode_relational_wal_batch(&wal, RelationalDecodeLimits::wal())
+                .unwrap()
+                .transaction,
+            tx
+        );
+        let ckpt = encode_relational_checkpoint(1, &state).unwrap();
+        let decoded = decode_relational_checkpoint(&ckpt, RelationalDecodeLimits::checkpoint())
+            .unwrap()
+            .state;
+        assert_eq!(decoded.table_schema(&name), Some(&lang_index));
+        assert_eq!(
+            decoded.rows(&name).collect::<Vec<_>>(),
+            state.rows(&name).collect::<Vec<_>>()
+        );
+    }
+    // Tag 11 is unknown and must fail closed with UnsupportedFeature.
+    let mut bad_tag_wal = folded_wal;
+    let tag_pos = bad_tag_wal
+        .windows(b"search_body_column".len())
+        .rposition(|w| w == b"search_body_column")
+        .unwrap()
+        + b"search_body_column".len();
+    assert_eq!(bad_tag_wal[tag_pos], 2);
+    bad_tag_wal[tag_pos] = 11;
+    let digest = integrity_digest(&bad_tag_wal[HEADER_BYTES..]);
+    bad_tag_wal[28..32].copy_from_slice(&digest.crc32c.get().to_le_bytes());
+    bad_tag_wal[32..64].copy_from_slice(digest.sha256.as_bytes());
+    assert_unsupported(
+        decode_relational_wal_batch(&bad_tag_wal, RelationalDecodeLimits::wal()).unwrap_err(),
+        &StorageFormatError::UnsupportedFeature {
+            format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
+            feature: "search index analyzer",
+            tag: 11,
+        },
+    );
 }
 
 fn base_for_fold() -> RelationalTableSchema {
