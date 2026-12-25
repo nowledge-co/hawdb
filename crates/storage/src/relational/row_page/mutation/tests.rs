@@ -725,4 +725,113 @@ fn mutation_planner_groups_sorted_changes_across_leaves_and_tail_overflow() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn apply_changes_two_pointer_merge_handles_upserts_deletes_noop_and_corruption() {
+    let planned = |id: i64, val: Option<&str>| {
+        let primary_key = key(id);
+        let encoded = encode_ordered_relational_key(&primary_key).unwrap();
+        (
+            encoded,
+            PlannedChange {
+                primary_key,
+                row: val.map(|text| entry(id, text).row),
+                charged_bytes: 0,
+            },
+        )
+    };
+
+    // Identical update and missing delete report changed = false.
+    let (merged, changed) = apply_changes(
+        vec![entry(10, "a"), entry(20, "b")],
+        vec![planned(5, None), planned(10, Some("a")), planned(25, None)],
+    )
+    .unwrap();
+    assert!(!changed);
+    assert_eq!(merged, vec![entry(10, "a"), entry(20, "b")]);
+
+    // Insert before, between, after; update existing; delete existing and missing.
+    let (merged, changed) = apply_changes(
+        vec![entry(10, "a"), entry(20, "b"), entry(30, "c")],
+        vec![
+            planned(5, Some("head")),
+            planned(10, Some("a2")),
+            planned(15, Some("mid")),
+            planned(20, None),
+            planned(25, None),
+            planned(35, Some("tail")),
+        ],
+    )
+    .unwrap();
+    assert!(changed);
+    assert_eq!(
+        merged,
+        vec![
+            entry(5, "head"),
+            entry(10, "a2"),
+            entry(15, "mid"),
+            entry(30, "c"),
+            entry(35, "tail"),
+        ]
+    );
+
+    // Bootstrap (empty base page) ignores deletes and emits sorted inserts.
+    let (merged, changed) = apply_changes(
+        Vec::new(),
+        vec![
+            planned(1, None),
+            planned(2, Some("x")),
+            planned(4, Some("y")),
+        ],
+    )
+    .unwrap();
+    assert!(changed);
+    assert_eq!(merged, vec![entry(2, "x"), entry(4, "y")]);
+
+    // Duplicate base row keys are rejected even after changes are exhausted.
+    let dup = apply_changes(
+        vec![entry(1, "a"), entry(10, "b"), entry(10, "c")],
+        vec![planned(1, Some("a2"))],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        dup,
+        RelationalRowPageMutationError::Corrupt(message)
+            if message.contains("duplicate primary keys")
+    ));
+
+    // Unsorted base row keys are rejected even after changes are exhausted.
+    let unsorted = apply_changes(
+        vec![entry(1, "a"), entry(20, "b"), entry(10, "c")],
+        vec![planned(1, Some("a2"))],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        unsorted,
+        RelationalRowPageMutationError::Corrupt(message)
+            if message.contains("not sorted")
+    ));
+}
+
+#[test]
+fn collect_changes_entry_enforces_entry_limit_without_mutating_existing() {
+    let config = two_row_config();
+    let limits = RelationalRowChangeCaptureLimits {
+        max_entries: NonZeroUsize::new(1).unwrap(),
+        max_bytes: NonZeroUsize::new(8 * 1024).unwrap(),
+    };
+    let err = collect_changes_with_limits(
+        "documents",
+        vec![change(1, Some("one")), change(2, Some("two"))],
+        config,
+        limits,
+        &mut Default::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RelationalRowPageMutationError::Admission(message)
+            if message.contains("exceeds change limit 1")
+    ));
+}
+
 const ROW_PAGE_TEST_HEADER_BYTES: usize = 140;

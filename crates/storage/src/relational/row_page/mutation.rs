@@ -21,8 +21,8 @@ use super::{
     RelationalRowPageRootDescriptor, RelationalRowPageRootReader, RelationalRowPageTableDelta,
 };
 use crate::relational::{
-    ordered_key::encode_ordered_relational_key, RelationalKey, RelationalRow, RelationalRowChange,
-    RelationalRowChangeCaptureLimits,
+    ordered_key::{encode_ordered_relational_key, encode_ordered_relational_key_into},
+    RelationalKey, RelationalRow, RelationalRowChange, RelationalRowChangeCaptureLimits,
 };
 use hawdb_integrity::Sha256Digest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -241,7 +241,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
         )?;
         let distinct_changes = changes.len();
         let mut groups: Vec<MutationGroup> = Vec::new();
-        let mut bootstrap_changes = BTreeMap::new();
+        let mut bootstrap_changes: Vec<(Vec<u8>, PlannedChange)> = Vec::new();
 
         if base_table.is_some_and(|root| root.page_count > 0) {
             let base = self.base.expect("base table implies a base reader");
@@ -252,7 +252,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
                 if let Some((_, group)) = current_group.as_mut()
                     && group.descriptor.upper_bound.as_slice() >= encoded_key.as_slice()
                 {
-                    group.changes.insert(encoded_key, change);
+                    group.changes.push((encoded_key, change));
                     continue;
                 }
                 let (found, _) = base.find_table_page_descriptor_from_ordinal(
@@ -269,7 +269,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
                 if let Some((last_ordinal, group)) = current_group.as_mut()
                     && *last_ordinal == ordinal
                 {
-                    group.changes.insert(encoded_key, change);
+                    group.changes.push((encoded_key, change));
                     continue;
                 }
                 if let Some((_, previous)) = current_group.take() {
@@ -280,7 +280,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
                     ordinal,
                     MutationGroup {
                         descriptor,
-                        changes: BTreeMap::from([(encoded_key, change)]),
+                        changes: vec![(encoded_key, change)],
                     },
                 ));
             }
@@ -288,7 +288,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
                 groups.push(group);
             }
         } else {
-            bootstrap_changes = changes;
+            bootstrap_changes = changes.into_iter().collect();
         }
 
         let mut dirty_pages = Vec::new();
@@ -516,7 +516,7 @@ const PLANNED_ENTRY_BYTES: usize = std::mem::size_of::<Vec<u8>>()
 
 struct MutationGroup {
     descriptor: std::sync::Arc<RelationalRowPageRootDescriptor>,
-    changes: BTreeMap<Vec<u8>, PlannedChange>,
+    changes: Vec<(Vec<u8>, PlannedChange)>,
 }
 
 fn collect_changes_with_limits(
@@ -527,6 +527,7 @@ fn collect_changes_with_limits(
     memory: &mut crate::background::CheckpointMemoryCharge,
 ) -> Result<BTreeMap<Vec<u8>, PlannedChange>, RelationalRowPageMutationError> {
     let mut collected: BTreeMap<Vec<u8>, PlannedChange> = BTreeMap::new();
+    let mut collected_len = 0usize;
     let mut charged_bytes = 0usize;
     // Resident bytes of the collected map: an encoded key and a planned
     // change per entry, plus a conservative tree-node share.
@@ -550,96 +551,186 @@ fn collect_changes_with_limits(
                 config.page_limits.max_key_bytes
             )));
         }
-        if !collected.contains_key(&encoded_key) && collected.len() >= limits.max_entries.get() {
-            return Err(RelationalRowPageMutationError::Admission(format!(
-                "row-page mutation exceeds change limit {}",
-                limits.max_entries
-            )));
-        }
-        let change_bytes = crate::relational::estimated_row_change_encoding_bytes(&change)
-            .ok_or_else(|| {
-                RelationalRowPageMutationError::Admission(
-                    "row-page mutation change-byte accounting overflow".to_string(),
-                )
-            })?;
-        let replaced_bytes = collected
-            .get(&encoded_key)
-            .map_or(0, |existing| existing.charged_bytes);
-        let next_bytes = charged_bytes
-            .checked_sub(replaced_bytes)
-            .and_then(|bytes| bytes.checked_add(change_bytes))
-            .ok_or_else(|| {
-                RelationalRowPageMutationError::Admission(
-                    "row-page mutation change-byte accounting overflow".to_string(),
-                )
-            })?;
-        if next_bytes > limits.max_bytes.get() {
-            return Err(RelationalRowPageMutationError::Admission(format!(
-                "row-page mutation changes use {next_bytes} bytes, exceeding limit {}",
-                limits.max_bytes
-            )));
-        }
-        if !collected.contains_key(&encoded_key) {
-            resident_bytes = encoded_key
-                .len()
-                .checked_add(PLANNED_ENTRY_BYTES)
-                .and_then(|entry| resident_bytes.checked_add(entry))
-                .ok_or_else(|| {
+        match collected.entry(encoded_key) {
+            std::collections::btree_map::Entry::Occupied(mut existing) => {
+                let change_bytes = crate::relational::estimated_row_change_encoding_bytes(&change)
+                    .ok_or_else(|| {
+                        RelationalRowPageMutationError::Admission(
+                            "row-page mutation change-byte accounting overflow".to_string(),
+                        )
+                    })?;
+                let replaced_bytes = existing.get().charged_bytes;
+                let next_bytes = charged_bytes
+                    .checked_sub(replaced_bytes)
+                    .and_then(|bytes| bytes.checked_add(change_bytes))
+                    .ok_or_else(|| {
+                        RelationalRowPageMutationError::Admission(
+                            "row-page mutation change-byte accounting overflow".to_string(),
+                        )
+                    })?;
+                if next_bytes > limits.max_bytes.get() {
+                    return Err(RelationalRowPageMutationError::Admission(format!(
+                        "row-page mutation changes use {next_bytes} bytes, exceeding limit {}",
+                        limits.max_bytes
+                    )));
+                }
+                existing.insert(PlannedChange {
+                    primary_key: change.primary_key,
+                    row: change.row,
+                    charged_bytes: change_bytes,
+                });
+                charged_bytes = next_bytes;
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                if collected_len >= limits.max_entries.get() {
+                    return Err(RelationalRowPageMutationError::Admission(format!(
+                        "row-page mutation exceeds change limit {}",
+                        limits.max_entries
+                    )));
+                }
+                let change_bytes = crate::relational::estimated_row_change_encoding_bytes(&change)
+                    .ok_or_else(|| {
+                        RelationalRowPageMutationError::Admission(
+                            "row-page mutation change-byte accounting overflow".to_string(),
+                        )
+                    })?;
+                let next_bytes = charged_bytes.checked_add(change_bytes).ok_or_else(|| {
                     RelationalRowPageMutationError::Admission(
-                        "row-page mutation resident-byte accounting overflow".to_string(),
+                        "row-page mutation change-byte accounting overflow".to_string(),
                     )
                 })?;
-            memory
-                .charge_to(resident_bytes)
-                .map_err(RelationalRowPageMutationError::Memory)?;
+                if next_bytes > limits.max_bytes.get() {
+                    return Err(RelationalRowPageMutationError::Admission(format!(
+                        "row-page mutation changes use {next_bytes} bytes, exceeding limit {}",
+                        limits.max_bytes
+                    )));
+                }
+                resident_bytes = slot
+                    .key()
+                    .len()
+                    .checked_add(PLANNED_ENTRY_BYTES)
+                    .and_then(|entry| resident_bytes.checked_add(entry))
+                    .ok_or_else(|| {
+                        RelationalRowPageMutationError::Admission(
+                            "row-page mutation resident-byte accounting overflow".to_string(),
+                        )
+                    })?;
+                memory
+                    .charge_to(resident_bytes)
+                    .map_err(RelationalRowPageMutationError::Memory)?;
+                slot.insert(PlannedChange {
+                    primary_key: change.primary_key,
+                    row: change.row,
+                    charged_bytes: change_bytes,
+                });
+                collected_len += 1;
+                charged_bytes = next_bytes;
+            }
         }
-        collected.insert(
-            encoded_key,
-            PlannedChange {
-                primary_key: change.primary_key,
-                row: change.row,
-                charged_bytes: change_bytes,
-            },
-        );
-        charged_bytes = next_bytes;
     }
     Ok(collected)
 }
 
 fn apply_changes(
     rows: Vec<RelationalRowPageEntry>,
-    changes: BTreeMap<Vec<u8>, PlannedChange>,
+    changes: Vec<(Vec<u8>, PlannedChange)>,
 ) -> Result<(Vec<RelationalRowPageEntry>, bool), RelationalRowPageMutationError> {
-    let mut merged = BTreeMap::new();
-    for entry in rows {
-        let encoded_key = encode_ordered_relational_key(&entry.primary_key).map_err(|error| {
+    if rows.is_empty() {
+        let mut merged = Vec::with_capacity(changes.len());
+        let mut changed = false;
+        for (_, change) in changes {
+            if let Some(row) = change.row {
+                merged.push(RelationalRowPageEntry {
+                    primary_key: change.primary_key,
+                    row,
+                });
+                changed = true;
+            }
+        }
+        return Ok((merged, changed));
+    }
+
+    let mut merged = Vec::with_capacity(rows.len().saturating_add(changes.len()));
+    let mut change_iter = changes.into_iter().peekable();
+    let mut prev_row_key = Vec::new();
+    let mut row_key = Vec::new();
+    let mut has_prev = false;
+    let mut changed = false;
+
+    for row in rows {
+        encode_ordered_relational_key_into(&row.primary_key, &mut row_key).map_err(|error| {
             RelationalRowPageMutationError::Corrupt(format!(
                 "published row-page primary key cannot be encoded: {error}"
             ))
         })?;
-        if merged.insert(encoded_key, entry).is_some() {
-            return Err(RelationalRowPageMutationError::Corrupt(
-                "published row page contains duplicate primary keys".to_string(),
-            ));
-        }
-    }
-    let mut changed = false;
-    for (encoded_key, change) in changes {
-        match change.row {
-            Some(row) => {
-                let entry = RelationalRowPageEntry {
-                    primary_key: change.primary_key,
-                    row,
-                };
-                changed |= merged.get(&encoded_key) != Some(&entry);
-                merged.insert(encoded_key, entry);
-            }
-            None => {
-                changed |= merged.remove(&encoded_key).is_some();
+        if has_prev {
+            match prev_row_key.as_slice().cmp(row_key.as_slice()) {
+                std::cmp::Ordering::Equal => {
+                    return Err(RelationalRowPageMutationError::Corrupt(
+                        "published row page contains duplicate primary keys".to_string(),
+                    ));
+                }
+                std::cmp::Ordering::Greater => {
+                    return Err(RelationalRowPageMutationError::Corrupt(
+                        "published row page primary keys are not sorted".to_string(),
+                    ));
+                }
+                std::cmp::Ordering::Less => {}
             }
         }
+        std::mem::swap(&mut prev_row_key, &mut row_key);
+        has_prev = true;
+
+        let mut emit_row = true;
+        while let Some((change_key, _)) = change_iter.peek() {
+            match change_key.as_slice().cmp(prev_row_key.as_slice()) {
+                std::cmp::Ordering::Less => {
+                    let (_, change) = change_iter.next().expect("peeked change");
+                    if let Some(new_row) = change.row {
+                        changed = true;
+                        merged.push(RelationalRowPageEntry {
+                            primary_key: change.primary_key,
+                            row: new_row,
+                        });
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    let (_, change) = change_iter.next().expect("peeked change");
+                    match change.row {
+                        Some(new_row) => {
+                            let entry = RelationalRowPageEntry {
+                                primary_key: change.primary_key,
+                                row: new_row,
+                            };
+                            changed |= row != entry;
+                            merged.push(entry);
+                        }
+                        None => {
+                            changed = true;
+                        }
+                    }
+                    emit_row = false;
+                    break;
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        if emit_row {
+            merged.push(row);
+        }
     }
-    Ok((merged.into_values().collect(), changed))
+
+    for (_, change) in change_iter {
+        if let Some(new_row) = change.row {
+            changed = true;
+            merged.push(RelationalRowPageEntry {
+                primary_key: change.primary_key,
+                row: new_row,
+            });
+        }
+    }
+
+    Ok((merged, changed))
 }
 
 fn validate_base_page(
