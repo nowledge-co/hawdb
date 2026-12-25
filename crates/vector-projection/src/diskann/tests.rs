@@ -1936,3 +1936,188 @@ fn prune_caps_candidate_pool_at_build_beam() {
         .unwrap();
     assert!(admitted.contains(&wider_far));
 }
+
+#[test]
+fn diskann_candidate_filter_matches_binary_search_for_all_domain_shapes() {
+    let empty: &[u64] = &[];
+    let empty_filter = CandidateFilter::from_candidates(
+        CandidateSet {
+            ids: empty,
+            exact: true,
+        },
+        false,
+    );
+    assert!(!empty_filter.contains(0));
+    assert!(!empty_filter.contains(u64::MAX));
+
+    let single = [42u64];
+    let single_filter = CandidateFilter::from_candidates(
+        CandidateSet {
+            ids: &single,
+            exact: true,
+        },
+        false,
+    );
+    assert!(matches!(
+        single_filter,
+        CandidateFilter::Range {
+            first: 42,
+            last: 42
+        }
+    ));
+    assert!(single_filter.contains(42));
+    assert!(!single_filter.contains(41));
+    assert!(!single_filter.contains(43));
+
+    let contiguous: Vec<u64> = (100..250).collect();
+    let range_filter = CandidateFilter::from_candidates(
+        CandidateSet {
+            ids: &contiguous,
+            exact: true,
+        },
+        false,
+    );
+    assert!(matches!(
+        range_filter,
+        CandidateFilter::Range {
+            first: 100,
+            last: 249
+        }
+    ));
+    for id in [0, 99, 100, 175, 249, 250, u64::MAX] {
+        assert_eq!(
+            range_filter.contains(id),
+            contiguous.binary_search(&id).is_ok()
+        );
+    }
+
+    let complete_filter = CandidateFilter::from_candidates(
+        CandidateSet {
+            ids: &contiguous,
+            exact: true,
+        },
+        true,
+    );
+    assert!(matches!(complete_filter, CandidateFilter::All));
+    assert!(complete_filter.contains(0));
+
+    let sparse = [10u64, 25, 26, 99, 500];
+    let sparse_filter = CandidateFilter::from_candidates(
+        CandidateSet {
+            ids: &sparse,
+            exact: true,
+        },
+        false,
+    );
+    assert!(matches!(sparse_filter, CandidateFilter::SortedSlice { .. }));
+    for id in [0, 9, 10, 11, 25, 26, 50, 99, 100, 500, 501, u64::MAX] {
+        assert_eq!(
+            sparse_filter.contains(id),
+            sparse.binary_search(&id).is_ok()
+        );
+    }
+
+    // End-to-end equivalence across complete, contiguous-range, and sparse allowlists,
+    // plus fail-closed cancellation and work-limit checks in `admit`.
+    let n = 512usize;
+    let dim = 16usize;
+    let entries: Vec<(u64, Vec<f32>)> = (0..n as u64)
+        .map(|id| {
+            let mut v = vec![0.0f32; dim];
+            for (d, slot) in v.iter_mut().enumerate() {
+                let x = ((id
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(d as u64))
+                    >> 32) as u32;
+                *slot = (x as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            }
+            (id, v)
+        })
+        .collect();
+    let index = DiskAnnIndex::build(
+        dim,
+        VectorDistance::Cosine,
+        entries,
+        DiskAnnBuildConfig {
+            max_degree: 16,
+            build_beam: 32,
+            alpha: 1.2,
+            max_working_bytes: usize::MAX,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let query = vec![0.25f32; dim];
+    let all_ids: Vec<u64> = (0..n as u64).collect();
+    let range_ids: Vec<u64> = (100..350).collect();
+    let sparse_ids: Vec<u64> = (0..n as u64).filter(|id| id % 3 == 0).collect();
+
+    let unfiltered = search_diskann(&index, &query, 10, None, options(32)).unwrap();
+    let complete = search_diskann(
+        &index,
+        &query,
+        10,
+        Some(CandidateSet {
+            ids: &all_ids,
+            exact: true,
+        }),
+        options(32),
+    )
+    .unwrap();
+    assert_eq!(complete.hits, unfiltered.hits);
+    assert_eq!(
+        complete.report.visited_nodes,
+        unfiltered.report.visited_nodes
+    );
+
+    for ids in [&range_ids, &sparse_ids] {
+        let filtered = search_diskann(
+            &index,
+            &query,
+            10,
+            Some(CandidateSet { ids, exact: true }),
+            options(32),
+        )
+        .unwrap();
+        assert_eq!(filtered.hits.len(), 10);
+        for hit in &filtered.hits {
+            assert!(ids.binary_search(&hit.id).is_ok());
+        }
+    }
+
+    // Cancellation during traversal still fails closed immediately.
+    let token = RuntimeCancellationToken::new();
+    token.cancel();
+    let cancelled = RuntimeTaskContext::without_deadline(token);
+    let err = search_diskann(
+        &index,
+        &query,
+        10,
+        Some(CandidateSet {
+            ids: &all_ids,
+            exact: true,
+        }),
+        DiskAnnSearchOptions {
+            task: Some(&cancelled),
+            ..options(32)
+        },
+    );
+    assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
+
+    // Work budget exhaustion still fails closed without partial hits.
+    let exhausted = search_diskann(
+        &index,
+        &query,
+        10,
+        Some(CandidateSet {
+            ids: &all_ids,
+            exact: true,
+        }),
+        DiskAnnSearchOptions {
+            max_visited: 4,
+            ..options(32)
+        },
+    );
+    assert!(matches!(exhausted, Err(ProjectionError::Admission(_))));
+}

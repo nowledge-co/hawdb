@@ -251,6 +251,9 @@ fn search_diskann_inner(
     let report = if let Some(candidates) = candidates.filter(|_| graph.ids_are_sorted()) {
         traverse_filtered(graph, &query, top_k, candidates, &mut scratch, options)?
     } else {
+        let filter = candidates.map_or(CandidateFilter::All, |set| {
+            CandidateFilter::from_candidates(set, false)
+        });
         let mut report = traverse(
             graph,
             &mut scratch,
@@ -264,7 +267,7 @@ fn search_diskann_inner(
                 .is_none()
                 .then(|| bound::ResultBound::new(graph, top_k, options))
                 .flatten(),
-            |id| Ok(candidates.is_none_or(|set| set.ids.binary_search(&id).is_ok())),
+            |id| Ok(filter.contains(id)),
             QueryScorer {
                 graph,
                 query: &query,
@@ -1092,8 +1095,13 @@ fn traverse_filtered(
     let ordinal_ids = lookup_id(graph, 0, options, &mut report)? == 0
         && lookup_id(graph, (graph.len() - 1) as u32, options, &mut report)?
             == (graph.len() - 1) as u64;
+    let complete_domain = ordinal_ids
+        && candidates.ids.len() == graph.len()
+        && candidates.ids.first() == Some(&0)
+        && candidates.ids.last() == Some(&((graph.len() - 1) as u64));
+    let filter = CandidateFilter::from_candidates(candidates, complete_domain);
     let mut policy = VisitPolicy {
-        allowed: |id| Ok(candidates.ids.binary_search(&id).is_ok()),
+        allowed: |id| Ok(filter.contains(id)),
         score: QueryScorer {
             graph,
             query,
@@ -1101,10 +1109,6 @@ fn traverse_filtered(
         },
         expand_rejected: true,
     };
-    let complete_domain = ordinal_ids
-        && candidates.ids.len() == graph.len()
-        && candidates.ids.first() == Some(&0)
-        && candidates.ids.last() == Some(&((graph.len() - 1) as u64));
     if !complete_domain {
         let samples = candidates.ids.len().min(options.beam_width);
         let mut pending = Pending::default();
@@ -1381,6 +1385,58 @@ impl<G: DiskAnnRead> Scorer for QueryScorer<'_, '_, G> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CandidateFilter<'a> {
+    /// Complete domain or unfiltered query: every valid vertex is allowed.
+    All,
+    /// Non-empty contiguous inclusive ID range `[first, last]`.
+    Range { first: u64, last: u64 },
+    /// Strictly increasing, unique ID slice bounded by `[first, last]`.
+    SortedSlice {
+        ids: &'a [u64],
+        first: u64,
+        last: u64,
+    },
+}
+
+impl<'a> CandidateFilter<'a> {
+    fn from_candidates(candidates: CandidateSet<'a>, complete_domain: bool) -> Self {
+        if complete_domain {
+            return Self::All;
+        }
+        let Some((&first, &last)) = candidates.ids.first().zip(candidates.ids.last()) else {
+            return Self::SortedSlice {
+                ids: candidates.ids,
+                first: 1,
+                last: 0,
+            };
+        };
+        if last
+            .checked_sub(first)
+            .is_some_and(|span| span == (candidates.ids.len() as u64).saturating_sub(1))
+        {
+            Self::Range { first, last }
+        } else {
+            Self::SortedSlice {
+                ids: candidates.ids,
+                first,
+                last,
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(self, id: u64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Range { first, last } => id >= first && id <= last,
+            Self::SortedSlice { ids, first, last } => {
+                id >= first && id <= last && ids.binary_search(&id).is_ok()
+            }
+        }
+    }
+}
+
 struct VisitPolicy<F, S> {
     allowed: F,
     score: S,
@@ -1413,7 +1469,7 @@ fn admit(
             }
             return Ok(None);
         }
-        charge_query_work(options, report)?;
+        charge_query_work_after_checkpoint(options, report)?;
         let id = graph.id(ordinal)?;
         let allowed = (policy.allowed)(id)?;
         *slot = if allowed {
@@ -1445,7 +1501,7 @@ fn admit(
         }
         return Ok(None);
     }
-    charge_query_work(options, report)?;
+    charge_query_work_after_checkpoint(options, report)?;
     let id = graph.id(ordinal)?;
     let allowed = (policy.allowed)(id)?;
     let initial_state = if allowed {
@@ -1556,6 +1612,13 @@ fn charge_query_work(
     report: &DiskAnnSearchReport,
 ) -> Result<()> {
     checkpoint(options.task)?;
+    charge_query_work_after_checkpoint(options, report)
+}
+
+fn charge_query_work_after_checkpoint(
+    options: DiskAnnSearchOptions<'_>,
+    report: &DiskAnnSearchReport,
+) -> Result<()> {
     let used = report.visited_nodes + report.id_lookup_steps + report.seed_steps;
     if used >= options.max_visited {
         return Err(ProjectionError::Admission(
