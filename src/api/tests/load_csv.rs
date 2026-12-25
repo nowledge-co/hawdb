@@ -776,6 +776,7 @@ fn relationship_loads_resolve_endpoints_before_the_write_guard() {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[test]
 fn unwind_relationship_create_and_merge_resolve_endpoints_on_every_path() {
     const PEOPLE: i64 = 200;
