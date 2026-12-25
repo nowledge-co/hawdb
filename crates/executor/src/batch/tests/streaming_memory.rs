@@ -1495,3 +1495,166 @@ fn distinct_with_limit_stops_early_and_bounds_peak_memory() {
     assert!(report.peak_tracked_bytes < 16 * 1024);
     assert!(report.peak_tracked_bytes * 16 < baseline_report.peak_tracked_bytes);
 }
+
+#[test]
+fn aggregate_collect_distinct_deduplicates_incrementally_under_tight_budget() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Event");
+    let groups = 4usize;
+    let distinct_tags = 16usize;
+    let repeats = 32usize;
+    let tag_pad = "t".repeat(240);
+    let mut nodes = Vec::with_capacity(groups * distinct_tags * repeats);
+    let mut id = 0u64;
+    for r in 0..repeats {
+        for t in 0..distinct_tags {
+            for g in 0..groups {
+                nodes.push(NodeRecord {
+                    id: NodeId(id),
+                    labels: [label].into_iter().collect(),
+                    properties: BTreeMap::from([
+                        ("grp".into(), Value::Int(g as i64)),
+                        ("tag".into(), Value::String(format!("tag-{t:02}-{tag_pad}"))),
+                        ("seq".into(), Value::Int((r * distinct_tags + t) as i64)),
+                    ]),
+                });
+                id += 1;
+            }
+        }
+    }
+    let store = store::ReadFixture {
+        nodes,
+        ..Default::default()
+    };
+    let group_keys = vec![Projection {
+        name: "grp".into(),
+        expression: ProjectionExpression::Property {
+            variable: "n".into(),
+            property: "grp".into(),
+        },
+    }];
+    let collect_distinct_plan = PhysicalPlan::AggregateExec {
+        group_keys: group_keys.clone(),
+        items: vec![Aggregation {
+            name: "tags".into(),
+            function: AggregateFunction::Collect,
+            target: AggregateTarget::Property {
+                variable: "n".into(),
+                property: "tag".into(),
+            },
+            distinct: true,
+        }],
+        graph_keys: GraphGroupKeys::Values,
+        input: Box::new(PhysicalPlan::SeqNodeScan {
+            variable: "n".into(),
+            label: "Event".into(),
+        }),
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(4 * 1024 * 1024),
+        blocking_operator_bytes: nz(128 * 1024),
+        batch_payload_bytes: nz(128 * 1024),
+        batch_rows: nz(16),
+        ..Default::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&collect_distinct_plan);
+    let mut rows = Vec::new();
+    run_plan_with_observer(
+        &collect_distinct_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), groups);
+    let expected_tags: Vec<Value> = (0..distinct_tags)
+        .map(|t| Value::String(format!("tag-{t:02}-{tag_pad}")))
+        .collect();
+    for row in &rows {
+        assert_eq!(row.values["tags"], Value::List(expected_tags.clone()));
+    }
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    let report = observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "AggregateExec")
+        .unwrap();
+    eprintln!(
+        "collect_distinct_2048_rows: input_rows={} peak_tracked_bytes={} spill_run_count={} spilled_rows={}",
+        report.input_rows, report.peak_tracked_bytes, report.spill_run_count, report.spilled_rows
+    );
+    assert_eq!(report.spill_run_count, 0);
+    assert_eq!(report.spilled_rows, 0);
+
+    // Mixed COLLECT(DISTINCT tag) + non-distinct COLLECT(seq) must preserve
+    // every row for COLLECT(seq) while deduplicating tag payloads.
+    let mixed_plan = PhysicalPlan::AggregateExec {
+        group_keys,
+        items: vec![
+            Aggregation {
+                name: "tags".into(),
+                function: AggregateFunction::Collect,
+                target: AggregateTarget::Property {
+                    variable: "n".into(),
+                    property: "tag".into(),
+                },
+                distinct: true,
+            },
+            Aggregation {
+                name: "seqs".into(),
+                function: AggregateFunction::Collect,
+                target: AggregateTarget::Property {
+                    variable: "n".into(),
+                    property: "seq".into(),
+                },
+                distinct: false,
+            },
+        ],
+        graph_keys: GraphGroupKeys::Values,
+        input: Box::new(PhysicalPlan::SeqNodeScan {
+            variable: "n".into(),
+            label: "Event".into(),
+        }),
+    };
+    let expected_seqs: Vec<Value> = (0..(repeats * distinct_tags))
+        .map(|s| Value::Int(s as i64))
+        .collect();
+    let mixed_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let mixed_observer = QueryExecutionObserver::new(&mixed_plan);
+    let mut mixed_rows = Vec::new();
+    run_plan_with_observer(
+        &mixed_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &mixed_ledger,
+            observer: &mixed_observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            mixed_rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(mixed_rows.len(), groups);
+    for row in &mixed_rows {
+        assert_eq!(row.values["tags"], Value::List(expected_tags.clone()));
+        assert_eq!(row.values["seqs"], Value::List(expected_seqs.clone()));
+    }
+    assert_eq!(mixed_ledger.snapshot().used_bytes, 0);
+}

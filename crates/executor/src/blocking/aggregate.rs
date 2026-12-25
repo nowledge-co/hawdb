@@ -1174,26 +1174,27 @@ pub fn stream_grouped_aggregate_batches(
     let key_hasher = RandomState::new();
     let mut runs = Vec::<spill::SpillRun>::new();
     let mut ordinal = 0u64;
-    // When no COLLECT is present, deduplicate `COUNT/SUM/AVG(DISTINCT ...)`
-    // inputs per group in memory before buffering/spilling, reducing memory
-    // from O(N_rows) to O(N_distinct) on skewed inputs (#2341).
-    let has_collect = items
+    // Deduplicate `DISTINCT` inputs (`COUNT/SUM/AVG/MIN/MAX/COLLECT(DISTINCT ...)`)
+    // per group in memory before buffering/spilling, reducing memory from
+    // O(N_rows) to O(N_distinct) on skewed inputs (#2341).
+    // `COLLECT(DISTINCT ...)` sorts its unique output at finish and ignores
+    // `AggregateInput::Missing`; non-distinct `COLLECT(...)` columns remain
+    // unmarked so `all_dedup_distinct` is false and their row order is intact.
+    let dedup_distinct_mask: Vec<bool> = items
         .iter()
-        .any(|item| item.function == AggregateFunction::Collect);
-    let dedup_distinct_mask: Vec<bool> = if has_collect {
-        Vec::new()
-    } else {
-        items
-            .iter()
-            .map(|item| {
-                item.distinct
-                    && matches!(
-                        item.function,
-                        AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg
-                    )
-            })
-            .collect()
-    };
+        .map(|item| {
+            item.distinct
+                && matches!(
+                    item.function,
+                    AggregateFunction::Count
+                        | AggregateFunction::Sum
+                        | AggregateFunction::Avg
+                        | AggregateFunction::Min
+                        | AggregateFunction::Max
+                        | AggregateFunction::Collect
+                )
+        })
+        .collect();
     let can_dedup_distinct = dedup_distinct_mask.iter().any(|&flag| flag);
     let all_dedup_distinct = can_dedup_distinct && dedup_distinct_mask.iter().all(|&flag| flag);
     let distinct_seen_budget = memory.blocking_operator_bytes.get() / 4;
