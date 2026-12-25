@@ -16,30 +16,61 @@ with pages × index size, which is quadratic in the corpus.
 | Method | Effect |
 | --- | --- |
 | `apply_initial_import_projection_delta(delta, import_source_graph_commit_epoch)` | Validates the frozen legacy source epoch, stamps the local graph commit epoch, applies the page to the resident projection and records the import provenance. Writes nothing to disk. |
+| `apply_initial_import_projection_delta_with_admission(delta, import_source_graph_commit_epoch, admission)` | Same as above under a caller-chosen `SearchMaintenanceAdmission` (`#1715`); queues in the governor without holding the store write lock when `with_wait` / `with_wait_policy` allows waiting. |
 | `checkpoint_initial_import_projection()` | Publishes one new resident generation that contains every page applied so far, together with the recorded `import_source_graph_commit_epoch`. Returns `SearchCheckpointReport`. |
+| `checkpoint_initial_import_projection_with_admission(admission)` | Same as above under a caller-chosen `SearchMaintenanceAdmission` (`#1715`). |
 | `initial_import_projection_pending()` | Returns the number of applied but not yet checkpointed deltas and their estimated input bytes (`InitialImportProjectionPending`). `None` if no resident projection is open. |
 | `apply_initial_import_projection_delta_and_checkpoint(delta, epoch)` | Unchanged behavior: apply followed by checkpoint. |
+| `apply_initial_import_projection_delta_and_checkpoint_with_admission(delta, epoch, admission)` | Same as above under a caller-chosen `SearchMaintenanceAdmission` (`#1715`). |
 
 The handle admits each call through the runtime governor's Background lane as
-maintenance work. Apply asks for the delta's estimated input bytes plus the
-blocking-operator working memory; checkpoint asks for the blocking-operator
-working memory. Admission does not wait. When the governor refuses (for
-example `background_task_saturated` because other Background work holds every
-Background slot, or `memory_pressure`), the call returns `Err` and nothing
-changes:
+maintenance work (unless `admission` selects `Foreground`). Apply asks for the
+delta's estimated input bytes plus the blocking-operator working memory;
+checkpoint asks for the blocking-operator working memory.
 
-- A refused apply returns before it touches the store, so the page is not
-  applied and the pending counters are unchanged.
-- A refused checkpoint writes nothing and keeps the pending counters.
+- The plain methods do not wait (`RuntimeAdmissionWait::Refuse`): when the
+  governor refuses (for example `background_task_saturated` because other
+  Background work holds every Background slot, or `memory_pressure`), the call
+  returns `Err` immediately and nothing changes.
+- The `*_with_admission` variants (`#1715`) reuse `SearchMaintenanceAdmission`
+  and the governor's FIFO admission queue (`admit_waiting`), holding no store
+  lock while queued:
+  - Pass `.with_wait(timeout)` so the call waits up to `timeout` for a slot on
+    single-slot Background hosts (`< 8` CPUs) instead of failing fast.
+  - If the wait expires before admission, the call returns a retryable
+    `HawDBError::RuntimeAdmissionRefused` without touching the store.
+  - If `deadline` or `cancellation` triggers while queued or while waiting for
+    the store write lock, the call returns `HawDBError::RuntimeTaskStopped`
+    without touching the store.
+  - Once admitted, the call waits at most `MAINTENANCE_STORE_LOCK_WAIT` (capped
+    by the task's wait deadline) for the store write lock and releases the
+    permit if the lock is not granted so queued Background work (such as an
+    automatic graph checkpoint) can proceed.
+- Incremental delta and catch-up paths already provide matching
+  `*_with_admission` variants:
+  `apply_search_projection_delta_and_checkpoint_with_admission`,
+  `catch_up_search_projection_with_batch_hydrator_and_admission`, and
+  `catch_up_search_projection_with_guard_batch_hydrator_and_admission`.
 
-Both refusals are retryable; retry the same call.
+In all error cases nothing changes:
 
-`runtime_capabilities.background_maintenance = false` does not turn these
-admissions off and does not bypass the governor; the import methods do not
-check that capability. It does stop the database from starting its automatic
-graph checkpoint owner, which otherwise competes for the same Background slots.
-A host doing an offline import may set it to reduce that competition, but must
-still handle refusals from other Background work on the same governor.
+- A refused or stopped apply returns before it touches the store, so the page
+  is not applied and the pending counters are unchanged.
+- A refused or stopped checkpoint writes nothing and keeps the pending counters.
+
+Refusals (`RuntimeAdmissionRefused`) are retryable; retry the same call.
+
+`runtime_capabilities.background_maintenance = false`:
+
+- **Covers**: prevents the database from starting its automatic graph
+  checkpoint owner and background maintenance loops that would otherwise
+  compete for the same Background slots during an offline import.
+- **Does not cover**: does not disable governor admission or bypass the
+  governor for the initial-import methods, and does not stop other Background
+  work sharing the same governor (for example explicit checkpoints, search
+  compaction/delta/catch-up calls, or concurrent manual imports). A host doing
+  an offline import should either pass a bounded `SearchMaintenanceAdmission`
+  wait or retry on `RuntimeAdmissionRefused`.
 
 ## Crash and resume contract
 
@@ -218,5 +249,23 @@ data.
   checkpointing writes at least `P / 4` times the final size. A capped schedule
   bounds the un-checkpointed gap.
 
+- `initial_import_1715_waiting_admission_succeeds_after_background_slot_releases`:
+  with `background_task_limit = 1` and the sole Background slot held, verifies
+  all three `*_with_admission` methods queue (`queued_admission_waiters == 1`)
+  and succeed once the slot releases, updating pending counters and persisting
+  exact `import_source_graph_commit_epoch` across reopen.
+- `initial_import_1715_waiting_admission_timeout_leaves_no_partial_state`:
+  verifies fail-fast defaults refuse immediately, all three `*_with_admission`
+  methods return retryable `RuntimeAdmissionRefused` on `with_wait` timeout,
+  queued cancellation returns `RuntimeTaskStopped`, and pending counters,
+  on-disk manifest bytes, and searchable documents stay unchanged.
+- `initial_import_1715_single_background_slot_contends_cleanly_with_automatic_checkpoint`:
+  runs graph commits with `automatic_checkpoint_max_age = 20 ms` concurrently
+  with bounded-wait initial-import applies and checkpoints on a
+  `background_task_limit = 1` governor; both publish cleanly with
+  `queued_admission_waiters == 0` and durable import state across reopen.
+
 Replay with
-`cargo test --locked -p hawdb --lib initial_import_1707 -- --test-threads=1`.
+`cargo test --locked -p hawdb --lib initial_import_1707 -- --test-threads=1`
+and
+`cargo test --locked -p hawdb --lib initial_import_1715 -- --test-threads=1`.
