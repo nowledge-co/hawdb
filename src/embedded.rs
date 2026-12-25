@@ -1341,11 +1341,15 @@ impl HawDBEmbedded {
 
     /// Pins the published branch state for a stable read scope whose Cypher
     /// and SQL statements pass through this facade's runtime governor and
-    /// admitted result budget.
+    /// admitted result budget. When `elastic_v2` is enabled on this handle,
+    /// eligible Cypher reads route through the V2 elastic memory pool while
+    /// SQL and unsupported statements keep fixed admission.
     pub fn begin_read_transaction_admitted(&self) -> Result<EmbeddedReadTransaction> {
         Ok(EmbeddedReadTransaction {
             transaction: self.database.begin_read_transaction()?,
             governor: self.runtime_governor.clone(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2: std::sync::Arc::clone(&self.elastic_v2),
         })
     }
 
@@ -1391,10 +1395,14 @@ struct EmbeddedTransaction {
 
 /// Pinned read-only scope opened from [`HawDBEmbedded::begin_read_transaction_admitted`]
 /// whose Cypher and SQL statements pass through the facade's runtime governor
-/// and admitted result budget.
+/// and admitted result budget. When `elastic_v2` is active on the parent
+/// [`HawDBEmbedded`], eligible Cypher reads route through the V2 elastic
+/// memory pool; SQL and unsupported statements retain fixed admission.
 pub struct EmbeddedReadTransaction {
     transaction: DatabaseReadTransaction,
     governor: RuntimeGovernor,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    elastic_v2: std::sync::Arc<crate::elastic_query::ElasticV2Slot>,
 }
 
 impl EmbeddedReadTransaction {
@@ -1430,6 +1438,41 @@ impl EmbeddedReadTransaction {
                         .expect("control work owns a fixed memory reservation"),
                 )
         };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(domain) = self.elastic_v2.active()
+            && prepared.uses_read_snapshot()
+            && !prepared.uses_external_seed()
+            && prepared.admission().elastic_read_request().is_some()
+            && let Some(requirements) = prepared.elastic_memory_requirements()
+        {
+            let deadline = hawdb_core::time::Instant::now()
+                .checked_add(domain.options.admission_timeout)
+                .ok_or_else(|| {
+                    EmbeddedQueryError::Database(HawDBError::Execution(
+                        "elastic admission timeout overflow".into(),
+                    ))
+                })?;
+            let mut observation = crate::elastic_query::observation::ObservationGuard::begin(None)
+                .map_err(|error| {
+                    map_elastic_query_error_to_embedded(error, &domain, &self.governor)
+                })?;
+            let output = crate::elastic_query::execute_prepared_elastic_sync_read_tx(
+                &mut self.transaction,
+                prepared,
+                requirements,
+                query,
+                task_context.clone(),
+                crate::elastic_query::ElasticSyncExecution {
+                    pool: &domain.pool,
+                    options: domain.options,
+                    deadline,
+                },
+                &mut observation,
+            )
+            .map_err(|error| map_elastic_query_error_to_embedded(error, &domain, &self.governor))?;
+            check_query_context(&self.governor, &task_context)?;
+            return Ok(output.output);
+        }
         let admission = prepared.admission().clone();
         check_query_context(&self.governor, &task_context)?;
         let result_budget_bytes = self.admitted_result_budget_bytes();

@@ -2402,3 +2402,101 @@ fn admitted_read_transaction_materializes_over_16_mib() {
         0
     );
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn read_transaction_elastic_v2_routes_cypher_reads_and_respects_disable() {
+    use crate::experimental::ElasticV2Config;
+    use std::num::NonZeroU64;
+
+    let nz = |bytes| NonZeroU64::new(bytes).unwrap();
+    let dir = unique_test_dir("read-tx-elastic-v2");
+    let options =
+        HawDBEmbeddedOpenOptions::new(&dir).with_runtime_governor_config(RuntimeGovernorConfig {
+            memory_budget_bytes: Some(256 << 20),
+            ..RuntimeGovernorConfig::shared_host()
+        });
+    let elastic = ElasticV2Config::new(nz(16 << 20), nz(64 << 10), nz(8 << 20)).unwrap();
+    let mut engine = HawDBEmbedded::open_with_elastic_v2(options, elastic).unwrap();
+    let pool = engine.elastic_v2_pool().expect("V2 pool is active");
+
+    engine
+        .query_admitted("CREATE (:Item {id: 1, name: 'alpha'}), (:Item {id: 2, name: 'beta'})")
+        .unwrap();
+    engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
+        ))
+        .unwrap();
+    engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "INSERT INTO items (id, label) VALUES (1, 'one'), (2, 'two')",
+        ))
+        .unwrap();
+
+    // Open a pinned read transaction while V2 is active.
+    let mut snapshot = engine.begin_read_transaction_admitted().unwrap();
+    let before_grants = pool.snapshot().grant_changes;
+    let output = snapshot
+        .query_with_params_admitted(
+            "MATCH (n:Item) RETURN n.id AS id, n.name AS name ORDER BY id ASC",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(output.rows.len(), 2);
+    assert_eq!(
+        output.rows[0].get("name"),
+        Some(&Value::String("alpha".into()))
+    );
+    assert!(
+        pool.snapshot().grant_changes > before_grants,
+        "EmbeddedReadTransaction Cypher read must route through the V2 elastic pool"
+    );
+
+    // Unsupported mutation statements inside a read transaction keep fixed
+    // admission and fail closed without leaking elastic grants.
+    let before_mutation = pool.snapshot().grant_changes;
+    assert!(snapshot
+        .query_with_params_admitted("CREATE (:Bad {id: 3})", &BTreeMap::new())
+        .is_err());
+    assert_eq!(pool.snapshot().grant_changes, before_mutation);
+
+    // SQL reads inside EmbeddedReadTransaction remain on fixed admission
+    // (matching HawDBEmbedded::query_sql_request_admitted).
+    let before_sql = pool.snapshot().grant_changes;
+    let sql_out = snapshot
+        .query_sql_with_params_admitted("SELECT id, label FROM items ORDER BY id ASC", &[])
+        .unwrap();
+    assert_eq!(sql_out.rows.len(), 2);
+    assert_eq!(pool.snapshot().grant_changes, before_sql);
+    drop(snapshot);
+
+    // Verify snapshot isolation across an intervening write while V2 is active.
+    let mut pinned = engine.begin_read_transaction_admitted().unwrap();
+    engine
+        .query_admitted("CREATE (:Item {id: 3, name: 'gamma'})")
+        .unwrap();
+    let pinned_out = pinned
+        .query_with_params_admitted("MATCH (n:Item) RETURN count(n) AS total", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(pinned_out.rows[0].get("total"), Some(&Value::Int(2)));
+    drop(pinned);
+
+    // Disabling elastic_v2 rolls subsequent read-transaction Cypher reads back
+    // to fixed admission while observing the committed third row.
+    let retired_pool = engine.disable_elastic_v2().expect("rollback returns pool");
+    let grants_after_disable = retired_pool.snapshot().grant_changes;
+    let mut fixed_snapshot = engine.begin_read_transaction_admitted().unwrap();
+    let fixed_out = fixed_snapshot
+        .query_with_params_admitted("MATCH (n:Item) RETURN count(n) AS total", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(fixed_out.rows[0].get("total"), Some(&Value::Int(3)));
+    assert_eq!(retired_pool.snapshot().grant_changes, grants_after_disable);
+    drop(fixed_snapshot);
+
+    let governor = engine.runtime_governor().clone();
+    drop((output, sql_out, pinned_out, fixed_out, engine));
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(retired_pool.snapshot().granted_bytes, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
