@@ -13,7 +13,7 @@ The C ABI is the native integration boundary for C/C++, Go (`purego`), Swift, an
 > **Auto-generated reference** from `bindings/ffi/include/hawdb_ffi.h`. Run `python3 scripts/generate-docs.py --update` after changing the source definitions.
 
 - Exported types: **11**
-- Exported functions: **39**
+- Exported functions: **41**
 
 ## Types
 
@@ -80,6 +80,7 @@ bool hawdb_rollback_transaction(struct HawdbDatabase *db, struct HawdbBuffer *er
 | `hawdb_restore` | Restore the backup directory at `src_path` into `dest_path`, a new directory that must not exist yet. Every backup file is verified against the backup manifest (length, CRC32C and SHA-256) before anything is written; the result is an ordinary database to open with `super::hawdb_open`. No database handle is needed, and the backup is never modified. |
 | `hawdb_scrub` | Verify every durable file of the open database's published generation and its WAL against their recorded checksums (CRC32C, and SHA-256 where recorded), streaming without loading the database. |
 | `hawdb_probe_storage` | Inspect the on-disk storage layout and reachable durable-manifest revision of the database directory at `path` using read-only file access only. |
+| `hawdb_restore_upgrade_backup` | Restore a verified pre-upgrade backup at `backup_path` into `dest_path` and run a read-only scrub integrity verification on the restored directory (#2008). |
 
 ```c
 uint32_t hawdb_dump_format_version(void);
@@ -91,6 +92,7 @@ bool hawdb_backup(struct HawdbDatabase *db, const char *dest_path, uintptr_t des
 bool hawdb_restore(const char *src_path, uintptr_t src_len, const char *dest_path, uintptr_t dest_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 bool hawdb_scrub(struct HawdbDatabase *db, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 bool hawdb_probe_storage(const char *path, uintptr_t path_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
+bool hawdb_restore_upgrade_backup(const char *backup_path, uintptr_t backup_len, const char *dest_path, uintptr_t dest_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 ```
 
 ## Retained query ABI
@@ -141,10 +143,12 @@ uint32_t hawdb_retained_node_retain(uint64_t owner_namespace, uint64_t owner_id,
 | `hawdb_buffer_free` | Free a buffer returned by this library and zero the caller's `HawdbBuffer` so a second call is a safe no-op. Passing NULL for `buffer`, or a buffer whose `ptr` is NULL, is a no-op. |
 | `hawdb_version` | Copy the HawDB version string into `out`. The buffer is caller-owned like every other `HawdbBuffer`: release it with `hawdb_buffer_free`. |
 | `hawdb_format_version` | The engine-wide persistent format version of this library. Two library builds with the same value open each other's databases. Before replacing the library with one whose value differs, export each database with `hawdb_export` using the old library and import it with `hawdb_import` using the new one. |
+| `hawdb_upgrade_status` | Pure read-only pre-upgrade inspection built on `hawdb_probe_storage` (#2008). |
 
 ```c
 void hawdb_boundary_profile_snapshot(struct BoundaryProfileSnapshot *out);
 void hawdb_buffer_free(struct HawdbBuffer *buffer);
 void hawdb_version(struct HawdbBuffer *out);
 uint32_t hawdb_format_version(void);
+bool hawdb_upgrade_status(const char *path, uintptr_t path_len, const char *backup_dir, uintptr_t backup_dir_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 ```

@@ -559,6 +559,8 @@ class Connection:
         max_read_result_payload_bytes: int | None = None,
         namespace_durability_anchor: str | os.PathLike[str] | None = None,
         release_mapped_pages_after_search: bool = False,
+        storage_upgrade_policy: str | None = None,
+        upgrade_backup_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         self._database: Database | None = _open(
             path,
@@ -567,6 +569,8 @@ class Connection:
             max_read_result_payload_bytes=max_read_result_payload_bytes,
             namespace_durability_anchor=namespace_durability_anchor,
             release_mapped_pages_after_search=release_mapped_pages_after_search,
+            storage_upgrade_policy=storage_upgrade_policy,
+            upgrade_backup_dir=upgrade_backup_dir,
         )
         # A read-only database cannot commit even an empty transaction.
         self._read_only = bool(read_only)

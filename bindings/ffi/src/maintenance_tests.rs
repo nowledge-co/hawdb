@@ -503,6 +503,109 @@ fn probe_storage_reports_missing_live_writer_and_damage_without_writing() {
 }
 
 #[test]
+fn upgrade_status_and_restore_upgrade_backup_validate_and_report() {
+    let dir = TestDirectory::new("upgrade-status");
+    let missing = dir.0.join("missing");
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_upgrade_status(
+            missing.to_str().unwrap().as_ptr().cast(),
+            missing.to_str().unwrap().len(),
+            ptr::null(),
+            0,
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(ok, "upgrade_status failed: {error:?}");
+    let report = report.unwrap();
+    assert_eq!(report["layout"], "missing");
+    assert_eq!(report["requires_upgrade"], false);
+    assert!(report["latest_backup"].is_null());
+    assert!(!missing.exists());
+
+    // Create a current database and verify upgrade_status reports current.
+    let db_path = dir.0.join("database");
+    let db = open(&db_path, "{}");
+    unsafe { hawdb_close(db) };
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_upgrade_status(
+            db_path.to_str().unwrap().as_ptr().cast(),
+            db_path.to_str().unwrap().len(),
+            ptr::null(),
+            0,
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(ok, "upgrade_status on live db failed: {error:?}");
+    let report = report.unwrap();
+    assert_eq!(report["layout"], "branch_project");
+    assert_eq!(report["requires_upgrade"], false);
+    assert_eq!(report["compatibility"], json!({ "status": "current" }));
+
+    // Empty path / backup_dir fail with invalid_argument.
+    let empty = "";
+    let mut error = empty_buffer();
+    assert!(!unsafe {
+        hawdb_upgrade_status(
+            empty.as_ptr().cast(),
+            0,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            &mut error,
+        )
+    });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+    let mut error = empty_buffer();
+    assert!(!unsafe {
+        hawdb_restore_upgrade_backup(
+            empty.as_ptr().cast(),
+            0,
+            db_path.to_str().unwrap().as_ptr().cast(),
+            db_path.to_str().unwrap().len(),
+            ptr::null_mut(),
+            &mut error,
+        )
+    });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+
+    // End-to-end backup -> restore_upgrade_backup (with post-restore scrub_storage).
+    let backup_dir = dir.0.join("backups");
+    let meta = hawdb::create_upgrade_backup(&db_path, &backup_dir, 4, 4).unwrap();
+    let restored_path = dir.0.join("restored");
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_restore_upgrade_backup(
+            meta.backup_path.to_str().unwrap().as_ptr().cast(),
+            meta.backup_path.to_str().unwrap().len(),
+            restored_path.to_str().unwrap().as_ptr().cast(),
+            restored_path.to_str().unwrap().len(),
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(ok, "restore_upgrade_backup failed: {error:?}");
+    assert_eq!(report.unwrap()["manifest_sha256"], meta.manifest_sha256);
+    let db = open(&restored_path, "{}");
+    unsafe { hawdb_close(db) };
+}
+
+#[test]
 fn restore_installs_compression_backend_in_fresh_process() {
     const TEST: &str = "maintenance_tests::restore_installs_compression_backend_in_fresh_process";
     const BACKUP_ENV: &str = "HAWDB_FFI_TEST_FRESH_RESTORE_BACKUP";

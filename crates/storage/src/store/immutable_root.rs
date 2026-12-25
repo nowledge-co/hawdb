@@ -112,6 +112,15 @@ impl BranchRuntimeBinding {
     /// its sealed root, then that root's manifest object. Branch-root stores
     /// have no local `manifest.hawdb`; this is their published state (#2081).
     pub(super) fn published_manifest(&self) -> Result<DurableManifest> {
+        self.published_manifest_with_len()
+            .map(|(manifest, _)| manifest)
+    }
+
+    /// Reads the branch head's sealed-root durable manifest together with its
+    /// encoded byte length so read-only branch mounts without a disposable
+    /// `runtime/manifest.hawdb` (#2029) can be scrubbed against authoritative
+    /// branch state.
+    pub(super) fn published_manifest_with_len(&self) -> Result<(DurableManifest, u64)> {
         let head = branch_head::read_branch_head(&self.head_path)
             .map_err(HawDBError::from_storage_error)?;
         let objects = ImmutableObjectStore::open(&self.immutable_store_root)
@@ -125,9 +134,11 @@ impl BranchRuntimeBinding {
         let bytes = objects
             .read(root.durable_manifest)
             .map_err(HawDBError::from_storage_error)?;
-        DurableManifest::decode(
+        let len = bytes.len() as u64;
+        let manifest = DurableManifest::decode(
             std::str::from_utf8(&bytes).map_err(HawDBError::from_storage_error)?,
-        )
+        )?;
+        Ok((manifest, len))
     }
 }
 

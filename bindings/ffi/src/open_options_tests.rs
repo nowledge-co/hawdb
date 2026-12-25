@@ -685,3 +685,37 @@ fn anchored_open_export_import_and_reopen_work_below_execute_only_parent() {
     );
     unsafe { hawdb_close(imported) };
 }
+
+#[test]
+fn storage_upgrade_policy_option_validates_and_maps() {
+    let dir = TestDirectory::new("upgrade-policy");
+    let db_path = dir.database();
+    let backup_dir = dir.0.join("backups");
+
+    // Valid values.
+    let db = open(&db_path, r#"{"storage_upgrade_policy": "upgrade"}"#).unwrap();
+    unsafe { hawdb_close(db) };
+    let db = open(&db_path, r#"{"storage_upgrade_policy": "refuse"}"#).unwrap();
+    unsafe { hawdb_close(db) };
+    let opts = json!({
+        "storage_upgrade_policy": {
+            "backup_then_upgrade": { "backup_dir": backup_dir.to_str().unwrap() }
+        }
+    })
+    .to_string();
+    let db = open(&db_path, &opts).unwrap();
+    unsafe { hawdb_close(db) };
+
+    // Invalid forms fail before opening.
+    for bad in [
+        r#"{"storage_upgrade_policy": "invalid"}"#,
+        r#"{"storage_upgrade_policy": 42}"#,
+        r#"{"storage_upgrade_policy": {}}"#,
+        r#"{"storage_upgrade_policy": {"backup_then_upgrade": {}}}"#,
+        r#"{"storage_upgrade_policy": {"backup_then_upgrade": {"backup_dir": ""}}}"#,
+        r#"{"storage_upgrade_policy": {"backup_then_upgrade": {"backup_dir": "/tmp", "extra": true}}}"#,
+    ] {
+        let error = open(&db_path, bad).unwrap_err();
+        assert_eq!(error["kind"], "invalid_argument", "{bad}: {error}");
+    }
+}

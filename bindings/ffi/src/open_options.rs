@@ -15,13 +15,13 @@ use std::path::PathBuf;
 
 use hawdb::{
     DiskCapacityPolicy, DurabilityPolicy, EmbeddedDeploymentProfile, HawDBEmbeddedOpenOptions,
-    RecoveryMode,
+    RecoveryMode, StorageUpgradePolicy,
 };
 
 use super::FfiError;
 
 /// Keys accepted by `hawdb_open`, in documentation order.
-pub(crate) const OPEN_OPTION_KEYS: [&str; 10] = [
+pub(crate) const OPEN_OPTION_KEYS: [&str; 11] = [
     "deployment_profile",
     "namespace_durability_anchor",
     "read_only",
@@ -32,6 +32,7 @@ pub(crate) const OPEN_OPTION_KEYS: [&str; 10] = [
     "relational_monotonic_append_fast_path",
     "release_mapped_pages_after_search",
     "disk_capacity_policy",
+    "storage_upgrade_policy",
 ];
 
 const DISK_CAPACITY_POLICY_KEYS: [&str; 4] = [
@@ -150,7 +151,55 @@ pub(crate) fn apply_open_options(
     if let Some(value) = object.get("disk_capacity_policy") {
         options.config.disk_capacity_policy = disk_capacity_policy_option(value)?;
     }
+    if let Some(value) = object.get("storage_upgrade_policy") {
+        options.config.storage_upgrade_policy = storage_upgrade_policy_option(value)?;
+    }
     Ok(())
+}
+
+fn storage_upgrade_policy_option(
+    value: &serde_json::Value,
+) -> Result<StorageUpgradePolicy, FfiError> {
+    if let Some(mode) = value.as_str() {
+        return match mode {
+            "upgrade" => Ok(StorageUpgradePolicy::Upgrade),
+            "refuse" => Ok(StorageUpgradePolicy::Refuse),
+            _ => Err(FfiError::invalid(
+                "hawdb: \"storage_upgrade_policy\" string must be \"upgrade\" or \"refuse\"",
+            )),
+        };
+    }
+    let Some(object) = value.as_object() else {
+        return Err(FfiError::invalid(
+            "hawdb: \"storage_upgrade_policy\" must be \"upgrade\", \"refuse\", or {\"backup_then_upgrade\": {\"backup_dir\": \"...\"}}",
+        ));
+    };
+    if object.len() != 1 || !object.contains_key("backup_then_upgrade") {
+        return Err(FfiError::invalid(
+            "hawdb: \"storage_upgrade_policy\" object must contain only \"backup_then_upgrade\"",
+        ));
+    }
+    let Some(inner) = object["backup_then_upgrade"].as_object() else {
+        return Err(FfiError::invalid(
+            "hawdb: \"storage_upgrade_policy.backup_then_upgrade\" must be an object with \"backup_dir\"",
+        ));
+    };
+    if inner.len() != 1 || !inner.contains_key("backup_dir") {
+        return Err(FfiError::invalid(
+            "hawdb: \"storage_upgrade_policy.backup_then_upgrade\" must contain only \"backup_dir\"",
+        ));
+    }
+    let backup_dir = inner["backup_dir"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            FfiError::invalid(
+                "hawdb: \"storage_upgrade_policy.backup_then_upgrade.backup_dir\" must be a non-empty string",
+            )
+        })?;
+    Ok(StorageUpgradePolicy::BackupThenUpgrade {
+        backup_dir: PathBuf::from(backup_dir),
+    })
 }
 
 fn disk_capacity_policy_option(

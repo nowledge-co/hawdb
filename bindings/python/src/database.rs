@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use hawdb::{
     DatabaseConfig, DurabilityPolicy, EmbeddedDeploymentProfile, EmbeddedReadTransaction,
     HawDBEmbedded, HawDBEmbeddedOpenOptions, QueryCounters as EngineQueryCounters, QueryOutput,
-    QueryRowRef, QueryRows, RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult, Value,
+    QueryRowRef, QueryRows, RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult,
+    StorageUpgradePolicy, Value,
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -57,6 +58,7 @@ pub struct Database {
 }
 
 impl Database {
+    #[allow(clippy::too_many_arguments)]
     fn open_impl(
         py: Python<'_>,
         path: Option<PathBuf>,
@@ -65,11 +67,16 @@ impl Database {
         max_read_result_payload_bytes: Option<usize>,
         namespace_durability_anchor: Option<PathBuf>,
         release_mapped_pages_after_search: bool,
+        storage_upgrade_policy: Option<String>,
+        upgrade_backup_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
         hawdb_binding_zstd::install();
+        let upgrade_policy =
+            parse_storage_upgrade_policy(storage_upgrade_policy.as_deref(), upgrade_backup_dir)?;
         let with_open_options = |mut config: DatabaseConfig| {
             config.namespace_durability_anchor = namespace_durability_anchor.clone();
             config.release_mapped_pages_after_search = release_mapped_pages_after_search;
+            config.storage_upgrade_policy = upgrade_policy.clone();
             if let Some(rows) = max_read_result_rows {
                 config.max_read_result_rows = Some(rows);
             }
@@ -85,6 +92,11 @@ impl Database {
             if namespace_durability_anchor.is_some() {
                 return Err(PyValueError::new_err(
                     "namespace_durability_anchor requires a database path",
+                ));
+            }
+            if !matches!(upgrade_policy, StorageUpgradePolicy::Upgrade) {
+                return Err(PyValueError::new_err(
+                    "storage_upgrade_policy requires a database path",
                 ));
             }
             let config = with_open_options(DatabaseConfig::default());
@@ -244,10 +256,49 @@ fn runtime_governor_config(config: &DatabaseConfig) -> RuntimeGovernorConfig {
     governor
 }
 
+fn parse_storage_upgrade_policy(
+    policy: Option<&str>,
+    backup_dir: Option<PathBuf>,
+) -> PyResult<StorageUpgradePolicy> {
+    match policy.unwrap_or("upgrade") {
+        "upgrade" => {
+            if backup_dir.is_some() {
+                return Err(PyValueError::new_err(
+                    "upgrade_backup_dir is only valid when storage_upgrade_policy='backup_then_upgrade'",
+                ));
+            }
+            Ok(StorageUpgradePolicy::Upgrade)
+        }
+        "refuse" => {
+            if backup_dir.is_some() {
+                return Err(PyValueError::new_err(
+                    "upgrade_backup_dir is only valid when storage_upgrade_policy='backup_then_upgrade'",
+                ));
+            }
+            Ok(StorageUpgradePolicy::Refuse)
+        }
+        "backup_then_upgrade" => {
+            let Some(backup_dir) = backup_dir else {
+                return Err(PyValueError::new_err(
+                    "storage_upgrade_policy='backup_then_upgrade' requires upgrade_backup_dir",
+                ));
+            };
+            if backup_dir.as_os_str().is_empty() {
+                return Err(PyValueError::new_err("upgrade_backup_dir must not be empty"));
+            }
+            Ok(StorageUpgradePolicy::BackupThenUpgrade { backup_dir })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown storage_upgrade_policy {other:?}; expected 'upgrade', 'refuse', or 'backup_then_upgrade'"
+        ))),
+    }
+}
+
 #[pymethods]
 impl Database {
     #[new]
-    #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false))]
+    #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false, storage_upgrade_policy = None, upgrade_backup_dir = None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         path: Option<PathBuf>,
@@ -256,6 +307,8 @@ impl Database {
         max_read_result_payload_bytes: Option<usize>,
         namespace_durability_anchor: Option<PathBuf>,
         release_mapped_pages_after_search: bool,
+        storage_upgrade_policy: Option<String>,
+        upgrade_backup_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
         Self::open_impl(
             py,
@@ -265,6 +318,8 @@ impl Database {
             max_read_result_payload_bytes,
             namespace_durability_anchor,
             release_mapped_pages_after_search,
+            storage_upgrade_policy,
+            upgrade_backup_dir,
         )
     }
 
@@ -1351,7 +1406,8 @@ impl ReadTransaction {
 /// the host guarantees durable and stable for the handle's lifetime. Namespace
 /// synchronization includes that boundary. None keeps the engine's mount walk.
 #[pyfunction]
-#[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false))]
+#[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false, storage_upgrade_policy = None, upgrade_backup_dir = None))]
+#[allow(clippy::too_many_arguments)]
 pub fn open(
     py: Python<'_>,
     path: Option<PathBuf>,
@@ -1360,6 +1416,8 @@ pub fn open(
     max_read_result_payload_bytes: Option<usize>,
     namespace_durability_anchor: Option<PathBuf>,
     release_mapped_pages_after_search: bool,
+    storage_upgrade_policy: Option<String>,
+    upgrade_backup_dir: Option<PathBuf>,
 ) -> PyResult<Database> {
     Database::open_impl(
         py,
@@ -1369,6 +1427,8 @@ pub fn open(
         max_read_result_payload_bytes,
         namespace_durability_anchor,
         release_mapped_pages_after_search,
+        storage_upgrade_policy,
+        upgrade_backup_dir,
     )
 }
 
@@ -1413,7 +1473,7 @@ mod tests {
     fn open(py: Python<'_>) -> Py<Database> {
         let db = Py::new(
             py,
-            Database::open_impl(py, None, false, None, None, None, false).unwrap(),
+            Database::open_impl(py, None, false, None, None, None, false, None, None).unwrap(),
         )
         .unwrap();
         execute_sql(py, &db, CREATE).unwrap();
@@ -1643,7 +1703,8 @@ mod tests {
         Python::attach(|py| {
             let db = Py::new(
                 py,
-                Database::open_impl(py, None, false, None, Some(16), None, false).unwrap(),
+                Database::open_impl(py, None, false, None, Some(16), None, false, None, None)
+                    .unwrap(),
             )
             .unwrap();
             execute_sql(
