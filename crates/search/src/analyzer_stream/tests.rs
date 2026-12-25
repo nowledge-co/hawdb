@@ -736,3 +736,43 @@ fn analyzer_language_skip_parity() {
         collect_word_events(&unicode_fold)
     );
 }
+
+#[test]
+fn german_stem_scratch_is_admitted_and_released_for_both_input_paths() {
+    use crate::analyzer_memory::Memory;
+    use crate::{HawDBError, SearchLanguage};
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+
+    let word = "rechnungen".repeat(128);
+    for raw in [false, true] {
+        for (factor, succeeds) in [(6, false), (18, false), (32, true)] {
+            let budget = std::num::NonZeroUsize::new(word.len() * factor).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let account = ledger.account(QueryMemoryClass::ExternalRead, "stemming", budget);
+            let control = Control {
+                memory: Some(Memory::Query(&account)),
+                ..Default::default()
+            };
+            // Exercise refusal both before scratch admission and while reserving the output.
+            let result = if raw {
+                Text::stem_from_raw(&word, SearchLanguage::German, word.len(), control)
+            } else {
+                Text::Borrowed(&word).stem_language(SearchLanguage::German, control)
+            };
+            if succeeds {
+                let term = result.unwrap().expect("German plural should stem");
+                // In this long word both -en and -ung are in the suffix regions.
+                assert_eq!(term.as_str(), word.strip_suffix("ungen").unwrap());
+                let snapshot = ledger.snapshot();
+                assert!(snapshot.peak_bytes >= 3 * word.len() * size_of::<char>());
+                assert!(snapshot.used_bytes > 0 && snapshot.used_bytes < 2 * word.len());
+            } else {
+                assert!(
+                    matches!(result, Err(HawDBError::ResourceBudgetExceeded(ref error))
+                    if error.resource == hawdb_core::ResourceBudgetKind::MemoryBytes)
+                );
+            }
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+    }
+}

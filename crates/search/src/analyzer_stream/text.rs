@@ -174,6 +174,27 @@ impl<'a> Text<'a> {
         }
     }
 
+    fn build_stem(
+        control: Control<'_>,
+        input_bytes: usize,
+        output_capacity: usize,
+        build: impl FnOnce() -> String,
+    ) -> Result<Term> {
+        // Snowball uses char slots, not UTF-8 bytes. The growth envelope covers
+        // the original, expanded and normalized German buffers, including a
+        // replacement allocation during sharp-s expansion. Only the result
+        // should stay charged after stemming returns.
+        let _scratch = control
+            .memory
+            .map(|memory| {
+                let bytes = growing_bytes(input_bytes, size_of::<char>())
+                    .ok_or_else(|| HawDBError::Execution("search stem scratch overflow".into()))?;
+                memory.input().reserve(bytes)
+            })
+            .transpose()?;
+        control.build(output_capacity, build)
+    }
+
     pub(super) fn stem_language(
         &self,
         language: crate::SearchLanguage,
@@ -191,7 +212,7 @@ impl<'a> Text<'a> {
             1,
         )
         .ok_or_else(|| HawDBError::Execution("search stem capacity overflow".into()))?;
-        let stemmed = control.build(capacity, || {
+        let stemmed = Self::build_stem(control, text.len(), capacity, || {
             hawdb_core::text_analysis::stem_lowercased_word(language, text)
         })?;
         if stemmed.as_str().is_empty() || stemmed.as_str() == text {
@@ -212,7 +233,7 @@ impl<'a> Text<'a> {
         }
         let capacity = growing_bytes(exact_folded_bytes, 1)
             .ok_or_else(|| HawDBError::Execution("search stem capacity overflow".into()))?;
-        let stemmed = control.build(capacity, || {
+        let stemmed = Self::build_stem(control, exact_folded_bytes, capacity, || {
             hawdb_core::text_analysis::stem_raw_word(language, raw, exact_folded_bytes)
         })?;
         if stemmed.as_str().is_empty() {
