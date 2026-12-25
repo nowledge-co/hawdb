@@ -84,6 +84,7 @@
 //! | 27   | RelationalSnapshot                        | 1 record:bytes                                                         |
 //! | 28   | Append                                    | 1 record:bytes                                                         |
 //! | 29   | CreatePropertyWithDefault                 | fields 1-5 as CreateProperty, 6 default_kind:varint (0 constant, 1 current_timestamp), 7 default_value:msg (constant only), 8 backfill_value:msg |
+//! | 30   | AdvancePropertyBackfillCursor             | 1 table_kind:varint, 2 table:str, 3 property:str, 4 last_record_id:varint |
 //!
 //! Nested messages:
 //!
@@ -170,6 +171,9 @@ const OP_APPEND: u64 = 28;
 /// their exact pre-default bytes; a separate code makes older binaries fail
 /// closed ("unknown WAL op code") instead of skipping the default field.
 const OP_CREATE_PROPERTY_WITH_DEFAULT: u64 = 29;
+/// Durable resume cursor for an in-progress property `DEFAULT` backfill.
+/// Separate op code so older binaries fail closed instead of dropping it.
+const OP_ADVANCE_PROPERTY_BACKFILL_CURSOR: u64 = 30;
 const PROPERTY_DEFAULT_KIND_CONSTANT: u64 = 0;
 const PROPERTY_DEFAULT_KIND_CURRENT_TIMESTAMP: u64 = 1;
 
@@ -799,6 +803,18 @@ fn encode_op_body_into(
             encode_string_field(3, property, body);
             encode_varint_field(4, schema_object_state_code(*state), body);
             OP_ALTER_PROPERTY_STATE
+        }
+        WalOp::AdvancePropertyBackfillCursor {
+            table_kind,
+            table,
+            property,
+            last_record_id,
+        } => {
+            encode_varint_field(1, table_kind_code(*table_kind), body);
+            encode_string_field(2, table, body);
+            encode_string_field(3, property, body);
+            encode_varint_field(4, *last_record_id, body);
+            OP_ADVANCE_PROPERTY_BACKFILL_CURSOR
         }
         WalOp::GcTableDescriptor { table_kind, table } => {
             encode_varint_field(1, table_kind_code(*table_kind), body);
@@ -1573,6 +1589,7 @@ mod tests {
             | WalOp::CreateProperty { .. }
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
+            | WalOp::AdvancePropertyBackfillCursor { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
@@ -1671,6 +1688,12 @@ mod tests {
                     table: "memories".to_string(),
                     property: "title".to_string(),
                     state,
+                });
+                samples.push(WalOp::AdvancePropertyBackfillCursor {
+                    table_kind,
+                    table: "memories".to_string(),
+                    property: "title".to_string(),
+                    last_record_id: 42,
                 });
             }
             samples.push(WalOp::GcTableDescriptor {

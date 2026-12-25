@@ -468,6 +468,9 @@ pub struct Catalog {
     tables: snapshot::CatalogSnapshot<Vec<TableDescriptor>>,
     properties_by_key: snapshot::CatalogSnapshot<BTreeMap<(TableId, String), PropertyId>>,
     properties: snapshot::CatalogSnapshot<Vec<PropertyDescriptor>>,
+    /// Durable resume cursor (`last_record_id`) for in-progress property
+    /// `DEFAULT` backfills. Present only while a property is in `Backfill`.
+    property_backfill_cursors: snapshot::CatalogSnapshot<BTreeMap<PropertyId, u64>>,
     property_indexes_by_key:
         snapshot::CatalogSnapshot<BTreeMap<(LabelId, String, IndexKind), IndexId>>,
     property_indexes: snapshot::CatalogSnapshot<Vec<IndexDescriptor>>,
@@ -486,6 +489,7 @@ pub struct Catalog {
 impl PartialEq for Catalog {
     fn eq(&self, other: &Self) -> bool {
         self.eq_excluding_indexes_and_constraints(other)
+            && self.property_backfill_cursors == other.property_backfill_cursors
             && self.indexes_eq(other)
             && self.constraints_by_key == other.constraints_by_key
             && self.constraints == other.constraints
@@ -890,6 +894,47 @@ impl Catalog {
         true
     }
 
+    /// Returns the durable resume cursor (`last_record_id`) for an in-progress
+    /// property `DEFAULT` backfill, if one has been persisted.
+    pub fn property_backfill_cursor(&self, id: PropertyId) -> Option<u64> {
+        self.property_backfill_cursors.get(&id).copied()
+    }
+
+    /// Iterates persisted backfill resume cursors in deterministic `PropertyId` order.
+    pub fn property_backfill_cursors(&self) -> impl Iterator<Item = (PropertyId, u64)> + '_ {
+        self.property_backfill_cursors
+            .iter()
+            .map(|(id, cursor)| (*id, *cursor))
+    }
+
+    /// Sets or clears the backfill resume cursor for a live descriptor.
+    /// Non-`None` cursors are accepted only while the descriptor is in `Backfill`.
+    pub fn set_property_backfill_cursor(&mut self, id: PropertyId, cursor: Option<u64>) -> bool {
+        let Some(property) = self.properties.get(id.0 as usize) else {
+            return false;
+        };
+        if property.name.is_empty() {
+            return false;
+        }
+        match cursor {
+            Some(last_record_id) => {
+                if property.state != SchemaObjectState::Backfill {
+                    return false;
+                }
+                if self.property_backfill_cursors.get(&id) != Some(&last_record_id) {
+                    self.property_backfill_cursors.insert(id, last_record_id);
+                    self.bump_lifecycle_revision();
+                }
+            }
+            None => {
+                if self.property_backfill_cursors.remove(&id).is_some() {
+                    self.bump_lifecycle_revision();
+                }
+            }
+        }
+        true
+    }
+
     /// Every live property descriptor with its table, ordered by table kind,
     /// table name and property name.
     pub fn property_schemas(&self) -> Vec<PropertySchema> {
@@ -966,8 +1011,17 @@ impl Catalog {
         if property.name.is_empty() {
             return false;
         }
+        let mut changed = false;
         if property.state != state {
             property.state = state;
+            changed = true;
+        }
+        if state != SchemaObjectState::Backfill
+            && self.property_backfill_cursors.remove(&id).is_some()
+        {
+            changed = true;
+        }
+        if changed {
             self.bump_lifecycle_revision();
         }
         true
@@ -983,6 +1037,7 @@ impl Catalog {
         let key = (property.table_id, property.name.clone());
         property.name.clear();
         self.properties_by_key.remove(&key);
+        self.property_backfill_cursors.remove(&id);
         self.bump_schema_revision();
         true
     }

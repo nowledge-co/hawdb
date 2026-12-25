@@ -1245,6 +1245,7 @@ impl GraphStore {
                 | WalOp::CreateProperty { .. }
                 | WalOp::AlterTableState { .. }
                 | WalOp::AlterPropertyState { .. }
+                | WalOp::AdvancePropertyBackfillCursor { .. }
                 | WalOp::GcTableDescriptor { .. }
                 | WalOp::GcPropertyDescriptor { .. }
                 | WalOp::CreateIndex { .. }
@@ -4073,6 +4074,7 @@ fn collect_version_writes(
             | WalOp::CreateProperty { .. }
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
+            | WalOp::AdvancePropertyBackfillCursor { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }

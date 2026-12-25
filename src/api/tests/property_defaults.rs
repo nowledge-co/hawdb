@@ -819,3 +819,151 @@ fn database_written_before_property_defaults_reopens_without_defaults() {
     assert_eq!(after, before);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn defaulted_property_backfill_cursor_survives_wal_and_checkpoint_recovery() {
+    let path = unique_test_dir("property_defaults_cursor_recovery");
+    let cursor_after_batch1;
+    let cursor_after_batch2;
+    let wal_len_before_final;
+    let prop_id = |db: &Database, table: &str, name: &str| {
+        let catalog = db.runtime.get().unwrap().catalog.clone();
+        let table_id = catalog
+            .table_id(hawdb_core::TableKind::Node, table)
+            .or_else(|| catalog.table_id(hawdb_core::TableKind::Relationship, table))
+            .unwrap();
+        catalog.property_descriptor_id(table_id, name).unwrap()
+    };
+
+    {
+        let mut db = Database::open(&path).unwrap();
+        for i in 0..8 {
+            db.query(&format!("CREATE (:CB {{id: 'n{i}'}})")).unwrap();
+        }
+        db.query("CREATE PROPERTY ON NODE TABLE CB(q) TYPE INT DEFAULT 42")
+            .unwrap();
+        assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Backfill);
+        db.run_bounded_schema_maintenance(2).unwrap();
+        let id = prop_id(&db, "CB", "q");
+        cursor_after_batch1 = db
+            .runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id)
+            .expect("first bounded batch must persist backfill cursor");
+    }
+
+    // Reopen via WAL replay without checkpoint: cursor is preserved.
+    {
+        let mut db = Database::open(&path).unwrap();
+        let id = prop_id(&db, "CB", "q");
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(id),
+            Some(cursor_after_batch1)
+        );
+        db.run_bounded_schema_maintenance(2).unwrap();
+        cursor_after_batch2 = db
+            .runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id)
+            .expect("second bounded batch must advance backfill cursor");
+        assert!(cursor_after_batch2 > cursor_after_batch1);
+        db.checkpoint().unwrap();
+    }
+
+    // Reopen from checkpoint: cursor survives checkpoint serialization.
+    {
+        let mut db = Database::open(&path).unwrap();
+        let id = prop_id(&db, "CB", "q");
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(id),
+            Some(cursor_after_batch2)
+        );
+        wal_len_before_final = std::fs::metadata(active_wal_path(&path)).unwrap().len();
+        db.run_schema_maintenance().unwrap();
+        assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Validating);
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(id),
+            None
+        );
+    }
+
+    // Tear the final batch (remaining fills + Validating) and recover.
+    let wal = active_wal_path(&path);
+    let wal_len_after_final = std::fs::metadata(&wal).unwrap().len();
+    assert!(wal_len_after_final > wal_len_before_final);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(wal_len_before_final + (wal_len_after_final - wal_len_before_final) / 2)
+        .unwrap();
+    let opened = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            recovery_mode: RecoveryMode::Strict,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    if opened.commit_epoch().is_err() {
+        drop(opened);
+        let plan =
+            DatabaseDoctor::plan_wal_tail_repair(&path, WalDoctorOptions::default()).unwrap();
+        DatabaseDoctor::apply_wal_tail_repair(
+            &path,
+            &plan,
+            plan.acknowledge_potential_data_loss(),
+            WalDoctorOptions::default(),
+        )
+        .unwrap();
+    } else {
+        drop(opened);
+    }
+
+    let mut db = Database::open(&path).unwrap();
+    let id = prop_id(&db, "CB", "q");
+    assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Backfill);
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id),
+        Some(cursor_after_batch2)
+    );
+    db.run_schema_maintenance().unwrap();
+    db.run_schema_maintenance().unwrap();
+    assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Public);
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id),
+        None
+    );
+    for i in 0..8 {
+        assert_eq!(
+            node_value(&mut db, "CB", &format!("n{i}"), "q"),
+            Value::Int(42)
+        );
+    }
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

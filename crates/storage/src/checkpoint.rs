@@ -472,6 +472,20 @@ pub(crate) fn encode_checkpoint_body_with_changes<'a>(
             ));
         }
     }
+    // A separate record kind: checkpoints without active backfill cursors keep
+    // their exact pre-change bytes, and older binaries reject this line.
+    for (property_id, last_record_id) in image.catalog.property_backfill_cursors() {
+        if image
+            .catalog
+            .property_descriptor(property_id)
+            .is_some_and(|property| property.state == hawdb_core::SchemaObjectState::Backfill)
+        {
+            body.push_str(&format!(
+                "property_backfill_cursor\t{}\t{}\n",
+                property_id.0, last_record_id
+            ));
+        }
+    }
     for constraint in image.catalog.unique_constraints() {
         let ConstraintSubject::Node(label_id) = constraint.subject else {
             continue;
@@ -1135,6 +1149,16 @@ pub fn parse_checkpoint(
                 if !catalog.set_property_default(id, Some(default)) {
                     return Err(HawDBError::Storage(format!(
                         "checkpoint property default references missing property {}",
+                        id.0
+                    )));
+                }
+            }
+            ["property_backfill_cursor", raw_id, raw_cursor] => {
+                let id = PropertyId(parse_u32(raw_id, "property backfill cursor id")?);
+                let last_record_id = parse_u64(raw_cursor, "property backfill cursor")?;
+                if !catalog.set_property_backfill_cursor(id, Some(last_record_id)) {
+                    return Err(HawDBError::Storage(format!(
+                        "checkpoint property backfill cursor references missing or non-backfill property {}",
                         id.0
                     )));
                 }

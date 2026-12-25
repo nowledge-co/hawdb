@@ -620,6 +620,15 @@ pub enum WalOp {
         property: String,
         state: SchemaObjectState,
     },
+    /// Advances the durable resume cursor for an in-progress property
+    /// `DEFAULT` backfill. Encoded as a distinct binary op code so older
+    /// binaries fail closed instead of dropping the cursor.
+    AdvancePropertyBackfillCursor {
+        table_kind: TableKind,
+        table: String,
+        property: String,
+        last_record_id: u64,
+    },
     GcTableDescriptor {
         table_kind: TableKind,
         table: String,
@@ -778,6 +787,7 @@ impl WalOp {
             | WalOp::CreateProperty { .. }
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
+            | WalOp::AdvancePropertyBackfillCursor { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
@@ -881,6 +891,18 @@ impl WalEntry {
                 encode_string(table),
                 encode_string(property),
                 encode_schema_object_state(*state)
+            ),
+            WalOp::AdvancePropertyBackfillCursor {
+                table_kind,
+                table,
+                property,
+                last_record_id,
+            } => format!(
+                "advance_property_backfill_cursor\t{}\t{}\t{}\t{}",
+                encode_table_kind(*table_kind),
+                encode_string(table),
+                encode_string(property),
+                last_record_id
             ),
             WalOp::GcTableDescriptor { table_kind, table } => format!(
                 "gc_table_descriptor\t{}\t{}",
@@ -1095,6 +1117,18 @@ fn encode_wal_op_for_batch(op: &WalOp) -> Result<String> {
             encode_string(table),
             encode_string(property),
             encode_schema_object_state(*state)
+        ),
+        WalOp::AdvancePropertyBackfillCursor {
+            table_kind,
+            table,
+            property,
+            last_record_id,
+        } => format!(
+            "advance_property_backfill_cursor,{},{},{},{}",
+            encode_table_kind(*table_kind),
+            encode_string(table),
+            encode_string(property),
+            last_record_id
         ),
         WalOp::GcTableDescriptor { table_kind, table } => {
             format!(
@@ -1362,6 +1396,7 @@ pub fn apply_wal_op_to_snapshot(
         | WalOp::CreateProperty { .. }
         | WalOp::AlterTableState { .. }
         | WalOp::AlterPropertyState { .. }
+        | WalOp::AdvancePropertyBackfillCursor { .. }
         | WalOp::GcTableDescriptor { .. }
         | WalOp::GcPropertyDescriptor { .. }
         | WalOp::CreateIndex { .. }

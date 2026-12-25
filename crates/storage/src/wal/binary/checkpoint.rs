@@ -368,6 +368,18 @@ fn encode_op_body(op: &WalOp, out: &mut Output<'_>) -> Result<u64> {
             out.field_varint(4, schema_object_state_code(*state))?;
             OP_ALTER_PROPERTY_STATE
         }
+        WalOp::AdvancePropertyBackfillCursor {
+            table_kind,
+            table,
+            property,
+            last_record_id,
+        } => {
+            out.field_varint(1, table_kind_code(*table_kind))?;
+            out.string(2, table)?;
+            out.string(3, property)?;
+            out.field_varint(4, *last_record_id)?;
+            OP_ADVANCE_PROPERTY_BACKFILL_CURSOR
+        }
         WalOp::GcTableDescriptor { table_kind, table } => {
             out.field_varint(1, table_kind_code(*table_kind))?;
             out.string(2, table)?;
