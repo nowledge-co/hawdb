@@ -18,6 +18,7 @@ use hawdb_cypher::{
     ProjectionClause, QueryPipeline, RelationshipPattern,
 };
 
+mod correlated;
 mod endpoints;
 mod graph_slots;
 mod imports;
@@ -1581,6 +1582,25 @@ fn bind_read_clauses_scoped(
 ) -> Result<(LogicalPlan, Scope)> {
     for (clause_index, clause) in clauses.iter().enumerate() {
         match &clause.kind {
+            ClauseKind::CorrelatedCall {
+                import,
+                pattern,
+                projection,
+            } => {
+                let (mut expression, variable) =
+                    correlated::bind(&scope, import, pattern, projection, parameters)?;
+                let needed = imports::for_expression(&mut expression, &scope)?;
+                let incoming = input
+                    .take()
+                    .ok_or_else(|| HawDBError::Semantic("CALL needs an input row".into()))?;
+                let input_plan = imports::restore(incoming, &scope, &needed);
+                scope.0.insert(variable.clone(), BindingType::Scalar);
+                input = Some(LogicalPlan::UnwindRows {
+                    expression,
+                    variable,
+                    input: Box::new(input_plan),
+                });
+            }
             ClauseKind::UnwindExpression { source, variable } => {
                 if scope.0.contains_key(variable) {
                     return Err(HawDBError::Semantic(format!(

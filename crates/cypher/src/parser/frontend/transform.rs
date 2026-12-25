@@ -103,7 +103,44 @@ impl Transformer<'_> {
         for child in nodes {
             let name = self.tree.node(child).name.expect("clause rule");
             if name == "call_clause" {
-                clauses.push(self.procedure_clause(child, depth)?);
+                if let [import, pattern, projection] = self.tree.children(child)
+                    && self.tokens[self.tree.node(child).start + 1].kind
+                        == super::lexer::TokenKind::LeftParen
+                {
+                    let (import, pattern, projection) = (*import, *pattern, *projection);
+                    let import = self.ident(import).into_owned();
+                    let matched = self.graph_clause(pattern, depth, anonymous)?;
+                    let ClauseKind::Match {
+                        optional: false,
+                        mut patterns,
+                        predicate: None,
+                    } = matched.kind
+                    else {
+                        return Err(self.error(child, "CALL requires a simple MATCH without WHERE"));
+                    };
+                    if patterns.len() != 1
+                        || patterns[0].first.variable != import
+                        || patterns[0].first.anonymous
+                    {
+                        return Err(
+                            self.error(child, "CALL pattern must start at its imported node")
+                        );
+                    }
+                    let returned = self.projection_clause(projection, depth, anonymous)?;
+                    let ClauseKind::Return(projection) = returned.kind else {
+                        return Err(self.error(child, "CALL requires RETURN"));
+                    };
+                    clauses.push(self.source(
+                        child,
+                        ClauseKind::CorrelatedCall {
+                            import,
+                            pattern: Box::new(patterns.remove(0)),
+                            projection: Box::new(projection),
+                        },
+                    ));
+                } else {
+                    clauses.push(self.procedure_clause(child, depth)?);
+                }
                 continue;
             }
             if matches!(name, "with_clause" | "return_clause") {
@@ -111,6 +148,23 @@ impl Transformer<'_> {
             } else {
                 clauses.push(self.graph_clause(child, depth, anonymous)?);
             }
+        }
+        if clauses
+            .iter()
+            .any(|c| matches!(c.kind, ClauseKind::CorrelatedCall { .. }))
+            && clauses.iter().any(|c| {
+                !matches!(
+                    c.kind,
+                    ClauseKind::Match { .. }
+                        | ClauseKind::With(_)
+                        | ClauseKind::Return(_)
+                        | ClauseKind::CorrelatedCall { .. }
+                        | ClauseKind::Unwind { .. }
+                        | ClauseKind::UnwindExpression { .. }
+                )
+            })
+        {
+            return Err(self.error(node, "correlated CALL requires a read-only pipeline"));
         }
         if !matches!(
             clauses.last().map(|clause| &clause.kind),

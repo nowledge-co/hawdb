@@ -43,6 +43,11 @@ pub enum ClauseKind {
         procedure: ProcedureCall,
         yields: Vec<YieldItem>,
     },
+    CorrelatedCall {
+        import: String,
+        pattern: Box<MatchPattern>,
+        projection: Box<ProjectionClause>,
+    },
     Create(Vec<MatchPattern>),
     Merge {
         pattern: MatchPattern,

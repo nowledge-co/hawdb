@@ -1040,3 +1040,66 @@ fn seeded_pattern_comprehensions_equal_the_unseeded_pattern() {
     );
     assert_eq!(loop_weight, [vec![Value::Float(1.0)]]);
 }
+
+#[test]
+fn correlated_call_ranks_each_import_independently() {
+    let mut db = Database::new();
+    for (id, score) in [(1, "0"), (2, "0"), (3, "10"), (4, "20"), (5, "NULL")] {
+        db.query(&format!("CREATE (:Person {{id:{id},score:{score}}})"))
+            .unwrap();
+    }
+    for (a, b) in [(1, 3), (1, 4), (1, 4), (1, 5), (2, 3)] {
+        db.query(&format!(
+            "MATCH (a:Person {{id:{a}}}), (b:Person {{id:{b}}}) CREATE (a)-[:EDGE]->(b)"
+        ))
+        .unwrap();
+    }
+    let q="MATCH (a:Person) CALL (a) { MATCH (a)-[:EDGE]->(b:Person) RETURN b.id AS neighbor ORDER BY b.score DESC LIMIT $k } RETURN a.id AS id, neighbor ORDER BY id, neighbor";
+    for (k, expected) in [
+        (1, vec![(1, 5), (2, 3)]),
+        (2, vec![(1, 4), (1, 5), (2, 3)]),
+        (0, vec![]),
+        (3, vec![(1, 4), (1, 4), (1, 5), (2, 3)]),
+    ] {
+        let params = std::collections::BTreeMap::from([("k".into(), Value::Int(k))]);
+        let out = db.query_with_params(q, &params).unwrap();
+        let actual: Vec<_> = out
+            .rows
+            .iter()
+            .map(|r| (r["id"].clone(), r["neighbor"].clone()))
+            .collect();
+        assert_eq!(
+            actual,
+            expected
+                .into_iter()
+                .map(|(a, b)| (Value::Int(a), Value::Int(b)))
+                .collect::<Vec<_>>()
+        );
+    }
+    let repeated="UNWIND [1,1] AS id MATCH (a:Person {id:id}) CALL (a) { MATCH (a)-[:EDGE]->(b) RETURN b.id AS n ORDER BY n LIMIT 1 } RETURN n";
+    let out = db.query(repeated).unwrap();
+    assert_eq!(out.rows.len(), 2);
+    assert!(out.rows.iter().all(|row| row["n"] == Value::Int(3)));
+    for invalid in [
+        q.replace("CALL (a)", "CALL (x)"),
+        q.replace("AS neighbor", "AS a"),
+        q.replace("LIMIT $k", "LIMIT -1"),
+        q.replace("LIMIT $k", ""),
+        q.replace("b.id AS neighbor", "missing.id AS neighbor")
+            .replace("$k", "2"),
+        q.replace(
+            "RETURN a.id AS id, neighbor ORDER BY id, neighbor",
+            "DELETE a",
+        )
+        .replace("$k", "1"),
+    ] {
+        assert!(
+            db.query_with_params(
+                &invalid,
+                &std::collections::BTreeMap::from([("k".into(), Value::Int(1))])
+            )
+            .is_err(),
+            "{invalid}"
+        );
+    }
+}

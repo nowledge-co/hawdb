@@ -269,6 +269,7 @@ fn qualified_cypher(statement: &cypher::Statement) -> bool {
                         && qualified_sets(on_create)
                         && qualified_sets(on_match)
                 }
+                C::CorrelatedCall { .. } => false,
                 C::Set(sets) => qualified_sets(sets),
                 C::Unwind { source, .. } => value_is_deterministic(source),
                 C::UnwindExpression { source, .. } => {

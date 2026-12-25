@@ -965,6 +965,7 @@ pub(super) fn statement_uses_plan_cache(statement: &cypher::Statement) -> bool {
                     cypher::ClauseKind::LoadCsv(_) => true,
                     cypher::ClauseKind::Unwind { .. }
                     | cypher::ClauseKind::UnwindExpression { .. }
+                    | cypher::ClauseKind::CorrelatedCall { .. }
                     | cypher::ClauseKind::Create(_)
                     | cypher::ClauseKind::Merge { .. }
                     | cypher::ClauseKind::Set(_)

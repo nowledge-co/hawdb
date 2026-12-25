@@ -2138,7 +2138,20 @@ rule r_sum_allowing_aggregates(depth:Depth) -> NodeId =
 
  rule u_legacy_trailing_comma(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(([token if token.kind == TokenKind::Comma] { () } / fail("','"))) end:position!() {? cx.node(149,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
- rule call_clause(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(((([token if token.is_keyword(cx.input, "CALL")] { () } / fail("CALL"))) c1:(u_procedure(depth.descend(0,0))) c2:((saved:diagnostic() begin:position!() result:(c:(u_yields(depth.descend(0,0))) { Some(c) } / restore_absence(begin,saved) { None }) { result })) { (c1,c2) })) end:position!() {? cx.node(150,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
+ rule call_clause(depth:Depth) -> NodeId = correlated_call(depth) / procedure_call_clause(depth)
+ rule correlated_call(depth:Depth) -> NodeId
+    = mark:capture_mark() result:((enter(depth) start:position!()
+      [token if token.is_keyword(cx.input,"CALL")]
+      [token if token.kind == TokenKind::LeftParen]
+      import:v_identifier(depth.descend(0,0))
+      [token if token.kind == TokenKind::RightParen]
+      [token if token.kind == TokenKind::LeftBrace]
+      pattern:match_clause(depth.descend(0,0))
+      projection:return_clause(depth.descend(0,0))
+      [token if token.kind == TokenKind::RightBrace] end:position!()
+      {? cx.node(150,start,end,(import,pattern,projection)) })
+      / rewind_capture(mark,false) rejected:expected!("correlated CALL") {rejected}) {result}
+ rule procedure_call_clause(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(((([token if token.is_keyword(cx.input, "CALL")] { () } / fail("CALL"))) c1:(u_procedure(depth.descend(0,0))) c2:((saved:diagnostic() begin:position!() result:(c:(u_yields(depth.descend(0,0))) { Some(c) } / restore_absence(begin,saved) { None }) { result })) { (c1,c2) })) end:position!() {? cx.node(150,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
  rule u_procedure(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:((c0:(v_identifier(depth.descend(0,0))) c1:(((([token if token.kind == TokenKind::LeftParen] { () } / fail("'('"))) c1:((saved:diagnostic() begin:position!() result:(c:((c0:(u_arg(depth.descend(0,0))) c1:((saved:diagnostic() begin:position!() result:(c:(((([token if token.kind == TokenKind::Comma] { () } / fail("','"))) c1:(u_arg(depth.descend(0,0))) { (c1,) })) { c } / failed:repetition_stop(begin,saved) { failed }) { result })*) { (c0,c1) })) { Some(c) } / restore_absence(begin,saved) { None }) { result })) (([token if token.kind == TokenKind::RightParen] { () } / fail("')'"))) { (c1,) })) { (c0,c1) })) end:position!() {? cx.node(151,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
