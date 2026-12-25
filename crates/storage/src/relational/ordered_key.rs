@@ -67,18 +67,27 @@ impl OrderedRelationalKeyError {
     }
 }
 
-pub(super) fn encode_ordered_relational_key(
+pub(super) fn encode_ordered_relational_key_into(
     key: &RelationalKey,
-) -> Result<Vec<u8>, OrderedRelationalKeyError> {
+    encoded: &mut Vec<u8>,
+) -> Result<(), OrderedRelationalKeyError> {
     if key.0.is_empty() {
         return Err(OrderedRelationalKeyError::Corrupt(
             "key contains no values".to_string(),
         ));
     }
-    let mut encoded = Vec::new();
+    encoded.clear();
     for value in &key.0 {
-        encode_ordered_relational_value(&mut encoded, value)?;
+        encode_ordered_relational_value(encoded, value)?;
     }
+    Ok(())
+}
+
+pub(super) fn encode_ordered_relational_key(
+    key: &RelationalKey,
+) -> Result<Vec<u8>, OrderedRelationalKeyError> {
+    let mut encoded = Vec::new();
+    encode_ordered_relational_key_into(key, &mut encoded)?;
     Ok(encoded)
 }
 
