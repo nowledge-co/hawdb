@@ -434,6 +434,86 @@ fn streaming_operators_reuse_ledger_accounts_across_many_batches() {
 }
 
 #[test]
+fn node_column_lookup_reuses_ledger_accounts_across_many_batches() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Item");
+    let run_with_rows = |count: usize| {
+        let store = store::ReadFixture {
+            nodes: (0..count)
+                .map(|id| NodeRecord {
+                    id: NodeId(id as u64),
+                    labels: [label].into_iter().collect(),
+                    properties: BTreeMap::from([("id".into(), Value::Int(id as i64))]),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let plan = PhysicalPlan::NodeColumnLookupExec {
+            variable: "target".into(),
+            label: "Item".into(),
+            property: "id".into(),
+            column: "key".into(),
+            optional: false,
+            node_visibility_predicate: None,
+            input: Box::new(PhysicalPlan::ProjectExec {
+                items: vec![Projection {
+                    name: "key".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "n".into(),
+                        property: "id".into(),
+                    },
+                }],
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "n".into(),
+                    label: "Item".into(),
+                }),
+            }),
+        };
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(4 * 1024 * 1024),
+            blocking_operator_bytes: nz(256 * 1024),
+            batch_payload_bytes: nz(128 * 1024),
+            batch_rows: nz(1),
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = QueryExecutionObserver::new(&plan);
+        let mut matched = 0usize;
+        run_plan_with_observer(
+            &plan,
+            TestRun {
+                catalog: &catalog,
+                store: &store,
+                memory: &memory,
+                ledger: &ledger,
+                observer: &observer,
+                host_scorer: None,
+                execution_limit: ExecutionLimit::unlimited(),
+            },
+            &mut |batch| {
+                matched += batch.len();
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(matched, count);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.used_bytes, 0);
+        snapshot.account_count
+    };
+
+    let small_accounts = run_with_rows(16);
+    let large_accounts = run_with_rows(128);
+    eprintln!(
+        "node_column_lookup_accounts: 16_batches={small_accounts} 128_batches={large_accounts}"
+    );
+    assert_eq!(
+        small_accounts, large_accounts,
+        "NodeColumnLookupExec must reuse ledger accounts across batches instead of growing Θ(batches)"
+    );
+}
+
+#[test]
 fn aggregate_count_sum_avg_distinct_deduplicates_incrementally_under_tight_budget() {
     let mut catalog = Catalog::default();
     let label = catalog.get_or_create_label("Event");

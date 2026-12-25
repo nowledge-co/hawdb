@@ -6,7 +6,6 @@
 
 use super::*;
 use crate::store::admit_graph_read;
-use crate::QueryMemoryClass;
 use hawdb_storage_contracts::read_view::{
     AdmittedVec, ControlledGraphReadAllocator, GraphReadAdmission, GraphReadAllocation,
 };
@@ -42,12 +41,8 @@ fn binding_overhead(variable: &str) -> usize {
 pub(super) fn allocation_vector(
     context: NodeScanContext<'_>,
 ) -> Result<AdmittedVec<Box<dyn GraphReadAllocation>>> {
-    let account = context.memory_account.sibling(
-        QueryMemoryClass::ExternalRead,
-        "full node scan permit storage",
-        context.memory_account.budget_bytes(),
-    );
-    let mut allocate = |bytes| admit_graph_read(&account, context.task_context, bytes);
+    let mut allocate =
+        |bytes| admit_graph_read(context.memory_account, context.task_context, bytes);
     AdmittedVec::new(&GraphReadAdmission::new(&mut allocate))
 }
 
