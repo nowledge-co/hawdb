@@ -105,7 +105,7 @@ impl Database {
         &mut self,
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<(DatabaseTransactionRuntime, DatabaseTransactionState)> {
-        self.runtime.get_mut_for_task(task)?;
+        self.runtime.get_mut_for_begin_transaction(task)?;
         Ok((
             DatabaseTransactionRuntime::from_database(self)?,
             DatabaseTransactionState::from_database(self)?,
