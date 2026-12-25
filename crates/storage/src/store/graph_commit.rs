@@ -2303,7 +2303,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         state: SchemaObjectState,
     ) -> Result<()> {
         let Some(table_id) = self.working_catalog.table_id(table_kind, &table) else {
-            return Err(HawDBError::Storage(format!(
+            return Err(HawDBError::Semantic(format!(
                 "schema table '{table}' does not exist"
             )));
         };
@@ -2311,12 +2311,12 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
             .working_catalog
             .property_descriptor_id(table_id, &property)
         else {
-            return Err(HawDBError::Storage(format!(
+            return Err(HawDBError::Semantic(format!(
                 "schema property '{table}.{property}' does not exist"
             )));
         };
         let Some(descriptor) = self.working_catalog.property_descriptor(id) else {
-            return Err(HawDBError::Storage(format!(
+            return Err(HawDBError::Semantic(format!(
                 "schema property '{table}.{property}' does not exist"
             )));
         };
@@ -2356,7 +2356,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         default: hawdb_core::PropertyDefault,
     ) -> Result<()> {
         let Some(table_id) = self.working_catalog.table_id(table_kind, &table) else {
-            return Err(HawDBError::Storage(format!(
+            return Err(HawDBError::Semantic(format!(
                 "schema table '{table}' does not exist"
             )));
         };
@@ -2364,12 +2364,12 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
             .working_catalog
             .property_descriptor_id(table_id, &property)
         else {
-            return Err(HawDBError::Storage(format!(
+            return Err(HawDBError::Semantic(format!(
                 "schema property '{table}.{property}' does not exist"
             )));
         };
         let Some(descriptor) = self.working_catalog.property_descriptor(id) else {
-            return Err(HawDBError::Storage(format!(
+            return Err(HawDBError::Semantic(format!(
                 "schema property '{table}.{property}' does not exist"
             )));
         };
@@ -2412,6 +2412,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         });
         self.working_catalog
             .set_property_default(id, Some(declared));
+        self.defaults_declared = true;
         if needs_backfill {
             self.ops.push(WalOp::AlterPropertyState {
                 table_kind,

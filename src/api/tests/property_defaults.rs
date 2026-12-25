@@ -1007,8 +1007,20 @@ fn alter_property_set_default_backfills_with_cursor_and_recovers() {
             .unwrap_err();
         db.query("ALTER PROPERTY ON NODE TABLE Item(score) SET DEFAULT 'bad'")
             .unwrap_err();
-        db.query("ALTER PROPERTY ON NODE TABLE Item(missing) SET DEFAULT 1")
+        let err = db
+            .query("ALTER PROPERTY ON NODE TABLE MissingTable(score) SET DEFAULT 1")
             .unwrap_err();
+        assert!(
+            matches!(err, HawDBError::Semantic(_)),
+            "expected Semantic for missing table, got: {err:?}"
+        );
+        let err = db
+            .query("ALTER PROPERTY ON NODE TABLE Item(missing) SET DEFAULT 1")
+            .unwrap_err();
+        assert!(
+            matches!(err, HawDBError::Semantic(_)),
+            "expected Semantic for missing property, got: {err:?}"
+        );
 
         // Seed nodes: 6 lacking `score`, 1 explicit NULL, 1 present value.
         for i in 0..6 {
@@ -1161,4 +1173,28 @@ fn alter_property_set_default_backfills_with_cursor_and_recovers() {
     }
 
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn alter_property_set_default_applies_in_same_batch_on_catalog_without_prior_defaults() {
+    let mut db = Database::new();
+    db.query("CREATE NODE TABLE Fresh").unwrap();
+    db.query("CREATE PROPERTY ON NODE TABLE Fresh(tag) TYPE STRING")
+        .unwrap();
+    db.run_schema_maintenance().unwrap();
+    db.run_schema_maintenance().unwrap();
+    assert_eq!(schema_state(&db, "Fresh", "tag"), SchemaObjectState::Public);
+
+    // Stage ALTER PROPERTY SET DEFAULT and CREATE in the same transaction on a
+    // catalog that previously had no property defaults declared.
+    let mut tx = db.begin_transaction().unwrap();
+    tx.query("ALTER PROPERTY ON NODE TABLE Fresh(tag) SET DEFAULT 'same_tx'")
+        .unwrap();
+    tx.query("CREATE (:Fresh {id: 'n1'})").unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(
+        node_value(&mut db, "Fresh", "n1", "tag"),
+        Value::String("same_tx".into())
+    );
 }
