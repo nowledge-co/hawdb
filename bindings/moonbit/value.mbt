@@ -203,7 +203,7 @@ pub fn QueryResult::is_empty(self : QueryResult) -> Bool {
 ///|
 /// Resolve a column name to its positional index once for repeated row loops.
 pub fn QueryResult::column_index(self : QueryResult, column : String) -> Int32? {
-  for i = 0; i < self.columns.length(); i = i + 1 {
+  for i in 0..<self.columns.length() {
     if self.columns[i] == column {
       return Some(i)
     }
@@ -220,7 +220,7 @@ pub fn QueryResult::get(
   if row < 0 || row >= self.rows.length() {
     return None
   }
-  for i = 0; i < self.columns.length(); i = i + 1 {
+  for i in 0..<self.columns.length() {
     if self.columns[i] == column {
       return Some(self.rows[row][i])
     }

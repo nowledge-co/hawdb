@@ -9,27 +9,55 @@
 
 ///|
 #borrow(handle)
-extern "C" fn ffi_disk_capacity_policy(handle : NativeHandle) -> Bytes = "moonbit_hawdb_disk_capacity_policy"
+extern "C" fn ffi_is_in_memory(handle : NativeHandle) -> Int32 = "moonbit_hawdb_is_in_memory"
 
 ///|
-#borrow(handle, policy_json)
+#borrow(handle)
+extern "C" fn ffi_deployment_profile(handle : NativeHandle) -> Int32 = "moonbit_hawdb_deployment_profile"
+
+///|
+#borrow(handle)
+extern "C" fn ffi_refresh_runtime_resources(handle : NativeHandle) -> Int32 = "moonbit_hawdb_refresh_runtime_resources"
+
+///|
+#borrow(handle, out_epoch)
+extern "C" fn ffi_commit_epoch(
+  handle : NativeHandle,
+  out_epoch : Ref[UInt64],
+) -> Int32 = "moonbit_hawdb_commit_epoch"
+
+///|
+#borrow(handle, out_epoch)
+extern "C" fn ffi_graph_change_commit_epoch(
+  handle : NativeHandle,
+  out_epoch : Ref[UInt64],
+) -> Int32 = "moonbit_hawdb_graph_change_commit_epoch"
+
+///|
+#borrow(handle, out_slots)
+extern "C" fn ffi_disk_capacity_policy(
+  handle : NativeHandle,
+  out_slots : FixedArray[UInt64],
+) -> Int32 = "moonbit_hawdb_disk_capacity_policy"
+
+///|
+#borrow(handle)
 extern "C" fn ffi_set_disk_capacity_policy(
   handle : NativeHandle,
-  policy_json : Bytes,
-  policy_len : Int32,
-) -> Bytes = "moonbit_hawdb_set_disk_capacity_policy"
+  has_policy : Int32,
+  stop_percent : Int32,
+  warning_percent : Int32,
+  recovery_percent : Int32,
+  has_max_bytes : Int32,
+  max_bytes : UInt64,
+) -> Int32 = "moonbit_hawdb_set_disk_capacity_policy"
 
 ///|
-#borrow(handle)
-extern "C" fn ffi_disk_capacity_snapshot(handle : NativeHandle) -> Bytes = "moonbit_hawdb_disk_capacity_snapshot"
-
-///|
-#borrow(handle)
-extern "C" fn ffi_runtime_status(handle : NativeHandle) -> Bytes = "moonbit_hawdb_runtime_status"
-
-///|
-#borrow(handle)
-extern "C" fn ffi_refresh_runtime_resources(handle : NativeHandle) -> Bytes = "moonbit_hawdb_refresh_runtime_resources"
+#borrow(handle, out_slots)
+extern "C" fn ffi_disk_capacity_snapshot(
+  handle : NativeHandle,
+  out_slots : FixedArray[UInt64],
+) -> Int32 = "moonbit_hawdb_disk_capacity_snapshot"
 
 ///|
 #borrow(handle, path)
@@ -37,7 +65,7 @@ extern "C" fn ffi_write_slow_query_log_jsonl(
   handle : NativeHandle,
   path : Bytes,
   path_len : Int32,
-) -> Bytes = "moonbit_hawdb_write_slow_query_log_jsonl"
+) -> Int32 = "moonbit_hawdb_write_slow_query_log_jsonl"
 
 ///|
 #borrow(handle, statement, params)
@@ -54,32 +82,47 @@ extern "C" fn ffi_explain_analyze(
 extern "C" fn ffi_list_branches(handle : NativeHandle) -> Bytes = "moonbit_hawdb_list_branches"
 
 ///|
-#borrow(handle, selector_json)
+#borrow(handle, selector_value)
 extern "C" fn ffi_describe_branch(
   handle : NativeHandle,
-  selector_json : Bytes,
+  selector_kind : Int32,
+  selector_value : Bytes,
   selector_len : Int32,
 ) -> Bytes = "moonbit_hawdb_describe_branch"
 
 ///|
-#borrow(handle, request_json)
+#borrow(handle, parent_value, idempotency_key, name, owner)
 extern "C" fn ffi_create_branch(
   handle : NativeHandle,
-  request_json : Bytes,
-  request_len : Int32,
+  parent_kind : Int32,
+  parent_value : Bytes,
+  parent_len : Int32,
+  expected_source_commit_epoch : UInt64,
+  idempotency_key : Bytes,
+  idempotency_len : Int32,
+  has_name : Int32,
+  name : Bytes,
+  name_len : Int32,
+  has_owner : Int32,
+  owner : Bytes,
+  owner_len : Int32,
 ) -> Bytes = "moonbit_hawdb_create_branch"
 
 ///|
-#borrow(handle, selector_json)
+#borrow(handle, selector_value)
 extern "C" fn ffi_delete_branch(
   handle : NativeHandle,
-  selector_json : Bytes,
+  selector_kind : Int32,
+  selector_value : Bytes,
   selector_len : Int32,
 ) -> Bytes = "moonbit_hawdb_delete_branch"
 
 ///|
-#borrow(handle)
-extern "C" fn ffi_export_dump_archive(handle : NativeHandle) -> Bytes = "moonbit_hawdb_export_dump_archive"
+#borrow(handle, report_out)
+extern "C" fn ffi_export_dump_archive(
+  handle : NativeHandle,
+  report_out : Ref[Bytes],
+) -> Bytes = "moonbit_hawdb_export_dump_archive"
 
 ///|
 #borrow(archive)
@@ -137,13 +180,8 @@ pub(all) struct DiskCapacitySnapshot {
 pub fn DiskCapacitySnapshot::admits_mutation(
   self : DiskCapacitySnapshot,
 ) -> Bool {
-  if !self.observation_known {
-    return false
-  }
-  match self.state {
-    DiskCapacityState::Healthy | DiskCapacityState::Low => true
-    DiskCapacityState::Unknown | DiskCapacityState::Stopped => false
-  }
+  self.observation_known &&
+  self.state is (DiskCapacityState::Healthy | DiskCapacityState::Low)
 }
 
 ///|
@@ -179,27 +217,6 @@ pub(all) struct BranchInfo {
 }
 
 ///|
-fn json_opt_u64(
-  fields : Map[String, Json],
-  key : String,
-) -> Result[UInt64?, HawdbError] {
-  match fields.get(key) {
-    None | Some(Json::Null) => Ok(None)
-    Some(Json::Number(_, repr=Some(token))) => {
-      let n = @string.parse_uint64(token[:]) catch {
-        _ =>
-          return Err(
-            HawdbError::Codec("invalid u64 field " + key + ": " + token),
-          )
-      }
-      Ok(Some(n))
-    }
-    Some(Json::Number(v, repr=None)) => Ok(Some(v.to_uint64()))
-    _ => Err(HawdbError::Codec("invalid optional u64 field: " + key))
-  }
-}
-
-///|
 fn json_opt_str(
   fields : Map[String, Json],
   key : String,
@@ -212,155 +229,146 @@ fn json_opt_str(
 }
 
 ///|
-fn decode_disk_capacity_policy_json(
-  value : Json,
-) -> Result[DiskCapacityPolicy, HawdbError] {
-  let fields = match value {
-    Json::Object(f) => f
-    _ => return Err(HawdbError::Codec("disk_capacity_policy must be an object"))
-  }
-  let stop_percent = match json_i32(fields, "stop_percent") {
+fn field_u64(
+  fields : Map[String, Json],
+  key : String,
+) -> UInt64 raise HawdbError {
+  match json_u64(fields, key) {
     Ok(v) => v
-    Err(err) => return Err(err)
+    Err(err) => raise err
   }
-  let warning_percent = match json_i32(fields, "warning_percent") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let recovery_percent = match json_i32(fields, "recovery_percent") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let max_bytes = match json_opt_u64(fields, "max_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  Ok({ stop_percent, warning_percent, recovery_percent, max_bytes, })
 }
 
 ///|
-fn decode_disk_capacity_snapshot_json(
-  value : Json,
-) -> Result[DiskCapacitySnapshot, HawdbError] {
-  let fields = match value {
-    Json::Object(f) => f
-    _ =>
-      return Err(HawdbError::Codec("disk_capacity_snapshot must be an object"))
-  }
-  let state = match json_str(fields, "state") {
-    Ok("unknown") => DiskCapacityState::Unknown
-    Ok("healthy") => DiskCapacityState::Healthy
-    Ok("low") => DiskCapacityState::Low
-    Ok("stopped") => DiskCapacityState::Stopped
-    Ok(other) =>
-      return Err(HawdbError::Codec("unknown disk capacity state: " + other))
-    Err(err) => return Err(err)
-  }
-  let observation_known = match json_bool(fields, "observation_known") {
+fn field_u32(
+  fields : Map[String, Json],
+  key : String,
+) -> UInt32 raise HawdbError {
+  match json_u32(fields, key) {
     Ok(v) => v
-    Err(err) => return Err(err)
+    Err(err) => raise err
   }
-  let available_bytes = match json_opt_u64(fields, "available_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let total_bytes = match json_opt_u64(fields, "total_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let tf = match fields.get("thresholds") {
-    Some(Json::Object(f)) => f
-    _ => return Err(HawdbError::Codec("missing thresholds object"))
-  }
-  let stop_bytes = match json_u64(tf, "stop_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let warning_bytes = match json_u64(tf, "warning_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let recovery_bytes = match json_u64(tf, "recovery_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  Ok({
-    state,
-    observation_known,
-    available_bytes,
-    total_bytes,
-    thresholds: { stop_bytes, warning_bytes, recovery_bytes, },
-  })
 }
 
 ///|
-fn encode_branch_selector_json(selector : BranchSelector) -> Json {
+fn field_str(
+  fields : Map[String, Json],
+  key : String,
+) -> String raise HawdbError {
+  match json_str(fields, key) {
+    Ok(v) => v
+    Err(err) => raise err
+  }
+}
+
+///|
+fn field_opt_str(
+  fields : Map[String, Json],
+  key : String,
+) -> String? raise HawdbError {
+  match json_opt_str(fields, key) {
+    Ok(v) => v
+    Err(err) => raise err
+  }
+}
+
+///|
+fn encode_branch_selector_parts(selector : BranchSelector) -> (Int32, Bytes) {
   match selector {
-    BranchSelector::Id(id) =>
-      Json::object(
-        Map::from_array([
-          ("kind", Json::string("id")),
-          ("value", Json::string(id)),
-        ]),
-      )
-    BranchSelector::Name(name) =>
-      Json::object(
-        Map::from_array([
-          ("kind", Json::string("name")),
-          ("value", Json::string(name)),
-        ]),
-      )
+    BranchSelector::Name(name) => (0, @utf8.encode(name))
+    BranchSelector::Id(id) => (1, @utf8.encode(id))
   }
 }
 
 ///|
-fn decode_branch_info_json(value : Json) -> Result[BranchInfo, HawdbError] {
-  let fields = match value {
-    Json::Object(f) => f
-    _ => return Err(HawdbError::Codec("branch info must be an object"))
+fn decode_branch_info_json(value : Json) -> BranchInfo raise HawdbError {
+  guard value is Json::Object(fields) else {
+    raise HawdbError::Codec("branch info must be an object")
   }
-  let id = match json_str(fields, "id") {
-    Ok(v) => v
-    Err(err) => return Err(err)
+  let state : BranchLifecycleState = match field_str(fields, "state") {
+    "creating" => Creating
+    "ready" => Ready
+    "deleting" => Deleting
+    "deleted" => Deleted
+    other => raise HawdbError::Codec("unknown branch lifecycle state: " + other)
   }
-  let name = match json_str(fields, "name") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let parent_id = match json_opt_str(fields, "parent_id") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let source_commit_epoch = match json_u64(fields, "source_commit_epoch") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let metadata_revision = match json_u64(fields, "metadata_revision") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let state = match json_str(fields, "state") {
-    Ok("creating") => BranchLifecycleState::Creating
-    Ok("ready") => BranchLifecycleState::Ready
-    Ok("deleting") => BranchLifecycleState::Deleting
-    Ok("deleted") => BranchLifecycleState::Deleted
-    Ok(other) =>
-      return Err(HawdbError::Codec("unknown branch lifecycle state: " + other))
-    Err(err) => return Err(err)
-  }
-  let owner = match json_opt_str(fields, "owner") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  Ok({
-    id,
-    name,
-    parent_id,
-    source_commit_epoch,
-    metadata_revision,
+  {
+    id: field_str(fields, "id"),
+    name: field_str(fields, "name"),
+    parent_id: field_opt_str(fields, "parent_id"),
+    source_commit_epoch: field_u64(fields, "source_commit_epoch"),
+    metadata_revision: field_u64(fields, "metadata_revision"),
     state,
-    owner,
-  })
+    owner: field_opt_str(fields, "owner"),
+  }
+}
+
+///|
+fn decode_export_report_fields(
+  fields : Map[String, Json],
+) -> LogicalDumpExportReport raise HawdbError {
+  {
+    dump_format_version: field_u32(fields, "dump_format_version"),
+    persistent_format_version: field_u32(fields, "persistent_format_version"),
+    hawdb_version: field_str(fields, "hawdb_version"),
+    branch: field_opt_str(fields, "branch").unwrap_or(""),
+    commit_epoch: field_u64(fields, "commit_epoch"),
+    table_count: field_u64(fields, "table_count"),
+    table_row_count: field_u64(fields, "table_row_count"),
+    node_count: field_u64(fields, "node_count"),
+    relationship_count: field_u64(fields, "relationship_count"),
+    file_count: field_u64(fields, "file_count"),
+    total_bytes: field_u64(fields, "total_bytes"),
+    manifest_sha256: field_str(fields, "manifest_sha256"),
+  }
+}
+
+///|
+fn decode_verify_report_fields(
+  fields : Map[String, Json],
+) -> LogicalDumpVerifyReport raise HawdbError {
+  {
+    dump_format_version: field_u32(fields, "dump_format_version"),
+    source_hawdb_version: field_str(fields, "source_hawdb_version"),
+    source_persistent_format_version: field_u32(
+      fields, "source_persistent_format_version",
+    ),
+    branch: field_opt_str(fields, "branch").unwrap_or(""),
+    commit_epoch: field_u64(fields, "commit_epoch"),
+    table_count: field_u64(fields, "table_count"),
+    table_row_count: field_u64(fields, "table_row_count"),
+    node_count: field_u64(fields, "node_count"),
+    relationship_count: field_u64(fields, "relationship_count"),
+    file_count: field_u64(fields, "file_count"),
+    total_bytes: field_u64(fields, "total_bytes"),
+    manifest_sha256: field_str(fields, "manifest_sha256"),
+  }
+}
+
+///|
+fn decode_import_report_fields(
+  fields : Map[String, Json],
+) -> LogicalDumpImportReport raise HawdbError {
+  {
+    dump_format_version: field_u32(fields, "dump_format_version"),
+    source_hawdb_version: field_str(fields, "source_hawdb_version"),
+    source_persistent_format_version: field_u32(
+      fields, "source_persistent_format_version",
+    ),
+    persistent_format_version: field_u32(fields, "persistent_format_version"),
+    table_count: field_u64(fields, "table_count"),
+    table_row_count: field_u64(fields, "table_row_count"),
+    node_count: field_u64(fields, "node_count"),
+    relationship_count: field_u64(fields, "relationship_count"),
+    file_count: field_u64(fields, "file_count"),
+    total_bytes: field_u64(fields, "total_bytes"),
+    manifest_sha256: field_str(fields, "manifest_sha256"),
+  }
+}
+
+///|
+fn Database::handle_error(self : Database) -> HawdbError {
+  native_error(@utf8.decode_lossy(ffi_error(self.handle)))
 }
 
 ///|
@@ -369,22 +377,22 @@ fn decode_branch_info_json(value : Json) -> Result[BranchInfo, HawdbError] {
 pub fn Database::disk_capacity_policy(
   self : Database,
 ) -> Result[DiskCapacityPolicy?, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
+  let slots : FixedArray[UInt64] = FixedArray::make(6, 0UL)
+  if ffi_disk_capacity_policy(self.handle, slots) == 0 {
+    return Err(self.handle_error())
   }
-  let fields = match
-    parse_report_object(ffi_disk_capacity_policy(self.handle)) {
-    Ok(f) => f
-    Err(err) => return Err(err)
+  if slots[0] == 0UL {
+    return Ok(None)
   }
-  match fields.get("policy") {
-    None | Some(Json::Null) => Ok(None)
-    Some(v) =>
-      match decode_disk_capacity_policy_json(v) {
-        Ok(p) => Ok(Some(p))
-        Err(err) => Err(err)
-      }
-  }
+  let max_bytes : UInt64? = if slots[4] != 0UL { Some(slots[5]) } else { None }
+  Ok(
+    Some({
+      stop_percent: slots[1].to_int(),
+      warning_percent: slots[2].to_int(),
+      recovery_percent: slots[3].to_int(),
+      max_bytes,
+    }),
+  )
 }
 
 ///|
@@ -394,19 +402,28 @@ pub fn Database::set_disk_capacity_policy(
   self : Database,
   policy : DiskCapacityPolicy?,
 ) -> Result[Unit, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
+  let ok = match policy {
+    None => ffi_set_disk_capacity_policy(self.handle, 0, 0, 0, 0, 0, 0UL)
+    Some(p) => {
+      let (has_max, max_bytes) = match p.max_bytes {
+        Some(v) => (1, v)
+        None => (0, 0UL)
+      }
+      ffi_set_disk_capacity_policy(
+        self.handle,
+        1,
+        p.stop_percent,
+        p.warning_percent,
+        p.recovery_percent,
+        has_max,
+        max_bytes,
+      )
+    }
   }
-  let encoded = match policy {
-    Some(p) => @utf8.encode(disk_capacity_policy_to_json(p).stringify())
-    None => @utf8.encode("null")
-  }
-  match
-    unwrap_tagged_bytes(
-      ffi_set_disk_capacity_policy(self.handle, encoded, encoded.length()),
-    ) {
-    Ok(_) => Ok(())
-    Err(err) => Err(err)
+  if ok == 1 {
+    Ok(())
+  } else {
+    Err(self.handle_error())
   }
 }
 
@@ -416,42 +433,56 @@ pub fn Database::set_disk_capacity_policy(
 pub fn Database::disk_capacity_snapshot(
   self : Database,
 ) -> Result[DiskCapacitySnapshot?, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
+  let slots : FixedArray[UInt64] = FixedArray::make(10, 0UL)
+  if ffi_disk_capacity_snapshot(self.handle, slots) == 0 {
+    return Err(self.handle_error())
   }
-  let fields = match
-    parse_report_object(ffi_disk_capacity_snapshot(self.handle)) {
-    Ok(f) => f
-    Err(err) => return Err(err)
+  if slots[0] == 0UL {
+    return Ok(None)
   }
-  match fields.get("snapshot") {
-    None | Some(Json::Null) => Ok(None)
-    Some(v) =>
-      match decode_disk_capacity_snapshot_json(v) {
-        Ok(snap) => Ok(Some(snap))
-        Err(err) => Err(err)
-      }
+  let state : DiskCapacityState = match slots[1] {
+    0UL => Unknown
+    1UL => Healthy
+    2UL => Low
+    3UL => Stopped
+    other =>
+      return Err(
+        HawdbError::Codec(
+          "unknown disk capacity state code: " + other.to_string(),
+        ),
+      )
   }
-}
-
-///|
-fn Database::runtime_status_fields(
-  self : Database,
-) -> Result[Map[String, Json], HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
-  }
-  parse_report_object(ffi_runtime_status(self.handle))
+  Ok(
+    Some({
+      state,
+      observation_known: slots[2] != 0UL,
+      available_bytes: if slots[3] != 0UL {
+        Some(slots[4])
+      } else {
+        None
+      },
+      total_bytes: if slots[5] != 0UL {
+        Some(slots[6])
+      } else {
+        None
+      },
+      thresholds: {
+        stop_bytes: slots[7],
+        warning_bytes: slots[8],
+        recovery_bytes: slots[9],
+      },
+    }),
+  )
 }
 
 ///|
 /// Whether this handle backs an in-memory database rather than a durable path.
 pub fn Database::is_in_memory(self : Database) -> Result[Bool, HawdbError] {
-  let fields = match self.runtime_status_fields() {
-    Ok(f) => f
-    Err(err) => return Err(err)
+  match ffi_is_in_memory(self.handle) {
+    0 => Ok(false)
+    1 => Ok(true)
+    _ => Err(self.handle_error())
   }
-  json_bool(fields, "is_in_memory")
 }
 
 ///|
@@ -459,26 +490,22 @@ pub fn Database::is_in_memory(self : Database) -> Result[Bool, HawdbError] {
 pub fn Database::deployment_profile(
   self : Database,
 ) -> Result[DeploymentProfile, HawdbError] {
-  let fields = match self.runtime_status_fields() {
-    Ok(f) => f
-    Err(err) => return Err(err)
-  }
-  match json_str(fields, "deployment_profile") {
-    Ok("shared_host") => Ok(DeploymentProfile::SharedHost)
-    Ok("mobile_embedded") => Ok(DeploymentProfile::MobileEmbedded)
-    Ok(other) => Err(HawdbError::Codec("unknown deployment profile: " + other))
-    Err(err) => Err(err)
+  match ffi_deployment_profile(self.handle) {
+    0 => Ok(DeploymentProfile::SharedHost)
+    1 => Ok(DeploymentProfile::MobileEmbedded)
+    _ => Err(self.handle_error())
   }
 }
 
 ///|
 /// Return the database's current durable commit epoch.
 pub fn Database::commit_epoch(self : Database) -> Result[UInt64, HawdbError] {
-  let fields = match self.runtime_status_fields() {
-    Ok(f) => f
-    Err(err) => return Err(err)
+  let out : Ref[UInt64] = Ref(0UL)
+  if ffi_commit_epoch(self.handle, out) == 1 {
+    Ok(out.val)
+  } else {
+    Err(self.handle_error())
   }
-  json_u64(fields, "commit_epoch")
 }
 
 ///|
@@ -486,11 +513,12 @@ pub fn Database::commit_epoch(self : Database) -> Result[UInt64, HawdbError] {
 pub fn Database::graph_change_commit_epoch(
   self : Database,
 ) -> Result[UInt64, HawdbError] {
-  let fields = match self.runtime_status_fields() {
-    Ok(f) => f
-    Err(err) => return Err(err)
+  let out : Ref[UInt64] = Ref(0UL)
+  if ffi_graph_change_commit_epoch(self.handle, out) == 1 {
+    Ok(out.val)
+  } else {
+    Err(self.handle_error())
   }
-  json_u64(fields, "graph_change_commit_epoch")
 }
 
 ///|
@@ -499,17 +527,10 @@ pub fn Database::graph_change_commit_epoch(
 pub fn Database::refresh_runtime_resources(
   self : Database,
 ) -> Result[Bool, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
-  }
-  match unwrap_tagged_bytes(ffi_refresh_runtime_resources(self.handle)) {
-    Ok(payload) =>
-      if payload.length() == 1 {
-        Ok(payload[0] == b'\x01')
-      } else {
-        Err(HawdbError::Codec("invalid boolean response"))
-      }
-    Err(err) => Err(err)
+  match ffi_refresh_runtime_resources(self.handle) {
+    0 => Ok(false)
+    1 => Ok(true)
+    _ => Err(self.handle_error())
   }
 }
 
@@ -519,20 +540,16 @@ pub fn Database::write_slow_query_log_jsonl(
   self : Database,
   path : String,
 ) -> Result[Unit, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
-  }
   let path_bytes = @utf8.encode(path)
-  match
-    unwrap_tagged_bytes(
-      ffi_write_slow_query_log_jsonl(
-        self.handle,
-        path_bytes,
-        path_bytes.length(),
-      ),
-    ) {
-    Ok(_) => Ok(())
-    Err(err) => Err(err)
+  if ffi_write_slow_query_log_jsonl(
+      self.handle,
+      path_bytes,
+      path_bytes.length(),
+    ) ==
+    1 {
+    Ok(())
+  } else {
+    Err(self.handle_error())
   }
 }
 
@@ -572,21 +589,19 @@ pub fn Database::explain_analyze(
 pub fn Database::list_branches(
   self : Database,
 ) -> Result[Array[BranchInfo], HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
-  }
   let items = match parse_report_array(ffi_list_branches(self.handle)) {
     Ok(v) => v
     Err(err) => return Err(err)
   }
-  let out : Array[BranchInfo] = Array(capacity=items.length())
-  for item in items {
-    match decode_branch_info_json(item) {
-      Ok(info) => out.push(info)
-      Err(err) => return Err(err)
+  try {
+    let out : Array[BranchInfo] = Array(capacity=items.length())
+    for item in items {
+      out.push(decode_branch_info_json(item))
     }
+    Ok(out)
+  } catch {
+    err => Err(err)
   }
-  Ok(out)
 }
 
 ///|
@@ -595,20 +610,17 @@ pub fn Database::describe_branch(
   self : Database,
   selector : BranchSelector,
 ) -> Result[BranchInfo, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
-  }
-  let selector_bytes = @utf8.encode(
-    encode_branch_selector_json(selector).stringify(),
-  )
+  let (kind, value) = encode_branch_selector_parts(selector)
   let fields = match
     parse_report_object(
-      ffi_describe_branch(self.handle, selector_bytes, selector_bytes.length()),
+      ffi_describe_branch(self.handle, kind, value, value.length()),
     ) {
     Ok(f) => f
     Err(err) => return Err(err)
   }
-  decode_branch_info_json(Json::object(fields))
+  Ok(decode_branch_info_json(Json::object(fields))) catch {
+    err => Err(err)
+  }
 }
 
 ///|
@@ -623,34 +635,40 @@ pub fn Database::create_branch(
   name~ : String? = None,
   owner~ : String? = None,
 ) -> Result[BranchInfo, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
+  let (parent_kind, parent_bytes) = encode_branch_selector_parts(parent)
+  let key_bytes = @utf8.encode(idempotency_key)
+  let (has_name, name_bytes) = match name {
+    Some(n) => (1, @utf8.encode(n))
+    None => (0, EMPTY_BYTES)
   }
-  let req_fields : Map[String, Json] = Map::from_array([
-    ("parent", encode_branch_selector_json(parent)),
-    (
-      "expected_source_commit_epoch",
-      Json::string(expected_source_commit_epoch.to_string()),
-    ),
-    ("idempotency_key", Json::string(idempotency_key)),
-  ])
-  match name {
-    Some(n) => req_fields["name"] = Json::string(n)
-    None => ()
+  let (has_owner, owner_bytes) = match owner {
+    Some(o) => (1, @utf8.encode(o))
+    None => (0, EMPTY_BYTES)
   }
-  match owner {
-    Some(o) => req_fields["owner"] = Json::string(o)
-    None => ()
-  }
-  let req_bytes = @utf8.encode(Json::object(req_fields).stringify())
   let fields = match
     parse_report_object(
-      ffi_create_branch(self.handle, req_bytes, req_bytes.length()),
+      ffi_create_branch(
+        self.handle,
+        parent_kind,
+        parent_bytes,
+        parent_bytes.length(),
+        expected_source_commit_epoch,
+        key_bytes,
+        key_bytes.length(),
+        has_name,
+        name_bytes,
+        name_bytes.length(),
+        has_owner,
+        owner_bytes,
+        owner_bytes.length(),
+      ),
     ) {
     Ok(f) => f
     Err(err) => return Err(err)
   }
-  decode_branch_info_json(Json::object(fields))
+  Ok(decode_branch_info_json(Json::object(fields))) catch {
+    err => Err(err)
+  }
 }
 
 ///|
@@ -659,225 +677,17 @@ pub fn Database::delete_branch(
   self : Database,
   selector : BranchSelector,
 ) -> Result[BranchInfo, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
-  }
-  let selector_bytes = @utf8.encode(
-    encode_branch_selector_json(selector).stringify(),
-  )
+  let (kind, value) = encode_branch_selector_parts(selector)
   let fields = match
     parse_report_object(
-      ffi_delete_branch(self.handle, selector_bytes, selector_bytes.length()),
+      ffi_delete_branch(self.handle, kind, value, value.length()),
     ) {
     Ok(f) => f
     Err(err) => return Err(err)
   }
-  decode_branch_info_json(Json::object(fields))
-}
-
-///|
-fn decode_export_report_fields(
-  fields : Map[String, Json],
-) -> Result[LogicalDumpExportReport, HawdbError] {
-  let dump_format_version = match json_u32(fields, "dump_format_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
+  Ok(decode_branch_info_json(Json::object(fields))) catch {
+    err => Err(err)
   }
-  let persistent_format_version = match
-    json_u32(fields, "persistent_format_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let hawdb_version = match json_str(fields, "hawdb_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let branch = match json_opt_str(fields, "branch") {
-    Ok(Some(v)) => v
-    Ok(None) => ""
-    Err(err) => return Err(err)
-  }
-  let commit_epoch = match json_u64(fields, "commit_epoch") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let table_count = match json_u64(fields, "table_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let table_row_count = match json_u64(fields, "table_row_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let node_count = match json_u64(fields, "node_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let relationship_count = match json_u64(fields, "relationship_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let file_count = match json_u64(fields, "file_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let total_bytes = match json_u64(fields, "total_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let manifest_sha256 = match json_str(fields, "manifest_sha256") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  Ok({
-    dump_format_version,
-    persistent_format_version,
-    hawdb_version,
-    branch,
-    commit_epoch,
-    table_count,
-    table_row_count,
-    node_count,
-    relationship_count,
-    file_count,
-    total_bytes,
-    manifest_sha256,
-  })
-}
-
-///|
-fn decode_verify_report_fields(
-  fields : Map[String, Json],
-) -> Result[LogicalDumpVerifyReport, HawdbError] {
-  let dump_format_version = match json_u32(fields, "dump_format_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let source_hawdb_version = match json_str(fields, "source_hawdb_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let source_persistent_format_version = match
-    json_u32(fields, "source_persistent_format_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let branch = match json_opt_str(fields, "branch") {
-    Ok(Some(v)) => v
-    Ok(None) => ""
-    Err(err) => return Err(err)
-  }
-  let commit_epoch = match json_u64(fields, "commit_epoch") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let table_count = match json_u64(fields, "table_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let table_row_count = match json_u64(fields, "table_row_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let node_count = match json_u64(fields, "node_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let relationship_count = match json_u64(fields, "relationship_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let file_count = match json_u64(fields, "file_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let total_bytes = match json_u64(fields, "total_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let manifest_sha256 = match json_str(fields, "manifest_sha256") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  Ok({
-    dump_format_version,
-    source_hawdb_version,
-    source_persistent_format_version,
-    branch,
-    commit_epoch,
-    table_count,
-    table_row_count,
-    node_count,
-    relationship_count,
-    file_count,
-    total_bytes,
-    manifest_sha256,
-  })
-}
-
-///|
-fn decode_import_report_fields(
-  fields : Map[String, Json],
-) -> Result[LogicalDumpImportReport, HawdbError] {
-  let dump_format_version = match json_u32(fields, "dump_format_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let source_hawdb_version = match json_str(fields, "source_hawdb_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let source_persistent_format_version = match
-    json_u32(fields, "source_persistent_format_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let persistent_format_version = match
-    json_u32(fields, "persistent_format_version") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let table_count = match json_u64(fields, "table_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let table_row_count = match json_u64(fields, "table_row_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let node_count = match json_u64(fields, "node_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let relationship_count = match json_u64(fields, "relationship_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let file_count = match json_u64(fields, "file_count") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let total_bytes = match json_u64(fields, "total_bytes") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  let manifest_sha256 = match json_str(fields, "manifest_sha256") {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  Ok({
-    dump_format_version,
-    source_hawdb_version,
-    source_persistent_format_version,
-    persistent_format_version,
-    table_count,
-    table_row_count,
-    node_count,
-    relationship_count,
-    file_count,
-    total_bytes,
-    manifest_sha256,
-  })
 }
 
 ///|
@@ -886,25 +696,12 @@ fn decode_import_report_fields(
 pub fn Database::export_logical_dump_archive(
   self : Database,
 ) -> Result[(Bytes, LogicalDumpExportReport), HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
+  let report_out : Ref[Bytes] = Ref(EMPTY_BYTES)
+  let archive = ffi_export_dump_archive(self.handle, report_out)
+  if report_out.val.is_empty() {
+    return Err(self.handle_error())
   }
-  let payload = match
-    unwrap_tagged_bytes(ffi_export_dump_archive(self.handle)) {
-    Ok(v) => v
-    Err(err) => return Err(err)
-  }
-  if payload.length() < 4 {
-    return Err(HawdbError::Codec("truncated archive export envelope"))
-  }
-  let report_len = payload[0].to_int() |
-    (payload[1].to_int() << 8) |
-    (payload[2].to_int() << 16) |
-    (payload[3].to_int() << 24)
-  if report_len < 0 || 4 + report_len > payload.length() {
-    return Err(HawdbError::Codec("invalid archive export report length"))
-  }
-  let report_text = @utf8.decode_lossy(payload[4:4 + report_len])
+  let report_text = @utf8.decode_lossy(report_out.val[:])
   let parsed = @json.parse(report_text, preserve_number_repr=true) catch {
     _ =>
       return Err(
@@ -913,18 +710,12 @@ pub fn Database::export_logical_dump_archive(
         ),
       )
   }
-  let fields = match parsed {
-    Json::Object(f) => f
-    _ =>
-      return Err(HawdbError::Codec("archive export report must be an object"))
+  guard parsed is Json::Object(fields) else {
+    return Err(HawdbError::Codec("archive export report must be an object"))
   }
-  let report = match decode_export_report_fields(fields) {
-    Ok(r) => r
-    Err(err) => return Err(err)
+  Ok((archive, decode_export_report_fields(fields))) catch {
+    err => Err(err)
   }
-  let archive_view = payload[4 + report_len:payload.length()]
-  let archive = Bytes::from_iter(archive_view.iter())
-  Ok((archive, report))
 }
 
 ///|
@@ -938,7 +729,9 @@ pub fn verify_logical_dump_archive(
     Ok(f) => f
     Err(err) => return Err(err)
   }
-  decode_verify_report_fields(fields)
+  Ok(decode_verify_report_fields(fields)) catch {
+    err => Err(err)
+  }
 }
 
 ///|
@@ -967,5 +760,7 @@ pub fn import_logical_dump_with_schema_migrations(
     Ok(f) => f
     Err(err) => return Err(err)
   }
-  decode_import_report_fields(fields)
+  Ok(decode_import_report_fields(fields)) catch {
+    err => Err(err)
+  }
 }

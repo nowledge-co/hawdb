@@ -35,6 +35,8 @@ use crate::wire::{
 
 unsafe extern "C" {
     fn moonbit_make_bytes(length: i32, init: c_int) -> *mut u8;
+    fn moonbit_make_bytes_raw(length: i32) -> *mut u8;
+    fn moonbit_decref(obj: *mut c_void);
     fn moonbit_make_external_object(
         finalize: Option<extern "C" fn(*mut c_void)>,
         payload_size: u32,
@@ -411,14 +413,56 @@ pub(crate) fn allocate_handle() -> *mut Handle {
 }
 
 pub(crate) fn to_moonbit_bytes(data: &[u8]) -> *mut u8 {
+    if data.is_empty() {
+        return unsafe { moonbit_make_bytes(0, 0) };
+    }
     let Ok(len) = i32::try_from(data.len()) else {
         return unsafe { moonbit_make_bytes(0, 0) };
     };
-    let out = unsafe { moonbit_make_bytes(len, 0) };
-    if !out.is_null() && len > 0 {
+    let out = unsafe { moonbit_make_bytes_raw(len) };
+    if !out.is_null() {
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), out, data.len()) };
     }
     out
+}
+
+pub(crate) fn to_tagged_moonbit_bytes(tag: u8, payload: &[u8]) -> *mut u8 {
+    let Some(total) = payload.len().checked_add(1) else {
+        return unsafe { moonbit_make_bytes(0, 0) };
+    };
+    let Ok(len) = i32::try_from(total) else {
+        return unsafe { moonbit_make_bytes(0, 0) };
+    };
+    let out = unsafe { moonbit_make_bytes_raw(len) };
+    if !out.is_null() {
+        unsafe {
+            *out = tag;
+            if !payload.is_empty() {
+                ptr::copy_nonoverlapping(payload.as_ptr(), out.add(1), payload.len());
+            }
+        }
+    }
+    out
+}
+
+/// Replace a `#borrow` `Ref[Bytes]` slot with freshly allocated `Bytes`,
+/// releasing the placeholder reference owned by MoonBit.
+///
+/// # Safety
+///
+/// `slot` must be null or point to a valid, initialized `Ref[Bytes]`.
+pub(crate) unsafe fn write_moonbit_bytes_ref(slot: *mut *mut u8, data: &[u8]) {
+    if slot.is_null() {
+        return;
+    }
+    let next = to_moonbit_bytes(data);
+    let prev = unsafe { *slot };
+    unsafe {
+        *slot = next;
+        if !prev.is_null() {
+            moonbit_decref(prev.cast::<c_void>());
+        }
+    }
 }
 
 pub(crate) unsafe fn input_bytes<'a>(
@@ -1387,6 +1431,16 @@ mod lifecycle_tests {
     #[unsafe(no_mangle)]
     extern "C" fn moonbit_make_bytes(_: i32, _: std::ffi::c_int) -> *mut u8 {
         panic!("MoonBit allocation is unavailable in a Rust-only test")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn moonbit_make_bytes_raw(_: i32) -> *mut u8 {
+        panic!("MoonBit allocation is unavailable in a Rust-only test")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn moonbit_decref(_: *mut std::ffi::c_void) {
+        panic!("MoonBit decref is unavailable in a Rust-only test")
     }
 
     #[unsafe(no_mangle)]

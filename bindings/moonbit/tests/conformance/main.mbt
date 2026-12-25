@@ -2211,11 +2211,30 @@ fn mainline_apis_case() -> Bool {
       return failed("mainline.mem.refresh", e.describe())
     }
   }
-  match mem.query("CREATE (:MainlineArchive {id: 1, tag: 'v056'})", {}) {
+  match
+    mem.query("CREATE (:MainlineArchive {id: 1, tag: $tag})", {
+      "tag": @hawdb.Value::Text("v056-中文-🚀-café"),
+    }) {
     Ok(_) => ()
     Err(e) => {
       mem.close()
       return failed("mainline.mem.write", e.describe())
+    }
+  }
+  match mem.query("MATCH (n:MainlineArchive {id: 1}) RETURN n.tag AS tag", {}) {
+    Ok(res) =>
+      match res.get(0, "tag") {
+        Some(@hawdb.Value::Text("v056-中文-🚀-café")) => ()
+        _ => {
+          mem.close()
+          return failed(
+            "mainline.mem.utf8", "multibyte UTF-8 roundtrip mismatch",
+          )
+        }
+      }
+    Err(e) => {
+      mem.close()
+      return failed("mainline.mem.utf8", e.describe())
     }
   }
   let analyzed = match
@@ -2277,6 +2296,26 @@ fn mainline_apis_case() -> Bool {
     Err(_) => ()
   }
   mem.close()
+  // Closed handle scalar/archive paths must report Closed without panicking.
+  match mem.commit_epoch() {
+    Err(@hawdb.HawdbError::Closed) => ()
+    _ =>
+      return failed("mainline.closed.epoch", "expected Closed on commit_epoch")
+  }
+  match mem.is_in_memory() {
+    Err(@hawdb.HawdbError::Closed) => ()
+    _ =>
+      return failed(
+        "mainline.closed.is_in_memory", "expected Closed on is_in_memory",
+      )
+  }
+  match mem.export_logical_dump_archive() {
+    Err(@hawdb.HawdbError::Closed) => ()
+    _ =>
+      return failed(
+        "mainline.closed.archive", "expected Closed on export_logical_dump_archive",
+      )
+  }
 
   // 2. Persistent DB: MobileEmbedded profile, disk capacity runtime tuning,
   //    commit epochs, slow-query log, branch lifecycle, and migration-verified dump import.

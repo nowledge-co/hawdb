@@ -20,7 +20,7 @@ use serde_json::{json, Value as Json};
 use crate::wire::decode_bin_named_params;
 use crate::{
     allocate_handle, engine_error, error_json, fail, input, owned_database, save_error,
-    set_handle_db, take_database_for_call, to_moonbit_bytes, Failure, Handle,
+    set_handle_db, take_database_for_call, to_tagged_moonbit_bytes, Failure, Handle,
 };
 
 const OPT_FLAG_READ_ONLY: u32 = 1 << 0;
@@ -436,23 +436,17 @@ pub(crate) fn build_open_options_from_json(
     Ok(options)
 }
 
-/// Stateless tagged byte envelope:
+/// Stateless tagged byte envelope written directly into a raw MoonBit `Bytes`
+/// allocation without an intermediate Rust `Vec` copy or zero-fill:
 /// - `[1, payload...]` on success
 /// - `[0, error_json...]` on failure
 pub(crate) fn tagged_ok(payload: &[u8]) -> *mut u8 {
-    let mut out = Vec::with_capacity(1 + payload.len());
-    out.push(1);
-    out.extend_from_slice(payload);
-    to_moonbit_bytes(&out)
+    to_tagged_moonbit_bytes(1, payload)
 }
 
 pub(crate) fn tagged_err(error: Failure) -> *mut u8 {
     let encoded = error_json(error);
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(1 + bytes.len());
-    out.push(0);
-    out.extend_from_slice(bytes);
-    to_moonbit_bytes(&out)
+    to_tagged_moonbit_bytes(0, encoded.as_bytes())
 }
 
 pub(crate) fn finish_tagged(
