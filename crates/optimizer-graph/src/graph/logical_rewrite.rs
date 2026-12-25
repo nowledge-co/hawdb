@@ -1029,88 +1029,89 @@ fn simplify_disjunction(predicates: Vec<Predicate>) -> Predicate {
 }
 
 fn collapse_exact_disjunction(predicates: &[Predicate]) -> Option<Predicate> {
-    let mut id_variable = None;
+    let mut id_variable: Option<&str> = None;
     let mut id_values = Vec::new();
-    let mut property_key = None;
+    let mut property_key: Option<(&str, &str)> = None;
     let mut property_values = Vec::new();
 
     for predicate in predicates {
         match predicate {
             Predicate::IdEq { variable, value } if property_key.is_none() => {
-                if id_variable
-                    .as_ref()
-                    .is_some_and(|current| current != variable)
-                {
+                if id_variable.is_some_and(|current| current != variable.as_str()) {
                     return None;
                 }
-                id_variable.get_or_insert_with(|| variable.clone());
-                push_unique_value(&mut id_values, value.clone());
+                id_variable.get_or_insert(variable.as_str());
+                id_values.push(value.clone());
             }
             Predicate::IdIn { variable, values } if property_key.is_none() => {
-                if id_variable
-                    .as_ref()
-                    .is_some_and(|current| current != variable)
-                {
+                if id_variable.is_some_and(|current| current != variable.as_str()) {
                     return None;
                 }
-                id_variable.get_or_insert_with(|| variable.clone());
-                for value in values {
-                    push_unique_value(&mut id_values, value.clone());
-                }
+                id_variable.get_or_insert(variable.as_str());
+                id_values.extend(values.iter().cloned());
             }
             Predicate::PropertyEq {
                 variable,
                 property,
                 value,
             } if id_variable.is_none() => {
-                let key = (variable.clone(), property.clone());
-                if property_key.as_ref().is_some_and(|current| current != &key) {
+                if property_key.is_some_and(|(cur_var, cur_prop)| {
+                    cur_var != variable.as_str() || cur_prop != property.as_str()
+                }) {
                     return None;
                 }
-                property_key.get_or_insert(key);
-                push_unique_value(&mut property_values, value.clone());
+                property_key.get_or_insert((variable.as_str(), property.as_str()));
+                property_values.push(value.clone());
             }
             Predicate::PropertyIn {
                 variable,
                 property,
                 values,
             } if id_variable.is_none() => {
-                let key = (variable.clone(), property.clone());
-                if property_key.as_ref().is_some_and(|current| current != &key) {
+                if property_key.is_some_and(|(cur_var, cur_prop)| {
+                    cur_var != variable.as_str() || cur_prop != property.as_str()
+                }) {
                     return None;
                 }
-                property_key.get_or_insert(key);
-                for value in values {
-                    push_unique_value(&mut property_values, value.clone());
-                }
+                property_key.get_or_insert((variable.as_str(), property.as_str()));
+                property_values.extend(values.iter().cloned());
             }
             _ => return None,
         }
     }
 
     if let Some(variable) = id_variable {
-        return match id_values.as_slice() {
-            [value] => Some(Predicate::IdEq {
+        let mut id_values = deduplicate_values(id_values);
+        let variable = variable.to_string();
+        return if id_values.len() == 1 {
+            Some(Predicate::IdEq {
                 variable,
-                value: value.clone(),
-            }),
-            _ => Some(Predicate::IdIn {
+                value: id_values.pop().expect("single value checked"),
+            })
+        } else {
+            Some(Predicate::IdIn {
                 variable,
                 values: id_values,
-            }),
+            })
         };
     }
-    property_key.map(|(variable, property)| match property_values.as_slice() {
-        [value] => Predicate::PropertyEq {
-            variable,
-            property,
-            value: value.clone(),
-        },
-        _ => Predicate::PropertyIn {
-            variable,
-            property,
-            values: property_values,
-        },
+    property_key.map(|(variable, property)| {
+        let mut property_values = deduplicate_values(property_values);
+        let variable = variable.to_string();
+        let property = property.to_string();
+        if property_values.len() == 1 {
+            Predicate::PropertyEq {
+                variable,
+                property,
+                value: property_values.pop().expect("single value checked"),
+            }
+        } else {
+            Predicate::PropertyIn {
+                variable,
+                property,
+                values: property_values,
+            }
+        }
     })
 }
 
@@ -1129,11 +1130,28 @@ fn append_unique(output: &mut Vec<Predicate>, predicates: impl IntoIterator<Item
 }
 
 fn deduplicate_values(values: Vec<Value>) -> Vec<Value> {
-    let mut output = Vec::with_capacity(values.len());
-    for value in values {
-        push_unique_value(&mut output, value);
+    if values.len() <= 16 {
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            push_unique_value(&mut output, value);
+        }
+        return output;
     }
-    output
+    // `hawdb_core::Value` implements `Eq + Hash` consistently with `Ord`
+    // (`total_cmp` / `to_bits`), so borrowing from `values` preserves
+    // first-occurrence order in O(N) with zero `Value::clone()`.
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
+    let keep: Vec<bool> = values.iter().map(|value| seen.insert(value)).collect();
+    if seen.len() == values.len() {
+        drop(seen);
+        return values;
+    }
+    drop(seen);
+    values
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(value, keep)| keep.then_some(value))
+        .collect()
 }
 
 fn record(events: &mut Vec<RuleEvent>, rule: &'static str) {
@@ -1762,5 +1780,76 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn deduplicate_values_and_collapse_exact_disjunction_preserve_order_and_floats() {
+        let input: Vec<Value> = (0..128_i64).map(|i| Value::Int(i % 64)).collect();
+        let actual = deduplicate_values(input);
+        let expected: Vec<Value> = (0..64_i64).map(Value::Int).collect();
+        assert_eq!(actual, expected);
+
+        // Small-slice fast path preserves first-occurrence order.
+        let small = vec![Value::Int(3), Value::Int(1), Value::Int(3), Value::Int(2)];
+        assert_eq!(
+            deduplicate_values(small),
+            vec![Value::Int(3), Value::Int(1), Value::Int(2)]
+        );
+
+        // All-unique fast path returns identical sequence.
+        let unique: Vec<Value> = (0..64_i64).map(Value::Int).collect();
+        assert_eq!(deduplicate_values(unique.clone()), unique);
+
+        // Float NaN / -0.0 / +0.0 consistency with Value::cmp/total_cmp.
+        let mut floats = vec![
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(f64::NAN),
+            Value::Float(f64::NAN),
+        ];
+        floats.extend((0..20_i64).map(Value::Int));
+        let deduped = deduplicate_values(floats);
+        assert_eq!(deduped.len(), 23);
+        assert_eq!(deduped[0], Value::Float(-0.0));
+        assert_eq!(deduped[1], Value::Float(0.0));
+        assert!(matches!(deduped[2], Value::Float(v) if v.is_nan()));
+
+        // Disjunction collapse with duplicate PropertyEq disjuncts and single-value case.
+        let disjuncts: Vec<Predicate> = (0..64_i64)
+            .map(|i| Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(i % 32),
+            })
+            .collect();
+        assert_eq!(
+            collapse_exact_disjunction(&disjuncts),
+            Some(Predicate::PropertyIn {
+                variable: "n".into(),
+                property: "code".into(),
+                values: (0..32_i64).map(Value::Int).collect(),
+            })
+        );
+        let single_dup = vec![
+            Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(7),
+            },
+            Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(7),
+            },
+        ];
+        assert_eq!(
+            collapse_exact_disjunction(&single_dup),
+            Some(Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(7),
+            })
+        );
     }
 }
