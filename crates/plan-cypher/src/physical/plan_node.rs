@@ -29,6 +29,7 @@ impl PhysicalPlan {
             PhysicalPlan::CreateProperty { .. } => PhysicalPlanKind::CreateProperty,
             PhysicalPlan::AlterTableState { .. } => PhysicalPlanKind::AlterTableState,
             PhysicalPlan::AlterPropertyState { .. } => PhysicalPlanKind::AlterPropertyState,
+            PhysicalPlan::AlterPropertyDefault { .. } => PhysicalPlanKind::AlterPropertyDefault,
             PhysicalPlan::CreateIndex { .. } => PhysicalPlanKind::CreateIndex,
             PhysicalPlan::CreateCompositeIndex { .. } => PhysicalPlanKind::CreateCompositeIndex,
             PhysicalPlan::CreateRangeIndex { .. } => PhysicalPlanKind::CreateRangeIndex,
@@ -179,6 +180,7 @@ impl PhysicalPlan {
             | PhysicalPlan::CreateProperty { .. }
             | PhysicalPlan::AlterTableState { .. }
             | PhysicalPlan::AlterPropertyState { .. }
+            | PhysicalPlan::AlterPropertyDefault { .. }
             | PhysicalPlan::CreateIndex { .. }
             | PhysicalPlan::CreateCompositeIndex { .. }
             | PhysicalPlan::CreateRangeIndex { .. }
@@ -299,6 +301,7 @@ impl PhysicalPlan {
                 | PhysicalPlan::CreateProperty { .. }
                 | PhysicalPlan::AlterTableState { .. }
                 | PhysicalPlan::AlterPropertyState { .. }
+                | PhysicalPlan::AlterPropertyDefault { .. }
                 | PhysicalPlan::CreateIndex { .. }
                 | PhysicalPlan::CreateCompositeIndex { .. }
                 | PhysicalPlan::CreateRangeIndex { .. }

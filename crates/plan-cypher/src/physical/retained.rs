@@ -140,6 +140,20 @@ impl RetainedHeapBytes for PhysicalPlan {
                 property.retained_heap_bytes(),
                 state.retained_heap_bytes(),
             ]),
+            Self::AlterPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => checked_retained_heap_sum([
+                table_kind.retained_heap_bytes(),
+                table.retained_heap_bytes(),
+                property.retained_heap_bytes(),
+                match default {
+                    hawdb_core::PropertyDefault::Value(value) => value.retained_heap_bytes(),
+                    hawdb_core::PropertyDefault::CurrentTimestamp => Some(0),
+                },
+            ]),
             Self::CreateIndex { label, property } => checked_retained_heap_sum([
                 label.retained_heap_bytes(),
                 property.retained_heap_bytes(),

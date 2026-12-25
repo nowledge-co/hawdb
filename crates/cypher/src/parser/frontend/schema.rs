@@ -169,7 +169,40 @@ impl Transformer<'_> {
                     default,
                 })
             }
-            "schema_alter_property" | "schema_alter_table" => {
+            "schema_alter_property" => {
+                let path = child(rule_id!("schema_property_path"));
+                let ids = self.schema_ids(path);
+                if let Some(value) = self.tree.child(node, rule_id!("v_value")) {
+                    let default = self.schema_default(value)?;
+                    Statement::AlterPropertyDefault(AlterPropertyDefault {
+                        table_kind: self.schema_kind(path),
+                        table: ids[0].clone(),
+                        property: ids[1].clone(),
+                        default,
+                    })
+                } else {
+                    let state = self.tree.required(
+                        child(rule_id!("schema_state_clause")),
+                        rule_id!("schema_state"),
+                    );
+                    let state = match self.schema_text(state).to_ascii_uppercase().as_str() {
+                        "DELETE_ONLY" => SchemaObjectState::DeleteOnly,
+                        "WRITE_ONLY" => SchemaObjectState::WriteOnly,
+                        "BACKFILL" => SchemaObjectState::Backfill,
+                        "VALIDATING" => SchemaObjectState::Validating,
+                        "PUBLIC" => SchemaObjectState::Public,
+                        "GC" => SchemaObjectState::Gc,
+                        _ => unreachable!("matched schema state"),
+                    };
+                    Statement::AlterPropertyState(AlterPropertyState {
+                        table_kind: self.schema_kind(path),
+                        table: ids[0].clone(),
+                        property: ids[1].clone(),
+                        state,
+                    })
+                }
+            }
+            "schema_alter_table" => {
                 let state = self.tree.required(
                     child(rule_id!("schema_state_clause")),
                     rule_id!("schema_state"),
@@ -183,23 +216,13 @@ impl Transformer<'_> {
                     "GC" => SchemaObjectState::Gc,
                     _ => unreachable!("matched schema state"),
                 };
-                if let Some(path) = self.tree.child(node, rule_id!("schema_property_path")) {
-                    let ids = self.schema_ids(path);
-                    Statement::AlterPropertyState(AlterPropertyState {
-                        table_kind: self.schema_kind(path),
-                        table: ids[0].clone(),
-                        property: ids[1].clone(),
-                        state,
-                    })
-                } else {
-                    Statement::AlterTableState(AlterTableState {
-                        table_kind: self.schema_kind(node),
-                        table: self
-                            .schema_text(child(rule_id!("schema_identifier")))
-                            .to_owned(),
-                        state,
-                    })
-                }
+                Statement::AlterTableState(AlterTableState {
+                    table_kind: self.schema_kind(node),
+                    table: self
+                        .schema_text(child(rule_id!("schema_identifier")))
+                        .to_owned(),
+                    state,
+                })
             }
             _ => unreachable!("matched schema statement"),
         })

@@ -1923,6 +1923,7 @@ fn collect_graph_lock_footprint(
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
             | WalOp::AdvancePropertyBackfillCursor { .. }
+            | WalOp::SetPropertyDefault { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
@@ -5255,6 +5256,7 @@ pub(crate) fn count_executed_write(counters: &mut QueryCounters, op: &WalOp) {
         | WalOp::AlterTableState { .. }
         | WalOp::AlterPropertyState { .. }
         | WalOp::AdvancePropertyBackfillCursor { .. }
+        | WalOp::SetPropertyDefault { .. }
         | WalOp::GcTableDescriptor { .. }
         | WalOp::GcPropertyDescriptor { .. }
         | WalOp::ProjectGraph { .. }

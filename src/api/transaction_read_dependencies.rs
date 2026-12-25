@@ -300,6 +300,7 @@ fn qualified_cypher(statement: &cypher::Statement) -> bool {
         | S::CreateProperty(_)
         | S::AlterTableState(_)
         | S::AlterPropertyState(_)
+        | S::AlterPropertyDefault(_)
         | S::CreateIndex(_)
         | S::CreateCompositeIndex(_)
         | S::CreateRangeIndex(_)

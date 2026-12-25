@@ -90,6 +90,12 @@ fn plan_with_params_unpinned(
             property: alter.property.clone(),
             state: alter.state,
         }),
+        Statement::AlterPropertyDefault(alter) => Ok(LogicalPlan::AlterPropertyDefault {
+            table_kind: alter.table_kind,
+            table: alter.table.clone(),
+            property: alter.property.clone(),
+            default: alter.default.clone(),
+        }),
         Statement::CreateIndex(index) => Ok(LogicalPlan::CreateIndex {
             label: index.label.clone(),
             property: index.property.clone(),

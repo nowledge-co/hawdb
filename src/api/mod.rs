@@ -1195,6 +1195,7 @@ fn statement_body(statement: &cypher::Statement) -> &cypher::Statement {
 pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
     match statement {
         cypher::Statement::AlterPropertyState(_) => "alter_property_state",
+        cypher::Statement::AlterPropertyDefault(_) => "alter_property_default",
         cypher::Statement::AlterTableState(_) => "alter_table_state",
         cypher::Statement::BeginTransaction => "begin_transaction",
         cypher::Statement::Checkpoint => "checkpoint",

@@ -77,6 +77,17 @@ pub(super) fn lower(logical: &LogicalPlan) -> Option<PhysicalPlan> {
             property: property.clone(),
             state: *state,
         }),
+        LogicalPlan::AlterPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => Some(PhysicalPlan::AlterPropertyDefault {
+            table_kind: *table_kind,
+            table: table.clone(),
+            property: property.clone(),
+            default: default.clone(),
+        }),
         LogicalPlan::CreateIndex { label, property } => Some(PhysicalPlan::CreateIndex {
             label: label.clone(),
             property: property.clone(),

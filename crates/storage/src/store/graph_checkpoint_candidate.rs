@@ -1852,6 +1852,7 @@ fn wal_op_changes_relational_state(
         | WalOp::AlterTableState { .. }
         | WalOp::AlterPropertyState { .. }
         | WalOp::AdvancePropertyBackfillCursor { .. }
+        | WalOp::SetPropertyDefault { .. }
         | WalOp::GcTableDescriptor { .. }
         | WalOp::GcPropertyDescriptor { .. }
         | WalOp::CreateIndex { .. }

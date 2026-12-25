@@ -1573,6 +1573,7 @@ fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) ->
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }
         | PhysicalPlan::AlterPropertyState { .. }
+        | PhysicalPlan::AlterPropertyDefault { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::CreateCompositeIndex { .. }
         | PhysicalPlan::CreateRangeIndex { .. }

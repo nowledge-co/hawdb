@@ -849,6 +849,7 @@ fn estimate_local_operator_cost(
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }
         | PhysicalPlan::AlterPropertyState { .. }
+        | PhysicalPlan::AlterPropertyDefault { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::CreateCompositeIndex { .. }
         | PhysicalPlan::CreateRangeIndex { .. }

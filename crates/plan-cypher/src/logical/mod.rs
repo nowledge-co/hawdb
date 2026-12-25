@@ -357,6 +357,12 @@ pub enum LogicalPlan {
         property: String,
         state: SchemaObjectState,
     },
+    AlterPropertyDefault {
+        table_kind: SchemaTableKind,
+        table: String,
+        property: String,
+        default: hawdb_core::PropertyDefault,
+    },
     CreateIndex {
         label: String,
         property: String,

@@ -629,6 +629,15 @@ pub enum WalOp {
         property: String,
         last_record_id: u64,
     },
+    /// Attaches a creation-time default to an existing `Public` property
+    /// descriptor. Encoded as a distinct binary op code so older binaries fail
+    /// closed instead of dropping the default.
+    SetPropertyDefault {
+        table_kind: TableKind,
+        table: String,
+        property: String,
+        default: Box<DeclaredPropertyDefault>,
+    },
     GcTableDescriptor {
         table_kind: TableKind,
         table: String,
@@ -788,6 +797,7 @@ impl WalOp {
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
             | WalOp::AdvancePropertyBackfillCursor { .. }
+            | WalOp::SetPropertyDefault { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
@@ -903,6 +913,18 @@ impl WalEntry {
                 encode_string(table),
                 encode_string(property),
                 last_record_id
+            ),
+            WalOp::SetPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => format!(
+                "set_property_default\t{}\t{}\t{}{}",
+                encode_table_kind(*table_kind),
+                encode_string(table),
+                encode_string(property),
+                encode_create_property_extension(Some(default), '\t')
             ),
             WalOp::GcTableDescriptor { table_kind, table } => format!(
                 "gc_table_descriptor\t{}\t{}",
@@ -1129,6 +1151,18 @@ fn encode_wal_op_for_batch(op: &WalOp) -> Result<String> {
             encode_string(table),
             encode_string(property),
             last_record_id
+        ),
+        WalOp::SetPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => format!(
+            "set_property_default,{},{},{}{}",
+            encode_table_kind(*table_kind),
+            encode_string(table),
+            encode_string(property),
+            encode_create_property_extension(Some(default), ',')
         ),
         WalOp::GcTableDescriptor { table_kind, table } => {
             format!(
@@ -1397,6 +1431,7 @@ pub fn apply_wal_op_to_snapshot(
         | WalOp::AlterTableState { .. }
         | WalOp::AlterPropertyState { .. }
         | WalOp::AdvancePropertyBackfillCursor { .. }
+        | WalOp::SetPropertyDefault { .. }
         | WalOp::GcTableDescriptor { .. }
         | WalOp::GcPropertyDescriptor { .. }
         | WalOp::CreateIndex { .. }

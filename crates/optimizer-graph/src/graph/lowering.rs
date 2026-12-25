@@ -580,6 +580,7 @@ impl GroupExpr {
             | LogicalPlan::CreateProperty { .. }
             | LogicalPlan::AlterTableState { .. }
             | LogicalPlan::AlterPropertyState { .. }
+        | LogicalPlan::AlterPropertyDefault { .. }
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::CreateCompositeIndex { .. }
             | LogicalPlan::CreateRangeIndex { .. }
@@ -907,6 +908,7 @@ fn logical_group_count(logical: &LogicalPlan) -> usize {
         | LogicalPlan::CreateProperty { .. }
         | LogicalPlan::AlterTableState { .. }
         | LogicalPlan::AlterPropertyState { .. }
+        | LogicalPlan::AlterPropertyDefault { .. }
         | LogicalPlan::CreateIndex { .. }
         | LogicalPlan::CreateCompositeIndex { .. }
         | LogicalPlan::CreateRangeIndex { .. }

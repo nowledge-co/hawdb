@@ -139,6 +139,7 @@ pub(super) fn execute_bindings_with_limit(
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }
         | PhysicalPlan::AlterPropertyState { .. }
+        | PhysicalPlan::AlterPropertyDefault { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::CreateCompositeIndex { .. }
         | PhysicalPlan::CreateRangeIndex { .. }

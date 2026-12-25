@@ -108,6 +108,15 @@ pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
             false,
         ),
         (
+            PhysicalPlan::AlterPropertyDefault {
+                table_kind: hawdb_plan_cypher::SchemaTableKind::Node,
+                table: String::new(),
+                property: String::new(),
+                default: hawdb_core::PropertyDefault::Value(Value::Null),
+            },
+            false,
+        ),
+        (
             PhysicalPlan::CreateIndex {
                 label: String::new(),
                 property: String::new(),

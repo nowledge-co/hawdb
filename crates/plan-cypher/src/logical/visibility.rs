@@ -534,6 +534,7 @@ pub fn validate_node_visibility_predicates(
         | LogicalPlan::CreateProperty { .. }
         | LogicalPlan::AlterTableState { .. }
         | LogicalPlan::AlterPropertyState { .. }
+        | LogicalPlan::AlterPropertyDefault { .. }
         | LogicalPlan::CreateIndex { .. }
         | LogicalPlan::CreateCompositeIndex { .. }
         | LogicalPlan::CreateRangeIndex { .. }

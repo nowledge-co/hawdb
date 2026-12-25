@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use super::{
-    parse, parse_profiled, AggregateExpression, AlterPropertyState, AlterTableState, ClauseKind,
-    ComparisonOp, CreateCompositeIndex, CreateIndex, CreateNodeTable, CreateProperty,
-    GraphAlgorithm, GraphAlgorithmKind, GraphAlgorithmOptions, NodeTableColumn, OrderDirection,
-    OrderExpression, ProjectGraph, PropertyPredicate, RelationshipDirection, SchemaObjectState,
-    SchemaPropertyType, SchemaTableKind, SetValueExpression, Statement, VectorSearch,
+    parse, parse_profiled, AggregateExpression, AlterPropertyDefault, AlterPropertyState,
+    AlterTableState, ClauseKind, ComparisonOp, CreateCompositeIndex, CreateIndex, CreateNodeTable,
+    CreateProperty, GraphAlgorithm, GraphAlgorithmKind, GraphAlgorithmOptions, NodeTableColumn,
+    OrderDirection, OrderExpression, ProjectGraph, PropertyPredicate, RelationshipDirection,
+    SchemaObjectState, SchemaPropertyType, SchemaTableKind, SetValueExpression, Statement,
+    VectorSearch,
 };
 use crate::parser::MAX_CYPHER_INPUT_BYTES;
 use crate::ScalarBinaryOp;
@@ -930,6 +931,25 @@ fn parses_schema_ddl() {
             table: "Memory".to_string(),
             property: "id".to_string(),
             state: SchemaObjectState::Validating,
+        })
+    );
+    assert_eq!(
+        parse("ALTER PROPERTY ON NODE TABLE Memory(score) SET DEFAULT 1.5").unwrap(),
+        Statement::AlterPropertyDefault(AlterPropertyDefault {
+            table_kind: SchemaTableKind::Node,
+            table: "Memory".to_string(),
+            property: "score".to_string(),
+            default: hawdb_core::PropertyDefault::Value(hawdb_core::Value::Float(1.5)),
+        })
+    );
+    assert_eq!(
+        parse("ALTER PROPERTY ON RELATIONSHIP TABLE Edge(seen_at) SET DEFAULT current_timestamp()")
+            .unwrap(),
+        Statement::AlterPropertyDefault(AlterPropertyDefault {
+            table_kind: SchemaTableKind::Relationship,
+            table: "Edge".to_string(),
+            property: "seen_at".to_string(),
+            default: hawdb_core::PropertyDefault::CurrentTimestamp,
         })
     );
 }

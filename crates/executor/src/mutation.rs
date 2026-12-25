@@ -145,6 +145,17 @@ pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
             property: property.clone(),
             state: object_state_to_core(*state),
         })),
+        PhysicalPlan::AlterPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => Ok(Some(GraphMutation::AlterPropertyDefault {
+            table_kind: table_kind_to_core(*table_kind),
+            table: table.clone(),
+            property: property.clone(),
+            default: default.clone(),
+        })),
         PhysicalPlan::CreateIndex { label, property } => Ok(Some(GraphMutation::CreateIndex {
             label: label.clone(),
             property: property.clone(),
