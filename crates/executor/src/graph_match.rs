@@ -1378,18 +1378,46 @@ impl MatchRuntime<'_> {
 
                         fn on_match(
                             &mut self,
-                            node: NodeRecord,
+                            node: Option<NodeRecord>,
                             hop: usize,
                             trail: &[RelId],
                             records: &[hawdb_storage_contracts::RelRecord],
                             path_nodes: &[NodeRecord],
                         ) -> Result<ScanControl> {
-                            if self.bound_target.is_some_and(|id| id != node.id) {
+                            let target_id = match (&node, path_nodes.last()) {
+                                (Some(node), _) => node.id,
+                                (None, Some(node)) => node.id,
+                                (None, None) => {
+                                    return Err(HawDBError::Execution(
+                                        "trail match callback omitted both target node and path nodes"
+                                            .into(),
+                                    ));
+                                }
+                            };
+                            if self.bound_target.is_some_and(|id| id != target_id) {
                                 return Ok(ScanControl::Continue);
                             }
+                            let _target_copy_lease;
                             let observed = match self.bound_target {
-                                Some(_) => Target::Bound,
-                                None => Target::Read(node),
+                                Some(_) => {
+                                    _target_copy_lease = None;
+                                    Target::Bound
+                                }
+                                None => match node {
+                                    Some(node) => {
+                                        _target_copy_lease = None;
+                                        Target::Read(node)
+                                    }
+                                    None => {
+                                        let node = path_nodes.last().expect("checked above");
+                                        _target_copy_lease = Some(
+                                            self.runtime
+                                                .account
+                                                .reserve(node_memory_bytes(node))?,
+                                        );
+                                        Target::Read(node.clone())
+                                    }
+                                },
                             };
                             let _used = self
                                 .runtime
