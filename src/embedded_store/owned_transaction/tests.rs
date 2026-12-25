@@ -6,7 +6,7 @@ use crate::embedded_store::{EmbeddedGraph, EmbeddedStore, EmbeddedStoreHandle, G
 use crate::{Database, DatabaseConfig, Value};
 use hawdb_core::{
     RuntimeCancellationReason, RuntimeCancellationToken, RuntimeTaskContext,
-    StorageWritesFencedReason, WAL_FILE_FORMAT,
+    StorageWritesFencedReason, WalRecoveryOperation, WAL_FILE_FORMAT,
 };
 use hawdb_qos::{
     IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
@@ -320,7 +320,7 @@ fn commit_error_classification_distinguishes_pre_commit_from_unknown_outcome() {
             message: "sync failed".into(),
         },
         HawDBError::WalRecoveryIo {
-            operation: "synchronize repaired WAL",
+            operation: WalRecoveryOperation::SynchronizeRepairedWal,
             kind: std::io::ErrorKind::Other,
             os_code: None,
             message: "io".into(),
