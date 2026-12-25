@@ -173,14 +173,24 @@ fn diskann_result_bound_keeps_the_candidate_count() {
 }
 
 #[test]
-fn diskann_result_bound_applies_to_complete_domains_only() {
+fn diskann_result_bound_applies_to_high_survival_domains_only() {
     let sorted = || Scripted {
         sorted: true,
         ..line()
     };
     let all: Vec<u64> = (0..4096).collect();
+    // 3687/4096 = 90.01% (eligible); 3686/4096 = 89.99% (stays conservative).
+    let exact_90: Vec<u64> = (0..3687).collect();
+    let below_90: Vec<u64> = (0..3686).collect();
     let half: Vec<u64> = (0..4096).step_by(2).collect();
-    for (ids, stops) in [(&all, true), (&half, false)] {
+    let low_10: Vec<u64> = (0..4096).step_by(10).collect();
+    for (ids, stops) in [
+        (&all, true),
+        (&exact_90, true),
+        (&below_90, false),
+        (&half, false),
+        (&low_10, false),
+    ] {
         let search = |graph: &Scripted, bound| {
             let set = Some(CandidateSet::exact(ids));
             search_diskann(graph, &[1.0, 0.0], 10, set, bounded(256, bound)).unwrap()

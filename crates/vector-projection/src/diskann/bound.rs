@@ -18,6 +18,16 @@ const SLACK: f64 = 1.2;
 const RANK_DIVISOR: usize = 4;
 const MIN_RANK: usize = 64;
 
+/// Minimum eligible-domain fraction (90%) at which cross-segment early stop
+/// applies to filtered or tombstone-bearing graphs (#1918 Slice 2). Selective
+/// filters below this threshold stay conservative and expand their full beam.
+const HIGH_SURVIVAL_NUMERATOR: u128 = 9;
+const HIGH_SURVIVAL_DENOMINATOR: u128 = 10;
+
+pub(super) fn allows_filtered_domain(eligible: usize, total: usize) -> bool {
+    (eligible as u128) * HIGH_SURVIVAL_DENOMINATOR >= (total as u128) * HIGH_SURVIVAL_NUMERATOR
+}
+
 pub(super) struct ResultBound {
     distance: f64,
     rank: usize,
