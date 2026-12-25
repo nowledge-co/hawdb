@@ -39,3 +39,20 @@ Prefix a statement with `EXPLAIN` to inspect the physical plan selected by HawDB
 - [`docs/CYPHER_TEMPORAL.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/CYPHER_TEMPORAL.md)
 - [`docs/CYPHER_LOAD_CSV.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/CYPHER_LOAD_CSV.md)
 - [`docs/SHORTEST_PATH_EXECUTION.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/SHORTEST_PATH_EXECUTION.md)
+
+## Preserve input rank during graph lookup
+
+A read pipeline can start with a list parameter or literal and bind its
+original position. Use `WITH ORDINALITY` for one-based ranks or
+`WITH OFFSET` for zero-based offsets. The two names must be distinct.
+
+```cypher
+FOR candidate IN $ids WITH ORDINALITY rank
+MATCH (m:Memory {id: candidate})
+RETURN m.id AS id, rank ORDER BY rank
+```
+
+For `[4, 9, 4]`, if only 4 exists once, the ranks are 1 and 3. Filtering,
+duplicate IDs and pagination never renumber the input. Null elements have
+positions. A null list produces no rows. Use an explicit `ORDER BY` to request
+output order. This subset excludes writes and correlated list expressions.

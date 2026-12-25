@@ -23,6 +23,7 @@ mod count_source;
 pub(super) fn stream_unwind_batches(
     rows: &[Value],
     variable: &str,
+    position: Option<&hawdb_plan_cypher::ListPosition>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
@@ -39,13 +40,26 @@ pub(super) fn stream_unwind_batches(
         if execution_limit.is_reached(index) {
             break;
         }
+        // Capture the original index before any downstream filter or lookup.
+        let rank = position.map(|p| {
+            (
+                p.variable.as_str(),
+                Value::Int(index as i64 + i64::from(p.one_based)),
+            )
+        });
         let bytes = crate::binding::binding_memory_bytes_with_values(
             &empty,
-            std::iter::once((variable, value)),
+            std::iter::once((variable, value)).chain(rank.as_ref().map(|(name, v)| (*name, v))),
         );
         if output.push_generated(
             bytes,
-            || Binding::values(BTreeMap::from([(variable.to_owned(), value.clone())])),
+            || {
+                let mut fields = BTreeMap::from([(variable.to_owned(), value.clone())]);
+                if let Some((name, n)) = rank {
+                    fields.insert(name.to_owned(), n);
+                }
+                Binding::values(fields)
+            },
             emit,
         )? == BatchControl::Stop
             || (output.is_full() && output.emit(emit)? == BatchControl::Stop)

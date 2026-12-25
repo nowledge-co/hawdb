@@ -121,6 +121,36 @@ mod tests {
     }
 
     #[test]
+    fn for_position_preserves_input_spans_and_names() {
+        let query = "FoR candidate IN $ids WiTh OrDiNaLiTy rank RETURN candidate, rank";
+        let parsed = parse_pipeline(query).unwrap();
+        let clause = &parsed.clauses[0];
+        let ClauseKind::For {
+            variable,
+            source,
+            position,
+        } = &clause.kind
+        else {
+            panic!("expected a positioned list")
+        };
+        assert_eq!(variable, "candidate");
+        assert_eq!(source.span.unwrap().text(query), Some("$ids"));
+        assert_eq!(position.variable, "rank");
+        assert!(position.one_based);
+        assert_eq!(
+            clause.span.unwrap().text(query),
+            Some("FoR candidate IN $ids WiTh OrDiNaLiTy rank")
+        );
+        for bad in [
+            "FOR item IN $items WITH OFFSET item RETURN item",
+            "FOR item IN $items WITH OFFSET i FOR x IN [1] WITH OFFSET j RETURN i",
+            "FOR item IN $items WITH ORDINALITY i CREATE (:Item)",
+        ] {
+            assert!(parse_pipeline(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn unwind_is_a_bounded_row_source_clause() {
         let scalar = parse_pipeline("MATCH (s:Skill) UNWIND $ids AS key MATCH (m:Memory {id: key}) MERGE (s)-[:EVIDENCE]->(m) RETURN m.id").unwrap();
         let ClauseKind::Match { patterns, .. } = &scalar.clauses[2].kind else {

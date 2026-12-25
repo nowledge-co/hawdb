@@ -87,6 +87,7 @@ pub(super) fn execute_bindings_with_limit(
             ]))])
         }
         PhysicalPlan::UnwindExec { .. }
+        | PhysicalPlan::PositionedUnwindExec { .. }
         | PhysicalPlan::UnwindRowsExec { .. }
         | PhysicalPlan::EmptyExec
         | PhysicalPlan::NodeCountExec { .. }

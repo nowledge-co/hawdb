@@ -1595,6 +1595,7 @@ fn bind_read_clauses_scoped(
                 )?;
                 let needed = imports::for_expression(&mut expression, &scope)?;
                 let input_plan = input.take().unwrap_or_else(|| LogicalPlan::Unwind {
+                    position: None,
                     rows: vec![Value::Null],
                     variable: String::new(),
                 });
@@ -1607,8 +1608,13 @@ fn bind_read_clauses_scoped(
                 });
             }
             ClauseKind::Unwind { source, variable }
-                if input.is_none() && scope.0.is_empty() && !source.reads_row_binding() =>
-            {
+            | ClauseKind::For {
+                source, variable, ..
+            } if input.is_none() && scope.0.is_empty() && !source.reads_row_binding() => {
+                let position = match &clause.kind {
+                    ClauseKind::For { position, .. } => Some(position),
+                    _ => None,
+                };
                 let rows = match bind_value(source, parameters)? {
                     Value::List(rows) => rows,
                     Value::Null => Vec::new(),
@@ -1619,10 +1625,19 @@ fn bind_read_clauses_scoped(
                     }
                 };
                 scope.0.insert(variable.clone(), BindingType::Unwound);
+                if let Some(index) = position {
+                    scope.0.insert(index.variable.clone(), BindingType::Scalar);
+                }
                 input = Some(LogicalPlan::Unwind {
+                    position: position.cloned(),
                     rows,
                     variable: variable.clone(),
                 });
+            }
+            ClauseKind::For { .. } => {
+                return Err(HawDBError::Semantic(
+                    "FOR requires an independent input list".into(),
+                ))
             }
             ClauseKind::Unwind { source, variable } => {
                 if scope.0.contains_key(variable) {
@@ -1783,6 +1798,7 @@ fn bind_read_clauses_scoped(
                     if !with_clause && scope.0.is_empty() {
                         // Standalone RETURN produces exactly one row (#2151).
                         LogicalPlan::Unwind {
+                            position: None,
                             rows: vec![Value::Null],
                             variable: String::new(),
                         }

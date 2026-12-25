@@ -20,6 +20,7 @@ mod logical;
 mod physical;
 mod root;
 
+pub use hawdb_cypher::ListPosition;
 pub use hawdb_vector_planning::vector::*;
 pub use logical::*;
 pub use physical::*;

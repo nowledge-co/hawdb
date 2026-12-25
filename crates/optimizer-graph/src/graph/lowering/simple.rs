@@ -22,7 +22,19 @@ pub(super) fn lower_simple_logical(
     logical: &LogicalPlan,
     optimizer_context: &OptimizerContext,
 ) -> Option<PhysicalPlan> {
-    if let LogicalPlan::Unwind { rows, variable } = logical {
+    if let LogicalPlan::Unwind {
+        rows,
+        variable,
+        position,
+    } = logical
+    {
+        if let Some(position) = position {
+            return Some(PhysicalPlan::PositionedUnwindExec {
+                position: position.clone(),
+                rows: rows.clone(),
+                variable: variable.clone(),
+            });
+        }
         return Some(PhysicalPlan::UnwindExec {
             rows: rows.clone(),
             variable: variable.clone(),

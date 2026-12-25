@@ -594,6 +594,15 @@ impl RetainedHeapBytes for PhysicalPlan {
                 rows.retained_heap_bytes(),
                 variable.retained_heap_bytes(),
             ]),
+            Self::PositionedUnwindExec {
+                rows,
+                variable,
+                position,
+            } => checked_retained_heap_sum([
+                position.retained_heap_bytes(),
+                rows.retained_heap_bytes(),
+                variable.retained_heap_bytes(),
+            ]),
             Self::UnwindRowsExec {
                 expression,
                 variable,

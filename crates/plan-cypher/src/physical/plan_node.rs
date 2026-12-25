@@ -54,7 +54,9 @@ impl PhysicalPlan {
             PhysicalPlan::TextSeedScan { .. } => PhysicalPlanKind::TextSeedScan,
             PhysicalPlan::CreateNodes { .. } => PhysicalPlanKind::CreateNodes,
             PhysicalPlan::CreateNode { .. } => PhysicalPlanKind::CreateNode,
-            PhysicalPlan::UnwindExec { .. } => PhysicalPlanKind::UnwindExec,
+            PhysicalPlan::UnwindExec { .. } | PhysicalPlan::PositionedUnwindExec { .. } => {
+                PhysicalPlanKind::UnwindExec
+            }
             PhysicalPlan::UnwindRowsExec { .. } => PhysicalPlanKind::UnwindRowsExec,
             PhysicalPlan::UnwindMutation { .. } => PhysicalPlanKind::UnwindMutationExec,
             PhysicalPlan::LoadCsvMutation { .. } => PhysicalPlanKind::LoadCsvMutationExec,
@@ -216,6 +218,7 @@ impl PhysicalPlan {
             | PhysicalPlan::DeleteRelationshipTargetNodes { .. }
             | PhysicalPlan::CreateRelationship { .. }
             | PhysicalPlan::UnwindExec { .. }
+            | PhysicalPlan::PositionedUnwindExec { .. }
             | PhysicalPlan::EmptyExec
             | PhysicalPlan::LoadCsvExec { .. }
             | PhysicalPlan::SeqNodeScan { .. }
@@ -337,6 +340,7 @@ impl PhysicalPlan {
                 | PhysicalPlan::DeleteRelationshipTargetNodes { .. }
                 | PhysicalPlan::CreateRelationship { .. }
                 | PhysicalPlan::UnwindExec { .. }
+                | PhysicalPlan::PositionedUnwindExec { .. }
                 | PhysicalPlan::EmptyExec
                 | PhysicalPlan::LoadCsvExec { .. }
                 | PhysicalPlan::SeqNodeScan { .. }

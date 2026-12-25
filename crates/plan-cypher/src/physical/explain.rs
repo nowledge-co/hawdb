@@ -216,6 +216,10 @@ impl PhysicalPlan {
             PhysicalPlan::UnwindExec { rows, variable } => {
                 format!("{pad}UnwindExec rows={} variable={variable}", rows.len())
             }
+            PhysicalPlan::PositionedUnwindExec { rows, variable, position } => {
+                let mode = if position.one_based { "ordinality" } else { "offset" };
+                format!("{pad}UnwindExec rows={} variable={variable} {mode}={}", rows.len(), position.variable)
+            }
             PhysicalPlan::UnwindRowsExec {
                 expression,
                 variable,

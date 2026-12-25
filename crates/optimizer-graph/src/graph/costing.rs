@@ -433,7 +433,7 @@ fn estimate_local_operator_cost(
         PhysicalPlan::NodeCountExec { .. } | PhysicalPlan::RelationshipCountExec { .. } => {
             PlanCostBreakdown::new(1, 1, 0, 0, 0)
         }
-        PhysicalPlan::UnwindExec { rows, .. } => {
+        PhysicalPlan::UnwindExec { rows, .. } | PhysicalPlan::PositionedUnwindExec { rows, .. } => {
             let count = rows.len() as u64;
             PlanCostBreakdown::new(count.max(1), count, 0, 0, 0)
         }

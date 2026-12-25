@@ -220,6 +220,12 @@ pub enum PhysicalPlan {
         rows: Vec<Value>,
         variable: String,
     },
+    /// The same list source and admission rules with a second output binding.
+    PositionedUnwindExec {
+        position: crate::ListPosition,
+        rows: Vec<Value>,
+        variable: String,
+    },
     UnwindRowsExec {
         expression: crate::ProjectionExpression,
         variable: String,

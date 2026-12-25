@@ -270,7 +270,7 @@ fn qualified_cypher(statement: &cypher::Statement) -> bool {
                         && qualified_sets(on_match)
                 }
                 C::Set(sets) => qualified_sets(sets),
-                C::Unwind { source, .. } => value_is_deterministic(source),
+                C::For { source, .. } | C::Unwind { source, .. } => value_is_deterministic(source),
                 C::UnwindExpression { source, .. } => {
                     super::plan_cache::determinism::scalar_is_deterministic(source)
                 }

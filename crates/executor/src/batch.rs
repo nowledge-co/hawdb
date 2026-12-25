@@ -1088,9 +1088,23 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         }
         PhysicalPlan::UnwindExec { rows, variable } => {
             dispatch.supported(|context, execution_limit, emit| {
-                stream_unwind_batches(rows, variable, context, execution_limit, emit)
+                stream_unwind_batches(rows, variable, None, context, execution_limit, emit)
             })
         }
+        PhysicalPlan::PositionedUnwindExec {
+            rows,
+            variable,
+            position,
+        } => dispatch.supported(|context, execution_limit, emit| {
+            stream_unwind_batches(
+                rows,
+                variable,
+                Some(position),
+                context,
+                execution_limit,
+                emit,
+            )
+        }),
         PhysicalPlan::UnwindRowsExec {
             expression,
             variable,

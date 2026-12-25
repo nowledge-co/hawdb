@@ -439,6 +439,7 @@ pub enum LogicalPlan {
         properties: BTreeMap<String, Value>,
     },
     Unwind {
+        position: Option<crate::ListPosition>,
         rows: Vec<Value>,
         variable: String,
     },

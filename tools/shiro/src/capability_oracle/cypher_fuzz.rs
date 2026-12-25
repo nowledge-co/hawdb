@@ -446,6 +446,48 @@ fn gen_query(rng: &mut Rng) -> (String, ResultSemantics) {
     }
 }
 
+// Keep this stream independent so existing seed replays generate the same trees.
+fn check_list_positions(db: &mut Database, seed: u64) -> Result<(), String> {
+    use hawdb::Value;
+    use std::collections::BTreeMap;
+    let mut rng = Rng::new(seed ^ 0x50_4f_53);
+    for len in [0, 1, 65, rng.range(160)] {
+        let values: Vec<_> = (0..len)
+            .map(|_| {
+                if rng.coin(1, 4) {
+                    Value::Null
+                } else {
+                    Value::Int(rng.range(6) as i64)
+                }
+            })
+            .collect();
+        let params = BTreeMap::from([("items".into(), Value::List(values.clone()))]);
+        for (mode, base) in [("OFFSET", 0), ("ORDINALITY", 1)] {
+            let query = format!("FOR item IN $items WITH {mode} pos RETURN item, pos ORDER BY pos");
+            let actual = db
+                .query_with_params(&query, &params)
+                .map_err(|err| format!("seed={seed} {query} {params:?}: {err}"))?;
+            let expected = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    BTreeMap::from([
+                        ("item".into(), v.clone()),
+                        ("pos".into(), Value::Int(i as i64 + base)),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            if actual.rows != expected {
+                return Err(format!(
+                    "seed={seed} {query} {params:?}: expected {expected:?}, got {:?}",
+                    actual.rows
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_cypher_fuzz_seed(seed: u64, queries: usize) -> Result<(usize, usize), String> {
     let mut rng = Rng::new(seed);
     let bare_dir = TempDbDir::new("cypher-bare")?;
@@ -475,6 +517,7 @@ pub(crate) fn run_cypher_fuzz_seed(seed: u64, queries: usize) -> Result<(usize, 
     let mut opt = Database::open_with_config(opt_dir.path(), opt_cfg.clone())
         .map_err(|e| format!("open opt: {e}"))?;
     populate_graph(&mut opt, seed, true)?;
+    check_list_positions(&mut opt, seed)?;
     opt.checkpoint()
         .map_err(|e| format!("seed={seed} checkpoint opt: {e}"))?;
     drop(opt);
@@ -622,6 +665,14 @@ pub(crate) fn run_cypher_fuzz_seed(seed: u64, queries: usize) -> Result<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn for_position_matches_enumeration() {
+        let mut db = Database::new();
+        for seed in 0..16 {
+            check_list_positions(&mut db, seed).unwrap();
+        }
+    }
 
     #[test]
     #[ignore = "reproduces #2346 (indexed Cypher PropertyIn/PropertyEq/PropertyCompare with NULL literals returns wrong rows); un-ignore when #2346 lands"]

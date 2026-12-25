@@ -156,6 +156,7 @@ impl PhysicalPlan {
             PhysicalPlan::NodeCountExec { .. }
             | PhysicalPlan::RelationshipCountExec { .. }
             | PhysicalPlan::UnwindExec { .. }
+            | PhysicalPlan::PositionedUnwindExec { .. }
             | PhysicalPlan::UnwindRowsExec { .. }
             | PhysicalPlan::EmptyExec
             | PhysicalPlan::NodeCartesianProductExec { .. }

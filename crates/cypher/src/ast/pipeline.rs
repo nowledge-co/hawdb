@@ -13,6 +13,17 @@ pub type PredicateExpression = AstNode<PropertyPredicate>;
 pub type ProcedureCall = AstNode<ProcedureCallKind>;
 pub type YieldItem = AstNode<YieldItemKind>;
 
+/// Position of the item in the input list, assigned before filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPosition {
+    pub variable: String,
+    pub one_based: bool,
+}
+hawdb_core::impl_retained_heap_for_struct!(ListPosition {
+    variable,
+    one_based
+});
+
 /// Clauses retain their lexical order; binding determines their scopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryPipelineKind {
@@ -21,6 +32,11 @@ pub struct QueryPipelineKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClauseKind {
+    For {
+        variable: String,
+        source: ValueExpression,
+        position: ListPosition,
+    },
     Unwind {
         source: ValueExpression,
         variable: String,

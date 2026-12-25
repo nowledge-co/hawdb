@@ -1473,7 +1473,7 @@ fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) ->
         | PhysicalPlan::HostScoringExec { input, .. }
         | PhysicalPlan::LimitExec { input, .. } => bind_physical_plan(input, parameters)?,
         PhysicalPlan::IndexNodeSeek { value, .. } => bind_value(value, parameters)?,
-        PhysicalPlan::UnwindExec { rows: values, .. }
+        PhysicalPlan::UnwindExec { rows: values, .. } | PhysicalPlan::PositionedUnwindExec { rows: values, .. }
         | PhysicalPlan::IndexNodeMultiSeek { values, .. } => {
             bind_values(values, parameters)?;
         }

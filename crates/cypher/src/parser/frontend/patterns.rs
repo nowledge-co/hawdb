@@ -297,6 +297,34 @@ impl Transformer<'_> {
                     field_terminator,
                 })
             }
+            "unwind_clause"
+                if self.tokens[self.tree.node(node).start].is_keyword(self.input, "FOR") =>
+            {
+                let [item, source, index] = self.tree.children(node) else {
+                    unreachable!("FOR captures item, list and position")
+                };
+                let variable = self.ident(*item).into_owned();
+                let position = ListPosition {
+                    variable: self.ident(*index).into_owned(),
+                    one_based: self.tokens[self.tree.node(*index).start - 1]
+                        .is_keyword(self.input, "ORDINALITY"),
+                };
+                if position.variable == variable {
+                    return Err(self.error(node, "FOR item and position must have different names"));
+                }
+                let source = self.value(*source, depth)?;
+                if !matches!(
+                    source.kind,
+                    ValueExpressionKind::Parameter(_) | ValueExpressionKind::List(_)
+                ) {
+                    return Err(self.error(node, "FOR requires a list literal or list parameter"));
+                }
+                ClauseKind::For {
+                    variable,
+                    source,
+                    position,
+                }
+            }
             "unwind_clause" => {
                 let variable = self
                     .ident(self.tree.required(node, rule_id!("v_identifier")))
