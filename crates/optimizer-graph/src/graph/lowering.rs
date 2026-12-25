@@ -66,6 +66,40 @@ struct GroupExpr {
     children: Vec<GroupId>,
 }
 
+/// Extension hook invoked after [`CascadesOptimizer`] lowers and finalizes a
+/// physical plan, allowing upper layers to apply custom physical rewrites while
+/// keeping trace and fingerprint metadata synchronized (#2262).
+pub trait PhysicalPlanPostProcessor {
+    /// Optionally rewrites `plan`. Return `true` when `plan` was modified so
+    /// [`CascadesOptimizer::optimize_root_with_post_processor`] refreshes the
+    /// trace and fingerprint; return `false` to preserve them byte-for-byte.
+    fn post_process(
+        &self,
+        plan: &mut PhysicalPlan,
+        catalog: &OptimizerCatalog,
+        context: &OptimizerContext,
+        trace: &mut OptimizerTrace,
+    ) -> bool;
+}
+
+/// Default no-op [`PhysicalPlanPostProcessor`] that leaves the lowered plan,
+/// trace, and fingerprint untouched.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoopPhysicalPlanPostProcessor;
+
+impl PhysicalPlanPostProcessor for NoopPhysicalPlanPostProcessor {
+    #[inline]
+    fn post_process(
+        &self,
+        _plan: &mut PhysicalPlan,
+        _catalog: &OptimizerCatalog,
+        _context: &OptimizerContext,
+        _trace: &mut OptimizerTrace,
+    ) -> bool {
+        false
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CascadesOptimizer {
     context: OptimizerContext,
@@ -136,6 +170,28 @@ impl CascadesOptimizer {
             OptimizerSearchDirective::Auto,
         )
         .expect("automatic optimizer search cannot reject its directive")
+    }
+
+    /// Optimizes `root` with `catalog` and invokes `post_processor` on the
+    /// finalized physical plan. Under [`NoopPhysicalPlanPostProcessor`] the
+    /// returned plan, trace, and fingerprint are identical to
+    /// [`Self::optimize_root_with_catalog`]. When `post_processor` returns
+    /// `true`, trace metadata and fingerprint are refreshed via
+    /// [`Self::refresh_trace_for_physical_plan`].
+    pub fn optimize_root_with_post_processor<P>(
+        &self,
+        root: &LogicalPlanRoot,
+        catalog: &OptimizerCatalog,
+        post_processor: &P,
+    ) -> PhysicalPlanRoot
+    where
+        P: PhysicalPlanPostProcessor + ?Sized,
+    {
+        let (mut plan, mut trace) = self.optimize_root_with_catalog(root, catalog).into_parts();
+        if post_processor.post_process(&mut plan, catalog, &self.context, &mut trace) {
+            self.refresh_trace_for_physical_plan(&mut trace, &plan, catalog);
+        }
+        PhysicalPlanRoot::new(plan, trace)
     }
 
     pub fn optimize_lowering_ready_root_with_catalog(
