@@ -54,6 +54,8 @@ pub(super) fn plan_case_scalar(
                 AstOp::Gt => ScalarBinaryOp::Gt,
                 AstOp::Gte => ScalarBinaryOp::Gte,
                 AstOp::Contains => ScalarBinaryOp::Contains,
+                AstOp::StartsWith => ScalarBinaryOp::StartsWith,
+                AstOp::EndsWith => ScalarBinaryOp::EndsWith,
                 AstOp::ListContains => ScalarBinaryOp::ListContains,
                 AstOp::In => ScalarBinaryOp::In,
                 AstOp::And => ScalarBinaryOp::And,

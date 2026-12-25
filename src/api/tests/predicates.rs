@@ -1081,3 +1081,158 @@ fn comparison_and_membership_expressions_work_in_return_with_and_case() {
     assert_eq!(row.get("null_in_empty"), Some(&Value::Bool(false)));
     assert_eq!(row.get("case_null"), Some(&Value::Null));
 }
+
+#[test]
+fn expression_string_predicates_enforce_three_valued_logic_and_preserve_property_fast_path() {
+    let mut db = Database::new();
+    db.query("CREATE (:Item {id: 'm1', title: 'GraphDB', prefix: 'Gr', tag: 'alpha-v1'})")
+        .unwrap();
+    db.query("CREATE (:Item {id: 'm2', title: 'VectorStore', prefix: 'No', tag: 'beta-v2'})")
+        .unwrap();
+    db.query("CREATE (:Item {id: 'm3', title: NULL, prefix: 'Gr', tag: NULL})")
+        .unwrap();
+
+    let params = BTreeMap::from([
+        ("prefix".to_string(), Value::String("GRAPH".to_string())),
+        ("suffix".to_string(), Value::String("DB".to_string())),
+        ("null_param".to_string(), Value::Null),
+    ]);
+
+    // Function and concatenation expressions on both sides in WHERE.
+    let starts = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE lower(e.title) STARTS WITH lower($prefix) RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        starts
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    let prop_vs_expr = db
+        .query(
+            "MATCH (e:Item) WHERE e.title STARTS WITH e.prefix + 'a' RETURN e.id AS id ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(
+        prop_vs_expr
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    let ends = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE lower(e.title) ENDS WITH lower($suffix) RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        ends.rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    // Concatenation on LHS and RHS with parameter LHS.
+    let concat_and_param = db
+        .query_with_params(
+            "MATCH (e:Item) \
+             WHERE e.title + '-' + e.tag ENDS WITH 'v1' AND $prefix STARTS WITH 'GR' \
+             RETURN e.id AS id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        concat_and_param
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    // Strict 3VL under WHERE, NOT, and OR true (NULL on LHS and NULL on RHS).
+    let negated = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE NOT lower(e.title) STARTS WITH 'graph' RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        negated
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m2".into())]
+    );
+
+    let or_true = db
+        .query("MATCH (e:Item) WHERE lower(e.title) STARTS WITH 'graph' OR true RETURN e.id AS id ORDER BY id")
+        .unwrap();
+    assert_eq!(or_true.rows.len(), 3);
+
+    let null_rhs = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE lower(e.title) STARTS WITH $null_param RETURN e.id AS id",
+            &params,
+        )
+        .unwrap();
+    assert!(null_rhs.rows.is_empty());
+
+    let not_null_rhs = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE NOT lower(e.title) ENDS WITH NULL RETURN e.id AS id",
+            &params,
+        )
+        .unwrap();
+    assert!(not_null_rhs.rows.is_empty());
+
+    // RETURN and WITH projections return true / false / NULL strictly.
+    let projected = db
+        .query_with_params(
+            "MATCH (e:Item) \
+             WITH e, lower(e.title) STARTS WITH 'graph' AS sw, lower(e.title) ENDS WITH lower($suffix) AS ew, \
+                  lower(e.title) STARTS WITH $null_param AS sw_null \
+             RETURN e.id AS id, sw, ew, sw_null \
+             ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(projected.rows[0].get("sw"), Some(&Value::Bool(true)));
+    assert_eq!(projected.rows[0].get("ew"), Some(&Value::Bool(true)));
+    assert_eq!(projected.rows[0].get("sw_null"), Some(&Value::Null));
+    assert_eq!(projected.rows[1].get("sw"), Some(&Value::Bool(false)));
+    assert_eq!(projected.rows[1].get("ew"), Some(&Value::Bool(false)));
+    assert_eq!(projected.rows[1].get("sw_null"), Some(&Value::Null));
+    assert_eq!(projected.rows[2].get("sw"), Some(&Value::Null));
+    assert_eq!(projected.rows[2].get("ew"), Some(&Value::Null));
+    assert_eq!(projected.rows[2].get("sw_null"), Some(&Value::Null));
+
+    // Plain property STARTS WITH / ENDS WITH preserves its Property* fast path.
+    let explain_sw = db
+        .query("EXPLAIN MATCH (e:Item) WHERE e.title STARTS WITH 'Graph' RETURN e.id")
+        .unwrap();
+    let explain_sw_text = format!("{explain_sw:?}");
+    assert!(
+        explain_sw_text.contains("PropertyStartsWith"),
+        "expected PropertyStartsWith fast path, got {explain_sw_text}"
+    );
+    let explain_ew = db
+        .query("EXPLAIN MATCH (e:Item) WHERE e.title ENDS WITH 'DB' RETURN e.id")
+        .unwrap();
+    let explain_ew_text = format!("{explain_ew:?}");
+    assert!(
+        explain_ew_text.contains("PropertyEndsWith"),
+        "expected PropertyEndsWith fast path, got {explain_ew_text}"
+    );
+}

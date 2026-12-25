@@ -271,6 +271,8 @@ impl Transformer<'_> {
                                     | ScalarBinaryOp::Gt
                                     | ScalarBinaryOp::Gte
                                     | ScalarBinaryOp::Contains
+                                    | ScalarBinaryOp::StartsWith
+                                    | ScalarBinaryOp::EndsWith
                                     | ScalarBinaryOp::ListContains
                                     | ScalarBinaryOp::In
                                     | ScalarBinaryOp::And
@@ -317,10 +319,23 @@ impl Transformer<'_> {
                 {
                     return self.where_comparisons(left, comparisons, depth, true);
                 }
-                Ok(PropertyPredicate::ExpressionContains {
-                    expression: left,
-                    value: self.scalar(self.tree.required(tail, rule_id!("x_scalar")), depth)?,
-                })
+                let op =
+                    self.contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
+                let value =
+                    self.case_scalar(self.tree.required(tail, rule_id!("x_case_scalar")), depth)?;
+                match op {
+                    ScalarBinaryOp::Contains => Ok(PropertyPredicate::ExpressionContains {
+                        expression: left,
+                        value,
+                    }),
+                    ScalarBinaryOp::StartsWith | ScalarBinaryOp::EndsWith => {
+                        Ok(PropertyPredicate::ExpressionEq {
+                            expression: super::expressions::scalar_binary(left, op, value),
+                            value: true_scalar(),
+                        })
+                    }
+                    _ => unreachable!("handled before string predicates"),
+                }
             }
             _ => unreachable!("predicate atom"),
         }

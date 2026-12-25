@@ -395,6 +395,8 @@ fn is_boolean_or_null(expression: &ProjectionExpression) -> bool {
                 | ScalarBinaryOp::Gt
                 | ScalarBinaryOp::Gte
                 | ScalarBinaryOp::Contains
+                | ScalarBinaryOp::StartsWith
+                | ScalarBinaryOp::EndsWith
                 | ScalarBinaryOp::ListContains
                 | ScalarBinaryOp::In
                 | ScalarBinaryOp::And
