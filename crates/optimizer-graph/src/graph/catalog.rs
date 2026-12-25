@@ -627,18 +627,30 @@ impl OptimizerCatalog {
         let mut properties = rel_properties.clone();
         let mut listed = 1u64;
         if let Some((property, values)) = rel_property_in {
-            let mut distinct = Vec::with_capacity(values.len());
-            for value in values {
-                if !matches!(value, Value::Null) && !distinct.contains(&value) {
-                    distinct.push(value);
+            let (distinct_count, first) = if values.len() <= 16 {
+                let mut distinct = Vec::with_capacity(values.len());
+                for value in values {
+                    if !matches!(value, Value::Null) && !distinct.contains(&value) {
+                        distinct.push(value);
+                    }
                 }
-            }
-            if distinct.is_empty() {
+                (distinct.len(), distinct.first().copied())
+            } else {
+                let mut seen = std::collections::HashSet::with_capacity(values.len());
+                let mut first = None;
+                for value in values {
+                    if !matches!(value, Value::Null) && seen.insert(value) {
+                        first.get_or_insert(value);
+                    }
+                }
+                (seen.len(), first)
+            };
+            let Some(first) = first else {
                 return 0;
-            }
+            };
             if !properties.contains_key(property) {
-                listed = distinct.len() as u64;
-                properties.insert(property.to_string(), distinct[0].clone());
+                listed = distinct_count as u64;
+                properties.insert(property.to_string(), first.clone());
             }
         }
         let product = properties
@@ -1792,5 +1804,46 @@ mod tests {
             .clone()
             .with_property_equality_row_count("Item".into(), "id".into(), 0);
         assert_eq!(empty.estimate_property_index_eq_rows("Item", "id"), 1);
+    }
+
+    #[test]
+    fn estimate_seeded_relationships_large_in_list_counts_distinct_non_null() {
+        let catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                rel_type_counts: BTreeMap::from([("REL".into(), 10_000)]),
+                ..OptimizerCatalogStatistics::default()
+            },
+        );
+        let values: Vec<Value> = (0..128_i64)
+            .map(|i| {
+                if i % 8 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int(i % 64)
+                }
+            })
+            .collect();
+        let props = BTreeMap::new();
+        let est = catalog.estimate_seeded_relationships("REL", &props, Some(("code", &values)));
+        // 0..64 minus multiples of 8 (8 values) -> 56 distinct non-NULL values.
+        let expected = 10_000_u64
+            .div_ceil(catalog.rel_property_distinct_count("REL", "code").max(1))
+            .max(1)
+            .saturating_mul(56);
+        assert_eq!(est, expected);
+        assert_eq!(
+            catalog.estimate_seeded_relationships("REL", &props, Some(("code", &[Value::Null]))),
+            0
+        );
+        // Small-slice path (<= 16 values).
+        let small = [Value::Int(1), Value::Null, Value::Int(1), Value::Int(2)];
+        assert_eq!(
+            catalog.estimate_seeded_relationships("REL", &props, Some(("code", &small))),
+            10_000_u64
+                .div_ceil(catalog.rel_property_distinct_count("REL", "code").max(1))
+                .max(1)
+                .saturating_mul(2)
+        );
     }
 }
