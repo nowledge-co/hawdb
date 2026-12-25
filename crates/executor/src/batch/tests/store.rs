@@ -46,6 +46,8 @@ pub(crate) struct ReadFixture {
     pub(crate) adjacency_entry_reads: Cell<usize>,
     /// Calls of `node_owned`, an existence read outside matching.
     pub(crate) node_owned_reads: Cell<usize>,
+    pub(crate) supports_projected_node_scans: bool,
+    pub(crate) projected_node_reads: Cell<usize>,
 }
 
 impl ReadFixture {
@@ -85,6 +87,9 @@ impl ReadFixture {
 impl GraphExecutionRead for ReadFixture {
     fn is_out_of_core(&self) -> bool {
         self.out_of_core
+    }
+    fn supports_projected_node_scans(&self) -> bool {
+        self.supports_projected_node_scans
     }
     fn node_count_for_label(&self, label: Option<LabelId>) -> usize {
         self.nodes
@@ -390,12 +395,47 @@ impl GraphExecutionRead for ReadFixture {
         if !crate::predicate::node_matches_label_pattern(node, label_ids) {
             return Ok(None);
         }
+        self.projected_node_reads
+            .set(self.projected_node_reads.get() + 1);
         admit(hawdb_core::ids::projected_node_allocation_bytes(
             node, properties,
         ))?;
         Ok(Some(hawdb_core::ids::project_node_record_ref(
             node, properties,
         )))
+    }
+    fn visit_projected_nodes_by_access_admitted(
+        &self,
+        label: LabelId,
+        access: &NodeProjectionAccess,
+        properties: &BTreeSet<String>,
+        admit: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
+        consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        let NodeProjectionAccess::PropertyValues { property, values } = access else {
+            panic!("unexpected batch test store access")
+        };
+        for node in &self.nodes {
+            if !node.labels.contains(&label)
+                || !node
+                    .properties
+                    .get(property)
+                    .is_some_and(|value| values.contains(value))
+            {
+                continue;
+            }
+            self.projected_node_reads
+                .set(self.projected_node_reads.get() + 1);
+            let _allocation = admit.reserve(hawdb_core::ids::projected_node_allocation_bytes(
+                node, properties,
+            ))?;
+            if consumer(hawdb_core::ids::project_node_record_ref(node, properties))?
+                == ScanControl::Stop
+            {
+                return Ok(ScanControl::Stop);
+            }
+        }
+        Ok(ScanControl::Continue)
     }
     fn visit_projected_nodes_admitted(
         &self,

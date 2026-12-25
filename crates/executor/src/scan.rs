@@ -1648,9 +1648,12 @@ pub(crate) fn execute_node_column_lookup_owned_projected(
             )
             .map(Some)
         };
-        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
+        let mut accept_node = |node: NodeRecord,
+                               allocation: Box<
+            dyn hawdb_storage_contracts::read_view::GraphReadAllocation,
+        >|
+         -> Result<ScanControl> {
             runtime_checkpoint(context.task_context)?;
-            let (node, allocation) = input.into_parts();
             if !node_matches_label_pattern(&node, label_ids.as_deref())
                 || node.properties.get(spec.property) != Some(expected)
             {
@@ -1685,35 +1688,122 @@ pub(crate) fn execute_node_column_lookup_owned_projected(
             })
         };
         if expected != &Value::Null {
-            if let Some(label_id) = exact_label {
-                let _access_copy = owned::admit_access_copy(
-                    context.memory_account,
-                    context.task_context,
-                    std::iter::once(spec.property),
-                    std::iter::once(expected),
-                )?;
-                let access = NodeProjectionAccess::PropertyValues {
-                    property: spec.property.to_owned(),
-                    values: vec![expected.clone()],
-                };
-                context.store.visit_nodes_by_access_with_allocation(
-                    label_id,
-                    &access,
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
+            match (exact_label, required_properties) {
+                (Some(label_id), Some(props)) if context.store.supports_projected_node_scans() => {
+                    let _access_copy = owned::admit_access_copy(
+                        context.memory_account,
                         context.task_context,
-                    ),
-                    &mut visit,
-                )?;
-            } else {
-                context.store.visit_nodes_with_allocation(
-                    None,
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
+                        std::iter::once(spec.property),
+                        std::iter::once(expected),
+                    )?;
+                    let access = NodeProjectionAccess::PropertyValues {
+                        property: spec.property.to_owned(),
+                        values: vec![expected.clone()],
+                    };
+                    let mut admit_proj = |bytes: usize| {
+                        crate::store::admit_graph_read(
+                            context.memory_account,
+                            context.task_context,
+                            bytes,
+                        )
+                    };
+                    let mut allocator = hawdb_storage_contracts::read_view::GraphReadAllocator::new(
+                        &mut admit_proj,
                         context.task_context,
-                    ),
-                    &mut visit,
-                )?;
+                    );
+                    let mut visit_proj = |projected: ProjectedNodeRecord| {
+                        runtime_checkpoint(context.task_context)?;
+                        let node = NodeRecord {
+                            id: projected.id,
+                            labels: projected.labels,
+                            properties: projected.properties,
+                        };
+                        if !node_matches_label_pattern(&node, label_ids.as_deref())
+                            || node.properties.get(spec.property) != Some(expected)
+                        {
+                            return Ok(ScanControl::Continue);
+                        }
+                        let allocation = crate::store::admit_graph_read(
+                            context.memory_account,
+                            context.task_context,
+                            hawdb_core::ids::node_allocation_bytes(&node)
+                                .saturating_add(binding_memory_bytes(&binding))
+                                .saturating_add(1024 + spec.variable.len()),
+                        )?;
+                        accept_node(node, allocation)
+                    };
+                    context.store.visit_projected_nodes_by_access_admitted(
+                        label_id,
+                        &access,
+                        props,
+                        &mut allocator,
+                        &mut visit_proj,
+                    )?;
+                }
+                (Some(label_id), _) => {
+                    let _access_copy = owned::admit_access_copy(
+                        context.memory_account,
+                        context.task_context,
+                        std::iter::once(spec.property),
+                        std::iter::once(expected),
+                    )?;
+                    let access = NodeProjectionAccess::PropertyValues {
+                        property: spec.property.to_owned(),
+                        values: vec![expected.clone()],
+                    };
+                    let mut visit =
+                        |input: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
+                            let (node, allocation) = input.into_parts();
+                            accept_node(node, allocation)
+                        };
+                    context.store.visit_nodes_by_access_with_allocation(
+                        label_id,
+                        &access,
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            context.task_context,
+                        ),
+                        &mut visit,
+                    )?;
+                }
+                (None, Some(props)) => {
+                    let mut visit_proj =
+                        |input: hawdb_storage_contracts::read_view::AdmittedProjectedNode| {
+                            let (projected, allocation) = input.into_parts();
+                            accept_node(
+                                NodeRecord {
+                                    id: projected.id,
+                                    labels: projected.labels,
+                                    properties: projected.properties,
+                                },
+                                allocation,
+                            )
+                        };
+                    context.store.visit_projected_nodes_with_allocation(
+                        None,
+                        props,
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            context.task_context,
+                        ),
+                        &mut visit_proj,
+                    )?;
+                }
+                (None, None) => {
+                    let mut visit =
+                        |input: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
+                            let (node, allocation) = input.into_parts();
+                            accept_node(node, allocation)
+                        };
+                    context.store.visit_nodes_with_allocation(
+                        None,
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            context.task_context,
+                        ),
+                        &mut visit,
+                    )?;
+                }
             }
         }
         if spec.optional && !matched && !context.execution_limit.is_reached(output.len()) {
