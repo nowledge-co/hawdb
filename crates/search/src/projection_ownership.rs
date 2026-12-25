@@ -439,7 +439,13 @@ pub fn record_graph_binding_if_absent(
     projection: &Path,
     owner: &str,
 ) -> Result<GraphBindingRecordOutcome> {
-    record_graph_binding_with_sync(projection, owner, hawdb_storage::durability::sync_directory)
+    // Ownership bindings are crash-critical metadata and must not wait for a
+    // deferred projection checkpoint sync (#2720).
+    record_graph_binding_with_sync(
+        projection,
+        owner,
+        hawdb_storage::durability::sync_directory_now,
+    )
 }
 
 fn record_graph_binding_with_sync(
@@ -621,7 +627,9 @@ fn create_exclusive_temp(projection: &Path, name: &str, text: &str) -> Result<Ow
                     active: true,
                 };
                 file.write_all(text.as_bytes())?;
-                file.sync_all()?;
+                // Ownership/fence markers must be durable immediately even when
+                // AtCheckpoint holds a live DeferredSyncScope (#2720).
+                file.sync_all_forced()?;
                 drop(file);
                 return Ok(owned);
             }
@@ -646,7 +654,7 @@ fn create_exclusive_temp(projection: &Path, name: &str, text: &str) -> Result<Ow
 fn write_durably(projection: &Path, name: &str, text: &str) -> Result<()> {
     let target = projection.join(name);
     let mut owned = create_exclusive_temp(projection, name, text)?;
-    hawdb_storage::durability::durable_replace_file(&owned.path, &target)?;
+    hawdb_storage::durability::durable_replace_file_now(&owned.path, &target)?;
     owned.disarm();
     Ok(())
 }
@@ -1091,6 +1099,47 @@ mod tests {
             fs::remove_dir_all(fail_root).unwrap();
         }
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ownership_and_binding_markers_bypass_deferred_sync_scope() {
+        let root = directory("deferred-sync-bypass");
+        let scope = hawdb_storage::durability::DeferredSyncScope::register(&root).unwrap();
+        let owned = BTreeSet::from([SearchProjectionKind::Memory, SearchProjectionKind::Entity]);
+
+        reconcile(&root, &owned, true).unwrap();
+        assert_eq!(scope.pending(), (0, 0));
+        assert_eq!(read_recorded_kinds(&root).unwrap(), Some(owned.clone()));
+        let first = require_rows_state(&root).unwrap();
+        assert!(first.required);
+
+        let raised = raise_rows_required(&root).unwrap();
+        assert_eq!(scope.pending(), (0, 0));
+        assert_eq!(raised.epoch, first.token.epoch + 1);
+
+        assert!(acknowledge_rows_restored(&root, raised).unwrap());
+        assert_eq!(scope.pending(), (0, 0));
+        assert!(!require_rows_state(&root).unwrap().required);
+
+        let reset_token = reset(&root, &owned).unwrap();
+        assert_eq!(scope.pending(), (0, 0));
+        assert_eq!(
+            require_rows_state(&root).unwrap().required_token(),
+            Some(reset_token)
+        );
+
+        assert_eq!(
+            record_graph_binding_if_absent(&root, "graph:owner-a").unwrap(),
+            GraphBindingRecordOutcome::Recorded
+        );
+        assert_eq!(scope.pending(), (0, 0));
+        assert_eq!(
+            read_graph_binding(&root).unwrap().as_deref(),
+            Some("graph:owner-a")
+        );
+
+        drop(scope);
         fs::remove_dir_all(root).unwrap();
     }
 }

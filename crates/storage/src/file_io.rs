@@ -352,9 +352,11 @@ impl File {
     pub fn sync_all(&self) -> io::Result<()> {
         self.synchronize(false)
     }
-    /// `sync_all` that ignores a deferred-sync scope: the checkpoint itself
-    /// uses it to make a directory durable (#27).
-    pub(crate) fn sync_all_forced(&self) -> io::Result<()> {
+    /// `sync_all` that ignores a deferred-sync scope: checkpoints and
+    /// crash-critical markers use it to make files and directories durable
+    /// immediately (#27, #2720).
+    #[doc(hidden)]
+    pub fn sync_all_forced(&self) -> io::Result<()> {
         self.synchronize_with(false, true)
     }
     pub fn sync_data(&self) -> io::Result<()> {
