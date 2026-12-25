@@ -307,6 +307,17 @@ impl BranchRuntimeCell {
         self.get_mut_waiting(FrontendWait::new(task))
     }
 
+    /// Like [`Self::get_mut_for_task`], but skips the timed 10 ms
+    /// `PREPARATION_BACKOFF_LIMIT` pause during `Phase::Preparing` (#1637).
+    /// Publication, capacity, and finalizing fences remain unchanged, and
+    /// commit-time paths still enforce the preparation backoff.
+    pub(super) fn get_mut_for_begin_transaction(
+        &mut self,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<AdmittedBranchRuntimeMut<'_>> {
+        self.get_mut_waiting(FrontendWait::new(task).without_preparation_backoff())
+    }
+
     /// Like [`Self::get_mut`], for a commit whose caller's task bounds its
     /// wait at the publication barrier (see [`FrontendWait`]).
     fn get_mut_waiting(&mut self, wait: FrontendWait<'_>) -> Result<AdmittedBranchRuntimeMut<'_>> {

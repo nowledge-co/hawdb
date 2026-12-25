@@ -467,11 +467,25 @@ pub(super) struct FrontendWait<'a> {
     /// The bound of a drain request's whole wait, fences included (see
     /// [`HeadroomDrainWait`]); past it the wait returns `BranchBusy`.
     bound: Option<hawdb_core::time::Instant>,
+    /// Skips the timed `PREPARATION_BACKOFF_LIMIT` pause during
+    /// `Phase::Preparing` while keeping publication, capacity, and finalizing
+    /// fences intact. Used by `begin_transaction` so OLTP callers do not pay
+    /// the 10 ms backoff twice (at both begin and commit, #1637).
+    skip_preparation_backoff: bool,
 }
 
 impl<'a> FrontendWait<'a> {
     pub(super) fn new(task: Option<&'a RuntimeTaskContext>) -> Self {
-        Self { task, bound: None }
+        Self {
+            task,
+            bound: None,
+            skip_preparation_backoff: false,
+        }
+    }
+
+    pub(super) fn without_preparation_backoff(mut self) -> Self {
+        self.skip_preparation_backoff = true;
+        self
     }
 
     /// The caller's own stop error, if its task was cancelled or passed its
@@ -1236,7 +1250,8 @@ impl Control {
             } else {
                 None
             };
-            let preparation_remaining = if state.phase == Phase::Preparing
+            let preparation_remaining = if !wait.skip_preparation_backoff
+                && state.phase == Phase::Preparing
                 && !state.sync_group_active
                 && needs_headroom(&state)
             {
