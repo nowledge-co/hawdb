@@ -33,17 +33,27 @@ pub use resident_pruning::{
     EndpointCandidates, RelationshipEndpoints, RelationshipSeedConstraints,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ADJACENCY_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts ordered adjacency visits (one per expanded source node and
-/// direction) started on this thread. Diagnostic for tests; always compiled so
-/// test builds without the `test-support` feature still link.
+/// direction) started on this thread (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn adjacency_visits_for_test() -> u64 {
     ADJACENCY_VISITS.with(std::cell::Cell::get)
 }
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_adjacency_visit() {
+    ADJACENCY_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn record_adjacency_visit() {}
 
 struct PropertyRangeBounds<'a> {
     lower: Option<&'a (Value, bool)>,
@@ -144,14 +154,14 @@ impl<A> MaterializedNodePointSource<A> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static RECORD_READS: std::cell::Cell<RecordReadsForTest> =
         const { std::cell::Cell::new(RecordReadsForTest::ZERO) };
 }
 
-/// Point reads started on this thread, by kind. Diagnostic for tests that
-/// prove a plan reads less than whole records; always compiled so test builds
-/// without the `test-support` feature still link.
+/// Point reads started on this thread, by kind (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecordReadsForTest {
@@ -166,6 +176,7 @@ pub struct RecordReadsForTest {
     pub projected_relationships: u64,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl RecordReadsForTest {
     const ZERO: Self = Self {
         full_nodes: 0,
@@ -185,11 +196,13 @@ impl RecordReadsForTest {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn record_reads_for_test() -> RecordReadsForTest {
     RECORD_READS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn record_read(update: impl FnOnce(&mut RecordReadsForTest)) {
     RECORD_READS.with(|reads| {
         let mut current = reads.get();
@@ -576,6 +589,7 @@ impl GraphStore {
         label_ids: Option<&[LabelId]>,
         admit: &mut ControlledGraphReadAllocator<'_>,
     ) -> Result<AdmittedNodeRead> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.full_nodes += 1);
         let work = admit.work();
         work.charge_work(1)?;
@@ -670,6 +684,7 @@ impl GraphStore {
         required_properties: &BTreeSet<String>,
         admit: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<ProjectedNodeRecord>> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.projected_nodes += 1);
         if self.node_tombstones.contains(&id) {
             return Ok(None);
@@ -728,6 +743,7 @@ impl GraphStore {
         id: RelId,
         admit: &mut ControlledGraphReadAllocator<'_>,
     ) -> Result<AdmittedRelationshipRead> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.full_relationships += 1);
         self.selected_relationship_with_allocation(id, None, admit)
     }
@@ -741,6 +757,7 @@ impl GraphStore {
         required_properties: &BTreeSet<String>,
         admit: &mut ControlledGraphReadAllocator<'_>,
     ) -> Result<AdmittedRelationshipRead> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.projected_relationships += 1);
         self.selected_relationship_with_allocation(id, Some(required_properties), admit)
     }
@@ -3703,7 +3720,7 @@ impl GraphStore {
         ) -> Result<GraphScanControl>,
     ) -> Result<GraphScanControl> {
         let (node_id, rel_type, direction) = selection;
-        ADJACENCY_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
+        record_adjacency_visit();
         let work = admit.work();
         if let Some(rel_type) = rel_type
             && (self.canonical_base.is_none() || self.canonical_adjacency.is_some())

@@ -47,7 +47,9 @@
 
 use super::*;
 use crate::graph_descriptor_page::GraphDescriptorPageLimits;
-use std::cell::{Cell, RefCell};
+#[cfg(any(test, feature = "test-support"))]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::marker::PhantomData;
 
 /// Leaves retained by one thread's open scope.
@@ -120,6 +122,7 @@ thread_local! {
             slots: Vec::new(),
         })
     };
+    #[cfg(any(test, feature = "test-support"))]
     static RETAINED_LEAF_HITS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -164,8 +167,8 @@ impl Drop for DescriptorLeafScope {
     }
 }
 
-/// Prefix scans on this thread answered from a retained leaf. Diagnostic for
-/// tests; always compiled so dependent crates' test builds still link.
+/// Prefix scans on this thread answered from a retained leaf (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn descriptor_retained_leaf_hits_for_test() -> u64 {
     RETAINED_LEAF_HITS.with(Cell::get)
@@ -217,6 +220,7 @@ fn retained_leaf_matching(
         })
         .ok()
         .flatten();
+    #[cfg(any(test, feature = "test-support"))]
     if leaf.is_some() {
         RETAINED_LEAF_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
     }

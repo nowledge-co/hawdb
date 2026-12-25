@@ -697,6 +697,7 @@ fn knows_count(db: &mut Database) -> i64 {
     )
 }
 
+#[cfg(feature = "test-support")]
 #[test]
 fn relationship_loads_resolve_endpoints_before_the_write_guard() {
     const PEOPLE: i64 = 3_000;
@@ -775,6 +776,7 @@ fn relationship_loads_resolve_endpoints_before_the_write_guard() {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[test]
 fn unwind_relationship_create_and_merge_resolve_endpoints_on_every_path() {
     const PEOPLE: i64 = 200;
@@ -1066,6 +1068,7 @@ fn created_rows_without_a_value_receive_declared_property_defaults() {
     assert_eq!(column(&output, "rank"), [Value::Int(0), Value::Int(0)]);
 }
 
+#[cfg(feature = "test-support")]
 fn mutation_target_index_seeks(db: &Database) -> u64 {
     db.storage_residency_report()
         .unwrap()
