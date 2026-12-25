@@ -1025,3 +1025,123 @@ fn lazy_open_hdann003_defers_verification_and_fails_closed_on_first_read() {
     drop(lazy_vec);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn diskann_rabitq_view_cached_segments_match_uncached_raw_reads() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb_hdann003_rabitq_cache_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dim = 64usize;
+    let count = 1024usize;
+    let entries: Vec<(u64, Vec<f32>)> = (0..count as u64)
+        .map(|id| {
+            let vector = (0..dim)
+                .map(|d| (((id * 31 + d as u64 * 17) % 101) as f32 / 101.0) - 0.5)
+                .collect();
+            (id, vector)
+        })
+        .collect();
+    let rabitq_stage = dir.join("rabitq.stage");
+    let rabitq_cfg = crate::ProjectionBuildConfig::new(dim, crate::ProjectionIdentity::new(1))
+        .with_bit_width(crate::RaBitQBitWidth::Four)
+        .with_segment_rows(64);
+    let mut rabitq_writer =
+        crate::ProjectionWriter::create_staged(&rabitq_stage, rabitq_cfg).unwrap();
+    for (id, vec) in &entries {
+        rabitq_writer.push(*id, vec).unwrap();
+    }
+    let (rabitq_path, _) = rabitq_writer.finish_staged().unwrap();
+    let mut rabitq_file = std::fs::File::open(&rabitq_path).unwrap();
+    let rabitq_len = rabitq_file.metadata().unwrap().len();
+    let graph = DiskAnnIndex::build(
+        dim,
+        VectorDistance::Cosine,
+        entries.clone(),
+        DiskAnnBuildConfig::default(),
+        None,
+    )
+    .unwrap();
+    let ann_path = dir.join("graph.hdann003");
+    {
+        let mut out = std::fs::File::create(&ann_path).unwrap();
+        graph
+            .write_f16_artifact_with_rabitq(
+                &mut out,
+                identity(),
+                &mut rabitq_file,
+                rabitq_len,
+                None,
+            )
+            .unwrap();
+        out.sync_all().unwrap();
+    }
+    let file = {
+        #[cfg(feature = "storage-io")]
+        {
+            hawdb_storage::file_io::File::open(&ann_path).unwrap()
+        }
+        #[cfg(not(feature = "storage-io"))]
+        {
+            std::fs::File::open(&ann_path).unwrap()
+        }
+    };
+    let opened = FileDiskAnn::open_admitted_file(file, identity(), &Admission::default()).unwrap();
+    let embedded = opened.coarse_rabitq().unwrap().unwrap();
+    let query: Vec<f32> = (0..dim).map(|d| ((d as f32) * 0.03).sin()).collect();
+    let prepared = crate::PreparedRaBitQQuery::new(
+        &query,
+        embedded.manifest().dimension,
+        embedded.manifest().transform_seed,
+        embedded.manifest().metric,
+        crate::RaBitQBitWidth::from_bits(embedded.manifest().bit_width).unwrap(),
+        crate::KernelPreference::Auto,
+    )
+    .unwrap();
+    let view = DiskAnnRaBitQView::new(&opened, &query).unwrap();
+
+    // Verify bit-identical distances against uncached EmbeddedRaBitQ::read_raw_quantized_by_ordinal.
+    for ordinal in 0..count as u32 {
+        let expected_raw = embedded
+            .read_raw_quantized_by_ordinal(ordinal as usize)
+            .unwrap();
+        let expected = prepared.distance_raw(&expected_raw).unwrap();
+        let actual = view.distance(&query, ordinal, None).unwrap();
+        assert_eq!(actual.to_bits(), expected.to_bits(), "ordinal={ordinal}");
+    }
+    // Verify out-of-bounds fails cleanly.
+    assert!(view.distance(&query, count as u32, None).is_err());
+
+    // Verify bit-identical 4-way batch distances via distances_prepared.
+    let prepared_vec = hawdb_core::vector::PreparedVectorQuery::for_distance(
+        VectorDistance::Cosine,
+        &query,
+        || Ok(()),
+    )
+    .unwrap();
+    let batch = [0u32, 63, 64, 1023];
+    let batch_actual = view.distances_prepared(&prepared_vec, batch, None).unwrap();
+    for (actual, ordinal) in batch_actual.into_iter().zip(batch) {
+        let expected_raw = embedded
+            .read_raw_quantized_by_ordinal(ordinal as usize)
+            .unwrap();
+        let expected = prepared.distance_raw(&expected_raw).unwrap();
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "batch ordinal={ordinal}"
+        );
+    }
+
+    // Verify search_diskann works cleanly over the multi-segment cached view.
+    let view_out = search_diskann(&view, &query, 10, None, Default::default()).unwrap();
+    assert_eq!(view_out.hits.len(), 10);
+
+    drop(opened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

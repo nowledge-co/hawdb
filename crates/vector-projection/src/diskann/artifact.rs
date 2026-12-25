@@ -1709,6 +1709,13 @@ impl<R> DiskAnnRead for FileDiskAnn<R> {
     }
 }
 
+struct CachedRaBitQSegment<'a> {
+    start_ordinal: usize,
+    end_ordinal: usize,
+    index: usize,
+    parts: std::sync::OnceLock<crate::artifact::SegmentParts<'a>>,
+}
+
 /// Adapts an `HDANN003` (`Float16`) [`FileDiskAnn`] artifact to score graph
 /// traversal steps purely against its embedded 4-bit RaBitQ section without
 /// issuing disk `pread` calls for `f16` raw vectors.
@@ -1716,6 +1723,11 @@ pub struct DiskAnnRaBitQView<'a, R> {
     diskann: &'a FileDiskAnn<R>,
     embedded: crate::EmbeddedRaBitQ<'a>,
     prepared: crate::PreparedRaBitQQuery,
+    dimension: usize,
+    bit_width: crate::RaBitQBitWidth,
+    bytes_per_vector: usize,
+    document_count: usize,
+    segments: Vec<CachedRaBitQSegment<'a>>,
 }
 
 impl<'a, R> DiskAnnRaBitQView<'a, R> {
@@ -1725,9 +1737,24 @@ impl<'a, R> DiskAnnRaBitQView<'a, R> {
         })?;
         let manifest = embedded.manifest();
         let bit_width = crate::RaBitQBitWidth::from_bits(manifest.bit_width)?;
+        let dimension = manifest.dimension;
+        let bytes_per_vector = crate::model::encoded_vector_bytes(dimension, bit_width);
+        let document_count = manifest.document_count;
+        let mut segments = Vec::with_capacity(manifest.segments.len());
+        let mut start_ordinal = 0usize;
+        for (index, descriptor) in manifest.segments.iter().enumerate() {
+            let end_ordinal = start_ordinal.saturating_add(descriptor.row_count);
+            segments.push(CachedRaBitQSegment {
+                start_ordinal,
+                end_ordinal,
+                index,
+                parts: std::sync::OnceLock::new(),
+            });
+            start_ordinal = end_ordinal;
+        }
         let prepared = crate::PreparedRaBitQQuery::new(
             query,
-            manifest.dimension,
+            dimension,
             manifest.transform_seed,
             manifest.metric,
             bit_width,
@@ -1737,6 +1764,55 @@ impl<'a, R> DiskAnnRaBitQView<'a, R> {
             diskann,
             embedded,
             prepared,
+            dimension,
+            bit_width,
+            bytes_per_vector,
+            document_count,
+            segments,
+        })
+    }
+
+    #[inline]
+    fn read_raw(&self, ordinal: usize) -> Result<crate::RawQuantizedVector<'a>> {
+        let seg = if self.segments.len() == 1 {
+            let seg = &self.segments[0];
+            if ordinal >= seg.end_ordinal {
+                return Err(ProjectionError::CorruptArtifact(format!(
+                    "embedded RaBitQ ordinal {ordinal} out of bounds ({})",
+                    self.document_count
+                )));
+            }
+            seg
+        } else {
+            let position = self
+                .segments
+                .partition_point(|seg| seg.end_ordinal <= ordinal);
+            let Some(seg) = self.segments.get(position) else {
+                return Err(ProjectionError::CorruptArtifact(format!(
+                    "embedded RaBitQ ordinal {ordinal} out of bounds ({})",
+                    self.document_count
+                )));
+            };
+            seg
+        };
+        let parts = match seg.parts.get() {
+            Some(parts) => *parts,
+            None => {
+                let buffer = self.embedded.read_segment(seg.index)?;
+                let row_count = seg.end_ordinal - seg.start_ordinal;
+                let parts = buffer.parts(self.dimension, self.bit_width, row_count)?;
+                let _ = seg.parts.set(parts);
+                parts
+            }
+        };
+        let local = ordinal - seg.start_ordinal;
+        let start = local * self.bytes_per_vector;
+        Ok(crate::RawQuantizedVector {
+            id: parts.id(local),
+            scale: parts.reconstruction_scale(local),
+            offset: parts.reconstruction_offset(local),
+            original_norm: parts.original_norm(local),
+            codes: &parts.codes[start..start + self.bytes_per_vector],
         })
     }
 }
@@ -1773,9 +1849,7 @@ impl<R> DiskAnnRead for DiskAnnRaBitQView<'_, R> {
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
         checkpoint(task)?;
-        let raw = self
-            .embedded
-            .read_raw_quantized_by_ordinal(ordinal as usize)?;
+        let raw = self.read_raw(ordinal as usize)?;
         self.prepared.distance_raw(&raw)
     }
     fn distance_prepared(
@@ -1795,7 +1869,8 @@ impl<R> DiskAnnRead for DiskAnnRaBitQView<'_, R> {
         let mut distances = [0.0; 4];
         for (distance, ordinal) in distances.iter_mut().zip(ordinals) {
             checkpoint(task)?;
-            *distance = self.distance(&[], ordinal, task)?;
+            let raw = self.read_raw(ordinal as usize)?;
+            *distance = self.prepared.distance_raw(&raw)?;
         }
         Ok(distances)
     }
