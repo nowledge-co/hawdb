@@ -2396,11 +2396,13 @@ impl RelationalIndexPages {
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<bool, RelationalError> {
         let target = self.page_index(index_key);
-        let present = self.get(index_key).is_some_and(|postings| {
-            postings
-                .page_index(primary_key)
-                .is_some_and(|index| postings.pages[index].contains(primary_key))
-        });
+        let present = target
+            .and_then(|index| self.pages[index].get(index_key))
+            .is_some_and(|postings| {
+                postings
+                    .page_index(primary_key)
+                    .is_some_and(|index| postings.pages[index].contains(primary_key))
+            });
         if present == insert {
             return Ok(false);
         }

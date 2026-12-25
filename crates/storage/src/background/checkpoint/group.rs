@@ -362,7 +362,7 @@ impl UnitGroup {
     #[inline]
     pub(super) fn try_join(&self) -> bool {
         let mut state = self.state.load(Ordering::Acquire);
-        if state & (OPEN | CLOSING) != OPEN || self.expired() {
+        if state & (OPEN | CLOSING) != OPEN || started(state) >= self.limit || self.expired() {
             return false;
         }
         while state & (OPEN | CLOSING) == OPEN && started(state) < self.limit {

@@ -275,6 +275,7 @@ impl<'a> RelationalValueRef<'a> {
         }
     }
 
+    #[inline]
     const fn kind_rank(self) -> u8 {
         match self {
             Self::Null => 0,
@@ -313,78 +314,110 @@ impl<'a> From<&'a RelationalValue> for RelationalValueRef<'a> {
 }
 
 impl PartialEq for RelationalValueRef<'_> {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
+        match (*self, *other) {
+            (Self::BigInt(left), Self::BigInt(right)) => left == right,
+            (Self::Text(left), Self::Text(right)) => left == right,
+            (Self::Null, Self::Null) => true,
+            (Self::Boolean(left), Self::Boolean(right)) => left == right,
+            (Self::Decimal(left), Self::Decimal(right)) => left == right,
+            // Match `f64::total_cmp` equality bit-for-bit (distinguishes -0.0/+0.0 and NaN payloads).
+            (Self::DoublePrecision(left), Self::DoublePrecision(right)) => {
+                left.to_bits() == right.to_bits()
+            }
+            (Self::Bytea(left), Self::Bytea(right)) => left == right,
+            (Self::Vector(left), Self::Vector(right)) => left == right,
+            (Self::Uuid(left), Self::Uuid(right)) => left == right,
+            (Self::Timestamp(left), Self::Timestamp(right))
+            | (Self::TimestampTz(left), Self::TimestampTz(right)) => left == right,
+            (Self::Overflow(left), Self::Overflow(right)) => left == right,
+            _ => false,
+        }
     }
 }
 
 impl Eq for RelationalValueRef<'_> {}
 
 impl PartialOrd for RelationalValueRef<'_> {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for RelationalValueRef<'_> {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.kind_rank()
-            .cmp(&other.kind_rank())
-            .then_with(|| match (*self, *other) {
-                (Self::Null, Self::Null) => Ordering::Equal,
-                (Self::Boolean(left), Self::Boolean(right)) => left.cmp(&right),
-                (Self::BigInt(left), Self::BigInt(right)) => left.cmp(&right),
-                (Self::Decimal(left), Self::Decimal(right)) => left.cmp(&right),
-                (Self::DoublePrecision(left), Self::DoublePrecision(right)) => {
-                    left.total_cmp(&right)
-                }
-                (Self::Text(left), Self::Text(right)) => left.cmp(right),
-                (Self::Bytea(left), Self::Bytea(right)) => left.cmp(right),
-                (Self::Vector(left), Self::Vector(right)) => left.cmp(&right),
-                (Self::Uuid(left), Self::Uuid(right)) => left.cmp(&right),
-                (Self::Timestamp(left), Self::Timestamp(right))
-                | (Self::TimestampTz(left), Self::TimestampTz(right)) => left.cmp(&right),
-                (Self::Overflow(left), Self::Overflow(right)) => left.cmp(&right),
-                _ => Ordering::Equal,
-            })
+        match (*self, *other) {
+            (Self::BigInt(left), Self::BigInt(right)) => left.cmp(&right),
+            (Self::Text(left), Self::Text(right)) => left.cmp(right),
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Boolean(left), Self::Boolean(right)) => left.cmp(&right),
+            (Self::Decimal(left), Self::Decimal(right)) => left.cmp(&right),
+            (Self::DoublePrecision(left), Self::DoublePrecision(right)) => left.total_cmp(&right),
+            (Self::Bytea(left), Self::Bytea(right)) => left.cmp(right),
+            (Self::Vector(left), Self::Vector(right)) => left.cmp(&right),
+            (Self::Uuid(left), Self::Uuid(right)) => left.cmp(&right),
+            (Self::Timestamp(left), Self::Timestamp(right))
+            | (Self::TimestampTz(left), Self::TimestampTz(right)) => left.cmp(&right),
+            (Self::Overflow(left), Self::Overflow(right)) => left.cmp(&right),
+            _ => self.kind_rank().cmp(&other.kind_rank()),
+        }
     }
 }
 
 impl PartialEq for RelationalValue {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
+        match (self, other) {
+            (Self::BigInt(left), Self::BigInt(right)) => left == right,
+            (Self::Text(left), Self::Text(right)) => left == right,
+            (Self::Null, Self::Null) => true,
+            (Self::Boolean(left), Self::Boolean(right)) => left == right,
+            (Self::Decimal(left), Self::Decimal(right)) => left == right,
+            // Match `f64::total_cmp` equality bit-for-bit (distinguishes -0.0/+0.0 and NaN payloads).
+            (Self::DoublePrecision(left), Self::DoublePrecision(right)) => {
+                left.to_bits() == right.to_bits()
+            }
+            (Self::Bytea(left), Self::Bytea(right)) => left == right,
+            (Self::Vector(left), Self::Vector(right)) => left == right,
+            (Self::Uuid(left), Self::Uuid(right)) => left == right,
+            (Self::Timestamp(left), Self::Timestamp(right))
+            | (Self::TimestampTz(left), Self::TimestampTz(right)) => left == right,
+            (Self::Overflow(left), Self::Overflow(right)) => left == right,
+            _ => false,
+        }
     }
 }
 
 impl Eq for RelationalValue {}
 
 impl PartialOrd for RelationalValue {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for RelationalValue {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.kind_rank()
-            .cmp(&other.kind_rank())
-            .then_with(|| match (self, other) {
-                (Self::Null, Self::Null) => Ordering::Equal,
-                (Self::Boolean(left), Self::Boolean(right)) => left.cmp(right),
-                (Self::BigInt(left), Self::BigInt(right)) => left.cmp(right),
-                (Self::Decimal(left), Self::Decimal(right)) => left.cmp(right),
-                (Self::DoublePrecision(left), Self::DoublePrecision(right)) => {
-                    left.total_cmp(right)
-                }
-                (Self::Text(left), Self::Text(right)) => left.cmp(right),
-                (Self::Bytea(left), Self::Bytea(right)) => left.cmp(right),
-                (Self::Vector(left), Self::Vector(right)) => left.cmp(right),
-                (Self::Uuid(left), Self::Uuid(right)) => left.cmp(right),
-                (Self::Timestamp(left), Self::Timestamp(right))
-                | (Self::TimestampTz(left), Self::TimestampTz(right)) => left.cmp(right),
-                (Self::Overflow(left), Self::Overflow(right)) => left.cmp(right),
-                _ => Ordering::Equal,
-            })
+        match (self, other) {
+            (Self::BigInt(left), Self::BigInt(right)) => left.cmp(right),
+            (Self::Text(left), Self::Text(right)) => left.cmp(right),
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Boolean(left), Self::Boolean(right)) => left.cmp(right),
+            (Self::Decimal(left), Self::Decimal(right)) => left.cmp(right),
+            (Self::DoublePrecision(left), Self::DoublePrecision(right)) => left.total_cmp(right),
+            (Self::Bytea(left), Self::Bytea(right)) => left.cmp(right),
+            (Self::Vector(left), Self::Vector(right)) => left.cmp(right),
+            (Self::Uuid(left), Self::Uuid(right)) => left.cmp(right),
+            (Self::Timestamp(left), Self::Timestamp(right))
+            | (Self::TimestampTz(left), Self::TimestampTz(right)) => left.cmp(right),
+            (Self::Overflow(left), Self::Overflow(right)) => left.cmp(right),
+            _ => self.kind_rank().cmp(&other.kind_rank()),
+        }
     }
 }
 
@@ -409,3 +442,55 @@ impl Hash for RelationalValue {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelationalKey(pub Vec<RelationalValue>);
+
+#[cfg(test)]
+mod cmp_tests {
+    use super::*;
+
+    #[test]
+    fn eq_and_ord_agree_for_owned_and_borrowed_values() {
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+        let values = vec![
+            RelationalValue::Null,
+            RelationalValue::Boolean(false),
+            RelationalValue::Boolean(true),
+            RelationalValue::BigInt(-1),
+            RelationalValue::BigInt(0),
+            RelationalValue::BigInt(42),
+            RelationalValue::DoublePrecision(-0.0),
+            RelationalValue::DoublePrecision(0.0),
+            RelationalValue::DoublePrecision(nan_a),
+            RelationalValue::DoublePrecision(nan_b),
+            RelationalValue::Text("a".into()),
+            RelationalValue::Text("b".into()),
+            RelationalValue::Bytea(vec![1]),
+            RelationalValue::Bytea(vec![2]),
+            RelationalValue::Uuid(Uuid::from_bytes([0; 16])),
+            RelationalValue::Uuid(Uuid::from_bytes([1; 16])),
+        ];
+        for (i, left) in values.iter().enumerate() {
+            for (j, right) in values.iter().enumerate() {
+                let ord = left.cmp(right);
+                assert_eq!(
+                    left == right,
+                    ord == Ordering::Equal,
+                    "{left:?} vs {right:?}"
+                );
+                assert_eq!(ord == Ordering::Equal, i == j, "{left:?} vs {right:?}");
+                let left_ref = RelationalValueRef::from(left);
+                let right_ref = RelationalValueRef::from(right);
+                assert_eq!(
+                    left_ref.cmp(&right_ref),
+                    ord,
+                    "ref cmp {left:?} vs {right:?}"
+                );
+                assert_eq!(
+                    left_ref == right_ref,
+                    ord == Ordering::Equal,
+                    "ref eq {left:?} vs {right:?}"
+                );
+            }
+        }
+    }
+}
