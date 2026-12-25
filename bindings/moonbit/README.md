@@ -47,12 +47,15 @@ adapter against the current local HawDB source with Cargo.
 - Opening & lifecycle: `open(path)`, `open_read_only(path)`,
   `open_with_options(path, options)`, `open_in_memory()`,
   `open_in_memory_with_options(options)`, `Database::is_open()`, and
-  `Database::close()`. `OpenOptions` exposes `read_only`, `durability`
+  `Database::close()`. `OpenOptions` exposes `deployment_profile`
+  (`SharedHost` / `MobileEmbedded`, plus `OpenOptions::mobile()`),
+  `namespace_durability_anchor`, `read_only`, `durability`
   (`SyncOnEveryWrite` / `SyncOnCheckpoint`), `max_read_result_rows`,
   `max_read_intermediate_rows`, `max_read_result_payload_bytes`,
   `relational_monotonic_append_fast_path`,
   `relational_only_v9_recovery` (strictly read-only relational migration helper
-  for pre-v10 databases), and `release_mapped_pages_after_search`.
+  for pre-v10 databases), `release_mapped_pages_after_search`, and
+  `disk_capacity_policy` (`DiskCapacityPolicy`).
 - Typed queries & batch execution: `Database::query(statement, named_params)`
   for Cypher, `Database::query_sql(statement, positional_params)` for SQL,
   `query_or_raise` / `query_sql_or_raise`, metadata-returning
@@ -82,12 +85,27 @@ adapter against the current local HawDB source with Cargo.
   `Transaction::execute_many`, and `Transaction::execute_many_sql`.
 - Format versions & storage probing: `version()`, `format_version()`,
   `dump_format_version()`, and file-only `probe_storage(path)`.
-- Maintenance, durability & logical dumps: `Database::checkpoint()`,
+- Maintenance, durability, archives & diagnostics: `Database::checkpoint()`,
   `Database::settle_pending_schema_checkpoints()`, `Database::backup_to(dest)`,
   `restore_backup(src, dest)`, `Database::scrub_storage()`,
   `Database::export_logical_dump(dest)`, `import_logical_dump(src, dest)`,
-  `verify_logical_dump(path)`, `confirm_logical_dump_publication(dest)`, and
-  `Database::explain(cypher, params)`.
+  `import_logical_dump_with_schema_migrations(src, dest, registries)`,
+  `verify_logical_dump(path)`, `confirm_logical_dump_publication(dest)`,
+  `Database::export_logical_dump_archive()`,
+  `verify_logical_dump_archive(archive)`, `Database::explain(cypher, params)`,
+  `Database::explain_analyze(cypher, params)`, and
+  `Database::write_slow_query_log_jsonl(path)`.
+- Runtime governance & branch lifecycle (mainline Rust APIs):
+  `Database::disk_capacity_policy()`,
+  `Database::set_disk_capacity_policy(policy)`,
+  `Database::disk_capacity_snapshot()` (`DiskCapacitySnapshot` /
+  `DiskCapacityState` / `DiskCapacityThresholds`), `Database::is_in_memory()`,
+  `Database::deployment_profile()`, `Database::commit_epoch()`,
+  `Database::graph_change_commit_epoch()`,
+  `Database::refresh_runtime_resources()`, `Database::list_branches()`,
+  `Database::describe_branch(selector)`,
+  `Database::create_branch(parent, expected_epoch, idempotency_key, name?, owner?)`,
+  and `Database::delete_branch(selector)`.
 - Versioned system schema migrations: `SchemaMigration`,
   `SchemaMigrationRegistry`, `engine_system_schema_expected_version()`,
   `Database::schema_migration_status(registries)`,
@@ -96,8 +114,12 @@ adapter against the current local HawDB source with Cargo.
 - Structured errors: `HawdbError` (`Engine(code, message)`, `Codec`, `Closed`),
   `HawdbError::describe()`, `HawdbError::code()`,
   `HawdbError::is_unsupported_storage_format()`,
-  `HawdbError::is_schema_migration_required()`, and
-  `Database::last_error_retryable()` / `Transaction::last_error_retryable()`.
+  `HawdbError::is_schema_migration_required()`, `HawdbError::is_read_only()`,
+  `HawdbError::is_disk_capacity()`, `Database::last_error_retryable()` /
+  `Transaction::last_error_retryable()`, and `Database::last_error_json()` /
+  `Transaction::last_error_json()` (preserving `disk_capacity`,
+  `resource_budget`, `reason`, `path`, `live_overlay_limit`,
+  `out_of_core_delta_limit`, and `wal_limit` metadata).
 - Autocommit `query` / `query_sql` calls fail while a write transaction is
   open on the same database; run those statements through the transaction.
 - `Database::close()` rolls back an open write transaction, releases every

@@ -25,26 +25,23 @@ extern "C" fn ffi_open(
 ) -> NativeHandle = "moonbit_hawdb_open"
 
 ///|
-#borrow(path)
-extern "C" fn ffi_open_with_options(
+#borrow(path, options_json)
+extern "C" fn ffi_open_with_options_json(
   path : Bytes,
   path_len : Int32,
-  flags : UInt32,
-  max_read_result_rows : Int64,
-  max_read_intermediate_rows : Int64,
-  max_read_result_payload_bytes : Int64,
-) -> NativeHandle = "moonbit_hawdb_open_with_options"
+  options_json : Bytes,
+  options_len : Int32,
+) -> NativeHandle = "moonbit_hawdb_open_with_options_json"
 
 ///|
 extern "C" fn ffi_open_in_memory() -> NativeHandle = "moonbit_hawdb_open_in_memory"
 
 ///|
-extern "C" fn ffi_open_in_memory_with_options(
-  flags : UInt32,
-  max_read_result_rows : Int64,
-  max_read_intermediate_rows : Int64,
-  max_read_result_payload_bytes : Int64,
-) -> NativeHandle = "moonbit_hawdb_open_in_memory_with_options"
+#borrow(options_json)
+extern "C" fn ffi_open_in_memory_with_options_json(
+  options_json : Bytes,
+  options_len : Int32,
+) -> NativeHandle = "moonbit_hawdb_open_in_memory_with_options_json"
 
 ///|
 #borrow(handle)
@@ -113,6 +110,57 @@ pub(all) enum DurabilityPolicy {
 }
 
 ///|
+/// Embedded resource deployment profile matching Rust
+/// `hawdb::EmbeddedDeploymentProfile`.
+#derive(Debug, Eq)
+pub(all) enum DeploymentProfile {
+  SharedHost
+  MobileEmbedded
+}
+
+///|
+/// Opt-in volume free-space admission policy matching Rust
+/// `hawdb::DiskCapacityPolicy`. Requires `0 < stop_percent < warning_percent <
+/// recovery_percent <= 100` and a nonzero `max_bytes` when set.
+#derive(Debug, Eq)
+pub(all) struct DiskCapacityPolicy {
+  stop_percent : Int32
+  warning_percent : Int32
+  recovery_percent : Int32
+  max_bytes : UInt64?
+}
+
+///|
+/// Construct and validate a `DiskCapacityPolicy`.
+pub fn DiskCapacityPolicy::new(
+  stop_percent : Int32,
+  warning_percent : Int32,
+  recovery_percent : Int32,
+  max_bytes~ : UInt64? = None,
+) -> Result[DiskCapacityPolicy, HawdbError] {
+  if stop_percent <= 0 ||
+    stop_percent >= warning_percent ||
+    warning_percent >= recovery_percent ||
+    recovery_percent > 100 {
+    return Err(
+      HawdbError::Engine(
+        "invalid_argument", "disk capacity requires 0 < stop < warning < recovery <= 100 and a nonzero byte cap",
+      ),
+    )
+  }
+  match max_bytes {
+    Some(0UL) =>
+      return Err(
+        HawdbError::Engine(
+          "invalid_argument", "disk capacity requires 0 < stop < warning < recovery <= 100 and a nonzero byte cap",
+        ),
+      )
+    _ => ()
+  }
+  Ok({ stop_percent, warning_percent, recovery_percent, max_bytes, })
+}
+
+///|
 /// Typed configuration for opening a HawDB database.
 /// Defaults preserve power-loss-safe `SyncOnEveryWrite` commits and the
 /// embedded read budgets.
@@ -126,6 +174,9 @@ pub(all) struct OpenOptions {
   relational_monotonic_append_fast_path : Bool
   relational_only_v9_recovery : Bool
   release_mapped_pages_after_search : Bool
+  deployment_profile : DeploymentProfile
+  namespace_durability_anchor : String?
+  disk_capacity_policy : DiskCapacityPolicy?
 }
 
 ///|
@@ -139,6 +190,19 @@ pub fn OpenOptions::default() -> OpenOptions {
     relational_monotonic_append_fast_path: false,
     relational_only_v9_recovery: false,
     release_mapped_pages_after_search: false,
+    deployment_profile: DeploymentProfile::SharedHost,
+    namespace_durability_anchor: None,
+    disk_capacity_policy: None,
+  }
+}
+
+///|
+/// Preset targeting mobile or tightly constrained embedded hosts
+/// (`EmbeddedDeploymentProfile::MobileEmbedded`).
+pub fn OpenOptions::mobile() -> OpenOptions {
+  {
+    ..OpenOptions::default(),
+    deployment_profile: DeploymentProfile::MobileEmbedded,
   }
 }
 
@@ -161,36 +225,71 @@ pub fn OpenOptions::relational_only_v9_recovery() -> OpenOptions {
 }
 
 ///|
-const OPT_NONE_I64 : Int64 = -9223372036854775807L - 1L
-
-///|
-fn open_option_flags(options : OpenOptions) -> UInt32 {
-  let mut flags = 0U
-  if options.read_only {
-    flags = flags | 1U
+fn disk_capacity_policy_to_json(policy : DiskCapacityPolicy) -> Json {
+  let fields : Map[String, Json] = Map::from_array([
+    ("stop_percent", Json::number(policy.stop_percent.to_double())),
+    ("warning_percent", Json::number(policy.warning_percent.to_double())),
+    ("recovery_percent", Json::number(policy.recovery_percent.to_double())),
+  ])
+  match policy.max_bytes {
+    Some(bytes) => fields["max_bytes"] = Json::string(bytes.to_string())
+    None => ()
   }
-  match options.durability {
-    DurabilityPolicy::SyncOnEveryWrite => ()
-    DurabilityPolicy::SyncOnCheckpoint => flags = flags | 2U
-  }
-  if options.relational_monotonic_append_fast_path {
-    flags = flags | 4U
-  }
-  if options.relational_only_v9_recovery {
-    flags = flags | 8U
-  }
-  if options.release_mapped_pages_after_search {
-    flags = flags | 16U
-  }
-  flags
+  Json::object(fields)
 }
 
 ///|
-fn opt_int32_to_i64(value : Int32?) -> Int64 {
-  match value {
-    Some(n) => n.to_int64()
-    None => OPT_NONE_I64
+fn encode_open_options_json(options : OpenOptions) -> Bytes {
+  let fields : Map[String, Json] = Map([])
+  match options.deployment_profile {
+    DeploymentProfile::SharedHost =>
+      fields["deployment_profile"] = Json::string("shared_host")
+    DeploymentProfile::MobileEmbedded =>
+      fields["deployment_profile"] = Json::string("mobile_embedded")
   }
+  match options.namespace_durability_anchor {
+    Some(anchor) => fields["namespace_durability_anchor"] = Json::string(anchor)
+    None => ()
+  }
+  if options.read_only {
+    fields["read_only"] = Json::boolean(true)
+  }
+  match options.durability {
+    DurabilityPolicy::SyncOnEveryWrite =>
+      fields["durability"] = Json::string("sync_on_every_write")
+    DurabilityPolicy::SyncOnCheckpoint =>
+      fields["durability"] = Json::string("sync_on_checkpoint")
+  }
+  match options.max_read_result_rows {
+    Some(rows) =>
+      fields["max_read_result_rows"] = Json::number(rows.to_double())
+    None => ()
+  }
+  match options.max_read_intermediate_rows {
+    Some(rows) =>
+      fields["max_read_intermediate_rows"] = Json::number(rows.to_double())
+    None => ()
+  }
+  match options.max_read_result_payload_bytes {
+    Some(bytes) =>
+      fields["max_read_result_payload_bytes"] = Json::number(bytes.to_double())
+    None => ()
+  }
+  if options.relational_monotonic_append_fast_path {
+    fields["relational_monotonic_append_fast_path"] = Json::boolean(true)
+  }
+  if options.relational_only_v9_recovery {
+    fields["relational_only_v9_recovery"] = Json::boolean(true)
+  }
+  if options.release_mapped_pages_after_search {
+    fields["release_mapped_pages_after_search"] = Json::boolean(true)
+  }
+  match options.disk_capacity_policy {
+    Some(policy) =>
+      fields["disk_capacity_policy"] = disk_capacity_policy_to_json(policy)
+    None => ()
+  }
+  @utf8.encode(Json::object(fields).stringify())
 }
 
 ///|
@@ -216,11 +315,10 @@ pub fn open_in_memory() -> Result[Database, HawdbError] {
 pub fn open_in_memory_with_options(
   options : OpenOptions,
 ) -> Result[Database, HawdbError] {
-  let handle = ffi_open_in_memory_with_options(
-    open_option_flags(options),
-    opt_int32_to_i64(options.max_read_result_rows),
-    opt_int32_to_i64(options.max_read_intermediate_rows),
-    opt_int32_to_i64(options.max_read_result_payload_bytes),
+  let options_bytes = encode_open_options_json(options)
+  let handle = ffi_open_in_memory_with_options_json(
+    options_bytes,
+    options_bytes.length(),
   )
   if ffi_is_open(handle) == 1 {
     Ok({ handle, })
@@ -248,13 +346,12 @@ pub fn open_with_options(
   options : OpenOptions,
 ) -> Result[Database, HawdbError] {
   let path_bytes = @utf8.encode(path)
-  let handle = ffi_open_with_options(
+  let options_bytes = encode_open_options_json(options)
+  let handle = ffi_open_with_options_json(
     path_bytes,
     path_bytes.length(),
-    open_option_flags(options),
-    opt_int32_to_i64(options.max_read_result_rows),
-    opt_int32_to_i64(options.max_read_intermediate_rows),
-    opt_int32_to_i64(options.max_read_result_payload_bytes),
+    options_bytes,
+    options_bytes.length(),
   )
   if ffi_is_open(handle) == 1 {
     Ok({ handle, })
@@ -287,6 +384,15 @@ pub fn Database::is_open(self : Database) -> Bool {
 /// retryable by the engine (`HawDBError::is_retryable()`).
 pub fn Database::last_error_retryable(self : Database) -> Bool {
   ffi_last_error_retryable(self.handle) == 1
+}
+
+///|
+/// Structured JSON envelope of the most recent error reported on this database
+/// handle (including additive engine metadata such as `retryable`, `reason`,
+/// `path`, `resource_budget`, `live_overlay_limit`, `out_of_core_delta_limit`,
+/// `wal_limit`, and `disk_capacity`), or `""` when no error is recorded.
+pub fn Database::last_error_json(self : Database) -> String {
+  @utf8.decode_lossy(ffi_error(self.handle))
 }
 
 ///|

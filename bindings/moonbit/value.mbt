@@ -75,6 +75,26 @@ pub fn HawdbError::is_schema_migration_required(self : HawdbError) -> Bool {
 }
 
 ///|
+/// Whether the engine refused a write or maintenance mutation because the
+/// database handle was opened read-only (`read_only`).
+pub fn HawdbError::is_read_only(self : HawdbError) -> Bool {
+  match self {
+    HawdbError::Engine("read_only", _) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether the engine refused or failed an operation due to volume disk
+/// capacity admission or storage-full pressure (`disk_capacity`).
+pub fn HawdbError::is_disk_capacity(self : HawdbError) -> Bool {
+  match self {
+    HawdbError::Engine("disk_capacity", _) => true
+    _ => false
+  }
+}
+
+///|
 /// Per-statement Cypher write counters (all zero for reads, SQL statements,
 /// and transaction commits).
 #derive(Debug, Eq)
@@ -183,7 +203,7 @@ pub fn QueryResult::is_empty(self : QueryResult) -> Bool {
 ///|
 /// Resolve a column name to its positional index once for repeated row loops.
 pub fn QueryResult::column_index(self : QueryResult, column : String) -> Int32? {
-  for i = 0; i < self.columns.length(); i = i + 1 {
+  for i in 0..<self.columns.length() {
     if self.columns[i] == column {
       return Some(i)
     }
@@ -200,7 +220,7 @@ pub fn QueryResult::get(
   if row < 0 || row >= self.rows.length() {
     return None
   }
-  for i = 0; i < self.columns.length(); i = i + 1 {
+  for i in 0..<self.columns.length() {
     if self.columns[i] == column {
       return Some(self.rows[row][i])
     }

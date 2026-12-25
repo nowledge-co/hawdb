@@ -5,6 +5,7 @@
 // directly from Rust and installs the binding-owned compression adapter.
 // MoonBit allocations use the native runtime contract in moonbit.h.
 
+mod mainline;
 mod maintenance;
 mod schema;
 mod wire;
@@ -26,7 +27,6 @@ use hawdb::{
 };
 use serde_json::{json, Map as JsonMap, Value as Json};
 
-use crate::maintenance::runtime_governor_config;
 use crate::wire::{
     decode_bin_named_batches, decode_bin_named_params, decode_bin_sql_batches,
     decode_bin_sql_params, decode_json_named_params, decode_json_sql_params, encode_bin_result,
@@ -35,6 +35,8 @@ use crate::wire::{
 
 unsafe extern "C" {
     fn moonbit_make_bytes(length: i32, init: c_int) -> *mut u8;
+    fn moonbit_make_bytes_raw(length: i32) -> *mut u8;
+    fn moonbit_decref(obj: *mut c_void);
     fn moonbit_make_external_object(
         finalize: Option<extern "C" fn(*mut c_void)>,
         payload_size: u32,
@@ -266,6 +268,28 @@ fn extra_fields_for_hawdb_error(error: &HawDBError) -> Option<Box<JsonMap<String
                 }),
             );
         }
+        HawDBError::DiskCapacity(capacity) => {
+            map.insert(
+                "disk_capacity".to_owned(),
+                json!({
+                    "kind": match capacity.kind {
+                        hawdb::DiskCapacityErrorKind::Admission => "admission",
+                        hawdb::DiskCapacityErrorKind::StorageFull => "storage_full",
+                        hawdb::DiskCapacityErrorKind::QuotaExceeded => "quota_exceeded",
+                        hawdb::DiskCapacityErrorKind::ProbeUnavailable => "probe_unavailable",
+                    },
+                    "recovery": match capacity.recovery {
+                        hawdb::DiskCapacityRecovery::RetryAfterSpaceAvailable => {
+                            "retry_after_space_available"
+                        }
+                        hawdb::DiskCapacityRecovery::ReopenRequired => "reopen_required",
+                    },
+                    "operation": capacity.operation,
+                    "sqlstate": capacity.sqlstate(),
+                    "os_code": capacity.os_code,
+                }),
+            );
+        }
         _ => return None,
     }
     Some(Box::new(map))
@@ -389,14 +413,56 @@ pub(crate) fn allocate_handle() -> *mut Handle {
 }
 
 pub(crate) fn to_moonbit_bytes(data: &[u8]) -> *mut u8 {
+    if data.is_empty() {
+        return unsafe { moonbit_make_bytes(0, 0) };
+    }
     let Ok(len) = i32::try_from(data.len()) else {
         return unsafe { moonbit_make_bytes(0, 0) };
     };
-    let out = unsafe { moonbit_make_bytes(len, 0) };
-    if !out.is_null() && len > 0 {
+    let out = unsafe { moonbit_make_bytes_raw(len) };
+    if !out.is_null() {
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), out, data.len()) };
     }
     out
+}
+
+pub(crate) fn to_tagged_moonbit_bytes(tag: u8, payload: &[u8]) -> *mut u8 {
+    let Some(total) = payload.len().checked_add(1) else {
+        return unsafe { moonbit_make_bytes(0, 0) };
+    };
+    let Ok(len) = i32::try_from(total) else {
+        return unsafe { moonbit_make_bytes(0, 0) };
+    };
+    let out = unsafe { moonbit_make_bytes_raw(len) };
+    if !out.is_null() {
+        unsafe {
+            *out = tag;
+            if !payload.is_empty() {
+                ptr::copy_nonoverlapping(payload.as_ptr(), out.add(1), payload.len());
+            }
+        }
+    }
+    out
+}
+
+/// Replace a `#borrow` `Ref[Bytes]` slot with freshly allocated `Bytes`,
+/// releasing the placeholder reference owned by MoonBit.
+///
+/// # Safety
+///
+/// `slot` must be null or point to a valid, initialized `Ref[Bytes]`.
+pub(crate) unsafe fn write_moonbit_bytes_ref(slot: *mut *mut u8, data: &[u8]) {
+    if slot.is_null() {
+        return;
+    }
+    let next = to_moonbit_bytes(data);
+    let prev = unsafe { *slot };
+    unsafe {
+        *slot = next;
+        if !prev.is_null() {
+            moonbit_decref(prev.cast::<c_void>());
+        }
+    }
 }
 
 pub(crate) unsafe fn input_bytes<'a>(
@@ -430,7 +496,6 @@ fn open_options(path: PathBuf, read_only: bool) -> HawDBEmbeddedOpenOptions {
     if read_only {
         options.config.recovery_mode = RecoveryMode::Strict;
     }
-    options.runtime_governor_config = Some(runtime_governor_config(&options.config));
     options
 }
 
@@ -470,9 +535,7 @@ pub extern "C" fn moonbit_hawdb_open_in_memory() -> *mut Handle {
     }
     match catch_unwind(AssertUnwindSafe(|| {
         hawdb_binding_zstd::install();
-        let config = hawdb::DatabaseConfig::default();
-        let governor = runtime_governor_config(&config);
-        HawDBEmbedded::open_in_memory_with_runtime_governor_config(config, Some(governor))
+        HawDBEmbedded::open_in_memory()
     })) {
         Ok(db) => set_handle_db(handle, owned_database(db)),
         Err(_) => save_error(handle, fail("panic", "panic during open_in_memory")),
@@ -1371,6 +1434,16 @@ mod lifecycle_tests {
     }
 
     #[unsafe(no_mangle)]
+    extern "C" fn moonbit_make_bytes_raw(_: i32) -> *mut u8 {
+        panic!("MoonBit allocation is unavailable in a Rust-only test")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn moonbit_decref(_: *mut std::ffi::c_void) {
+        panic!("MoonBit decref is unavailable in a Rust-only test")
+    }
+
+    #[unsafe(no_mangle)]
     extern "C" fn moonbit_make_external_object(
         _: Option<extern "C" fn(*mut std::ffi::c_void)>,
         _: u32,
@@ -1379,7 +1452,10 @@ mod lifecycle_tests {
     }
 
     use super::*;
-    use crate::maintenance::{build_open_options, RawOpenOptions};
+    use crate::maintenance::{
+        build_in_memory_open_options_from_json, build_open_options, build_open_options_from_json,
+        runtime_governor_config_for_profile, RawOpenOptions,
+    };
     use crate::wire::{decode_json_into_value, write_value_json};
 
     fn encoded(value: &Value) -> Json {
@@ -1498,6 +1574,182 @@ mod lifecycle_tests {
         )
         .unwrap_err();
         assert_eq!(err.kind, "invalid_argument");
+    }
+
+    #[test]
+    fn json_open_options_align_with_other_bindings_and_reject_invalid() {
+        let options = build_open_options_from_json(
+            PathBuf::from("fixture"),
+            r#"{
+                "read_only": true,
+                "durability": "sync_on_checkpoint",
+                "max_read_result_rows": 500,
+                "max_read_intermediate_rows": 2000,
+                "max_read_result_payload_bytes": 1048576,
+                "relational_monotonic_append_fast_path": true,
+                "relational_only_v9_recovery": true,
+                "release_mapped_pages_after_search": true,
+                "deployment_profile": "mobile_embedded",
+                "namespace_durability_anchor": "/sandbox/root",
+                "disk_capacity_policy": {
+                    "stop_percent": 5,
+                    "warning_percent": 15,
+                    "recovery_percent": 25,
+                    "max_bytes": 1073741824
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.deployment_profile,
+            hawdb::EmbeddedDeploymentProfile::MobileEmbedded
+        );
+        assert_eq!(
+            options.config.namespace_durability_anchor,
+            Some(PathBuf::from("/sandbox/root"))
+        );
+        assert!(options.config.read_only);
+        assert_eq!(options.config.recovery_mode, RecoveryMode::Strict);
+        assert_eq!(
+            options.durability,
+            hawdb::DurabilityPolicy::SyncOnCheckpoint
+        );
+        assert_eq!(options.config.max_read_result_rows, Some(500));
+        assert_eq!(options.config.max_read_intermediate_rows, Some(2000));
+        assert_eq!(options.config.max_read_result_payload_bytes, Some(1048576));
+        assert!(options.config.relational_monotonic_append_fast_path);
+        assert!(options.config.relational_only_v9_recovery);
+        assert!(options.config.release_mapped_pages_after_search);
+        let policy = options.config.disk_capacity_policy.expect("policy");
+        assert_eq!(policy.stop_percent(), 5);
+        assert_eq!(policy.warning_percent(), 15);
+        assert_eq!(policy.recovery_percent(), 25);
+        assert_eq!(policy.max_bytes(), Some(1_073_741_824));
+        assert_eq!(
+            options
+                .runtime_governor_config
+                .expect("explicit payload budget adjusts governor")
+                .result_budget_bytes,
+            1_048_576
+        );
+
+        // When payload budget is omitted, keep default detected governor.
+        let mobile_defaults = build_open_options_from_json(
+            PathBuf::from("fixture"),
+            r#"{"deployment_profile": "mobile_embedded"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mobile_defaults.deployment_profile,
+            hawdb::EmbeddedDeploymentProfile::MobileEmbedded
+        );
+        assert!(mobile_defaults.runtime_governor_config.is_none());
+
+        // Unknown keys fail closed.
+        let err =
+            build_open_options_from_json(PathBuf::from("fixture"), r#"{"unknown_option": true}"#)
+                .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+
+        // Empty anchor fails closed.
+        let err = build_open_options_from_json(
+            PathBuf::from("fixture"),
+            r#"{"namespace_durability_anchor": ""}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+
+        // Invalid disk_capacity_policy thresholds fail closed.
+        let err = build_open_options_from_json(
+            PathBuf::from("fixture"),
+            r#"{"disk_capacity_policy": {"stop_percent": 20, "warning_percent": 10, "recovery_percent": 30}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+
+        // v9 recovery without read_only fails closed.
+        let err = build_open_options_from_json(
+            PathBuf::from("fixture"),
+            r#"{"relational_only_v9_recovery": true}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+
+        // In-memory open rejects non-SharedHost deployment profiles, read_only, and anchors.
+        let err =
+            build_in_memory_open_options_from_json(r#"{"deployment_profile": "mobile_embedded"}"#)
+                .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+        let err = build_in_memory_open_options_from_json(
+            r#"{"namespace_durability_anchor": "/sandbox/root"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+        let err = build_in_memory_open_options_from_json(r#"{"read_only": true}"#).unwrap_err();
+        assert_eq!(err.kind, "invalid_argument");
+        let mem_opts = build_in_memory_open_options_from_json(
+            r#"{"deployment_profile": "shared_host", "max_read_result_rows": 16}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mem_opts.deployment_profile,
+            hawdb::EmbeddedDeploymentProfile::SharedHost
+        );
+        assert_eq!(mem_opts.config.max_read_result_rows, Some(16));
+    }
+
+    #[test]
+    fn disk_capacity_errors_carry_structured_metadata() {
+        let cases = [
+            (
+                hawdb::DiskCapacityErrorKind::Admission,
+                "admission",
+                hawdb::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                "retry_after_space_available",
+                None,
+            ),
+            (
+                hawdb::DiskCapacityErrorKind::StorageFull,
+                "storage_full",
+                hawdb::DiskCapacityRecovery::ReopenRequired,
+                "reopen_required",
+                Some(28),
+            ),
+            (
+                hawdb::DiskCapacityErrorKind::QuotaExceeded,
+                "quota_exceeded",
+                hawdb::DiskCapacityRecovery::ReopenRequired,
+                "reopen_required",
+                Some(69),
+            ),
+            (
+                hawdb::DiskCapacityErrorKind::ProbeUnavailable,
+                "probe_unavailable",
+                hawdb::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                "retry_after_space_available",
+                Some(13),
+            ),
+        ];
+        for (kind, expected_kind, recovery, expected_recovery, os_code) in cases {
+            let err = HawDBError::DiskCapacity(hawdb::DiskCapacityError {
+                kind,
+                recovery,
+                operation: "wal_commit".to_owned(),
+                message: "volume below stop threshold".to_owned(),
+                os_code,
+            });
+            let encoded: Json = serde_json::from_str(&error_json(engine_error(&err))).unwrap();
+            assert_eq!(encoded["kind"], "disk_capacity");
+            assert_eq!(encoded["disk_capacity"]["kind"], expected_kind);
+            assert_eq!(encoded["disk_capacity"]["recovery"], expected_recovery);
+            assert_eq!(encoded["disk_capacity"]["operation"], "wal_commit");
+            assert_eq!(encoded["disk_capacity"]["os_code"], json!(os_code));
+            assert!(encoded["disk_capacity"]["sqlstate"].is_string());
+        }
+        let _ = runtime_governor_config_for_profile(
+            hawdb::EmbeddedDeploymentProfile::MobileEmbedded,
+            Some(1_048_576),
+        );
     }
 
     #[test]

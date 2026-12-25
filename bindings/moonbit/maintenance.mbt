@@ -593,8 +593,9 @@ pub fn Database::export_logical_dump(
     Ok(v) => v
     Err(err) => return Err(err)
   }
-  let branch = match json_str(fields, "branch") {
-    Ok(v) => v
+  let branch = match json_opt_str(fields, "branch") {
+    Ok(Some(v)) => v
+    Ok(None) => ""
     Err(err) => return Err(err)
   }
   let commit_epoch = match json_u64(fields, "commit_epoch") {
@@ -750,8 +751,9 @@ pub fn verify_logical_dump(
     Ok(v) => v
     Err(err) => return Err(err)
   }
-  let branch = match json_str(fields, "branch") {
-    Ok(v) => v
+  let branch = match json_opt_str(fields, "branch") {
+    Ok(Some(v)) => v
+    Ok(None) => ""
     Err(err) => return Err(err)
   }
   let commit_epoch = match json_u64(fields, "commit_epoch") {
