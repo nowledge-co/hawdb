@@ -1879,3 +1879,382 @@ fn aggregate_collect_distinct_deduplicates_incrementally_under_tight_budget() {
     }
     assert_eq!(mixed_ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn vector_index_scan_prunes_unreferenced_wide_properties_and_flushes_cleanly() {
+    struct MockVectorOutput(Vec<crate::external::VectorIndexExecutionRow>);
+    impl crate::external::VectorIndexExecutionOutput for MockVectorOutput {
+        fn row_count(&self) -> usize {
+            self.0.len()
+        }
+        fn row(&self, ordinal: usize) -> Result<crate::external::VectorIndexExecutionRow> {
+            Ok(self.0[ordinal])
+        }
+    }
+    struct MockVectorExternal(Vec<crate::external::VectorIndexExecutionRow>);
+    impl crate::external::ExternalReadOperator for MockVectorExternal {
+        fn execute_vector_index(
+            &mut self,
+            _request: crate::external::VectorIndexExecutionRequest<'_>,
+        ) -> Result<Box<dyn crate::external::VectorIndexExecutionOutput>> {
+            Ok(Box::new(MockVectorOutput(self.0.clone())))
+        }
+
+        fn execute_vector_seed(
+            &mut self,
+            _request: crate::external::VectorSeedExecutionRequest<'_>,
+        ) -> Result<crate::external::VectorSeedExecutionOutput> {
+            Err(HawDBError::Execution(
+                "unexpected vector seed call in vector index test".into(),
+            ))
+        }
+    }
+
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Doc");
+    let wide_blob = "v".repeat(16 * 1024);
+    let store = store::ReadFixture {
+        supports_projected_node_scans: true,
+        nodes: (0..8)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    (
+                        "tenant".into(),
+                        Value::String(if id % 2 == 0 { "t1" } else { "t2" }.into()),
+                    ),
+                    ("embedding_blob".into(), Value::String(wide_blob.clone())),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let candidates: Vec<_> = (0..8)
+        .map(|id| crate::external::VectorIndexExecutionRow {
+            node_id: NodeId(id),
+            distance: 0.1 * (id as f64),
+        })
+        .collect();
+    let parameters = BTreeMap::from([(
+        "q".into(),
+        Value::Vector(hawdb_core::Vector::new(&[1.0, 0.0]).unwrap()),
+    )]);
+    let scan = || {
+        PhysicalPlan::VectorIndexScan(Box::new(hawdb_plan_cypher::VectorIndexScan {
+            metric: Some(hawdb_core::VectorDistance::Cosine),
+            index: "docs_vec".into(),
+            embedding_parameter: "q".into(),
+            candidate_limit: 8,
+            top_k: 8,
+            variable: "n".into(),
+            distance_column: "distance".into(),
+            node_visibility_predicate: Some(Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "tenant".into(),
+                value: Value::String("t1".into()),
+            }),
+            mode: hawdb_core::VectorIndexQueryMode::AnnWindow,
+            eligible_variable: None,
+            max_work: 0,
+            input: None,
+        }))
+    };
+    let projected_plan = PhysicalPlan::ProjectExec {
+        items: vec![
+            Projection {
+                name: "id".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+            },
+            Projection {
+                name: "distance".into(),
+                expression: ProjectionExpression::Column("distance".into()),
+            },
+        ],
+        input: Box::new(scan()),
+    };
+    let whole_plan = PhysicalPlan::ProjectExec {
+        items: vec![
+            Projection {
+                name: "node".into(),
+                expression: ProjectionExpression::Variable {
+                    variable: "n".into(),
+                },
+            },
+            Projection {
+                name: "distance".into(),
+                expression: ProjectionExpression::Column("distance".into()),
+            },
+        ],
+        input: Box::new(scan()),
+    };
+    let run = |plan: &PhysicalPlan, memory: &ExecutionMemoryConfig, ledger: &QueryMemoryLedger| {
+        let mut external = MockVectorExternal(candidates.clone());
+        let external = BatchExternalReadAdapter::new(&mut external);
+        let observer = QueryExecutionObserver::new(plan);
+        let mut rows = Vec::new();
+        execute_binding_batches(
+            plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &store,
+                memory,
+                memory_ledger: ledger,
+                parameters: &parameters,
+                external: &external,
+                observer: &observer,
+                host_scorer: None,
+                task_context: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                rows.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        rows
+    };
+
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(512 * 1024),
+        blocking_operator_bytes: nz(128 * 1024),
+        batch_rows: nz(8),
+        batch_payload_bytes: nz(64 * 1024),
+        ..Default::default()
+    };
+
+    store.projected_node_reads.set(0);
+    store.node_admissions.set(0);
+    let projected_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let projected_rows = run(&projected_plan, &memory, &projected_ledger);
+    assert_eq!(projected_rows.len(), 4);
+    assert_eq!(
+        projected_rows
+            .iter()
+            .map(|r| r.values["id"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(0), Value::Int(2), Value::Int(4), Value::Int(6)]
+    );
+    assert_eq!(store.projected_node_reads.get(), 8);
+    assert_eq!(projected_ledger.snapshot().used_bytes, 0);
+
+    store.projected_node_reads.set(0);
+    let whole_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let whole_rows = run(&whole_plan, &memory, &whole_ledger);
+    assert_eq!(whole_rows.len(), 4);
+    assert_eq!(store.projected_node_reads.get(), 0);
+    assert_eq!(whole_ledger.snapshot().used_bytes, 0);
+    assert!(
+        whole_rows.iter().all(|row| matches!(
+            &row.values["node"],
+            Value::Map(m) if m.contains_key("embedding_blob")
+        )),
+        "whole node projection must retain embedding_blob"
+    );
+
+    let projected_snap = projected_ledger.snapshot();
+    let whole_snap = whole_ledger.snapshot();
+    let ext_peak = |snap: &crate::QueryMemoryLedgerSnapshot| {
+        snap.classes
+            .iter()
+            .find(|c| c.class == QueryMemoryClass::ExternalRead)
+            .map_or(0, |c| c.peak_bytes)
+    };
+    let projected_ext = ext_peak(&projected_snap);
+    let whole_ext = ext_peak(&whole_snap);
+    assert!(
+        projected_ext < whole_ext / 2,
+        "expected projected VectorIndexScan ExternalRead peak ({projected_ext}) << whole ({whole_ext})"
+    );
+    assert!(
+        projected_snap.peak_bytes < whole_snap.peak_bytes / 2,
+        "expected projected VectorIndexScan peak ({}) << whole peak ({})",
+        projected_snap.peak_bytes,
+        whole_snap.peak_bytes
+    );
+
+    // Exercise flush_first retry path with a tight batch payload budget.
+    let tight_memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(64 * 1024),
+        blocking_operator_bytes: nz(32 * 1024),
+        batch_rows: nz(8),
+        batch_payload_bytes: nz(6 * 1024),
+        ..Default::default()
+    };
+    let tight_ledger = QueryMemoryLedger::new(tight_memory.query_memory_bytes);
+    let tight_rows = run(&projected_plan, &tight_memory, &tight_ledger);
+    assert_eq!(tight_rows.len(), 4);
+    assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn relationship_seeded_node_scan_plan_analysis_and_fallback_prune_wide_properties() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Doc");
+    let wide_blob = "s".repeat(16 * 1024);
+    let store = store::ReadFixture {
+        supports_projected_node_scans: true,
+        nodes: (0..8)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    ("embedding_blob".into(), Value::String(wide_blob.clone())),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let scan = || PhysicalPlan::RelationshipSeededNodeScan {
+        variable: "n".into(),
+        label: "Doc".into(),
+        rel_type: "LINKS".into(),
+        rel_properties: BTreeMap::from([("tag".into(), Value::String("hot".into()))]),
+        rel_property_in: None,
+        direction: RelationshipDirection::Outgoing,
+    };
+    let projected_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "id".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "id".into(),
+            },
+        }],
+        input: Box::new(scan()),
+    };
+    let whole_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "node".into(),
+            expression: ProjectionExpression::Variable {
+                variable: "n".into(),
+            },
+        }],
+        input: Box::new(scan()),
+    };
+    let count_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "one".into(),
+            expression: ProjectionExpression::Literal(Value::Int(1)),
+        }],
+        input: Box::new(scan()),
+    };
+
+    let projected_ann = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &projected_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    let PhysicalPlan::ProjectExec {
+        input: projected_scan,
+        ..
+    } = &projected_plan
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        projected_ann.node_property_projection(projected_scan),
+        Some(&std::collections::BTreeSet::from(["id".to_string()]))
+    );
+    let whole_ann =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&whole_plan, &catalog, &store, true);
+    let PhysicalPlan::ProjectExec {
+        input: whole_scan, ..
+    } = &whole_plan
+    else {
+        unreachable!()
+    };
+    assert_eq!(whole_ann.node_property_projection(whole_scan), None);
+    let count_ann =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&count_plan, &catalog, &store, true);
+    let PhysicalPlan::ProjectExec {
+        input: count_scan, ..
+    } = &count_plan
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        count_ann.node_property_projection(count_scan),
+        Some(&std::collections::BTreeSet::new())
+    );
+
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(512 * 1024),
+        blocking_operator_bytes: nz(128 * 1024),
+        batch_rows: nz(8),
+        batch_payload_bytes: nz(64 * 1024),
+        ..Default::default()
+    };
+    let projected_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&projected_plan);
+    let mut projected_rows = Vec::new();
+    run_plan_with_observer(
+        &projected_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &projected_ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            projected_rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(projected_rows.len(), 8);
+    assert_eq!(projected_ledger.snapshot().used_bytes, 0);
+
+    let whole_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&whole_plan);
+    let mut whole_rows = Vec::new();
+    run_plan_with_observer(
+        &whole_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &whole_ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            whole_rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(whole_rows.len(), 8);
+    assert_eq!(whole_ledger.snapshot().used_bytes, 0);
+    let projected_snap = projected_ledger.snapshot();
+    let whole_snap = whole_ledger.snapshot();
+    let ext_peak = |snap: &crate::QueryMemoryLedgerSnapshot| {
+        snap.classes
+            .iter()
+            .find(|c| c.class == QueryMemoryClass::ExternalRead)
+            .map_or(0, |c| c.peak_bytes)
+    };
+    let projected_ext = ext_peak(&projected_snap);
+    let whole_ext = ext_peak(&whole_snap);
+    assert!(
+        projected_ext < whole_ext / 2,
+        "expected projected fallback ExternalRead peak ({projected_ext}) << whole ({whole_ext})"
+    );
+    assert!(
+        projected_snap.peak_bytes < whole_snap.peak_bytes / 2,
+        "expected projected fallback peak ({}) << whole peak ({})",
+        projected_snap.peak_bytes,
+        whole_snap.peak_bytes
+    );
+}

@@ -1174,6 +1174,23 @@ fn analyze_demand(
                     .insert(plan_ptr(plan), props);
             }
         }
+        PhysicalPlan::VectorIndexScan(scan) => {
+            if let Some(predicate) = &scan.node_visibility_predicate {
+                predicate_demand(predicate, &mut demand);
+            }
+            if let Some(props) = demand.projection(&scan.variable) {
+                annotations
+                    .node_property_projections
+                    .insert(plan_ptr(plan), props);
+            }
+        }
+        PhysicalPlan::RelationshipSeededNodeScan { variable, .. } => {
+            if let Some(props) = demand.projection(variable) {
+                annotations
+                    .node_property_projections
+                    .insert(plan_ptr(plan), props);
+            }
+        }
         PhysicalPlan::SeqNodeScan { variable, .. } => {
             if let Some(props) = demand.projection(variable) {
                 annotations

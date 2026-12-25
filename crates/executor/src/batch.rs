@@ -634,6 +634,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         } => dispatch.supported(|context, execution_limit, emit| {
             stream_relationship_seeded_node_scan_batches(
                 RelationshipSeededScanSpec {
+                    plan: Some(plan),
                     variable,
                     label,
                     rel_type,
@@ -924,7 +925,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         }),
         PhysicalPlan::VectorIndexScan(scan) => {
             dispatch.supported(|context, execution_limit, emit| {
-                vector_index::stream(scan, context, execution_limit, emit)
+                vector_index::stream(plan, scan, context, execution_limit, emit)
             })
         }
         PhysicalPlan::GraphSeedScan {

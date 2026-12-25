@@ -1036,6 +1036,7 @@ pub(super) fn stream_adjacency_expand_batches(
 
 #[derive(Clone, Copy)]
 pub(super) struct RelationshipSeededScanSpec<'a> {
+    pub(super) plan: Option<&'a PhysicalPlan>,
     pub(super) variable: &'a str,
     pub(super) label: &'a str,
     pub(super) rel_type: &'a str,
@@ -1066,7 +1067,7 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
     }) = seeds
     else {
         return stream_node_scan_batches(
-            None,
+            spec.plan,
             spec.variable,
             spec.label,
             None,
@@ -1075,6 +1076,15 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
             emit,
         );
     };
+    let required_properties = context
+        .observer
+        .seed_graph_scoring_input()
+        .is_none()
+        .then(|| {
+            spec.plan
+                .and_then(crate::plan_analysis::active_node_property_projection)
+        })
+        .flatten();
     let label_ids = label_ids_for_pattern(context.catalog, spec.label);
     let batch_rows = context.memory.batch_rows.get();
     let batch_payload_bytes = context.memory.batch_payload_bytes.get();
@@ -1096,6 +1106,55 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
             let mut flush_first = batch.len() >= batch_rows;
             let read = if flush_first {
                 None
+            } else if let Some(required_properties) = required_properties.as_ref() {
+                let mut permit = None;
+                let mut admit = |bytes: usize| {
+                    let bytes = bytes.saturating_add(1024 + spec.variable.len());
+                    if !batch.is_empty()
+                        && (!source_account.can_reserve(bytes)
+                            || batch_bytes.saturating_add(bytes) > batch_payload_bytes)
+                    {
+                        flush_first = true;
+                        return Err(HawDBError::Execution(
+                            "relationship-seeded scan batch flush requested".into(),
+                        ));
+                    }
+                    permit = Some(admit_graph_read(
+                        &source_account,
+                        context.task_context,
+                        bytes,
+                    )?);
+                    Ok(())
+                };
+                let result = context.store.projected_node_owned_admitted(
+                    *id,
+                    label_ids.as_deref(),
+                    required_properties,
+                    &mut admit,
+                );
+                if flush_first {
+                    None
+                } else {
+                    match result? {
+                        Some(projected) => {
+                            let Some(permit) = permit else {
+                                return Err(HawDBError::Execution(
+                                    "projected node read returned a record without admission"
+                                        .into(),
+                                ));
+                            };
+                            Some(Some((
+                                NodeRecord {
+                                    id: projected.id,
+                                    labels: projected.labels,
+                                    properties: projected.properties,
+                                },
+                                permit,
+                            )))
+                        }
+                        None => Some(None),
+                    }
+                }
             } else {
                 let mut admit = |bytes: usize| {
                     let bytes = bytes.saturating_add(1024 + spec.variable.len());
@@ -1116,7 +1175,19 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
                         context.task_context,
                     ),
                 )?;
-                (!flush_first).then_some(read)
+                if flush_first {
+                    None
+                } else {
+                    match read {
+                        hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(record) => {
+                            Some(Some(record.into_parts()))
+                        }
+                        hawdb_storage_contracts::read_view::AdmittedNodeRead::Missing => Some(None),
+                        hawdb_storage_contracts::read_view::AdmittedNodeRead::Stopped => {
+                            return Ok(BatchControl::Stop);
+                        }
+                    }
+                }
             };
             if let Some(read) = read {
                 break read;
@@ -1135,17 +1206,10 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
                 return Ok(BatchControl::Stop);
             }
         };
-        match read {
-            hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(record) => {
-                let (node, permit) = record.into_parts();
-                batch_bytes = batch_bytes.saturating_add(permit.bytes());
-                permits.push(permit);
-                batch.push(crate::scan::single_node_binding(spec.variable, node));
-            }
-            hawdb_storage_contracts::read_view::AdmittedNodeRead::Missing => {}
-            hawdb_storage_contracts::read_view::AdmittedNodeRead::Stopped => {
-                return Ok(BatchControl::Stop);
-            }
+        if let Some((node, permit)) = read {
+            batch_bytes = batch_bytes.saturating_add(permit.bytes());
+            permits.push(permit);
+            batch.push(crate::scan::single_node_binding(spec.variable, node));
         }
     }
     if !batch.is_empty() && emit(batch)? == BatchControl::Stop {
