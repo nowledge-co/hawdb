@@ -30,6 +30,7 @@ fn admitted_events_and_every_rejected_prefix_match_the_legacy_oracle() {
         memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
         task: Some(&task),
         workspace: None,
+        query: false,
         checkpoint_throttle: None,
         skip_term_bytes_above: None,
     };
@@ -83,6 +84,7 @@ fn admitted_token_cancellation_and_unwind_release_all_local_state() {
                     memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
                     task: Some(&task),
                     workspace: None,
+                    query: false,
                     checkpoint_throttle: None,
                     skip_term_bytes_above: None,
                 },
@@ -201,6 +203,7 @@ fn admitted_resident_frequencies_match_seeded_legacy_field_semantics() {
         memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
         task: Some(&task),
         workspace: None,
+        query: false,
         checkpoint_throttle: None,
         skip_term_bytes_above: None,
     };

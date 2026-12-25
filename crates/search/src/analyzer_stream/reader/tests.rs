@@ -415,6 +415,7 @@ fn streamed_chinese_analysis_retains_qualified_workspace_until_worker_exit() {
                 memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
                 task: Some(&task),
                 workspace: Some(workspace),
+                query: false,
                 checkpoint_throttle: None,
                 skip_term_bytes_above: None,
             },

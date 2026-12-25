@@ -72,7 +72,7 @@ pub(crate) const SEARCH_INDEX_FILTERED_PENDING_BACKFILL_LAYOUT_TAG: u8 = 6;
 /// Maximum number of `INCLUDE` filter columns on one search index.
 pub const SEARCH_INDEX_MAX_FILTER_COLUMNS: usize = 8;
 /// Tokens longer than this many bytes are not indexed (encoded blobs, hashes).
-pub const SEARCH_INDEX_MAX_TOKEN_BYTES: usize = 128;
+pub const SEARCH_INDEX_MAX_TOKEN_BYTES: usize = hawdb_core::text_analysis::MAX_TOKEN_BYTES;
 
 /// The deterministic text analysis bound into a persistent definition. A new
 /// analysis is a new variant; an existing one never changes its output.
@@ -212,17 +212,8 @@ impl SearchIndexAnalyzer {
         text: &str,
         mut visit: impl FnMut(&str) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut buffer = [0u8; 8];
-        analyze(self, text, |piece| match piece {
-            Piece::Word(word) => visit(word),
-            Piece::Ideograph { previous, ch } => {
-                if let Some(previous) = previous {
-                    visit(ideographic_token(&mut buffer, Some(previous), ch))?;
-                }
-                visit(ideographic_token(&mut buffer, None, ch))
-            }
-            Piece::LoneIdeograph(_) => Ok(()),
-        })
+        TokenScanner::new(self.language(), self == Self::UnicodeFold, false)
+            .scan(text, |_, token| visit(token))
     }
 
     /// One document's distinct index terms with their frequencies, and its
@@ -271,7 +262,6 @@ impl SearchIndexAnalyzer {
         mut admit: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Vec<String>, E> {
         let mut terms = BTreeSet::<String>::new();
-        let mut buffer = [0u8; 8];
         let mut insert = |term: &str| {
             if !terms.contains(term) {
                 admit(search_index_term_entry_bytes(term))?;
@@ -279,15 +269,8 @@ impl SearchIndexAnalyzer {
             }
             Ok(())
         };
-        analyze(self, text, |piece| match piece {
-            Piece::Word(word) => insert(word),
-            Piece::Ideograph {
-                previous: Some(previous),
-                ch,
-            } => insert(ideographic_token(&mut buffer, Some(previous), ch)),
-            Piece::Ideograph { previous: None, .. } => Ok(()),
-            Piece::LoneIdeograph(ch) => insert(ideographic_token(&mut buffer, None, ch)),
-        })?;
+        TokenScanner::new(self.language(), self == Self::UnicodeFold, true)
+            .scan(text, |_, token| insert(token))?;
         Ok(terms.into_iter().collect())
     }
 }
@@ -320,37 +303,7 @@ pub fn is_supported_search_filter_type(scalar_type: RelationalScalarType) -> boo
     )
 }
 
-use hawdb_core::text_analysis::{
-    fold_char_into, fold_fullwidth, is_ideographic, is_word_combining_mark,
-    stem_lowercased_word_into, SearchLanguage,
-};
-
-/// One analysis event. For `cjk_ngram` and `unicode_fold`, words borrow a
-/// scratch buffer bounded by [`SEARCH_INDEX_MAX_TOKEN_BYTES`]; language
-/// stemming analyzers retain up to `SEARCH_INDEX_MAX_TOKEN_BYTES * 2` raw NFD
-/// bytes and emit only stemmed tokens within [`SEARCH_INDEX_MAX_TOKEN_BYTES`].
-/// Ideographic runs are streamed one character at a time, so nothing
-/// proportional to the text is buffered.
-enum Piece<'a> {
-    Word(&'a str),
-    /// An ideographic character and its predecessor in the same run.
-    Ideograph {
-        previous: Option<char>,
-        ch: char,
-    },
-    /// The end of an ideographic run of exactly one character.
-    LoneIdeograph(char),
-}
-
-/// A unigram (`previous == None`) or bigram encoded into `buffer`.
-fn ideographic_token(buffer: &mut [u8; 8], previous: Option<char>, ch: char) -> &str {
-    let mut length = 0;
-    if let Some(previous) = previous {
-        length = previous.encode_utf8(&mut buffer[..]).len();
-    }
-    length += ch.encode_utf8(&mut buffer[length..]).len();
-    std::str::from_utf8(&buffer[..length]).expect("encoded characters are UTF-8")
-}
+use hawdb_core::text_analysis::{SearchLanguage, TokenScanner};
 
 /// Estimated resident bytes of one distinct analysis term in a B-tree map
 /// or set: the term's bytes plus twice the entry (B-tree nodes other than
@@ -363,114 +316,6 @@ pub fn search_index_term_entry_bytes(term: &str) -> usize {
 
 /// Tokens between analysis cancellation checkpoints.
 pub const SEARCH_INDEX_ANALYSIS_CHECKPOINT_TOKENS: u64 = 4096;
-
-struct Scanner {
-    word: String,
-    stemmed: String,
-    /// The current word already exceeds the token bound; the rest of it is
-    /// skipped instead of buffered.
-    oversized: bool,
-    previous: Option<char>,
-    run: usize,
-}
-
-impl Scanner {
-    fn flush_word<E>(
-        &mut self,
-        language: Option<SearchLanguage>,
-        emit: &mut impl FnMut(Piece<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let oversized = std::mem::take(&mut self.oversized);
-        if !oversized && !self.word.is_empty() {
-            if let Some(language) = language {
-                self.stemmed.clear();
-                stem_lowercased_word_into(language, &self.word, &mut self.stemmed);
-                if !self.stemmed.is_empty() && self.stemmed.len() <= SEARCH_INDEX_MAX_TOKEN_BYTES {
-                    emit(Piece::Word(&self.stemmed))?;
-                }
-            } else {
-                emit(Piece::Word(&self.word))?;
-            }
-        }
-        self.word.clear();
-        Ok(())
-    }
-
-    fn flush_run<E>(&mut self, emit: &mut impl FnMut(Piece<'_>) -> Result<(), E>) -> Result<(), E> {
-        let previous = self.previous.take();
-        if let (1, Some(ch)) = (std::mem::take(&mut self.run), previous) {
-            emit(Piece::LoneIdeograph(ch))?;
-        }
-        Ok(())
-    }
-}
-
-fn analyze<E>(
-    analyzer: SearchIndexAnalyzer,
-    text: &str,
-    mut emit: impl FnMut(Piece<'_>) -> Result<(), E>,
-) -> Result<(), E> {
-    let language = analyzer.language();
-    let fold_unicode = matches!(analyzer, SearchIndexAnalyzer::UnicodeFold) || language.is_some();
-    let raw_word_cap = if language.is_some() {
-        SEARCH_INDEX_MAX_TOKEN_BYTES * 2
-    } else {
-        SEARCH_INDEX_MAX_TOKEN_BYTES
-    };
-    let mut scanner = Scanner {
-        word: String::new(),
-        stemmed: String::new(),
-        oversized: false,
-        previous: None,
-        run: 0,
-    };
-    for ch in text.chars().map(fold_fullwidth) {
-        if is_ideographic(ch) {
-            scanner.flush_word(language, &mut emit)?;
-            emit(Piece::Ideograph {
-                previous: scanner.previous,
-                ch,
-            })?;
-            scanner.previous = Some(ch);
-            scanner.run = scanner.run.saturating_add(1);
-        } else if fold_unicode && is_word_combining_mark(ch) {
-            // Combining marks continue an active non-ideographic word; an
-            // orphan mark after whitespace or an ideograph neither starts a
-            // word nor bridges two ideographic runs. Language analyzers retain
-            // the mark so Snowball sees NFC-recomposed characters before
-            // universal post-folding strips remaining diacritics.
-            if scanner.word.is_empty() && !scanner.oversized {
-                scanner.flush_run(&mut emit)?;
-            } else if language.is_some() && !scanner.oversized {
-                scanner.word.push(ch);
-                if scanner.word.len() > raw_word_cap {
-                    scanner.oversized = true;
-                    scanner.word.clear();
-                }
-            }
-        } else if ch.is_alphanumeric() {
-            scanner.flush_run(&mut emit)?;
-            if !scanner.oversized {
-                if language.is_some() {
-                    scanner.word.extend(ch.to_lowercase());
-                } else if fold_unicode {
-                    fold_char_into(ch, &mut |folded| scanner.word.push(folded));
-                } else {
-                    scanner.word.extend(ch.to_lowercase());
-                }
-                if scanner.word.len() > raw_word_cap {
-                    scanner.oversized = true;
-                    scanner.word.clear();
-                }
-            }
-        } else {
-            scanner.flush_word(language, &mut emit)?;
-            scanner.flush_run(&mut emit)?;
-        }
-    }
-    scanner.flush_word(language, &mut emit)?;
-    scanner.flush_run(&mut emit)
-}
 
 pub(super) fn table_schema(
     name: String,

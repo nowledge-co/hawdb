@@ -1525,7 +1525,7 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
             ));
         }
         if self.analyzer_language.is_some()
-            && self.min_reader_version < manifest_version::LANGUAGE_ANALYZER_VERSION
+            && self.min_reader_version < manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION
         {
             return Err(HawDBError::Storage(
                 "search out-of-core manifest sets analyzer_language below minimum reader version"
@@ -6347,6 +6347,12 @@ fn validate_closure_analyzer_mode(
     let actual = analyzer_lexicon.lexical_analyzer_mode();
     let expected_lang = manifest.analyzer_language;
     let actual_lang = analyzer_lexicon.analyzer_language();
+    if expected_lang.is_some()
+        && (manifest.min_reader_version == manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION)
+            != analyzer_lexicon.legacy_language
+    {
+        return Err(HawDBError::Semantic("language projection analyzer version mismatch; run an authorized startup migration or rebuild into a new directory".into()));
+    }
     if expected != actual || expected_lang != actual_lang {
         return Err(HawDBError::Semantic(format!(
             "search projection uses lexical analyzer ({expected:?}, {expected_lang:?}), but ({actual:?}, {actual_lang:?}) was requested; reopen with matching mode/language, run an authorized startup migration, or rebuild into a new directory with EmbeddedStoreHandle::rebuild_out_of_core_search_projection"

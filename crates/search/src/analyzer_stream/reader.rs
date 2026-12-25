@@ -50,6 +50,15 @@ pub(crate) fn visit_reader(
 ) -> Result<u64> {
     let checkpoints = CheckpointThrottle::new();
     let control = control.with_checkpoint_throttle(&checkpoints);
+    if let Some(language) = analyzer.shared_language() {
+        return visit_language_chunks(
+            analyzer,
+            language,
+            control,
+            |consume| utf8::visit(reader, control, max_source_bytes, consume),
+            |_, term| emit(term, TokenOccurrence::Repeated),
+        );
+    }
     let mut raw = IdentifierBuffer {
         bytes: Vec::new(),
         memory: control

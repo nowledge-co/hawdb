@@ -37,6 +37,7 @@ fn admitted_tokenizer_throttles_deadline_checks() {
                 memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
                 task: Some(&task),
                 workspace: None,
+                query: false,
                 checkpoint_throttle: None,
                 skip_term_bytes_above: None,
             },
@@ -696,7 +697,7 @@ fn analyzer_language_skip_parity() {
     assert!(emitted.is_empty(), "{emitted:?}");
     assert_eq!(ledger.snapshot().used_bytes, 0);
 
-    // Zalgo combining marks stay bounded inside 64 KiB and emit `"x"`.
+    // The old projection emitted a folded prefix. The shared scanner drops the oversized word.
     let zalgo = format!("x{}", "\u{0308}".repeat(20_000));
     let mut emitted = Vec::new();
     visit_admitted_token_list(
@@ -713,12 +714,16 @@ fn analyzer_language_skip_parity() {
         },
     )
     .unwrap();
-    assert_eq!(emitted, vec!["x"]);
+    assert!(emitted.is_empty());
+    let mut legacy = german.clone();
+    legacy.legacy_language = true;
+    assert!(collect_token_list(&zalgo, &legacy).contains(&"x".to_owned()));
     assert_eq!(ledger.snapshot().used_bytes, 0);
 
     // When folded and stemmed tokens match (e.g., German "café" -> "cafe"),
     // `visit_word_tokens` does not emit an extra duplicate stemmed event beyond
     // `UnicodeFold`.
+    assert_eq!(collect_token_list("café", &german), ["cafe"]);
     let unicode_fold = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
     let collect_word_events = |lexicon: &SearchAnalyzerLexicon| {
         let mut events = Vec::new();
@@ -732,7 +737,7 @@ fn analyzer_language_skip_parity() {
         events
     };
     assert_eq!(
-        collect_word_events(&german),
+        collect_word_events(&legacy),
         collect_word_events(&unicode_fold)
     );
 }
@@ -774,5 +779,103 @@ fn german_stem_scratch_is_admitted_and_released_for_both_input_paths() {
             }
             assert_eq!(ledger.snapshot().used_bytes, 0);
         }
+    }
+}
+
+#[test]
+fn shared_language_terms_preserve_ranges_frequency_and_chunk_boundaries() {
+    use crate::SearchLanguage::*;
+    for (language, input) in [
+        (English, "running"),
+        (German, "Rechnungen"),
+        (French, "factures"),
+        (Spanish, "facturas"),
+        (Italian, "fatture"),
+        (Portuguese, "informações"),
+        (Dutch, "rekeningen"),
+        (Swedish, "räkning"),
+    ] {
+        let analyzer = SearchAnalyzerLexicon::empty().with_analyzer_language(language);
+        let sql = hawdb_storage::relational::SearchIndexAnalyzer::from_language(language);
+        let text = format!("{input}_{input} \u{6570}\u{636e} \u{ff11}");
+        let terms = collect_token_list(&text, &analyzer);
+        let expected = &terms[0];
+        assert_eq!(terms, sql.index_tokens(&text));
+        assert_eq!(
+            terms,
+            [
+                expected.as_str(),
+                expected.as_str(),
+                "\u{6570}",
+                "\u{6570}\u{636e}",
+                "\u{636e}",
+                "1"
+            ],
+            "{language:?}"
+        );
+        if language == English {
+            assert_eq!(expected, "run");
+        }
+        let query = crate::tokenize(&text, &analyzer);
+        assert_eq!(query, sql.query_terms(&text).into_iter().collect());
+        assert_eq!(query.len(), 3);
+        for n in [128, 129, 256, 257] {
+            let boundary = format!("{} {input}", "x".repeat(n));
+            assert_eq!(
+                collect_token_list(&boundary, &analyzer),
+                sql.index_tokens(&boundary)
+            );
+        }
+        let mut reader_terms = Vec::new();
+        let mut reader = text.as_bytes();
+        reader::visit_reader(
+            &mut reader,
+            &analyzer,
+            Control::default(),
+            text.len() as u64,
+            text.len(),
+            |term, _| {
+                reader_terms.push(term.into_untracked()?);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reader_terms, terms);
+        let mut spans = Vec::new();
+        visit_word_tokens(&text, &analyzer, Control::default(), |raw, term, _| {
+            spans.push(raw);
+            if term == expected {
+                assert_eq!(raw, input);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            spans,
+            [
+                input,
+                input,
+                "\u{6570}",
+                "\u{6570}\u{636e}",
+                "\u{636e}",
+                "\u{ff11}"
+            ]
+        );
+    }
+}
+
+#[test]
+fn shared_language_terms_german_final_accent_preserves_recall() {
+    let analyzer =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    let sql = hawdb_storage::relational::SearchIndexAnalyzer::German;
+    for text in ["cafe", "caf\u{e9}", "cafe\u{301}"] {
+        assert_eq!(collect_token_list(text, &analyzer).len(), 1);
+        assert_eq!(sql.index_tokens(text), collect_token_list(text, &analyzer));
+        assert_eq!(sql.query_terms(text), ["caf", "cafe"]);
+        assert_eq!(
+            crate::tokenize(text, &analyzer),
+            sql.query_terms(text).into_iter().collect()
+        );
     }
 }

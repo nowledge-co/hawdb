@@ -289,6 +289,7 @@ pub(in crate::out_of_core) fn visit(
                 memory: Some(crate::analyzer_memory::Memory::Build(admission.memory)),
                 task: Some(admission.task),
                 workspace: None,
+                query: false,
                 checkpoint_throttle: None,
                 skip_term_bytes_above: None,
             },

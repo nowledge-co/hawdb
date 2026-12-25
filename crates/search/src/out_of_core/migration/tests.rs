@@ -4796,10 +4796,10 @@ fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
 }
 
 #[test]
-fn analyzer_language_v11_migration_lateral_switch_and_guards() {
+fn analyzer_language_v12_migration_lateral_switch_and_guards() {
     use crate::{SearchAnalyzerLexicon, SearchLanguage, SearchLexicalAnalyzerMode};
 
-    let dir = TempDir::new("v3-to-v11-lang");
+    let dir = TempDir::new("v3-to-v12-lang");
     let docs = vec![
         SearchDocument {
             id: "doc:0".into(),
@@ -4906,7 +4906,7 @@ fn analyzer_language_v11_migration_lateral_switch_and_guards() {
         assert!(matches!(err, HawDBError::Semantic(_)), "{err:?}");
     }
 
-    // 4. Unauthorized v3 -> v11 German migration fails closed.
+    // 4. Unauthorized v3 -> v12 German migration fails closed.
     let unauth_de =
         SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
             .with_analyzer_language(SearchLanguage::German);
@@ -4920,7 +4920,7 @@ fn analyzer_language_v11_migration_lateral_switch_and_guards() {
         v3_selector
     );
 
-    // 5. Pre-publish failure leaves v3 intact; retry succeeds and stamps v11.
+    // 5. Pre-publish failure leaves v3 intact; retry succeeds and stamps v12.
     let auth_de =
         SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
             .with_analyzer_language(SearchLanguage::German);
@@ -4948,15 +4948,15 @@ fn analyzer_language_v11_migration_lateral_switch_and_guards() {
     assert_eq!(de_reader.analyzer_language(), Some(SearchLanguage::German));
     assert_eq!(de_reader.document_count(), 3);
 
-    // Simulated v9 and typed-only v10 readers refuse the v11 selector with
+    // Simulated v9 and typed-only v10 readers refuse the v12 selector with
     // UnsupportedStorageFormat.
-    let v11_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let v12_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
     for older_supported in [
         manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
         manifest_version::TYPED_METADATA_SYNOPSIS_VERSION,
     ] {
         let older_err = SearchOutOfCoreManifestBody::decode_for_reader_version(
-            &v11_selector,
+            &v12_selector,
             None,
             older_supported,
         )
@@ -5004,7 +5004,7 @@ fn analyzer_language_v11_migration_lateral_switch_and_guards() {
     assert_eq!(preserved.analyzer_language(), Some(SearchLanguage::German));
     drop(preserved);
 
-    // 7. v11 must not mask unauthorized Compatible -> CompactDeduplicated upgrade.
+    // 7. v12 must not mask unauthorized Compatible -> CompactDeduplicated upgrade.
     let unauth_compact = SearchStorageMigrationOptions::new(
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
@@ -5031,7 +5031,7 @@ fn analyzer_language_v11_migration_lateral_switch_and_guards() {
     assert_eq!(compact_de.analyzer_language(), Some(SearchLanguage::German));
     drop(compact_de);
 
-    // 8. v11 must not mask unauthorized Float32 -> Float16DiskAnnRaBitQ upgrade.
+    // 8. v12 must not mask unauthorized Float32 -> Float16DiskAnnRaBitQ upgrade.
     let unauth_quant = SearchStorageMigrationOptions::new(
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
@@ -5056,8 +5056,8 @@ fn analyzer_language_v11_migration_lateral_switch_and_guards() {
     assert_eq!(quant_de.analyzer_language(), Some(SearchLanguage::German));
     drop(quant_de);
 
-    // 9. Lateral German -> English switch at v11 rewrites without requiring
-    //    authorize_one_way_upgrade=true and preserves v11 + quantization.
+    // 9. Lateral German -> English switch at v12 rewrites without requiring
+    //    authorize_one_way_upgrade=true and preserves v12 + quantization.
     let switch_en = SearchStorageMigrationOptions::new(
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
@@ -5112,13 +5112,13 @@ fn analyzer_language_v11_migration_lateral_switch_and_guards() {
 }
 
 #[test]
-fn typed_synopsis_v10_migration_preserves_v5_and_upgrades_to_v11_combined() {
+fn typed_synopsis_v10_migration_preserves_v5_and_upgrades_to_v12_combined() {
     use crate::{
         IntervalBoundMode, MissingStartPolicy, SearchLanguage, SearchLexicalAnalyzerMode,
         TypedSearchPredicate, TypedSearchPredicateSet,
     };
 
-    let dir = TempDir::new("v10-typed-to-v11-combined");
+    let dir = TempDir::new("v10-typed-to-v12-combined");
     let mut writer = SearchOutOfCoreGenerationWriter::create(
         &dir.0,
         SearchOutOfCoreGenerationBuildOptions::default(),
@@ -5199,7 +5199,7 @@ fn typed_synopsis_v10_migration_preserves_v5_and_upgrades_to_v11_combined() {
     drop(compact_v10);
 
     // 2. Upgrading typed-only v10 -> German language requires authorization and
-    //    produces a combined v11 selector preserving V5 typed synopses.
+    //    produces a combined v12 selector preserving V5 typed synopses.
     let unauth_de = SearchStorageMigrationOptions::new(
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
@@ -5233,15 +5233,15 @@ fn typed_synopsis_v10_migration_preserves_v5_and_upgrades_to_v11_combined() {
         .iter()
         .all(|s| s.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION)));
 
-    // Combined v11 selector is refused by both v9 and typed-only v10 readers.
-    let v11_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    // Combined v12 selector is refused by both v9 and typed-only v10 readers.
+    let v12_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
     for older_supported in [
         manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
         manifest_version::TYPED_METADATA_SYNOPSIS_VERSION,
     ] {
         assert_eq!(
             SearchOutOfCoreManifestBody::decode_for_reader_version(
-                &v11_selector,
+                &v12_selector,
                 None,
                 older_supported,
             )
@@ -5612,4 +5612,81 @@ fn graph_binding_verification_pins_captured_directory_inode_against_path_swap_an
     drop(reopened);
     std::fs::remove_dir_all(&dir.0).unwrap();
     std::fs::rename(&moved, &dir.0).unwrap();
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn analyzer_language_v11_requires_authorized_reindex() {
+    let dir = TempDir::new("language-v11-reindex");
+    let current = crate::SearchAnalyzerLexicon::default()
+        .with_analyzer_language(crate::SearchLanguage::English);
+    let mut legacy = current.clone();
+    legacy.legacy_language = true;
+    assert_ne!(
+        lexical_analyzer_digest(&legacy),
+        lexical_analyzer_digest(&current)
+    );
+    let mut writer = SearchOutOfCoreGenerationWriter::create(
+        &dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: legacy,
+            source_graph_commit_epoch: Some(10),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    writer
+        .push(SearchDocument {
+            id: "kept".into(),
+            title: "running".into(),
+            content: "invoices".into(),
+            embedding: None,
+            metadata: Default::default(),
+        })
+        .unwrap();
+    writer.finish().unwrap();
+    // Reproduce the pre-unification selector over real v5 postings.
+    let path = dir.0.join(OUT_OF_CORE_MANIFEST_FILE);
+    let mut body = SearchOutOfCoreManifestBody::decode(&std::fs::read(&path).unwrap()).unwrap();
+    body.min_reader_version = 11;
+    body.format_version = 11;
+    let checksum = checksum_bytes(&serde_json::to_vec(&body).unwrap());
+    let original = serde_json::to_vec(&SearchOutOfCoreManifestEnvelope { body, checksum }).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    assert!(matches!(
+        SearchOutOfCoreReader::open_with_config_and_analyzer(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            current
+        ),
+        Err(HawDBError::Semantic(_))
+    ));
+    let mut options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false);
+    assert!(open_migrated(&dir.0, &options)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    options.authorize_one_way_upgrade = true;
+    inject_fail_before_publish(true);
+    assert!(open_migrated(&dir.0, &options).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let (reader, report) = open_migrated(&dir.0, &options).unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.new_min_reader_version, 12);
+    let hits = reader
+        .search_hits(
+            "invoice",
+            None,
+            SearchMode::Text,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    assert_eq!(hits.result.hits[0].id, "kept");
+    drop(reader);
+    assert!(!open_migrated(&dir.0, &options).unwrap().1.migrated);
 }

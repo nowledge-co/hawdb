@@ -138,10 +138,21 @@ pub(super) fn admitted_manifest_generation(
     Ok(result.ok().map(|body| body.generation))
 }
 
+const SINGLE_STEM_FORMAT_VERSION_PREFIX: &[u8] =
+    b"hawdb-search-analyzer-v6-single-stem-sql-ngram-lang:";
+
+fn language_prefix(analyzer: &SearchAnalyzerLexicon) -> &'static [u8] {
+    if analyzer.legacy_language {
+        crate::cjk_tokenizer::LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX
+    } else {
+        SINGLE_STEM_FORMAT_VERSION_PREFIX
+    }
+}
+
 pub(super) fn analyzer_digest(analyzer: &SearchAnalyzerLexicon) -> u64 {
     let mut digest = Digest::new();
     if let Some(language) = analyzer.analyzer_language() {
-        digest.update(crate::cjk_tokenizer::LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX);
+        digest.update(language_prefix(analyzer));
         digest.update(language.as_str().as_bytes());
         digest.update(&[0]);
     } else {
@@ -180,7 +191,7 @@ pub(super) fn analyzer_digest_with_context(
     };
     checkpoint(task)?;
     if let Some(language) = analyzer.analyzer_language() {
-        update(crate::cjk_tokenizer::LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX)?;
+        update(language_prefix(analyzer))?;
         update(language.as_str().as_bytes())?;
         update(&[0])?;
     } else {
@@ -2049,6 +2060,7 @@ impl LexicalProjectionReader {
         let mut terms = BTreeSet::new();
         let mut retained_bytes = 0u64;
         let control = crate::analyzer_stream::Control {
+            query: true,
             skip_term_bytes_above: match oversized_term_policy {
                 SearchLexicalOversizedTermPolicy::Reject => None,
                 SearchLexicalOversizedTermPolicy::Skip => Some(max_term_bytes),
@@ -4480,6 +4492,7 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
                     memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
                     task: Some(&task),
                     workspace: self.analyzer_workspace,
+                    query: false,
                     checkpoint_throttle: None,
                     skip_term_bytes_above: self.config.skip_term_bytes_above(),
                 },

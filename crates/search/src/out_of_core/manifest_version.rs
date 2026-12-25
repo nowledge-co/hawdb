@@ -73,7 +73,10 @@ pub(crate) const TYPED_METADATA_SYNOPSIS_VERSION: u16 = 10;
 /// Version 11 adds `analyzer_language` on the selector manifest, selecting an
 /// opt-in per-language Snowball analyzer (v5 digest prefix; requires
 /// `lexical_analyzer_mode: "unicode_fold"`).
-pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 11;
+pub(crate) const LEGACY_LANGUAGE_ANALYZER_VERSION: u16 = 11;
+
+/// Version 12 uses a single stem per word and SQL-compatible CJK terms.
+pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 12;
 
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.

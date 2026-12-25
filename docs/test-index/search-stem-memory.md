@@ -10,3 +10,7 @@ buffer and output, release scratch before returning the stem and reach zero afte
 Replay `cargo test --locked -p hawdb-core --lib text_analysis::stemmer` for
 the in-place expansion and compaction check on the core stemmer.
 No external fixtures or known slow paths.
+
+Replay `cargo test --locked -p hawdb-search --lib shared_language_terms` for
+all eight language profiles, SQL parity, raw spans, repeated words, and streamed
+input. Legacy v5 expansion oracles remain active for migration reads.

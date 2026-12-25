@@ -314,8 +314,14 @@ fn analyzers() -> [SearchAnalyzerLexicon; 6] {
         SearchAnalyzerLexicon::empty(),
         SearchAnalyzerLexicon::default(),
         SearchAnalyzerLexicon::empty().with_unicode_folding(true),
-        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German),
-        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::English),
+        SearchAnalyzerLexicon {
+            legacy_language: true,
+            ..SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German)
+        },
+        SearchAnalyzerLexicon {
+            legacy_language: true,
+            ..SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::English)
+        },
         SearchAnalyzerLexicon::default()
             .with_unicode_folding(true)
             .with_normalized_alias_rule(["raw evidence", "RawEvidence"], ["episodic provenance"])

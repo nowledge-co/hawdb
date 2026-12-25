@@ -87,6 +87,7 @@ impl LexicalProjectionReader {
                     memory: Some(Memory::Query(context.memory)),
                     task: Some(context.task),
                     workspace,
+                    query: true,
                     skip_term_bytes_above,
                     ..Default::default()
                 },

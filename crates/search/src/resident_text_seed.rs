@@ -136,25 +136,33 @@ impl SearchIndex {
         };
         let mut query_terms = BTreeMap::<String, usize>::new();
         let mut term_nodes = memory.reserve(0)?;
-        visit_admitted_token_list(query_text, &self.analyzer_lexicon, control, |term, _| {
-            if !crate::lexical_projection::admit_or_skip_term_bytes(
-                term.len() as u64,
-                self.lexical_config.max_term_bytes,
-                self.lexical_config.oversized_term_policy,
-            )? {
-                return Ok(());
-            }
-            if query_terms.contains_key(term.as_str()) {
-                return Ok(());
-            }
-            if query_terms.len() >= self.lexical_config.analyzed_query_term_limit() {
-                return Err(self.lexical_config.analyzed_query_term_error());
-            }
-            term_nodes.grow(size_of::<(String, usize)>() + 128 + term.len())?;
-            let index = query_terms.len();
-            query_terms.insert(term.as_str().to_owned(), index);
-            Ok(())
-        })?;
+        visit_admitted_token_list(
+            query_text,
+            &self.analyzer_lexicon,
+            Control {
+                query: true,
+                ..control
+            },
+            |term, _| {
+                if !crate::lexical_projection::admit_or_skip_term_bytes(
+                    term.len() as u64,
+                    self.lexical_config.max_term_bytes,
+                    self.lexical_config.oversized_term_policy,
+                )? {
+                    return Ok(());
+                }
+                if query_terms.contains_key(term.as_str()) {
+                    return Ok(());
+                }
+                if query_terms.len() >= self.lexical_config.analyzed_query_term_limit() {
+                    return Err(self.lexical_config.analyzed_query_term_error());
+                }
+                term_nodes.grow(size_of::<(String, usize)>() + 128 + term.len())?;
+                let index = query_terms.len();
+                query_terms.insert(term.as_str().to_owned(), index);
+                Ok(())
+            },
+        )?;
         if query_terms.is_empty() {
             return Ok(SearchResidentTextSeedOutput {
                 scores: BTreeMap::new(),

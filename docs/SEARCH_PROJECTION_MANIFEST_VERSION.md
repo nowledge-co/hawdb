@@ -42,15 +42,25 @@ Both are omitted when `min_reader_version` is 1, and an absent field reads as
 | 9 | `lexical_analyzer_mode: "unicode_fold"` (#2532): opts into the v4 Unicode diacritic/ligature folding and NFD combining-mark continuation analyzer. Absent means `legacy` (v3). |
 | 10 | Opt-in V5 segment descriptors (`HAWDB_SEARCH_SEGMENTS_V5`, `descriptor_version: 5`) carrying exact `i64` and timestamp-millis typed metadata synopses (`typed\t` lines) for interval-overlap and bitemporal segment pruning (#2564). Default writers omit `typed\t` lines and stay at V3/V4 (`min_reader_version <= 9`). |
 | 11 | `analyzer_language` (#2532): opts into a per-language Snowball analyzer (`"english"`, `"german"`, `"french"`, `"spanish"`, `"italian"`, `"portuguese"`, `"dutch"`, `"swedish"`) with v5 digest prefix; requires `lexical_analyzer_mode: "unicode_fold"`. Absent preserves v3/v4 digests and selectors (and keeps typed-only V5 synopsis selectors at v10). |
+| 12 | Language projections use the shared SQL scanner and v6 digest. The index emits one stem per word and CJK unigrams and bigrams. Queries use bigrams for multi-character runs. |
 
-This reader supports version 11. New out-of-core content artifacts use
+Version 11 language projections retain expanded terms. Normal opens refuse a
+v11 language projection before serving queries. Keep the old generation for
+rollback by rebuilding in a separate directory, or explicitly authorize a
+one-way startup migration with the same storage and vector profiles.
+Migration reads the old v5 digest and reindexes source documents before
+publishing v12. A failed pre-publication attempt leaves the old selector
+intact and can be retried. Older binaries cannot open v12 language indexes.
+SQL catalog tags and postings are unchanged.
+
+This reader supports version 12. New out-of-core content artifacts use
 `blocks1`, `HDMBLK01`, and `CompactDeduplicated` (`Float32` precision at
 minimum reader version 6 unless upgraded to v7/v8 via explicit quantization
 mode, v9 via opt-in `unicode_fold` lexical analyzer mode/migration, v10 via
-opt-in `with_typed_metadata_synopsis(true)`, or v11 via opt-in
+opt-in `with_typed_metadata_synopsis(true)`, or v12 via opt-in
 `analyzer_language`).
 Selectors with only legacy artifacts retain minimum reader version 1..5. The
-writer stamps `format_version: 11` on every selector above the base version;
+writer stamps `format_version: 12` on every selector above the base version;
 the minimum reader version controls compatibility.
 
 ## Reading

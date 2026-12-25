@@ -261,6 +261,16 @@ accumulation cap), and pre-allocation admission/checkpoints:
   common terms.
 - `cjk_ngram` (`1`, default) and `unicode_fold` (`2`) remain frozen.
 
+Rust language projections use the same word boundaries, length limits and
+CJK query rules. For bare SQL token parity use
+`SearchAnalyzerLexicon::empty().with_analyzer_language(SearchLanguage::English)`.
+German queries also check a final e stripped by stemming when accent folding
+can leave the e in the indexed form (for example, `cafe` and `café`).
+This can broaden matches without adding postings.
+Rust lexicon overrides (aliases and stopwords) apply to the resulting terms.
+Field weights and scoring can still differ. See the
+[projection upgrade guide](SEARCH_PROJECTION_MANIFEST_VERSION.md) for v11 data.
+
 ## Catalog and maintenance
 
 **Catalog.** A search index is an index object in the persistent catalog: the

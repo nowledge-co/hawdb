@@ -582,7 +582,7 @@ fn typed_language_and_combined_selectors_enforce_distinct_reader_versions() {
         selector(&path)
     };
 
-    // 1. Typed-only selector pins v10: v10 and v11 accept; v1..=v9 refuse.
+    // 1. Typed-only selector pins v10: v10 and v12 accept; v1..=v9 refuse.
     let typed_only = build_case("typed-only-v10", true, None);
     let typed_manifest = read_as(&typed_only, TYPED_METADATA_SYNOPSIS_VERSION).unwrap();
     assert_eq!(
@@ -610,9 +610,9 @@ fn typed_language_and_combined_selectors_enforce_distinct_reader_versions() {
         );
     }
 
-    // 2. Language-only selector pins v11: v11 accepts; v1..=v10 (including
+    // 2. Language-only selector pins v12: v12 accepts; v1..=v11 (including
     //    typed-only v10 readers) refuse with UnsupportedVersion.
-    let language_only = build_case("language-only-v11", false, Some(SearchLanguage::German));
+    let language_only = build_case("language-only-v12", false, Some(SearchLanguage::German));
     let lang_manifest = read_as(&language_only, READER_VERSION).unwrap();
     assert_eq!(lang_manifest.min_reader_version, LANGUAGE_ANALYZER_VERSION);
     assert_eq!(lang_manifest.format_version, READER_VERSION);
@@ -635,9 +635,9 @@ fn typed_language_and_combined_selectors_enforce_distinct_reader_versions() {
         );
     }
 
-    // 3. Combined typed + language selector pins v11 while preserving V5
-    //    descriptors: v11 accepts; v1..=v10 refuse.
-    let combined = build_case("combined-v11", true, Some(SearchLanguage::German));
+    // 3. Combined typed + language selector pins v12 while preserving V5
+    //    descriptors: v12 accepts; v1..=v11 refuse.
+    let combined = build_case("combined-v12", true, Some(SearchLanguage::German));
     let combined_manifest = read_as(&combined, READER_VERSION).unwrap();
     assert_eq!(
         combined_manifest.min_reader_version,

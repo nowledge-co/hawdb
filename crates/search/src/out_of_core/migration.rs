@@ -183,7 +183,7 @@ pub struct SearchStorageMigrationOptions {
     /// `UnicodeFold` when `analyzer_language` is `Some`).
     pub lexical_analyzer_mode: Option<crate::SearchLexicalAnalyzerMode>,
     /// Optional target Snowball language analyzer for the rewritten generation
-    /// (requires `UnicodeFold`, selector v11). `None` preserves the opened
+    /// (requires `UnicodeFold`, selector v12). `None` preserves the opened
     /// source generation's language.
     pub analyzer_language: Option<crate::SearchLanguage>,
     /// Optional build options override; manifest metadata (epochs, embedding
@@ -668,10 +668,12 @@ fn preflight_storage_migration(
     let active_manifest = SearchOutOfCoreManifestBody::decode(&active_bytes)?;
     let source_analyzer = active_manifest.lexical_analyzer_mode;
     let source_language = active_manifest.analyzer_language;
-    let source_lexicon = analyzer_lexicon
+    let mut source_lexicon = analyzer_lexicon
         .clone()
         .with_lexical_analyzer_mode(source_analyzer)
         .with_optional_analyzer_language(source_language);
+    source_lexicon.legacy_language = source_language.is_some()
+        && active_manifest.min_reader_version == manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION;
     let requested_analyzer = analyzer_lexicon.lexical_analyzer_mode();
     let requested_language = analyzer_lexicon.analyzer_language();
     let target_language = options.analyzer_language.or(source_language);
@@ -886,7 +888,7 @@ impl SearchOutOfCoreReader {
         // Pin the upgraded storage profile's minimum reader version (`v5` for
         // `MetadataBlocks`, `v6` for `CompactDeduplicated`, `v7` for
         // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`, `v9` for
-        // `UnicodeFold`, `v10` for V5 typed metadata synopses, `v11` for
+        // `UnicodeFold`, `v10` for V5 typed metadata synopses, `v12` for
         // `analyzer_language`). For `Compatible` (`<= v4`, `Float32`),
         // `min_reader_version` follows `#1763`/`#1746`.
         let floor_version = target

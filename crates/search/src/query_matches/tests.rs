@@ -29,8 +29,14 @@ fn one_pass_matches_equal_reference_analysis() {
         SearchAnalyzerLexicon::default(),
         SearchAnalyzerLexicon::empty(),
         SearchAnalyzerLexicon::empty().with_unicode_folding(true),
-        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German),
-        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::English),
+        SearchAnalyzerLexicon {
+            legacy_language: true,
+            ..SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German)
+        },
+        SearchAnalyzerLexicon {
+            legacy_language: true,
+            ..SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::English)
+        },
         SearchAnalyzerLexicon::nowledge_memory(),
         SearchAnalyzerLexicon::default()
             .with_alias_rule(["graph stream"], ["pipeline"])

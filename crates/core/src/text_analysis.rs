@@ -10,6 +10,8 @@
 
 use unicode_normalization::char::decompose_canonical;
 
+mod scanner;
+pub use scanner::{TokenScanner, MAX_TOKEN_BYTES};
 mod stemmer;
 pub use stemmer::{
     stem_lowercased_word, stem_lowercased_word_into, stem_raw_word, SearchLanguage,

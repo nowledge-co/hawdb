@@ -106,6 +106,20 @@ pub(crate) fn visit_admitted_token_list(
     control: Control<'_>,
     mut emit: impl FnMut(Term, TokenOccurrence) -> Result<()>,
 ) -> Result<()> {
+    if let Some(language) = analyzer.shared_language() {
+        let checkpoints = CheckpointThrottle::new();
+        visit_language_chunks(
+            analyzer,
+            language,
+            control.with_checkpoint_throttle(&checkpoints),
+            |consume| {
+                consume(text)?;
+                Ok(text.len() as u64)
+            },
+            |_, term| emit(term, TokenOccurrence::Repeated),
+        )?;
+        return Ok(());
+    }
     let mut current_scope = None;
     let mut seen = Dedup::new();
     let checkpoints = CheckpointThrottle::new();
@@ -306,12 +320,87 @@ pub(crate) fn visit_raw_words<'a>(
     Ok(())
 }
 
+/// Reserve bounded word, output and transient Snowball buffers before scanning.
+/// The raw cap is twice the final bound. Allow growth for UTF-8 expansion
+/// and the temporary character vector while its allocation is replaced.
+fn visit_language_chunks(
+    analyzer: &SearchAnalyzerLexicon,
+    language: crate::SearchLanguage,
+    control: Control<'_>,
+    source: impl FnOnce(&mut dyn FnMut(&str) -> Result<()>) -> Result<u64>,
+    mut emit: impl FnMut(std::ops::Range<usize>, Term) -> Result<()>,
+) -> Result<u64> {
+    use hawdb_core::text_analysis::{TokenScanner, MAX_TOKEN_BYTES};
+    let _scratch = control
+        .memory
+        .map(|m| {
+            m.input()
+                .reserve(2 * MAX_TOKEN_BYTES * (4 + 3 * size_of::<char>()))
+        })
+        .transpose()?;
+    let mut scanner = TokenScanner::new(Some(language), true, control.query);
+    let mut token = |span: std::ops::Range<usize>, word: &str| -> Result<()> {
+        let mut aliases = analyzer.semantic_alias_slices(word).peekable();
+        if aliases.peek().is_none() {
+            if !analyzer.is_stopword(word)
+                && control
+                    .skip_term_bytes_above
+                    .is_none_or(|n| word.len() as u64 <= n.get())
+            {
+                emit(span, control.copy(word)?)?;
+            }
+            return Ok(());
+        }
+        let mut seen = Dedup::new();
+        for term in std::iter::once(word).chain(aliases) {
+            control.check()?;
+            if !analyzer.is_stopword(term)
+                && !control
+                    .skip_term_bytes_above
+                    .is_some_and(|n| term.len() as u64 > n.get())
+                && let Some(term) = seen.insert(Text::Borrowed(term), control)?
+            {
+                emit(span.clone(), term)?;
+            }
+        }
+        Ok(())
+    };
+    let bytes = source(&mut |chunk| {
+        for ch in chunk.chars() {
+            control.check()?;
+            scanner.push(ch, &mut token)?;
+        }
+        Ok(())
+    })?;
+    scanner.finish(token)?;
+    Ok(bytes)
+}
+
 fn visit_word_token_events<'a>(
     text: &'a str,
     analyzer: &'a SearchAnalyzerLexicon,
     control: Control<'_>,
     mut emit: impl FnMut(&'a str, Text<'a>, TokenScope) -> Result<()>,
 ) -> Result<()> {
+    if let Some(language) = analyzer.shared_language() {
+        visit_language_chunks(
+            analyzer,
+            language,
+            control,
+            |consume| {
+                consume(text)?;
+                Ok(text.len() as u64)
+            },
+            |span, term| {
+                emit(
+                    &text[span.clone()],
+                    Text::Owned(term),
+                    TokenScope::Identifier(span.start + 1),
+                )
+            },
+        )?;
+        return Ok(());
+    }
     let mut previous_part = None::<PhrasePart<'_>>;
     let mut identifier = 0;
     let unicode_folding = analyzer.unicode_folding();

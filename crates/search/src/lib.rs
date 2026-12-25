@@ -1620,6 +1620,8 @@ pub struct SearchAnalyzerLexicon {
     stopwords: BTreeSet<String>,
     lexical_analyzer_mode: SearchLexicalAnalyzerMode,
     analyzer_language: Option<SearchLanguage>,
+    // Only migration may open pre-unification projections with v5 semantics.
+    legacy_language: bool,
 }
 
 impl SearchAnalyzerLexicon {
@@ -1638,6 +1640,7 @@ impl SearchAnalyzerLexicon {
             stopwords: BTreeSet::new(),
             lexical_analyzer_mode: SearchLexicalAnalyzerMode::Legacy,
             analyzer_language: None,
+            legacy_language: false,
         }
     }
 
@@ -1655,8 +1658,13 @@ impl SearchAnalyzerLexicon {
     /// `UnicodeFold`).
     pub fn with_analyzer_language(mut self, language: SearchLanguage) -> Self {
         self.lexical_analyzer_mode = SearchLexicalAnalyzerMode::UnicodeFold;
+        self.legacy_language = false;
         self.analyzer_language = Some(language);
         self
+    }
+
+    fn shared_language(&self) -> Option<SearchLanguage> {
+        self.analyzer_language.filter(|_| !self.legacy_language)
     }
 
     /// Sets or clears the optional Snowball language analyzer.
@@ -8767,6 +8775,23 @@ fn token_frequencies(tokens: impl Iterator<Item = String>) -> BTreeMap<String, u
 }
 
 fn tokenize(text: &str, analyzer_lexicon: &SearchAnalyzerLexicon) -> BTreeSet<String> {
+    if analyzer_lexicon.shared_language().is_some() {
+        let mut terms = BTreeSet::new();
+        analyzer_stream::visit_token_list_with_control(
+            text,
+            analyzer_lexicon,
+            analyzer_stream::Control {
+                query: true,
+                ..Default::default()
+            },
+            |term, _| {
+                terms.insert(term);
+                Ok(())
+            },
+        )
+        .expect("unbudgeted query analysis");
+        return terms;
+    }
     tokenize_list(text, analyzer_lexicon).into_iter().collect()
 }
 
@@ -8781,6 +8806,7 @@ fn tokenize_query_bounded(
     let limit = config.analyzed_query_term_limit();
     let skip_above = config.skip_term_bytes_above();
     let control = analyzer_stream::Control {
+        query: true,
         skip_term_bytes_above: skip_above,
         ..analyzer_stream::Control::default()
     };
