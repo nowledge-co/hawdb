@@ -311,6 +311,15 @@ fn resident_charge_never_refuses_and_holds_admission_until_released() {
         major_page_faults: None,
     });
     let governor = governor(Some(policy.clone()));
+    #[derive(Debug, Default)]
+    struct Sink(Mutex<Vec<RuntimeTelemetryEventKind>>);
+    impl RuntimeTelemetrySink for Sink {
+        fn record_runtime(&self, event: RuntimeTelemetryEvent) {
+            self.0.lock().unwrap().push(event.kind);
+        }
+    }
+    let sink = Arc::new(Sink::default());
+    governor.set_telemetry_sink(Some(sink.clone()));
     let permit = governor
         .try_admit(RuntimeWorkRequest::new(
             RuntimeWorkPriority::Foreground,
@@ -320,14 +329,100 @@ fn resident_charge_never_refuses_and_holds_admission_until_released() {
     let mut owner = permit.resident_memory_owner();
     assert_eq!(owner.bytes(), 0);
     assert!(owner.shares_governor_with(&permit));
-    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    let before = governor.snapshot();
+    assert_eq!(before.admitted_memory_bytes, 0);
+    assert_eq!(before.superseded_resident_bytes, 0);
+    assert_eq!(before.superseded_resident_generations, 0);
+    assert_eq!(before.superseded_resident_charges, 0);
     owner.charge_resident(150);
     assert_eq!(owner.bytes(), 150);
-    assert_eq!(governor.snapshot().admitted_memory_bytes, 150);
+    let mid = governor.snapshot();
+    assert_eq!(mid.admitted_memory_bytes, 150);
+    assert_eq!(mid.superseded_resident_bytes, 150);
+    assert_eq!(mid.superseded_resident_generations, 1);
+    assert_eq!(mid.superseded_resident_charges, 1);
+    owner.charge_resident(50);
+    let grown = governor.snapshot();
+    assert_eq!(grown.superseded_resident_bytes, 200);
+    assert_eq!(grown.superseded_resident_generations, 1);
+    assert_eq!(grown.superseded_resident_charges, 2);
     assert_eq!(policy.snapshot().unobserved_reserved_bytes, 0);
     let refused = permit.reserve_retained_memory(1).unwrap_err();
     assert_eq!(refused.code, RuntimeAdmissionCode::MemorySaturated);
+    assert!(owner.try_shrink_to(120));
+    let shrunk = governor.snapshot();
+    assert_eq!(shrunk.superseded_resident_bytes, 120);
+    assert_eq!(shrunk.superseded_resident_generations, 1);
     drop(owner);
+    let after = governor.snapshot();
+    assert_eq!(after.admitted_memory_bytes, 0);
+    assert_eq!(after.superseded_resident_bytes, 0);
+    assert_eq!(after.superseded_resident_generations, 0);
+    assert_eq!(after.superseded_resident_charges, 2);
+    assert_eq!(
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|kind| **kind == RuntimeTelemetryEventKind::ResidentGenerationCharged)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn resident_generation_gauges_stay_exact_across_split_refund_and_merge() {
+    let governor = governor(None);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::new(
+            RuntimeWorkPriority::Foreground,
+            RuntimeWorkKind::Control,
+        ))
+        .unwrap();
+
+    // Partial split increments superseded_resident_generations so both owners
+    // can drop independently without underflowing another live owner's count.
+    let mut a = permit.resident_memory_owner();
+    a.charge_resident(100);
+    let mut bystander = permit.resident_memory_owner();
+    bystander.charge_resident(10);
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 110);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 2);
+
+    let split_part = a.split_refund(40);
+    assert_eq!(a.bytes(), 60);
+    assert_eq!(split_part.bytes(), 40);
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 110);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 3);
+    drop(split_part);
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 70);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 2);
+
+    // Full split transfers generation ownership without double counting.
+    let full_part = a.split_refund(60);
+    assert_eq!(a.bytes(), 0);
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 70);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 2);
+    drop(a);
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 70);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 2);
+
+    // Merging two charged owners preserves total bytes and decrements generation count by 1.
+    assert!(bystander.merge(&mut { full_part }));
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 70);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 1);
+
+    // Merging a charged owner into an uncharged owner transfers both bytes and generation count.
+    let mut empty = permit.resident_memory_owner();
+    assert!(empty.merge(&mut bystander));
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 70);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 1);
+    drop(bystander);
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 70);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 1);
+    drop(empty);
+    assert_eq!(governor.snapshot().superseded_resident_bytes, 0);
+    assert_eq!(governor.snapshot().superseded_resident_generations, 0);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
 

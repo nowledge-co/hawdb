@@ -241,7 +241,16 @@ fn every_pinning_read_reports_a_typed_retryable_refusal_and_recovers() {
 
 #[test]
 fn pinned_read_across_a_publication_charges_the_superseded_generation() {
+    #[derive(Debug, Default)]
+    struct Sink(std::sync::Mutex<Vec<hawdb_qos::RuntimeTelemetryEventKind>>);
+    impl hawdb_qos::RuntimeTelemetrySink for Sink {
+        fn record_runtime(&self, event: hawdb_qos::RuntimeTelemetryEvent) {
+            self.0.lock().unwrap().push(event.kind);
+        }
+    }
     let governor = governor();
+    let sink = std::sync::Arc::new(Sink::default());
+    governor.set_telemetry_sink(Some(sink.clone()));
     let handle = handle(governor.clone());
     let capacity = retained_capacity(&handle);
     let budget = EmbeddedReadSnapshotBudget {
@@ -258,12 +267,29 @@ fn pinned_read_across_a_publication_charges_the_superseded_generation() {
                 .mark_search_projection_full_reindex_needed("superseded generation")
                 .unwrap();
             assert_ne!(retained_capacity(&handle), 0);
-            assert_eq!(governor.snapshot().admitted_memory_bytes, pinned + capacity);
+            let snapshot = governor.snapshot();
+            assert_eq!(snapshot.admitted_memory_bytes, pinned + capacity);
+            assert_eq!(snapshot.superseded_resident_bytes, capacity);
+            assert_eq!(snapshot.superseded_resident_generations, 1);
+            assert_eq!(snapshot.superseded_resident_charges, 1);
             Ok(())
         })
         .unwrap();
     // The charge is released with the last lease on the old generation.
-    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    let after = governor.snapshot();
+    assert_eq!(after.admitted_memory_bytes, 0);
+    assert_eq!(after.superseded_resident_bytes, 0);
+    assert_eq!(after.superseded_resident_generations, 0);
+    assert_eq!(after.superseded_resident_charges, 1);
+    assert_eq!(
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|kind| **kind == hawdb_qos::RuntimeTelemetryEventKind::ResidentGenerationCharged)
+            .count(),
+        1
+    );
     // The new published generation is pinned without a reservation again.
     let (blocker, held) = hold_all_but(&governor, capacity / 2);
     handle
@@ -271,4 +297,68 @@ fn pinned_read_across_a_publication_charges_the_superseded_generation() {
         .unwrap();
     drop((held, blocker));
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn publishing_new_resident_generation_refreshes_dynamic_governor_resources() {
+    #[derive(Debug, Default)]
+    struct Sink(std::sync::Mutex<Vec<hawdb_qos::RuntimeTelemetryEventKind>>);
+    impl hawdb_qos::RuntimeTelemetrySink for Sink {
+        fn record_runtime(&self, event: hawdb_qos::RuntimeTelemetryEvent) {
+            self.0.lock().unwrap().push(event.kind);
+        }
+    }
+    let governor = RuntimeGovernor::detect(
+        RuntimeGovernorConfig::shared_host(),
+        IoConcurrencyBudget::new(8, 2),
+    );
+    // Seed a synthetic initial snapshot that differs from live host detection
+    // so an immediate `refresh_from_host()` deterministically records an adjustment.
+    governor.update_resources(RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(1).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(Some(1 << 40), Some(1 << 40), None, None, None),
+    ));
+    let before_adjustments = governor.snapshot().pressure_adjustments;
+    let sink = std::sync::Arc::new(Sink::default());
+    governor.set_telemetry_sink(Some(sink.clone()));
+    let handle = handle(governor.clone());
+    handle
+        .mark_search_projection_full_reindex_needed("trigger host refresh")
+        .unwrap();
+    let after = governor.snapshot();
+    assert!(
+        after.pressure_adjustments > before_adjustments,
+        "expected publish to trigger refresh_from_host: before={before_adjustments}, after={}",
+        after.pressure_adjustments
+    );
+    assert!(sink
+        .0
+        .lock()
+        .unwrap()
+        .contains(&hawdb_qos::RuntimeTelemetryEventKind::ResourcesAdjusted));
+}
+
+#[test]
+fn publishing_new_resident_generation_does_not_overwrite_explicit_governor_snapshot() {
+    let synthetic = RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(8).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(8 << 30), None, None, None),
+    );
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(MEMORY_BUDGET),
+            result_budget_bytes: 256 * 1024,
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        synthetic,
+        IoConcurrencyBudget::new(8, 2),
+    );
+    assert!(!governor.snapshot().resources_pinned);
+    let handle = handle(governor.clone());
+    handle
+        .mark_search_projection_full_reindex_needed("must keep synthetic snapshot")
+        .unwrap();
+    let after = governor.snapshot();
+    assert_eq!(after.resources, synthetic);
+    assert_eq!(after.pressure_adjustments, 0);
 }
