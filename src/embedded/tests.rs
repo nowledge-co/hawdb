@@ -2013,3 +2013,81 @@ fn pinned_embedded_governor_keeps_explicit_snapshot_across_retries() {
         RuntimeMemoryPressure::Critical
     );
 }
+
+#[test]
+fn embedded_admit_query_fits_oversized_request_to_300m_cgroup_capacity() {
+    use crate::qos::{
+        RuntimeAdmissionCode, RuntimeMemorySnapshot, RuntimeResourceBudget,
+        RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    use std::num::NonZeroUsize;
+
+    const MIB: u64 = 1024 * 1024;
+    let root = TestDir::new("embedded-300m-cgroup");
+    let resources = RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(Some(300 * MIB), Some(200 * MIB), None, None, None),
+    );
+    let mut engine = HawDBEmbedded::open_with_options(
+        HawDBEmbeddedOpenOptions::new(root.join("graph"))
+            .with_config(DatabaseConfig {
+                max_read_result_rows: Some(1024),
+                max_read_result_payload_bytes: Some((64 * MIB) as usize),
+                ..DatabaseConfig::default()
+            })
+            .with_resource_snapshot(resources),
+    )
+    .unwrap();
+    let capacity = engine
+        .runtime_governor()
+        .snapshot()
+        .limits
+        .memory_capacity_bytes;
+    assert_eq!(capacity, 75 * MIB);
+
+    // Default 256 MiB query + 64 MiB result exceeds the 75 MiB capacity, yet
+    // admitted Cypher, SQL, and transaction SQL all fit and succeed when idle.
+    engine
+        .query_request_admitted(crate::QueryRequest::new("CREATE (:Item {id: 1})"))
+        .unwrap();
+    let rows = engine
+        .query_request_admitted(crate::QueryRequest::new("MATCH (n:Item) RETURN n.id AS id"))
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "CREATE TABLE cgroup_items (id BIGINT PRIMARY KEY)",
+        ))
+        .unwrap();
+    engine.begin_transaction().unwrap();
+    engine
+        .transaction_query_sql_request_admitted(crate::SqlQueryRequest::new(
+            "INSERT INTO cgroup_items (id) VALUES (1)",
+        ))
+        .unwrap();
+    engine.commit_transaction().unwrap();
+    let sql_rows = engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new("SELECT id FROM cgroup_items"))
+        .unwrap()
+        .rows;
+    assert_eq!(sql_rows.len(), 1);
+
+    // When capacity is already occupied by a concurrent permit, the shrunk
+    // request is refused retryably rather than non-retryably.
+    let held = engine
+        .runtime_governor()
+        .try_admit(RuntimeWorkRequest::foreground_query(capacity / 2, 0))
+        .unwrap();
+    let err = engine
+        .query_sql_request_admitted(crate::SqlQueryRequest::new("SELECT id FROM cgroup_items"))
+        .unwrap_err();
+    match err {
+        EmbeddedQueryError::Admission(refusal) => {
+            assert_eq!(refusal.code, RuntimeAdmissionCode::MemorySaturated);
+            assert!(refusal.retryable, "{refusal:?}");
+        }
+        other => panic!("expected retryable admission refusal, got {other:?}"),
+    }
+    drop(held);
+}

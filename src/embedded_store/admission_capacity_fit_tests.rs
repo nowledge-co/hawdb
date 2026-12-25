@@ -187,3 +187,146 @@ fn busy_governor_refuses_a_shrunk_request_retryably() {
     );
     drop(held);
 }
+
+#[test]
+fn cgroup_300m_admits_typed_read_tx_and_search_modes_with_clamped_executor_budget() {
+    use crate::search::{SearchProjectionKind, SearchProjectionRow};
+    use crate::SearchIndex;
+
+    // 300 MiB cgroup: capacity is 75 MiB, well below the default 320 MiB
+    // (256 MiB query + 64 MiB result) reservation.
+    let governor = governor(300 * MIB, 200 * MIB);
+    let capacity = governor.snapshot().limits.memory_capacity_bytes;
+    assert_eq!(capacity, 75 * MIB);
+    let expected_room = capacity / 2;
+    let expected_result = expected_room / 4;
+    let expected_query = expected_room - expected_result;
+
+    let mut database = Database::new_with_config(config());
+    database
+        .query("CREATE (:Memory {id: 'm1', title: 'alpha beta'})")
+        .unwrap();
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    let mut index = SearchIndex::in_memory();
+    index
+        .upsert_projection_row(SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: "m1".into(),
+            title: "alpha beta".into(),
+            body: "hybrid search fixture".into(),
+            embedding: Some(vec![1.0, 0.0, 0.0]),
+            source_id: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(
+        graph,
+        Some(SearchProjection::from_index(index)),
+    ))
+    .unwrap();
+
+    // Typed read shrinks both permit reservation and executor budgets.
+    handle
+        .with_bounded_read_snapshot(
+            EmbeddedReadSnapshotBudget {
+                max_rows: 4,
+                max_payload_bytes: 4096,
+            },
+            |snapshot| {
+                assert_eq!(governor.snapshot().admitted_memory_bytes, expected_room);
+                let task = snapshot.task_context();
+                let enforced_query = hawdb_executor::memory::enforced_query_memory_budget(
+                    &config().execution_memory,
+                    Some(task),
+                )
+                .unwrap();
+                let (enforced_result, result_option) =
+                    hawdb_executor::memory::enforced_result_memory_budget_with_option(
+                        &config().execution_memory,
+                        Some(task),
+                    )
+                    .unwrap();
+                assert_eq!(enforced_query.get() as u64, expected_query);
+                assert_eq!(enforced_result.get() as u64, expected_result);
+                assert_eq!(
+                    result_option,
+                    "RuntimeTaskContext.memory_reservation.result_bytes"
+                );
+                let output = snapshot.query_cypher(
+                    "MATCH (m:Memory) RETURN count(m) AS memories",
+                    &BTreeMap::new(),
+                    1,
+                )?;
+                assert_eq!(output.rows.len(), 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // Typed transaction succeeds under the 300 MiB cgroup.
+    handle
+        .with_transaction(|tx| {
+            tx.query("CREATE (:Memory {id: 'm2', title: 'gamma'})")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count_memories(&handle).unwrap(), 2);
+
+    // Text (FTS), vector, and hybrid search modes all admit and succeed.
+    assert!(
+        handle
+            .search_candidates(&SearchCandidateRequest::text("alpha", 5))
+            .unwrap()
+            .into_bounded()
+            .result
+            .total_hits
+            > 0
+    );
+    assert!(
+        handle
+            .search_candidates(&SearchCandidateRequest::vector(vec![1.0, 0.0, 0.0], 5))
+            .unwrap()
+            .into_bounded()
+            .result
+            .total_hits
+            > 0
+    );
+    assert!(
+        handle
+            .search_candidates(&SearchCandidateRequest::hybrid(
+                "alpha",
+                vec![1.0, 0.0, 0.0],
+                5,
+            ))
+            .unwrap()
+            .into_bounded()
+            .result
+            .total_hits
+            > 0
+    );
+
+    // A concurrent second request when busy is refused retryably.
+    let held = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(expected_room, 0))
+        .unwrap();
+    let error = handle
+        .with_bounded_read_snapshot(
+            EmbeddedReadSnapshotBudget {
+                max_rows: 4,
+                max_payload_bytes: 4096,
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    let HawDBError::RuntimeAdmissionRefused(refusal) = error else {
+        panic!("expected retryable admission refusal, got {error:?}");
+    };
+    assert_eq!(refusal.code, "memory_saturated", "{refusal:?}");
+    assert!(refusal.retryable, "{refusal:?}");
+    drop(held);
+}

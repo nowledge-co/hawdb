@@ -295,6 +295,10 @@ pub struct EmbeddedReadSnapshot<'a> {
 }
 
 impl<'a> EmbeddedReadSnapshot<'a> {
+    #[cfg(test)]
+    pub(super) fn task_context(&self) -> &RuntimeTaskContext {
+        &self.task_context
+    }
     pub(super) fn new(
         transaction: crate::DatabaseReadTransaction,
         instance_identity: crate::DatabaseInstanceIdentity,

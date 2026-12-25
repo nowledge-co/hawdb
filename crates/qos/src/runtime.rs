@@ -318,8 +318,12 @@ impl RuntimeWorkRequest {
         }
         let room = capacity.saturating_sub(self.retained_memory_bytes) / 2;
         let result = self.result_bytes.min(room / 4);
+        let memory = self.memory_bytes.min(room.saturating_sub(result));
+        if (self.result_bytes > 0 && result == 0) || (self.memory_bytes > 0 && memory == 0) {
+            return self;
+        }
         self.result_bytes = result;
-        self.memory_bytes = self.memory_bytes.min(room.saturating_sub(result));
+        self.memory_bytes = memory;
         self
     }
 
@@ -3945,5 +3949,14 @@ mod fitted_request_tests {
         let fitted = request.fitted_to_memory_capacity(300 * MIB);
         assert_eq!(fitted.memory_bytes, 50 * MIB);
         assert_eq!(fitted.retained_memory_bytes, 200 * MIB);
+    }
+
+    #[test]
+    fn retained_memory_leaving_no_room_for_nonzero_budget_stays_unfitted() {
+        let request = RuntimeWorkRequest::foreground_query(256 * MIB, 64 * MIB)
+            .with_retained_memory_bytes(16 * MIB - 6);
+        let unfitted = request.fitted_to_memory_capacity(16 * MIB);
+        assert_eq!(unfitted.memory_bytes, 256 * MIB);
+        assert_eq!(unfitted.result_bytes, 64 * MIB);
     }
 }
