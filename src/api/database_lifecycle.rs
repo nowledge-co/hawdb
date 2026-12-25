@@ -215,6 +215,43 @@ impl Database {
                 path.as_ref().display()
             )));
         }
+        // Enforce explicit open-time storage upgrade policy before creating
+        // directories, acquiring writer leases, replaying WAL, or running any
+        // implicit schema migration / automatic checkpoint (#2008).
+        if !config.read_only && hawdb_storage::file_io::try_exists(path.as_ref())? {
+            let probe = hawdb_storage::probe::probe_storage(path.as_ref())?;
+            if let hawdb_storage::probe::StorageCompatibility::WouldUpgrade { from, to } =
+                probe.compatibility
+            {
+                let layout = match probe.layout {
+                    hawdb_storage::probe::StorageLayout::Missing => "missing",
+                    hawdb_storage::probe::StorageLayout::Legacy => "legacy",
+                    hawdb_storage::probe::StorageLayout::BranchProject => "branch_project",
+                };
+                match &config.storage_upgrade_policy {
+                    hawdb_storage::upgrade::StorageUpgradePolicy::Refuse => {
+                        return Err(HawDBError::StorageUpgrade(
+                            hawdb_core::StorageUpgradeError::StorageUpgradeRequired {
+                                from,
+                                to,
+                                layout: layout.to_string(),
+                            },
+                        ));
+                    }
+                    hawdb_storage::upgrade::StorageUpgradePolicy::BackupThenUpgrade {
+                        backup_dir,
+                    } => {
+                        hawdb_storage::upgrade::create_upgrade_backup(
+                            path.as_ref(),
+                            backup_dir,
+                            from,
+                            to,
+                        )?;
+                    }
+                    hawdb_storage::upgrade::StorageUpgradePolicy::Upgrade => {}
+                }
+            }
+        }
         let local_qos_scheduler = LocalQosScheduler::new(config.local_qos_policy);
         let mut catalog = Catalog::default();
         let files =

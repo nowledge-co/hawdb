@@ -19,6 +19,11 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseConfig {
     pub read_only: bool,
+    /// Explicit policy governing writable opens of older supported storage
+    /// manifest revisions whose first checkpoint upgrades the format one-way
+    /// (#2008). Defaults to [`hawdb_storage::upgrade::StorageUpgradePolicy::Upgrade`]
+    /// for backward compatibility.
+    pub storage_upgrade_policy: hawdb_storage::upgrade::StorageUpgradePolicy,
     /// Strictly read-only recovery opt-in that tolerates planned format-v9
     /// graph checkpoint artifacts (canonical segments, canonical adjacency,
     /// and checkpoint blocks) while still validating the outer manifest,
@@ -316,6 +321,7 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             read_only: false,
+            storage_upgrade_policy: hawdb_storage::upgrade::StorageUpgradePolicy::default(),
             relational_only_v9_recovery: false,
             namespace_durability_anchor: None,
             automatic_checkpoint_max_age: std::time::Duration::from_secs(60),

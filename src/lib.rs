@@ -434,7 +434,7 @@ pub use error::{
     ResourceBudgetScope, Result, RuntimeAdmissionRefusal, SearchProjectionArtifact,
     SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
     SearchProjectionRebuildReason, SearchProjectionRebuildRefusal, StorageFormatError,
-    StoragePermissionReason, StorageWritesFencedReason, TransactionRetryError,
+    StoragePermissionReason, StorageUpgradeError, StorageWritesFencedReason, TransactionRetryError,
     TransactionRetryReason, WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError,
     WalRecoveryOperation, APPEND_WAL_FORMAT, CANONICAL_ADJACENCY_FORMAT, CANONICAL_SEGMENT_FORMAT,
     GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY, LOGICAL_DUMP_FORMAT,
@@ -553,6 +553,10 @@ pub use hawdb_storage::relational::{
     DEFAULT_MAX_RELATIONAL_ROW_CHANGES, DEFAULT_MAX_RELATIONAL_ROW_CHANGE_BYTES,
 };
 pub use hawdb_storage::scan::ScanPredicate;
+pub use hawdb_storage::upgrade::{
+    create_upgrade_backup, restore_upgrade_backup, upgrade_status, verify_upgrade_backup,
+    StorageUpgradePolicy, StorageUpgradeStatus, UpgradeBackupMetadata,
+};
 #[cfg(feature = "vector-search")]
 pub use hawdb_vector_projection::{
     KernelPreference as RaBitQKernelPreference,

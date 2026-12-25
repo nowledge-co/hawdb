@@ -276,6 +276,34 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 .setattr("kind", "unsupported_storage_format");
             attributes.err().unwrap_or(exception)
         }),
+        HawDBError::StorageUpgrade(upgrade_error) => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "storage_upgrade")?;
+                value.setattr("reason", upgrade_error.kind())?;
+                value.setattr("retryable", upgrade_error.is_retryable())?;
+                match upgrade_error {
+                    hawdb::StorageUpgradeError::StorageUpgradeRequired { from, to, layout } => {
+                        value.setattr("from_revision", *from)?;
+                        value.setattr("to_revision", *to)?;
+                        value.setattr("layout", layout)?;
+                    }
+                    hawdb::StorageUpgradeError::InsufficientSpace {
+                        required_bytes,
+                        available_bytes,
+                        ..
+                    } => {
+                        value.setattr("required_bytes", *required_bytes)?;
+                        value.setattr("available_bytes", *available_bytes)?;
+                    }
+                    hawdb::StorageUpgradeError::StorageBusy { .. }
+                    | hawdb::StorageUpgradeError::BackupFailed { .. } => {}
+                }
+                Ok(())
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::FileDescriptors(_) => DescriptorError::new_err(message),
         HawDBError::DiskCapacity(_) => StorageError::new_err(message),
         HawDBError::StorageIntegrity(_) => IntegrityError::new_err(message),

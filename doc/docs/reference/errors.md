@@ -258,6 +258,19 @@ Source: `crates/core/src/error/storage_format.rs`.
 | `UnsupportedVersion { ... }` | — | — |
 | `UnsupportedFeature { ... }` | — | — |
 
+## `StorageUpgradeError`
+
+Typed error returned by explicit storage-upgrade policy checks and pre-upgrade backup/restore operations (#2008).
+
+Source: `crates/core/src/error/storage_upgrade.rs`.
+
+| Variant | Stable code (`as_str`) | Description |
+| --- | --- | --- |
+| `StorageUpgradeRequired { ... }` | — | A writable open encountered an older supported manifest revision under `StorageUpgradePolicy::Refuse`. No file was created, replayed, or modified. |
+| `StorageBusy { path: PathBuf, message: String }` | — | Another handle or process holds an exclusive lease on the database directory while preparing a pre-upgrade backup or restore. |
+| `InsufficientSpace { ... }` | — | The backup or restore destination does not have enough free space for the deduplicated backup payload. |
+| `BackupFailed { path: PathBuf, message: String }` | — | Creating, verifying, or restoring the pre-upgrade backup failed. |
+
 ## `TransactionRetryReason`
 
 A condition that requires retrying the complete transaction with a fresh snapshot.

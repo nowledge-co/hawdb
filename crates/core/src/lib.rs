@@ -66,7 +66,7 @@ pub use error::{
     RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionRefusal, SearchProjectionArtifact,
     SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
     SearchProjectionRebuildReason, SearchProjectionRebuildRefusal, StorageFormatError,
-    StoragePermissionReason, StorageWritesFencedReason, TransactionRetryError,
+    StoragePermissionReason, StorageUpgradeError, StorageWritesFencedReason, TransactionRetryError,
     TransactionRetryReason, VersionedMagic, WalLimitCause, WalLimitError, WalRecordLimit,
     WalRecordLimitError, WalRecoveryOperation, APPEND_TABLE_MANIFEST_FORMAT,
     APPEND_TABLE_SEGMENT_FORMAT, APPEND_WAL_FORMAT, BRANCH_ABANDONMENT_FORMAT,

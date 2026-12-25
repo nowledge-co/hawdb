@@ -27,6 +27,7 @@ pub use transaction::{
     GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
 };
 mod storage_format;
+mod storage_upgrade;
 pub use storage_format::{
     parse_versioned_magic, parse_versioned_magic_with_suffix, StorageFormatError, VersionedMagic,
     APPEND_TABLE_MANIFEST_FORMAT, APPEND_TABLE_SEGMENT_FORMAT, APPEND_WAL_FORMAT,
@@ -43,6 +44,7 @@ pub use storage_format::{
     STABLE_IDENTITY_FORMAT, STORAGE_MANIFEST_FORMAT, VECTOR_QUANTIZATION_FORMAT, WAL_FENCE_FORMAT,
     WAL_FILE_FORMAT,
 };
+pub use storage_upgrade::StorageUpgradeError;
 mod admission;
 mod checkpoint_capture;
 mod out_of_core_delta;
@@ -446,6 +448,8 @@ pub enum HawDBError {
         message: String,
     },
     UnsupportedStorageFormat(StorageFormatError),
+    /// Explicit open-time storage upgrade refusal or pre-upgrade backup error (#2008).
+    StorageUpgrade(StorageUpgradeError),
     /// A directory publication reached the point where its result may be
     /// visible at `destination`, then failed before success was durable (for
     /// example the parent-directory sync). The destination is not a failed
@@ -893,6 +897,7 @@ impl Display for HawDBError {
                 write!(f, "storage integrity error: {message}")
             }
             HawDBError::UnsupportedStorageFormat(error) => Display::fmt(error, f),
+            HawDBError::StorageUpgrade(error) => Display::fmt(error, f),
             HawDBError::PublishOutcomeUnknown { destination, message } => write!(
                 f,
                 "publication of {} has an unknown outcome; keep the destination and reconcile it before retrying: {message}",
@@ -1100,6 +1105,7 @@ impl std::error::Error for HawDBError {
             Self::RuntimeTaskStopped(reason) => Some(reason),
             Self::TransactionRetryRequired(error) => Some(error.as_ref()),
             Self::UnsupportedStorageFormat(error) => Some(error),
+            Self::StorageUpgrade(error) => Some(error),
             Self::BranchReclamationBlocked { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
@@ -2324,6 +2330,7 @@ impl HawDBError {
             Self::StorageIntegrity(..) => "storage_integrity",
             Self::WalRecoveryIo { .. } => "wal_recovery_io",
             Self::UnsupportedStorageFormat(..) => "unsupported_storage_format",
+            Self::StorageUpgrade(..) => "storage_upgrade",
             Self::PublishOutcomeUnknown { .. } => "publish_outcome_unknown",
             Self::ProjectionBusy => "projection_busy",
             Self::SearchProjectionMismatch { .. } => "search_projection_mismatch",
@@ -2435,6 +2442,7 @@ impl HawDBError {
             Self::ResourceBudgetExceeded(refusal) => refusal.retryable,
             Self::OutOfCoreDeltaLimitExceeded { limit, .. } => limit.is_retryable(),
             Self::WalLimitExceeded { limit, .. } => limit.is_retryable(),
+            Self::StorageUpgrade(error) => error.is_retryable(),
             _ => false,
         }
     }
@@ -2483,6 +2491,11 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             format: WAL_FILE_FORMAT,
             found: 2,
             supported: 1,
+        }),
+        HawDBError::StorageUpgrade(StorageUpgradeError::StorageUpgradeRequired {
+            from: 1,
+            to: 2,
+            layout: "legacy".into(),
         }),
         HawDBError::PublishOutcomeUnknown {
             destination: "/sample".into(),
@@ -2712,7 +2725,7 @@ pub fn reason_code_samples() -> Vec<HawDBError> {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 49;
+const VARIANT_COUNT: usize = 50;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -2771,6 +2784,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::StorageWritesFenced { .. } => 46,
         HawDBError::DiskCapacity(..) => 47,
         HawDBError::SearchProjectionIntegrity { .. } => 48,
+        HawDBError::StorageUpgrade(..) => 49,
     }
 }
 
