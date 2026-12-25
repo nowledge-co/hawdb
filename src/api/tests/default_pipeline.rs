@@ -548,3 +548,139 @@ fn default_pipeline_nullable_key_lookup_fallback_does_not_match_null_property() 
 fn default_pipeline_nullable_key_lookup_indexed_does_not_match_null_property() {
     optional_null_key_lookup(true);
 }
+
+#[test]
+fn cypher_union_all_preserves_duplicates_limits_and_snapshot_bounds() {
+    let mut db = Database::new();
+    db.query("CREATE (:Item {id: 1})").unwrap();
+    db.query("CREATE (:Item {id: 2})").unwrap();
+    let mut snapshot = db.begin_read_transaction().unwrap();
+    let query = "MATCH (n:Item) RETURN n.id AS x ORDER BY x LIMIT 1 UNION ALL MATCH (n:Item {id:$id}) RETURN n.id AS x UNION ALL UNWIND [null] AS v RETURN v AS x";
+    for id in [1, 2, 1] {
+        let params = BTreeMap::from([("id".to_owned(), Value::Int(id))]);
+        let output = snapshot
+            .query_with_params_bounded(query, &params, Some(3))
+            .unwrap();
+        assert_eq!(
+            output.rows,
+            [Value::Int(1), Value::Int(id), Value::Null]
+                .map(|v| BTreeMap::from([("x".to_string(), v)]))
+                .to_vec()
+        );
+        assert!(snapshot
+            .query_with_params_bounded(query, &params, Some(2))
+            .is_err());
+    }
+}
+
+#[test]
+fn cypher_union_all_validates_empty_and_mutating_branches() {
+    let mut db = Database::new();
+    db.query("CREATE (:Item {id: 1})").unwrap();
+    for query in [
+        "MATCH (n:Item) RETURN n.id AS x UNION ALL MATCH (n:Item {id:0}) RETURN n.id AS y",
+        "MATCH (n:Item) RETURN n.id AS x UNION ALL CREATE (:Item {id:2})",
+        "MATCH (n:Item) DELETE n UNION ALL MATCH (n:Item) RETURN n.id AS x",
+        "MATCH (n:Item) RETURN n.id AS x UNION ALL",
+    ] {
+        assert!(db.query(query).is_err(), "{query}");
+    }
+    let result = db
+        .query("MATCH (n:Item) RETURN n.id AS x LIMIT 0 UNION ALL MATCH (n:Item) RETURN n.id AS x")
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![BTreeMap::from([("x".to_string(), Value::Int(1))])]
+    );
+}
+
+#[cfg(feature = "acl")]
+#[test]
+fn cypher_union_all_visibility() {
+    use crate::{QueryAccessControlContext, RuntimeCapabilities, RuntimeCapability};
+    let mut db = Database::new_with_config(DatabaseConfig {
+        runtime_capabilities: RuntimeCapabilities::default()
+            .with(RuntimeCapability::AccessControl, true),
+        ..DatabaseConfig::default()
+    });
+    db.query("CREATE (:Item {id:1, space_id:'public'})")
+        .unwrap();
+    db.query("CREATE (:Item {id:2, space_id:'private'})")
+        .unwrap();
+    let branch = "MATCH (n:Item) RETURN n.id AS id";
+    let query = format!("{branch} UNION ALL {branch}");
+    let output = db
+        .query_with_params_access_control(
+            &query,
+            &BTreeMap::new(),
+            QueryAccessControlContext::visibility_scope(7, "space_id", "public"),
+        )
+        .unwrap();
+    assert_eq!(
+        output.rows,
+        vec![BTreeMap::from([("id".to_string(), Value::Int(1))]); 2]
+    );
+}
+
+#[test]
+fn cypher_union_all_empty_schema() {
+    let mut db = Database::new();
+    let branch = "UNWIND [1] AS n RETURN n AS id";
+    let empty = db
+        .query(&format!("{branch} LIMIT 0 UNION ALL {branch} LIMIT 0"))
+        .unwrap();
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.rows.schema().columns(), ["id"]);
+}
+
+#[test]
+fn cypher_union_all_streaming_limits_are_global() {
+    let db = Database::new();
+    let mut snapshot = db.begin_read_transaction().unwrap();
+    let query = "UNWIND [1,2] AS x RETURN x LIMIT 1 UNION ALL UNWIND [3,4] AS y RETURN y AS x";
+    let mut values = Vec::new();
+    let mut consume = |row: crate::Row| {
+        values.push(row["x"].clone());
+        Ok(())
+    };
+    let report = snapshot
+        .query_streaming(
+            query,
+            crate::QueryStreamOptions {
+                max_rows: Some(3),
+                max_payload_bytes: Some(1024),
+            },
+            &mut consume,
+        )
+        .unwrap();
+    assert!(report.fully_streamed);
+    for options in [
+        crate::QueryStreamOptions {
+            max_rows: Some(2),
+            max_payload_bytes: None,
+        },
+        crate::QueryStreamOptions {
+            max_rows: None,
+            max_payload_bytes: Some(report.output_payload_bytes - 1),
+        },
+    ] {
+        assert!(snapshot
+            .query_streaming(query, options, &mut consume)
+            .is_err());
+    }
+    assert_eq!(values, vec![Value::Int(1), Value::Int(3), Value::Int(4)]);
+    let mut calls = 0;
+    let err = snapshot
+        .query_with_params_streaming_incremental(
+            query,
+            &BTreeMap::new(),
+            crate::QueryStreamOptions::default(),
+            |_| {
+                calls += 1;
+                Err(HawDBError::Execution("stop union".into()))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(err, HawDBError::Execution("stop union".into()));
+}

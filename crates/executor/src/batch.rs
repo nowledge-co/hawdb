@@ -593,6 +593,32 @@ fn execute_binding_batches_inner(
 #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -> D::Output {
     match plan {
+        PhysicalPlan::UnionAllExec { left, right } => {
+            dispatch.supported(|context, mut limit, emit| {
+                // A branch-local LIMIT may stop its producer without stopping the
+                // consumer. Only the latter or a shared row cap ends the union.
+                for child in [left, right] {
+                    let mut stopped = false;
+                    let mut emitted = 0usize;
+                    execute_binding_batches_inner(
+                        BatchPlanRef::descendant(child),
+                        context,
+                        limit,
+                        &mut |batch| {
+                            emitted = emitted.saturating_add(batch.len());
+                            let control = emit(batch)?;
+                            stopped = control == BatchControl::Stop;
+                            Ok(control)
+                        },
+                    )?;
+                    if stopped || limit.is_reached(emitted) {
+                        return Ok(BatchControl::Stop);
+                    }
+                    limit.output_rows = limit.output_rows.map(|cap| cap - emitted);
+                }
+                Ok(BatchControl::Continue)
+            })
+        }
         PhysicalPlan::EmptyExec => dispatch.supported(stream_empty_batches),
         PhysicalPlan::LoadCsvExec { source } => {
             dispatch.supported(|context, execution_limit, emit| {

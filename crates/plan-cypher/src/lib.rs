@@ -17,6 +17,8 @@
 #[doc(hidden)]
 pub mod execution_reports;
 mod logical;
+mod output_schema;
+pub use output_schema::logical_output_columns;
 mod physical;
 mod root;
 

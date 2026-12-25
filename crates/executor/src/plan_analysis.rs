@@ -588,6 +588,7 @@ fn collect_native_graph_vars(
             collect_native_graph_vars(input, nodes, rels)
         }
         PhysicalPlan::HashJoinExec { left, right, .. }
+        | PhysicalPlan::UnionAllExec { left, right }
         | PhysicalPlan::NodeCartesianProductExec { left, right } => {
             collect_native_graph_vars(left, nodes, rels)
                 && collect_native_graph_vars(right, nodes, rels)
@@ -1145,7 +1146,8 @@ fn analyze_demand(
                 annotations,
             );
         }
-        PhysicalPlan::NodeCartesianProductExec { left, right } => {
+        PhysicalPlan::UnionAllExec { left, right }
+        | PhysicalPlan::NodeCartesianProductExec { left, right } => {
             analyze_demand(
                 left,
                 demand.clone(),

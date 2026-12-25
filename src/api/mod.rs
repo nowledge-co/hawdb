@@ -1233,6 +1233,7 @@ pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
         }
         cypher::Statement::GraphAlgorithm(_) => "graph_algorithm",
         cypher::Statement::VectorSearch(_) => "vector_search",
+        cypher::Statement::UnionAll(_) => "union_all",
         cypher::Statement::Pipeline(query) => statement_shape::pipeline_statement_kind(query),
         cypher::Statement::MergeNode(_) => "merge_node",
         cypher::Statement::MergeRelationship(_) => "merge_relationship",

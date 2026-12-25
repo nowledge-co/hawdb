@@ -158,6 +158,7 @@ impl PhysicalPlan {
             | PhysicalPlan::UnwindExec { .. }
             | PhysicalPlan::UnwindRowsExec { .. }
             | PhysicalPlan::EmptyExec
+            | PhysicalPlan::UnionAllExec { .. }
             | PhysicalPlan::NodeCartesianProductExec { .. }
             | PhysicalPlan::HashJoinExec { .. }
             | PhysicalPlan::FilterExec { .. }

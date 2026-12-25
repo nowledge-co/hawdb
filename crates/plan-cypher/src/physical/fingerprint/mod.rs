@@ -1132,6 +1132,13 @@ impl PhysicalPlan {
                 right.write_instance_fingerprint(output);
                 output.push(')');
             }
+            PhysicalPlan::UnionAllExec { left, right } => {
+                output.push_str("UnionAllExec(");
+                left.write_instance_fingerprint(output);
+                output.push(',');
+                right.write_instance_fingerprint(output);
+                output.push(')');
+            }
             PhysicalPlan::NodeCartesianProductExec { left, right } => {
                 output.push_str("NodeCartesianProductExec(");
                 left.write_instance_fingerprint(output);

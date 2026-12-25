@@ -104,6 +104,7 @@ impl PhysicalPlan {
             PhysicalPlan::NodeProjectionScanExec { .. } => PhysicalPlanKind::NodeProjectionScanExec,
             PhysicalPlan::SourceSegmentScan { .. } => PhysicalPlanKind::SourceSegmentScan,
             PhysicalPlan::HashJoinExec { .. } => PhysicalPlanKind::HashJoinExec,
+            PhysicalPlan::UnionAllExec { .. } => PhysicalPlanKind::UnionAllExec,
             PhysicalPlan::NodeCartesianProductExec { .. } => {
                 PhysicalPlanKind::NodeCartesianProductExec
             }
@@ -154,7 +155,8 @@ impl PhysicalPlan {
                 .as_deref()
                 .map_or(PlanChildren::None, PlanChildren::Unary),
             PhysicalPlan::MatchSetExec(set) => PlanChildren::Unary(&set.input),
-            PhysicalPlan::NodeCartesianProductExec { left, right }
+            PhysicalPlan::UnionAllExec { left, right }
+            | PhysicalPlan::NodeCartesianProductExec { left, right }
             | PhysicalPlan::HashJoinExec { left, right, .. } => PlanChildren::Binary(left, right),
             PhysicalPlan::NodeColumnLookupExec { input, .. }
             | PhysicalPlan::UnwindRowsExec { input, .. }
@@ -272,7 +274,8 @@ impl PhysicalPlan {
                     }
                 }
                 PhysicalPlan::MatchSetExec(set) => stack.push(&mut set.input),
-                PhysicalPlan::NodeCartesianProductExec { left, right }
+                PhysicalPlan::UnionAllExec { left, right }
+                | PhysicalPlan::NodeCartesianProductExec { left, right }
                 | PhysicalPlan::HashJoinExec { left, right, .. } => {
                     stack.push(right);
                     stack.push(left);

@@ -109,6 +109,7 @@ pub(super) fn execute_bindings_with_limit(
         | PhysicalPlan::OptionalDegreeExec { .. }
         | PhysicalPlan::OptionalRelationshipCountSumExec { .. }
         | PhysicalPlan::ShortestPathExec { .. }
+        | PhysicalPlan::UnionAllExec { .. }
         | PhysicalPlan::NodeCartesianProductExec { .. }
         | PhysicalPlan::HashJoinExec { .. }
         | PhysicalPlan::FilterExec { .. }

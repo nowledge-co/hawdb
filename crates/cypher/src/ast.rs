@@ -23,6 +23,9 @@ use hawdb_core::Value;
 pub use hawdb_ddl::{SchemaObjectState, SchemaPropertyType, SchemaTableKind};
 use std::collections::BTreeMap;
 
+/// Bound compound planning work independently of the query byte limit.
+pub const MAX_UNION_BRANCHES: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     BeginTransaction,
@@ -60,6 +63,7 @@ pub enum Statement {
     MergeRelationship(CreateRelationship),
     /// Ordered MATCH, WITH, RETURN and mutation clauses with their source spans.
     Pipeline(Box<QueryPipeline>),
+    UnionAll(Vec<QueryPipeline>),
     SetSystemVariable(SetSystemVariable),
     Rollback,
 }

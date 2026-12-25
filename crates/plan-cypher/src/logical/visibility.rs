@@ -26,6 +26,10 @@ pub fn apply_node_visibility_predicates(
             predicate: predicate_for(&variable),
             input: Box::new(LogicalPlan::NodeScan { variable, label }),
         },
+        LogicalPlan::UnionAll { left, right } => LogicalPlan::UnionAll {
+            left: Box::new(apply_node_visibility_predicates(*left, predicate_for)),
+            right: Box::new(apply_node_visibility_predicates(*right, predicate_for)),
+        },
         LogicalPlan::NodeCartesianProduct { left, right } => LogicalPlan::NodeCartesianProduct {
             left: Box::new(apply_node_visibility_predicates(*left, predicate_for)),
             right: Box::new(apply_node_visibility_predicates(*right, predicate_for)),
@@ -623,7 +627,8 @@ pub fn validate_node_visibility_predicates(
             }
             children.extend(input.as_deref());
         }
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             children.push(left);
             children.push(right);
         }

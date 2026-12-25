@@ -561,6 +561,9 @@ impl PhysicalPlan {
                 format!("{pad}HashJoinExec left={}.{} right={}.{}", left_key.variable,
                     left_key.property, right_key.variable, right_key.property)
             }
+            PhysicalPlan::UnionAllExec { .. } => {
+                format!("{pad}UnionAllExec")
+            }
             PhysicalPlan::NodeCartesianProductExec { .. } => {
                 format!("{pad}NodeCartesianProductExec")
             }

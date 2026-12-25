@@ -633,6 +633,10 @@ pub enum LogicalPlan {
         variable: String,
         label: String,
     },
+    UnionAll {
+        left: Box<LogicalPlan>,
+        right: Box<LogicalPlan>,
+    },
     NodeCartesianProduct {
         left: Box<LogicalPlan>,
         right: Box<LogicalPlan>,

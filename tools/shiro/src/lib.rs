@@ -293,6 +293,7 @@ pub struct GraphTlpEvidence {
     pub predicate_true: ExecutionObservation,
     pub predicate_false: ExecutionObservation,
     pub predicate_null: ExecutionObservation,
+    pub union_all: ExecutionObservation,
 }
 
 impl GraphTlpEvidence {
@@ -400,6 +401,7 @@ impl GraphTlpFailureReport {
             "predicate_true": self.evidence.predicate_true.json(),
             "predicate_false": self.evidence.predicate_false.json(),
             "predicate_null": self.evidence.predicate_null.json(),
+            "union_all": self.evidence.union_all.json(),
         })
     }
 }
@@ -912,7 +914,8 @@ fn execute_graph_tlp_queries(case: &FuzzCase, queries: &GraphTlpCase) -> GraphTl
                 original: observation.clone(),
                 predicate_true: observation.clone(),
                 predicate_false: observation.clone(),
-                predicate_null: observation,
+                predicate_null: observation.clone(),
+                union_all: observation,
             };
         }
     };
@@ -930,6 +933,7 @@ fn execute_graph_tlp_queries(case: &FuzzCase, queries: &GraphTlpCase) -> GraphTl
         predicate_true: execute(&queries.predicate_true),
         predicate_false: execute(&queries.predicate_false),
         predicate_null: execute(&queries.predicate_null),
+        union_all: execute(&union_all_query(queries)),
     }
 }
 
@@ -996,6 +1000,7 @@ enum FailureSignature {
     },
     GraphTlpSnapshotMismatch,
     GraphTlpPartitionMismatch,
+    GraphUnionAllMismatch,
     GraphTlpAggregateErrored {
         variant: &'static str,
         phase: &'static str,
@@ -1047,6 +1052,7 @@ impl FailureSignature {
                 class,
             } => format!("graph_tlp_{variant}_{phase}_{class}"),
             Self::GraphTlpSnapshotMismatch => "graph_tlp_snapshot_mismatch".to_string(),
+            Self::GraphUnionAllMismatch => "graph_union_all_mismatch".to_string(),
             Self::GraphTlpPartitionMismatch => "graph_tlp_partition_mismatch".to_string(),
             Self::GraphTlpAggregateErrored {
                 variant,
@@ -1140,6 +1146,42 @@ fn classify_graph_predicate_rewrite_failure(
         })
 }
 
+fn check_union_all(evidence: &GraphTlpEvidence) -> Option<DetectedFailure> {
+    let combined = &evidence.union_all;
+    if let ExecutionOutcome::Error { phase, class, .. } = &combined.outcome {
+        return Some(DetectedFailure {
+            signature: FailureSignature::GraphTlpErrored {
+                variant: "union_all",
+                phase,
+                class,
+            },
+            reason: format!("graph UNION ALL failed in {phase}/{class}"),
+        });
+    }
+    if combined.snapshot_epoch != evidence.original.snapshot_epoch {
+        return Some(DetectedFailure {
+            signature: FailureSignature::GraphTlpSnapshotMismatch,
+            reason: "graph UNION ALL snapshot mismatch".into(),
+        });
+    }
+    let ExecutionOutcome::Rows(actual) = &combined.outcome else {
+        unreachable!()
+    };
+    let mut expected = Vec::new();
+    for (_, observation) in evidence.observations() {
+        let ExecutionOutcome::Rows(rows) = &observation.outcome else {
+            unreachable!()
+        };
+        expected.extend_from_slice(rows);
+    }
+    compare_rows(&expected, actual, ResultSemantics::Bag)
+        .err()
+        .map(|reason| DetectedFailure {
+            signature: FailureSignature::GraphUnionAllMismatch,
+            reason: format!("graph UNION ALL mismatch: {reason}"),
+        })
+}
+
 fn classify_graph_tlp_failure(evidence: &GraphTlpEvidence) -> Option<DetectedFailure> {
     let observations = evidence.observations();
     for (variant, observation) in observations {
@@ -1186,6 +1228,7 @@ fn classify_graph_tlp_failure(evidence: &GraphTlpEvidence) -> Option<DetectedFai
             signature: FailureSignature::GraphTlpPartitionMismatch,
             reason: format!("graph TLP partition mismatch: {reason}"),
         })
+        .or_else(|| check_union_all(evidence))
 }
 
 fn classify_graph_tlp_aggregate_failure(evidence: &GraphTlpEvidence) -> Option<DetectedFailure> {
@@ -1241,13 +1284,15 @@ fn classify_graph_tlp_aggregate_failure(evidence: &GraphTlpEvidence) -> Option<D
         });
     };
 
-    (counts[0] != partition_count).then(|| DetectedFailure {
-        signature: FailureSignature::GraphTlpAggregateMismatch,
-        reason: format!(
-            "graph TLP aggregate mismatch: original_count={} partition_count={partition_count}",
-            counts[0]
-        ),
-    })
+    (counts[0] != partition_count)
+        .then(|| DetectedFailure {
+            signature: FailureSignature::GraphTlpAggregateMismatch,
+            reason: format!(
+                "graph TLP aggregate mismatch: original_count={} partition_count={partition_count}",
+                counts[0]
+            ),
+        })
+        .or_else(|| check_union_all(evidence))
 }
 
 fn observation_count(observation: &ExecutionObservation) -> Option<u64> {
@@ -2241,6 +2286,23 @@ fn query_invocation_json(query: &QueryInvocation) -> JsonValue {
     })
 }
 
+// Each generated partition uses the same parameter bindings. Repeat the
+// original to guarantee overlapping branches even for disjoint predicates.
+fn union_all_query(case: &GraphTlpCase) -> QueryInvocation {
+    QueryInvocation {
+        cypher: [
+            &case.predicate_true,
+            &case.predicate_false,
+            &case.predicate_null,
+            &case.original,
+        ]
+        .map(|q| q.cypher.as_str())
+        .join(" UNION ALL "),
+        parameters: case.original.parameters.clone(),
+        result_semantics: ResultSemantics::Bag,
+    }
+}
+
 fn graph_tlp_case_json(case: &GraphTlpCase) -> JsonValue {
     json!({
         "name": case.name,
@@ -2248,6 +2310,7 @@ fn graph_tlp_case_json(case: &GraphTlpCase) -> JsonValue {
         "predicate_true": query_invocation_json(&case.predicate_true),
         "predicate_false": query_invocation_json(&case.predicate_false),
         "predicate_null": query_invocation_json(&case.predicate_null),
+        "union_all": query_invocation_json(&union_all_query(case)),
     })
 }
 
@@ -2675,6 +2738,27 @@ mod tests {
             rewrite_pairs.len(),
             QUERY_SHAPE_COUNT * PREDICATE_REWRITE_SHAPES.len()
         );
+    }
+
+    #[test]
+    fn graph_union_all_detects_lost_multiplicity() {
+        let case = StateAwareCaseGenerator::new(7).case(0);
+        let mut evidence = execute_graph_tlp_queries(&case, &case.graph_tlp_aggregate);
+        assert!(
+            classify_graph_tlp_aggregate_failure(&evidence).is_none(),
+            "{evidence:?}"
+        );
+        let ExecutionOutcome::Rows(rows) = &mut evidence.union_all.outcome else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 4);
+        rows.pop();
+        assert!(matches!(
+            classify_graph_tlp_aggregate_failure(&evidence)
+                .unwrap()
+                .signature,
+            FailureSignature::GraphUnionAllMismatch
+        ));
     }
 
     #[test]

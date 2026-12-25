@@ -147,6 +147,10 @@ fn rewrite_bottom_up(plan: LogicalPlan, events: &mut Vec<RuleEvent>) -> LogicalP
             program,
             input: input.map(|input| Box::new(rewrite_bottom_up(*input, events))),
         },
+        LogicalPlan::UnionAll { left, right } => LogicalPlan::UnionAll {
+            left: Box::new(rewrite_bottom_up(*left, events)),
+            right: Box::new(rewrite_bottom_up(*right, events)),
+        },
         LogicalPlan::NodeCartesianProduct { left, right } => LogicalPlan::NodeCartesianProduct {
             left: Box::new(rewrite_bottom_up(*left, events)),
             right: Box::new(rewrite_bottom_up(*right, events)),
@@ -1152,7 +1156,8 @@ fn logical_node_count(plan: &LogicalPlan) -> usize {
         LogicalPlan::GraphMatch { input, .. } => {
             1 + input.as_deref().map(logical_node_count).unwrap_or(0)
         }
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             1 + logical_node_count(left) + logical_node_count(right)
         }
         LogicalPlan::NodeColumnLookup { input, .. }

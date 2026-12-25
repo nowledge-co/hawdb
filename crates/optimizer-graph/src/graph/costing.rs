@@ -579,6 +579,12 @@ fn estimate_local_operator_cost(
                 .saturating_add(rows);
             PlanCostBreakdown::combine_with_cpu(left, right, rows, work, 0)
         }
+        PhysicalPlan::UnionAllExec { .. } => {
+            let left = inputs[0].expect("left input cost");
+            let right = inputs[1].expect("right input cost");
+            let rows = left.estimated_rows.saturating_add(right.estimated_rows);
+            PlanCostBreakdown::combine_with_cpu(left, right, rows, rows, 0)
+        }
         PhysicalPlan::NodeCartesianProductExec { .. } => {
             let left_cost = inputs[0].expect("left input cost");
             let right_cost = inputs[1].expect("right input cost");

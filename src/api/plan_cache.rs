@@ -703,7 +703,8 @@ fn tracks_property_proofs(logical: &LogicalPlan) -> bool {
         LogicalPlan::Limit { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Filter { input, .. } => tracks_property_proofs(input),
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             tracks_property_proofs(left) || tracks_property_proofs(right)
         }
         _ => false,

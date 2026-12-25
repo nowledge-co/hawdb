@@ -645,7 +645,7 @@ impl RetainedHeapBytes for PhysicalPlan {
                 variable.retained_heap_bytes(),
                 predicate.retained_heap_bytes(),
             ]),
-            Self::NodeCartesianProductExec { left, right } => {
+            Self::UnionAllExec { left, right } | Self::NodeCartesianProductExec { left, right } => {
                 checked_retained_heap_sum([left.retained_heap_bytes(), right.retained_heap_bytes()])
             }
             Self::HashJoinExec {
