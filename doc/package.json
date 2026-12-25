@@ -32,7 +32,7 @@
     "@docusaurus/tsconfig": "^3.10.2",
     "@docusaurus/types": "^3.10.2",
     "@types/react": "^19.3.4",
-    "typescript": "~5.8.3",
+    "typescript": "~7.1.2",
     "wrangler": "^4.176.0"
   },
   "engines": {
