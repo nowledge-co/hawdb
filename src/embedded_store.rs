@@ -234,9 +234,10 @@ pub use registered_search::{
     RegisteredSearchProjectionConsumer,
 };
 pub use search_projection_rebuild::{
-    GraphOnlySearchProjectionRebuild, SearchProjectionRebuildOptions, SearchProjectionRebuildPhase,
-    SearchProjectionRebuildProgress, SearchProjectionRebuildReport, SearchProjectionRebuildSource,
-    SearchProjectionRebuildVerification,
+    GraphOnlySearchProjectionRebuild, ResumableSearchProjectionRebuildReport,
+    SearchProjectionRebuildCheckpointInfo, SearchProjectionRebuildOptions,
+    SearchProjectionRebuildPhase, SearchProjectionRebuildProgress, SearchProjectionRebuildReport,
+    SearchProjectionRebuildSource, SearchProjectionRebuildVerification,
 };
 
 #[cfg(test)]

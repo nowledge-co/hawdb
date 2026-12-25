@@ -56,7 +56,7 @@ impl Default for SearchUnorderedMutationLimits {
         }
     }
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchUnorderedMutationReport {
     pub input_operations: usize,
     pub output_operations: usize,
