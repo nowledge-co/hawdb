@@ -657,22 +657,20 @@ pub(super) fn stream_source_segment_scan_batches(
     })
 }
 
+pub(super) struct NodeColumnLookupAccounts<'a> {
+    pub(super) memory_account: &'a crate::QueryMemoryAccount,
+    pub(super) batch_memory_account: &'a crate::QueryMemoryAccount,
+}
+
 pub(super) fn execute_node_column_lookup(
     spec: NodeColumnLookupSpec<'_>,
     required_properties: Option<&std::collections::BTreeSet<String>>,
     input: Vec<Binding>,
     context: BatchReadContext<'_>,
+    accounts: NodeColumnLookupAccounts<'_>,
     execution_limit: ExecutionLimit,
 ) -> Result<crate::scan::OwnedLookupBindings> {
     let memory_budget = context.memory.blocking_operator_bytes;
-    let memory_account = context
-        .kernel_context()
-        .source_account("NodeColumnLookupExec");
-    let batch_memory_account = context.memory_ledger.account(
-        QueryMemoryClass::PipelineBatch,
-        "NodeColumnLookupExec output",
-        context.memory.batch_payload_bytes,
-    );
     crate::scan::execute_node_column_lookup_owned_projected(
         spec,
         required_properties,
@@ -682,9 +680,9 @@ pub(super) fn execute_node_column_lookup(
             store: context.store,
             execution_limit,
             memory_budget,
-            memory_account: &memory_account,
+            memory_account: accounts.memory_account,
             batch_memory_budget: context.memory.batch_payload_bytes,
-            batch_memory_account: &batch_memory_account,
+            batch_memory_account: accounts.batch_memory_account,
             batch_rows: 1,
             task_context: context.task_context,
         },

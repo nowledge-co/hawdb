@@ -111,6 +111,14 @@ fn stream_node_column_lookup_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let required_properties = crate::plan_analysis::active_node_property_projection(plan);
+    let lookup_memory_account = context
+        .kernel_context()
+        .source_account("NodeColumnLookupExec");
+    let lookup_batch_account = context.memory_ledger.account(
+        QueryMemoryClass::PipelineBatch,
+        "NodeColumnLookupExec output",
+        context.memory.batch_payload_bytes,
+    );
     let output_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
         "NodeColumnLookupExec output",
@@ -140,6 +148,10 @@ fn stream_node_column_lookup_batches(
                 required_properties.as_ref(),
                 batch,
                 context,
+                self::scan::NodeColumnLookupAccounts {
+                    memory_account: &lookup_memory_account,
+                    batch_memory_account: &lookup_batch_account,
+                },
                 ExecutionLimit {
                     output_rows: execution_limit.output_rows.map(|_| remaining),
                 },
