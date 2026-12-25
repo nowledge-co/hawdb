@@ -138,7 +138,7 @@ pub(in crate::relational::row_page::publication) fn root_set_digest_with_work_co
     tables: &[RelationalRowPageTableRoot],
     work: &CheckpointWorkContext,
 ) -> Result<Sha256Digest, RelationalRowPagePublicationError> {
-    root_set_digest_for_layout(tables, work, super::IndexSchemaLayout::Combined)
+    root_set_digest_for_layout(tables, work, super::layout_for_tables(tables))
 }
 
 pub(super) fn root_set_digest_for_layout(
