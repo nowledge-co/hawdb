@@ -163,9 +163,13 @@ alongside separately prepaid record/staging child accounts. Serial/output merges
 own their workspace until all streams are destroyed. Fixed execution keeps its
 existing allocation and descriptor paths; iterator-based discovery adds no
 intermediate run-reference vector. Initial spill writers retain their admission
-on the underlying file through flush/drop. Fixed spill writers use key
-interning. Elastic spill writers encode keys inline while the dictionary's
-builder and frozen representation lack separate memory admission. A lazily cached shared I/O account avoids growing the account registry
+on the underlying file through flush/drop. Both fixed and elastic spill writers
+use key interning; elastic dictionary builders opportunistically pre-admit
+their growth on the spill metadata account (falling back cleanly to inline key
+encoding without failing writes or triggering cache eviction when budget is
+tight) and shrink their retained lease to the frozen `Arc<SpillKeyDict>`
+representation whose custody stays charged until the last run, reader, or
+`SpillBindingRecord` drops. A lazily cached shared I/O account avoids growing the account registry
 on each run/retry. Join readers/writers protect buffer and decoded/staging
 headroom with phase guards, and Cartesian replay uses the generic admitted reader
 workspace. Complete allocator coverage and wider contention/fault matrices remain
@@ -222,9 +226,15 @@ growth admits replacement storage while the old capacity remains charged.
 Preflight runs outside cache locks and stale observations refuse before allocation.
 Unused capacity remains charged until deallocated; reclamation retires empty
 shards outside locks using bounded stack arrays.
-Ordinary insertion eviction pre-admits its temporary retirement vector outside
-locks and refuses stale insufficient capacity before removing entries.
-Public resident-byte snapshots
+Ordinary insertion eviction uses an uninitialized 64-entry stack retirement
+buffer on its initial attempt (avoiding heap allocation, control admission, and
+extra admission locks even on large caches during steady-state evictions),
+retiring a full inline batch outside locks and pre-admitting overflow
+retirement vector slots only when one eviction exceeds 64 entries, and never
+allocates retirement storage under cache locks.
+Cache-miss inserts probe the target shard under a read lock before taking
+admission locks for duplicate-key reuse, and non-evicting inserts reuse the
+held shard write lock directly. Public resident-byte snapshots
 continue to describe payload extent rather than silently changing their meaning.
 Full read-buffer transfer accounting, wider refault/race qualification and cache
 performance measurements remain required. Benefit-aware scheduling has an opt-in

@@ -122,24 +122,56 @@ fn index_allowance(capacity: usize) -> usize {
 }
 
 impl Side {
+    fn new_external_min(
+        tracker: &mut OperatorMemoryTracker,
+        spill: &std::sync::Arc<crate::kernel::SpillBudgetTracker>,
+    ) -> Result<Self> {
+        let entries = StateArray::external(spill.clone(), tracker)?;
+        let links = StateArray::external(spill.clone(), tracker)?;
+        let external_index = Some(Box::new(external_index::Index::new_min(
+            spill.clone(),
+            tracker,
+        )?));
+        Ok(Self {
+            entries,
+            links,
+            external_index,
+            ..Self::default()
+        })
+    }
+
+    fn try_grow_external_index(&mut self, tracker: &mut OperatorMemoryTracker) {
+        if let Some(index) = self.external_index.as_mut() {
+            index.try_grow_to_budget(tracker);
+        }
+    }
+
+    fn init_root(
+        mut self,
+        node: NodeId,
+        tracker: &mut OperatorMemoryTracker,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        if let Some(index) = self.external_index.as_mut() {
+            index.materialize(tracker)?;
+        }
+        self.insert(node, 0, tracker, checkpoint)?;
+        self.level = 0..1;
+        Ok(self)
+    }
+
     fn root(
         node: NodeId,
         tracker: &mut OperatorMemoryTracker,
         spill: Option<&std::sync::Arc<crate::kernel::SpillBudgetTracker>>,
         checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Self> {
-        let mut side = Self::default();
-        if let Some(spill) = spill {
-            side.entries = StateArray::external(spill.clone(), tracker)?;
-            side.links = StateArray::external(spill.clone(), tracker)?;
-            side.external_index = Some(Box::new(external_index::Index::new(
-                spill.clone(),
-                tracker,
-            )?));
-        }
-        side.insert(node, 0, tracker, checkpoint)?;
-        side.level = 0..1;
-        Ok(side)
+        let mut side = match spill {
+            Some(spill) => Self::new_external_min(tracker, spill)?,
+            None => Self::default(),
+        };
+        side.try_grow_external_index(tracker);
+        side.init_root(node, tracker, checkpoint)
     }
 
     fn insert(
@@ -228,7 +260,7 @@ impl Side {
             .saturating_add(
                 self.external_index
                     .as_ref()
-                    .map_or(0, |_| external_index::Index::memory_bytes()),
+                    .map_or(0, |index| index.memory_bytes()),
             )
             .saturating_add(self.entries.memory_bytes())
             .saturating_add(self.links.memory_bytes())
@@ -331,7 +363,7 @@ impl ShortestPathBfs {
     /// Protect both discovery sides before allocating either one. Later spill
     /// files and enumeration scratch still require their own admission.
     pub(crate) fn external_startup_bytes() -> usize {
-        2 * (external_index::Index::memory_bytes()
+        2 * (external_index::Index::min_memory_bytes()
             + StateArray::<Entry>::external_memory_bytes()
             + StateArray::<Link>::external_memory_bytes())
     }
@@ -354,9 +386,26 @@ impl ShortestPathBfs {
                 ShortestPathBfsOutcome::NotFound
             });
         }
+        let (forward, backward) = if let Some(spill) = spill.as_ref() {
+            // Admit both sides' protected minimum startup state before either
+            // side opportunistically widens its resident SoA index buffer.
+            let mut forward = Side::new_external_min(tracker, spill)?;
+            let mut backward = Side::new_external_min(tracker, spill)?;
+            forward.try_grow_external_index(tracker);
+            backward.try_grow_external_index(tracker);
+            (
+                forward.init_root(spec.source, tracker, checkpoint)?,
+                backward.init_root(spec.target, tracker, checkpoint)?,
+            )
+        } else {
+            (
+                Side::root(spec.source, tracker, None, checkpoint)?,
+                Side::root(spec.target, tracker, None, checkpoint)?,
+            )
+        };
         let mut search = Self {
-            forward: Side::root(spec.source, tracker, spill.as_ref(), checkpoint)?,
-            backward: Side::root(spec.target, tracker, spill.as_ref(), checkpoint)?,
+            forward,
+            backward,
             meetings: Vec::new(),
             all: spec.all,
         };

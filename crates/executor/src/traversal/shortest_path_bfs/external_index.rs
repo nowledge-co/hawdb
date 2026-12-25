@@ -11,14 +11,38 @@ use hawdb_storage_contracts::spill_io::SpillRandomRead;
 use std::io::SeekFrom;
 use std::sync::Arc;
 
-const BUFFER_ENTRIES: usize = 256;
+const MIN_BUFFER_ENTRIES: usize = 256;
+const MAX_BUFFER_ENTRIES: usize = 2048;
+const HASH_SLOTS_PER_ENTRY: usize = 2;
+const EMPTY_SLOT: u16 = u16::MAX;
+const ENTRY_BYTES: usize =
+    size_of::<NodeId>() + size_of::<u32>() + HASH_SLOTS_PER_ENTRY * size_of::<u16>();
 const LEVELS: usize = 32;
 const RECORD_BYTES: u64 = 12;
 
 pub(super) struct Index {
-    buffer: Vec<(NodeId, u32)>,
+    // Compact Structure-of-Arrays layout paired with an open-addressed `u16`
+    // slot table (<= 50% load factor, 16 B/entry total) for O(1) resident
+    // probes even at `MAX_BUFFER_ENTRIES = 2048`.
+    keys: Vec<NodeId>,
+    values: Vec<u32>,
+    hash_slots: Vec<u16>,
+    capacity: usize,
+    // Set once `flush` sorts `keys`/`values` in place so lookups after a
+    // failed or cancelled flush remain exact via binary search without
+    // rebuilding `hash_slots`.
+    sorted: bool,
     runs: [Option<SortedRun>; LEVELS],
     spill: Arc<SpillBudgetTracker>,
+}
+
+#[inline]
+fn hash_slot(node: NodeId, mask: usize) -> usize {
+    let mut x = node.0;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) & mask
 }
 
 struct SortedRun {
@@ -29,26 +53,142 @@ struct SortedRun {
 }
 
 impl Index {
-    pub(super) fn new(
+    pub(super) fn new_min(
         spill: Arc<SpillBudgetTracker>,
         tracker: &mut OperatorMemoryTracker,
     ) -> Result<Self> {
-        charge(tracker, Self::memory_bytes())?;
-        let mut buffer = Vec::new();
-        buffer.try_reserve_exact(BUFFER_ENTRIES).map_err(|error| {
-            HawDBError::or_stop(&error, || {
-                HawDBError::Execution(format!("cannot allocate external visited buffer: {error}"))
-            })
-        })?;
+        charge(tracker, Self::min_memory_bytes())?;
         Ok(Self {
-            buffer,
+            keys: Vec::new(),
+            values: Vec::new(),
+            hash_slots: Vec::new(),
+            capacity: MIN_BUFFER_ENTRIES,
+            sorted: false,
             runs: std::array::from_fn(|_| None),
             spill,
         })
     }
 
-    pub(super) fn memory_bytes() -> usize {
-        size_of::<Self>() + BUFFER_ENTRIES * size_of::<(NodeId, u32)>()
+    pub(super) fn try_grow_to_budget(&mut self, tracker: &mut OperatorMemoryTracker) {
+        debug_assert!(self.keys.is_empty() && self.values.is_empty() && self.hash_slots.is_empty());
+        let mut capacity = Self::target_capacity(tracker.budget_bytes);
+        while capacity > self.capacity {
+            let delta =
+                Self::memory_bytes_for_capacity(capacity).saturating_sub(self.memory_bytes());
+            if tracker.try_charge_opportunistic(delta) {
+                self.capacity = capacity;
+                return;
+            }
+            capacity /= 2;
+        }
+    }
+
+    /// Materializes the resident SoA buffers once at their final admitted
+    /// capacity, falling back cleanly to `MIN_BUFFER_ENTRIES` if an
+    /// opportunistic wider allocation hits OS OOM.
+    pub(super) fn materialize(&mut self, tracker: &mut OperatorMemoryTracker) -> Result<()> {
+        if !self.hash_slots.is_empty() {
+            return Ok(());
+        }
+        match Self::allocate_buffers(self.capacity) {
+            Ok((keys, values, hash_slots)) => {
+                self.keys = keys;
+                self.values = values;
+                self.hash_slots = hash_slots;
+                Ok(())
+            }
+            Err(error) => {
+                if self.capacity == MIN_BUFFER_ENTRIES {
+                    return Err(error);
+                }
+                let extra = self.memory_bytes().saturating_sub(Self::min_memory_bytes());
+                tracker.release(extra);
+                self.capacity = MIN_BUFFER_ENTRIES;
+                let (keys, values, hash_slots) = Self::allocate_buffers(MIN_BUFFER_ENTRIES)?;
+                self.keys = keys;
+                self.values = values;
+                self.hash_slots = hash_slots;
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(
+        spill: Arc<SpillBudgetTracker>,
+        tracker: &mut OperatorMemoryTracker,
+    ) -> Result<Self> {
+        let mut index = Self::new_min(spill, tracker)?;
+        index.try_grow_to_budget(tracker);
+        index.materialize(tracker)?;
+        Ok(index)
+    }
+
+    #[cfg(test)]
+    fn with_capacity(
+        spill: Arc<SpillBudgetTracker>,
+        tracker: &mut OperatorMemoryTracker,
+        capacity: usize,
+    ) -> Result<Self> {
+        assert!(capacity.is_power_of_two() && capacity <= MAX_BUFFER_ENTRIES);
+        charge(tracker, Self::memory_bytes_for_capacity(capacity))?;
+        let (keys, values, hash_slots) = Self::allocate_buffers(capacity)?;
+        Ok(Self {
+            keys,
+            values,
+            hash_slots,
+            capacity,
+            sorted: false,
+            runs: std::array::from_fn(|_| None),
+            spill,
+        })
+    }
+
+    fn allocate_buffers(capacity: usize) -> Result<(Vec<NodeId>, Vec<u32>, Vec<u16>)> {
+        debug_assert!(capacity.is_power_of_two() && capacity <= MAX_BUFFER_ENTRIES);
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(capacity).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Execution(format!("cannot allocate external visited keys: {error}"))
+            })
+        })?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(capacity).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Execution(format!("cannot allocate external visited values: {error}"))
+            })
+        })?;
+        let slot_count = capacity * HASH_SLOTS_PER_ENTRY;
+        let mut hash_slots = Vec::new();
+        hash_slots.try_reserve_exact(slot_count).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Execution(format!(
+                    "cannot allocate external visited hash slots: {error}"
+                ))
+            })
+        })?;
+        hash_slots.resize(slot_count, EMPTY_SLOT);
+        Ok((keys, values, hash_slots))
+    }
+
+    fn target_capacity(budget_bytes: usize) -> usize {
+        // Reserve at most 1/8 of the operator budget per side (1/4 across both
+        // bidirectional sides), leaving headroom for entries, links, and chains.
+        let raw = (budget_bytes / 8) / ENTRY_BYTES;
+        let clamped = raw.clamp(MIN_BUFFER_ENTRIES, MAX_BUFFER_ENTRIES);
+        (1usize << clamped.ilog2()).max(MIN_BUFFER_ENTRIES)
+    }
+
+    fn memory_bytes_for_capacity(capacity: usize) -> usize {
+        size_of::<Self>() + capacity * ENTRY_BYTES
+    }
+
+    pub(super) fn min_memory_bytes() -> usize {
+        Self::memory_bytes_for_capacity(MIN_BUFFER_ENTRIES)
+    }
+
+    pub(super) fn memory_bytes(&self) -> usize {
+        Self::memory_bytes_for_capacity(self.capacity)
     }
 
     pub(super) fn get(
@@ -57,8 +197,24 @@ impl Index {
         checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<u32>> {
         checkpoint()?;
-        if let Some(&(_, value)) = self.buffer.iter().find(|&&(key, _)| key == node) {
-            return Ok(Some(value));
+        if self.sorted {
+            if let Ok(pos) = self.keys.binary_search(&node) {
+                return Ok(Some(self.values[pos]));
+            }
+        } else if !self.keys.is_empty() {
+            let mask = self.hash_slots.len() - 1;
+            let mut slot = hash_slot(node, mask);
+            loop {
+                let idx = self.hash_slots[slot];
+                if idx == EMPTY_SLOT {
+                    break;
+                }
+                let pos = usize::from(idx);
+                if self.keys[pos] == node {
+                    return Ok(Some(self.values[pos]));
+                }
+                slot = (slot + 1) & mask;
+            }
         }
         for run in self.runs.iter().flatten() {
             if let Some(value) = run.get(node, checkpoint)? {
@@ -76,10 +232,19 @@ impl Index {
     ) -> Result<()> {
         // The caller has already performed exact membership lookup. A full
         // buffer is flushed before inserting, retaining its bounded capacity.
-        if self.buffer.len() == BUFFER_ENTRIES {
+        if self.keys.len() == self.capacity {
             self.flush(checkpoint)?;
         }
-        self.buffer.push((node, value));
+        debug_assert!(!self.sorted);
+        let pos = self.keys.len();
+        let mask = self.hash_slots.len() - 1;
+        let mut slot = hash_slot(node, mask);
+        while self.hash_slots[slot] != EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        self.hash_slots[slot] = pos as u16;
+        self.keys.push(node);
+        self.values.push(value);
         Ok(())
     }
 
@@ -88,7 +253,10 @@ impl Index {
         let level = self.runs.iter().position(Option::is_none).ok_or_else(|| {
             HawDBError::Execution("external visited index exceeds its level limit".into())
         })?;
-        self.buffer.sort_unstable_by_key(|&(node, _)| node);
+        if !self.sorted {
+            sort_soa_by_key(&mut self.keys, &mut self.values);
+            self.sorted = true;
+        }
         // When level >= 1, merge level 0 directly with the sorted resident
         // buffer into one run instead of spilling the buffer to a throwaway file.
         let (mut candidate, start_level) = if level > 0 {
@@ -96,13 +264,13 @@ impl Index {
                 .as_ref()
                 .expect("occupied prefix has level 0 run");
             (
-                merge_run_and_slice(first_run, &self.buffer, &self.spill, checkpoint)?,
+                merge_run_and_slice(first_run, &self.keys, &self.values, &self.spill, checkpoint)?,
                 1,
             )
         } else {
             let (run, mut writer) = self.spill.create_run("graph-visited")?;
             let mut out = BufferedRecordWriter::new(&mut writer, &self.spill);
-            for &(node, value) in &self.buffer {
+            for (&node, &value) in self.keys.iter().zip(self.values.iter()) {
                 out.push(node, value, checkpoint)?;
             }
             out.flush()?;
@@ -111,9 +279,9 @@ impl Index {
             (
                 SortedRun {
                     run,
-                    count: self.buffer.len() as u64,
-                    first: self.buffer[0].0,
-                    last: self.buffer[self.buffer.len() - 1].0,
+                    count: self.keys.len() as u64,
+                    first: self.keys[0],
+                    last: self.keys[self.keys.len() - 1],
                 },
                 0,
             )
@@ -125,9 +293,139 @@ impl Index {
         }
         self.runs[level] = Some(candidate);
         self.runs[..level].fill_with(|| None);
-        self.buffer.clear();
+        self.keys.clear();
+        self.values.clear();
+        self.hash_slots.fill(EMPTY_SLOT);
+        self.sorted = false;
         Ok(())
     }
+}
+
+/// Zero-allocation in-place introsort (median-of-three quicksort + insertion
+/// sort for small partitions + heapsort depth guard) over parallel
+/// `(keys, values)` slices.
+fn sort_soa_by_key(keys: &mut [NodeId], values: &mut [u32]) {
+    debug_assert_eq!(keys.len(), values.len());
+    let len = keys.len();
+    if len < 2 {
+        return;
+    }
+    let max_depth = (usize::BITS - len.leading_zeros()) * 2;
+    introsort_soa(keys, values, max_depth);
+}
+
+fn insertion_sort_soa(keys: &mut [NodeId], values: &mut [u32]) {
+    for i in 1..keys.len() {
+        let key = keys[i];
+        let val = values[i];
+        let mut j = i;
+        while j > 0 && keys[j - 1] > key {
+            keys[j] = keys[j - 1];
+            values[j] = values[j - 1];
+            j -= 1;
+        }
+        keys[j] = key;
+        values[j] = val;
+    }
+}
+
+fn heapsort_soa(keys: &mut [NodeId], values: &mut [u32]) {
+    let len = keys.len();
+    fn sift_down(keys: &mut [NodeId], values: &mut [u32], mut root: usize, end: usize) {
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            let right = left + 1;
+            let largest = if right < end && keys[right] > keys[left] {
+                right
+            } else {
+                left
+            };
+            if keys[root] >= keys[largest] {
+                break;
+            }
+            keys.swap(root, largest);
+            values.swap(root, largest);
+            root = largest;
+        }
+    }
+    for start in (0..len / 2).rev() {
+        sift_down(keys, values, start, len);
+    }
+    for end in (1..len).rev() {
+        keys.swap(0, end);
+        values.swap(0, end);
+        sift_down(keys, values, 0, end);
+    }
+}
+
+fn introsort_soa(mut keys: &mut [NodeId], mut values: &mut [u32], mut depth_limit: u32) {
+    const INSERTION_THRESHOLD: usize = 24;
+    while keys.len() > INSERTION_THRESHOLD {
+        if depth_limit == 0 {
+            heapsort_soa(keys, values);
+            return;
+        }
+        depth_limit -= 1;
+        let last = keys.len() - 1;
+        let mid = last / 2;
+        if keys[mid] < keys[0] {
+            keys.swap(0, mid);
+            values.swap(0, mid);
+        }
+        if keys[last] < keys[0] {
+            keys.swap(0, last);
+            values.swap(0, last);
+        }
+        if keys[last] < keys[mid] {
+            keys.swap(mid, last);
+            values.swap(mid, last);
+        }
+        let pivot = keys[mid];
+        keys.swap(mid, last - 1);
+        values.swap(mid, last - 1);
+        let mut i = 0usize;
+        let mut j = last - 1;
+        loop {
+            loop {
+                i += 1;
+                if keys[i] >= pivot {
+                    break;
+                }
+            }
+            loop {
+                j -= 1;
+                if keys[j] <= pivot {
+                    break;
+                }
+            }
+            if i >= j {
+                break;
+            }
+            keys.swap(i, j);
+            values.swap(i, j);
+        }
+        keys.swap(i, last - 1);
+        values.swap(i, last - 1);
+
+        let (left_keys, right_with_pivot_keys) = keys.split_at_mut(i);
+        let (left_values, right_with_pivot_values) = values.split_at_mut(i);
+        let right_keys = &mut right_with_pivot_keys[1..];
+        let right_values = &mut right_with_pivot_values[1..];
+        // Always recurse on the smaller partition to guarantee O(log n) stack.
+        if left_keys.len() < right_keys.len() {
+            introsort_soa(left_keys, left_values, depth_limit);
+            keys = right_keys;
+            values = right_values;
+        } else {
+            introsort_soa(right_keys, right_values, depth_limit);
+            keys = left_keys;
+            values = left_values;
+        }
+    }
+    insertion_sort_soa(keys, values);
 }
 
 impl SortedRun {
@@ -277,18 +575,22 @@ fn read(reader: &mut dyn SpillRandomRead) -> Result<(NodeId, u32)> {
 
 fn merge_run_and_slice(
     left: &SortedRun,
-    right: &[(NodeId, u32)],
+    right_keys: &[NodeId],
+    right_values: &[u32],
     spill: &SpillBudgetTracker,
     checkpoint: &mut dyn FnMut() -> Result<()>,
 ) -> Result<SortedRun> {
+    debug_assert_eq!(right_keys.len(), right_values.len());
     let mut left_raw = left.run.random_reader()?;
     let mut left_reader = BufferedRecordReader::new(&mut *left_raw, left.count);
     let (run, mut writer) = spill.create_run("graph-visited-merge")?;
     let mut out = BufferedRecordWriter::new(&mut writer, spill);
     let mut a = left_reader.next()?;
     let mut right_idx = 0usize;
-    while a.is_some() || right_idx < right.len() {
-        match (a, right.get(right_idx).copied()) {
+    while a.is_some() || right_idx < right_keys.len() {
+        let b = (right_idx < right_keys.len())
+            .then(|| (right_keys[right_idx], right_values[right_idx]));
+        match (a, b) {
             (Some(av), Some(bv)) => {
                 if av.0 == bv.0 {
                     return Err(HawDBError::Execution(
@@ -319,9 +621,9 @@ fn merge_run_and_slice(
     checkpoint()?;
     Ok(SortedRun {
         run,
-        count: left.count + right.len() as u64,
-        first: left.first.min(right[0].0),
-        last: left.last.max(right[right.len() - 1].0),
+        count: left.count + right_keys.len() as u64,
+        first: left.first.min(right_keys[0]),
+        last: left.last.max(right_keys[right_keys.len() - 1]),
     })
 }
 
@@ -467,7 +769,9 @@ pub(super) mod tests {
     fn exact_membership_survives_multiple_merge_levels() {
         let fixture = Fixture::new(1 << 24);
         let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
-        let mut index = Index::new(fixture.spill.clone(), &mut tracker).unwrap();
+        let mut index =
+            Index::with_capacity(fixture.spill.clone(), &mut tracker, MIN_BUFFER_ENTRIES).unwrap();
+        let mem = index.memory_bytes();
         let mut expected = std::collections::BTreeMap::new();
         for value in 0..2049 {
             let node = NodeId((value as u64 * 1193) % 4099);
@@ -497,8 +801,47 @@ pub(super) mod tests {
         assert_eq!(probes, 3);
         assert!(error.to_string().contains("cancelled visited lookup"));
         drop(index);
-        tracker.release(Index::memory_bytes());
+        tracker.release(mem);
         fixture.assert_empty();
+    }
+
+    #[test]
+    fn budget_scaled_soa_buffer_reduces_flushes_and_degrades_under_tight_budget() {
+        let tight_fixture = Fixture::new(1 << 24);
+        let mut tight_tracker = OperatorMemoryTracker::new(NonZeroUsize::new(32 * 1024).unwrap());
+        let mut tight_index = Index::new(tight_fixture.spill.clone(), &mut tight_tracker).unwrap();
+        assert_eq!(tight_index.capacity, MIN_BUFFER_ENTRIES);
+
+        let large_fixture = Fixture::new(1 << 24);
+        let mut large_tracker = OperatorMemoryTracker::new(NonZeroUsize::new(128 * 1024).unwrap());
+        let mut large_index = Index::new(large_fixture.spill.clone(), &mut large_tracker).unwrap();
+        assert_eq!(large_index.capacity, 1024);
+
+        for value in 0..4096u32 {
+            let node = NodeId((value as u64 * 2654435761) % 65537);
+            tight_index.insert(node, value, &mut || Ok(())).unwrap();
+            large_index.insert(node, value, &mut || Ok(())).unwrap();
+        }
+        for value in 0..4096u32 {
+            let node = NodeId((value as u64 * 2654435761) % 65537);
+            assert_eq!(tight_index.get(node, &mut || Ok(())).unwrap(), Some(value));
+            assert_eq!(large_index.get(node, &mut || Ok(())).unwrap(), Some(value));
+        }
+        assert!(
+            large_fixture.spill.run_count() * 3 < tight_fixture.spill.run_count(),
+            "scaled SoA buffer should cut spill runs by >3x: large={} tight={}",
+            large_fixture.spill.run_count(),
+            tight_fixture.spill.run_count()
+        );
+        let tight_mem = tight_index.memory_bytes();
+        let large_mem = large_index.memory_bytes();
+        drop((tight_index, large_index));
+        tight_tracker.release(tight_mem);
+        large_tracker.release(large_mem);
+        assert_eq!(tight_tracker.used_bytes, 0);
+        assert_eq!(large_tracker.used_bytes, 0);
+        tight_fixture.assert_empty();
+        large_fixture.assert_empty();
     }
 
     #[test]
@@ -521,8 +864,10 @@ pub(super) mod tests {
                 &ledger,
             ));
             let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
-            let mut index = Index::new(spill.clone(), &mut tracker).unwrap();
-            for value in 0..BUFFER_ENTRIES {
+            let mut index =
+                Index::with_capacity(spill.clone(), &mut tracker, MIN_BUFFER_ENTRIES).unwrap();
+            let mem = index.memory_bytes();
+            for value in 0..MIN_BUFFER_ENTRIES {
                 index
                     .insert(NodeId(value as u64), value as u32, &mut || Ok(()))
                     .unwrap();
@@ -534,7 +879,7 @@ pub(super) mod tests {
                     .unwrap_err();
                 assert!(index.runs.iter().all(Option::is_none));
                 assert_eq!(index.get(NodeId(1000), &mut || Ok(())).unwrap(), None);
-                for value in 0..BUFFER_ENTRIES {
+                for value in 0..MIN_BUFFER_ENTRIES {
                     assert_eq!(
                         index.get(NodeId(value as u64), &mut || Ok(())).unwrap(),
                         Some(value as u32)
@@ -557,7 +902,7 @@ pub(super) mod tests {
             );
             io.assert_fired_and_closed();
             drop(index);
-            tracker.release(Index::memory_bytes());
+            tracker.release(mem);
             fixture.assert_empty();
         }
     }
@@ -575,8 +920,9 @@ pub(super) mod tests {
             &ledger,
         ));
         let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
-        let mut index = Index::new(spill, &mut tracker).unwrap();
-        for value in 0..=BUFFER_ENTRIES {
+        let mut index = Index::with_capacity(spill, &mut tracker, MIN_BUFFER_ENTRIES).unwrap();
+        let mem = index.memory_bytes();
+        for value in 0..=MIN_BUFFER_ENTRIES {
             index
                 .insert(NodeId(value as u64), value as u32, &mut || Ok(()))
                 .unwrap();
@@ -585,7 +931,7 @@ pub(super) mod tests {
         assert_eq!(before.active_runs, 1);
         io.arm(Fault::Delete);
         drop(index);
-        tracker.release(Index::memory_bytes());
+        tracker.release(mem);
         io.assert_fired_and_closed();
         let after = fixture.memory.spill_pool_snapshot().unwrap();
         assert_eq!(after.active_runs, before.active_runs);
@@ -599,8 +945,10 @@ pub(super) mod tests {
     fn cancelled_second_merge_retains_every_published_key() {
         let fixture = Fixture::new(1 << 24);
         let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
-        let mut index = Index::new(fixture.spill.clone(), &mut tracker).unwrap();
-        let count = 4 * BUFFER_ENTRIES;
+        let mut index =
+            Index::with_capacity(fixture.spill.clone(), &mut tracker, MIN_BUFFER_ENTRIES).unwrap();
+        let mem = index.memory_bytes();
+        let count = 4 * MIN_BUFFER_ENTRIES;
         let key = |i: usize| NodeId((i * 137 % count) as u64);
         for i in 0..count {
             index.insert(key(i), i as u32, &mut || Ok(())).unwrap();
@@ -639,7 +987,7 @@ pub(super) mod tests {
             assert_eq!(index.get(key(i), &mut || Ok(())).unwrap(), Some(i as u32));
         }
         drop(index);
-        tracker.release(Index::memory_bytes());
+        tracker.release(mem);
         fixture.assert_empty();
     }
 
@@ -648,8 +996,11 @@ pub(super) mod tests {
         for cancel_at in [Some(100), Some(300), None] {
             let fixture = Fixture::new(if cancel_at.is_some() { 1 << 24 } else { 8000 });
             let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
-            let mut index = Index::new(fixture.spill.clone(), &mut tracker).unwrap();
-            for value in 0..2 * BUFFER_ENTRIES {
+            let mut index =
+                Index::with_capacity(fixture.spill.clone(), &mut tracker, MIN_BUFFER_ENTRIES)
+                    .unwrap();
+            let mem = index.memory_bytes();
+            for value in 0..2 * MIN_BUFFER_ENTRIES {
                 index
                     .insert(NodeId(value as u64), value as u32, &mut || Ok(()))
                     .unwrap();
@@ -688,14 +1039,14 @@ pub(super) mod tests {
             assert_eq!(after.active_runs, before.active_runs);
             assert_eq!(after.active_bytes, before.active_bytes);
             assert_eq!(after.pending_write_bytes, 0);
-            for value in 0..2 * BUFFER_ENTRIES {
+            for value in 0..2 * MIN_BUFFER_ENTRIES {
                 assert_eq!(
                     index.get(NodeId(value as u64), &mut || Ok(())).unwrap(),
                     Some(value as u32)
                 );
             }
             drop(index);
-            tracker.release(Index::memory_bytes());
+            tracker.release(mem);
             fixture.assert_empty();
         }
     }
@@ -717,8 +1068,9 @@ pub(super) mod tests {
             &ledger,
         ));
         let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
-        let mut index = Index::new(spill, &mut tracker).unwrap();
-        for value in 0..BUFFER_ENTRIES {
+        let mut index = Index::with_capacity(spill, &mut tracker, MIN_BUFFER_ENTRIES).unwrap();
+        let mem = index.memory_bytes();
+        for value in 0..MIN_BUFFER_ENTRIES {
             index
                 .insert(NodeId(value as u64), value as u32, &mut || Ok(()))
                 .unwrap();
@@ -751,7 +1103,7 @@ pub(super) mod tests {
         ));
         assert!(index.runs.iter().all(Option::is_none));
         assert_eq!(index.get(NodeId(1000), &mut || Ok(())).unwrap(), None);
-        for value in 0..BUFFER_ENTRIES {
+        for value in 0..MIN_BUFFER_ENTRIES {
             assert_eq!(
                 index.get(NodeId(value as u64), &mut || Ok(())).unwrap(),
                 Some(value as u32)
@@ -760,7 +1112,7 @@ pub(super) mod tests {
         assert_eq!(io.open_count(), 0);
         fixture.assert_empty();
         drop(index);
-        tracker.release(Index::memory_bytes());
+        tracker.release(mem);
     }
 
     #[test]
@@ -768,8 +1120,11 @@ pub(super) mod tests {
         for max_bytes in [100, 1 << 24] {
             let fixture = Fixture::new(max_bytes);
             let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
-            let mut index = Index::new(fixture.spill.clone(), &mut tracker).unwrap();
-            for value in 0..BUFFER_ENTRIES {
+            let mut index =
+                Index::with_capacity(fixture.spill.clone(), &mut tracker, MIN_BUFFER_ENTRIES)
+                    .unwrap();
+            let mem = index.memory_bytes();
+            for value in 0..MIN_BUFFER_ENTRIES {
                 index
                     .insert(NodeId(value as u64), value as u32, &mut || Ok(()))
                     .unwrap();
@@ -791,7 +1146,7 @@ pub(super) mod tests {
                 assert!(error.to_string().contains("cancelled external index"));
             }
             drop(index);
-            tracker.release(Index::memory_bytes());
+            tracker.release(mem);
             fixture.assert_empty();
         }
     }

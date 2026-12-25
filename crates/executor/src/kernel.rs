@@ -191,6 +191,22 @@ impl OperatorMemoryTracker {
         Ok(())
     }
 
+    /// Opportunistically charges optional operator capacity without invoking
+    /// reclaimers or failing the operator when headroom is tight.
+    pub(crate) fn try_charge_opportunistic(&mut self, bytes: usize) -> bool {
+        if self.would_exceed(bytes) {
+            return false;
+        }
+        if let Some(lease) = self.lease.as_mut()
+            && !lease.try_grow_opportunistic(bytes)
+        {
+            return false;
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.used_bytes);
+        true
+    }
+
     #[inline]
     pub(crate) fn cached_checks_remaining(&self) -> usize {
         usize::from(self.target_checks_remaining)
@@ -319,6 +335,7 @@ struct SpillPoolAdmission {
     admitted: Mutex<Option<SpillPool>>,
     elastic_io: std::sync::OnceLock<QueryMemoryAccount>,
     elastic_metadata: std::sync::OnceLock<QueryMemoryAccount>,
+    shared_key_dict: Arc<Mutex<std::sync::Weak<crate::spill::SpillKeyDict>>>,
     completion: Option<SpillCompletion>,
 }
 
@@ -449,6 +466,7 @@ impl SpillBudgetTracker {
                 admitted: Mutex::new(None),
                 elastic_io: std::sync::OnceLock::new(),
                 elastic_metadata: std::sync::OnceLock::new(),
+                shared_key_dict: Arc::new(Mutex::new(std::sync::Weak::new())),
                 completion: None,
             }),
             max_bytes: memory.max_spill_bytes.get(),
@@ -745,7 +763,14 @@ impl SpillBudgetTracker {
                 Err(observed) => current = observed,
             }
         }
-        match SpillRun::create_with_admission(pool, file_operator, buffer_bytes, memory, metadata) {
+        match SpillRun::create_with_admission(
+            pool,
+            file_operator,
+            buffer_bytes,
+            memory,
+            metadata,
+            Arc::clone(&self.pool.shared_key_dict),
+        ) {
             Ok(run) => Ok(run),
             Err(error) => {
                 // A run that never opened must not consume its slot.

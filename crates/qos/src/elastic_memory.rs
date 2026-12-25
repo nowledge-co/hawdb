@@ -236,6 +236,26 @@ struct Query {
     requested_at: Instant,
 }
 
+/// Lower bound on pool quantum for adaptive geometric growth. Tiny test quanta
+/// (e.g. `1` byte) retain exact 1-quantum grants for byte-exact accounting.
+const MIN_ADAPTIVE_GRANT_QUANTUM_BYTES: u64 = 1024;
+
+/// Upper bound on adaptive geometric grant growth when an active query grows
+/// repeatedly in an uncontended pool with small configured quantum. The actual
+/// step is always an exact integer multiple of `pool.quantum`.
+const MAX_ADAPTIVE_GRANT_STEP_BYTES: u64 = 64 * 1024;
+
+#[inline]
+fn align_up_step(value: u64, step: u64, cap: u64) -> u64 {
+    let rounding_bound = value.saturating_add(step - 1);
+    let aligned = if step.is_power_of_two() {
+        rounding_bound & !(step - 1)
+    } else {
+        rounding_bound / step * step
+    };
+    aligned.max(value).min(cap)
+}
+
 #[derive(Debug, Default)]
 struct QueryState {
     backing: Option<RuntimeRetainedMemory>,
@@ -244,6 +264,7 @@ struct QueryState {
     peak: u64,
     phase_floor_bytes: u64,
     pending_workspace_bytes: u64,
+    growth_streak: u8,
     diagnostics: ElasticQueryMemoryDiagnostics,
     events: ElasticMemoryEvents,
     spill_attribution: ElasticSpillAttribution,
@@ -1864,18 +1885,33 @@ impl Query {
         if next > local.granted {
             let mut pool = lock(&self.pool.state);
             if pool.paused {
+                local.growth_streak = 0;
                 local.diagnostics.growth_refusals =
                     local.diagnostics.growth_refusals.saturating_add(1);
                 return Err(ElasticMemoryError::Capacity);
             }
             let quantum = self.pool.quantum;
-            let rounding_bound = next.saturating_add(quantum - 1);
-            let desired = if quantum.is_power_of_two() {
-                rounding_bound & !(quantum - 1)
+            // After consecutive uncontended growths, widen the refill step as
+            // an exact multiple of `quantum` (capped at 64 KiB and 12.5% of
+            // spare capacity) to avoid global pool/governor mutex convoys on
+            // small quanta while staying strictly fine-grained under pressure.
+            let step = if local.growth_streak > 0
+                && (MIN_ADAPTIVE_GRANT_QUANTUM_BYTES..MAX_ADAPTIVE_GRANT_STEP_BYTES)
+                    .contains(&quantum)
+                && pool.all_demands_fit
+                && pool.pending_count == 0
+                && pool.active_benefit_count == 0
+            {
+                let spare = pool.spare.load(Ordering::Relaxed);
+                let max_mult = (MAX_ADAPTIVE_GRANT_STEP_BYTES / quantum)
+                    .min((spare / 8) / quantum)
+                    .max(1);
+                let mult = (1u64 << local.growth_streak.min(4)).min(max_mult);
+                quantum.saturating_mul(mult)
             } else {
-                rounding_bound / quantum * quantum
+                quantum
             };
-            let desired = desired.max(next).min(hard);
+            let desired = align_up_step(next, step, hard);
             let (previous_demand, demand_changed, entry_floor) = {
                 let entry = pool.entry_mut(self.slot, self.id)?;
                 let previous_demand = entry.demand;
@@ -1922,6 +1958,7 @@ impl Query {
                 .min(local.granted.saturating_add(available))
                 .min(target);
             if grant < next {
+                local.growth_streak = 0;
                 local.diagnostics.growth_refusals =
                     local.diagnostics.growth_refusals.saturating_add(1);
                 return Err(ElasticMemoryError::Capacity);
@@ -1942,6 +1979,7 @@ impl Query {
                 Err(error) => {
                     let signal = {
                         let mut pool = lock(&self.pool.state);
+                        local.growth_streak = 0;
                         local.diagnostics.growth_refusals =
                             local.diagnostics.growth_refusals.saturating_add(1);
                         if demand_changed && let Ok(entry) = pool.entry_mut(self.slot, self.id) {
@@ -1960,6 +1998,11 @@ impl Query {
                 }
             };
             self.granted.store(local.granted, Ordering::Release);
+            local.growth_streak = if local.granted == desired {
+                local.growth_streak.saturating_add(1)
+            } else {
+                0
+            };
             local.diagnostics.peak_grant_bytes =
                 local.diagnostics.peak_grant_bytes.max(local.granted);
         }
@@ -2026,6 +2069,7 @@ impl Query {
         let released = local.granted - next;
         if released > 0 {
             let _ = pool.change_grant(self.slot, self.id, next);
+            local.growth_streak = 0;
             local.diagnostics.released_grant_bytes = local
                 .diagnostics
                 .released_grant_bytes

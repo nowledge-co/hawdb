@@ -12,7 +12,7 @@ mod tests;
 enum Key<'a> {
     Encoded {
         bytes: &'a [u8],
-        dict: Option<&'a [String]>,
+        dict: Option<&'a [Arc<str>]>,
     },
     Id(u64),
     Null,
@@ -83,7 +83,7 @@ impl SpillBindingRecord {
     }
 
     fn key(&self, key: &SortKey) -> Result<Key<'_>> {
-        let dict = self.key_dict.as_deref();
+        let dict = self.key_dict.as_deref().map(SpillKeyDict::as_slice);
         let mut input = Cursor::new(self.payload());
         read_u64(&mut input)?;
         let column = match key {
@@ -145,7 +145,7 @@ impl SpillBindingRecord {
 fn select_map<'a>(
     input: &mut Cursor<&'a [u8]>,
     wanted: Option<&str>,
-    dict: Option<&'a [String]>,
+    dict: Option<&'a [Arc<str>]>,
 ) -> Result<Option<&'a [u8]>> {
     let mut selected = None;
     for _ in 0..read_len(input)? {
