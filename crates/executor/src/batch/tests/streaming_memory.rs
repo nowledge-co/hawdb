@@ -186,6 +186,227 @@ fn project_prunes_dead_graph_slots_before_blocking_operators() {
 }
 
 #[test]
+fn graph_seed_scan_and_graph_algorithm_prune_unreferenced_wide_properties() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Memory");
+    let wide_blob = "w".repeat(16 * 1024);
+    let store = store::ReadFixture {
+        nodes: (0..16)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    (
+                        "title".into(),
+                        Value::String(if id < 2 { "needle" } else { "other" }.into()),
+                    ),
+                    ("tenant".into(), Value::String("t1".into())),
+                    ("embedding_blob".into(), Value::String(wide_blob.clone())),
+                ]),
+            })
+            .collect(),
+        definition: Some(
+            hawdb_storage_contracts::projection::ProjectedGraphDefinition {
+                node_labels: vec!["Memory".into()],
+                rel_types: vec![],
+                relationship_predicates: BTreeMap::new(),
+            },
+        ),
+        ..Default::default()
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(256 * 1024),
+        blocking_operator_bytes: nz(128 * 1024),
+        batch_rows: nz(16),
+        batch_payload_bytes: nz(64 * 1024),
+        ..ExecutionMemoryConfig::default()
+    };
+    let parameters = BTreeMap::from([("query".into(), Value::String("needle".into()))]);
+    let run_with_params = |plan: &PhysicalPlan, ledger: &QueryMemoryLedger| {
+        let mut external = NoExternalReadOperator;
+        let external = BatchExternalReadAdapter::new(&mut external);
+        let observer = QueryExecutionObserver::new(plan);
+        let mut rows = Vec::new();
+        execute_binding_batches(
+            plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &store,
+                memory: &memory,
+                memory_ledger: ledger,
+                parameters: &parameters,
+                external: &external,
+                observer: &observer,
+                host_scorer: None,
+                task_context: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                rows.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        rows
+    };
+
+    // 1. GraphSeedScan with ProjectExec(n.id, score) skips 16 KiB embedding_blob.
+    let seed_scan = || PhysicalPlan::GraphSeedScan {
+        query_parameter: "query".into(),
+        label: "Memory".into(),
+        variable: "n".into(),
+        score_column: "score".into(),
+        top_k: 4,
+        node_visibility_predicate: Some(Predicate::PropertyEq {
+            variable: "n".into(),
+            property: "tenant".into(),
+            value: Value::String("t1".into()),
+        }),
+    };
+    let projected_plan = PhysicalPlan::ProjectExec {
+        items: vec![
+            Projection {
+                name: "id".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+            },
+            Projection {
+                name: "score".into(),
+                expression: ProjectionExpression::Column("score".into()),
+            },
+        ],
+        input: Box::new(seed_scan()),
+    };
+    let whole_plan = PhysicalPlan::ProjectExec {
+        items: vec![
+            Projection {
+                name: "node".into(),
+                expression: ProjectionExpression::Variable {
+                    variable: "n".into(),
+                },
+            },
+            Projection {
+                name: "score".into(),
+                expression: ProjectionExpression::Column("score".into()),
+            },
+        ],
+        input: Box::new(seed_scan()),
+    };
+    let projected_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let projected_rows = run_with_params(&projected_plan, &projected_ledger);
+    assert_eq!(projected_rows.len(), 2);
+    assert_eq!(projected_ledger.snapshot().used_bytes, 0);
+    let projected_snap = projected_ledger.snapshot();
+    let projected_peak = projected_snap.peak_bytes;
+    let projected_ext = projected_snap
+        .classes
+        .iter()
+        .find(|class| class.class == QueryMemoryClass::ExternalRead)
+        .map_or(0, |class| class.peak_bytes);
+    let projected_state = projected_snap
+        .classes
+        .iter()
+        .find(|class| class.class == QueryMemoryClass::BlockingState)
+        .map_or(0, |class| class.peak_bytes);
+
+    let whole_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let whole_rows = run_with_params(&whole_plan, &whole_ledger);
+    assert_eq!(whole_rows.len(), 2);
+    assert_eq!(whole_ledger.snapshot().used_bytes, 0);
+    let whole_snap = whole_ledger.snapshot();
+    let whole_peak = whole_snap.peak_bytes;
+    let whole_ext = whole_snap
+        .classes
+        .iter()
+        .find(|class| class.class == QueryMemoryClass::ExternalRead)
+        .map_or(0, |class| class.peak_bytes);
+    let whole_state = whole_snap
+        .classes
+        .iter()
+        .find(|class| class.class == QueryMemoryClass::BlockingState)
+        .map_or(0, |class| class.peak_bytes);
+    assert!(
+        whole_rows.iter().all(
+            |row| row.values["node"].to_string().contains("embedding_blob")
+                || matches!(&row.values["node"], Value::Map(m) if m.contains_key("embedding_blob"))
+        ),
+        "whole node projection must retain embedding_blob"
+    );
+    assert!(
+        projected_state < whole_state / 2,
+        "expected projected GraphSeedScan BlockingState peak ({projected_state}) << whole ({whole_state})"
+    );
+    assert!(
+        projected_ext < whole_ext / 2,
+        "expected projected GraphSeedScan ExternalRead peak ({projected_ext}) << whole ({whole_ext})"
+    );
+    assert!(
+        projected_peak < whole_peak / 2,
+        "expected projected GraphSeedScan peak ({projected_peak}) << whole peak ({whole_peak})"
+    );
+
+    // 2. GraphAlgorithm with visibility predicate on `tenant` skips 16 KiB embedding_blob.
+    let algo_plan = PhysicalPlan::GraphAlgorithm {
+        algorithm: GraphAlgorithmKind::PageRank,
+        graph_name: "MemoryGraph".into(),
+        options: Default::default(),
+        score_column: "score".into(),
+        return_node_identity: false,
+        node_visibility_predicate: Some(Predicate::PropertyEq {
+            variable: "n".into(),
+            property: "tenant".into(),
+            value: Value::String("t1".into()),
+        }),
+    };
+    let algo_wide_plan = PhysicalPlan::GraphAlgorithm {
+        algorithm: GraphAlgorithmKind::PageRank,
+        graph_name: "MemoryGraph".into(),
+        options: Default::default(),
+        score_column: "score".into(),
+        return_node_identity: false,
+        node_visibility_predicate: Some(Predicate::And(vec![
+            Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "tenant".into(),
+                value: Value::String("t1".into()),
+            },
+            Predicate::PropertyIsNotNull {
+                variable: "n".into(),
+                property: "embedding_blob".into(),
+            },
+        ])),
+    };
+    let algo_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let algo_rows = run_with_params(&algo_plan, &algo_ledger);
+    assert_eq!(algo_rows.len(), 16);
+    assert_eq!(algo_ledger.snapshot().used_bytes, 0);
+    let algo_ext_peak = algo_ledger
+        .snapshot()
+        .classes
+        .into_iter()
+        .find(|class| class.class == QueryMemoryClass::ExternalRead)
+        .unwrap()
+        .peak_bytes;
+    let algo_wide_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let algo_wide_rows = run_with_params(&algo_wide_plan, &algo_wide_ledger);
+    assert_eq!(algo_wide_rows.len(), 16);
+    let algo_wide_ext_peak = algo_wide_ledger
+        .snapshot()
+        .classes
+        .into_iter()
+        .find(|class| class.class == QueryMemoryClass::ExternalRead)
+        .unwrap()
+        .peak_bytes;
+    assert!(
+        algo_ext_peak < 16 * 1024 && algo_ext_peak * 10 < algo_wide_ext_peak,
+        "expected GraphAlgorithm visibility ExternalRead peak ({algo_ext_peak}) << wide ({algo_wide_ext_peak})"
+    );
+}
+
+#[test]
 fn variable_length_expand_reads_id_only_adjacency_entries() {
     let mut catalog = Catalog::default();
     let label = catalog.get_or_create_label("Node");

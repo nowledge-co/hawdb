@@ -155,7 +155,10 @@ impl GraphAlgorithmSpec<'_> {
             GraphAlgorithmKind::Louvain => ProjectionLayout::Undirected,
         };
         let budget = ProjectionMemoryBudget::new(context.memory.blocking_operator_bytes);
-        let no_properties = BTreeSet::new();
+        let required_properties = node_visibility_filter
+            .as_ref()
+            .map(crate::traversal::property_filter_required_properties)
+            .unwrap_or_default();
         let retained_account = context.memory_ledger.account(
             QueryMemoryClass::BlockingState,
             "GraphAlgorithm",
@@ -169,7 +172,7 @@ impl GraphAlgorithmSpec<'_> {
         let mut source = GraphExecutionProjectionSource(
             context.store,
             context.task_context,
-            node_visibility_filter.is_none().then_some(&no_properties),
+            Some(&required_properties),
             source_account.clone(),
             Some(std::cell::RefCell::new(
                 OperatorMemoryTracker::with_account(

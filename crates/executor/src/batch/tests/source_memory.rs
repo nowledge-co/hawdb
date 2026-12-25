@@ -763,11 +763,17 @@ fn source_memory_graph_algorithm_visibility_reads_above_retained_cap() {
         options: Default::default(),
         score_column: "score".into(),
         return_node_identity: false,
-        node_visibility_predicate: Some(Predicate::PropertyIn {
-            variable: "n".into(),
-            property: "id".into(),
-            values: vec![Value::Int(0), Value::Int(1)],
-        }),
+        node_visibility_predicate: Some(Predicate::And(vec![
+            Predicate::PropertyIn {
+                variable: "n".into(),
+                property: "id".into(),
+                values: vec![Value::Int(0), Value::Int(1)],
+            },
+            Predicate::PropertyIsNotNull {
+                variable: "n".into(),
+                property: "body".into(),
+            },
+        ])),
     };
     let memory = ExecutionMemoryConfig {
         blocking_operator_bytes: nz(4096),

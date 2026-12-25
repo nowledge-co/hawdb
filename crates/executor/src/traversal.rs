@@ -361,7 +361,7 @@ pub(crate) fn stream_shortest_path_batches(
     output.emit(emit)
 }
 
-pub(super) fn property_filter_required_properties(filter: &PropertyFilter) -> BTreeSet<String> {
+pub(crate) fn property_filter_required_properties(filter: &PropertyFilter) -> BTreeSet<String> {
     fn collect(filter: &PropertyFilter, props: &mut BTreeSet<String>) {
         match filter {
             PropertyFilter::And(children) | PropertyFilter::Or(children) => {

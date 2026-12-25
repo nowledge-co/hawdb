@@ -22,6 +22,7 @@ use std::cmp::Ordering;
 use std::fmt::Write;
 
 const PROPERTIES: &[&str] = &["id", "title", "name", "summary", "content", "body", "text"];
+pub(crate) const SCORED_PROPERTIES: &[&str] = PROPERTIES;
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')

@@ -1155,6 +1155,25 @@ fn analyze_demand(
             );
             analyze_demand(right, demand, has_deferred_ancestor, true, annotations);
         }
+        PhysicalPlan::GraphSeedScan {
+            variable,
+            node_visibility_predicate,
+            ..
+        } => {
+            if let Some(predicate) = node_visibility_predicate {
+                predicate_demand(predicate, &mut demand);
+            }
+            if let Some(mut props) = demand.projection(variable) {
+                props.extend(
+                    crate::graph_seed::SCORED_PROPERTIES
+                        .iter()
+                        .map(|property| (*property).to_string()),
+                );
+                annotations
+                    .node_property_projections
+                    .insert(plan_ptr(plan), props);
+            }
+        }
         PhysicalPlan::SeqNodeScan { variable, .. } => {
             if let Some(props) = demand.projection(variable) {
                 annotations
