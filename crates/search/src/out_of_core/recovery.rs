@@ -549,9 +549,11 @@ fn restore_selector(
     {
         let mut file = File::create(&temporary)?;
         file.write_all(&bytes)?;
-        file.sync_all()?;
+        // Recovery fallback must persist the restored selector immediately even
+        // under a live DeferredSyncScope (#2720).
+        file.sync_all_forced()?;
     }
-    durable_replace_file(&temporary, &selector)?;
+    hawdb_storage::durability::durable_replace_file_now(&temporary, &selector)?;
     let quarantined =
         quarantine_unselected_newer_artifacts(root, &previous, active_manifest.as_ref())?;
     Ok(ProjectionRecovery::FellBackToPrevious {

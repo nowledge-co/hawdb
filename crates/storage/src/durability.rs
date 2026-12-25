@@ -276,8 +276,17 @@ pub(crate) fn durable_replace_file_retrying(source: &Path, destination: &Path) -
 /// NTFS makes the rename durable across power loss with it is not qualified on
 /// hardware (#2184).
 pub fn durable_replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    replace_file_without_dir_sync(source, destination)?;
+    replace_file_without_dir_sync_mode(source, destination, false)?;
     sync_parent_directory(destination)
+}
+
+/// Atomically publishes a file whose contents have already been synchronized
+/// and syncs its parent directory immediately, even under a live
+/// [`DeferredSyncScope`] (for crash-critical markers, fences, and recovery
+/// selectors, #2720).
+pub fn durable_replace_file_now(source: &Path, destination: &Path) -> io::Result<()> {
+    replace_file_without_dir_sync_mode(source, destination, true)?;
+    sync_parent_directory_now(destination)
 }
 
 /// Atomically replaces `destination` with `source` without syncing the parent
@@ -285,11 +294,20 @@ pub fn durable_replace_file(source: &Path, destination: &Path) -> io::Result<()>
 /// call [`sync_directory`] on the parent directory before publishing the
 /// selector file that references them.
 pub fn replace_file_without_dir_sync(source: &Path, destination: &Path) -> io::Result<()> {
+    replace_file_without_dir_sync_mode(source, destination, false)
+}
+
+fn replace_file_without_dir_sync_mode(
+    source: &Path,
+    destination: &Path,
+    forced: bool,
+) -> io::Result<()> {
+    let _ = forced;
     #[cfg(test)]
     inject_durable_replace_failure(destination)?;
     #[cfg(windows)]
     {
-        durable_replace_file_windows(source, destination)?;
+        durable_replace_file_windows(source, destination, forced)?;
         // New readers must see the replacement, while captured immutable
         // readers retain their original publication identity.
         fs::unbind_immutable_path(source)?;
@@ -1196,6 +1214,15 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     sync_directory(parent)
 }
 
+/// Persists a directory entry change immediately, even under a live
+/// [`DeferredSyncScope`] (#2720).
+pub fn sync_parent_directory_now(path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    sync_directory_now(parent)
+}
+
 /// Persists pending directory entry changes when supported by the platform.
 pub fn sync_directory(directory: &Path) -> io::Result<()> {
     if path_sync_deferred(directory) {
@@ -1358,7 +1385,7 @@ pub(crate) fn sync_directory_tree_with_context(
 }
 
 #[cfg(any(windows, test))]
-fn durable_replace_file_windows(source: &Path, destination: &Path) -> io::Result<()> {
+fn durable_replace_file_windows(source: &Path, destination: &Path, forced: bool) -> io::Result<()> {
     // Rust 1.97.1's Windows rename uses FileRenameInfoEx POSIX replacement when
     // the ordinary move cannot replace an open destination. Calling our old
     // MoveFileExW helper directly omitted that behavior. Keep the candidate
@@ -1367,7 +1394,11 @@ fn durable_replace_file_windows(source: &Path, destination: &Path) -> io::Result
     // FlushFileBuffers requires write access; no create/truncate is permitted.
     let candidate = fs::OpenOptions::new().read(true).write(true).open(source)?;
     fs::rename(source, destination)?;
-    candidate.sync_all()
+    if forced {
+        candidate.sync_all_forced()
+    } else {
+        candidate.sync_all()
+    }
 }
 
 #[cfg(test)]
@@ -1478,7 +1509,7 @@ mod tests {
                 .map(|_| ManagedFile::open(&published).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(project.metrics().open, 4);
-            let result = durable_replace_file_windows(&candidate, &published);
+            let result = durable_replace_file_windows(&candidate, &published, false);
             if limit == 5 {
                 let error = result.unwrap_err();
                 assert!(matches!(
@@ -2054,6 +2085,59 @@ mod deferred_scope_tests {
 
         scope.inject_sync_fault(None);
         assert_eq!(scope.sync_tree().unwrap(), (2, 1));
+        assert_eq!(scope.pending(), (0, 0));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn durable_replace_file_now_bypasses_deferred_sync_scope() {
+        use std::io::Write;
+
+        let root = temp("forced_replace");
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        let tmp = root.join("marker.tmp");
+        let target = root.join("marker");
+
+        // `sync_all_forced` must execute a real sync even under a live scope
+        // and leave zero deferred file bytes or root syncs.
+        let probe = file_io::write_probe::NativeWriteProbe::arm("marker.tmp", None);
+        {
+            let mut file = file_io::File::create(&tmp).unwrap();
+            file.write_all(b"fence-v2\n").unwrap();
+            file.sync_all_forced().unwrap();
+        }
+        assert_eq!(
+            probe.events(),
+            vec![
+                file_io::write_probe::NativeWriteEvent::Write(9),
+                file_io::write_probe::NativeWriteEvent::Sync,
+            ]
+        );
+        drop(probe);
+
+        super::durable_replace_file_now(&tmp, &target).unwrap();
+        assert_eq!(scope.pending(), (0, 0));
+        assert!(scope.pending_paths().0.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"fence-v2\n");
+
+        // While the deferred scope is still active, an injected directory sync
+        // failure must propagate from `durable_replace_file_now` (proving it
+        // does not short-circuit via `path_sync_deferred`).
+        let tmp2 = root.join("marker2.tmp");
+        let target2 = root.join("marker2");
+        {
+            let mut file = file_io::File::create(&tmp2).unwrap();
+            file.write_all(b"fence-v2\n").unwrap();
+            file.sync_all_forced().unwrap();
+        }
+        let _fail = super::fail_sync_directory_for(&root);
+        let err = super::durable_replace_file_now(&tmp2, &target2).unwrap_err();
+        assert!(err.to_string().contains("injected directory sync failure"));
+        drop(_fail);
+
+        // Sanity: `sync_directory_now` also bypasses `path_sync_deferred`.
+        super::sync_directory_now(&root).unwrap();
         assert_eq!(scope.pending(), (0, 0));
         drop(scope);
         let _ = std::fs::remove_dir_all(&root);

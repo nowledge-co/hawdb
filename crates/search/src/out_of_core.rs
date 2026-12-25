@@ -3563,9 +3563,11 @@ impl SearchOutOfCoreReader {
         {
             let mut file = File::create(&temporary)?;
             std::io::Write::write_all(&mut file, content.as_bytes())?;
-            file.sync_all()?;
+            // Control markers (.reindex_needed / .metadata_repair_needed) must
+            // be durable immediately even under a DeferredSyncScope (#2720).
+            file.sync_all_forced()?;
         }
-        hawdb_storage::durability::durable_replace_file(&temporary, &path)?;
+        hawdb_storage::durability::durable_replace_file_now(&temporary, &path)?;
         Ok(())
     }
 

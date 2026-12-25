@@ -230,11 +230,13 @@ impl ConsumerRegistry {
                 .open(&temporary)?;
             let guard = Temporary(temporary.clone());
             file.write_all(&bytes)?;
-            file.sync_all()?;
+            // Consumer registry metadata must persist immediately even under a
+            // live DeferredSyncScope (#2720).
+            file.sync_all_forced()?;
             guard
         };
         before_replace()?;
-        hawdb_storage::durability::durable_replace_file(&temporary, &target)?;
+        hawdb_storage::durability::durable_replace_file_now(&temporary, &target)?;
         drop(guard);
         after_replace()?;
         Ok(())
