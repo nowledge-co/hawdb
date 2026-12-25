@@ -384,3 +384,148 @@ fn stale_corrupt_or_mismatched_stage_is_discarded_safely_and_cleanup_apis_work()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stage_lock_blocks_concurrent_resume_and_cleanup_and_partial_build_and_verify_mismatch_fail_closed(
+) {
+    let dir = unique_dir("lock_and_recovery");
+    let db_dir = dir.join("db");
+    let handle = seed_handle(&db_dir, 6);
+    let options = rebuild_options();
+
+    // 1. Exclusive rebuild.lock blocks concurrent resume and both cleanup APIs.
+    let target = dir.join("locked");
+    resumable_hooks::fail_after_scan();
+    let _ = handle
+        .rebuild_out_of_core_search_projection_resumable(
+            &target,
+            options.clone(),
+            &mut CountingSource::new("host-v1"),
+            RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    let stage_path = EmbeddedStoreHandle::list_search_projection_rebuild_stages(&dir).unwrap()[0]
+        .stage_path
+        .clone();
+
+    let lock_file = hawdb_storage::file_io::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(stage_path.join("rebuild.lock"))
+        .unwrap();
+    let lock_guard = lock_file.try_lock_owned().unwrap();
+
+    let err = handle
+        .rebuild_out_of_core_search_projection_resumable(
+            &target,
+            options.clone(),
+            &mut CountingSource::new("host-v1"),
+            RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, HawDBError::ProjectionBusy));
+
+    let err =
+        EmbeddedStoreHandle::cleanup_search_projection_rebuild_stage(&stage_path).unwrap_err();
+    assert!(matches!(err, HawDBError::ProjectionBusy));
+    assert!(stage_path.exists());
+
+    assert_eq!(
+        EmbeddedStoreHandle::cleanup_abandoned_search_projection_rebuild_stages(&dir).unwrap(),
+        0
+    );
+    assert!(stage_path.exists());
+
+    drop(lock_guard);
+
+    // 2. Partial Phase 2 artifacts are cleaned before Build while preserving
+    //    scan-documents.jsonl until after the Verify checkpoint is persisted.
+    let partial_marker = stage_path.join("partial-build-remnant.tmp");
+    std::fs::write(&partial_marker, b"partial").unwrap();
+    resumable_hooks::fail_after_build();
+    let err = handle
+        .rebuild_out_of_core_search_projection_resumable(
+            &target,
+            options.clone(),
+            &mut CountingSource::new("host-v1"),
+            RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, HawDBError::RuntimeTaskStopped(_)));
+    assert!(!partial_marker.exists());
+    assert!(!stage_path.join("scan-documents.jsonl").exists());
+
+    let resumed = handle
+        .rebuild_out_of_core_search_projection_resumable(
+            &target,
+            options.clone(),
+            &mut CountingSource::new("host-v1"),
+            RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        resumed.resumed_from_phase,
+        Some(SearchProjectionRebuildPhase::Verify)
+    );
+    assert!(target.exists());
+    assert!(!stage_path.exists());
+
+    // 3. Post-Verify resume rejects a tampered digest/count in checkpoint before Install.
+    let target_tamper = dir.join("tampered_verify");
+    resumable_hooks::fail_after_verify();
+    let _ = handle
+        .rebuild_out_of_core_search_projection_resumable(
+            &target_tamper,
+            options.clone(),
+            &mut CountingSource::new("host-v1"),
+            RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    let tamper_stage = EmbeddedStoreHandle::list_search_projection_rebuild_stages(&dir).unwrap()[0]
+        .stage_path
+        .clone();
+    let cp_path = tamper_stage.join("rebuild-checkpoint.json");
+    let mut cp_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
+    cp_json["verification_generation_digest_hex"] = serde_json::Value::String("0".repeat(64));
+    let new_bytes = serde_json::to_vec_pretty(&cp_json).unwrap();
+    std::fs::write(&cp_path, &new_bytes).unwrap();
+    let mut hasher = hawdb_integrity::IntegrityHasher::new();
+    hasher.update(&new_bytes);
+    std::fs::write(
+        tamper_stage.join("rebuild-checkpoint.sha256"),
+        hasher.finish().sha256.to_string(),
+    )
+    .unwrap();
+
+    let err = handle
+        .rebuild_out_of_core_search_projection_resumable(
+            &target_tamper,
+            options,
+            &mut CountingSource::new("host-v1"),
+            RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HawDBError::SearchProjectionRebuildRefused {
+                reason: hawdb_core::SearchProjectionRebuildRefusal::VerificationMismatch,
+                ..
+            }
+        ),
+        "expected VerificationMismatch, got {err:?}"
+    );
+    assert!(!target_tamper.exists());
+
+    // Cleanup succeeds once lock is released.
+    assert_eq!(
+        EmbeddedStoreHandle::cleanup_abandoned_search_projection_rebuild_stages(&dir).unwrap(),
+        1
+    );
+    assert!(!tamper_stage.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

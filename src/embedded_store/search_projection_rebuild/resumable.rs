@@ -13,6 +13,7 @@ const RESUMABLE_STAGE_SUFFIX: &str = ".hawdb-search-rebuild-resumable";
 const CHECKPOINT_FILE: &str = "rebuild-checkpoint.json";
 const CHECKPOINT_SHA_FILE: &str = "rebuild-checkpoint.sha256";
 const SCAN_SPOOL_FILE: &str = "scan-documents.jsonl";
+const STAGE_LOCK_FILE: &str = "rebuild.lock";
 const OUT_OF_CORE_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.hawdb";
 const CHECKPOINT_VERSION: u32 = 1;
 
@@ -168,8 +169,12 @@ impl PersistedStage {
         Ok(())
     }
 
-    fn discard(&self) {
-        let _ = hawdb_storage::file_io::remove_dir_all(&self.path);
+    fn clear_contents_except_lock(&self) -> Result<()> {
+        clear_stage_entries_except(&self.path, &[STAGE_LOCK_FILE])
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.path.join(STAGE_LOCK_FILE)
     }
 
     fn checkpoint_path(&self) -> PathBuf {
@@ -204,9 +209,17 @@ impl PersistedStage {
         let _ = std::fs::remove_file(self.checkpoint_sha_path());
     }
 
-    fn install(&self, task: &RuntimeTaskContext) -> Result<()> {
+    fn install(
+        &self,
+        task: &RuntimeTaskContext,
+        stage_lock: hawdb_storage::file_io::PublicationLockGuard,
+    ) -> Result<()> {
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         self.remove_sidecars();
+        // Release the lock handle before unlinking rebuild.lock so Windows can
+        // remove the file and rename the staging directory cleanly.
+        drop(stage_lock);
+        let _ = std::fs::remove_file(self.lock_path());
         crate::sync_bootstrap_directory(&self.path)?;
         #[cfg(test)]
         hooks::before_install(&self.path, &self.target);
@@ -329,49 +342,51 @@ impl EmbeddedStoreHandle {
         let mut host = scan.fork_at_same_snapshot(Some(task.clone()))?;
         let current_epoch = scan.commit_epoch();
 
-        let (mut checkpoint, resumed_from_phase, discarded_stale_stage) = if stage.path.exists() {
-            match validate_existing_checkpoint(
-                &stage,
-                target,
-                current_epoch,
-                &options_fingerprint,
-                &source_identity,
-            ) {
-                Some(valid) => {
-                    let resume_phase = if valid.verified && valid.generation_built {
-                        SearchProjectionRebuildPhase::Install
-                    } else if valid.generation_built {
-                        SearchProjectionRebuildPhase::Verify
-                    } else if valid.scan_complete {
-                        SearchProjectionRebuildPhase::Build
-                    } else {
-                        SearchProjectionRebuildPhase::Scan
-                    };
-                    (valid, Some(resume_phase), false)
+        stage.ensure_created()?;
+        let stage_lock = try_lock_stage(&stage.path)?;
+
+        let (mut checkpoint, resumed_from_phase, discarded_stale_stage) =
+            if has_non_lock_entries(&stage.path) {
+                match validate_existing_checkpoint(
+                    &stage,
+                    target,
+                    current_epoch,
+                    &options_fingerprint,
+                    &source_identity,
+                ) {
+                    Some(valid) => {
+                        let resume_phase = if valid.verified && valid.generation_built {
+                            SearchProjectionRebuildPhase::Install
+                        } else if valid.generation_built {
+                            SearchProjectionRebuildPhase::Verify
+                        } else if valid.scan_complete {
+                            SearchProjectionRebuildPhase::Build
+                        } else {
+                            SearchProjectionRebuildPhase::Scan
+                        };
+                        (valid, Some(resume_phase), false)
+                    }
+                    None => {
+                        stage.clear_contents_except_lock()?;
+                        (
+                            fresh_checkpoint(
+                                target,
+                                current_epoch,
+                                options_fingerprint,
+                                source_identity,
+                            ),
+                            None,
+                            true,
+                        )
+                    }
                 }
-                None => {
-                    stage.discard();
-                    stage.ensure_created()?;
-                    (
-                        fresh_checkpoint(
-                            target,
-                            current_epoch,
-                            options_fingerprint,
-                            source_identity,
-                        ),
-                        None,
-                        true,
-                    )
-                }
-            }
-        } else {
-            stage.ensure_created()?;
-            (
-                fresh_checkpoint(target, current_epoch, options_fingerprint, source_identity),
-                None,
-                false,
-            )
-        };
+            } else {
+                (
+                    fresh_checkpoint(target, current_epoch, options_fingerprint, source_identity),
+                    None,
+                    false,
+                )
+            };
 
         let owned = Arc::clone(&self.read_store()?.externally_owned_search_kinds);
         let carry_over_available =
@@ -442,6 +457,17 @@ impl EmbeddedStoreHandle {
 
         // Phase 2: Build generation from verified spool file.
         if !checkpoint.generation_built {
+            // Remove any partial generation artifacts left by an earlier
+            // interrupted Build attempt while preserving lock/checkpoint/spool.
+            clear_stage_entries_except(
+                &stage.path,
+                &[
+                    STAGE_LOCK_FILE,
+                    CHECKPOINT_FILE,
+                    CHECKPOINT_SHA_FILE,
+                    SCAN_SPOOL_FILE,
+                ],
+            )?;
             let mut build_options = maintenance.build_options.clone();
             build_options.source_graph_commit_epoch = Some(current_epoch);
             let mut writer =
@@ -486,7 +512,6 @@ impl EmbeddedStoreHandle {
             let (sorting, candidate) = writer.prepare_publication()?;
             let build = candidate.publish()?;
             let manifest_bytes = std::fs::read(stage.path.join(OUT_OF_CORE_MANIFEST_FILE))?;
-            let _ = std::fs::remove_file(stage.spool_path());
 
             checkpoint.sorting = sorting;
             checkpoint.build_report = Some(build);
@@ -494,6 +519,10 @@ impl EmbeddedStoreHandle {
             checkpoint.generation_built = true;
             checkpoint.phase = SearchProjectionRebuildPhase::Verify;
             stage.save_checkpoint(&mut checkpoint)?;
+
+            // Remove the scan spool only after the Verify checkpoint is durably
+            // committed so a crash mid-checkpoint still retains Scan output.
+            let _ = std::fs::remove_file(stage.spool_path());
 
             #[cfg(test)]
             resumable_hooks::check_after_build()?;
@@ -600,10 +629,41 @@ impl EmbeddedStoreHandle {
 
             SearchProjectionRebuildVerification { graph, generation }
         } else {
-            // Resumed after Verify: re-read digests directly from the verified
-            // generation so the returned report remains exact.
+            // Resumed after Verify: re-read the generation and strictly verify
+            // epoch, document count, and digest against the stored checkpoint
+            // before installing.
+            let expected_gen_digest = checkpoint
+                .verification_generation_digest_hex
+                .as_deref()
+                .ok_or_else(|| {
+                    refused(
+                        SearchProjectionRebuildRefusal::VerificationMismatch,
+                        &stage.target,
+                        "resumable rebuild checkpoint missing verification generation digest; nothing was installed".to_string(),
+                    )
+                })?;
+            let expected_graph_digest = checkpoint
+                .verification_graph_digest_hex
+                .as_deref()
+                .ok_or_else(|| {
+                    refused(
+                        SearchProjectionRebuildRefusal::VerificationMismatch,
+                        &stage.target,
+                        "resumable rebuild checkpoint missing verification graph digest; nothing was installed".to_string(),
+                    )
+                })?;
             let projection =
                 OutOfCoreSearchProjection::open_incremental(&stage.path, maintenance.clone())?;
+            if projection.reader.source_graph_commit_epoch() != Some(current_epoch) {
+                return Err(refused(
+                    SearchProjectionRebuildRefusal::VerificationMismatch,
+                    &stage.target,
+                    format!(
+                        "resumed search projection is stamped at {:?}, expected graph snapshot epoch {current_epoch}; nothing was installed",
+                        projection.reader.source_graph_commit_epoch()
+                    ),
+                ));
+            }
             let build_options = &maintenance.build_options;
             let budget = SearchProjectionScanBudget {
                 max_rows: build_options.max_documents.get(),
@@ -621,6 +681,23 @@ impl EmbeddedStoreHandle {
                     }
                     Ok(())
                 })?;
+            let actual_digest = generation.content_digest_hex();
+            if generation.document_count() != checkpoint.verification_generation_count
+                || actual_digest != expected_gen_digest
+                || checkpoint.verification_graph_count != checkpoint.verification_generation_count
+                || expected_graph_digest != expected_gen_digest
+            {
+                return Err(refused(
+                    SearchProjectionRebuildRefusal::VerificationMismatch,
+                    &stage.target,
+                    format!(
+                        "resumed search projection differs from verified checkpoint: expected {} documents ({expected_gen_digest}), graph checkpoint {} documents ({expected_graph_digest}), found {} documents ({actual_digest}); nothing was installed",
+                        checkpoint.verification_generation_count,
+                        checkpoint.verification_graph_count,
+                        generation.document_count(),
+                    ),
+                ));
+            }
             SearchProjectionRebuildVerification {
                 graph: generation,
                 generation,
@@ -636,7 +713,7 @@ impl EmbeddedStoreHandle {
             host_documents: checkpoint.host_documents,
             sorting,
         });
-        let installed = stage.install(&task);
+        let installed = stage.install(&task, stage_lock);
         permit.release();
         installed?;
 
@@ -712,13 +789,18 @@ impl EmbeddedStoreHandle {
             )));
         }
         if stage_path.exists() {
+            let lock = try_lock_stage(stage_path)?;
+            clear_stage_entries_except(stage_path, &[STAGE_LOCK_FILE])?;
+            drop(lock);
+            let _ = std::fs::remove_file(stage_path.join(STAGE_LOCK_FILE));
             hawdb_storage::file_io::remove_dir_all(stage_path)?;
         }
         Ok(())
     }
 
-    /// Removes all resumable/abandoned rebuild staging directories under
-    /// `parent_dir` and returns the count removed.
+    /// Removes all inactive resumable/abandoned rebuild staging directories
+    /// under `parent_dir`, skipping any stage currently locked by an active
+    /// rebuild, and returns the count removed.
     pub fn cleanup_abandoned_search_projection_rebuild_stages(parent_dir: &Path) -> Result<usize> {
         if !parent_dir.is_dir() {
             return Ok(0);
@@ -731,6 +813,14 @@ impl EmbeddedStoreHandle {
             if name.starts_with('.') && name.ends_with(RESUMABLE_STAGE_SUFFIX) {
                 let path = entry.path();
                 if path.is_dir() {
+                    let lock = match try_lock_stage(&path) {
+                        Ok(lock) => lock,
+                        Err(HawDBError::ProjectionBusy) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    clear_stage_entries_except(&path, &[STAGE_LOCK_FILE])?;
+                    drop(lock);
+                    let _ = std::fs::remove_file(path.join(STAGE_LOCK_FILE));
                     hawdb_storage::file_io::remove_dir_all(&path)?;
                     removed += 1;
                 }
@@ -738,6 +828,59 @@ impl EmbeddedStoreHandle {
         }
         Ok(removed)
     }
+}
+
+fn try_lock_stage(stage_path: &Path) -> Result<hawdb_storage::file_io::PublicationLockGuard> {
+    let lock_path = stage_path.join(STAGE_LOCK_FILE);
+    let file = hawdb_storage::file_io::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            HawDBError::Storage(format!(
+                "open resumable rebuild lock {}: {error}",
+                lock_path.display()
+            ))
+        })?;
+    file.try_lock_owned().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => HawDBError::ProjectionBusy,
+        std::fs::TryLockError::Error(error) => HawDBError::Storage(format!(
+            "acquire resumable rebuild lock {}: {error}",
+            lock_path.display()
+        )),
+    })
+}
+
+fn has_non_lock_entries(stage_path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(stage_path) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_str() != Some(STAGE_LOCK_FILE))
+}
+
+fn clear_stage_entries_except(stage_path: &Path, keep: &[&str]) -> Result<()> {
+    let entries = std::fs::read_dir(stage_path)?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name_str| keep.contains(&name_str))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path)?.is_dir() {
+            hawdb_storage::file_io::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn fresh_checkpoint(
