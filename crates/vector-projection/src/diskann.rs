@@ -1145,8 +1145,15 @@ fn traverse_filtered(
     let feedback = (!complete_domain).then(|| {
         feedback::FilteredFeedback::new(graph.len(), candidates.ids.len(), ordinal_ids, &report)
     });
-    let allows_bound =
-        complete_domain || bound::allows_filtered_domain(candidates.ids.len(), graph.len());
+    let in_graph_eligible = if ordinal_ids {
+        candidates
+            .ids
+            .partition_point(|&id| id < graph.len() as u64)
+    } else {
+        0
+    };
+    let allows_bound = complete_domain
+        || (ordinal_ids && bound::allows_filtered_domain(in_graph_eligible, graph.len()));
     let bound = allows_bound
         .then(|| bound::ResultBound::new(graph, top_k, options))
         .flatten();

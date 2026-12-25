@@ -25,7 +25,9 @@ const HIGH_SURVIVAL_NUMERATOR: u128 = 9;
 const HIGH_SURVIVAL_DENOMINATOR: u128 = 10;
 
 pub(super) fn allows_filtered_domain(eligible: usize, total: usize) -> bool {
-    (eligible as u128) * HIGH_SURVIVAL_DENOMINATOR >= (total as u128) * HIGH_SURVIVAL_NUMERATOR
+    total > 0
+        && (eligible as u128) * HIGH_SURVIVAL_DENOMINATOR
+            >= (total as u128) * HIGH_SURVIVAL_NUMERATOR
 }
 
 pub(super) struct ResultBound {
