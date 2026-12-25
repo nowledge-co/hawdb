@@ -5678,42 +5678,37 @@ impl SearchIndex {
 
     fn append_marker(&self, name: &str, reason: &str) -> Result<()> {
         let _marker_authority = self.require_marker_mutation()?;
-        {
-            let mut marker_lines = self
-                .marker_lines
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let lines = marker_lines.entry(name.to_string()).or_default();
-            if !lines.iter().any(|line| line == reason) {
-                lines.push(reason.to_string());
+        if let Some(path) = self.marker_path(name) {
+            let existing = fs::read_to_string(&path).unwrap_or_default();
+            if !existing.lines().any(|line| line == reason) {
+                let next = if existing.trim().is_empty() {
+                    reason.to_string()
+                } else {
+                    format!("{}\n{reason}", existing.trim())
+                };
+                write_marker_file_durably(&path, &next)?;
             }
         }
-        let Some(path) = self.marker_path(name) else {
-            return Ok(());
-        };
-        let existing = fs::read_to_string(&path).unwrap_or_default();
-        if existing.lines().any(|line| line == reason) {
-            return Ok(());
+        let mut marker_lines = self
+            .marker_lines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lines = marker_lines.entry(name.to_string()).or_default();
+        if !lines.iter().any(|line| line == reason) {
+            lines.push(reason.to_string());
         }
-        let next = if existing.trim().is_empty() {
-            reason.to_string()
-        } else {
-            format!("{}\n{reason}", existing.trim())
-        };
-        fs::write(path, next)?;
         Ok(())
     }
 
     fn write_marker(&self, name: &str, reason: &str) -> Result<()> {
         let _marker_authority = self.require_marker_mutation()?;
+        if let Some(path) = self.marker_path(name) {
+            write_marker_file_durably(&path, reason)?;
+        }
         self.marker_lines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(name.to_string(), vec![reason.to_string()]);
-        let Some(path) = self.marker_path(name) else {
-            return Ok(());
-        };
-        fs::write(path, reason)?;
         Ok(())
     }
 
@@ -9550,6 +9545,66 @@ fn write_search_segment_descriptor_output<T>(
     }
     durable_replace_file(&tmp_path, &descriptor_path)?;
     Ok((encoding.len() as u64, reference))
+}
+
+/// Atomically writes a resident control marker (`.reindex_needed` or
+/// `.metadata_repair_needed`) via an exclusively created temporary file,
+/// forced file sync, and forced durable replace so it survives power loss even
+/// under a live `DeferredSyncScope` (#2720 follow-up).
+fn write_marker_file_durably(path: &Path, content: &str) -> Result<()> {
+    const MAX_TEMP_ATTEMPTS: usize = 64;
+    static MARKER_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "search marker path has no parent directory",
+        )
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "search marker path has no file name",
+        )
+    })?;
+    let pid = std::process::id();
+    let mut last_exists: Option<std::io::Error> = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let sequence = MARKER_TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = parent.join(format!("{}.tmp.{pid}.{sequence}", name.to_string_lossy()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(mut file) => {
+                let result = (|| -> std::io::Result<()> {
+                    file.write_all(content.as_bytes())?;
+                    file.sync_all_forced()?;
+                    drop(file);
+                    hawdb_storage::durability::durable_replace_file_now(&temporary, path)
+                })();
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(error.into());
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_exists = Some(error);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(last_exists
+        .unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted exclusive temporary names for resident search marker",
+            )
+        })
+        .into())
 }
 
 fn read_search_segment_descriptor(path: &Path) -> Result<Option<SearchSegmentDescriptor>> {

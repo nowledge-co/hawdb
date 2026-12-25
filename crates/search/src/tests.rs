@@ -7186,6 +7186,41 @@ fn metadata_repair_marks_full_reindex_when_rows_are_missing() {
 }
 
 #[test]
+fn resident_markers_write_atomically_and_bypass_deferred_sync_scope() {
+    let path = unique_test_dir("resident_marker_durable");
+    let index = SearchIndex::open(&path).unwrap();
+    let scope = hawdb_storage::durability::DeferredSyncScope::register(&path).unwrap();
+
+    index.mark_metadata_repair_needed("repair-reason").unwrap();
+    assert_eq!(scope.pending(), (0, 0));
+    assert_eq!(
+        std::fs::read_to_string(path.join(METADATA_REPAIR_MARKER)).unwrap(),
+        "repair-reason"
+    );
+
+    index.mark_full_reindex_needed("reason-one").unwrap();
+    index.mark_full_reindex_needed("reason-two").unwrap();
+    assert_eq!(scope.pending(), (0, 0));
+    assert_eq!(
+        std::fs::read_to_string(path.join(FULL_REINDEX_MARKER)).unwrap(),
+        "reason-one\nreason-two"
+    );
+
+    // No temporary marker files should remain on disk.
+    for entry in std::fs::read_dir(&path).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.contains(".tmp."),
+            "unexpected leftover marker temp file: {name}"
+        );
+    }
+
+    drop(scope);
+    drop(index);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 #[cfg(feature = "full-text-search")]
 fn search_index_mutations_preserve_retained_lexical_delta_snapshots() {
     let path = unique_test_dir("retained_lexical_delta");
