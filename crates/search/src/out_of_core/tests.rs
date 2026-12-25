@@ -3609,3 +3609,47 @@ fn shared_posting_cache_zero_open_io_reuses_across_queries_and_resets_on_refresh
     drop(reader);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn descriptor_segment_for_document_handles_boundaries_and_gaps() {
+    let segments: Vec<SearchSegmentDescriptorEntry> = (0..64_u64)
+        .map(|i| {
+            let start = i * 10;
+            let end = start + 8;
+            SearchSegmentDescriptorEntry {
+                segment_id: i,
+                first_document_id: format!("doc-{start:06}"),
+                last_document_id: format!("doc-{end:06}"),
+                document_count: 9,
+                payload_range: None,
+                metadata: BTreeMap::new(),
+                has_typed_synopsis: false,
+                typed_synopsis: BTreeMap::new(),
+            }
+        })
+        .collect();
+    for i in 0..64_u64 {
+        let base = i * 10;
+        assert_eq!(
+            descriptor_segment_for_document(&segments, &format!("doc-{base:06}"))
+                .map(|s| s.segment_id),
+            Some(i)
+        );
+        assert_eq!(
+            descriptor_segment_for_document(&segments, &format!("doc-{:06}", base + 4))
+                .map(|s| s.segment_id),
+            Some(i)
+        );
+        assert_eq!(
+            descriptor_segment_for_document(&segments, &format!("doc-{:06}", base + 8))
+                .map(|s| s.segment_id),
+            Some(i)
+        );
+        assert!(
+            descriptor_segment_for_document(&segments, &format!("doc-{:06}", base + 9)).is_none()
+        );
+    }
+    assert!(descriptor_segment_for_document(&segments, "aaa").is_none());
+    assert!(descriptor_segment_for_document(&segments, "zzz").is_none());
+    assert!(descriptor_segment_for_document(&[], "doc-000000").is_none());
+}
