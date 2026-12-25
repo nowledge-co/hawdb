@@ -11,6 +11,7 @@ use hawdb_storage_contracts::read_view::{
 };
 
 pub(super) fn stream(
+    plan: &PhysicalPlan,
     scan: &hawdb_plan_cypher::VectorIndexScan<PhysicalPlan>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
@@ -177,6 +178,12 @@ pub(super) fn stream(
         context.memory.batch_payload_bytes,
         context.memory_ledger,
     );
+    let required_properties = context
+        .observer
+        .seed_graph_scoring_input()
+        .is_none()
+        .then(|| crate::plan_analysis::active_node_property_projection(plan))
+        .flatten();
     let mut emitted = 0usize;
     for ordinal in 0..candidates.row_count() {
         resources.checkpoint()?;
@@ -189,39 +196,105 @@ pub(super) fn stream(
                 "vector index returned an invalid cosine distance".into(),
             ));
         }
-        let input = context.store.node_with_allocation(
-            candidate.node_id,
-            None,
-            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                &mut |bytes| {
-                    let bytes = bytes
-                        .saturating_add(4096)
-                        .saturating_add(scan.variable.len())
-                        .saturating_add(scan.distance_column.len());
-                    if !output.is_empty()
-                        && (!account.can_reserve(bytes) || output.would_exceed_payload(bytes))
-                    {
-                        let control = output.emit(emit)?;
-                        allocations.clear();
-                        if control == BatchControl::Stop {
-                            return Ok(None);
+        let (node, allocation) = if let Some(required_properties) = required_properties.as_ref() {
+            let mut attempt = 0usize;
+            loop {
+                let mut flush_first = false;
+                let mut allocation = None;
+                let read = context.store.projected_node_owned_admitted(
+                    candidate.node_id,
+                    None,
+                    required_properties,
+                    &mut |bytes| {
+                        let bytes = bytes
+                            .saturating_add(4096)
+                            .saturating_add(scan.variable.len())
+                            .saturating_add(scan.distance_column.len());
+                        if !output.is_empty()
+                            && (!account.can_reserve(bytes) || output.would_exceed_payload(bytes))
+                        {
+                            flush_first = true;
+                            return Err(HawDBError::Execution(
+                                "vector index scan batch flush requested".into(),
+                            ));
                         }
+                        allocation = Some(crate::store::admit_graph_read(
+                            &account,
+                            context.task_context,
+                            bytes,
+                        )?);
+                        Ok(())
+                    },
+                );
+                if flush_first {
+                    attempt += 1;
+                    if attempt > 1 {
+                        return Err(HawDBError::Execution(
+                            "vector index scan could not admit a node after emitting".into(),
+                        ));
                     }
-                    crate::store::admit_graph_read(&account, context.task_context, bytes).map(Some)
-                },
-                context.task_context,
-            ),
-        )?;
-        let node = match input {
-            AdmittedNodeRead::Node(node) => node,
-            AdmittedNodeRead::Stopped => return Ok(BatchControl::Stop),
-            _ => {
-                return Err(HawDBError::StorageIntegrity(
-                    "vector index candidate is absent from the bound canonical snapshot".into(),
-                ))
+                    let control = output.emit(emit)?;
+                    allocations.clear();
+                    if control == BatchControl::Stop {
+                        return Ok(BatchControl::Stop);
+                    }
+                    continue;
+                }
+                let Some(projected) = read? else {
+                    return Err(HawDBError::StorageIntegrity(
+                        "vector index candidate is absent from the bound canonical snapshot".into(),
+                    ));
+                };
+                let Some(allocation) = allocation else {
+                    return Err(HawDBError::Execution(
+                        "projected node read returned a record without admission".into(),
+                    ));
+                };
+                break (
+                    NodeRecord {
+                        id: projected.id,
+                        labels: projected.labels,
+                        properties: projected.properties,
+                    },
+                    allocation,
+                );
             }
+        } else {
+            let input = context.store.node_with_allocation(
+                candidate.node_id,
+                None,
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut |bytes| {
+                        let bytes = bytes
+                            .saturating_add(4096)
+                            .saturating_add(scan.variable.len())
+                            .saturating_add(scan.distance_column.len());
+                        if !output.is_empty()
+                            && (!account.can_reserve(bytes) || output.would_exceed_payload(bytes))
+                        {
+                            let control = output.emit(emit)?;
+                            allocations.clear();
+                            if control == BatchControl::Stop {
+                                return Ok(None);
+                            }
+                        }
+                        crate::store::admit_graph_read(&account, context.task_context, bytes)
+                            .map(Some)
+                    },
+                    context.task_context,
+                ),
+            )?;
+            let node = match input {
+                AdmittedNodeRead::Node(node) => node,
+                AdmittedNodeRead::Stopped => return Ok(BatchControl::Stop),
+                _ => {
+                    return Err(HawDBError::StorageIntegrity(
+                        "vector index candidate is absent from the bound canonical snapshot".into(),
+                    ))
+                }
+            };
+            node.into_parts()
         };
-        let (node, allocation) = node.into_parts();
         let binding = Binding {
             nodes: BTreeMap::from([(scan.variable.clone(), node)]).into(),
             values: BTreeMap::from([(

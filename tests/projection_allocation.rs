@@ -5998,3 +5998,148 @@ fn distinct_aggregate_cache_admits_hashset_growth_overlap_at_3_to_7_and_7_to_14(
 
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
+
+#[test]
+fn relationship_seeded_node_scan_prunes_unreferenced_wide_properties() {
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    let wide_body = "r".repeat(16 * 1024);
+    let mut nodes = Vec::new();
+    for id in 0..16i64 {
+        let node = store
+            .create_node(
+                &mut catalog,
+                "Doc",
+                BTreeMap::from([
+                    ("id".into(), Value::Int(id)),
+                    ("body".into(), Value::String(wide_body.clone())),
+                ]),
+            )
+            .unwrap();
+        nodes.push(node);
+    }
+    for id in 0..4usize {
+        store
+            .create_relationship(
+                &mut catalog,
+                nodes[id],
+                nodes[(id + 1) % nodes.len()],
+                "LINKS",
+                BTreeMap::from([("tag".into(), Value::String("hot".into()))]),
+            )
+            .unwrap();
+    }
+    let scan = || PhysicalPlan::RelationshipSeededNodeScan {
+        variable: "n".into(),
+        label: "Doc".into(),
+        rel_type: "LINKS".into(),
+        rel_properties: BTreeMap::from([("tag".into(), Value::String("hot".into()))]),
+        rel_property_in: None,
+        direction: hawdb_core::RelationshipDirection::Outgoing,
+    };
+    let projected_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "id".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "id".into(),
+            },
+        }],
+        input: Box::new(scan()),
+    };
+    let whole_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "node".into(),
+            expression: ProjectionExpression::Variable {
+                variable: "n".into(),
+            },
+        }],
+        input: Box::new(scan()),
+    };
+    let adapter = GraphStoreExecutionAdapter(&store);
+    let parameters = BTreeMap::new();
+    let run = |plan: &PhysicalPlan, memory: &ExecutionMemoryConfig, ledger: &QueryMemoryLedger| {
+        let mut external = hawdb_executor::external::NoExternalReadOperator;
+        let external = hawdb_executor::external::seed::BatchExternalReadAdapter::new(&mut external);
+        let observer = QueryExecutionObserver::new(plan);
+        let mut rows = Vec::new();
+        execute_binding_batches(
+            plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &adapter,
+                memory,
+                memory_ledger: ledger,
+                parameters: &parameters,
+                external: &external,
+                observer: &observer,
+                host_scorer: None,
+                task_context: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                rows.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        rows
+    };
+
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(512 * 1024),
+        blocking_operator_bytes: nz(128 * 1024),
+        batch_rows: nz(8),
+        batch_payload_bytes: nz(64 * 1024),
+        ..Default::default()
+    };
+    let projected_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let projected_rows = run(&projected_plan, &memory, &projected_ledger);
+    assert_eq!(
+        projected_rows
+            .iter()
+            .map(|r| r.values["id"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(0), Value::Int(1), Value::Int(2), Value::Int(3)]
+    );
+    assert_eq!(projected_ledger.snapshot().used_bytes, 0);
+
+    let whole_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let whole_rows = run(&whole_plan, &memory, &whole_ledger);
+    assert_eq!(whole_rows.len(), 4);
+    assert_eq!(whole_ledger.snapshot().used_bytes, 0);
+    assert!(
+        whole_rows.iter().all(|row| matches!(
+            &row.values["node"],
+            Value::Map(m) if m.contains_key("body")
+        )),
+        "whole node projection must retain body"
+    );
+    let projected_snap = projected_ledger.snapshot();
+    let whole_snap = whole_ledger.snapshot();
+    let ext_peak = |snap: &hawdb_executor::QueryMemoryLedgerSnapshot| {
+        snap.classes
+            .iter()
+            .find(|c| c.class == hawdb_executor::QueryMemoryClass::ExternalRead)
+            .map_or(0, |c| c.peak_bytes)
+    };
+    let projected_ext = ext_peak(&projected_snap);
+    let whole_ext = ext_peak(&whole_snap);
+    assert!(
+        projected_ext < whole_ext / 2,
+        "expected projected RelationshipSeededNodeScan ExternalRead peak ({projected_ext}) << whole ({whole_ext})"
+    );
+
+    // Exercise flush_first retry path with a tight batch payload budget.
+    let tight_memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(64 * 1024),
+        blocking_operator_bytes: nz(32 * 1024),
+        batch_rows: nz(8),
+        batch_payload_bytes: nz(2 * 1024),
+        ..Default::default()
+    };
+    let tight_ledger = QueryMemoryLedger::new(tight_memory.query_memory_bytes);
+    let tight_rows = run(&projected_plan, &tight_memory, &tight_ledger);
+    assert_eq!(tight_rows.len(), 4);
+    assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+}
