@@ -123,6 +123,118 @@ Source: `crates/core/src/error/resource.rs`.
 | `SharedPool` | `shared_pool` | — |
 | `FileSystem` | `file_system` | — |
 
+## `MemoryClass`
+
+Closed classification of the memory pool or class charged by a `ResourceBudgetError`.
+
+Source: `crates/core/src/error/resource.rs`.
+
+| Variant | Stable code (`as_str`) | Description |
+| --- | --- | --- |
+| `PipelineBatch` | `pipeline_batch` | — |
+| `BlockingState` | `blocking_state` | — |
+| `ExternalRead` | `external_read` | — |
+| `SpillStaging` | `spill_staging` | — |
+| `MorselOutput` | `morsel_output` | — |
+| `ResultMaterialization` | `result_materialization` | — |
+| `CheckpointWorkingMemory` | `checkpoint_working_memory` | — |
+| `MaterializedCheckpointSidecars` | `materialized_checkpoint_sidecars` | — |
+| `SchemaMigrationWorkingMemory` | `schema_migration_working_memory` | — |
+| `Scratch` | `scratch` | — |
+
+## `ResourceBudgetOption`
+
+Closed identifier for the configuration option, runtime grant, or constructor argument defining the effective boundary of a `ResourceBudgetError`.
+
+Source: `crates/core/src/error/resource.rs`.
+
+| Variant | Stable code (`as_str`) | Description |
+| --- | --- | --- |
+| `AppendMutationLimits` | `AppendMutationLimits` | — |
+| `ConsumerCandidateSessionRemainingBytes` | `ConsumerCandidateSession.remaining_bytes` | — |
+| `DiskAnnSearchOptionsMaxVisited` | `DiskAnnSearchOptions.max_visited` | — |
+| `ElasticMemoryPoolAvailableQueryCapacity` | `ElasticMemoryPool.available_query_capacity` | — |
+| `ElasticMemoryPolicyHardLimit` | `ElasticMemoryPolicy.hard_limit` | — |
+| `ElasticV2ConfigHardBytes` | `ElasticV2Config.hard_bytes` | — |
+| `ElasticV2ConfigPoolBytes` | `ElasticV2Config.pool_bytes` | — |
+| `ExecutionMemoryConfigBatchPayloadBytes` | `ExecutionMemoryConfig.batch_payload_bytes` | — |
+| `ExecutionMemoryConfigBlockingOperatorBytes` | `ExecutionMemoryConfig.blocking_operator_bytes` | — |
+| `ExecutionMemoryConfigMaxSpillBytes` | `ExecutionMemoryConfig.max_spill_bytes` | — |
+| `ExecutionMemoryConfigMaxSpillRuns` | `ExecutionMemoryConfig.max_spill_runs` | — |
+| `ExecutionMemoryConfigMaxTotalSpillBytes` | `ExecutionMemoryConfig.max_total_spill_bytes` | — |
+| `ExecutionMemoryConfigMaxTotalSpillRuns` | `ExecutionMemoryConfig.max_total_spill_runs` | — |
+| `ExecutionMemoryConfigMinSpillFreeBytes` | `ExecutionMemoryConfig.min_spill_free_bytes` | — |
+| `ExecutionMemoryConfigQueryMemoryBytes` | `ExecutionMemoryConfig.query_memory_bytes` | — |
+| `ExternalReadResultBudgetMaxMemoryBytes` | `ExternalReadResultBudget.max_memory_bytes` | — |
+| `GraphReadFoldLimitsStateBytes` | `GraphReadFoldLimits.state_bytes` | — |
+| `LexicalProjectionConfigMaxBlockBytes` | `LexicalProjectionConfig.max_block_bytes` | — |
+| `LexicalProjectionConfigMaxDocumentSourceBytes` | `LexicalProjectionConfig.max_document_source_bytes` | — |
+| `LexicalProjectionConfigMaxDocumentTokens` | `LexicalProjectionConfig.max_document_tokens` | — |
+| `LexicalProjectionConfigMaxQueryScoreEntries` | `LexicalProjectionConfig.max_query_score_entries` | — |
+| `LexicalProjectionConfigMaxSpillBytes` | `LexicalProjectionConfig.max_spill_bytes` | — |
+| `LexicalProjectionConfigMaxSpillRuns` | `LexicalProjectionConfig.max_spill_runs` | — |
+| `LexicalProjectionConfigMaxTermBytes` | `LexicalProjectionConfig.max_term_bytes` | — |
+| `LexicalProjectionConfigMiniDeltaBytes` | `LexicalProjectionConfig.mini_delta_bytes` | — |
+| `LexicalProjectionConfigQueryMemoryBytes` | `LexicalProjectionConfig.query_memory_bytes` | — |
+| `MutationLimitsMaxResultPayloadBytes` | `MutationLimits.max_result_payload_bytes` | — |
+| `MutationLimitsMaxResultRows` | `MutationLimits.max_result_rows` | — |
+| `OperatorMemoryTrackerNewBudgetBytes` | `OperatorMemoryTracker::new(budget_bytes)` | — |
+| `OperatorMemoryTrackerWithAccountBudgetBytes` | `OperatorMemoryTracker::with_account(budget_bytes)` | — |
+| `QueryMemoryAccountSiblingBudgetBytes` | `QueryMemoryAccount::sibling(budget_bytes)` | — |
+| `QueryMemoryAccountSubAccountBudget` | `QueryMemoryAccount::sub_account(budget)` | — |
+| `QueryMemoryLedgerAccountBudgetBytes` | `QueryMemoryLedger::account(budget_bytes)` | — |
+| `QueryMemoryLedgerNewBudgetBytes` | `QueryMemoryLedger::new(budget_bytes)` | — |
+| `RegisteredConsumerLimitsResidentBytes` | `RegisteredConsumerLimits.resident_bytes` | — |
+| `RelationalRowPageCompactionConfigMaxMaterializedCheckpointBytes { ... }` | `RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes` | — |
+| `RuntimeGovernorAvailableRetainedMemoryBytes` | `RuntimeGovernor.available_retained_memory_bytes` | — |
+| `RuntimePermitRequestMemoryBytes` | `RuntimePermit.request.memory_bytes` | — |
+| `RuntimePermitRequestResultBytes` | `RuntimePermit.request.result_bytes` | — |
+| `RuntimeTaskContextMemoryReservationMemoryBytes` | `RuntimeTaskContext.memory_reservation.memory_bytes` | — |
+| `RuntimeTaskContextMemoryReservationResultBytes` | `RuntimeTaskContext.memory_reservation.result_bytes` | — |
+| `RuntimeTaskContextWorkLimit` | `RuntimeTaskContext.work_limit` | — |
+| `SearchMetadataInspectionLimitsMaxDecodedBytes` | `SearchMetadataInspectionLimits.max_decoded_bytes` | — |
+| `SearchMetadataInspectionLimitsMaxManifestBytes` | `SearchMetadataInspectionLimits.max_manifest_bytes` | — |
+| `SearchMetadataInspectionLimitsMaxManifestEntries` | `SearchMetadataInspectionLimits.max_manifest_entries` | — |
+| `SearchOutOfCoreConfigMaxCandidateBlockBytes` | `SearchOutOfCoreConfig.max_candidate_block_bytes` | — |
+| `SearchOutOfCoreConfigMaxCandidateSpillBytes` | `SearchOutOfCoreConfig.max_candidate_spill_bytes` | — |
+| `SearchOutOfCoreConfigMaxHydratedBytes` | `SearchOutOfCoreConfig.max_hydrated_bytes` | — |
+| `SearchOutOfCoreConfigMaxHydratedDocuments` | `SearchOutOfCoreConfig.max_hydrated_documents` | — |
+| `SearchOutOfCoreConfigMaxMatchedSpanBytes` | `SearchOutOfCoreConfig.max_matched_span_bytes` | — |
+| `SearchOutOfCoreConfigMaxMutationWorkingBytes` | `SearchOutOfCoreConfig.max_mutation_working_bytes` | — |
+| `SearchOutOfCoreConfigMaxScoreEntries` | `SearchOutOfCoreConfig.max_score_entries` | — |
+| `SearchOutOfCoreConfigMaxVectorCandidates` | `SearchOutOfCoreConfig.max_vector_candidates` | — |
+| `SearchOutOfCoreConfigMaxVectorSearchWorkingBytes` | `SearchOutOfCoreConfig.max_vector_search_working_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxContentArtifactBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_content_artifact_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxDeltaOperations { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_delta_operations` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxDeltaWorkingBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_delta_working_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxDescriptorBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_descriptor_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxGenerationBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_generation_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxLogicalDocumentBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_logical_document_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxMetadataFieldBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_metadata_field_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxMetadataFields { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_metadata_fields` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxRecordBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_record_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_spool_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxUncompressedSegmentBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_uncompressed_segment_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsMaxVectorSegmentBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_vector_segment_bytes` | — |
+| `SearchOutOfCoreGenerationBuildOptionsRabitqBuildMemoryBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.rabitq_build_memory_bytes` | — |
+| `VectorIndexBuildOptionsMaxDocuments` | `VectorIndexBuildOptions.max_documents` | — |
+| `VectorIndexBuildOptionsSourceKeyBytes` | `VectorIndexBuildOptions.source.key_bytes` | — |
+| `VectorIndexLanguageBudgetIndexResultBytes` | `VectorIndexLanguageBudget.index_result_bytes` | — |
+| `VectorIndexLanguageBudgetIndexWorkingBytes` | `VectorIndexLanguageBudget.index_working_bytes` | — |
+| `VectorSearchExecutionOptionsMaxWorkingBytes` | `VectorSearchExecutionOptions.max_working_bytes` | — |
+| `AdmitSearchProjectionMaintenanceInputBytes` | `admit_search_projection_maintenance(input_bytes)` | — |
+| `ConsumerAllocationMaxPending` | `consumer_allocation::MAX_PENDING` | — |
+| `MaxCandidateWork` | `max_candidate_work` | — |
+| `MaxDescriptorBytes` | `max_descriptor_bytes` | — |
+| `MaxIntermediateRows` | `max_intermediate_rows` | — |
+| `MaxManifestBytes` | `max_manifest_bytes` | — |
+| `MergeSortRunsMemoryBudget` | `merge_sort_runs(memory_budget)` | — |
+| `RecursiveOutputPayloadBytes` | `recursive_output_payload_bytes(max_output_payload_bytes)` | — |
+| `RecursiveOutputRows` | `recursive_output_rows(max_intermediate_rows)` | — |
+| `RecursiveTotalWork` | `recursive_total_work(max_candidate_work)` | — |
+| `RecursiveWorkingRows` | `recursive_working_rows(max_intermediate_rows)` | — |
+| `TextSearchMaxCandidates` | `text_search.maxCandidates` | — |
+
 ## `VersionedMagic`
 
 Classification of a versioned magic header whose prefix is followed by a fixed number of ASCII decimal digits (and optional trailing suffix, such as `b"\0"`).

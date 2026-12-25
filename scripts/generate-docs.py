@@ -107,7 +107,7 @@ STRING_FUNCTION_NOTES: dict[str, str] = {
     ),
 }
 
-STRING_CONST_RE = re.compile(r'Self::(\w+)\s*=>\s*"([^"]+)"')
+STRING_CONST_RE = re.compile(r'Self::(\w+)\s*=>\s*(?:\{\s*)?"([^"]+)"')
 ARITY_ARM_RE = re.compile(r"Self::(\w+)\s*=>\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 ARITY_WILDCARD_RE = re.compile(r"_\s*=>\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 PUB_CONST_RE = re.compile(

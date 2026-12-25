@@ -464,9 +464,9 @@ mod tests {
                 let cause = if variant != 0 {
                     hawdb::HawDBError::WalRecoveryIo {
                         operation: if original_cause || variant == 2 {
-                            "read"
+                            hawdb::WalRecoveryOperation::ReadRetainedPrefix
                         } else {
-                            "write"
+                            hawdb::WalRecoveryOperation::WriteSuffixEvidence
                         },
                         kind: if original_cause || variant == 1 {
                             std::io::ErrorKind::UnexpectedEof
