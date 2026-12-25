@@ -2127,6 +2127,7 @@ fn failed_snapshot_publication_retains_the_last_generation_and_requires_reopen()
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn user_rejects_late_snapshot_success_after_post_wal_apply_failure() {
     for bounded in [false, true] {
         assert_late_snapshot_rejected(bounded, || crate::store::set_wal_apply_failpoint(Some(1)));
@@ -2144,6 +2145,7 @@ fn user_rejects_late_snapshot_success_after_uncertain_wal_append() {
     }
 }
 
+#[cfg(feature = "test-support")]
 fn assert_late_snapshot_rejected(bounded: bool, failure: impl FnOnce() + Send + 'static) {
     use crate::store::set_wal_apply_failpoint;
     // Given a callback that has already read an intact committed snapshot.

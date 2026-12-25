@@ -931,11 +931,12 @@ fn serializable_queued_cancellation_prevents_wal_and_publication() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn serializable_group_sync_failure_poisons_access_and_reopens_complete_transactions() {
     assert_group_sync_failure(None);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-support"))]
 #[test]
 fn disk_capacity_group_sync_failure_preserves_each_members_cause_and_recovery() {
     // ENOSPC is shared by supported Unix hosts; EDQUOT differs on Darwin.
@@ -945,6 +946,7 @@ fn disk_capacity_group_sync_failure_preserves_each_members_cause_and_recovery() 
     }
 }
 
+#[cfg(feature = "test-support")]
 fn assert_group_sync_failure(os_code: Option<i32>) {
     let path = super::super::unique_test_dir("serializable_sync_failure");
     let mut database = Database::open(&path).unwrap();

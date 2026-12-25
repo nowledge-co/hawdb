@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+#[cfg(feature = "test-support")]
 use crate::store::set_wal_apply_failpoint;
 use crate::{HawDBError, StorageResidencyMode};
 
@@ -343,6 +344,7 @@ fn wal_pressure_rejects_before_append_and_leaves_no_partial_mutation() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn user_rejects_existing_snapshots_after_post_wal_failure_until_reopen() {
     let path = unique_test_dir("post_wal_apply_poison");
     let mut db = Database::open(&path).unwrap();

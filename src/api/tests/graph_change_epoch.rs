@@ -371,6 +371,7 @@ fn append_and_initial_import_marker_commits_do_not_advance_it() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn a_poisoned_concurrent_database_refuses_to_report_it() {
     use std::num::{NonZeroU64, NonZeroUsize};
     let path = unique_test_dir("graph_change_epoch_poisoned");
@@ -423,6 +424,7 @@ fn a_poisoned_concurrent_database_refuses_to_report_it() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn a_poisoned_database_refuses_to_report_it_in_transactions_and_status() {
     let path = unique_test_dir("graph_change_epoch_poisoned_apply");
     let mut db = Database::open(&path).unwrap();

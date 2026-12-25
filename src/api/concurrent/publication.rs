@@ -551,7 +551,17 @@ mod tests {
 
     #[test]
     fn committed_read_publication_waits_for_group_durability() {
-        for fail_sync in [false, true] {
+        assert_committed_read_publication_waits_for_group_durability(false);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn committed_read_publication_waits_for_group_durability_after_sync_failure() {
+        assert_committed_read_publication_waits_for_group_durability(true);
+    }
+
+    fn assert_committed_read_publication_waits_for_group_durability(fail_sync: bool) {
+        {
             let path = std::env::temp_dir().join(format!(
                 "hawdb-read-publication-{}",
                 hawdb_core::generate_uuidv7().unwrap()
@@ -587,9 +597,12 @@ mod tests {
                     release_events
                         .recv_timeout(Duration::from_secs(30))
                         .unwrap();
+                    #[cfg(feature = "test-support")]
                     if fail_sync {
                         crate::store::set_wal_group_sync_failpoint(true);
                     }
+                    #[cfg(not(feature = "test-support"))]
+                    let _ = fail_sync;
                     Ok(result)
                 })
             });
