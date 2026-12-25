@@ -236,7 +236,9 @@ pub(super) fn evaluate<'a>(
                     .saturating_sub(std::mem::size_of::<Value>());
                 let value = computed.into_owned();
                 _seeds.grow(payload)?;
-                let Some(id) = seed_node_id(graph.store, &value)? else {
+                let Some(id) =
+                    seed_node_id(graph.store, account, graph.context.task_context, &value)?
+                else {
                     continue;
                 };
                 if !seen.insert(id) {
@@ -359,7 +361,12 @@ fn seed_identity(
         scope.work,
         Some(graph),
     )?;
-    seed_node_id(graph.store, value.as_ref())
+    seed_node_id(
+        graph.store,
+        account,
+        graph.context.task_context,
+        value.as_ref(),
+    )
 }
 
 /// The node bound in `binding`'s graph slots that `expression` evaluates to,
@@ -395,7 +402,12 @@ fn slot_node<'b>(
 /// node of the graph. A node value is a map holding `_id` and `labels`, the
 /// shape a MATCH import accepts; NULL, scalars, lists and other maps never
 /// equal one, and neither does a node-shaped map whose id names no node.
-fn seed_node_id(store: &dyn GraphExecutionRead, value: &Value) -> Result<Option<NodeId>> {
+fn seed_node_id(
+    store: &dyn GraphExecutionRead,
+    account: &QueryMemoryAccount,
+    work: Option<&RuntimeTaskContext>,
+    value: &Value,
+) -> Result<Option<NodeId>> {
     let Value::Map(entries) = value else {
         return Ok(None);
     };
@@ -406,6 +418,17 @@ fn seed_node_id(store: &dyn GraphExecutionRead, value: &Value) -> Result<Option<
         return Ok(None);
     };
     let id = NodeId(id);
+    if store.supports_projected_node_scans() {
+        let empty = BTreeSet::new();
+        let mut lease = None;
+        let mut admit = |bytes| {
+            lease = Some(crate::store::admit_graph_read(account, work, bytes)?);
+            Ok(())
+        };
+        return Ok(store
+            .projected_node_owned_admitted(id, None, &empty, &mut admit)?
+            .map(|_| id));
+    }
     Ok(store.node_owned(id)?.map(|_| id))
 }
 
@@ -636,4 +659,52 @@ fn read_node<'a>(
     allocated(node_value_bytes(&node, catalog), Some(account), || {
         node_value(&node, catalog)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::tests::store::ReadFixture;
+    use crate::{QueryMemoryClass, QueryMemoryLedger};
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn seed_node_id_uses_zero_property_projected_existence_check() {
+        let store = ReadFixture {
+            nodes: vec![NodeRecord {
+                id: NodeId(7),
+                labels: BTreeSet::new(),
+                properties: BTreeMap::from([("blob".into(), Value::String("x".repeat(16 * 1024)))]),
+            }],
+            supports_projected_node_scans: true,
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(4096).unwrap());
+        let account = ledger.account(
+            QueryMemoryClass::ExternalRead,
+            "seed_node_id test",
+            NonZeroUsize::new(4096).unwrap(),
+        );
+        let value = Value::Map(BTreeMap::from([
+            ("_id".into(), Value::Int(7)),
+            ("labels".into(), Value::List(vec![])),
+        ]));
+        assert_eq!(
+            seed_node_id(&store, &account, None, &value).unwrap(),
+            Some(NodeId(7))
+        );
+        let missing = Value::Map(BTreeMap::from([
+            ("_id".into(), Value::Int(99)),
+            ("labels".into(), Value::List(vec![])),
+        ]));
+        assert_eq!(
+            seed_node_id(&store, &account, None, &missing).unwrap(),
+            None
+        );
+        assert_eq!(store.node_owned_reads.get(), 0);
+        assert_eq!(store.projected_node_reads.get(), 1);
+        assert_eq!(store.node_copies.get(), 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert!(ledger.snapshot().peak_bytes > 0 && ledger.snapshot().peak_bytes < 1024);
+    }
 }

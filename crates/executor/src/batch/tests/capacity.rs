@@ -423,3 +423,121 @@ fn indexed_batch_lookup_keeps_cancellation_before_the_next_owned_source_copy() {
 fn unindexed_batch_lookup_keeps_cancellation_before_the_next_owned_source_copy() {
     run_batch_lookup_source_cancellation(false);
 }
+
+#[test]
+fn node_column_lookup_fallback_prunes_unreferenced_wide_properties() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Memory");
+    let wide = "w".repeat(16 * 1024);
+    let store = store::ReadFixture {
+        nodes: (0..8)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    ("embedding_blob".into(), Value::String(wide.clone())),
+                ]),
+            })
+            .collect(),
+        supports_projected_node_scans: true,
+        ..Default::default()
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+        batch_rows: NonZeroUsize::new(16).unwrap(),
+        ..Default::default()
+    };
+    let input = || {
+        Box::new(PhysicalPlan::UnwindExec {
+            variable: "ext_id".into(),
+            rows: vec![Value::Int(7)],
+        })
+    };
+    let run_case = |label_name: &str, whole: bool, limit: Option<usize>| -> (usize, usize) {
+        let lookup = PhysicalPlan::NodeColumnLookupExec {
+            variable: "n".into(),
+            label: label_name.into(),
+            property: "id".into(),
+            column: "ext_id".into(),
+            optional: false,
+            node_visibility_predicate: None,
+            input: input(),
+        };
+        let proj = PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                name: "out".into(),
+                expression: if whole {
+                    ProjectionExpression::Variable {
+                        variable: "n".into(),
+                    }
+                } else {
+                    ProjectionExpression::Property {
+                        variable: "n".into(),
+                        property: "id".into(),
+                    }
+                },
+            }],
+            input: Box::new(lookup),
+        };
+        let plan = match limit {
+            Some(limit) => PhysicalPlan::LimitExec {
+                offset: 0,
+                limit: Some(limit),
+                input: Box::new(proj),
+            },
+            None => proj,
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = QueryExecutionObserver::new(&plan);
+        let parameters = BTreeMap::new();
+        let mut external = NoExternalReadOperator;
+        let external = BatchExternalReadAdapter::new(&mut external);
+        let mut rows = Vec::new();
+        execute_binding_batches(
+            &plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &store,
+                parameters: &parameters,
+                external: &external,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                host_scorer: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                rows.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        if whole {
+            assert!(rows[0].values["out"].to_string().contains("embedding_blob"));
+        } else {
+            assert_eq!(rows[0].values["out"], Value::Int(7));
+        }
+        let snap = ledger.snapshot();
+        assert_eq!(snap.used_bytes, 0);
+        let ext = snap
+            .classes
+            .iter()
+            .find(|c| c.class == QueryMemoryClass::ExternalRead)
+            .map_or(0, |c| c.peak_bytes);
+        (snap.peak_bytes, ext)
+    };
+
+    let (proj_lim_peak, proj_lim_ext) = run_case("Memory", false, Some(1));
+    let (whole_lim_peak, whole_lim_ext) = run_case("Memory", true, Some(1));
+    let (proj_unlab_peak, proj_unlab_ext) = run_case("", false, None);
+    let (whole_unlab_peak, whole_unlab_ext) = run_case("", true, None);
+    assert!(proj_lim_peak < whole_lim_peak);
+    assert!(proj_unlab_peak < whole_unlab_peak);
+    assert!(proj_lim_ext * 4 < whole_lim_ext);
+    assert!(proj_unlab_ext * 4 < whole_unlab_ext);
+}
