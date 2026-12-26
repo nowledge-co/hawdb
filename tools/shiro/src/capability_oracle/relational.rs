@@ -425,3 +425,50 @@ mod tests {
         assert_eq!(cents(9_007_199_254_740_993_015), 900_719_925_474_099_302);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn search_graph_join_matches_seeded_bags() {
+    use hawdb::{Database, QueryRequest, ReadSnapshotBudget, SqlQueryRequest, Value};
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE hits (id BIGINT PRIMARY KEY, target BIGINT)")
+        .unwrap();
+    for id in [0, 2, 2, 3, 5] {
+        db.query(&format!("CREATE (:Item {{id:{id}}})")).unwrap();
+    }
+    for seed in 0..12i64 {
+        let mut expected = Vec::new();
+        for i in 0..seed {
+            let key = (i * 17 + seed * 7) % 8;
+            let id = seed * 100 + i;
+            db.query_sql_with_params(
+                "INSERT INTO hits (id,target) VALUES ($1,$2)",
+                &[Value::Int(id), Value::Int(key)],
+            )
+            .unwrap();
+            for target in [0, 2, 2, 3, 5] {
+                if target == key {
+                    expected.push((Value::Int(id), Value::Int(key)));
+                }
+            }
+        }
+        let mut read = db
+            .begin_read_transaction()
+            .unwrap()
+            .into_bounded(ReadSnapshotBudget {
+                max_rows: 64,
+                max_payload_bytes: 65536,
+            });
+        let out=read.query_search_graph_join(
+            SqlQueryRequest::new("SELECT id, target FROM hits WHERE id >= $1").with_params(&[Value::Int(seed*100)]),
+            QueryRequest::new("UNWIND $search_hits AS h WITH h.id AS source, h.target AS k MATCH (n:Item {id:k}) RETURN source, n.id AS matched ORDER BY source")
+        ).unwrap();
+        let actual: Vec<_> = out
+            .output
+            .rows
+            .iter()
+            .map(|r| (r["source"].clone(), r["matched"].clone()))
+            .collect();
+        assert_eq!(actual, expected, "seed={seed}");
+    }
+}

@@ -104,3 +104,30 @@ For `[4, 9, 4]`, if only 4 exists once, the ranks are 1 and 3. Filtering,
 duplicate IDs and pagination never renumber the input. Null elements have
 positions. Both a literal `null` and a null list parameter produce no rows. Use an explicit `ORDER BY` to request
 output order. This subset excludes writes and correlated list expressions.
+
+## Batch a thread search into a graph read
+
+On a bounded read snapshot, call `query_search_graph_join` with a
+`SqlQueryRequest` and a `QueryRequest`. The SQL stage can use an index:
+
+```sql
+SELECT id, score FROM text_search('messages_text', $1, top_k => $2)
+ORDER BY score DESC, id
+```
+
+The graph stage receives the projected rows in the reserved parameter
+`$search_hits`. Bind ordinary graph parameters such as `$space` separately.
+
+```cypher
+UNWIND $search_hits AS hit
+WITH hit.id AS key, hit.score AS score
+MATCH (m:Message {id:key})
+WHERE m.space = $space
+RETURN m.id AS id, score ORDER BY score DESC, id
+```
+
+One bounded SQL result is materialized as maps for one profiled graph read.
+Project only needed fields. Both stages count against the snapshot budget,
+including SQL rows consumed before a graph refusal. SQL authorization and
+filters belong in the source. Graph visibility applies only to the graph read.
+Missing matches can reduce the result below the SQL candidate count.

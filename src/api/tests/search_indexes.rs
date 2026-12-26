@@ -2223,3 +2223,72 @@ fn search_index_language_analyzers_stem_oracle_and_dump() {
 }
 
 mod scan;
+
+#[test]
+fn search_graph_join_batches_bm25_and_preserves_limits() {
+    use crate::{QueryRequest, ReadSnapshotBudget, SqlQueryRequest};
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    for id in 1..=3 {
+        insert(&mut db, id, "public", Some("deploy"));
+    }
+    db.query_sql(INDEX).unwrap();
+    for id in [1, 1, 3] {
+        db.query(&format!("CREATE (:Message {{id:{id}, space:'public'}})"))
+            .unwrap();
+    }
+    let params = [Value::String("deploy".into()), Value::Int(3)];
+    let source = SqlQueryRequest::new(SEARCH).with_params(&params);
+    let graph_params =
+        std::collections::BTreeMap::from([("space".into(), Value::String("public".into()))]);
+    let graph = QueryRequest::new("UNWIND $search_hits AS hit WITH hit.id AS key, hit.score AS score MATCH (m:Message {id:key}) WHERE m.space = $space RETURN m.id AS id, score ORDER BY id").with_params(&graph_params);
+    let snapshot = |max_rows| ReadSnapshotBudget {
+        max_rows,
+        max_payload_bytes: 4096,
+    };
+    let mut read = db
+        .begin_read_transaction()
+        .unwrap()
+        .into_bounded(snapshot(6));
+    let expected = search(&mut db, "deploy", 3);
+    db.query("CREATE (:Message {id:2, space:'public'})")
+        .unwrap();
+    let out = read.query_search_graph_join(source, graph).unwrap().output;
+    assert_eq!(out.rows.len(), 3);
+    for (row, id) in out.rows.iter().zip([1, 1, 3]) {
+        assert_eq!(row["id"], Value::Int(id));
+        assert_eq!(
+            row["score"],
+            Value::Float(expected.iter().find(|(key, _)| *key == id).unwrap().1)
+        );
+    }
+    assert_eq!(read.usage().sql_statement_count, 1);
+    assert_eq!(read.usage().cypher_statement_count, 1);
+    assert_eq!(read.usage().output_rows, 6);
+    let mut short = db
+        .begin_read_transaction()
+        .unwrap()
+        .into_bounded(snapshot(6));
+    assert!(short.query_search_graph_join(source, graph).is_err());
+    assert_eq!(short.usage().output_rows, 3);
+    let conflict = std::collections::BTreeMap::from([("search_hits".into(), Value::Null)]);
+    assert!(short
+        .query_search_graph_join(source, graph.with_params(&conflict))
+        .is_err());
+    assert_eq!(short.usage().sql_statement_count, 1);
+    let absent = [Value::String("absent".into()), Value::Int(3)];
+    let empty = short
+        .query_search_graph_join(SqlQueryRequest::new(SEARCH).with_params(&absent), graph)
+        .unwrap();
+    assert!(empty.output.rows.is_empty());
+    assert_eq!(empty.output.schema().columns(), ["id", "score"]);
+    let mut tiny = db
+        .begin_read_transaction()
+        .unwrap()
+        .into_bounded(ReadSnapshotBudget {
+            max_rows: 8,
+            max_payload_bytes: 1,
+        });
+    assert!(tiny.query_search_graph_join(source, graph).is_err());
+    assert_eq!(tiny.usage().output_rows, 0);
+}

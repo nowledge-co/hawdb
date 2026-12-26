@@ -57,3 +57,16 @@ impl EmbeddedReadSnapshot<'_> {
         search_projection::execute(&mut source, sql, params, remaining)
     }
 }
+
+impl EmbeddedReadSnapshot<'_> {
+    /// Execute a SQL-to-Cypher join under this snapshot's shared limits.
+    /// The graph statement receives the SQL projection in `$search_hits`.
+    pub fn query_search_graph_join(
+        &mut self,
+        source: crate::SqlQueryRequest<'_>,
+        graph: crate::QueryRequest<'_>,
+    ) -> Result<BoundedReadQueryOutput> {
+        self.transaction
+            .search_graph_join_with_external(source, graph, &mut self.external)
+    }
+}
