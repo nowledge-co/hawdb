@@ -179,6 +179,8 @@ mod search_read;
 mod search_refresh_health;
 mod system_schema;
 use resident_read::ResidentProjectionRef;
+mod graph_top_k;
+pub use graph_top_k::GraphTopK;
 mod handle;
 mod owned_transaction;
 mod registered_search;

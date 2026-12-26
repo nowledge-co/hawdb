@@ -382,7 +382,7 @@ pub use embedded_store::{
     EmbeddedServingPathReadiness, EmbeddedStorageReclamationReport, EmbeddedStorageRecoveryReport,
     EmbeddedStore, EmbeddedStoreHandle, EmbeddedStoreOpenOptions, EmbeddedStoreOpenReport,
     ExhaustiveSearchCandidates, GraphMode, GraphOnlySearchProjectionRebuild,
-    GraphReadRouteEvidenceKind, GraphReadRouteOwner, GraphReadRouteSpec,
+    GraphReadRouteEvidenceKind, GraphReadRouteOwner, GraphReadRouteSpec, GraphTopK,
     IncrementalSearchMaintenanceOptions, InitialImportProjectionPending,
     LibraryProductionPathSummary, LibraryReadinessReport, NowledgeQueryRuntimePreflightProbe,
     NowledgeQueryRuntimePreflightProbeReport, NowledgeQueryRuntimePreflightReport,
