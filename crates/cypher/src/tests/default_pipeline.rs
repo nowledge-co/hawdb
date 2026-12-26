@@ -15,6 +15,37 @@
 use crate::{parse, ClauseKind, Statement};
 
 #[test]
+fn quantified_edge_rejects_unsupported_group_semantics() {
+    for group in [
+        "(()-[:R]->()){2,1}",
+        "(()-[:R]->()){0}",
+        "(()-[:R]->()){1,257}",
+        "(()-[:R]->()){1,}",
+        "(()-[]->()){1,2}",
+        "(()-[:R {k:1}]->()){1,2}",
+        "(()-[:R WHERE true]->()){1,2}",
+        "(()-[r:R]->()){2}",
+        "((x)-[:R]->()){2}",
+        "(()-[:R*2]->()){2}",
+        "(()-[:R]->()){1.5}",
+        "(()-[:R]->()){1,18446744073709551616}",
+    ] {
+        let q = format!("MATCH (a) {group} (b) RETURN b");
+        assert!(crate::parse(&q).is_err(), "{q}");
+    }
+    assert!(crate::parse("CREATE (a) (()-[:R]->()){1} (b)").is_err());
+    for q in [
+        "MATCH (a) (()-[:R]->()){1} (b) DELETE b",
+        "MATCH (a) (()-[:R]->()){1} (b) DETACH DELETE b",
+        "MATCH p = shortestPath((a) (()-[:R]->()){1,2} (b)) RETURN p",
+        "OPTIONAL MATCH (a) (()-[:R]->()){1,2} (b) RETURN b",
+    ] {
+        assert!(crate::parse(q).is_err(), "{q}");
+    }
+    assert!(crate::parse("MATCH (a)-[:R]->(b) DETACH DELETE b").is_ok());
+}
+
+#[test]
 fn public_match_parser_retains_ordered_clauses_and_original_spans() {
     let cases = [
         (

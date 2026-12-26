@@ -74,6 +74,16 @@ impl Transformer<'_> {
         depth: usize,
         anonymous: &mut usize,
     ) -> Result<MatchPattern> {
+        self.pattern_with_groups(node, depth, anonymous, false)
+    }
+
+    fn pattern_with_groups(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+        anonymous: &mut usize,
+        allow_groups: bool,
+    ) -> Result<MatchPattern> {
         let function = self.tree.child(node, rule_id!("p_function")).map(|id| {
             if self.text(id).eq_ignore_ascii_case("shortestPath") {
                 PathSearch::AnyShortest
@@ -126,7 +136,40 @@ impl Transformer<'_> {
             };
             let mut search = PathSearch::All;
             let (mut min_hops, mut max_hops) = (1, 1);
-            if let Some(hops) = self.tree.child(body, rule_id!("p_hops")) {
+            let hops = self.tree.child(body, rule_id!("p_hops"));
+            if let Some(lower) = self.tree.child(step, rule_id!("p_min")) {
+                // Anonymous inner nodes add no bindings or constraints. Only
+                // this shape can reuse one variable-length trail unchanged.
+                if !allow_groups
+                    || function.is_some()
+                    || variable.is_some()
+                    || hops.is_some()
+                    || rel_type.is_empty()
+                    || self.tree.child(body, rule_id!("v_properties")).is_some()
+                {
+                    return Err(
+                        self.error(step, "quantified MATCH requires an anonymous typed edge")
+                    );
+                }
+                let bound = |id| {
+                    self.text(id)
+                        .parse::<usize>()
+                        .map_err(|_| self.error(id, "invalid path bound"))
+                };
+                min_hops = bound(lower)?;
+                max_hops = self
+                    .tree
+                    .child(step, rule_id!("p_max"))
+                    .map(bound)
+                    .transpose()?
+                    .unwrap_or(min_hops);
+                if min_hops > max_hops || !(1..=256).contains(&max_hops) {
+                    return Err(self.error(
+                        step,
+                        "quantified edge requires 0 <= min <= max and 1 <= max <= 256",
+                    ));
+                }
+            } else if let Some(hops) = hops {
                 if let Some(selector) = self.tree.child(hops, rule_id!("p_selector")) {
                     search = if self.tokens[self.tree.node(selector).start]
                         .is_keyword(self.input, "ANY")
@@ -185,6 +228,9 @@ impl Transformer<'_> {
                 .transpose()?
                 .unwrap_or_default();
             let predicate = self.fold_where(body, depth, anonymous)?.map(Box::new);
+            if predicate.is_some() && self.tree.child(step, rule_id!("p_min")).is_some() {
+                return Err(self.error(step, "quantified edges do not support inline predicates"));
+            }
             let relationship = self.source(
                 edge,
                 RelationshipPatternKind {
@@ -243,7 +289,12 @@ impl Transformer<'_> {
                     .min(4);
                 let mut result = Vec::new();
                 for pattern in self.iter_named_children(patterns, rule_id!("p_pattern")) {
-                    let pattern = self.pattern(pattern, depth, anonymous)?;
+                    let pattern = self.pattern_with_groups(
+                        pattern,
+                        depth,
+                        anonymous,
+                        name == "match_clause",
+                    )?;
                     if result.is_empty() {
                         result.reserve_exact(initial_capacity);
                     }
