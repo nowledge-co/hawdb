@@ -15,6 +15,9 @@
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 #[doc(hidden)]
+pub mod contracts;
+
+#[doc(hidden)]
 pub mod evidence_json;
 
 #[doc(hidden)]

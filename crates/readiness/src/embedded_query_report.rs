@@ -28,8 +28,8 @@ use hawdb_plan_cache::PlanCacheLookup;
 use hawdb_storage::scan::{ScanPruningReport, ScanPruningStrategy};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use crate::contracts::EmbeddedQueryExecutionPath;
 pub use hawdb_evidence::inventory::QUERY_REPORT_PROTOCOL;
-pub use hawdb_nowledge_contracts::EmbeddedQueryExecutionPath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FastPathClassification {
@@ -586,7 +586,7 @@ mod tests {
     fn query_execution_path_reexports_the_shared_contract_type() {
         assert_eq!(
             TypeId::of::<EmbeddedQueryExecutionPath>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedQueryExecutionPath>()
+            TypeId::of::<crate::contracts::EmbeddedQueryExecutionPath>()
         );
     }
 

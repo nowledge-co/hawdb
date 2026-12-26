@@ -89,7 +89,7 @@ pub use hawdb_readiness::cutover::{
     CutoverControls, CutoverControlsReport, ReadControl, WorkControl,
 };
 
-pub use hawdb_nowledge_contracts::{
+pub use hawdb_readiness::contracts::{
     EmbeddedReadSnapshotBudget, EmbeddedReadSnapshotReport, EmbeddedStorageRecoveryReport,
     StorageLifecycleActionKind, StorageLifecycleDecision, READ_SNAPSHOT_REPORT_PROTOCOL,
     STORAGE_LIFECYCLE_DECISION_PROTOCOL,
@@ -104,15 +104,15 @@ mod storage_lifecycle_facade_tests {
     fn facade_reexports_storage_lifecycle_contracts_without_conversion() {
         assert_eq!(
             TypeId::of::<EmbeddedStorageRecoveryReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedStorageRecoveryReport>(),
+            TypeId::of::<hawdb_readiness::contracts::EmbeddedStorageRecoveryReport>(),
         );
         assert_eq!(
             TypeId::of::<StorageLifecycleDecision>(),
-            TypeId::of::<hawdb_nowledge_contracts::StorageLifecycleDecision>(),
+            TypeId::of::<hawdb_readiness::contracts::StorageLifecycleDecision>(),
         );
         assert_eq!(
             TypeId::of::<StorageLifecycleActionKind>(),
-            TypeId::of::<hawdb_nowledge_contracts::StorageLifecycleActionKind>(),
+            TypeId::of::<hawdb_readiness::contracts::StorageLifecycleActionKind>(),
         );
     }
 
@@ -120,15 +120,15 @@ mod storage_lifecycle_facade_tests {
     fn facade_reexports_read_snapshot_contracts_without_conversion() {
         assert_eq!(
             TypeId::of::<EmbeddedReadSnapshotBudget>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedReadSnapshotBudget>(),
+            TypeId::of::<hawdb_readiness::contracts::EmbeddedReadSnapshotBudget>(),
         );
         assert_eq!(
             TypeId::of::<EmbeddedReadSnapshotReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedReadSnapshotReport>(),
+            TypeId::of::<hawdb_readiness::contracts::EmbeddedReadSnapshotReport>(),
         );
         assert_eq!(
             READ_SNAPSHOT_REPORT_PROTOCOL,
-            hawdb_nowledge_contracts::READ_SNAPSHOT_REPORT_PROTOCOL,
+            hawdb_readiness::contracts::READ_SNAPSHOT_REPORT_PROTOCOL,
         );
     }
 }

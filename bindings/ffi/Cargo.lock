@@ -402,7 +402,6 @@ dependencies = [
  "hawdb-explain",
  "hawdb-fuzz-contracts",
  "hawdb-integrity",
- "hawdb-nowledge-contracts",
  "hawdb-optimizer",
  "hawdb-optimizer-relational",
  "hawdb-plan-cache",
@@ -584,18 +583,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hawdb-nowledge-contracts"
-version = "0.57.0"
-dependencies = [
- "hawdb-core",
- "hawdb-qos",
- "hawdb-search",
- "hawdb-storage",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "hawdb-optimizer"
 version = "0.57.0"
 dependencies = [
@@ -681,8 +668,8 @@ dependencies = [
  "hawdb-cypher",
  "hawdb-evidence",
  "hawdb-executor",
- "hawdb-nowledge-contracts",
  "hawdb-plan-cache",
+ "hawdb-qos",
  "hawdb-route-ownership",
  "hawdb-search",
  "hawdb-storage",

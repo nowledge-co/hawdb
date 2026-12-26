@@ -32,7 +32,6 @@ SOURCE_ROOTS = (
     "crates/search/src",
     "crates/relational/src",
     "crates/vector-projection/src",
-    "crates/nowledge-contracts/src",
     "crates/readiness/src",
 )
 FIELD = re.compile(r"\bpub(?:\([^)]*\))?\s+(\w*truncat\w*)\s*:")

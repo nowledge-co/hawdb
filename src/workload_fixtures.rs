@@ -27,7 +27,7 @@ use crate::{
 use std::collections::BTreeMap;
 
 pub use hawdb_evidence::replacement_contract::NOWLEDGE_GRAPH_ROUTE_WORKLOAD_FIXTURE_PROTOCOL;
-pub use hawdb_nowledge_contracts::{
+pub use hawdb_readiness::contracts::{
     NowledgeGraphRouteWorkloadBoundedExpansionReport, NowledgeGraphRouteWorkloadFixtureOptions,
     NowledgeGraphRouteWorkloadFixtureReport, NowledgeGraphRouteWorkloadQueryReport,
     NowledgeGraphRouteWorkloadRouteReport, NowledgeSearchMetadataWorkloadReport,
@@ -748,36 +748,37 @@ mod tests {
     fn root_facade_preserves_workload_contract_type_identity() {
         assert_eq!(
             TypeId::of::<EmbeddedQueryExecutionPath>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedQueryExecutionPath>()
+            TypeId::of::<hawdb_readiness::contracts::EmbeddedQueryExecutionPath>()
         );
         assert_eq!(
             TypeId::of::<NowledgeGraphRouteWorkloadFixtureOptions>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeGraphRouteWorkloadFixtureOptions>()
+            TypeId::of::<hawdb_readiness::contracts::NowledgeGraphRouteWorkloadFixtureOptions>()
         );
         assert_eq!(
             TypeId::of::<NowledgeGraphRouteWorkloadFixtureReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeGraphRouteWorkloadFixtureReport>()
+            TypeId::of::<hawdb_readiness::contracts::NowledgeGraphRouteWorkloadFixtureReport>()
         );
         assert_eq!(
             TypeId::of::<NowledgeGraphRouteWorkloadBoundedExpansionReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeGraphRouteWorkloadBoundedExpansionReport>(
-            )
+            TypeId::of::<
+                hawdb_readiness::contracts::NowledgeGraphRouteWorkloadBoundedExpansionReport,
+            >()
         );
         assert_eq!(
             TypeId::of::<NowledgeSearchMetadataWorkloadReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeSearchMetadataWorkloadReport>()
+            TypeId::of::<hawdb_readiness::contracts::NowledgeSearchMetadataWorkloadReport>()
         );
         assert_eq!(
             TypeId::of::<NowledgeSourceProjectionWorkloadReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeSourceProjectionWorkloadReport>()
+            TypeId::of::<hawdb_readiness::contracts::NowledgeSourceProjectionWorkloadReport>()
         );
         assert_eq!(
             TypeId::of::<NowledgeGraphRouteWorkloadRouteReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeGraphRouteWorkloadRouteReport>()
+            TypeId::of::<hawdb_readiness::contracts::NowledgeGraphRouteWorkloadRouteReport>()
         );
         assert_eq!(
             TypeId::of::<NowledgeGraphRouteWorkloadQueryReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeGraphRouteWorkloadQueryReport>()
+            TypeId::of::<hawdb_readiness::contracts::NowledgeGraphRouteWorkloadQueryReport>()
         );
     }
 

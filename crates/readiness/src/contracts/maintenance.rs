@@ -14,7 +14,7 @@
 
 //! Host-neutral JSON representation of background-maintenance summaries.
 
-use crate::{BackgroundMaintenanceSummary, BackgroundMaintenanceSummaryItem};
+use crate::contracts::{BackgroundMaintenanceSummary, BackgroundMaintenanceSummaryItem};
 use hawdb_qos::{LocalQosClassSnapshot, LocalQosSnapshot};
 
 const BACKGROUND_MAINTENANCE_ESTIMATED_BYTES_PER_OPERATION: u64 = 1024;
@@ -380,7 +380,7 @@ fn insert_json<T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::background_maintenance_summary_to_json;
-    use crate::BackgroundMaintenanceSummary;
+    use crate::contracts::BackgroundMaintenanceSummary;
 
     #[test]
     fn summary_json_preserves_empty_contract_shape() {

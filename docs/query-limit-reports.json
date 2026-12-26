@@ -8,7 +8,6 @@
     "crates/search/src",
     "crates/relational/src",
     "crates/vector-projection/src",
-    "crates/nowledge-contracts/src",
     "crates/readiness/src"
   ],
   "reports": [
@@ -32,7 +31,7 @@
     },
     {
       "kind": "field",
-      "path": "crates/nowledge-contracts/src/workload.rs",
+      "path": "crates/readiness/src/contracts/workload.rs",
       "name": "truncated",
       "count": 1,
       "classification": "diagnostic",
