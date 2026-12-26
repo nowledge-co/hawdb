@@ -192,10 +192,12 @@ impl PersistedStage {
     fn save_checkpoint(&self, checkpoint: &mut StoredCheckpoint) -> Result<()> {
         checkpoint.updated_unix_secs = now_unix_secs();
         let bytes = serde_json::to_vec_pretty(checkpoint).map_err(|error| {
-            HawDBError::Storage(format!(
-                "serialize rebuild checkpoint {}: {error}",
-                self.checkpoint_path().display()
-            ))
+            HawDBError::or_stop(&error, || {
+                HawDBError::Storage(format!(
+                    "serialize rebuild checkpoint {}: {error}",
+                    self.checkpoint_path().display()
+                ))
+            })
         })?;
         let sha = sha256_hex(&bytes);
         write_atomic_synced(&self.path, &self.checkpoint_path(), &bytes)?;
@@ -425,9 +427,11 @@ impl EmbeddedStoreHandle {
                 &mut |document, _| {
                     let mut line = serde_json::to_vec(&SpoolDocument::from_doc(&document))
                         .map_err(|error| {
-                            HawDBError::Storage(format!(
-                                "serialize rebuild spool document: {error}"
-                            ))
+                            HawDBError::or_stop(&error, || {
+                                HawDBError::Storage(format!(
+                                    "serialize rebuild spool document: {error}"
+                                ))
+                            })
                         })?;
                     line.push(b'\n');
                     writer.write_all(&line)?;
@@ -436,9 +440,11 @@ impl EmbeddedStoreHandle {
                     Ok(())
                 },
             )?;
-            let inner = writer
-                .into_inner()
-                .map_err(|error| HawDBError::Storage(format!("flush rebuild spool: {error}")))?;
+            let inner = writer.into_inner().map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!("flush rebuild spool: {error}"))
+                })
+            })?;
             inner.sync_all()?;
             drop(inner);
 
@@ -495,7 +501,9 @@ impl EmbeddedStoreHandle {
                     continue;
                 }
                 let doc: SpoolDocument = serde_json::from_str(&line).map_err(|error| {
-                    HawDBError::Storage(format!("decode rebuild spool document: {error}"))
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Storage(format!("decode rebuild spool document: {error}"))
+                    })
                 })?;
                 writer.queue_upsert(doc.into_doc())?;
                 while !writer.ready_for_input() {
@@ -839,17 +847,21 @@ fn try_lock_stage(stage_path: &Path) -> Result<hawdb_storage::file_io::Publicati
         .truncate(false)
         .open(&lock_path)
         .map_err(|error| {
-            HawDBError::Storage(format!(
-                "open resumable rebuild lock {}: {error}",
-                lock_path.display()
-            ))
+            HawDBError::or_stop(&error, || {
+                HawDBError::Storage(format!(
+                    "open resumable rebuild lock {}: {error}",
+                    lock_path.display()
+                ))
+            })
         })?;
     file.try_lock_owned().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => HawDBError::ProjectionBusy,
-        std::fs::TryLockError::Error(error) => HawDBError::Storage(format!(
-            "acquire resumable rebuild lock {}: {error}",
-            lock_path.display()
-        )),
+        std::fs::TryLockError::Error(error) => HawDBError::or_stop(&error, || {
+            HawDBError::Storage(format!(
+                "acquire resumable rebuild lock {}: {error}",
+                lock_path.display()
+            ))
+        }),
     })
 }
 
