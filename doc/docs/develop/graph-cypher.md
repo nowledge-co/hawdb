@@ -69,6 +69,35 @@ node with no matches contributes no rows. The local order chooses survivors.
 Use an outer ORDER BY to order the final rows. General nested queries,
 writes, WHERE clauses inside the call, DISTINCT and SKIP are outside this subset.
 
+## Hybrid search with a graph membership filter
+
+Use `EmbeddedReadSnapshot::search_graph_top_k` with a hybrid
+`SearchCandidateRequest` at offset zero. Set `limit` to K and
+`rank_window` to the maximum candidate horizon, at least K.
+Pass a trusted, deterministic, row-local Cypher predicate as a
+`QueryRequest`. For example, given qualified projection keys in
+`Memory.document_id`:
+
+```cypher
+FOR candidate IN $candidate_ids WITH OFFSET pos
+MATCH (m:Memory {document_id:candidate})
+WHERE m.space_id = $space
+RETURN DISTINCT pos
+```
+
+Return only the matching page positions. Do not apply pagination,
+aggregation across candidates or re-ranking inside the predicate.
+Apply tenant filters to search as well as graph visibility. Each page
+starts at offset zero in the Cypher list. HawDB restores fused order and
+scores even if the predicate returns positions out of order.
+
+Retrieval starts with K and doubles the next page size up to the remaining
+horizon. The child rank window stays fixed. Additional pages may repeat
+retrieval work. Stop at K matches, end of ranked results or the horizon.
+Budget failures return errors. A short bounded result does not prove
+exhaustion outside that window or exact retrieval from ANN.
+`GraphTopK` reports the page count, candidates read and last search report.
+
 ## Graph analytics
 
 When compiled with the `graph-analytics` feature (enabled by default), HawDB builds immutable, rebuildable CSR/CSC projections and exposes:

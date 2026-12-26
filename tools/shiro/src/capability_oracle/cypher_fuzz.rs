@@ -756,3 +756,82 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "full-text-search")]
+#[test]
+fn graph_top_k_matches_full_ranked_semijoin() {
+    use hawdb::{
+        EmbeddedGraph, EmbeddedReadSnapshotBudget, EmbeddedStore, EmbeddedStoreHandle, GraphMode,
+        QueryRequest, SearchCandidateRequest, SearchIndex, SearchProjection, SearchProjectionDelta,
+        SearchProjectionKind, SearchProjectionRow,
+    };
+    for seed in [1, 7, 42] {
+        let mut rng = Rng::new(seed);
+        let mut graph = Database::new();
+        let mut index = SearchIndex::in_memory();
+        let mut allowed = std::collections::BTreeSet::new();
+        let mut upserts = Vec::new();
+        for i in 0..24 {
+            let id = format!("memory:{i}");
+            if rng.range(4) == 0 {
+                graph
+                    .query(&format!("CREATE (:Allowed {{id:'{id}'}})"))
+                    .unwrap();
+                allowed.insert(id);
+            }
+            upserts.push(SearchProjectionRow {
+                kind: SearchProjectionKind::Memory,
+                external_id: i.to_string(),
+                title: "entry".into(),
+                body: if rng.range(2) == 0 {
+                    "note".into()
+                } else {
+                    "note note".into()
+                },
+                embedding: Some(vec![1.0, rng.range(10) as f32]),
+                source_id: None,
+                metadata: Default::default(),
+            });
+        }
+        index
+            .apply_projection_delta(SearchProjectionDelta {
+                upserts,
+                source_graph_commit_epoch: Some(graph.commit_epoch().unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(
+            EmbeddedGraph::from_database(graph, GraphMode::ShadowReadOnly),
+            Some(SearchProjection::from_index(index)),
+        ))
+        .unwrap();
+        let budget = EmbeddedReadSnapshotBudget {
+            max_rows: 256,
+            max_payload_bytes: 1 << 20,
+        };
+        let filter = "FOR v IN $candidate_ids WITH OFFSET pos MATCH (a:Allowed {id:v}) RETURN pos";
+        handle
+            .with_bounded_read_snapshot(budget, |read| {
+                let mut req = SearchCandidateRequest::hybrid("note", vec![1.0, 0.0], 24)
+                    .with_rank_window(Some(24))
+                    .with_exact_vector_search();
+                let ranked = read.search_candidates(&req)?.into_bounded().result.hits;
+                let expected: Vec<_> = ranked
+                    .into_iter()
+                    .filter(|hit| allowed.contains(&hit.id))
+                    .collect();
+                assert!(!expected.is_empty(), "seed={seed}");
+                for k in [1, 3, 7, 24] {
+                    req.limit = k;
+                    let actual = read.search_graph_top_k(&req, QueryRequest::new(filter))?;
+                    assert_eq!(
+                        actual.hits,
+                        expected[..k.min(expected.len())],
+                        "seed={seed} k={k}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
