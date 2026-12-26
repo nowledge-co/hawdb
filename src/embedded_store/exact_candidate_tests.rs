@@ -492,3 +492,95 @@ fn exact_search_refuses_an_effective_compressed_mode() {
     let error = snapshot_search(&handle, &request).unwrap_err().to_string();
     assert!(error.contains("exact vector search cannot use"), "{error}");
 }
+
+#[cfg(feature = "full-text-search")]
+#[test]
+fn graph_top_k_refills_in_one_fixed_hybrid_window() {
+    use crate::QueryRequest;
+    let budget = EmbeddedReadSnapshotBudget {
+        max_rows: 128,
+        max_payload_bytes: 128 * 1024,
+    };
+    for disk in [false, true] {
+        let root = Root::new("graph-top-k");
+        let handle = handle(
+            &root,
+            disk,
+            DatabaseConfig {
+                max_read_result_rows: Some(128),
+                ..read_config()
+            },
+        );
+        let request = SearchCandidateRequest::hybrid("storage", embedding(1001), 2)
+            .with_rank_window(Some(16))
+            .with_metadata_filters(memory_filter())
+            .with_exact_vector_search();
+        let filter="FOR candidate IN $candidate_ids WITH OFFSET pos WITH candidate, pos WHERE candidate IN $allowed RETURN pos ORDER BY pos DESC";
+        handle
+            .with_bounded_read_snapshot(budget, |read| {
+                let mut full = request.clone();
+                full.limit = 16;
+                let ranked = read.search_candidates(&full)?.into_bounded().result.hits;
+                assert_eq!(ranked.len(), 16);
+                for positions in [vec![0, 1], vec![4, 5, 6], vec![15], vec![]] {
+                    let ids = positions
+                        .iter()
+                        .map(|&i: &usize| Value::String(ranked[i].id.clone()))
+                        .collect();
+                    let args = BTreeMap::from([("allowed".into(), Value::List(ids))]);
+                    let page = read.search_graph_top_k(
+                        &request,
+                        QueryRequest::new(filter).with_params(&args),
+                    )?;
+                    let expected: Vec<_> = positions
+                        .iter()
+                        .take(2)
+                        .map(|&i| ranked[i].clone())
+                        .collect();
+                    assert_eq!(page.hits, expected);
+                    assert_eq!(
+                        page.candidates_read,
+                        match positions.first() {
+                            Some(0) => 2,
+                            Some(4) => 6,
+                            _ => 16,
+                        }
+                    );
+                    assert_eq!(page.last_page.rank_window, Some(16));
+                    assert_eq!(
+                        page.pages,
+                        match positions.first() {
+                            Some(0) => 1,
+                            Some(4) => 2,
+                            _ => 4,
+                        }
+                    );
+                }
+                for invalid in [
+                    "UNWIND [0,0] AS pos RETURN pos",
+                    "UNWIND [2] AS pos RETURN pos",
+                    "UNWIND [-1] AS pos RETURN pos",
+                    "UNWIND [1] AS id RETURN id",
+                ] {
+                    assert!(read
+                        .search_graph_top_k(&request, QueryRequest::new(invalid))
+                        .is_err());
+                }
+                assert!(read
+                    .search_graph_top_k(&request.clone().with_offset(1), QueryRequest::new(filter))
+                    .is_err());
+                Ok(())
+            })
+            .unwrap();
+        let tight = EmbeddedReadSnapshotBudget {
+            max_rows: 2,
+            ..budget
+        };
+        assert!(handle
+            .with_bounded_read_snapshot(tight, |read| read.search_graph_top_k(
+                &request,
+                QueryRequest::new("FOR v IN $candidate_ids WITH OFFSET pos RETURN pos")
+            ))
+            .is_err());
+    }
+}
