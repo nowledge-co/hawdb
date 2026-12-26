@@ -4,7 +4,8 @@ Owner: `api::tests::pattern_expressions`, Shiro Cypher capability oracle.
 Lane: `//:hawdb_unit_general_tests` and local-only `//tools/shiro:shiro_tests`.
 Replay: `cargo test --locked -p hawdb --lib correlated_call` and `cargo test --locked --manifest-path tools/shiro/Cargo.toml --lib correlated_call`.
 
-Exercise per-input limits, missing neighbors, duplicate edges and outer
+Replay ACL filtering before ranking with `cargo test --locked -p hawdb --features acl --lib correlated_call`.
+Exercise WITH imports, owned string results, per-input limits, missing neighbors, duplicate edges and outer
 rows, null sort keys, explicit imports and read-only rejection. Compare
 seeded graph reads against exhaustive per-node grouping and sorting over
 three seeds with both directions and zero, small and larger limits.

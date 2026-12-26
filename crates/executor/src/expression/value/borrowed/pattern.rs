@@ -399,7 +399,26 @@ pub(super) fn evaluate<'a>(
                 Some(mut output) => {
                     for row in top.rows.into_sorted_vec() {
                         crate::pipeline::runtime_checkpoint(graph.context.task_context)?;
-                        output.push_cloned(&row.value)?;
+                        // Move the retained payload into the result. The list charges
+                        // its own slot and absorbs only the payload reservation.
+                        let RankedMatch {
+                            key,
+                            value,
+                            _lease: mut lease,
+                            ..
+                        } = row;
+                        drop(key);
+                        let payload = crate::binding::value_memory_bytes(&value)
+                            .saturating_sub(std::mem::size_of::<Value>());
+                        if lease.bytes() < payload {
+                            lease.grow(payload - lease.bytes())?;
+                        } else {
+                            lease.shrink(lease.bytes() - payload);
+                        }
+                        output.push_projected(ProjectedValue {
+                            value: std::borrow::Cow::Owned(value),
+                            _allocation: Some(lease),
+                        })?;
                     }
                     output.finish()
                 }

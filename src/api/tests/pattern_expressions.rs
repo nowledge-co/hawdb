@@ -810,6 +810,17 @@ mod access_control {
     }
 
     #[test]
+    fn correlated_call_filters_hidden_neighbors_before_limit() {
+        let mut db = graph();
+        let q = "MATCH (p:Person {id:1}) CALL (p) { MATCH (p)-[:KNOWS]->(n:Person) RETURN n.id AS id ORDER BY id LIMIT 1 } RETURN id";
+        assert_eq!(db.query(q).unwrap().rows[0]["id"], Value::Int(2));
+        assert_eq!(
+            scoped(&mut db, q, &BTreeMap::new()).unwrap(),
+            vec![vec![Value::Int(4)]]
+        );
+    }
+
+    #[test]
     fn pattern_expressions_see_only_visible_nodes() {
         let mut db = graph();
         let none = BTreeMap::new();
@@ -1045,8 +1056,10 @@ fn seeded_pattern_comprehensions_equal_the_unseeded_pattern() {
 fn correlated_call_ranks_each_import_independently() {
     let mut db = Database::new();
     for (id, score) in [(1, "0"), (2, "0"), (3, "10"), (4, "20"), (5, "NULL")] {
-        db.query(&format!("CREATE (:Person {{id:{id},score:{score}}})"))
-            .unwrap();
+        db.query(&format!(
+            "CREATE (:Person {{id:{id},score:{score},name:'person{id}'}})"
+        ))
+        .unwrap();
     }
     for (a, b) in [(1, 3), (1, 4), (1, 4), (1, 5), (2, 3)] {
         db.query(&format!(
@@ -1063,6 +1076,10 @@ fn correlated_call_ranks_each_import_independently() {
     ] {
         let params = std::collections::BTreeMap::from([("k".into(), Value::Int(k))]);
         let out = db.query_with_params(q, &params).unwrap();
+        let imported = db
+            .query_with_params(&q.replace("CALL (a)", "WITH a CALL (a)"), &params)
+            .unwrap();
+        assert_eq!(out.rows, imported.rows);
         let actual: Vec<_> = out
             .rows
             .iter()
@@ -1076,6 +1093,8 @@ fn correlated_call_ranks_each_import_independently() {
                 .collect::<Vec<_>>()
         );
     }
+    let strings = db.query("MATCH (a:Person {id:1}) WITH a CALL (a) { MATCH (a)-[:EDGE]->(b) RETURN b.name AS name ORDER BY b.id LIMIT 1 } RETURN name").unwrap();
+    assert_eq!(strings.rows[0]["name"], Value::String("person3".into()));
     let repeated="UNWIND [1,1] AS id MATCH (a:Person {id:id}) CALL (a) { MATCH (a)-[:EDGE]->(b) RETURN b.id AS n ORDER BY n LIMIT 1 } RETURN n";
     let out = db.query(repeated).unwrap();
     assert_eq!(out.rows.len(), 2);
