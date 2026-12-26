@@ -632,7 +632,7 @@ impl GroupExpr {
                 children: Vec::new(),
             },
             LogicalPlan::UnionAll { left, right }
-|             LogicalPlan::NodeCartesianProduct { left, right } => Self {
+            | LogicalPlan::NodeCartesianProduct { left, right } => Self {
                 logical: logical.clone(),
                 children: vec![
                     insert_logical_group(memo, left),

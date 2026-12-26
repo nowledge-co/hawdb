@@ -37,7 +37,9 @@ Use 2 to 64 read branches starting with `MATCH`, `OPTIONAL MATCH` or
 order. Rows retain duplicates and nulls. A trailing `LIMIT` applies to the
 last branch. Host row and payload budgets apply to the combined output.
 Plain `UNION`, writes, procedure calls and a global sort over the compound
-result are outside this subset.
+result are outside this subset. Compound queries bypass the plan cache,
+including when all branches are simple reads. Use plain read pipelines
+without a leading `CYPHER system.*` hint.
 
 ## Traversal and shortest-path semantics
 

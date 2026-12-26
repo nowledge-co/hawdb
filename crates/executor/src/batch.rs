@@ -600,7 +600,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
                 for child in [left, right] {
                     let mut stopped = false;
                     let mut emitted = 0usize;
-                    execute_binding_batches_inner(
+                    execute_prepared_binding_batches(
                         BatchPlanRef::descendant(child),
                         context,
                         limit,

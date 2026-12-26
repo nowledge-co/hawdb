@@ -684,3 +684,32 @@ fn cypher_union_all_streaming_limits_are_global() {
     assert_eq!(calls, 1);
     assert_eq!(err, HawDBError::Execution("stop union".into()));
 }
+
+#[test]
+fn cypher_union_all_profiles_branch_roots_without_caching() {
+    let mut db = Database::new();
+    db.query("CREATE (:Item {id:1})").unwrap();
+    let q = "MATCH (n:Item) RETURN n.id AS x UNION ALL MATCH (n:Item) RETURN n.id AS x UNION ALL MATCH (n:Missing) RETURN n.id AS x";
+    let params = BTreeMap::new();
+    for _ in 0..2 {
+        assert!(matches!(
+            db.explain_query_with_params(q, &params)
+                .unwrap()
+                .plan_cache_lookup,
+            PlanCacheLookup::Bypass(_)
+        ));
+    }
+    let result = db.explain_analyze_query_with_params(q, &params).unwrap();
+    let reports = result.execution_profile.operator_cardinality_profiles;
+    let counts = |name: &str| {
+        reports
+            .iter()
+            .filter(|r| r.operator.as_str() == name)
+            .map(|r| r.actual_rows)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts("ProjectExec"), [Some(1), Some(1), Some(0)]);
+    let unions = counts("UnionAllExec");
+    assert_eq!(unions.len(), 2);
+    assert!(unions.iter().all(Option::is_some));
+}

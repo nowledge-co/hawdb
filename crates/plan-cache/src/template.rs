@@ -689,6 +689,11 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
     }
     let mut exact = BTreeSet::new();
     match statement {
+        cypher::Statement::UnionAll(branches) => {
+            for branch in branches {
+                pipeline(branch, &mut exact);
+            }
+        }
         cypher::Statement::Pipeline(query) | cypher::Statement::UnwindMutation(query) => {
             pipeline(query, &mut exact)
         }
@@ -1449,7 +1454,7 @@ fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) ->
             bind_projections(items, parameters)?;
         }
         PhysicalPlan::UnionAllExec { left, right }
-|         PhysicalPlan::NodeCartesianProductExec { left, right }
+        | PhysicalPlan::NodeCartesianProductExec { left, right }
         | PhysicalPlan::HashJoinExec { left, right, .. } => {
             bind_physical_plan(left, parameters)?;
             bind_physical_plan(right, parameters)?;
@@ -2321,6 +2326,15 @@ mod tests {
                 .reuse(&BTreeMap::from([("gate".into(), Value::Null)]))
                 .is_none());
         }
+    }
+
+    #[test]
+    fn union_all_folds_both_branch_guards() {
+        let stmt = cypher::parse("MATCH (n:Item) WHERE $a = 0 RETURN n.id AS id UNION ALL MATCH (m:Item) WHERE $b = 1 RETURN m.id AS id").unwrap();
+        assert_eq!(
+            super::folded_predicate_parameters(&stmt),
+            ["a".to_owned(), "b".to_owned()].into_iter().collect()
+        );
     }
 
     #[test]

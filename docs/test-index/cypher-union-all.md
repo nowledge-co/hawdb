@@ -21,3 +21,7 @@ The companion Shiro control
 checks that range comparisons tie signed zeros while equality distinguishes them.
 Run it alongside graph partitions to avoid diagnosing a range-oracle mismatch
 as a compound query failure.
+
+Check child profile counts, cache bypass, folded guards, branch-local
+chain starts and uniqueness barriers with
+`cargo test --locked -p hawdb-optimizer-graph -p hawdb-plan-cache -p hawdb --lib union_all`.

@@ -129,3 +129,16 @@ fn a_selective_text_start_splits_at_the_meeting_node() {
         );
     }
 }
+
+#[test]
+fn union_all_reorders_both_chains() {
+    let (plan, _) = optimize(&format!("{EMPLOYEES} UNION ALL {EMPLOYEES}"));
+    let explain = plan.explain(0);
+    assert_eq!(
+        explain
+            .matches("IndexNodeSeek variable=p label=Place property=name")
+            .count(),
+        2,
+        "{explain}"
+    );
+}

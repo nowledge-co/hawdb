@@ -686,6 +686,9 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
 
 fn ordered_query_shape(logical: &LogicalPlan) -> bool {
     match logical {
+        LogicalPlan::UnionAll { left, right } => {
+            ordered_query_shape(left) || ordered_query_shape(right)
+        }
         LogicalPlan::Sort { .. } => true,
         LogicalPlan::Limit { input, .. } | LogicalPlan::Project { input, .. } => {
             ordered_query_shape(input)
@@ -937,6 +940,9 @@ fn access_control_node_predicate(
 
 pub(super) fn statement_uses_plan_cache(statement: &cypher::Statement) -> bool {
     match statement_body(statement) {
+        // Compound reads can contain uncached sources. Keep the whole
+        // statement uncached until all branch eligibility checks are shared.
+        cypher::Statement::UnionAll(_) => false,
         cypher::Statement::Pipeline(query) => {
             // Preserve legacy cache boundaries when queries move to clause ASTs.
             // Eligibility is not a substitute for semantic binding validation.
