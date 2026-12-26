@@ -713,3 +713,37 @@ fn cypher_union_all_profiles_branch_roots_without_caching() {
     assert_eq!(unions.len(), 2);
     assert!(unions.iter().all(Option::is_some));
 }
+
+#[test]
+fn quantified_edge_keeps_trail_multiplicity_and_zero_hop() {
+    let mut db = Database::new();
+    for id in [1, 2, 3] {
+        db.query(&format!("CREATE (:N {{id:{id}}})")).unwrap();
+    }
+    for (a, b) in [(1, 2), (1, 2), (2, 1), (2, 3)] {
+        db.query(&format!(
+            "MATCH (a:N {{id:{a}}}), (b:N {{id:{b}}}) CREATE (a)-[:R]->(b)"
+        ))
+        .unwrap();
+    }
+    let query = "MATCH (a:N {id:1}) (()-[:R]->()){0,2} (b:N) RETURN b.id AS id ORDER BY id";
+    let out = db.query(query).unwrap();
+    assert_eq!(
+        out.rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(),
+        vec![1, 1, 1, 2, 2, 3, 3]
+            .into_iter()
+            .map(Value::Int)
+            .collect::<Vec<_>>()
+    );
+    for (group, legacy) in [
+        ("(()-[:R]->()){3}", "-[:R*3]->"),
+        ("(()<-[:R]-()){1,2}", "<-[:R*1..2]-"),
+        ("(()-[:R]-()){0,2}", "-[:R*0..2]-"),
+    ] {
+        let q = |edge: &str| format!("MATCH (a:N {{id:1}}) {edge} (b:N) RETURN b.id AS id");
+        assert_eq!(
+            db.query(&q(group)).unwrap().rows,
+            db.query(&q(legacy)).unwrap().rows
+        );
+    }
+}
