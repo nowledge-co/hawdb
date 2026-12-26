@@ -1619,9 +1619,10 @@ fn bind_read_clauses_scoped(
                     Value::List(rows) => rows,
                     Value::Null => Vec::new(),
                     _ => {
-                        return Err(HawDBError::Semantic(
-                            "UNWIND source must resolve to a list value or NULL".into(),
-                        ))
+                        return Err(HawDBError::Semantic(format!(
+                            "{} source must resolve to a list value or NULL",
+                            if position.is_some() { "FOR" } else { "UNWIND" }
+                        )))
                     }
                 };
                 scope.0.insert(variable.clone(), BindingType::Unwound);

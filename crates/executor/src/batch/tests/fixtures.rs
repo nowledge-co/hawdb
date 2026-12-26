@@ -16,6 +16,18 @@ use hawdb_core::{RelationshipDirection, Value};
 use hawdb_plan_cypher::*;
 use std::collections::BTreeMap;
 
+// FOR shares the UNWIND profile kind but has a separate dispatch arm.
+pub(super) fn positioned_unwind() -> PhysicalPlan {
+    PhysicalPlan::PositionedUnwindExec {
+        rows: vec![Value::Null, Value::Int(1)],
+        variable: "value".into(),
+        position: ListPosition {
+            variable: "pos".into(),
+            one_based: false,
+        },
+    }
+}
+
 // Explicit expected capability values are independent of the production classifier.
 pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
     vec![

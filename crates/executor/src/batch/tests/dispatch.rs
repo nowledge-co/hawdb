@@ -50,7 +50,10 @@ fn admission_covers_every_physical_operator_and_descendant_position() {
         fixtures.iter().filter(|(_, supported)| *supported).count(),
         42
     );
-    for (plan, expected) in fixtures {
+    for (plan, expected) in fixtures
+        .into_iter()
+        .chain([(fixtures::positioned_unwind(), true)])
+    {
         for shape in 0..4 {
             let nested = wrap(wrap(plan.clone(), shape), 1);
             assert_eq!(

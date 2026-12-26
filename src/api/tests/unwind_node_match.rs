@@ -416,7 +416,13 @@ fn for_position_literal_null_and_invalid_inputs() {
     assert_eq!(limited.rows[0]["x"], Value::Int(5));
     let param = "FOR x IN $items WITH ORDINALITY p RETURN x, p";
     let scalar = BTreeMap::from([("items".into(), Value::Int(7))]);
-    assert!(db.query_with_params(param, &scalar).is_err());
+    let error = db.query_with_params(param, &scalar).unwrap_err();
+    assert!(error.to_string().contains("FOR source"), "{error}");
+    assert!(db
+        .query("FOR x IN null WITH OFFSET p RETURN x, p")
+        .unwrap()
+        .rows
+        .is_empty());
     assert!(db.query(param).is_err());
     let null = BTreeMap::from([("items".into(), Value::Null)]);
     assert!(db.query_with_params(param, &null).unwrap().rows.is_empty());

@@ -54,5 +54,5 @@ RETURN m.id AS id, rank ORDER BY rank
 
 For `[4, 9, 4]`, if only 4 exists once, the ranks are 1 and 3. Filtering,
 duplicate IDs and pagination never renumber the input. Null elements have
-positions. A null list produces no rows. Use an explicit `ORDER BY` to request
+positions. Both a literal `null` and a null list parameter produce no rows. Use an explicit `ORDER BY` to request
 output order. This subset excludes writes and correlated list expressions.

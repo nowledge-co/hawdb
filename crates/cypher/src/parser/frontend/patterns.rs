@@ -315,9 +315,13 @@ impl Transformer<'_> {
                 let source = self.value(*source, depth)?;
                 if !matches!(
                     source.kind,
-                    ValueExpressionKind::Parameter(_) | ValueExpressionKind::List(_)
+                    ValueExpressionKind::Parameter(_)
+                        | ValueExpressionKind::List(_)
+                        | ValueExpressionKind::Literal(Value::Null)
                 ) {
-                    return Err(self.error(node, "FOR requires a list literal or list parameter"));
+                    return Err(
+                        self.error(node, "FOR requires a list literal, list parameter or NULL")
+                    );
                 }
                 ClauseKind::For {
                     variable,

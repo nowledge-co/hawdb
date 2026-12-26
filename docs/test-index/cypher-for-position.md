@@ -6,7 +6,7 @@ Replay: `cargo test --locked -p hawdb-cypher --lib for_position`, `cargo test --
 
 Check input positions before indexed and unindexed matches, gaps, duplicate
 candidates, nulls, pagination, EXPLAIN, invalid inputs, mutation refusal
-and cache rebinding. Shiro uses an independent enumeration model for both
+and parameter rebinding. FOR is uncached. The executor dispatch suite checks positioned list admission at every descendant position (`cargo test --locked -p hawdb-executor --lib admission_covers_every`). Shiro uses an independent enumeration model for both
 bases with empty, single-row, 65-row and random lists. No external fixtures.
 
 The baseline Shiro range control uses finite numeric comparisons for signed
