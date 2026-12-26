@@ -860,4 +860,136 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
     }
+
+    #[test]
+    fn reclaim_old_generations_preserves_pinned_recovery_deltas_and_reclaims_unpinned() {
+        use crate::config::{CheckpointGenerationRetention, DurabilityPolicy, WalReplayConfig};
+        use crate::read_view::PhysicalGenerationPins;
+        use crate::store::{Catalog, GraphStore};
+        use hawdb_core::Value;
+        use std::collections::BTreeMap;
+
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-recovery-delta-pin-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let mut catalog = Catalog::default();
+        let replay = WalReplayConfig {
+            checkpoint_generation_retention: CheckpointGenerationRetention::CurrentOnly,
+            ..WalReplayConfig::default()
+        };
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            replay,
+        )
+        .unwrap();
+        let mut pinned_view = None;
+        for id in 0..3 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Note",
+                    BTreeMap::from([("id".into(), Value::Int(id))]),
+                )
+                .unwrap();
+            store.checkpoint(&catalog).unwrap();
+            if id == 0 {
+                pinned_view = Some(store.published_read_view());
+            }
+        }
+        let pinned_view = pinned_view.unwrap();
+        let pinned_gen = pinned_view.physical_generation().unwrap().0;
+        let current = store.durable.as_ref().unwrap().checkpoint_epoch;
+        assert!(current >= 3);
+        let stale_gen = pinned_gen + 1;
+        assert!(stale_gen < current);
+
+        let pinned_files = [
+            format!("relational-row-delta-{pinned_gen}-111-0.run.hawdb"),
+            format!("relational-row-delta-{pinned_gen}-111.manifest.hawdb"),
+            format!("relational-row-delta-{pinned_gen}-111-9.prefix.hawdb"),
+            format!("relational-index-recovery-{pinned_gen}-222-0.delta.hawdb"),
+            format!("relational-index-recovery-{pinned_gen}-222.manifest.hawdb"),
+            format!("relational-index-recovery-{pinned_gen}-222-9.prefix.hawdb"),
+        ];
+        let stale_files = [
+            format!("relational-row-delta-{stale_gen}-333-0.run.hawdb"),
+            format!("relational-row-delta-{stale_gen}-333.manifest.hawdb"),
+            format!("relational-row-delta-{stale_gen}-333-9.prefix.hawdb"),
+            format!("relational-index-recovery-{stale_gen}-444-0.delta.hawdb"),
+            format!("relational-index-recovery-{stale_gen}-444.manifest.hawdb"),
+            format!("relational-index-recovery-{stale_gen}-444-9.prefix.hawdb"),
+        ];
+        let current_files = [
+            format!("relational-row-delta-{current}-555-0.run.hawdb"),
+            format!("relational-index-recovery-{current}-666-0.delta.hawdb"),
+        ];
+        let selectors = [
+            "relational-row-delta.manifest.hawdb",
+            "relational-row-delta.lock",
+            "relational-index-recovery.manifest.hawdb",
+        ];
+        for name in pinned_files
+            .iter()
+            .chain(&stale_files)
+            .chain(&current_files)
+        {
+            std::fs::write(path.join(name), b"delta payload").unwrap();
+        }
+        for name in selectors {
+            std::fs::write(path.join(name), b"selector").unwrap();
+        }
+
+        let pins = PhysicalGenerationPins::from_views([pinned_view]);
+        let durable = store.durable.as_mut().unwrap();
+        durable.reclaim_old_generations_zero_wal(Some(&pins));
+
+        for name in &pinned_files {
+            assert!(path.join(name).exists(), "pinned {name} must survive");
+        }
+        for name in &current_files {
+            assert!(path.join(name).exists(), "current {name} must survive");
+        }
+        for name in selectors {
+            assert!(path.join(name).exists(), "selector {name} must survive");
+        }
+        for name in &stale_files {
+            assert!(!path.join(name).exists(), "unpinned {name} must be removed");
+        }
+
+        // Cooperative reclamation honors the same pin set and removes the
+        // previously pinned recovery deltas once the pin is released.
+        for name in &stale_files {
+            std::fs::write(path.join(name), b"delta payload").unwrap();
+        }
+        let empty_pins = PhysicalGenerationPins::default();
+        let mut cursor = GenerationReclamationCursor::new(durable, current, 0, &empty_pins).unwrap();
+        let work = crate::background::CheckpointWorkContext::default();
+        while let crate::branch_reclamation::ReclamationStep::Yield =
+            cursor.advance(durable, &work).unwrap()
+        {}
+        for name in pinned_files.iter().chain(&stale_files) {
+            assert!(
+                !path.join(name).exists(),
+                "unpinned {name} must be removed by cooperative reclamation"
+            );
+        }
+        for name in &current_files {
+            assert!(
+                path.join(name).exists(),
+                "current {name} must survive cooperative reclamation"
+            );
+        }
+        for name in selectors {
+            assert!(
+                path.join(name).exists(),
+                "selector {name} must survive cooperative reclamation"
+            );
+        }
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

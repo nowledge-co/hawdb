@@ -27,6 +27,12 @@ fn reopen_cleanup_removes_only_known_checkpoint_temporary_files() {
         "canonical-segment-descriptors-{g}.root.hawdb",
         "append-{g}.segment.hawdb",
         "append-{g}.manifest.hawdb",
+        "relational-row-delta-{g}-999999999999-0.run.hawdb",
+        "relational-row-delta-{g}-999999999999.manifest.hawdb",
+        "relational-row-delta-{g}-999999999999-42.prefix.hawdb",
+        "relational-index-recovery-{g}-888888888888-0.delta.hawdb",
+        "relational-index-recovery-{g}-888888888888.manifest.hawdb",
+        "relational-index-recovery-{g}-888888888888-42.prefix.hawdb",
     ];
     for family in families {
         for generation in [0, 6, 7, 8] {
@@ -45,6 +51,11 @@ fn reopen_cleanup_removes_only_known_checkpoint_temporary_files() {
         "checkpoint.8.hawdb.tmp.backup",
         "wal.7.hawdb",
         "wal.7.hawdb.sync",
+        "relational-row-delta.manifest.hawdb",
+        "relational-row-delta.manifest.hawdb.tmp",
+        "relational-row-delta.lock",
+        "relational-index-recovery.manifest.hawdb",
+        "relational-index-recovery.manifest.hawdb.tmp",
     ];
     for name in retained {
         std::fs::write(root.join(name), b"retained evidence").unwrap();
