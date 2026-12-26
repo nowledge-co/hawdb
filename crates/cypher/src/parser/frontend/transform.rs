@@ -102,7 +102,13 @@ impl Transformer<'_> {
         if nodes.iter().any(|&node| {
             matches!(
                 self.tree.node(node).name,
-                Some("create_clause" | "merge_clause" | "delete_clause" | "set_clause")
+                Some(
+                    "create_clause"
+                        | "merge_clause"
+                        | "delete_clause"
+                        | "detach_clause"
+                        | "set_clause"
+                )
             )
         }) && nodes.iter().any(|&node| self.has_quantified_edge(node))
         {
