@@ -72,6 +72,17 @@ fn admission_covers_every_physical_operator_and_descendant_position() {
     }
 }
 
+#[test]
+fn admission_covers_every_positioned_unwind_descendant_position() {
+    let plan = fixtures::positioned_unwind();
+    assert_eq!(plan.kind(), PhysicalPlanKind::UnwindExec);
+    assert!(BatchPlanRef::try_new(&plan).is_some());
+    for shape in 0..4 {
+        let nested = wrap(wrap(plan.clone(), shape), 1);
+        assert!(BatchPlanRef::try_new(&nested).is_some(), "shape {shape}");
+    }
+}
+
 fn with_context<T>(
     values: &[i64],
     batch_rows: usize,

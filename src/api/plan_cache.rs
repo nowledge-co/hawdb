@@ -970,7 +970,8 @@ pub(super) fn statement_uses_plan_cache(statement: &cypher::Statement) -> bool {
                     // The plan keeps only the source and its parameter name;
                     // every execution opens and reads the file again.
                     cypher::ClauseKind::LoadCsv(_) => true,
-                    cypher::ClauseKind::Unwind { .. }
+                    cypher::ClauseKind::For { .. }
+                    | cypher::ClauseKind::Unwind { .. }
                     | cypher::ClauseKind::UnwindExpression { .. }
                     | cypher::ClauseKind::CorrelatedCall { .. }
                     | cypher::ClauseKind::Create(_)

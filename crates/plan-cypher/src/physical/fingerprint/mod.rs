@@ -427,9 +427,21 @@ impl PhysicalPlan {
                 write_properties(output, properties);
                 output.push(')');
             }
-            PhysicalPlan::UnwindExec { rows, variable } => {
+            PhysicalPlan::UnwindExec { rows, variable }
+            | PhysicalPlan::PositionedUnwindExec { rows, variable, .. } => {
                 output.push_str("Unwind(");
                 write_identifier(output, variable);
+                if let PhysicalPlan::PositionedUnwindExec {
+                    position: index, ..
+                } = self
+                {
+                    output.push_str(if index.one_based {
+                        ",ordinality="
+                    } else {
+                        ",offset="
+                    });
+                    write_identifier(output, &index.variable);
+                }
                 for row in rows {
                     output.push(',');
                     write_value(output, row);

@@ -179,6 +179,22 @@ impl Transformer<'_> {
         ) {
             return Err(self.error(node, "query requires RETURN or a concluding mutation"));
         }
+        let positioned = |clause: &Clause| matches!(clause.kind, ClauseKind::For { .. });
+        if clauses.iter().skip(1).any(positioned)
+            || (clauses.first().is_some_and(positioned)
+                && clauses.iter().skip(1).any(|c| {
+                    !matches!(
+                        c.kind,
+                        ClauseKind::Match { .. }
+                            | ClauseKind::With(_)
+                            | ClauseKind::Return(_)
+                            | ClauseKind::Unwind { .. }
+                            | ClauseKind::UnwindExpression { .. }
+                    )
+                }))
+        {
+            return Err(self.error(node, "FOR must start a read-only pipeline"));
+        }
         Ok(AstNode::from_source(
             QueryPipelineKind { clauses },
             SourceSpan {

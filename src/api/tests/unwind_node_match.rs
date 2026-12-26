@@ -366,3 +366,82 @@ fn unwind_consumes_a_list_column_only_when_nothing_reads_it() {
         "{with_size:?}"
     );
 }
+
+#[test]
+fn for_position_survives_lookup_gaps_and_rebinding() {
+    let mut db = social();
+    let query = "FOR candidate IN $ids WITH ORDINALITY rank MATCH (n:Person {id: candidate}) RETURN n.id AS id, rank ORDER BY rank";
+    for indexed in [false, true] {
+        if indexed {
+            db.query("CREATE INDEX ON :Person(id)").unwrap();
+        }
+        for (ids, expected) in [
+            (vec![4, 9, 1, 4], vec![(4, 1), (1, 3), (4, 4)]),
+            (vec![], vec![]),
+            (vec![2], vec![(2, 1)]),
+        ] {
+            let params = BTreeMap::from([(
+                "ids".into(),
+                Value::List(ids.into_iter().map(Value::Int).collect()),
+            )]);
+            let out = db.query_with_params(query, &params).unwrap();
+            assert_eq!(
+                out.rows,
+                expected
+                    .into_iter()
+                    .map(|(id, rank)| BTreeMap::from([
+                        ("id".into(), Value::Int(id)),
+                        ("rank".into(), Value::Int(rank))
+                    ]))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn for_position_literal_null_and_invalid_inputs() {
+    let mut db = Database::new();
+    let q = "FOR x IN [null,5,5] WITH OFFSET pos RETURN x, pos ORDER BY pos";
+    let result = db.query(q).unwrap();
+    assert_eq!(result.rows.len(), 3);
+    for (i, row) in result.rows.iter().enumerate() {
+        assert_eq!(row["pos"], Value::Int(i as i64));
+        assert_eq!(row["x"], if i == 0 { Value::Null } else { Value::Int(5) });
+    }
+    db.query(&format!("EXPLAIN {q}")).unwrap();
+    let limited = db.query(&format!("{q} SKIP 1 LIMIT 1")).unwrap();
+    assert_eq!(limited.rows.len(), 1);
+    assert_eq!(limited.rows[0]["pos"], Value::Int(1));
+    assert_eq!(limited.rows[0]["x"], Value::Int(5));
+    let param = "FOR x IN $items WITH ORDINALITY p RETURN x, p";
+    let scalar = BTreeMap::from([("items".into(), Value::Int(7))]);
+    let error = db.query_with_params(param, &scalar).unwrap_err();
+    assert!(error.to_string().contains("FOR source"), "{error}");
+    assert!(db
+        .query("FOR x IN null WITH OFFSET p RETURN x, p")
+        .unwrap()
+        .rows
+        .is_empty());
+    assert!(db.query(param).is_err());
+    let null = BTreeMap::from([("items".into(), Value::Null)]);
+    assert!(db.query_with_params(param, &null).unwrap().rows.is_empty());
+    for bad in [
+        "FOR x IN [1] WITH OFFSET x RETURN x",
+        "FOR x IN 1 WITH OFFSET p RETURN x",
+        "FOR x IN [1] WITH ORDINALITY p CREATE (:Person {id:x})",
+        "UNWIND [1] AS y FOR x IN [1] WITH OFFSET p RETURN x",
+        "FOR x IN [1] WITH OFFSET RETURN x",
+    ] {
+        assert!(db.query(bad).is_err(), "{bad}");
+    }
+    assert!(db
+        .query("MATCH (n:Person) RETURN n")
+        .unwrap()
+        .rows
+        .is_empty());
+    assert_eq!(
+        db.query("UNWIND [1,1] AS x RETURN x").unwrap().rows.len(),
+        2
+    );
+}
