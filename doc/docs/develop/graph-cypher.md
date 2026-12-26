@@ -14,6 +14,33 @@ HawDB executes parameterized Cypher for graph reads and mutations across `Databa
 - Transactions: explicit `BEGIN`, `COMMIT`, `ROLLBACK`
 - Import: `LOAD CSV` (disabled by default; requires setting `DatabaseConfig::csv_import_root`)
 
+## Combine read branches
+
+Use `UNION ALL` when the same memory can appear in multiple candidate sources.
+Each branch has its own variables, filters, ordering and limit. Both branches
+read the same snapshot and use the same parameter bindings.
+
+```cypher
+MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
+WHERE e.community_id = $community
+RETURN m.id AS id, 1 AS priority
+LIMIT $limit
+UNION ALL
+MATCH (m:Memory)
+WHERE m.community_id = $community
+RETURN m.id AS id, 2 AS priority
+LIMIT $limit
+```
+
+Use 2 to 64 read branches starting with `MATCH`, `OPTIONAL MATCH` or
+`UNWIND` and ending in `RETURN`. Project the same column names in the same
+order. Rows retain duplicates and nulls. A trailing `LIMIT` applies to the
+last branch. Host row and payload budgets apply to the combined output.
+Plain `UNION`, writes, procedure calls and a global sort over the compound
+result are outside this subset. Compound queries bypass the plan cache,
+including when all branches are simple reads. Use plain read pipelines
+without a leading `CYPHER system.*` hint.
+
 ## Traversal and shortest-path semantics
 
 - **Trail semantics:** Variable-length relationship patterns match as trails in every direction — a path never reuses a relationship.

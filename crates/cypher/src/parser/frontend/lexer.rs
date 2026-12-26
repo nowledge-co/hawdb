@@ -57,7 +57,7 @@ pub(super) struct Token {
 const _: () = assert!(std::mem::size_of::<Token>() == 8);
 
 impl Token {
-    fn new(kind: TokenKind, span: Span) -> Self {
+    pub(super) fn new(kind: TokenKind, span: Span) -> Self {
         let length = span
             .end
             .checked_sub(span.start)

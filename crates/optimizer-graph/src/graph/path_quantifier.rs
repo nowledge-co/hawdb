@@ -167,6 +167,10 @@ fn rewrite_plan(
             alias,
             input: Box::new(rewrite_plan(*input, options, events)),
         },
+        LogicalPlan::UnionAll { left, right } => LogicalPlan::UnionAll {
+            left: Box::new(rewrite_plan(*left, options, events)),
+            right: Box::new(rewrite_plan(*right, options, events)),
+        },
         LogicalPlan::NodeCartesianProduct { left, right } => LogicalPlan::NodeCartesianProduct {
             left: Box::new(rewrite_plan(*left, options, events)),
             right: Box::new(rewrite_plan(*right, options, events)),

@@ -580,6 +580,13 @@ pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
             true,
         ),
         (
+            PhysicalPlan::UnionAllExec {
+                left: Box::new(PhysicalPlan::EmptyExec),
+                right: Box::new(PhysicalPlan::EmptyExec),
+            },
+            true,
+        ),
+        (
             PhysicalPlan::NodeCartesianProductExec {
                 left: Box::new(PhysicalPlan::EmptyExec),
                 right: Box::new(PhysicalPlan::EmptyExec),

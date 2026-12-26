@@ -471,7 +471,7 @@ fn logical_bytes(plan: &LogicalPlan) -> Option<usize> {
     use LogicalPlan as L;
     match plan {
         L::NodeScan { variable, label } => variable.capacity().checked_add(label.capacity()),
-        L::NodeCartesianProduct { left, right } => sum([
+        L::UnionAll { left, right } | L::NodeCartesianProduct { left, right } => sum([
             boxed(left.as_ref(), logical_bytes),
             boxed(right.as_ref(), logical_bytes),
         ]),

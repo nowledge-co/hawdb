@@ -151,6 +151,7 @@ fn plan_with_params_unpinned(
             node_visibility_predicate: None,
         }),
         Statement::VectorSearch(search) => bind_vector_seed(search, parameters, false),
+        Statement::UnionAll(branches) => plan_union_all(branches, parameters),
         Statement::Pipeline(query) => plan_parsed_pipeline_query(query, parameters),
         Statement::CreateNode(node) => Ok(LogicalPlan::CreateNode {
             label: node.label.clone(),
@@ -197,4 +198,59 @@ fn plan_with_params_unpinned(
             target_properties: bind_properties(&relationship.target.properties, parameters)?,
         }),
     }
+}
+
+fn plan_union_all(
+    branches: &[hawdb_cypher::QueryPipeline],
+    parameters: &BTreeMap<String, Value>,
+) -> Result<LogicalPlan> {
+    use hawdb_cypher::ClauseKind;
+    if !(2..=hawdb_cypher::MAX_UNION_BRANCHES).contains(&branches.len()) {
+        return Err(HawDBError::Semantic(
+            "invalid UNION ALL branch count".into(),
+        ));
+    }
+    let mut plans = Vec::with_capacity(branches.len());
+    let mut schema = None;
+    for branch in branches {
+        if !matches!(
+            branch.clauses.last().map(|c| &c.kind),
+            Some(ClauseKind::Return(_))
+        ) || branch.clauses.iter().any(|c| {
+            !matches!(
+                c.kind,
+                ClauseKind::Match { .. }
+                    | ClauseKind::With(_)
+                    | ClauseKind::Unwind { .. }
+                    | ClauseKind::UnwindExpression { .. }
+                    | ClauseKind::Return(_)
+            )
+        }) {
+            return Err(HawDBError::Semantic(
+                "UNION ALL requires read-only branches ending in RETURN".into(),
+            ));
+        }
+        let plan = plan_parsed_pipeline_query(branch, parameters)?;
+        let columns = crate::logical_output_columns(&plan, false)
+            .ok_or_else(|| HawDBError::Semantic("UNION ALL requires projected columns".into()))?;
+        if schema.as_ref().is_some_and(|expected| expected != &columns) {
+            return Err(HawDBError::Semantic(
+                "UNION ALL requires identical column names in order".into(),
+            ));
+        }
+        schema = Some(columns);
+        plans.push(plan);
+    }
+    // Balance the binary tree so traversal stack depth grows logarithmically.
+    fn combine(mut plans: Vec<LogicalPlan>) -> LogicalPlan {
+        if plans.len() == 1 {
+            return plans.pop().expect("one branch");
+        }
+        let right = plans.split_off(plans.len() / 2);
+        LogicalPlan::UnionAll {
+            left: Box::new(combine(plans)),
+            right: Box::new(combine(right)),
+        }
+    }
+    Ok(combine(plans))
 }

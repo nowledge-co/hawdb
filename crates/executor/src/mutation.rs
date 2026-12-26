@@ -607,6 +607,7 @@ pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
         | PhysicalPlan::RelationshipSeededNodeScan { .. }
         | PhysicalPlan::NodeProjectionScanExec { .. }
         | PhysicalPlan::SourceSegmentScan { .. }
+        | PhysicalPlan::UnionAllExec { .. }
         | PhysicalPlan::NodeCartesianProductExec { .. }
         | PhysicalPlan::HashJoinExec { .. }
         | PhysicalPlan::NodeColumnLookupExec { .. }

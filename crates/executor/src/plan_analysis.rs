@@ -1164,6 +1164,23 @@ fn analyze_demand(
                 annotations,
             );
         }
+        PhysicalPlan::UnionAllExec { left, right } => {
+            // Each branch has the same output contract as its parent.
+            analyze_demand(
+                left,
+                demand.clone(),
+                has_deferred_ancestor,
+                prune_project_slots,
+                annotations,
+            );
+            analyze_demand(
+                right,
+                demand,
+                has_deferred_ancestor,
+                prune_project_slots,
+                annotations,
+            );
+        }
         PhysicalPlan::NodeCartesianProductExec { left, right } => {
             analyze_demand(
                 left,

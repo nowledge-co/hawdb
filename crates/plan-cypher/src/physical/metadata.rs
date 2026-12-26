@@ -92,6 +92,7 @@ pub enum PhysicalPlanKind {
     RelationshipSeededNodeScan,
     NodeProjectionScanExec,
     SourceSegmentScan,
+    UnionAllExec,
     NodeCartesianProductExec,
     HashJoinExec,
     NodeColumnLookupExec,
@@ -207,6 +208,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::RelationshipSeededNodeScan,
             PhysicalPlanKind::NodeProjectionScanExec,
             PhysicalPlanKind::SourceSegmentScan,
+            PhysicalPlanKind::UnionAllExec,
             PhysicalPlanKind::NodeCartesianProductExec,
             PhysicalPlanKind::HashJoinExec,
             PhysicalPlanKind::NodeColumnLookupExec,
@@ -307,6 +309,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::NodeProjectionScanExec => "NodeProjectionScanExec",
             PhysicalPlanKind::SourceSegmentScan => "SourceSegmentScan",
             PhysicalPlanKind::HashJoinExec => "HashJoinExec",
+            PhysicalPlanKind::UnionAllExec => "UnionAllExec",
             PhysicalPlanKind::NodeCartesianProductExec => "NodeCartesianProductExec",
             PhysicalPlanKind::NodeColumnLookupExec => "NodeColumnLookupExec",
             PhysicalPlanKind::IndexNodeSeek => "IndexNodeSeek",
@@ -404,6 +407,7 @@ impl PhysicalPlanKind {
             | PhysicalPlanKind::UnwindExec
             | PhysicalPlanKind::UnwindRowsExec
             | PhysicalPlanKind::EmptyExec
+            | PhysicalPlanKind::UnionAllExec
             | PhysicalPlanKind::NodeCartesianProductExec
             | PhysicalPlanKind::HashJoinExec
             | PhysicalPlanKind::FilterExec

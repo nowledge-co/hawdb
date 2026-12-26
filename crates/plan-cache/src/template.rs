@@ -689,6 +689,11 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
     }
     let mut exact = BTreeSet::new();
     match statement {
+        cypher::Statement::UnionAll(branches) => {
+            for branch in branches {
+                pipeline(branch, &mut exact);
+            }
+        }
         cypher::Statement::Pipeline(query) | cypher::Statement::UnwindMutation(query) => {
             pipeline(query, &mut exact)
         }
@@ -1002,7 +1007,8 @@ fn marker_use_in_logical_plan(plan: &LogicalPlan, name: &str) -> MarkerUse {
         } => marker_use_in_projection_expression(expression, name, true)
             .combine(marker_use_in_logical_plan(input, name)),
         LogicalPlan::NodeScan { .. } | LogicalPlan::ThreadRepairStats { .. } => MarkerUse::None,
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             marker_use_in_logical_plan(left, name).combine(marker_use_in_logical_plan(right, name))
         }
         LogicalPlan::GraphMatch { program, input } => input
@@ -1447,7 +1453,8 @@ fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) ->
             bind_optional_predicate(predicate, parameters)?;
             bind_projections(items, parameters)?;
         }
-        PhysicalPlan::NodeCartesianProductExec { left, right }
+        PhysicalPlan::UnionAllExec { left, right }
+        | PhysicalPlan::NodeCartesianProductExec { left, right }
         | PhysicalPlan::HashJoinExec { left, right, .. } => {
             bind_physical_plan(left, parameters)?;
             bind_physical_plan(right, parameters)?;
@@ -1703,7 +1710,8 @@ fn bind_logical_plan(plan: &mut LogicalPlan, parameters: BindingAction<'_>) -> R
             node_visibility_predicate,
             ..
         } => bind_optional_predicate(node_visibility_predicate, parameters)?,
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             bind_logical_plan(left, parameters)?;
             bind_logical_plan(right, parameters)?;
         }
@@ -2318,6 +2326,15 @@ mod tests {
                 .reuse(&BTreeMap::from([("gate".into(), Value::Null)]))
                 .is_none());
         }
+    }
+
+    #[test]
+    fn union_all_folds_both_branch_guards() {
+        let stmt = cypher::parse("MATCH (n:Item) WHERE $a = 0 RETURN n.id AS id UNION ALL MATCH (m:Item) WHERE $b = 1 RETURN m.id AS id").unwrap();
+        assert_eq!(
+            super::folded_predicate_parameters(&stmt),
+            ["a".to_owned(), "b".to_owned()].into_iter().collect()
+        );
     }
 
     #[test]

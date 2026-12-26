@@ -190,3 +190,34 @@ fn row_bound_pattern_properties_preserve_value_kinds_and_spans() {
         Statement::UnwindMutation(_)
     ));
 }
+
+#[test]
+fn cypher_union_all_preserves_branch_spans_and_quoted_data() {
+    let input = "EXPLAIN ANALYZE MATCH (n:Item {id:'UNION ALL'}) RETURN n.id AS x uNiOn AlL UNWIND [1] AS v RETURN v AS x";
+    let Statement::Explain(explain) = parse(input).unwrap() else {
+        panic!()
+    };
+    assert!(explain.analyze);
+    let Statement::UnionAll(branches) = explain.statement else {
+        panic!()
+    };
+    assert_eq!(branches.len(), 2);
+    assert_eq!(
+        branches[1].clauses[0].span.unwrap().text(input),
+        Some("UNWIND [1] AS v")
+    );
+    assert!(matches!(
+        parse("MATCH (n:Item) RETURN n.id AS `UNION ALL`").unwrap(),
+        Statement::Pipeline(_)
+    ));
+    for invalid in [
+        "UNION ALL MATCH (n:Item) RETURN n",
+        "MATCH (n:Item) RETURN n; UNION ALL MATCH (n:Item) RETURN n",
+        "MATCH (n:Item) RETURN n UNION MATCH (n:Item) RETURN n",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    let branch = "UNWIND [1] AS v RETURN v";
+    assert!(parse(&[branch; crate::MAX_UNION_BRANCHES].join(" UNION ALL ")).is_ok());
+    assert!(parse(&[branch; crate::MAX_UNION_BRANCHES + 1].join(" UNION ALL ")).is_err());
+}

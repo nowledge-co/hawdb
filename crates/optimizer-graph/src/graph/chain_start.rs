@@ -71,6 +71,10 @@ fn visit(
             program,
             input: input.map(child),
         },
+        LogicalPlan::UnionAll { left, right } => LogicalPlan::UnionAll {
+            left: child(left),
+            right: child(right),
+        },
         LogicalPlan::NodeCartesianProduct { left, right } => {
             let left = child(left);
             LogicalPlan::NodeCartesianProduct {

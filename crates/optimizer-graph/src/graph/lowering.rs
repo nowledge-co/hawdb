@@ -687,7 +687,8 @@ impl GroupExpr {
                 logical: logical.clone(),
                 children: Vec::new(),
             },
-            LogicalPlan::NodeCartesianProduct { left, right } => Self {
+            LogicalPlan::UnionAll { left, right }
+            | LogicalPlan::NodeCartesianProduct { left, right } => Self {
                 logical: logical.clone(),
                 children: vec![
                     insert_logical_group(memo, left),
@@ -1004,7 +1005,8 @@ fn logical_group_count(logical: &LogicalPlan) -> usize {
         | LogicalPlan::DeleteRelationshipTargetNodes { .. }
         | LogicalPlan::CreateRelationship { .. }
         | LogicalPlan::NodeScan { .. } => 1,
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             1 + logical_group_count(left) + logical_group_count(right)
         }
     }
@@ -1122,6 +1124,24 @@ fn lower_logical(
                 input,
             }
         }
+        LogicalPlan::UnionAll { left, right } => PhysicalPlan::UnionAllExec {
+            left: Box::new(children.lower(
+                left,
+                0,
+                catalog,
+                optimizer_context,
+                decisions,
+                stage_events,
+            )),
+            right: Box::new(children.lower(
+                right,
+                1,
+                catalog,
+                optimizer_context,
+                decisions,
+                stage_events,
+            )),
+        },
         LogicalPlan::NodeCartesianProduct { left, right } => {
             let left = children.lower(left, 0, catalog, optimizer_context, decisions, stage_events);
             let right = children.lower(

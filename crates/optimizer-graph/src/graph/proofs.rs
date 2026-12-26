@@ -320,6 +320,18 @@ fn visit(
                 facts,
             )
         }
+        LogicalPlan::UnionAll { left, right } => {
+            // Even two independently unique and ordered inputs can overlap.
+            let (left, _) = visit(*left, catalog, options, events, budget, depth + 1);
+            let (right, _) = visit(*right, catalog, options, events, budget, depth + 1);
+            (
+                LogicalPlan::UnionAll {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                Facts::default(),
+            )
+        }
         LogicalPlan::NodeCartesianProduct { left, right } => {
             let (left, left_facts) = visit(*left, catalog, options, events, budget, depth + 1);
             let (right, right_facts) = visit(*right, catalog, options, events, budget, depth + 1);

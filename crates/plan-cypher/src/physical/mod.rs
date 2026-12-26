@@ -453,6 +453,10 @@ pub enum PhysicalPlan {
         variable: String,
         predicate: Predicate,
     },
+    UnionAllExec {
+        left: Box<PhysicalPlan>,
+        right: Box<PhysicalPlan>,
+    },
     NodeCartesianProductExec {
         left: Box<PhysicalPlan>,
         right: Box<PhysicalPlan>,

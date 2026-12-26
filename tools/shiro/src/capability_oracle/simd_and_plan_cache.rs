@@ -241,18 +241,16 @@ pub(crate) fn run_simd_and_plan_cache_case(seed: u64) -> std::result::Result<(),
             }
         }
 
-        // 2. SIMD float filters including -0.0, +0.0, and extreme exponents.
+        // Range predicates compare finite floats numerically (both zeros tie).
+        // Equality compares stored Value identities, including the sign bit.
+        // Keep this model independent of the production comparison helper.
         for bound in [-1e100, -1.5, -0.0, 0.0, 0.5, 1e100] {
             let params = BTreeMap::from([("b".to_string(), Value::Float(bound))]);
             for (op_name, op_sql, pred) in [
-                (
-                    "lt",
-                    "<",
-                    (|v: f64, b: f64| v.total_cmp(&b).is_lt()) as fn(f64, f64) -> bool,
-                ),
-                ("le", "<=", |v, b| v.total_cmp(&b).is_le()),
-                ("gt", ">", |v, b| v.total_cmp(&b).is_gt()),
-                ("ge", ">=", |v, b| v.total_cmp(&b).is_ge()),
+                ("lt", "<", (|v: f64, b: f64| v < b) as fn(f64, f64) -> bool),
+                ("le", "<=", |v, b| v <= b),
+                ("gt", ">", |v, b| v > b),
+                ("ge", ">=", |v, b| v >= b),
                 ("eq", "=", |v, b| v.total_cmp(&b).is_eq()),
                 ("ne", "<>", |v, b| v.total_cmp(&b).is_ne()),
             ] {
