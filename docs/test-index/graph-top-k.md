@@ -6,5 +6,6 @@ Replay: `cargo test --locked -p hawdb --lib graph_top_k` and `cargo test --locke
 
 Compare resident and out-of-core hybrid pages to a fixed-window reference
 with empty, sparse and dense visibility masks. Exercise malformed positions,
-ordering and quota exhaustion. Shiro builds three generated graph membership
+invalid limits and rank windows, reserved parameter conflicts, ordering
+and quota exhaustion. Shiro builds three generated graph membership
 sets and checks four K values against independent full-window filtering.

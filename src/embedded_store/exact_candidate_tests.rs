@@ -528,7 +528,7 @@ fn graph_top_k_refills_in_one_fixed_hybrid_window() {
                         .map(|&i: &usize| Value::String(ranked[i].id.clone()))
                         .collect();
                     let args = BTreeMap::from([("allowed".into(), Value::List(ids))]);
-                    let page = read.search_graph_top_k(
+                    let page: crate::GraphTopK = read.search_graph_top_k(
                         &request,
                         QueryRequest::new(filter).with_params(&args),
                     )?;
@@ -566,9 +566,25 @@ fn graph_top_k_refills_in_one_fixed_hybrid_window() {
                         .search_graph_top_k(&request, QueryRequest::new(invalid))
                         .is_err());
                 }
-                assert!(read
-                    .search_graph_top_k(&request.clone().with_offset(1), QueryRequest::new(filter))
-                    .is_err());
+                let all = "FOR v IN $candidate_ids WITH OFFSET pos RETURN pos";
+                let mut zero = request.clone();
+                zero.limit = 0;
+                for invalid in [
+                    zero,
+                    request.clone().with_offset(1),
+                    request.clone().with_rank_window(Some(1)),
+                    request.clone().with_rank_window(None),
+                ] {
+                    assert!(matches!(
+                        read.search_graph_top_k(&invalid, QueryRequest::new(all)),
+                        Err(HawDBError::Semantic(message)) if message.contains("graph top-k requires")
+                    ));
+                }
+                let reserved = BTreeMap::from([("candidate_ids".into(), Value::List(vec![]))]);
+                assert!(matches!(
+                    read.search_graph_top_k(&request, QueryRequest::new(all).with_params(&reserved)),
+                    Err(HawDBError::Semantic(message)) if message == "reserved parameter $candidate_ids"
+                ));
                 Ok(())
             })
             .unwrap();
