@@ -14,7 +14,7 @@
 
 //! Host-neutral workload evidence models for Nowledge graph routes.
 
-use crate::KnowledgeFanoutReasonCode;
+use crate::contracts::KnowledgeFanoutReasonCode;
 use std::collections::BTreeMap;
 
 /// The execution class selected for a qualified Nowledge graph query.

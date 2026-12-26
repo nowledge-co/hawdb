@@ -20,6 +20,7 @@ _READINESS_BASE_DEPS = all_crate_deps(normal = True) + [
     "//crates/evidence:hawdb_evidence",
     "//crates/executor:hawdb_executor",
     "//crates/plan-cache:hawdb_plan_cache",
+    "//crates/qos:hawdb_qos",
     "//crates/route-ownership:hawdb_route_ownership",
     "//crates/system-sql:hawdb_system_sql",
     "//crates/storage:hawdb_storage",
@@ -37,7 +38,6 @@ rust_library(
     edition = "2024",
     aliases = aliases(),
     deps = _READINESS_BASE_DEPS + [
-        "//crates/nowledge-contracts:hawdb_nowledge_contracts",
         "//crates/search:hawdb_search",
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -53,7 +53,6 @@ rust_library(
     edition = "2024",
     aliases = aliases(),
     deps = _READINESS_BASE_DEPS + [
-        "//crates/nowledge-contracts:hawdb_nowledge_contracts_minimal",
         "//crates/search:hawdb_search_minimal",
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -69,7 +68,6 @@ rust_library(
     edition = "2024",
     aliases = aliases(),
     deps = _READINESS_BASE_DEPS + [
-        "//crates/nowledge-contracts:hawdb_nowledge_contracts_graph_text",
         "//crates/search:hawdb_search_graph_text",
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -86,7 +84,6 @@ rust_library(
     edition = "2024",
     aliases = aliases(),
     deps = _READINESS_BASE_DEPS + [
-        "//crates/nowledge-contracts:hawdb_nowledge_contracts_acl",
         "//crates/search:hawdb_search_acl",
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True),

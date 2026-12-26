@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use hawdb_nowledge_contracts::public::*;
+pub use hawdb_readiness::contracts::*;
 
 #[cfg(test)]
 mod facade_tests {
@@ -22,9 +22,9 @@ mod facade_tests {
     fn facade_reexports_nowledge_contract_types() {
         let _: fn(
             BackgroundMaintenanceKind,
-        ) -> hawdb_nowledge_contracts::BackgroundMaintenanceKind = |value| value;
+        ) -> hawdb_readiness::contracts::BackgroundMaintenanceKind = |value| value;
         let _: fn(
             KnowledgeFanoutReasonCode,
-        ) -> hawdb_nowledge_contracts::KnowledgeFanoutReasonCode = |value| value;
+        ) -> hawdb_readiness::contracts::KnowledgeFanoutReasonCode = |value| value;
     }
 }

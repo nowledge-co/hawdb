@@ -12,7 +12,7 @@ HawDB fails closed when a read exceeds an explicit row, payload, or memory budge
 
 > **Auto-generated reference** from `docs/query-limit-reports.json`. Run `python3 scripts/generate-docs.py --update` after changing the source definitions.
 
-- Checked source roots: `src`, `crates/core/src`, `crates/executor/src`, `crates/plan-cypher/src`, `crates/search/src`, `crates/relational/src`, `crates/vector-projection/src`, `crates/nowledge-contracts/src`, `crates/readiness/src`
+- Checked source roots: `src`, `crates/core/src`, `crates/executor/src`, `crates/plan-cypher/src`, `crates/search/src`, `crates/relational/src`, `crates/vector-projection/src`, `crates/readiness/src`
 - Total reviewed declarations: **10**
 
 ## Resource failure (fail-closed)
@@ -36,6 +36,6 @@ HawDB fails closed when a read exceeds an explicit row, payload, or memory budge
 
 | Symbol | Kind | Stage | Source | Rationale |
 | --- | --- | --- | --- | --- |
-| `truncated` | `field` | `workload-report` | `crates/nowledge-contracts/src/workload.rs` | Fixture evidence copies the graph expansion report; it does not authorize partial runtime success. |
+| `truncated` | `field` | `workload-report` | `crates/readiness/src/contracts/workload.rs` | Fixture evidence copies the graph expansion report; it does not authorize partial runtime success. |
 | `truncated` | `field` | `search-evidence` | `crates/search/src/candidate_evidence/report.rs` | Copies the Search result page diagnostics without imposing a second result cap. |
 | `truncation_reason_codes` | `field` | `search-evidence` | `crates/search/src/candidate_evidence/report.rs` | Copies the Search result page diagnostics without imposing a second result cap. |

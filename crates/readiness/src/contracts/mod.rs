@@ -12,29 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Shared snapshot, retrieval and maintenance types for readiness reports
+//! and the embedded facade. Keep the wire protocol identifiers stable.
+
 #![deny(unsafe_code)]
-
-//! Host-neutral protocol models for Nowledge retrieval and maintenance.
-//!
-//! Graph storage, transactions, and embedded runtime ownership remain with
-//! the root HawDB facade.
-
-#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 mod maintenance;
 mod read_snapshot;
 mod retrieval;
 mod storage_lifecycle;
 mod workload;
-
-/// Stable host-neutral contracts exposed to the root HawDB facade.
-pub mod public {
-    pub use crate::maintenance::*;
-    pub use crate::read_snapshot::*;
-    pub use crate::retrieval::*;
-    pub use crate::storage_lifecycle::*;
-    pub use crate::workload::*;
-}
 
 pub use maintenance::*;
 pub use read_snapshot::*;

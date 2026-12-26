@@ -18,16 +18,16 @@
 //! without opening databases, retaining handles, or changing runtime authority.
 
 use crate::bounded_read_evidence::GraphMode;
+use crate::contracts::{
+    background_maintenance_summary_to_json, BackgroundMaintenanceKind,
+    BackgroundMaintenanceSummary, EmbeddedStorageRecoveryReport, StorageLifecycleActionKind,
+    StorageLifecycleDecision,
+};
 use crate::previous_wrapper_preflight::OPERATIONS_READINESS_PROTOCOL;
 use crate::runtime_status::EmbeddedRuntimeStatus;
 use crate::slow_query::SlowQueryReport;
 use crate::{ReadinessAreaMap, ReadinessAreaSummary};
 use hawdb_evidence::inventory::background_maintenance_evidence_health;
-use hawdb_nowledge_contracts::{
-    background_maintenance_summary_to_json, BackgroundMaintenanceKind,
-    BackgroundMaintenanceSummary, EmbeddedStorageRecoveryReport, StorageLifecycleActionKind,
-    StorageLifecycleDecision,
-};
 
 pub const READINESS_DASHBOARD_PROTOCOL: &str = "hawdb-nowledge-mem-readiness-dashboard-v1";
 

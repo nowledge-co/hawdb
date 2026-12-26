@@ -35,7 +35,7 @@ pub use hawdb_evidence::query_inventory::{
 #[cfg(test)]
 const BACKGROUND_MAINTENANCE_ESTIMATED_BYTES_PER_OPERATION: u64 = 1024;
 
-pub use hawdb_nowledge_contracts::background_maintenance_summary_to_json;
+pub use hawdb_readiness::contracts::background_maintenance_summary_to_json;
 
 pub use hawdb_compat::NowledgeCypherMigrationGateJsonOptions;
 

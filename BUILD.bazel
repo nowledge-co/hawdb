@@ -41,7 +41,6 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/cascades",
     "crates/artifact",
     "crates/compat",
-    "crates/nowledge-contracts",
     "crates/core",
     "crates/cypher",
     "crates/ddl",
@@ -173,7 +172,6 @@ sh_test(
         "//crates/search:query_limit_inventory_sources",
         "//crates/relational:query_limit_inventory_sources",
         "//crates/vector-projection:query_limit_inventory_sources",
-        "//crates/nowledge-contracts:query_limit_inventory_sources",
         "//crates/readiness:query_limit_inventory_sources",
     ],
 )
@@ -313,21 +311,18 @@ _HAWDB_COMMON_BASE_DEPS = [
 
 _HAWDB_FULL_DEPS = _HAWDB_COMMON_BASE_DEPS + [
     "//crates/bootstrap:hawdb_bootstrap",
-    "//crates/nowledge-contracts:hawdb_nowledge_contracts",
     "//crates/readiness:hawdb_readiness",
     "//crates/search:hawdb_search",
 ]
 
 _HAWDB_MINIMAL_DEPS = _HAWDB_COMMON_BASE_DEPS + [
     "//crates/bootstrap:hawdb_bootstrap_minimal",
-    "//crates/nowledge-contracts:hawdb_nowledge_contracts_minimal",
     "//crates/readiness:hawdb_readiness_minimal",
     "//crates/search:hawdb_search_minimal",
 ]
 
 _HAWDB_GRAPH_TEXT_DEPS = _HAWDB_COMMON_BASE_DEPS + [
     "//crates/bootstrap:hawdb_bootstrap_graph_text",
-    "//crates/nowledge-contracts:hawdb_nowledge_contracts_graph_text",
     "//crates/readiness:hawdb_readiness_graph_text",
     "//crates/search:hawdb_search_graph_text",
 ]
@@ -477,7 +472,7 @@ _HAWDB_STORAGE_CRASH_MATRIX_TEST = "api::tests::storage_recovery::subprocess_cra
 
 genquery(
     name = "hawdb_graph_text_incompatible_variants",
-    expression = 'filter("//crates/(search|bootstrap|nowledge-contracts|readiness):hawdb_(search|bootstrap|nowledge_contracts|readiness)(_minimal|_acl)?$", deps(//:hawdb_graph_text))',
+    expression = 'filter("//crates/(search|bootstrap|readiness):hawdb_(search|bootstrap|readiness)(_minimal|_acl)?$", deps(//:hawdb_graph_text))',
     scope = [":hawdb_graph_text"],
 )
 
@@ -1351,7 +1346,6 @@ rust_test(
     # Unlike `crate = ":hawdb"`, this selects the ACL-enabled dependency graph.
     deps = _HAWDB_COMMON_BASE_DEPS + _HAWDB_VECTOR_DEPS + all_crate_deps(normal_dev = True) + [
         "//crates/bootstrap:hawdb_bootstrap_acl",
-        "//crates/nowledge-contracts:hawdb_nowledge_contracts_acl",
         "//crates/readiness:hawdb_readiness_acl",
         "//crates/search:hawdb_search_acl",
     ],

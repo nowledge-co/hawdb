@@ -39,7 +39,6 @@ hawdb-core = { path = "crates/core", version = "0.57.0" }
 hawdb-bootstrap = { path = "crates/bootstrap", version = "0.57.0" }
 hawdb-artifact = { path = "crates/artifact", version = "0.57.0" }
 hawdb-compat = { path = "crates/compat", version = "0.57.0" }
-hawdb-nowledge-contracts = { path = "crates/nowledge-contracts", version = "0.57.0" }
 hawdb-analytics = { path = "crates/analytics", version = "0.57.0" }
 hawdb-cypher = { path = "crates/cypher", version = "0.57.0" }
 hawdb-ddl = { path = "crates/ddl", version = "0.57.0" }
@@ -107,7 +106,6 @@ members = [
   "crates/bootstrap",
   "crates/artifact",
   "crates/compat",
-  "crates/nowledge-contracts",
   "crates/core",
   "crates/cypher",
   "crates/ddl",
