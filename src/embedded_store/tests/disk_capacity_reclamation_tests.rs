@@ -1118,3 +1118,254 @@ fn reopen_reclaim_storage_space_preserves_previous_carried_graph_and_adjacency_u
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn collect_recovery_delta_files(
+    dir: &std::path::Path,
+    marker: Option<&[u8]>,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>, usize) {
+    fn visit(
+        dir: &std::path::Path,
+        marker: Option<&[u8]>,
+        row_deltas: &mut Vec<std::path::PathBuf>,
+        index_deltas: &mut Vec<std::path::PathBuf>,
+        marker_hits: &mut usize,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, marker, row_deltas, index_deltas, marker_hits);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name.starts_with("relational-row-delta-") && name.ends_with(".hawdb") {
+                row_deltas.push(path.clone());
+            } else if name.starts_with("relational-index-recovery-") && name.ends_with(".hawdb") {
+                index_deltas.push(path.clone());
+            }
+            if let Some(marker) = marker {
+                let bytes = std::fs::read(&path).unwrap();
+                if bytes.windows(marker.len()).any(|part| part == marker) {
+                    *marker_hits += 1;
+                }
+            }
+        }
+    }
+    let mut row_deltas = Vec::new();
+    let mut index_deltas = Vec::new();
+    let mut marker_hits = 0;
+    visit(
+        dir,
+        marker,
+        &mut row_deltas,
+        &mut index_deltas,
+        &mut marker_hits,
+    );
+    (row_deltas, index_deltas, marker_hits)
+}
+
+#[test]
+fn folded_relational_row_delta_runs_reclaimed_with_and_without_pre_close_checkpoint() {
+    const WORD: &str = "zanzibarquokka";
+
+    for checkpoint_before_close in [true, false] {
+        let root = unique_embedded_store_test_dir(&format!(
+            "folded_row_delta_reclaim_{checkpoint_before_close}"
+        ));
+        let config = || crate::DatabaseConfig {
+            checkpoint_generation_retention: crate::CheckpointGenerationRetention::CurrentOnly,
+            automatic_checkpoint_max_age: Duration::from_secs(24 * 60 * 60),
+            ..crate::DatabaseConfig::default()
+        };
+
+        let mut db = crate::Database::open_with_config(&root, config()).unwrap();
+        db.query_sql("CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+            .unwrap();
+        db.query_sql("CREATE INDEX idx_notes_body ON notes (body)")
+            .unwrap();
+        db.checkpoint().unwrap();
+
+        for cycle in 0..5 {
+            for row in 0..200 {
+                let body = format!("{WORD} {row} {}", "x".repeat(256));
+                db.query_sql_with_params(
+                    "INSERT INTO notes (id, body) VALUES ($1, $2)",
+                    &[
+                        crate::Value::Int(cycle * 200 + row),
+                        crate::Value::String(body),
+                    ],
+                )
+                .unwrap();
+            }
+            if checkpoint_before_close {
+                db.checkpoint().unwrap();
+            }
+            drop(db);
+            db = crate::Database::open_with_config(&root, config()).unwrap();
+            db.checkpoint().unwrap();
+
+            let (row_deltas, index_deltas, _) = collect_recovery_delta_files(&root, None);
+            assert!(
+                row_deltas.is_empty(),
+                "checkpoint_before_close={checkpoint_before_close} cycle {}: stale row deltas remained: {row_deltas:?}",
+                cycle + 1
+            );
+            assert!(
+                index_deltas.is_empty(),
+                "checkpoint_before_close={checkpoint_before_close} cycle {}: stale index recovery deltas remained: {index_deltas:?}",
+                cycle + 1
+            );
+        }
+
+        db.query_sql("DELETE FROM notes WHERE id >= 0").unwrap();
+        db.checkpoint().unwrap();
+        let mut compaction = crate::RelationalRowPageCompactionConfig::default();
+        compaction.rewrite.max_live_ratio_percent = 100;
+        db.compact_relational_row_pages(compaction).unwrap();
+        drop(db);
+
+        let options = EmbeddedStoreOpenOptions::graph_only(&root, GraphMode::WritableCutover)
+            .with_database_config(config());
+        let (store, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+        store.checkpoint().unwrap();
+        store
+            .reclaim_storage_space(
+                BranchReclamationLimits::default(),
+                SearchProjectionCleanupOptions::default(),
+            )
+            .unwrap();
+        let (row_deltas, index_deltas, marker_hits) =
+            collect_recovery_delta_files(&root, Some(WORD.as_bytes()));
+        assert!(
+            row_deltas.is_empty(),
+            "checkpoint_before_close={checkpoint_before_close}: row deltas survived reclaim: {row_deltas:?}"
+        );
+        assert!(
+            index_deltas.is_empty(),
+            "checkpoint_before_close={checkpoint_before_close}: index recovery deltas survived reclaim: {index_deltas:?}"
+        );
+        assert_eq!(
+            marker_hits, 0,
+            "checkpoint_before_close={checkpoint_before_close}: deleted row payload survived on disk"
+        );
+        drop(store);
+
+        let mut db = crate::Database::open_with_config(&root, config()).unwrap();
+        let result = db.query_sql("SELECT COUNT(*) FROM notes").unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values().cloned().collect::<Vec<_>>(),
+            vec![crate::Value::Int(0)]
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn folded_relational_row_delta_runs_respect_previous_retention_and_live_delta() {
+    let root = unique_embedded_store_test_dir("row_delta_retention_and_live");
+    let default_config = || crate::DatabaseConfig {
+        checkpoint_generation_retention: crate::CheckpointGenerationRetention::CurrentAndPrevious,
+        automatic_checkpoint_max_age: Duration::from_secs(24 * 60 * 60),
+        ..crate::DatabaseConfig::default()
+    };
+
+    let mut db = crate::Database::open_with_config(&root, default_config()).unwrap();
+    db.query_sql("CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    db.checkpoint().unwrap();
+    for row in 0..50 {
+        db.query_sql_with_params(
+            "INSERT INTO notes (id, body) VALUES ($1, $2)",
+            &[
+                crate::Value::Int(row),
+                crate::Value::String(format!("row-{row}-{}", "a".repeat(128))),
+            ],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    // Reopen without checkpointing: the recovered delta belongs to the current
+    // base generation and must survive zero-WAL reclamation.
+    let (store, _) = EmbeddedStoreHandle::open_with_options(
+        EmbeddedStoreOpenOptions::graph_only(&root, GraphMode::WritableCutover)
+            .with_database_config(default_config()),
+    )
+    .unwrap();
+    let (live_deltas, _, _) = collect_recovery_delta_files(&root, None);
+    assert!(
+        !live_deltas.is_empty(),
+        "expected WAL recovery on reopen to create relational row delta files"
+    );
+    store
+        .reclaim_storage_space(
+            BranchReclamationLimits::default(),
+            SearchProjectionCleanupOptions::default(),
+        )
+        .unwrap();
+    let (after_reclaim_live_deltas, _, _) = collect_recovery_delta_files(&root, None);
+    assert_eq!(
+        after_reclaim_live_deltas, live_deltas,
+        "live uncheckpointed delta on the current generation must not be reclaimed"
+    );
+    drop(store);
+
+    // Reopen again on the same base generation before checkpointing, then
+    // checkpoint once past it. Under default CurrentAndPrevious retention,
+    // every recovery delta bound to the previous base generation stays alive.
+    let mut db = crate::Database::open_with_config(&root, default_config()).unwrap();
+    let gen_prev_deltas = collect_recovery_delta_files(&root, None).0;
+    assert!(gen_prev_deltas.len() >= live_deltas.len());
+    for path in &live_deltas {
+        assert!(gen_prev_deltas.contains(path));
+    }
+    db.checkpoint().unwrap();
+    let after_next_checkpoint = collect_recovery_delta_files(&root, None).0;
+    for path in &gen_prev_deltas {
+        assert!(
+            after_next_checkpoint.contains(path),
+            "CurrentAndPrevious must retain previous checkpoint's row delta file {path:?}"
+        );
+    }
+    let prev_base = hawdb_storage::artifact_files::parse_relational_row_delta_generation_file(
+        gen_prev_deltas[0].file_name().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    for path in &after_next_checkpoint {
+        assert_eq!(
+            hawdb_storage::artifact_files::parse_relational_row_delta_generation_file(
+                path.file_name().unwrap().to_str().unwrap(),
+            ),
+            Some(prev_base),
+            "unexpected delta base generation retained: {path:?}"
+        );
+    }
+
+    // Advance one more checkpoint so gen1 ages out of CurrentAndPrevious.
+    for row in 50..100 {
+        db.query_sql_with_params(
+            "INSERT INTO notes (id, body) VALUES ($1, $2)",
+            &[
+                crate::Value::Int(row),
+                crate::Value::String(format!("row-{row}-{}", "b".repeat(128))),
+            ],
+        )
+        .unwrap();
+    }
+    db.checkpoint().unwrap();
+    let after_gen3 = collect_recovery_delta_files(&root, None).0;
+    assert!(
+        after_gen3.is_empty(),
+        "gen1 row delta files must be reclaimed once aged out of CurrentAndPrevious: {after_gen3:?}"
+    );
+
+    let count = db.query_sql("SELECT COUNT(*) FROM notes").unwrap();
+    assert_eq!(count.rows.len(), 1);
+    assert_eq!(
+        count.rows[0].values().cloned().collect::<Vec<_>>(),
+        vec![crate::Value::Int(100)]
+    );
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}

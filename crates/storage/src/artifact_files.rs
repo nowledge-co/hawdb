@@ -163,6 +163,88 @@ fn parse_hyphenated_generation_file(name: &str, prefix: &str, suffix: &str) -> O
         .ok()
 }
 
+fn parse_ascii_u64(value: &str) -> Option<u64> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+fn parse_ascii_u32(value: &str) -> Option<u32> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+/// Parses a recovery delta artifact bound to `{base_generation}-{delta_generation}`
+/// (manifest) or `{base_generation}-{delta_generation}-{ordinal_or_epoch}`
+/// (run/delta/prefix). Returns the base checkpoint generation; `delta_generation`
+/// is not monotonic and is validated only to avoid matching unrelated files.
+fn parse_recovery_delta_base_generation(
+    name: &str,
+    prefix: &str,
+    manifest_suffix: &str,
+    chunk_suffix: &str,
+    prefix_suffix: &str,
+) -> Option<u64> {
+    if let Some(body) = name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(manifest_suffix))
+    {
+        let (base, delta) = body.split_once('-')?;
+        let _ = parse_ascii_u64(delta)?;
+        return parse_ascii_u64(base);
+    }
+    if let Some(body) = name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(chunk_suffix))
+    {
+        let mut parts = body.split('-');
+        let base = parse_ascii_u64(parts.next()?)?;
+        let _ = parse_ascii_u64(parts.next()?)?;
+        let _ = parse_ascii_u32(parts.next()?)?;
+        return parts.next().is_none().then_some(base);
+    }
+    if let Some(body) = name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(prefix_suffix))
+    {
+        let mut parts = body.split('-');
+        let base = parse_ascii_u64(parts.next()?)?;
+        let _ = parse_ascii_u64(parts.next()?)?;
+        let _ = parse_ascii_u64(parts.next()?)?;
+        return parts.next().is_none().then_some(base);
+    }
+    None
+}
+
+/// Returns the base checkpoint generation for generation-bound
+/// `relational-row-delta-*` run, manifest, and private-prefix files.
+/// Deliberately separate from `parse_relational_row_generation_file`, which
+/// defines backup allowlists for canonical row-page artifacts.
+pub fn parse_relational_row_delta_generation_file(name: &str) -> Option<u64> {
+    parse_recovery_delta_base_generation(
+        name,
+        "relational-row-delta-",
+        ".manifest.hawdb",
+        ".run.hawdb",
+        ".prefix.hawdb",
+    )
+}
+
+/// Returns the base checkpoint generation for generation-bound
+/// `relational-index-recovery-*` delta, manifest, and private-prefix files.
+/// Deliberately separate from `parse_relational_index_*`, which defines backup
+/// allowlists for canonical index-shadow artifacts.
+pub fn parse_relational_index_recovery_generation_file(name: &str) -> Option<u64> {
+    parse_recovery_delta_base_generation(
+        name,
+        "relational-index-recovery-",
+        ".manifest.hawdb",
+        ".delta.hawdb",
+        ".prefix.hawdb",
+    )
+}
+
 pub fn parse_relational_row_generation_file(name: &str) -> Option<u64> {
     parse_hyphenated_generation_file(name, "relational-row-pages-", ".pages.hawdb")
         .or_else(|| {
@@ -226,6 +308,8 @@ pub fn storage_generation_for_file(name: &str) -> Option<u64> {
         .or_else(|| parse_relational_index_artifact_generation_file(name))
         .or_else(|| parse_relational_index_manifest_generation_file(name))
         .or_else(|| parse_relational_row_generation_file(name))
+        .or_else(|| parse_relational_row_delta_generation_file(name))
+        .or_else(|| parse_relational_index_recovery_generation_file(name))
         .or_else(|| parse_relational_overflow_generation_file(name))
         .or_else(|| parse_append_segment_generation_file(name))
         .or_else(|| parse_append_manifest_generation_file(name))
@@ -366,6 +450,75 @@ mod tests {
         assert_eq!(
             storage_generation_for_file("append-17.manifest.hawdb"),
             Some(17)
+        );
+    }
+
+    #[test]
+    fn recovery_delta_files_resolve_base_generation_strictly() {
+        for (name, expected) in [
+            ("relational-row-delta-17-999999999999-0.run.hawdb", Some(17)),
+            (
+                "relational-row-delta-17-999999999999.manifest.hawdb",
+                Some(17),
+            ),
+            (
+                "relational-row-delta-17-999999999999-42.prefix.hawdb",
+                Some(17),
+            ),
+            (
+                "relational-index-recovery-23-888888888888-5.delta.hawdb",
+                Some(23),
+            ),
+            (
+                "relational-index-recovery-23-888888888888.manifest.hawdb",
+                Some(23),
+            ),
+            (
+                "relational-index-recovery-23-888888888888-99.prefix.hawdb",
+                Some(23),
+            ),
+            // Non-generation selectors and locks.
+            ("relational-row-delta.manifest.hawdb", None),
+            ("relational-row-delta.lock", None),
+            ("relational-index-recovery.manifest.hawdb", None),
+            // Malformed arity, mismatched suffix, sign prefixes, or overflow.
+            ("relational-row-delta-17-1.run.hawdb", None),
+            ("relational-row-delta-17-1-0-1.run.hawdb", None),
+            ("relational-row-delta-17-1-4294967296.run.hawdb", None),
+            ("relational-row-delta-+17-1-0.run.hawdb", None),
+            ("relational-row-delta-17--1-0.run.hawdb", None),
+            ("relational-row-delta-17-1.prefix.hawdb", None),
+            ("relational-row-delta-17-1-0.manifest.hawdb", None),
+            ("relational-row-delta-17-1-0.delta.hawdb", None),
+            ("relational-index-recovery-17-1.delta.hawdb", None),
+            ("relational-index-recovery-17-1-0-1.delta.hawdb", None),
+            ("relational-index-recovery-17-1-4294967296.delta.hawdb", None),
+            ("relational-index-recovery-17-1-0.run.hawdb", None),
+            ("relational-row-delta-17-1-0.run.hawdb.tmp", None),
+            ("relational-index-recovery-17-1-0.delta.hawdb.tmp", None),
+        ] {
+            assert_eq!(storage_generation_for_file(name), expected, "{name}");
+        }
+        // Backup classification parsers must not match recovery deltas.
+        assert_eq!(
+            parse_relational_row_generation_file("relational-row-delta-17-1-0.run.hawdb"),
+            None
+        );
+        assert_eq!(
+            parse_relational_row_generation_file("relational-row-delta-17-1.manifest.hawdb"),
+            None
+        );
+        assert_eq!(
+            parse_relational_index_artifact_generation_file(
+                "relational-index-recovery-17-1-0.delta.hawdb"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_relational_index_manifest_generation_file(
+                "relational-index-recovery-17-1.manifest.hawdb"
+            ),
+            None
         );
     }
 }
