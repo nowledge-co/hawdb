@@ -452,6 +452,9 @@ pub const ENDPOINT_VISIBILITY_VARIABLE: &str = "#endpoint";
 /// nothing, so the predicate is false and the list empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternProjection {
+    /// A correlated CALL projects [sort key, output] pairs. Ordinary pattern
+    /// comprehensions never pass through the bounded heap.
+    pub per_input_top: Option<(SortDirection, usize)>,
     /// Introduces the variables the pattern binds first; its imports read
     /// the `arguments` columns.
     pub program: GraphMatchProgram,
@@ -1409,6 +1412,7 @@ impl hawdb_core::RetainedHeapBytes for ProjectionExpression {
 
 // Retained query ownership: PatternProjection.
 hawdb_core::impl_retained_heap_for_struct!(PatternProjection {
+    per_input_top,
     program,
     graph_variables,
     arguments,

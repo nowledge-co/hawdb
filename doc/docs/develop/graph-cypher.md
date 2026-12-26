@@ -48,6 +48,27 @@ without a leading `CYPHER system.*` hint.
 - **Aggregates:** `count`, `sum`, `min`, `max`, `avg`, and `collect` accept a scalar-expression argument with optional `DISTINCT`.
 - **Lists & scalars:** List comprehensions, `size`, `head`, `last`, `tail`, `reverse`, `range`, `list_append`, indexing, slicing, and three-valued `IN` are supported. See the auto-generated [Built-in Scalar Functions](/reference/functions/) reference for arity and guardrails.
 
+## Bounded neighbor lookups
+
+Use a scoped read-only call to rank each candidate's matches independently.
+
+```cypher
+MATCH (p:Person)
+CALL (p) {
+  MATCH (p)-[:KNOWS]->(f:Person)
+  RETURN f.id AS friend ORDER BY f.score DESC LIMIT $k
+}
+RETURN p.id AS person, friend
+```
+
+The supported form imports one bound graph node and starts one pattern
+at that node. Return one aliased property and order by one property or
+the returned alias. A non-negative integer limit is required. Each occurrence
+of the input node has a separate limit. Duplicate matches survive and a
+node with no matches contributes no rows. The local order chooses survivors.
+Use an outer ORDER BY to order the final rows. General nested queries,
+writes, WHERE clauses inside the call, DISTINCT and SKIP are outside this subset.
+
 ## Graph analytics
 
 When compiled with the `graph-analytics` feature (enabled by default), HawDB builds immutable, rebuildable CSR/CSC projections and exposes:

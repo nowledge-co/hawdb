@@ -584,6 +584,9 @@ pub fn write_projection_expression(output: &mut String, expression: &ProjectionE
             if let Some(predicate) = &pattern.predicate {
                 write_projection_expression(output, predicate);
             }
+            if let Some((direction, limit)) = pattern.per_input_top {
+                output.push_str(&format!(",per_input_top={direction:?}/{limit}"));
+            }
             output.push_str(",map=");
             if let Some(projection) = &pattern.projection {
                 write_projection_expression(output, projection);

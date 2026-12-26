@@ -307,6 +307,7 @@ pub(super) fn plan_pattern_expression(
         .filter(|name| scope.contains(name) && !column_scope.contains(name))
         .collect();
     Ok(ProjectionExpression::Pattern(Box::new(PatternProjection {
+        per_input_top: None,
         program,
         graph_variables,
         arguments,

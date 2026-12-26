@@ -120,6 +120,82 @@ fn charged<'a>(
     }
 }
 
+// Sort one imported row at a time. The heap root is the worst retained
+// match. The visit ordinal breaks ties without collapsing duplicate edges.
+struct RankedMatch {
+    key: Value,
+    value: Value,
+    direction: hawdb_plan_cypher::SortDirection,
+    ordinal: usize,
+    _lease: QueryMemoryLease,
+}
+
+impl Ord for RankedMatch {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.direction as u8)
+            .cmp(&(other.direction as u8))
+            .then_with(|| self.direction.compare(&self.key, &other.key))
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+}
+impl PartialOrd for RankedMatch {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for RankedMatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for RankedMatch {}
+
+#[derive(Default)]
+struct InputTop {
+    rows: std::collections::BinaryHeap<RankedMatch>,
+    visited: usize,
+}
+impl InputTop {
+    fn offer(
+        &mut self,
+        pair: ProjectedValue<'_>,
+        direction: hawdb_plan_cypher::SortDirection,
+        limit: usize,
+        account: &QueryMemoryAccount,
+    ) -> Result<()> {
+        // The pair was evaluated on this account. Carry its lease with the
+        // retained row instead of transferring between identical accounts.
+        let ProjectedValue { value, _allocation } = pair;
+        let mut lease = match _allocation {
+            Some(lease) => lease,
+            None => account.reserve(crate::binding::value_memory_bytes(value.as_ref()))?,
+        };
+        lease.grow(std::mem::size_of::<RankedMatch>())?;
+        let Value::List(values) = value.into_owned() else {
+            return Err(HawDBError::Execution("invalid CALL projection".into()));
+        };
+        let [key, value]: [Value; 2] = values
+            .try_into()
+            .map_err(|_| HawDBError::Execution("invalid CALL projection width".into()))?;
+        let row = RankedMatch {
+            key,
+            value,
+            direction,
+            ordinal: self.visited,
+            _lease: lease,
+        };
+        self.visited += 1;
+        if self.rows.len() < limit {
+            self.rows.push(row);
+        } else if let Some(mut worst) = self.rows.peek_mut()
+            && row < *worst
+        {
+            *worst = row;
+        }
+        Ok(())
+    }
+}
+
 /// A pattern predicate's truth, or a pattern comprehension's list.
 pub(super) fn evaluate<'a>(
     pattern: &'a PatternProjection,
@@ -262,8 +338,9 @@ pub(super) fn evaluate<'a>(
                 .as_ref()
                 .map(|_| list::ListBuilder::new(Some(account), scope.work, 0))
                 .transpose()?;
+            let mut top = InputTop::default();
             for (program, row, identities) in &runs {
-                if found {
+                if found || matches!(pattern.per_input_top, Some((_, 0))) {
                     break;
                 }
                 visit_correlated_matches(
@@ -303,7 +380,12 @@ pub(super) fn evaluate<'a>(
                         }
                         match (&pattern.projection, output.as_mut()) {
                             (Some(projection), Some(output)) => {
-                                output.push_projected(evaluate(projection)?)?;
+                                let value = evaluate(projection)?;
+                                if let Some((direction, limit)) = pattern.per_input_top {
+                                    top.offer(value, direction, limit, account)?;
+                                } else {
+                                    output.push_projected(value)?;
+                                }
                                 Ok(ScanControl::Continue)
                             }
                             // One match decides a pattern predicate.
@@ -316,7 +398,32 @@ pub(super) fn evaluate<'a>(
                 )?;
             }
             Ok(match output {
-                Some(output) => output.finish(),
+                Some(mut output) => {
+                    for row in top.rows.into_sorted_vec() {
+                        crate::pipeline::runtime_checkpoint(graph.context.task_context)?;
+                        // Move the retained payload into the result. The list charges
+                        // its own slot and absorbs only the payload reservation.
+                        let RankedMatch {
+                            key,
+                            value,
+                            _lease: mut lease,
+                            ..
+                        } = row;
+                        drop(key);
+                        let payload = crate::binding::value_memory_bytes(&value)
+                            .saturating_sub(std::mem::size_of::<Value>());
+                        if lease.bytes() < payload {
+                            lease.grow(payload - lease.bytes())?;
+                        } else {
+                            lease.shrink(lease.bytes() - payload);
+                        }
+                        output.push_projected(ProjectedValue {
+                            value: std::borrow::Cow::Owned(value),
+                            _allocation: Some(lease),
+                        })?;
+                    }
+                    output.finish()
+                }
                 None => ProjectedValue::scalar(Value::Bool(found)),
             })
         },

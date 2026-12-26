@@ -182,6 +182,60 @@ fn populate_graph(db: &mut Database, seed: u64, with_indexes: bool) -> Result<()
     Ok(())
 }
 
+// Keep generated graph data identical to the existing seed. Only the reference
+// performs grouping and truncation outside HawDB.
+fn check_correlated_top(db: &mut Database, seed: u64) -> Result<(), String> {
+    use hawdb::Value;
+    use std::collections::BTreeMap;
+    let all = db
+        .query("MATCH (a:Item)-[e:LINK]->(b:Item) RETURN a.id AS id, e.eid AS eid")
+        .map_err(|err| format!("CALL control seed={seed} {err}"))?;
+    let mut groups = BTreeMap::<Value, Vec<Value>>::new();
+    for row in all.rows.iter() {
+        groups
+            .entry(row["id"].clone())
+            .or_default()
+            .push(row["eid"].clone());
+    }
+    if groups.is_empty() {
+        return Err(format!("empty CALL control seed={seed}"));
+    }
+    for values in groups.values_mut() {
+        values.sort();
+    }
+    for descending in [false, true] {
+        let direction = if descending { "DESC" } else { "ASC" };
+        let query=format!("MATCH (a:Item) CALL (a) {{ MATCH (a)-[e:LINK]->(b:Item) RETURN e.eid AS eid ORDER BY e.eid {direction} LIMIT $k }} RETURN a.id AS id, eid ORDER BY id, eid");
+        for k in [0, 1, 2, 3 + seed as usize % 7] {
+            let params = BTreeMap::from([("k".into(), Value::Int(k as i64))]);
+            let mut expected = Vec::new();
+            for (id, values) in &groups {
+                let keep = if descending {
+                    &values[values.len().saturating_sub(k)..]
+                } else {
+                    &values[..k.min(values.len())]
+                };
+                for eid in keep {
+                    expected.push(BTreeMap::from([
+                        ("id".into(), id.clone()),
+                        ("eid".into(), eid.clone()),
+                    ]));
+                }
+            }
+            let actual = db
+                .query_with_params(&query, &params)
+                .map_err(|err| format!("seed={seed} {query} {params:?}: {err}"))?;
+            if actual.rows != expected {
+                return Err(format!(
+                    "seed={seed} {query} {params:?}: expected {expected:?}, got {:?}",
+                    actual.rows
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_post_checkpoint_mutations(db: &mut Database, seed: u64) -> Result<(), String> {
     let base = (seed as i64) * 10;
     let mutations = [
@@ -464,6 +518,7 @@ pub(crate) fn run_cypher_fuzz_seed(seed: u64, queries: usize) -> Result<(usize, 
     )
     .map_err(|e| format!("open bare: {e}"))?;
     populate_graph(&mut bare, seed, false)?;
+    check_correlated_top(&mut bare, seed)?;
 
     // 2. Indexed + cached + columnar shadow checkpoint (checkpointed & reopened!)
     let opt_cfg = DatabaseConfig {
@@ -639,5 +694,14 @@ mod tests {
             total_ok >= 120,
             "expected most generated Cypher queries to execute cleanly, got ok={total_ok}, err={total_err}"
         );
+    }
+
+    #[test]
+    fn correlated_call_matches_exhaustive_groups() {
+        for seed in [1, 7, 42] {
+            let mut db = Database::new();
+            populate_graph(&mut db, seed, seed != 1).unwrap();
+            check_correlated_top(&mut db, seed).unwrap();
+        }
     }
 }
