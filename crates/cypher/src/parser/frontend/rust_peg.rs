@@ -2193,7 +2193,22 @@ rule r_sum_allowing_aggregates(depth:Depth) -> NodeId =
 
  rule p_labels(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(((([token if token.kind == TokenKind::Colon] { () } / fail("':'"))) c1:(v_identifier(depth.descend(0,0))) c2:((saved:diagnostic() begin:position!() result:(c:(((([token if token.kind == TokenKind::Colon] { () } / fail("':'"))) c1:(v_identifier(depth.descend(0,0))) { (c1,) })) { c } / failed:repetition_stop(begin,saved) { failed }) { result })*) { (c1,c2) })) end:position!() {? cx.node(170,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
- rule p_step(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:((c0:(p_relationship(depth.descend(0,0))) c1:(p_node(depth.descend(0,0))) { (c0,c1) })) end:position!() {? cx.node(171,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
+ rule p_step(depth:Depth) -> NodeId = plain_step(depth) / quantified_edge(depth)
+ rule quantified_edge(depth:Depth) -> NodeId
+    = mark:capture_mark() result:((enter(depth) start:position!()
+      [token if token.kind == TokenKind::LeftParen]
+      [token if token.kind == TokenKind::LeftParen] [token if token.kind == TokenKind::RightParen]
+      edge:p_relationship(depth.descend(0,0))
+      [token if token.kind == TokenKind::LeftParen] [token if token.kind == TokenKind::RightParen]
+      [token if token.kind == TokenKind::RightParen]
+      [token if token.kind == TokenKind::LeftBrace]
+      min:p_min(depth.descend(0,0))
+      max:([token if token.kind == TokenKind::Comma] upper:p_max(depth.descend(0,0)) {upper})?
+      [token if token.kind == TokenKind::RightBrace]
+      target:p_node(depth.descend(0,0)) end:position!()
+      {? cx.node(171,start,end,(edge,min,max,target)) })
+      / rewind_capture(mark,false) rejected:expected!("bounded quantified edge") {rejected}) {result}
+ rule plain_step(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:((c0:(p_relationship(depth.descend(0,0))) c1:(p_node(depth.descend(0,0))) { (c0,c1) })) end:position!() {? cx.node(171,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
  rule p_relationship(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:((a:(p_incoming(depth.descend(0,0))) { Either::Left(a) } / b:(p_outgoing(depth.descend(0,0))) { Either::Right(b) })) end:position!() {? cx.node(172,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 

@@ -7,6 +7,21 @@ description: Parameterized Cypher clauses, variable-length trails, bounded short
 
 HawDB executes parameterized Cypher for graph reads and mutations across `Database`, `DatabaseTransaction`, and `DatabaseReadTransaction`. Prefer parameterized statements (`$param`) over string interpolation so query plans can be fingerprinted and cached safely.
 
+## Bounded quantified edge groups
+
+```cypher
+MATCH (a:Person {id: $id}) (()-[:KNOWS]->()){1,3} (b:Person)
+RETURN b.id AS id
+```
+
+This read-only MATCH subset repeats one typed anonymous edge between
+empty inner nodes. Use `{n}` or `{m,n}` with a positive upper bound up
+to 256. A zero lower bound includes the starting node when it satisfies
+the target pattern. As with `-[:KNOWS*1..3]->`, a trail may revisit a
+node but cannot reuse a relationship. Parallel edges preserve multiplicity.
+Incoming and undirected groups are also supported. Nested groups,
+group variables, unbounded quantifiers and inline group filters are excluded.
+
 ## Supported clauses
 
 - Read: `MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `ORDER BY`, `SKIP`, `LIMIT`

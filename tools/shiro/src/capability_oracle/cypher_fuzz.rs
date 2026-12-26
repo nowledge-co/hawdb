@@ -268,6 +268,56 @@ fn apply_post_checkpoint_mutations(db: &mut Database, seed: u64) -> Result<(), S
     Ok(())
 }
 
+fn check_quantified_edges(db: &mut Database, seed: u64) -> Result<(), String> {
+    let mut rng = Rng::new(seed ^ 0x0047_524f_5550);
+    for (left, right) in [("-", "->"), ("<-", "-"), ("-", "-")] {
+        let label = rng.pick(&["LINK", "REF"]);
+        let start = rng.range(140);
+        let max = 1 + rng.range(3);
+        for min in [0, max] {
+            let (group, trail) = if min == max {
+                (format!("{{{max}}}"), format!("*{max}"))
+            } else {
+                (format!("{{0,{max}}}"), format!("*0..{max}"))
+            };
+            let query = |edge: &str| {
+                format!("MATCH (a:Item {{id:{start}}}) {edge} (b:Item) RETURN b.id AS id")
+            };
+            let q = query(&format!("((){left}[:{label}]{right}()){group}"));
+            let reference = query(&format!("{left}[:{label}{trail}]{right}"));
+            let mut read = |statement: &str| {
+                db.query(statement)
+                    .map(|out| {
+                        out.rows
+                            .iter()
+                            .map(|row| row["id"].clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| format!("seed={seed} {statement}: {e}"))
+            };
+            let mut actual = read(&q)?;
+            let mut expected = read(&reference)?;
+            actual.sort();
+            expected.sort();
+            if actual != expected {
+                return Err(format!(
+                    "seed={seed} {q} vs {reference}: {actual:?} vs {expected:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn quantified_edge_matches_legacy_trails() {
+    for seed in [1, 7, 42] {
+        let mut db = Database::new();
+        populate_graph(&mut db, seed, seed != 1).unwrap();
+        check_quantified_edges(&mut db, seed).unwrap();
+    }
+}
+
 fn gen_atom_pred(rng: &mut Rng, var: &str) -> String {
     match rng.range(22) {
         0 => format!("{var}.k = {}", (rng.range(9) as i64) - 4),
@@ -591,6 +641,7 @@ pub(crate) fn run_cypher_fuzz_seed(seed: u64, queries: usize) -> Result<(usize, 
     )
     .map_err(|e| format!("open fallback: {e}"))?;
     populate_graph(&mut fallback, seed, true)?;
+    check_quantified_edges(&mut fallback, seed)?;
 
     // Apply post-checkpoint delta mutations to ALL three DBs so canonical + resident
     // delta overlays, tombstones, composite/range/fulltext indexes are stressed together!

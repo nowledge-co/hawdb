@@ -99,6 +99,21 @@ impl Transformer<'_> {
     ) -> Result<QueryPipeline> {
         let mut nodes = Vec::new();
         self.clause_nodes(node, &mut nodes);
+        if nodes.iter().any(|&node| {
+            matches!(
+                self.tree.node(node).name,
+                Some(
+                    "create_clause"
+                        | "merge_clause"
+                        | "delete_clause"
+                        | "detach_clause"
+                        | "set_clause"
+                )
+            )
+        }) && nodes.iter().any(|&node| self.has_quantified_edge(node))
+        {
+            return Err(self.error(node, "quantified edges require a read-only pipeline"));
+        }
         let mut clauses = Vec::with_capacity(nodes.len());
         for child in nodes {
             let name = self.tree.node(child).name.expect("clause rule");
@@ -202,6 +217,21 @@ impl Transformer<'_> {
                 end: self.tree.span(node, self.tokens).end,
             },
         ))
+    }
+
+    fn has_quantified_edge(&self, node: NodeId) -> bool {
+        // Only MATCH accepts groups. Avoid walking unrelated expressions or
+        // large mutation payloads to enforce the read-only restriction.
+        if self.tree.node(node).name != Some("match_clause") {
+            return false;
+        }
+        let patterns = self.tree.required(node, rule_id!("p_patterns"));
+        self.iter_named_children(patterns, rule_id!("p_pattern"))
+            .any(|pattern| {
+                let chain = self.tree.required(pattern, rule_id!("p_chain"));
+                self.iter_named_children(chain, rule_id!("p_step"))
+                    .any(|step| self.tree.child(step, rule_id!("p_min")).is_some())
+            })
     }
 
     fn clause_nodes(&self, node: NodeId, output: &mut Vec<NodeId>) {
