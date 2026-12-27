@@ -16,9 +16,49 @@
 
 use crate::{cow::CowSegmentedMap, NodeId, RelId};
 use hawdb_core::{LabelId, RelTypeId, Value};
-use std::collections::{btree_map, btree_set, BTreeMap, BTreeSet};
+use std::collections::{btree_map, btree_set, BTreeMap, BTreeSet, HashSet};
 use std::iter::{FusedIterator, Peekable};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Shared interner deduplicating heap property-name keys stored across
+/// in-memory node, full-text, and relationship property indexes (#2161).
+#[derive(Debug, Clone, Default)]
+pub struct PropertyNameInterner {
+    names: Arc<Mutex<HashSet<Arc<str>>>>,
+}
+
+impl PropertyNameInterner {
+    /// Returns the canonical `Arc<str>` handle for `name`, allocating once per
+    /// distinct property name.
+    #[inline]
+    pub fn intern(&self, name: &str) -> Arc<str> {
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = names.get(name) {
+            return Arc::clone(existing);
+        }
+        let interned: Arc<str> = Arc::from(name);
+        names.insert(Arc::clone(&interned));
+        interned
+    }
+
+    /// Returns an existing canonical `Arc<str>` without allocating if `name`
+    /// has already been interned.
+    #[inline]
+    pub fn get(&self, name: &str) -> Option<Arc<str>> {
+        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.get(name).map(Arc::clone)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Composite property-index entry key partitioned by shared property-name schema
 /// (`Arc<[String]>`) followed by the tuple of indexed `Value`s.
@@ -596,12 +636,12 @@ fn override_presence<T: Ord + Copy>(
 
 pub type NodeIdPostingList = PropertyPostingList<NodeId>;
 pub type RelIdPropertyPostingList = PropertyPostingList<RelId>;
-pub type NodePropertyIndex = CowSegmentedMap<(LabelId, String, Value), NodeIdPostingList>;
+pub type NodePropertyIndex = CowSegmentedMap<(LabelId, Arc<str>, Value), NodeIdPostingList>;
 pub type CompositePropertyIndex =
     CowSegmentedMap<(LabelId, CompositePropertyKey), NodeIdPostingList>;
-pub type FullTextPropertyIndex = CowSegmentedMap<(LabelId, String, String), NodeIdPostingList>;
+pub type FullTextPropertyIndex = CowSegmentedMap<(LabelId, Arc<str>, String), NodeIdPostingList>;
 pub type RelationshipPropertyIndex =
-    CowSegmentedMap<(RelTypeId, String, Value), RelIdPropertyPostingList>;
+    CowSegmentedMap<(RelTypeId, Arc<str>, Value), RelIdPropertyPostingList>;
 
 #[cfg(test)]
 mod tests {
@@ -621,6 +661,25 @@ mod tests {
             std::mem::size_of::<RelIdPropertyPostingList>(),
             std::mem::size_of::<Arc<()>>()
         );
+    }
+
+    #[test]
+    fn property_name_interner_reuses_single_arc_allocation() {
+        assert_eq!(std::mem::size_of::<Arc<str>>(), 16);
+        let interner = PropertyNameInterner::default();
+        assert!(interner.is_empty());
+        assert!(interner.get("creationDate").is_none());
+
+        let first = interner.intern("creationDate");
+        let second = interner.intern("creationDate");
+        let other = interner.intern("id");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(Arc::ptr_eq(&first, &interner.get("creationDate").unwrap()));
+        assert_eq!(interner.len(), 2);
+
+        let cloned = interner.clone();
+        assert!(Arc::ptr_eq(&first, &cloned.intern("creationDate")));
     }
 
     #[test]

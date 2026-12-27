@@ -41,16 +41,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
+pub(crate) type ScalarIndexEntryKey = (LabelId, Arc<str>, Value);
+
 pub(crate) fn scalar_property_index_bounds(
     label_id: LabelId,
     property: &str,
-) -> ((LabelId, String, Value), (LabelId, String, Value)) {
+) -> (ScalarIndexEntryKey, ScalarIndexEntryKey) {
     let mut upper_property = String::with_capacity(property.len() + 1);
     upper_property.push_str(property);
     upper_property.push('\0');
     (
-        (label_id, property.to_string(), Value::Null),
-        (label_id, upper_property, Value::Null),
+        (label_id, Arc::from(property), Value::Null),
+        (label_id, Arc::from(upper_property), Value::Null),
     )
 }
 
@@ -452,7 +454,7 @@ pub fn compute_node_property_distinct_counts_from_index(
     compute_supported_property_distinct_counts(
         property_index
             .keys()
-            .map(|(label, property, value)| ((*label, property.clone()), value)),
+            .map(|(label, property, value)| ((*label, property.to_string()), value)),
         |(label, property), value| {
             node_property_supports_optimizer_statistics(Some(catalog), *label, property, value)
         },
@@ -466,7 +468,7 @@ pub fn compute_relationship_property_distinct_counts_from_index(
     compute_supported_property_distinct_counts(
         relationship_property_index
             .keys()
-            .map(|(rel_type, property, value)| ((*rel_type, property.clone()), value)),
+            .map(|(rel_type, property, value)| ((*rel_type, property.to_string()), value)),
         |(rel_type, property), value| {
             relationship_property_supports_optimizer_statistics(
                 Some(catalog),
@@ -508,6 +510,7 @@ pub fn recompute_node_property_index(
     catalog: &Catalog,
 ) -> NodePropertyIndex {
     let mut index = NodePropertyIndex::default();
+    let interner = crate::graph_index::PropertyNameInterner::default();
     for node in nodes.values() {
         for label_id in &node.labels {
             for (property, value) in &node.properties {
@@ -515,7 +518,7 @@ pub fn recompute_node_property_index(
                     continue;
                 }
                 index
-                    .entry_or_default((*label_id, property.clone(), value.clone()))
+                    .entry_or_default((*label_id, interner.intern(property), value.clone()))
                     .insert(node.id);
             }
         }
@@ -527,10 +530,15 @@ pub fn recompute_relationship_property_index(
     relationships: &crate::cow::CowRelMap,
 ) -> RelationshipPropertyIndex {
     let mut index = RelationshipPropertyIndex::default();
+    let interner = crate::graph_index::PropertyNameInterner::default();
     for relationship in relationships.values() {
         for (property, value) in &relationship.properties {
             index
-                .entry_or_default((relationship.rel_type, property.clone(), value.clone()))
+                .entry_or_default((
+                    relationship.rel_type,
+                    interner.intern(property),
+                    value.clone(),
+                ))
                 .insert(relationship.id);
         }
     }

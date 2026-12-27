@@ -121,9 +121,12 @@ impl GraphStore {
             .saturating_add(property.len())
             .saturating_add(hawdb_core::ids::projected_value_allocation_bytes(value));
         let _key = admission.scratch(bytes).map_err(canonical_segment_error)?;
+        let Some(property_key) = self.property_name_interner.get(property) else {
+            return Ok(None);
+        };
         Ok(self
             .property_index
-            .get(&(label, property.to_owned(), value.clone())))
+            .get(&(label, property_key, value.clone())))
     }
 
     fn visit_indexed_projection(
@@ -345,7 +348,7 @@ mod tests {
             }
             let key = (
                 label,
-                "space_id".to_string(),
+                Arc::<str>::from("space_id"),
                 Value::String(bucket.to_string()),
             );
             let live_posting = store.property_index.get(&key).unwrap();
@@ -361,7 +364,7 @@ mod tests {
         ];
         let key_a = (
             label,
-            "space_id".to_string(),
+            Arc::<str>::from("space_id"),
             Value::String("bucket_a".to_string()),
         );
         let delta_heap_bytes = store

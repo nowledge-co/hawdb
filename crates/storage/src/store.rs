@@ -833,7 +833,8 @@ struct RelationshipMatchRequest<'a> {
 
 #[doc(hidden)]
 pub use hawdb_storage::graph_index::{
-    CompositePropertyIndex, FullTextPropertyIndex, NodePropertyIndex, RelationshipPropertyIndex,
+    CompositePropertyIndex, FullTextPropertyIndex, NodePropertyIndex, PropertyNameInterner,
+    RelationshipPropertyIndex,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1228,6 +1229,7 @@ pub struct GraphStore {
     statistics_recomputes: Arc<StatisticsRecomputeCounters>,
     outgoing: CowSegmentedMap<(NodeId, RelTypeId), AdjacencyPostingList>,
     incoming: CowSegmentedMap<(NodeId, RelTypeId), AdjacencyPostingList>,
+    property_name_interner: PropertyNameInterner,
     property_index: NodePropertyIndex,
     composite_property_index: CompositePropertyIndex,
     full_text_property_index: FullTextPropertyIndex,
@@ -2671,6 +2673,7 @@ impl GraphStore {
             statistics_recomputes: Arc::default(),
             outgoing: CowSegmentedMap::default(),
             incoming: CowSegmentedMap::default(),
+            property_name_interner: PropertyNameInterner::default(),
             property_index: CowSegmentedMap::default(),
             composite_property_index: CowSegmentedMap::default(),
             full_text_property_index: CowSegmentedMap::default(),
@@ -3556,6 +3559,7 @@ impl GraphStore {
             statistics_recomputes: Arc::clone(&self.statistics_recomputes),
             outgoing: self.outgoing.clone(),
             incoming: self.incoming.clone(),
+            property_name_interner: self.property_name_interner.clone(),
             property_index: self.property_index.clone(),
             composite_property_index: self.composite_property_index.clone(),
             full_text_property_index: self.full_text_property_index.clone(),
@@ -4420,18 +4424,20 @@ fn validate_changed_node_uniqueness(
             for (value, changed_id) in &changed_values {
                 #[cfg(test)]
                 record_unique_index_probe();
-                let key = (label_id, constraint.property.clone(), (*value).clone());
-                if let Some(posting) = store.property_index.get(&key) {
-                    for existing_id in posting.iter() {
-                        if changes.contains_key(existing_id)
-                            || store.node_tombstones.contains(existing_id)
-                        {
-                            continue;
+                if let Some(property_key) = store.property_name_interner.get(&constraint.property) {
+                    let key = (label_id, property_key, (*value).clone());
+                    if let Some(posting) = store.property_index.get(&key) {
+                        for existing_id in posting.iter() {
+                            if changes.contains_key(existing_id)
+                                || store.node_tombstones.contains(existing_id)
+                            {
+                                continue;
+                            }
+                            if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                                first_violation = Some((*existing_id, *changed_id));
+                            }
+                            break;
                         }
-                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
-                            first_violation = Some((*existing_id, *changed_id));
-                        }
-                        break;
                     }
                 }
                 if let Some((reader, projection)) = cold_projection {
@@ -4563,18 +4569,20 @@ fn validate_changed_relationship_uniqueness(
             for (value, changed_id) in &changed_values {
                 #[cfg(test)]
                 record_unique_index_probe();
-                let key = (rel_type_id, constraint.property.clone(), (*value).clone());
-                if let Some(posting) = store.relationship_property_index.get(&key) {
-                    for existing_id in posting.iter() {
-                        if changes.contains_key(existing_id)
-                            || store.relationship_tombstones.contains(existing_id)
-                        {
-                            continue;
+                if let Some(property_key) = store.property_name_interner.get(&constraint.property) {
+                    let key = (rel_type_id, property_key, (*value).clone());
+                    if let Some(posting) = store.relationship_property_index.get(&key) {
+                        for existing_id in posting.iter() {
+                            if changes.contains_key(existing_id)
+                                || store.relationship_tombstones.contains(existing_id)
+                            {
+                                continue;
+                            }
+                            if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                                first_violation = Some((*existing_id, *changed_id));
+                            }
+                            break;
                         }
-                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
-                            first_violation = Some((*existing_id, *changed_id));
-                        }
-                        break;
                     }
                 }
                 if let Some((reader, projection)) = cold_projection {

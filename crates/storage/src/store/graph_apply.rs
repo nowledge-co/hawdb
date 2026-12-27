@@ -110,7 +110,11 @@ impl GraphStore {
                     continue;
                 }
                 self.property_index
-                    .entry_or_default((*label_id, property.clone(), value.clone()))
+                    .entry_or_default((
+                        *label_id,
+                        self.property_name_interner.intern(property),
+                        value.clone(),
+                    ))
                     .insert(node.id);
             }
         }
@@ -422,9 +426,12 @@ impl GraphStore {
         self.nodes.rebalance_key(&id);
         // Shadow dirty tracking: a property write dirties the primary table.
         self.mark_columnar_node_dirty(&labels);
+        let property_key = self.property_name_interner.get(&property);
         for label_id in labels {
-            if let Some(old_value) = &old_value {
-                let key = (label_id, property.clone(), old_value.clone());
+            if let Some(old_value) = &old_value
+                && let Some(property_key) = &property_key
+            {
+                let key = (label_id, Arc::clone(property_key), old_value.clone());
                 let empty = self.property_index.get_mut(&key).is_some_and(|mut ids| {
                     ids.remove(&id);
                     ids.is_empty()
@@ -434,8 +441,11 @@ impl GraphStore {
                 }
             }
             if catalog.has_scalar_property_index(label_id, &property) {
+                let key = property_key
+                    .as_ref()
+                    .map_or_else(|| self.property_name_interner.intern(&property), Arc::clone);
                 self.property_index
-                    .entry_or_default((label_id, property.clone(), value.clone()))
+                    .entry_or_default((label_id, key, value.clone()))
                     .insert(id);
             }
         }
@@ -452,15 +462,14 @@ impl GraphStore {
             return;
         };
         let rel_type = relationship.rel_type;
-        let old_value = relationship
-            .properties
-            .insert(property.clone(), value.clone());
+        let property_key = self.property_name_interner.intern(&property);
+        let old_value = relationship.properties.insert(property, value.clone());
         drop(relationship);
         self.relationships.rebalance_key(&id);
         // Shadow dirty tracking: a property write dirties the type's table.
         self.mark_columnar_relationship_dirty(rel_type);
         if let Some(old_value) = old_value {
-            let key = (rel_type, property.clone(), old_value);
+            let key = (rel_type, Arc::clone(&property_key), old_value);
             let empty = self
                 .relationship_property_index
                 .get_mut(&key)
@@ -473,7 +482,7 @@ impl GraphStore {
             }
         }
         self.relationship_property_index
-            .entry_or_default((rel_type, property, value))
+            .entry_or_default((rel_type, property_key, value))
             .insert(id);
     }
 
@@ -524,7 +533,10 @@ impl GraphStore {
         self.remove_node_from_full_text_property_indexes(catalog, &node);
         for label_id in node.labels {
             for (property, value) in &node.properties {
-                let key = (label_id, property.clone(), value.clone());
+                let Some(property_key) = self.property_name_interner.get(property) else {
+                    continue;
+                };
+                let key = (label_id, property_key, value.clone());
                 let empty = self.property_index.get_mut(&key).is_some_and(|mut ids| {
                     ids.remove(&id);
                     ids.is_empty()

@@ -1851,7 +1851,7 @@ impl GraphStore {
                 .iter()
                 .filter(|((candidate_label, candidate_property, value), _)| {
                     label_id.is_none_or(|label| *candidate_label == label)
-                        && candidate_property == property
+                        && candidate_property.as_ref() == property
                         && matches(value)
                 })
                 .flat_map(|(_, ids)| ids.iter().copied()),
@@ -1939,8 +1939,12 @@ impl GraphStore {
         property: &str,
         value: &Value,
     ) -> impl Iterator<Item = &'a NodeRecord> + 'a {
-        self.property_index
-            .get(&(label_id, property.to_string(), value.clone()))
+        let property_key = self.property_name_interner.get(property);
+        property_key
+            .and_then(|property_key| {
+                self.property_index
+                    .get(&(label_id, property_key, value.clone()))
+            })
             .into_iter()
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
@@ -2608,7 +2612,9 @@ impl GraphStore {
         if self.nodes.is_empty() || values.is_empty() {
             return Ok(GraphScanControl::Continue);
         }
-        let property_owned = property.to_string();
+        let Some(property_key) = self.property_name_interner.get(property) else {
+            return Ok(GraphScanControl::Continue);
+        };
         let mut seen_values = (values.len() > 16).then(BTreeSet::new);
         for (index, value) in values.iter().enumerate() {
             if let Some(seen) = seen_values.as_mut() {
@@ -2618,7 +2624,7 @@ impl GraphStore {
             } else if values[..index].contains(value) {
                 continue;
             }
-            let key = (label_id, property_owned.clone(), value.clone());
+            let key = (label_id, Arc::clone(&property_key), value.clone());
             let Some(node_ids) = self.property_index.get(&key) else {
                 continue;
             };
@@ -2875,7 +2881,7 @@ impl GraphStore {
             .iter()
             .filter_map(
                 |((candidate_label_id, candidate_property, value), node_ids)| {
-                    if *candidate_label_id != label_id || candidate_property != property {
+                    if *candidate_label_id != label_id || candidate_property.as_ref() != property {
                         return None;
                     }
                     if range_bounds_match(value, lower, upper) {
@@ -3035,9 +3041,9 @@ impl GraphStore {
         if self.canonical_base.is_none()
             && !self
                 .property_index
-                .iter_after(Some((label_id, property.to_owned(), Value::Null)))
+                .iter_after(Some((label_id, Arc::<str>::from(property), Value::Null)))
                 .next()
-                .is_some_and(|((label, key, _), _)| *label == label_id && key == property)
+                .is_some_and(|((label, key, _), _)| *label == label_id && key.as_ref() == property)
         {
             return Ok(None);
         }
@@ -3080,7 +3086,7 @@ impl GraphStore {
         };
         let mut keys = self
             .property_index
-            .iter_after(cursor.map(|value| (label_id, property.to_owned(), value.clone())));
+            .iter_after(cursor.map(|value| (label_id, Arc::<str>::from(property), value.clone())));
         let mut postings: Option<(
             &Value,
             hawdb_storage::graph_index::PropertyPostingRefIter<'_, NodeId>,
@@ -3103,12 +3109,13 @@ impl GraphStore {
                 return Some(Err(error));
             }
             let ((label, key, value), ids) = keys.next()?;
-            if (*label, key.as_str()) > (label_id, property) {
+            if (*label, key.as_ref()) > (label_id, property) {
                 return None;
             }
-            postings =
-                (*label == label_id && key == property && range_bounds_match(value, lower, upper))
-                    .then(|| (value, ids.iter()));
+            postings = (*label == label_id
+                && key.as_ref() == property
+                && range_bounds_match(value, lower, upper))
+            .then(|| (value, ids.iter()));
         })
         .fuse()
         .peekable();
@@ -3182,16 +3189,20 @@ impl GraphStore {
         let Some((first, rest)) = tokens.split_first() else {
             return Vec::new();
         };
+        let Some(property_key) = self.property_name_interner.get(property) else {
+            return Vec::new();
+        };
         let mut candidates = self
             .full_text_property_index
-            .get(&(label_id, property.to_string(), first.clone()))
+            .get(&(label_id, Arc::clone(&property_key), first.clone()))
             .map(|node_ids| node_ids.iter_copied().collect::<BTreeSet<_>>())
             .unwrap_or_default();
         for token in rest {
-            let Some(ids) =
-                self.full_text_property_index
-                    .get(&(label_id, property.to_string(), token.clone()))
-            else {
+            let Some(ids) = self.full_text_property_index.get(&(
+                label_id,
+                Arc::clone(&property_key),
+                token.clone(),
+            )) else {
                 return Vec::new();
             };
             candidates.retain(|id| ids.contains(id));
@@ -4953,7 +4964,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && values.contains(value)
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())
@@ -4973,7 +4984,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && !values.contains(value)
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())
@@ -4991,7 +5002,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && value != &Value::Null
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())
@@ -5065,7 +5076,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && range_bounds_match(value, lower, upper)
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())

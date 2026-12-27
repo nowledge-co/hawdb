@@ -351,7 +351,7 @@ fn checkpoint_units_statistics_index_samples_scale_linearly_with_entries_not_ind
                 Value::Int((row % 100) as i64)
             };
             scalar
-                .entry_or_default((label, prop.clone(), value))
+                .entry_or_default((label, Arc::<str>::from(prop.as_str()), value))
                 .insert(NodeId(idx * 1000 + row));
         }
     }
