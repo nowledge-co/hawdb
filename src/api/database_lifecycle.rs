@@ -478,7 +478,7 @@ impl Database {
     /// Suspends automatic checkpoint background work across a pre-ready startup
     /// maintenance boundary (such as an authorized search storage format
     /// migration) before branch admission can arm the background worker.
-    #[cfg(feature = "nowledge-integration")]
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(crate) fn suspend_automatic_checkpoint_for_startup(
         &self,
     ) -> Result<super::automatic_checkpoint::Suspension> {
