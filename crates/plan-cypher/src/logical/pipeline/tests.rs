@@ -921,6 +921,17 @@ fn derives_thread_repair_stats_only_for_the_complete_fixed_schema_pipeline() {
     let plan = plan_pipeline_query(query, &BTreeMap::new()).unwrap();
     assert!(matches!(plan, LogicalPlan::ThreadRepairStats { .. }));
 
+    let limited = format!("{query} SKIP 2 LIMIT 5");
+    let plan = plan_pipeline_query(&limited, &BTreeMap::new()).unwrap();
+    assert!(matches!(
+        plan,
+        LogicalPlan::Limit {
+            offset: 2,
+            limit: Some(5),
+            input,
+        } if matches!(*input, LogicalPlan::ThreadRepairStats { .. })
+    ));
+
     let non_schema_query = query.replace("t.thread_id", "t.id");
     let plan = plan_pipeline_query(&non_schema_query, &BTreeMap::new()).unwrap();
     assert!(!matches!(plan, LogicalPlan::ThreadRepairStats { .. }));

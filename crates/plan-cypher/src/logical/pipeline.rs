@@ -288,8 +288,8 @@ fn bind_pipeline_clauses(
     if let Some(plan) = bind_optional_relationship_count_sum(query, parameters) {
         return plan;
     }
-    if let Some(plan) = bind_thread_repair_stats(query) {
-        return Ok(plan);
+    if let Some(plan) = bind_thread_repair_stats(query, parameters) {
+        return plan;
     }
     if let Some(plan) = bind_optional_degree_pipeline(query, parameters) {
         return plan;
@@ -585,7 +585,10 @@ fn display_count_variable(variable: &str, distinct: bool) -> String {
 /// Derives the fixed-schema thread repair summary only after validating every
 /// clause that contributes to the specialized executor's output. Similar
 /// optional-match pipelines keep their general logical representation.
-fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
+fn bind_thread_repair_stats(
+    query: &QueryPipeline,
+    parameters: &BTreeMap<String, Value>,
+) -> Option<Result<LogicalPlan>> {
     let [initial, identity_match, first_with, message_match, second_with, memory_match, final_return] =
         query.clauses.as_slice()
     else {
@@ -612,7 +615,7 @@ fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
         return None;
     }
     let (memory_rel_type, memory) = thread_repair_optional_expand(memory_match, source)?;
-    thread_repair_return(
+    let (offset_expr, limit_expr) = thread_repair_return(
         final_return,
         source.variable.as_str(),
         "identity_refs",
@@ -620,7 +623,21 @@ fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
         &memory.variable,
     )?;
 
-    Some(LogicalPlan::ThreadRepairStats {
+    let offset = match offset_expr
+        .map(|value| bind_pagination_value(value, parameters, "offset"))
+        .transpose()
+    {
+        Ok(value) => value.unwrap_or(0),
+        Err(error) => return Some(Err(error)),
+    };
+    let limit = match limit_expr
+        .map(|value| bind_pagination_value(value, parameters, "limit"))
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return Some(Err(error)),
+    };
+    let plan = LogicalPlan::ThreadRepairStats {
         label: source.label.clone(),
         identity_label: identity.label.clone(),
         identity_ref_property,
@@ -629,7 +646,16 @@ fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
         message_label: message.label.clone(),
         memory_rel_type,
         memory_label: memory.label.clone(),
-    })
+    };
+    if offset != 0 || limit.is_some() {
+        Some(Ok(LogicalPlan::Limit {
+            offset,
+            limit,
+            input: Box::new(plan),
+        }))
+    } else {
+        Some(Ok(plan))
+    }
 }
 
 fn required_single_node(clause: &Clause) -> Option<&NodePattern> {
@@ -778,21 +804,17 @@ fn is_count_alias(item: &ReturnItem, variable: &str, alias: &str) -> bool {
         )
 }
 
-fn thread_repair_return(
-    clause: &Clause,
+fn thread_repair_return<'a>(
+    clause: &'a Clause,
     source: &str,
     identity_refs: &str,
     legacy_messages: &str,
     memory: &str,
-) -> Option<()> {
+) -> Option<(Option<&'a ValueExpression>, Option<&'a ValueExpression>)> {
     let ClauseKind::Return(projection) = &clause.kind else {
         return None;
     };
-    if projection.distinct
-        || projection.predicate.is_some()
-        || projection.offset.is_some()
-        || projection.limit.is_some()
-    {
+    if projection.distinct || projection.predicate.is_some() {
         return None;
     }
     let [id, thread_id, space_id, message_count, identity, messages, memories] =
@@ -818,7 +840,7 @@ fn thread_repair_return(
         (OrderExpression::Property { variable, property }, hawdb_cypher::OrderDirection::Asc)
             if variable == source && property == "id"
     )
-    .then_some(())
+    .then_some((projection.offset.as_ref(), projection.limit.as_ref()))
 }
 
 fn is_unaliased_property(item: &ReturnItem, variable: &str, property: &str) -> bool {

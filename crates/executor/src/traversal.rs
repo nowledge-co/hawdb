@@ -2232,9 +2232,38 @@ pub(crate) struct ThreadRepairSchema<'a> {
     pub(crate) memory_label: &'a str,
 }
 
+struct BoundedThreadRepairEntry {
+    thread: ThreadRepairThread,
+    ordinal: usize,
+}
+
+impl PartialEq for BoundedThreadRepairEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.thread.id == other.thread.id && self.ordinal == other.ordinal
+    }
+}
+
+impl Eq for BoundedThreadRepairEntry {}
+
+impl PartialOrd for BoundedThreadRepairEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BoundedThreadRepairEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.thread
+            .id
+            .cmp(&other.thread.id)
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+}
+
 pub(crate) fn stream_thread_repair_stats_batches(
     store: &dyn GraphExecutionRead,
     schema: ThreadRepairSchema<'_>,
+    execution_limit: ExecutionLimit,
     context: crate::pipeline::BatchExecutionContext<'_>,
     emit: &mut dyn FnMut(crate::pipeline::BindingBatch) -> Result<crate::pipeline::BatchControl>,
 ) -> Result<crate::pipeline::BatchControl> {
@@ -2254,6 +2283,10 @@ pub(crate) fn stream_thread_repair_stats_batches(
         memory_label,
     } = schema;
     runtime_checkpoint(task_context)?;
+    let row_limit = execution_limit.output_rows;
+    if row_limit == Some(0) {
+        return Ok(crate::pipeline::BatchControl::Continue);
+    }
     let thread_label_ids = label_ids_for_pattern(catalog, label);
     let identity_label_ids = label_ids_for_pattern(catalog, identity_label);
     let message_label_ids = label_ids_for_pattern(catalog, message_label);
@@ -2261,7 +2294,6 @@ pub(crate) fn stream_thread_repair_stats_batches(
     let message_rel_type_id = catalog.rel_type_id(message_rel_type);
     let memory_rel_type_id = catalog.rel_type_id(memory_rel_type);
     let mut identity_counts = BTreeMap::<Value, usize>::new();
-    let mut threads = Vec::new();
     let blocking_account = memory_ledger.account(
         QueryMemoryClass::BlockingState,
         "ThreadRepairStatsExec",
@@ -2277,72 +2309,199 @@ pub(crate) fn stream_thread_repair_stats_batches(
         blocking_account,
     );
     let mut identity_bytes = 0usize;
-    let (identity_properties, identity_property_allocation) =
-        thread_repair_properties(&[identity_ref_property], &property_account, task_context)?;
-    visit_thread_repair_nodes(
-        store,
-        identity_label_ids.as_deref(),
-        &identity_properties,
-        &property_account,
-        task_context,
-        &mut |node| {
-            if let Some(identity_ref) = node.properties.get(identity_ref_property) {
-                if let Some(count) = identity_counts.get_mut(identity_ref) {
-                    *count = count.saturating_add(1);
+    let threads = if let Some(limit) = row_limit {
+        let mut heap = std::collections::BinaryHeap::<BoundedThreadRepairEntry>::new();
+        let mut scan_ordinal = 0usize;
+        let (thread_properties, thread_property_allocation) = thread_repair_properties(
+            &[
+                "id",
+                thread_id_property,
+                "thread_id",
+                "space_id",
+                "message_count",
+            ],
+            &property_account,
+            task_context,
+        )?;
+        let null = Value::Null;
+        visit_thread_repair_nodes(
+            store,
+            thread_label_ids.as_deref(),
+            &thread_properties,
+            &property_account,
+            task_context,
+            &mut |node| {
+                let ordinal = scan_ordinal;
+                scan_ordinal = scan_ordinal.saturating_add(1);
+                let replacing = if heap.len() == limit {
+                    let top = heap.peek().expect("non-empty bounded thread heap");
+                    let candidate_id = node.properties.get("id").unwrap_or(&null);
+                    if candidate_id
+                        .cmp(&top.thread.id)
+                        .then_with(|| ordinal.cmp(&top.ordinal))
+                        .is_ge()
+                    {
+                        return Ok(ScanControl::Continue);
+                    }
+                    true
                 } else {
-                    let bytes = thread_repair_identity_entry_bytes(identity_ref);
+                    false
+                };
+                let bytes = ThreadRepairThread::borrowed_memory_bytes(&node, thread_id_property);
+                if replacing {
+                    let top_bytes = heap
+                        .peek()
+                        .expect("non-empty bounded thread heap")
+                        .thread
+                        .memory_bytes();
+                    if tracker
+                        .used_bytes
+                        .saturating_sub(top_bytes)
+                        .saturating_add(bytes)
+                        > tracker.budget_bytes
+                    {
+                        return Err(HawDBError::Execution(format!(
+                            "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
+                            tracker.budget_bytes
+                        )));
+                    }
+                    if let Some(evicted) = heap.pop() {
+                        tracker.release(evicted.thread.memory_bytes());
+                    }
+                } else {
                     if tracker.would_exceed(bytes) {
                         return Err(HawDBError::Execution(format!(
                             "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
                             tracker.budget_bytes
                         )));
                     }
-                    tracker.try_charge(bytes)?;
-                    identity_bytes = identity_bytes.saturating_add(bytes);
-                    identity_counts.insert(identity_ref.clone(), 1);
+                    heap.try_reserve_exact(1).map_err(|_| {
+                        HawDBError::Execution(
+                            "ThreadRepairStatsExec cannot reserve thread state".to_string(),
+                        )
+                    })?;
                 }
+                tracker.try_charge(bytes)?;
+                heap.push(BoundedThreadRepairEntry {
+                    thread: ThreadRepairThread::from_node(node, thread_id_property),
+                    ordinal,
+                });
+                Ok(ScanControl::Continue)
+            },
+        )?;
+        drop(thread_properties);
+        drop(thread_property_allocation);
+        if heap.is_empty() {
+            tracker.reset();
+            return Ok(crate::pipeline::BatchControl::Continue);
+        }
+        let threads: Vec<ThreadRepairThread> = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|entry| entry.thread)
+            .collect();
+        for thread in &threads {
+            if !identity_counts.contains_key(&thread.identity_key) {
+                let bytes = thread_repair_identity_entry_bytes(&thread.identity_key);
+                if tracker.would_exceed(bytes) {
+                    return Err(HawDBError::Execution(format!(
+                        "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
+                        tracker.budget_bytes
+                    )));
+                }
+                tracker.try_charge(bytes)?;
+                identity_bytes = identity_bytes.saturating_add(bytes);
+                identity_counts.insert(thread.identity_key.clone(), 0);
             }
-            Ok(ScanControl::Continue)
-        },
-    )?;
-    drop(identity_properties);
-    drop(identity_property_allocation);
-    let (thread_properties, _thread_property_allocation) = thread_repair_properties(
-        &[
-            "id",
-            thread_id_property,
-            "thread_id",
-            "space_id",
-            "message_count",
-        ],
-        &property_account,
-        task_context,
-    )?;
-    visit_thread_repair_nodes(
-        store,
-        thread_label_ids.as_deref(),
-        &thread_properties,
-        &property_account,
-        task_context,
-        &mut |node| {
-            let bytes = ThreadRepairThread::borrowed_memory_bytes(&node, thread_id_property);
-            if tracker.would_exceed(bytes) {
-                return Err(HawDBError::Execution(format!(
-                    "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
-                    tracker.budget_bytes
-                )));
-            }
-            tracker.try_charge(bytes)?;
-            threads.try_reserve_exact(1).map_err(|_| {
-                HawDBError::Execution(
-                    "ThreadRepairStatsExec cannot reserve thread state".to_string(),
-                )
-            })?;
-            threads.push(ThreadRepairThread::from_node(node, thread_id_property));
-            Ok(ScanControl::Continue)
-        },
-    )?;
-    threads.sort_by(|left, right| left.id.cmp(&right.id));
+        }
+        let (identity_properties, _identity_property_allocation) =
+            thread_repair_properties(&[identity_ref_property], &property_account, task_context)?;
+        visit_thread_repair_nodes(
+            store,
+            identity_label_ids.as_deref(),
+            &identity_properties,
+            &property_account,
+            task_context,
+            &mut |node| {
+                if let Some(identity_ref) = node.properties.get(identity_ref_property)
+                    && let Some(count) = identity_counts.get_mut(identity_ref)
+                {
+                    *count = count.saturating_add(1);
+                }
+                Ok(ScanControl::Continue)
+            },
+        )?;
+        threads
+    } else {
+        let mut threads = Vec::new();
+        let (identity_properties, identity_property_allocation) =
+            thread_repair_properties(&[identity_ref_property], &property_account, task_context)?;
+        visit_thread_repair_nodes(
+            store,
+            identity_label_ids.as_deref(),
+            &identity_properties,
+            &property_account,
+            task_context,
+            &mut |node| {
+                if let Some(identity_ref) = node.properties.get(identity_ref_property) {
+                    if let Some(count) = identity_counts.get_mut(identity_ref) {
+                        *count = count.saturating_add(1);
+                    } else {
+                        let bytes = thread_repair_identity_entry_bytes(identity_ref);
+                        if tracker.would_exceed(bytes) {
+                            return Err(HawDBError::Execution(format!(
+                                "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
+                                tracker.budget_bytes
+                            )));
+                        }
+                        tracker.try_charge(bytes)?;
+                        identity_bytes = identity_bytes.saturating_add(bytes);
+                        identity_counts.insert(identity_ref.clone(), 1);
+                    }
+                }
+                Ok(ScanControl::Continue)
+            },
+        )?;
+        drop(identity_properties);
+        drop(identity_property_allocation);
+        let (thread_properties, _thread_property_allocation) = thread_repair_properties(
+            &[
+                "id",
+                thread_id_property,
+                "thread_id",
+                "space_id",
+                "message_count",
+            ],
+            &property_account,
+            task_context,
+        )?;
+        visit_thread_repair_nodes(
+            store,
+            thread_label_ids.as_deref(),
+            &thread_properties,
+            &property_account,
+            task_context,
+            &mut |node| {
+                let bytes = ThreadRepairThread::borrowed_memory_bytes(&node, thread_id_property);
+                if tracker.would_exceed(bytes) {
+                    return Err(HawDBError::Execution(format!(
+                        "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
+                        tracker.budget_bytes
+                    )));
+                }
+                tracker.try_charge(bytes)?;
+                threads.try_reserve_exact(1).map_err(|_| {
+                    HawDBError::Execution(
+                        "ThreadRepairStatsExec cannot reserve thread state".to_string(),
+                    )
+                })?;
+                threads.push(ThreadRepairThread::from_node(node, thread_id_property));
+                Ok(ScanControl::Continue)
+            },
+        )?;
+        threads.sort_by(|left, right| left.id.cmp(&right.id));
+        threads
+    };
     let output_account = memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
         "ThreadRepairStatsExec output",
