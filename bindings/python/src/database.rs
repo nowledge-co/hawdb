@@ -248,11 +248,11 @@ impl Database {
         }
     }
 
-    fn check_owner(&self) -> PyResult<()> {
+    pub(crate) fn check_owner(&self) -> PyResult<()> {
         check_thread_owner(self.owner, "Database")
     }
 
-    fn ensure_open(&self) -> PyResult<()> {
+    pub(crate) fn ensure_open(&self) -> PyResult<()> {
         if self.open.load(Ordering::Acquire) {
             Ok(())
         } else {
@@ -260,7 +260,15 @@ impl Database {
         }
     }
 
-    fn with_embedded_detached<R: Send>(
+    pub(crate) fn take_embedded(&self) -> PyResult<HawDBEmbedded> {
+        take_open_slot(&self.open, &self.inner, DATABASE_CLOSED, DATABASE_BUSY)
+    }
+
+    pub(crate) fn restore_embedded(&self, embedded: HawDBEmbedded) {
+        *lock_slot(&self.inner) = Some(embedded);
+    }
+
+    pub(crate) fn with_embedded_detached<R: Send>(
         &self,
         py: Python<'_>,
         f: impl FnOnce(&mut HawDBEmbedded) -> R + Send,
@@ -466,7 +474,7 @@ impl Database {
     /// `params` is an optional dict of `$name` parameters; values may be
     /// None/bool/int/float/str/bytes/uuid.UUID/list/tuple/dict.
     #[pyo3(signature = (cypher, params = None))]
-    fn execute(
+    pub(crate) fn execute(
         &self,
         py: Python<'_>,
         cypher: &str,
@@ -622,7 +630,7 @@ impl Database {
     /// `AdmissionError` (`retryable` for a transient shortage) and runs
     /// nothing.
     #[pyo3(signature = (sql, params = None))]
-    fn execute_sql(
+    pub(crate) fn execute_sql(
         &self,
         py: Python<'_>,
         sql: &str,
@@ -767,6 +775,329 @@ impl Database {
             ));
         };
         result.map_err(|error| format_hawdb_error(&error))
+    }
+
+    /// Creates and registers a persistent vector index over a SQL `VECTOR(n)`
+    /// column (`column=...`) or a graph node property (`property=...`).
+    #[pyo3(signature = (name, directory, *, table, column = None, property = None, distance = "cosine", backend = "diskann", max_idle_commits = 100, memory_bytes = None, max_documents = None, max_degree = 32, build_beam = 128, alpha_milli = 1200, bit_width = 4, segment_rows = 1024, transform_seed = 0))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_vector_index(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        directory: PathBuf,
+        table: &str,
+        column: Option<String>,
+        property: Option<String>,
+        distance: &str,
+        backend: &str,
+        max_idle_commits: u64,
+        memory_bytes: Option<usize>,
+        max_documents: Option<usize>,
+        max_degree: u32,
+        build_beam: u32,
+        alpha_milli: u32,
+        bit_width: u8,
+        segment_rows: u32,
+        transform_seed: u64,
+    ) -> PyResult<crate::retrieval::VectorIndex> {
+        crate::retrieval::create_vector_index(
+            self,
+            py,
+            name,
+            directory,
+            table,
+            column,
+            property,
+            distance,
+            backend,
+            max_idle_commits,
+            memory_bytes,
+            max_documents,
+            max_degree,
+            build_beam,
+            alpha_milli,
+            bit_width,
+            segment_rows,
+            transform_seed,
+        )
+    }
+
+    /// Reopens a previously registered persistent vector index.
+    #[pyo3(signature = (name, directory))]
+    fn open_vector_index(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        directory: PathBuf,
+    ) -> PyResult<crate::retrieval::VectorIndex> {
+        crate::retrieval::open_vector_index(self, py, name, directory)
+    }
+
+    /// Returns registry status for a registered vector index consumer.
+    #[pyo3(signature = (name))]
+    fn vector_index_status<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::vector_index_status(self, py, name)
+    }
+
+    /// Unregisters a vector index consumer from the database registry.
+    #[pyo3(signature = (name))]
+    fn unregister_vector_index(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        crate::retrieval::unregister_vector_index(self, py, name)
+    }
+
+    /// Incrementally catches up a vector index to the current commit epoch.
+    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn catch_up_vector_index<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        distance: Option<&str>,
+        backend: Option<&str>,
+        memory_bytes: Option<usize>,
+        max_documents: Option<usize>,
+        max_degree: Option<u32>,
+        build_beam: Option<u32>,
+        alpha_milli: Option<u32>,
+        bit_width: Option<u8>,
+        segment_rows: Option<u32>,
+        transform_seed: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::catch_up_vector_index(
+            self,
+            py,
+            index,
+            distance,
+            backend,
+            memory_bytes,
+            max_documents,
+            max_degree,
+            build_beam,
+            alpha_milli,
+            bit_width,
+            segment_rows,
+            transform_seed,
+        )
+    }
+
+    /// Rebuilds a vector index from the current canonical snapshot.
+    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_vector_index(
+        &self,
+        py: Python<'_>,
+        index: &crate::retrieval::VectorIndex,
+        distance: Option<&str>,
+        backend: Option<&str>,
+        memory_bytes: Option<usize>,
+        max_documents: Option<usize>,
+        max_degree: Option<u32>,
+        build_beam: Option<u32>,
+        alpha_milli: Option<u32>,
+        bit_width: Option<u8>,
+        segment_rows: Option<u32>,
+        transform_seed: Option<u64>,
+    ) -> PyResult<()> {
+        crate::retrieval::rebuild_vector_index(
+            self,
+            py,
+            index,
+            distance,
+            backend,
+            memory_bytes,
+            max_documents,
+            max_degree,
+            build_beam,
+            alpha_milli,
+            bit_width,
+            segment_rows,
+            transform_seed,
+        )
+    }
+
+    /// Searches a bound vector index for approximate nearest neighbors.
+    #[pyo3(signature = (index, embedding, *, top_k = 10, candidates = 64, permit_memory_bytes = 67_108_864, permit_result_bytes = 1_048_576))]
+    #[allow(clippy::too_many_arguments)]
+    fn vector_search<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        embedding: Vec<f32>,
+        top_k: usize,
+        candidates: usize,
+        permit_memory_bytes: u64,
+        permit_result_bytes: u64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::vector_search(
+            self,
+            py,
+            index,
+            embedding,
+            top_k,
+            candidates,
+            permit_memory_bytes,
+            permit_result_bytes,
+        )
+    }
+
+    /// Runs a Cypher query containing `CALL vector_index_search(...)` against
+    /// a bound node-property vector index.
+    #[pyo3(signature = (index, cypher, params = None, *, permit_memory_bytes = 67_108_864, permit_result_bytes = 1_048_576, index_working_bytes = 16_777_216, index_result_bytes = 262_144))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_vector_index<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        cypher: &str,
+        params: Option<&Bound<'py, PyDict>>,
+        permit_memory_bytes: u64,
+        permit_result_bytes: u64,
+        index_working_bytes: usize,
+        index_result_bytes: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::query_vector_index(
+            self,
+            py,
+            index,
+            cypher,
+            params,
+            permit_memory_bytes,
+            permit_result_bytes,
+            index_working_bytes,
+            index_result_bytes,
+        )
+    }
+
+    /// Runs a SQL query containing `vector_index_search(...)` against a bound
+    /// SQL-column vector index.
+    #[pyo3(signature = (index, sql, params = None, *, permit_memory_bytes = 67_108_864, permit_result_bytes = 1_048_576, index_working_bytes = 16_777_216, index_result_bytes = 262_144))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_vector_index_sql<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        sql: &str,
+        params: Option<&Bound<'py, PyList>>,
+        permit_memory_bytes: u64,
+        permit_result_bytes: u64,
+        index_working_bytes: usize,
+        index_result_bytes: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::query_vector_index_sql(
+            self,
+            py,
+            index,
+            sql,
+            params,
+            permit_memory_bytes,
+            permit_result_bytes,
+            index_working_bytes,
+            index_result_bytes,
+        )
+    }
+
+    /// Builds an in-memory `SearchProjection` over canonical graph nodes.
+    #[pyo3(signature = (*, max_rows = None))]
+    fn build_search_projection(
+        &self,
+        py: Python<'_>,
+        max_rows: Option<usize>,
+    ) -> PyResult<crate::retrieval::SearchProjection> {
+        crate::retrieval::build_search_projection(self, py, max_rows)
+    }
+
+    /// Rebuilds an existing `SearchProjection` from the current graph state.
+    #[pyo3(signature = (projection, *, max_rows = None))]
+    fn rebuild_search_projection<'py>(
+        &self,
+        py: Python<'py>,
+        projection: &crate::retrieval::SearchProjection,
+        max_rows: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::rebuild_search_projection(self, py, projection, max_rows)
+    }
+
+    /// Runs a BM25 full-text search over the database's canonical nodes.
+    #[pyo3(signature = (query_text, *, limit = 10, offset = 0, metadata_filters = None))]
+    fn fulltext_search<'py>(
+        &self,
+        py: Python<'py>,
+        query_text: &str,
+        limit: usize,
+        offset: usize,
+        metadata_filters: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::fulltext_search(self, py, query_text, limit, offset, metadata_filters)
+    }
+
+    /// Runs a full-text, vector, or hybrid RRF search over canonical nodes.
+    #[pyo3(signature = (query_text = "", query_embedding = None, *, mode = "hybrid", limit = 10, offset = 0, rank_window = None, vector_weight = 1.0, text_weight = 1.0, metadata_filters = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn hybrid_search<'py>(
+        &self,
+        py: Python<'py>,
+        query_text: &str,
+        query_embedding: Option<Vec<f32>>,
+        mode: &str,
+        limit: usize,
+        offset: usize,
+        rank_window: Option<usize>,
+        vector_weight: f64,
+        text_weight: f64,
+        metadata_filters: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::hybrid_search(
+            self,
+            py,
+            query_text,
+            query_embedding,
+            mode,
+            limit,
+            offset,
+            rank_window,
+            vector_weight,
+            text_weight,
+            metadata_filters,
+        )
+    }
+
+    /// Convenience wrapper over `SearchIndex` BM25 + vector RRF hybrid search.
+    ///
+    /// Note: Rust `hawdb` does not define a separate `Database::retrieve_knowledge`
+    /// method; this delegates to `SearchIndex::try_search_with_options`, selecting
+    /// `"hybrid"` when both text and embedding are provided, `"text"` when only
+    /// text is provided, and `"vector"` when only an embedding is provided.
+    #[pyo3(signature = (query_text = "", query_embedding = None, *, limit = 10, offset = 0, rank_window = None, vector_weight = 1.0, text_weight = 1.0, metadata_filters = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn retrieve_knowledge<'py>(
+        &self,
+        py: Python<'py>,
+        query_text: &str,
+        query_embedding: Option<Vec<f32>>,
+        limit: usize,
+        offset: usize,
+        rank_window: Option<usize>,
+        vector_weight: f64,
+        text_weight: f64,
+        metadata_filters: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::retrieve_knowledge(
+            self,
+            py,
+            query_text,
+            query_embedding,
+            limit,
+            offset,
+            rank_window,
+            vector_weight,
+            text_weight,
+            metadata_filters,
+        )
     }
 
     /// Closes the database handle. Safe to call more than once.
@@ -1302,7 +1633,7 @@ impl Transaction {
     /// parameter types as `Database.execute`. Admitted like `Database.execute`;
     /// an `AdmissionError` stages nothing and leaves the transaction open.
     #[pyo3(signature = (cypher, params = None))]
-    fn execute(
+    pub(crate) fn execute(
         &self,
         py: Python<'_>,
         cypher: &str,
@@ -1332,7 +1663,7 @@ impl Transaction {
     /// The statement is recorded in the slow-query log and statement
     /// summary, and refused once the handle is poisoned.
     #[pyo3(signature = (sql, params = None))]
-    fn execute_sql(
+    pub(crate) fn execute_sql(
         &self,
         py: Python<'_>,
         sql: &str,
@@ -1505,7 +1836,7 @@ impl ReadTransaction {
     /// signature and parameter types as `Database.execute`. Admitted like
     /// `Database.execute`; a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (cypher, params = None))]
-    fn execute(
+    pub(crate) fn execute(
         &self,
         py: Python<'_>,
         cypher: &str,
@@ -1528,7 +1859,7 @@ impl ReadTransaction {
     /// and parameter types as `Database.execute_sql`. Admitted like
     /// `Database.execute_sql`; a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (sql, params = None))]
-    fn execute_sql(
+    pub(crate) fn execute_sql(
         &self,
         py: Python<'_>,
         sql: &str,

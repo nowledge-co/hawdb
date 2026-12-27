@@ -17,6 +17,7 @@ mod concurrent;
 mod database;
 mod errors;
 mod retained;
+mod retrieval;
 mod value;
 
 #[cfg(feature = "boundary-profiling")]
@@ -38,6 +39,7 @@ pub use concurrent::{
 };
 pub use database::{open, Database, QueryCounters, QueryResult, ReadTransaction, Transaction};
 pub use errors::register_exceptions;
+pub use retrieval::{SearchProjection, VectorIndex};
 
 /// Private local-qualification hook, absent from ordinary/default/lite builds.
 #[cfg(feature = "boundary-profiling")]
@@ -280,6 +282,8 @@ fn _hawdb(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<retained::RetainedBuffer>()?;
     module.add_class::<retained::node::RetainedNodeCursor>()?;
     module.add_class::<retained::node::RetainedNodeView>()?;
+    module.add_class::<VectorIndex>()?;
+    module.add_class::<SearchProjection>()?;
     module.add_function(wrap_pyfunction!(open, module)?)?;
     module.add_function(wrap_pyfunction!(open_concurrent, module)?)?;
     module.add_function(wrap_pyfunction!(capabilities, module)?)?;
