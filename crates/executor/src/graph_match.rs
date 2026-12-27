@@ -1788,10 +1788,11 @@ impl MatchRuntime<'_> {
         let _lease = self
             .source_account
             .reserve(node_memory_bytes(&node).saturating_add(graph_slot_entry_bytes(variable)))?;
-        row.nodes.insert(variable.to_string(), node);
+        let next_nodes = row.nodes.with_replaced_shared(variable, None, node);
+        let previous_nodes = std::mem::replace(&mut row.nodes, next_nodes);
         // Evaluate placed conjuncts while this candidate's slot is bound.
         let control = self.visit(index + 1, row, used, emit);
-        row.nodes.discard(variable);
+        row.nodes = previous_nodes;
         control
     }
 
