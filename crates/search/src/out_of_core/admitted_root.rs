@@ -238,7 +238,9 @@ impl OpenedRoot {
             super::query_memory::Execution {
                 base: super::SearchOutOfCoreExecutionContext {
                     access_control: None,
-                    compressed_vector_search_mode: super::CompressedVectorSearchMode::Disabled,
+                    compressed_vector_search_mode: self
+                        .reader
+                        .default_compressed_vector_search_mode(),
                     vector_execution_options: super::VectorSearchExecutionOptions::bounded(
                         std::num::NonZeroUsize::new(
                             self.reader
