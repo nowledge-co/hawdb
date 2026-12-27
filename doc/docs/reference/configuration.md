@@ -14,7 +14,7 @@ sidebar_position: 1
 
 ## `DatabaseConfig`
 
-Total exported fields: **59**.
+Total exported fields: **60**.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -29,6 +29,7 @@ Total exported fields: **59**.
 | `max_read_result_payload_bytes` | `Option<usize>` | `Some(DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES)` | Ceiling on the payload bytes one read returns; 64 MiB by default. `None` removes the ceiling for `Database` calls. Through an admitted `crate::HawDBEmbedded` entry point the result is also bounded by the runtime governor's per-statement result budget (16 MiB on the shared-host profile, 2 MiB on mobile, unless the host configures it), so `None` there means that budget, not unlimited. The Python binding aligns its governor's budget with a `Some` ceiling. |
 | `execution_memory` | `ExecutionMemoryConfig` | `ExecutionMemoryConfig::default()` | See `src/api/config.rs`. |
 | `mutation_limits` | `MutationLimits` | `MutationLimits::default()` | See `src/api/config.rs`. |
+| `relational_work_policy` | `RelationalWorkPolicy` | `RelationalWorkPolicy::default()` | Typed foreground relational-work policy applied to SQL staging, foreground commit admission, and search-index backfill work (#1332). Recovery, reclamation, and checkpoint replay ignore this policy. |
 | `csv_import_root` | `Option<PathBuf>` | `None` | Directory Cypher `LOAD CSV` may read from. `None` (the default) refuses every `LOAD CSV` statement. When set, each source must resolve, after `..` components and symbolic links, to a regular file inside this directory; relative paths are resolved against it. Only local files are supported. |
 | `csv_import_limits` | `CsvImportLimits` | `CsvImportLimits::default()` | Per-file byte, record-size and field-count limits for `LOAD CSV`. |
 | `max_optimizer_groups` | `Option<usize>` | `None` | Maximum memo groups available to graph and relational optimizer search. |
