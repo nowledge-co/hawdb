@@ -756,9 +756,9 @@ impl Fold<'_> {
                         }
                         promoted.push(SqlTableConstraint::Named {
                             name,
-                            constraint: Box::new(SqlTableConstraint::PrimaryKey(vec![
-                                column.name.clone()
-                            ])),
+                            constraint: Box::new(SqlTableConstraint::PrimaryKey(vec![column
+                                .name
+                                .clone()])),
                         });
                     } else {
                         column.primary_key = true;
@@ -959,7 +959,9 @@ impl Fold<'_> {
                 })
             }
             _ => Err(semantic(match name {
-                Some(name) => format!("CHECK and inline index constraint '{name}' is not supported"),
+                Some(name) => {
+                    format!("CHECK and inline index constraint '{name}' is not supported")
+                }
                 None => "CHECK and inline index constraints are not supported".into(),
             })),
         }

@@ -384,9 +384,6 @@ fn named_primary_and_foreign_key_constraints_keep_names_and_reject_unsupported_f
         ),
     ] {
         let err = parse_postgres_sql(bad_sql).unwrap_err();
-        assert!(
-            err.to_string().contains(needle),
-            "sql={bad_sql}, err={err}"
-        );
+        assert!(err.to_string().contains(needle), "sql={bad_sql}, err={err}");
     }
 }

@@ -492,7 +492,10 @@ mod tests {
             ("relational-row-delta-17-1-0.delta.hawdb", None),
             ("relational-index-recovery-17-1.delta.hawdb", None),
             ("relational-index-recovery-17-1-0-1.delta.hawdb", None),
-            ("relational-index-recovery-17-1-4294967296.delta.hawdb", None),
+            (
+                "relational-index-recovery-17-1-4294967296.delta.hawdb",
+                None,
+            ),
             ("relational-index-recovery-17-1-0.run.hawdb", None),
             ("relational-row-delta-17-1-0.run.hawdb.tmp", None),
             ("relational-index-recovery-17-1-0.delta.hawdb.tmp", None),

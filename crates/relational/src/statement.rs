@@ -902,10 +902,10 @@ fn bind_foreign_keys(
 ) -> Result<()> {
     let mut foreign_keys = std::mem::take(&mut schema.foreign_keys);
     for (index, key) in foreign_keys.iter_mut().enumerate() {
-        let label = fk_names
-            .get(index)
-            .and_then(Option::as_deref)
-            .map_or_else(|| "foreign key".to_string(), |name| format!("foreign key constraint '{name}'"));
+        let label = fk_names.get(index).and_then(Option::as_deref).map_or_else(
+            || "foreign key".to_string(),
+            |name| format!("foreign key constraint '{name}'"),
+        );
         let parent = if key.referenced_table == schema.name {
             &*schema
         } else {
@@ -1034,7 +1034,9 @@ fn compile_create_table(
                 if !primary_key.is_empty() {
                     return Err(HawDBError::Semantic(match name {
                         Some(name) => {
-                            format!("table declares more than one primary key (constraint '{name}')")
+                            format!(
+                                "table declares more than one primary key (constraint '{name}')"
+                            )
                         }
                         None => "table declares more than one primary key".to_string(),
                     }));
