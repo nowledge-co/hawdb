@@ -1500,10 +1500,12 @@ where
 }
 
 impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
+    #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot(&self) -> CanonicalGraphSnapshotExport {
         export_canonical_graph_snapshot_for(&self.catalog, &self.store)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn try_export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
         canonical_snapshot::try_export_canonical_graph_snapshot_for(&self.catalog, &self.store)
     }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+#[cfg(feature = "nowledge-integration")]
 use crate::embedded_store::{
     EmbeddedGraph, EmbeddedReadSnapshotBudget, EmbeddedStore, EmbeddedStoreHandle, GraphMode,
 };
@@ -470,6 +471,7 @@ fn relationship_document_builder_and_interval_overlaps_filter() {
     );
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn relationship_rebind_drops_invalid_missing_ambiguous_and_stale_and_enforces_budgets() {
     let mut db = Database::new_with_config(DatabaseConfig {
@@ -1107,7 +1109,7 @@ fn relationship_changefeed_differential_oracle_matches_full_rebuild() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[cfg(feature = "acl")]
+#[cfg(all(feature = "acl", feature = "nowledge-integration"))]
 #[test]
 fn relationship_rebind_dual_endpoint_acl_matrix() {
     let root = unique_test_dir("hawdb_rel_dual_acl_matrix");

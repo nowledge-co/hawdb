@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::blackbox::{write_blackbox_report, BlackboxReportOptions, BlackboxRunStatus};
+#[cfg(feature = "nowledge-integration")]
 use crate::embedded_store::{EmbeddedStore, EmbeddedStoreOpenOptions, EmbeddedStoreOpenReport};
 use crate::store::DurabilityPolicy;
 use crate::{
@@ -26,8 +27,9 @@ use hawdb_qos::{
     RuntimeGovernorConfig, RuntimeMemorySnapshot, RuntimeResourceBudget, RuntimeResourceSnapshot,
     StorageDeviceProfile, StorageMediaKind,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "nowledge-integration"))]
 use hawdb_readiness::embedded_query_path::EMBEDDED_QUERY_PATH_READINESS_PROTOCOL;
+#[cfg(feature = "nowledge-integration")]
 use hawdb_readiness::embedded_query_path::{EmbeddedQueryEntrypoint, EmbeddedQueryPathReadiness};
 use hawdb_storage::scan::SegmentReadScheduler;
 use std::collections::BTreeMap;
@@ -463,6 +465,7 @@ impl HawDBEmbedded {
         }
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn open_embedded_store(
         options: EmbeddedStoreOpenOptions,
     ) -> Result<(EmbeddedStore, EmbeddedStoreOpenReport)> {
@@ -581,10 +584,12 @@ impl HawDBEmbedded {
         self.database.runtime_capabilities()
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn admitted_query_path_readiness(&self) -> EmbeddedQueryPathReadiness {
         EmbeddedQueryPathReadiness::admitted(EmbeddedQueryEntrypoint::AdmittedSync)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn raw_database_query_path_readiness() -> EmbeddedQueryPathReadiness {
         EmbeddedQueryPathReadiness::raw_database()
     }

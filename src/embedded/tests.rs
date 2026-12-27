@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::{
-    GraphMode, HawDBError, ReadinessOptions, RuntimeCapability, Value, LIBRARY_READINESS_PROTOCOL,
-};
+#[cfg(feature = "nowledge-integration")]
+use crate::{GraphMode, ReadinessOptions, LIBRARY_READINESS_PROTOCOL};
+use crate::{HawDBError, RuntimeCapability, Value};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +47,7 @@ fn embedded_handle_opens_database_and_writes_slow_query_log() {
     assert!(!slow_log.contains("m1"));
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn embedded_handle_opens_store() {
     let root = TestDir::new("embedded-nowledge-mem");
@@ -791,6 +792,7 @@ fn read_transaction_rejects_writes() {
     assert!(read.query("CREATE (:Item {id: 2})").is_err());
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn query_path_readiness_rejects_raw_database_access() {
     let raw = HawDBEmbedded::raw_database_query_path_readiness();
@@ -825,6 +827,7 @@ fn admitted_sync_queries_hold_runtime_governor_permits() {
     assert_eq!(snapshot.admissions, 4);
     assert_eq!(snapshot.completions, 4);
     assert_eq!(snapshot.admitted_memory_bytes, 0);
+    #[cfg(feature = "nowledge-integration")]
     assert!(engine.admitted_query_path_readiness().admission_safe);
 }
 

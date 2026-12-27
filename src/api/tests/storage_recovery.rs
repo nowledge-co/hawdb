@@ -242,6 +242,7 @@ fn generated_append_watermark_survives_checkpoint_and_wal_replay() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn wal_pressure_schedules_and_completes_a_bounded_background_checkpoint() {
     let path = unique_test_dir("wal_pressure_background_checkpoint");
@@ -452,9 +453,12 @@ fn forced_out_of_core_checkpoint_reopen_and_mutation_are_equivalent() {
             .query("CALL page_rank('MemoryGraph') RETURN node, pagerank_score")
             .unwrap();
         assert_eq!(page_rank.rows.len(), 3);
-        let snapshot = db.try_export_canonical_graph_snapshot().unwrap();
-        assert_eq!(snapshot.nodes.len(), 3);
-        assert_eq!(snapshot.relationships.len(), 1);
+        #[cfg(feature = "nowledge-integration")]
+        {
+            let snapshot = db.try_export_canonical_graph_snapshot().unwrap();
+            assert_eq!(snapshot.nodes.len(), 3);
+            assert_eq!(snapshot.relationships.len(), 1);
+        }
         let statistics = db.statistics().unwrap();
         assert!(!statistics.advanced_statistics_complete);
         assert_eq!(statistics.node_count, 3);
@@ -2294,6 +2298,7 @@ fn relational_storage_residency_tracks_checkpoint_live_and_recovery_views() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn mem_shaped_graph_mutations_recover_across_checkpoint_and_wal() {
     let path = unique_test_dir("mem_shaped_recovery");
@@ -2372,6 +2377,7 @@ fn mem_shaped_graph_mutations_recover_across_checkpoint_and_wal() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn mem_shaped_post_checkpoint_batch_replays_before_torn_tail() {
     let path = unique_test_dir("mem_shaped_recovery_torn_tail");

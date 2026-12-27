@@ -14,8 +14,17 @@
 
 mod analytics;
 mod relational;
+#[cfg(feature = "nowledge-integration")]
 mod retrieval;
 
 pub(crate) use analytics::{PlanCardinalityEstimateScope, QueryExecutionTrace};
+pub use hawdb_core::graph_rag::{
+    DecayTerm, ScoreFeature, ScoringEvaluation, ScoringFeatureSource, ScoringSpec,
+    ScoringSpecError, ScoringTerm,
+};
+pub use hawdb_search::{
+    SearchProjectionChangeBatch, SearchProjectionGraphDeltaRequest, SearchProjectionRelationalDelta,
+};
 pub use relational::*;
+#[cfg(feature = "nowledge-integration")]
 pub use retrieval::*;

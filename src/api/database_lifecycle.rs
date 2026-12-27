@@ -909,6 +909,7 @@ impl Database {
             .map_err(ElasticQueryError::Memory)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
         Ok({
             export_canonical_graph_snapshot_for(
@@ -918,6 +919,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn try_export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
         canonical_snapshot::try_export_canonical_graph_snapshot_for(
             &self.runtime.get()?.catalog,
@@ -925,6 +927,7 @@ impl Database {
         )
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot_with_persisted_stable_ids(
         &mut self,
     ) -> Result<CanonicalGraphSnapshotExport> {

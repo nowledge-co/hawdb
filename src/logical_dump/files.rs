@@ -239,7 +239,8 @@ pub(super) mod hooks {
 }
 
 pub(super) fn sync_directory(path: &Path) -> Result<()> {
-    crate::sync_bootstrap_directory(path)
+    hawdb_storage::durability::sync_directory(path)?;
+    Ok(())
 }
 
 /// A JSON Lines (or single JSON document) file being written into a stage,

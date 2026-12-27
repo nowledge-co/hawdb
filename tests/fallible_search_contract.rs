@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg(feature = "nowledge-integration")]
+
 use hawdb::*;
 use std::fmt::Debug;
 

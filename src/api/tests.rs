@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "nowledge-integration")]
 use super::{
     validate_hawdb_lightning_graph_stream, BackgroundMaintenanceKind, BackgroundMaintenanceOptions,
-    CanonicalStableIdMapping, Database, DatabaseConfig, DatabaseReadTransaction,
-    DerivedArtifactJobStatus, ExternalContentArtifactJobCompletion,
-    ExternalContentArtifactRuntimeManifest, KnowledgeFanoutReasonCode, NowledgeGraphAdapter,
-    NowledgeGraphStatement, PlanCacheBypassReason, PlanCacheLookup, QueryOutput,
-    QueryStreamOptions, RecoveryMode, SearchProjectionGraphDeltaRequest,
+    CanonicalStableIdMapping, KnowledgeFanoutReasonCode,
     HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION,
+};
+use super::{
+    Database, DatabaseConfig, DatabaseReadTransaction, DerivedArtifactJobStatus,
+    ExternalContentArtifactJobCompletion, ExternalContentArtifactRuntimeManifest,
+    NowledgeGraphAdapter, NowledgeGraphStatement, PlanCacheBypassReason, PlanCacheLookup,
+    QueryOutput, QueryStreamOptions, RecoveryMode, SearchProjectionGraphDeltaRequest,
 };
 use crate::optimizer::PlanCost;
 use crate::qos::{
@@ -34,6 +37,7 @@ use crate::search::{
     SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow, SearchRebuildOptions,
 };
 use crate::store::{DatabaseDoctor, NodeId, WalDoctorOptions, DENSE_ADJACENCY_DEGREE_THRESHOLD};
+#[cfg(feature = "nowledge-integration")]
 use crate::EmbeddedStorageRecoveryReport;
 use crate::{HawDBError, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,8 +50,10 @@ mod anchored_match;
 mod augmentation_jobs_interrupt;
 mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
+#[cfg(feature = "nowledge-integration")]
 mod background_maintenance;
 mod block_checkpoint;
+#[cfg(feature = "nowledge-integration")]
 mod canonical_snapshot;
 mod cartesian_predicate_pushdown;
 #[cfg(feature = "background-maintenance")]

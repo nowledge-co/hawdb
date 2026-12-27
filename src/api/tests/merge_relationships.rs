@@ -302,6 +302,7 @@ fn matched_unwind_relationship_merge_storage_limits_and_constraints_are_atomic()
     );
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn matched_unwind_relationship_merge_embedded_count_guard_rolls_back_and_reopens() {
     use crate::{EmbeddedStoreHandle, EmbeddedStoreOpenOptions, GraphMode};

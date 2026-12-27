@@ -68,25 +68,34 @@ mod elastic_query;
 pub mod analytics;
 pub mod api;
 pub mod bulk_import;
+#[cfg(feature = "nowledge-integration")]
 pub mod compat;
 mod compatibility_facades;
 mod compiled_capabilities;
 pub mod embedded;
 pub mod embedded_concurrent;
+#[cfg(feature = "nowledge-integration")]
 pub mod embedded_store;
 #[cfg(feature = "tokio-runtime")]
 pub mod embedded_tokio;
 pub mod executor;
+#[cfg(feature = "nowledge-integration")]
 pub mod graph_route_evidence;
 pub mod logical_dump;
+#[cfg(feature = "nowledge-integration")]
 pub mod mem_library_readiness;
+#[cfg(feature = "nowledge-integration")]
 pub mod nowledge_fuzz;
+#[cfg(feature = "nowledge-integration")]
 pub mod nowledge_inventory;
+#[cfg(feature = "nowledge-integration")]
 pub mod query_runtime_preflight;
 mod relational_sql;
+#[cfg(feature = "nowledge-integration")]
 pub mod replacement_summary;
 pub mod search;
 pub mod sql_session;
+#[cfg(feature = "nowledge-integration")]
 pub use hawdb_route_ownership as search_route_ownership;
 pub use hawdb_search::consumer::{
     ConsumerCleanupOptions as SearchProjectionConsumerCleanupOptions,
@@ -103,13 +112,18 @@ pub(crate) mod test_checkpoint_fixture;
 pub(crate) mod test_heap;
 
 pub mod telemetry;
+#[cfg(feature = "nowledge-integration")]
 pub mod workload_fixtures;
 
 pub use compatibility_facades::{
-    background_maintenance_evidence, blackbox, bounded_read_evidence, cypher,
-    graph_route_readiness, mem_integration_bundle, mem_integration_readiness, optimizer, planner,
-    previous_wrapper_preflight, qos, query_family_evidence, route_ownership,
-    search_candidate_shadow_evidence, search_projection_evidence, storage_recovery_evidence,
+    background_maintenance_evidence, blackbox, cypher, optimizer, planner, qos,
+    query_family_evidence, search_candidate_shadow_evidence, search_projection_evidence,
+    storage_recovery_evidence,
+};
+#[cfg(feature = "nowledge-integration")]
+pub use compatibility_facades::{
+    bounded_read_evidence, graph_route_readiness, mem_integration_bundle,
+    mem_integration_readiness, previous_wrapper_preflight, route_ownership,
 };
 
 /// Process-wide, host-selectable implementations of the persistent Zstd codec.
@@ -159,65 +173,21 @@ pub use api::SearchProjectionEpochAdvanceVerification;
 pub use api::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 pub use api::{
     build_relationship_search_document, engine_system_schema_expected_version,
-    hawdb_lightning_initial_import_advance_checkpoint,
-    hawdb_lightning_initial_import_advance_durable_state_streaming,
-    hawdb_lightning_initial_import_advance_durable_state_with_search_projection_batch,
-    hawdb_lightning_initial_import_checkpoint_readiness,
-    hawdb_lightning_initial_import_cutover_catch_up_report,
-    hawdb_lightning_initial_import_decode_durable_state,
-    hawdb_lightning_initial_import_document_identity_coverage,
-    hawdb_lightning_initial_import_durable_state_report,
-    hawdb_lightning_initial_import_encode_durable_state, hawdb_lightning_initial_import_plan,
-    hawdb_lightning_initial_import_plan_with_document_identities,
-    hawdb_lightning_initial_import_readiness, hawdb_lightning_initial_import_recovery_readiness,
-    hawdb_lightning_initial_import_resume_action,
-    hawdb_lightning_initial_import_search_projection_batch_report,
-    hawdb_lightning_initial_import_search_projection_batch_report_with_document_identities,
-    hawdb_lightning_initial_import_session_bundle_readiness,
-    hawdb_lightning_initial_import_session_report,
-    hawdb_lightning_initial_import_source_bundle_readiness,
-    hawdb_lightning_initial_import_source_fingerprint,
-    hawdb_lightning_initial_import_startup_readiness, parse_hawdb_lightning_graph_stream_export,
-    parse_relationship_document_id, validate_hawdb_lightning_graph_stream,
-    validate_hawdb_lightning_relational_stream, AccessControlPolicyReadiness, AppendCommitResult,
-    AutomaticCheckpointReport, BackgroundMaintenanceCandidate, BackgroundMaintenanceKind,
-    BackgroundMaintenanceOptions, BackgroundMaintenanceSummary, BackgroundMaintenanceSummaryItem,
-    BlockingOperatorMemoryReport, BoundedReadQueryOutput, BranchAbandonmentAcknowledgement,
-    BranchAbandonmentLimits, BranchAbandonmentPlan, BranchAbandonmentReport,
-    BranchCreateRecoveryEntry, BranchCreateRecoveryLimits, BranchCreateRecoveryReport,
-    BranchCreateRecoveryStatus, BranchCreateRequest, BranchInfo, BranchLifecycleError,
-    BranchLifecycleState, BranchReclamationLimits, BranchReclamationReport, BranchSelector,
-    BudgetedReadSnapshot, CanonicalGraphSnapshotExport, CanonicalGraphSnapshotValidation,
-    CanonicalSnapshotEndpointViolation, CanonicalSnapshotIdentityAudit, CanonicalSnapshotNode,
-    CanonicalSnapshotRelationship, CanonicalStableIdMapping, ConcurrentDatabase,
-    ConcurrentDatabaseMetrics, ConcurrentDatabaseTransaction, ConcurrentPhaseMetrics,
-    ConcurrentTransactionMode, ConcurrentTransactionOptions, Database, DatabaseConfig,
-    DatabaseInstanceIdentity, DatabasePublicationOwner, DatabasePublicationState,
-    DatabaseReadTransaction, DatabaseTransaction, DecayTerm, DefinedProjectionStagingSession,
-    DerivedArtifactJob, DerivedArtifactJobReport, DerivedArtifactJobStatus, ExplainAnalyzeOutput,
+    parse_relationship_document_id, AccessControlPolicyReadiness, AppendCommitResult,
+    AutomaticCheckpointReport, BlockingOperatorMemoryReport, BoundedReadQueryOutput,
+    BranchAbandonmentAcknowledgement, BranchAbandonmentLimits, BranchAbandonmentPlan,
+    BranchAbandonmentReport, BranchCreateRecoveryEntry, BranchCreateRecoveryLimits,
+    BranchCreateRecoveryReport, BranchCreateRecoveryStatus, BranchCreateRequest, BranchInfo,
+    BranchLifecycleError, BranchLifecycleState, BranchReclamationLimits, BranchReclamationReport,
+    BranchSelector, BudgetedReadSnapshot, ConcurrentDatabase, ConcurrentDatabaseMetrics,
+    ConcurrentDatabaseTransaction, ConcurrentPhaseMetrics, ConcurrentTransactionMode,
+    ConcurrentTransactionOptions, Database, DatabaseConfig, DatabaseInstanceIdentity,
+    DatabasePublicationOwner, DatabasePublicationState, DatabaseReadTransaction,
+    DatabaseTransaction, DecayTerm, DefinedProjectionStagingSession, DerivedArtifactJob,
+    DerivedArtifactJobReport, DerivedArtifactJobStatus, ExplainAnalyzeOutput,
     ExternalContentArtifactJobCompletion, ExternalContentArtifactJobSummary,
     ExternalContentArtifactRuntimeManifest, GraphAnalyticsAlgorithm, GraphAnalyticsFreshness,
-    GraphAnalyticsPublicationStatus, GraphAnalyticsRequest, HawDBLightningBootstrapExport,
-    HawDBLightningBootstrapManifest, HawDBLightningGraphStream,
-    HawDBLightningGraphStreamValidation, HawDBLightningInitialImportApplyReport,
-    HawDBLightningInitialImportCheckpoint, HawDBLightningInitialImportCheckpointProgress,
-    HawDBLightningInitialImportCheckpointProgressReport,
-    HawDBLightningInitialImportCheckpointReadiness,
-    HawDBLightningInitialImportCutoverCatchUpReport, HawDBLightningInitialImportDocumentIdentity,
-    HawDBLightningInitialImportDocumentIdentityCoverage,
-    HawDBLightningInitialImportDocumentIdentityKindReport,
-    HawDBLightningInitialImportDurableBatchAdvanceReport, HawDBLightningInitialImportDurableState,
-    HawDBLightningInitialImportDurableStateCodecReport,
-    HawDBLightningInitialImportDurableStateReport, HawDBLightningInitialImportIdempotencyKey,
-    HawDBLightningInitialImportPlan, HawDBLightningInitialImportReadiness,
-    HawDBLightningInitialImportReadinessInputs, HawDBLightningInitialImportRecoveryReadinessReport,
-    HawDBLightningInitialImportResumeAction, HawDBLightningInitialImportResumeActionKind,
-    HawDBLightningInitialImportSearchProjectionBatchReport,
-    HawDBLightningInitialImportSessionBundleReadiness, HawDBLightningInitialImportSessionReport,
-    HawDBLightningInitialImportSourceBundleReadiness, HawDBLightningInitialImportSourceFingerprint,
-    HawDBLightningInitialImportStartupReadinessReport,
-    HawDBLightningInitialImportStreamingBatchAdvanceReport, HawDBLightningRelationalStream,
-    HawDBLightningRelationalStreamValidation, HostScoringRequest, KnowledgeFanoutReasonCode,
+    GraphAnalyticsPublicationStatus, GraphAnalyticsRequest, HostScoringRequest,
     LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport, MissingScoringFeature,
     NowledgeGraphAdapter, NowledgeGraphExplainOutput, NowledgeGraphStatement,
     NowledgeGraphTransactionOutput, OptimizerQualificationOutput, OwnedHostScoringRequest,
@@ -244,9 +214,9 @@ pub use api::{
     ProjectionStagedInputs, ProjectionStagingSession, ProjectionStagingSessionConfig,
     ProjectionStagingSessionStep, QueryAccessControlContext, QueryCounters, QueryOutput,
     QueryRequest, QueryStreamOptions, QueryStreamReport, QuerySystemVariables,
-    RankedBackgroundMaintenance, ReadDependencyValidationFailures, ReadSnapshotBudget,
-    ReadSnapshotUsage, ReboundRelationshipSearchHit, RelationalJoinPlanningAttempt,
-    RelationalJoinPlanningBudget, RelationalJoinPlanningCost, RelationalJoinPlanningDirective,
+    ReadDependencyValidationFailures, ReadSnapshotBudget, ReadSnapshotUsage,
+    ReboundRelationshipSearchHit, RelationalJoinPlanningAttempt, RelationalJoinPlanningBudget,
+    RelationalJoinPlanningCost, RelationalJoinPlanningDirective,
     RelationalJoinPlanningFallbackClass, RelationalJoinPlanningOutcome,
     RelationalJoinPlanningReason, RelationalJoinPlanningStatus, RelationalJoinPlanningStrategy,
     RelationalMutationResult, RelationalOperatorCardinalityProfile, RelationalOperatorId,
@@ -278,10 +248,59 @@ pub use api::{
     DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES, DEFAULT_MAX_READ_RESULT_ROWS,
     DEFAULT_PESSIMISTIC_LOCK_TIMEOUT, DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES,
     DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY, DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES,
-    HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION, HAWDB_LIGHTNING_GRAPH_STREAM_FORMAT_VERSION,
+    SLOW_QUERY_LOG_EVENT_PROTOCOL, STORAGE_RESOURCE_PROFILE_PROTOCOL,
+};
+#[cfg(feature = "nowledge-integration")]
+pub use api::{
+    hawdb_lightning_initial_import_advance_checkpoint,
+    hawdb_lightning_initial_import_advance_durable_state_streaming,
+    hawdb_lightning_initial_import_advance_durable_state_with_search_projection_batch,
+    hawdb_lightning_initial_import_checkpoint_readiness,
+    hawdb_lightning_initial_import_cutover_catch_up_report,
+    hawdb_lightning_initial_import_decode_durable_state,
+    hawdb_lightning_initial_import_document_identity_coverage,
+    hawdb_lightning_initial_import_durable_state_report,
+    hawdb_lightning_initial_import_encode_durable_state, hawdb_lightning_initial_import_plan,
+    hawdb_lightning_initial_import_plan_with_document_identities,
+    hawdb_lightning_initial_import_readiness, hawdb_lightning_initial_import_recovery_readiness,
+    hawdb_lightning_initial_import_resume_action,
+    hawdb_lightning_initial_import_search_projection_batch_report,
+    hawdb_lightning_initial_import_search_projection_batch_report_with_document_identities,
+    hawdb_lightning_initial_import_session_bundle_readiness,
+    hawdb_lightning_initial_import_session_report,
+    hawdb_lightning_initial_import_source_bundle_readiness,
+    hawdb_lightning_initial_import_source_fingerprint,
+    hawdb_lightning_initial_import_startup_readiness, parse_hawdb_lightning_graph_stream_export,
+    validate_hawdb_lightning_graph_stream, validate_hawdb_lightning_relational_stream,
+    BackgroundMaintenanceCandidate, BackgroundMaintenanceKind, BackgroundMaintenanceOptions,
+    BackgroundMaintenanceSummary, BackgroundMaintenanceSummaryItem, CanonicalGraphSnapshotExport,
+    CanonicalGraphSnapshotValidation, CanonicalSnapshotEndpointViolation,
+    CanonicalSnapshotIdentityAudit, CanonicalSnapshotNode, CanonicalSnapshotRelationship,
+    CanonicalStableIdMapping, HawDBLightningBootstrapExport, HawDBLightningBootstrapManifest,
+    HawDBLightningGraphStream, HawDBLightningGraphStreamValidation,
+    HawDBLightningInitialImportApplyReport, HawDBLightningInitialImportCheckpoint,
+    HawDBLightningInitialImportCheckpointProgress,
+    HawDBLightningInitialImportCheckpointProgressReport,
+    HawDBLightningInitialImportCheckpointReadiness,
+    HawDBLightningInitialImportCutoverCatchUpReport, HawDBLightningInitialImportDocumentIdentity,
+    HawDBLightningInitialImportDocumentIdentityCoverage,
+    HawDBLightningInitialImportDocumentIdentityKindReport,
+    HawDBLightningInitialImportDurableBatchAdvanceReport, HawDBLightningInitialImportDurableState,
+    HawDBLightningInitialImportDurableStateCodecReport,
+    HawDBLightningInitialImportDurableStateReport, HawDBLightningInitialImportIdempotencyKey,
+    HawDBLightningInitialImportPlan, HawDBLightningInitialImportReadiness,
+    HawDBLightningInitialImportReadinessInputs, HawDBLightningInitialImportRecoveryReadinessReport,
+    HawDBLightningInitialImportResumeAction, HawDBLightningInitialImportResumeActionKind,
+    HawDBLightningInitialImportSearchProjectionBatchReport,
+    HawDBLightningInitialImportSessionBundleReadiness, HawDBLightningInitialImportSessionReport,
+    HawDBLightningInitialImportSourceBundleReadiness, HawDBLightningInitialImportSourceFingerprint,
+    HawDBLightningInitialImportStartupReadinessReport,
+    HawDBLightningInitialImportStreamingBatchAdvanceReport, HawDBLightningRelationalStream,
+    HawDBLightningRelationalStreamValidation, KnowledgeFanoutReasonCode,
+    RankedBackgroundMaintenance, HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION,
+    HAWDB_LIGHTNING_GRAPH_STREAM_FORMAT_VERSION,
     HAWDB_LIGHTNING_INITIAL_IMPORT_DURABLE_STATE_PROTOCOL,
-    HAWDB_LIGHTNING_RELATIONAL_STREAM_FORMAT_VERSION, SLOW_QUERY_LOG_EVENT_PROTOCOL,
-    STORAGE_RESOURCE_PROFILE_PROTOCOL,
+    HAWDB_LIGHTNING_RELATIONAL_STREAM_FORMAT_VERSION,
 };
 #[cfg(feature = "qualification")]
 pub use api::{
@@ -328,9 +347,11 @@ pub use blackbox::{
     BlackboxJsonlArtifactSummary, BlackboxReadinessReport, BlackboxRedactionReport, BlackboxReport,
     BlackboxReportOptions, BlackboxRunStatus, BLACKBOX_EVENT_PROTOCOL, BLACKBOX_REPORT_PROTOCOL,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use bounded_read_evidence::{
     parse_covered_routes_json, parse_graph_route_readiness_json, parse_read_report_json,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use compat::{
     add_shadow_ready_report, add_shadow_run_report, add_shadow_trace_report,
     assess_compatibility_cutover, assess_compatibility_cypher_migration_gate_bundle,
@@ -371,6 +392,7 @@ pub use embedded::{
     EmbeddedRuntimeResources, HawDBEmbedded, HawDBEmbeddedOpenOptions,
 };
 pub use embedded_concurrent::HawDBConcurrentEmbedded;
+#[cfg(feature = "nowledge-integration")]
 pub use embedded_store::{
     bounded_read_evidence_json, bounded_read_evidence_json_with_route_readiness,
     bounded_read_evidence_json_with_routes, graph_config, graph_config_with_search_mode,
@@ -455,15 +477,18 @@ pub use executor::{
     ProjectedRowRef, QueryRow, QueryRowRef, QueryRows, QuerySchema, ReadExecutionProfile, Row,
     RowRef,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use graph_route_evidence::{
     nowledge_graph_route_evidence_json, parse_route_parity_evidence, parse_route_query_inventory,
     RouteCypherQuery, RouteParityEvidence, RouteParityEvidenceRoute, RouteQuery,
     NMEM_GRAPH_ROUTE_PARITY_EVIDENCE_PROTOCOL,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use graph_route_readiness::{
     nowledge_graph_route_readiness_json, NMEM_GRAPH_ROUTE_EVIDENCE_PROTOCOL,
     NMEM_GRAPH_ROUTE_READINESS_PROTOCOL,
 };
+#[cfg(feature = "nowledge-integration")]
 #[doc(hidden)]
 pub use hawdb_bootstrap::{
     endpoint_violations_json, hawdb_lightning_artifact_summary,
@@ -531,9 +556,11 @@ pub use hawdb_qos::{
     RuntimeWorkPriority, RuntimeWorkRequest, StorageDeviceDiscoverySource, StorageDeviceProfile,
     StorageMediaKind,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use hawdb_readiness::embedded_query_path::{
     EmbeddedQueryEntrypoint, EmbeddedQueryPathReadiness, EMBEDDED_QUERY_PATH_READINESS_PROTOCOL,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use hawdb_readiness::query_runtime_preflight::parse_query_runtime_preflight_probes;
 #[cfg(feature = "tokio-runtime")]
 pub use hawdb_runtime_tokio::{
@@ -579,7 +606,9 @@ pub use logical_dump::{
     LogicalDumpOptions, LogicalDumpVerifyReport, LOGICAL_DUMP_FORMAT_VERSION,
     PERSISTENT_FORMAT_VERSION,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use mem_integration_bundle::{integration_bundle_json, IntegrationBundleInputs};
+#[cfg(feature = "nowledge-integration")]
 pub use mem_integration_readiness::{
     background_maintenance_cutover_readiness, bounded_read_alignment_cutover_readiness,
     bounded_read_cutover_readiness, content_store_boundary_cutover_readiness,
@@ -608,15 +637,18 @@ pub use mem_integration_readiness::{
     StorageRecoveryCutoverReadiness, FINAL_CUTOVER_PREFLIGHT_PROTOCOL,
     HAWDB_INTEGRATION_BUNDLE_PROTOCOL, INTEGRATION_READINESS_PROTOCOL,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use mem_library_readiness::{
     parse_bounded_probe_json, parse_mem_library_covered_routes_json,
     parse_mem_library_graph_route_readiness_json, parse_mem_library_readiness_mode,
     parse_parameters_json, value_from_json, LibraryReadinessRunReport,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use nowledge_fuzz::{
     nowledge_query_fuzz_harness, NowledgeQueryFuzzCaseReport, NowledgeQueryFuzzHarnessOptions,
     NowledgeQueryFuzzHarnessReport, NOWLEDGE_QUERY_FUZZ_HARNESS_PROTOCOL,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use nowledge_inventory::{
     background_maintenance_evidence_health, background_maintenance_evidence_health_from_bundle,
     replacement_readiness_family_evidence_health,
@@ -631,6 +663,7 @@ pub use nowledge_inventory::{
     NowledgeInventoryScanOptions, ReplacementReadinessFamilyEvidenceHealth,
     StorageRecoveryEvidenceHealth, REQUIRED_NOWLEDGE_REPLACEMENT_QUERY_FAMILIES,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use previous_wrapper_preflight::{
     nowledge_previous_wrapper_preflight_check, nowledge_previous_wrapper_preflight_check_json,
     IntoNowledgePreviousWrapperPreflightInputs, NowledgePreviousWrapperPreflightCheckReport,
@@ -645,12 +678,15 @@ pub use qos::{
     WorkPriority, WorkRequest, WORK_CLASS_COUNT,
 };
 pub use query_family_evidence::nowledge_query_family_evidence_json;
+#[cfg(feature = "nowledge-integration")]
 pub use query_runtime_preflight::query_runtime_preflight_json;
+#[cfg(feature = "nowledge-integration")]
 pub use replacement_summary::{
     nowledge_graph_route_readiness_summary, nowledge_graph_route_readiness_summary_from_bundle,
     nowledge_replacement_summary_json, nowledge_replacement_summary_json_with_options,
     GraphRouteReadinessSummary, NowledgeReplacementSummaryOptions,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use route_ownership::{
     route_ownership_all_hawdb, route_ownership_all_legacy, route_ownership_for_engine,
     route_ownership_readiness, RouteOwnership, RouteOwnershipPolicy, RouteOwnershipReadinessReport,
@@ -724,6 +760,7 @@ pub use search_candidate_shadow_evidence::parse_search_candidate_shadow_probe;
 pub use search_projection_evidence::{
     nowledge_search_projection_probe_contract_json, NowledgeSearchProjectionEvidenceReport,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use search_route_ownership::{
     active_search_route_ownership_all_hawdb, active_search_route_ownership_all_lancedb,
     active_search_route_ownership_for_engine, active_search_route_ownership_readiness,
@@ -798,6 +835,7 @@ pub use telemetry::{
     OperationsTelemetryReadiness, QueryTelemetry, TelemetrySink, REQUIRED_OPERATIONS_TELEMETRY,
 };
 pub use value::{Value, ValueRef};
+#[cfg(feature = "nowledge-integration")]
 pub use workload_fixtures::{
     nowledge_graph_route_workload_fixture_report, NowledgeGraphRouteWorkloadBoundedExpansionReport,
     NowledgeGraphRouteWorkloadFixtureOptions, NowledgeGraphRouteWorkloadFixtureReport,
@@ -817,13 +855,16 @@ mod lexical_manifest_budget_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        Database, EmbeddedQueryEntrypoint, EmbeddedQueryPathReadiness, IoConcurrencyBudget,
-        NowledgeGraphAdapter, NowledgeGraphStatement, RuntimeGovernor, RuntimeGovernorConfig,
-        RuntimeIoWaveError, RuntimeMemorySnapshot, RuntimeResourceBudget, RuntimeResourceSnapshot,
-        RuntimeTaskContext, RuntimeWorkPriority, RuntimeWorkRequest, SegmentBytes,
-        SegmentRangeReader, SegmentReadError, SegmentReadExecutionError, SegmentReadExecutor,
-        SegmentReadRange, SegmentReadScheduler, Value,
+        Database, IoConcurrencyBudget, NowledgeGraphAdapter, NowledgeGraphStatement,
+        RuntimeGovernor, RuntimeGovernorConfig, RuntimeIoWaveError, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeTaskContext, RuntimeWorkPriority,
+        RuntimeWorkRequest, SegmentBytes, SegmentRangeReader, SegmentReadError,
+        SegmentReadExecutionError, SegmentReadExecutor, SegmentReadRange, SegmentReadScheduler,
+        Value,
     };
+    #[cfg(feature = "nowledge-integration")]
+    use super::{EmbeddedQueryEntrypoint, EmbeddedQueryPathReadiness};
+    #[cfg(feature = "nowledge-integration")]
     use std::any::TypeId;
     use std::collections::BTreeMap;
     use std::num::{NonZeroU64, NonZeroUsize};
@@ -864,6 +905,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "nowledge-integration")]
     #[test]
     fn crate_root_reexports_embedded_query_readiness_contract() {
         assert_eq!(

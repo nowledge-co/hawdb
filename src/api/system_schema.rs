@@ -18,16 +18,20 @@ use crate::value::Value;
 use hawdb_relational::system_schema::{
     decode_applied_system_schema_migration_query_row, engine_system_schema_registry,
     is_engine_system_schema_bootstrap, read_applied_system_schema_migrations,
-    state_with_engine_system_schema, system_schema_migration_id,
-    validate_applied_system_schema_migrations, validate_engine_system_schema_registry_table,
-    validate_engine_system_schema_state, validate_system_schema_registry,
+    system_schema_migration_id, validate_applied_system_schema_migrations,
+    validate_engine_system_schema_registry_table, validate_system_schema_registry,
     AppliedSystemSchemaMigration, SystemSchemaLedger, ENGINE_SYSTEM_SCHEMA_OWNER,
     ENGINE_SYSTEM_SCHEMA_REGISTRY_INSERT_SQL, ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE,
+};
+#[cfg(feature = "nowledge-integration")]
+use hawdb_relational::system_schema::{
+    state_with_engine_system_schema, validate_engine_system_schema_state,
 };
 pub use hawdb_relational::{
     SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
     SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
+#[cfg(feature = "nowledge-integration")]
 use hawdb_storage::relational::RelationalState;
 
 /// The outcome of applying system schema registries through
@@ -934,10 +938,12 @@ impl Database {
         is_engine_system_schema_bootstrap(self.runtime.get()?.store.relational_state())
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn validate_hawdb_lightning_system_schema(state: &RelationalState) -> Result<()> {
         validate_engine_system_schema_state(state)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn hawdb_lightning_relational_state(&self) -> Result<RelationalState> {
         state_with_engine_system_schema(self.runtime.get()?.store.relational_state())
     }

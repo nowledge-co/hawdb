@@ -248,6 +248,7 @@ fn a_database_transaction_guard_ignores_its_own_graph_writes() {
     assert!(db.graph_change_commit_epoch().unwrap() > graph);
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn embedded_status_reports_it_and_with_transaction_can_compare_and_publish() {
     use crate::{EmbeddedStoreHandle, EmbeddedStoreOpenOptions, GraphMode};
@@ -301,6 +302,7 @@ fn embedded_status_reports_it_and_with_transaction_can_compare_and_publish() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn append_and_initial_import_marker_commits_do_not_advance_it() {
     let path = unique_test_dir("graph_change_epoch_marker");
@@ -456,13 +458,16 @@ fn a_poisoned_database_refuses_to_report_it_in_transactions_and_status() {
         refused.to_string().contains("close and reopen"),
         "{refused}"
     );
-    let graph = crate::EmbeddedGraph::from_database(db, crate::GraphMode::WritableCutover);
-    let store = crate::EmbeddedStore::new(graph, None);
-    let refused = store.runtime_status().unwrap_err();
-    assert!(
-        refused.to_string().contains("close and reopen"),
-        "{refused}"
-    );
-    drop(store);
+    #[cfg(feature = "nowledge-integration")]
+    {
+        let graph = crate::EmbeddedGraph::from_database(db, crate::GraphMode::WritableCutover);
+        let store = crate::EmbeddedStore::new(graph, None);
+        let refused = store.runtime_status().unwrap_err();
+        assert!(
+            refused.to_string().contains("close and reopen"),
+            "{refused}"
+        );
+        drop(store);
+    }
     std::fs::remove_dir_all(path).unwrap();
 }

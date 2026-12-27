@@ -627,6 +627,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 impl crate::embedded_store::EmbeddedStoreHandle {
     /// Runs one complete fold under an admitted immutable view. Existing result
     /// row/payload ceilings are unchanged for ordinary queries; only the fold's
@@ -781,5 +782,5 @@ impl crate::embedded_store::EmbeddedStoreHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "nowledge-integration"))]
 mod tests;

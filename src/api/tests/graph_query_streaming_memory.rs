@@ -5,6 +5,7 @@
 //! streaming and memory optimizations (#2341).
 
 use super::*;
+#[cfg(feature = "nowledge-integration")]
 use crate::embedded_store::{
     EmbeddedGraph, EmbeddedReadOptions, EmbeddedStore, EmbeddedStoreHandle, GraphMode,
 };
@@ -502,66 +503,69 @@ fn incremental_streaming_apis_deliver_rows_before_completion_and_enforce_caps() 
     }
 
     // 3. EmbeddedStoreHandle::read_query_with_params_streaming_incremental
-    let graph = EmbeddedGraph::from_database(db, GraphMode::WritableCutover);
-    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
+    #[cfg(feature = "nowledge-integration")]
+    {
+        let graph = EmbeddedGraph::from_database(db, GraphMode::WritableCutover);
+        let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
 
-    let mut handle_rows = 0usize;
-    let handle_report = handle
-        .read_query_with_params_streaming_incremental(
-            query,
-            &params,
-            &EmbeddedReadOptions {
-                max_rows: Some(10),
-                max_estimated_payload_bytes: Some(64 * 1024),
-            },
-            |_row| {
-                handle_rows += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-    assert!(handle_report.fully_streamed);
-    assert_eq!(handle_report.output_rows, 10);
-    assert_eq!(handle_rows, 10);
+        let mut handle_rows = 0usize;
+        let handle_report = handle
+            .read_query_with_params_streaming_incremental(
+                query,
+                &params,
+                &EmbeddedReadOptions {
+                    max_rows: Some(10),
+                    max_estimated_payload_bytes: Some(64 * 1024),
+                },
+                |_row| {
+                    handle_rows += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(handle_report.fully_streamed);
+        assert_eq!(handle_report.output_rows, 10);
+        assert_eq!(handle_rows, 10);
 
-    // Incremental handle delivers prefix before failing on row cap; validated handle delivers 0.
-    let mut handle_inc_prefix = 0usize;
-    let _ = handle
-        .read_query_with_params_streaming_incremental(
-            query,
-            &params,
-            &EmbeddedReadOptions {
-                max_rows: Some(4),
-                max_estimated_payload_bytes: Some(64 * 1024),
-            },
-            |_| {
-                handle_inc_prefix += 1;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-    assert_eq!(handle_inc_prefix, 4);
+        // Incremental handle delivers prefix before failing on row cap; validated handle delivers 0.
+        let mut handle_inc_prefix = 0usize;
+        let _ = handle
+            .read_query_with_params_streaming_incremental(
+                query,
+                &params,
+                &EmbeddedReadOptions {
+                    max_rows: Some(4),
+                    max_estimated_payload_bytes: Some(64 * 1024),
+                },
+                |_| {
+                    handle_inc_prefix += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(handle_inc_prefix, 4);
 
-    let mut handle_val_prefix = 0usize;
-    let _ = handle
-        .read_query_with_params_streaming(
-            query,
-            &params,
-            &EmbeddedReadOptions {
-                max_rows: Some(4),
-                max_estimated_payload_bytes: Some(64 * 1024),
-            },
-            |_| {
-                handle_val_prefix += 1;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-    assert_eq!(handle_val_prefix, 0);
+        let mut handle_val_prefix = 0usize;
+        let _ = handle
+            .read_query_with_params_streaming(
+                query,
+                &params,
+                &EmbeddedReadOptions {
+                    max_rows: Some(4),
+                    max_estimated_payload_bytes: Some(64 * 1024),
+                },
+                |_| {
+                    handle_val_prefix += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(handle_val_prefix, 0);
 
-    let snapshot = handle.runtime_governor_snapshot().unwrap();
-    assert_eq!(snapshot.active_foreground_tasks, 0);
-    assert_eq!(snapshot.admitted_memory_bytes, 0);
+        let snapshot = handle.runtime_governor_snapshot().unwrap();
+        assert_eq!(snapshot.active_foreground_tasks, 0);
+        assert_eq!(snapshot.admitted_memory_bytes, 0);
+    }
 }
 
 #[test]
