@@ -582,16 +582,28 @@ fn csv_fields_compose_with_temporal_constructors_and_to_string() {
         error.to_string().contains("cannot convert a DATE value"),
         "{error}"
     );
-    // Write property values do not yet evaluate temporal constructors per
-    // record; the statement is refused before any write.
-    let error = db
-        .query_with_params(
-            "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:W {day: date(row.day)})",
-            &file(&path),
-        )
-        .unwrap_err();
-    assert!(matches!(error, HawDBError::Semantic(_)), "{error}");
-    assert_eq!(count(&mut db, "MATCH (w:W) RETURN count(w) AS c"), 0);
+    // Write property values evaluate temporal constructors per record under the
+    // statement clock, omitting NULL results under LOAD CSV semantics.
+    db.query_with_params(
+        "LOAD CSV WITH HEADERS FROM $f AS row \
+         CREATE (:W {id: toInteger(row.id), day: date(row.day), at: datetime(row.at)})",
+        &file(&path),
+    )
+    .unwrap();
+    let written = db
+        .query("MATCH (w:W) RETURN w.id AS id, toString(w.day) AS day_text, toString(w.at) AS at_text ORDER BY id")
+        .unwrap();
+    assert_eq!(
+        column(&written, "day_text"),
+        [string("2026-10-30"), Value::Null]
+    );
+    assert_eq!(
+        column(&written, "at_text"),
+        [
+            string("2026-10-30T12:34:56.789+01:00"),
+            string("2026-01-02T03:04:05Z")
+        ]
+    );
 }
 
 #[test]
@@ -1074,4 +1086,148 @@ fn mutation_target_index_seeks(db: &Database) -> u64 {
         .unwrap()
         .graph_index_reads
         .mutation_target_index_seeks
+}
+
+#[test]
+fn load_csv_and_unwind_support_temporal_constructors_over_row_values() {
+    let dir = ImportDir::new("temporal_batch");
+    let mut db = dir.database();
+    let pinned = hawdb_core::temporal::parse_datetime("2026-06-15T10:20:30Z").unwrap();
+    let expected_date = hawdb_core::temporal::parse_date("2026-05-01").unwrap();
+    let expected_dt = hawdb_core::temporal::parse_datetime("2026-05-01T12:34:56Z").unwrap();
+    let expected_ms = hawdb_core::temporal::evaluate(
+        hawdb_core::TemporalFunction::Construct(hawdb_core::TemporalKind::DateTime),
+        &[Value::Map(BTreeMap::from([(
+            "epochMillis".to_string(),
+            Value::Int(1_700_000_000_123),
+        )]))],
+        pinned,
+    )
+    .unwrap();
+    let expected_tz_now = hawdb_core::temporal::evaluate(
+        hawdb_core::TemporalFunction::Construct(hawdb_core::TemporalKind::DateTime),
+        &[Value::Map(BTreeMap::from([(
+            "timezone".to_string(),
+            string("UTC"),
+        )]))],
+        pinned,
+    )
+    .unwrap();
+
+    // LOAD CSV: row-derived date, datetime, timezone clock read under the
+    // pinned statement clock, nested conversion, and NULL omission.
+    let path = dir.write(
+        "events.csv",
+        "id,d,ts,tz\n1,2026-05-01,2026-05-01T12:34:56Z,UTC\n2,,,\n",
+    );
+    hawdb_core::temporal::with_statement_clock(pinned, || {
+        db.query_with_params(
+            "LOAD CSV WITH HEADERS FROM $f AS row \
+             CREATE (:CsvEvent {\
+               id: toInteger(row.id), \
+               d: date(row.d), \
+               d_text: toString(date(row.d)), \
+               at: datetime(row.ts), \
+               tz_now: datetime({timezone: row.tz})\
+             })",
+            &file(&path),
+        )
+        .unwrap();
+    });
+    let out = db
+        .query(
+            "MATCH (e:CsvEvent) RETURN e.id AS id, e.d AS d, e.d_text AS d_text, \
+             e.at AS at, e.tz_now AS tz_now ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 2);
+    assert_eq!(out.rows[0].get("d"), Some(&Value::Date(expected_date)));
+    assert_eq!(out.rows[0].get("d_text"), Some(&string("2026-05-01")));
+    assert_eq!(out.rows[0].get("at"), Some(&Value::DateTime(expected_dt)));
+    assert_eq!(out.rows[0].get("tz_now"), Some(&expected_tz_now));
+    for key in ["d", "d_text", "at"] {
+        assert_eq!(out.rows[1].get(key), Some(&Value::Null), "csv row 2 {key}");
+    }
+    // `datetime({timezone: NULL})` matches the read path: NULL timezone reads
+    // the statement clock in UTC (`construct.rs:630`).
+    assert_eq!(out.rows[1].get("tz_now"), Some(&expected_tz_now));
+
+    // Invalid temporal literal in a later CSV row fails atomically with no writes.
+    let bad = dir.write("bad_events.csv", "id,d\n1,2026-05-01\n2,not-a-date\n");
+    let err = db
+        .query_with_params(
+            "LOAD CSV WITH HEADERS FROM $f AS row CREATE (:BadEvent {id: toInteger(row.id), d: date(row.d)})",
+            &file(&bad),
+        )
+        .unwrap_err();
+    assert!(matches!(err, HawDBError::Semantic(_)), "{err:?}");
+    assert_eq!(count(&mut db, "MATCH (e:BadEvent) RETURN count(e) AS c"), 0);
+
+    // UNWIND in both autocommit and explicit transaction observes the pinned
+    // statement clock and keeps NULL values (historical UNWIND semantics).
+    let rows = Value::List(vec![
+        Value::Map(BTreeMap::from([
+            ("id".to_string(), Value::Int(1)),
+            ("d".to_string(), string("2026-05-01")),
+            ("ts".to_string(), string("2026-05-01T12:34:56Z")),
+            ("ms".to_string(), Value::Int(1_700_000_000_123)),
+            ("tz".to_string(), string("UTC")),
+        ])),
+        Value::Map(BTreeMap::from([
+            ("id".to_string(), Value::Int(2)),
+            ("d".to_string(), Value::Null),
+            ("ts".to_string(), Value::Null),
+            ("ms".to_string(), Value::Null),
+            ("tz".to_string(), Value::Null),
+        ])),
+    ]);
+    let params = BTreeMap::from([("rows".to_string(), rows)]);
+    hawdb_core::temporal::with_statement_clock(pinned, || {
+        let mut tx = db.begin_transaction().unwrap();
+        tx.query_with_params(
+            "UNWIND $rows AS row \
+             CREATE (:TxEvent {\
+               id: row.id, \
+               d: date(row.d), \
+               at: datetime(row.ts), \
+               ms: datetime({epochMillis: row.ms}), \
+               tz_now: datetime({timezone: row.tz})\
+             })",
+            &params,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    });
+    let tx_out = db
+        .query(
+            "MATCH (e:TxEvent) RETURN e.id AS id, e.d AS d, e.at AS at, e.ms AS ms, \
+             e.tz_now AS tz_now ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(tx_out.rows.len(), 2);
+    assert_eq!(tx_out.rows[0].get("d"), Some(&Value::Date(expected_date)));
+    assert_eq!(
+        tx_out.rows[0].get("at"),
+        Some(&Value::DateTime(expected_dt))
+    );
+    assert_eq!(tx_out.rows[0].get("ms"), Some(&expected_ms));
+    assert_eq!(tx_out.rows[0].get("tz_now"), Some(&expected_tz_now));
+    for key in ["d", "at"] {
+        assert_eq!(
+            tx_out.rows[1].get(key),
+            Some(&Value::Null),
+            "tx row 2 {key}"
+        );
+    }
+    // `Fields::new` drops NULL entries, so both `{epochMillis: NULL}` and
+    // `{timezone: NULL}` match the read path by reading the statement clock.
+    let read_null_map = hawdb_core::temporal::with_statement_clock(pinned, || {
+        db.query("RETURN datetime({epochMillis: NULL}) AS ms, datetime({timezone: NULL}) AS tz")
+            .unwrap()
+    });
+    assert_eq!(tx_out.rows[1].get("ms"), read_null_map.rows[0].get("ms"));
+    assert_eq!(
+        tx_out.rows[1].get("tz_now"),
+        read_null_map.rows[0].get("tz")
+    );
 }

@@ -436,14 +436,19 @@ pub(super) fn execute_graph_transaction_plan(
                 let counters = outcome.counters(committed);
                 return finish(transaction, returned_rows, counters);
             }
-            let staged = executor::stage_row_mutations(
-                &optimized.physical_plan,
-                parameters,
-                runtime.config.csv_import_policy().as_ref(),
-                mutation_limits,
-                &runtime.config.execution_memory,
-                task_context,
-            )?;
+            // Match autocommit: row-evaluated temporal values staged before
+            // commit observe the planning instant.
+            let staged =
+                hawdb_core::temporal::with_statement_clock(optimized.statement_clock, || {
+                    executor::stage_row_mutations(
+                        &optimized.physical_plan,
+                        parameters,
+                        runtime.config.csv_import_policy().as_ref(),
+                        mutation_limits,
+                        &runtime.config.execution_memory,
+                        task_context,
+                    )
+                })?;
             let summary = match staged {
                 Some(mut staged) => {
                     // Endpoints resolve against this transaction's working

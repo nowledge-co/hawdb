@@ -1814,6 +1814,32 @@ fn write_batch_mutation_value(output: &mut String, value: &BatchMutationValue) {
             write_batch_mutation_value(output, input);
             output.push(')');
         }
+        BatchMutationValue::Map(entries) => {
+            output.push('{');
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_identifier(output, key);
+                output.push(':');
+                write_batch_mutation_value(output, value);
+            }
+            output.push('}');
+        }
+        BatchMutationValue::Temporal {
+            function,
+            arguments,
+        } => {
+            output.push_str(&function.function_name());
+            output.push('(');
+            for (index, argument) in arguments.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_batch_mutation_value(output, argument);
+            }
+            output.push(')');
+        }
     }
 }
 

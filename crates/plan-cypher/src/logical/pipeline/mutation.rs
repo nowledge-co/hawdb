@@ -338,8 +338,64 @@ impl RowContext<'_> {
                     },
                 })
             }
+            ValueExpressionKind::Temporal {
+                function,
+                arguments,
+            } => {
+                let bound = arguments
+                    .iter()
+                    .map(|argument| self.temporal_argument(argument))
+                    .collect::<Result<Vec<_>>>()?;
+                let all_static = bound
+                    .iter()
+                    .all(|argument| matches!(argument, BatchMutationValue::Static(_)));
+                if all_static {
+                    let static_args = bound
+                        .into_iter()
+                        .map(|argument| match argument {
+                            BatchMutationValue::Static(value) => value,
+                            _ => unreachable!("checked all static"),
+                        })
+                        .collect::<Vec<_>>();
+                    return hawdb_core::temporal::evaluate(
+                        *function,
+                        &static_args,
+                        hawdb_core::temporal::statement_now(),
+                    )
+                    .map(BatchMutationValue::Static)
+                    .map_err(|error| HawDBError::Semantic(error.to_string()));
+                }
+                Ok(BatchMutationValue::Temporal {
+                    function: *function,
+                    arguments: bound,
+                })
+            }
             _ => bind_value(value, self.parameters).map(BatchMutationValue::Static),
         }
+    }
+
+    fn temporal_argument(&self, value: &ValueExpression) -> Result<BatchMutationValue> {
+        let ValueExpressionKind::Map(entries) = &value.kind else {
+            return self.value(value);
+        };
+        let bound = entries
+            .iter()
+            .map(|(key, entry)| Ok((key.clone(), self.value(entry)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let all_static = bound
+            .values()
+            .all(|entry| matches!(entry, BatchMutationValue::Static(_)));
+        if all_static {
+            let static_entries = bound
+                .into_iter()
+                .map(|(key, entry)| match entry {
+                    BatchMutationValue::Static(value) => (key, value),
+                    _ => unreachable!("checked all static"),
+                })
+                .collect();
+            return Ok(BatchMutationValue::Static(Value::Map(static_entries)));
+        }
+        Ok(BatchMutationValue::Map(bound))
     }
 }
 
