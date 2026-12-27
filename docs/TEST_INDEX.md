@@ -5769,3 +5769,8 @@ Background I/O slot is held and is refused under Critical pressure; a clean shut
 `cargo test --locked -p hawdb-storage --lib deferred_scope_tests`,
 `cargo test --locked -p hawdb-search --lib synced_selector_protects` and
 `cargo test --locked -p hawdb --all-features --lib search_projection_checkpoint_sync_tests`.
+
+`relational_work_policy` (`src/api/tests/relational_work_policy.rs`, `crates/resource-profile/src/lib.rs`, `src/embedded/tests.rs`):
+verifies the single-source typed `RelationalWorkPolicy` defaults (250,000 rows / 64 MiB shared-host, 25,000 rows / 8 MiB `MobileEmbedded`), `DatabaseConfig` and `StorageResourceProfileLimits` validation (rejecting unrepresentable `> isize::MAX` payload budgets before creating storage), atomic refusal in SQL staging and foreground `GraphStore` commits without partial publication, and WAL recovery independence under a tightened foreground policy (`ref #1332`). Replay with
+`cargo test --locked -p hawdb-resource-profile --lib` and
+`cargo test --locked --features test-support --lib -- relational_work_policy mobile_profile_uses_bounded_defaults`.

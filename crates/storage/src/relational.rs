@@ -239,6 +239,8 @@ pub use row_page::{
 
 pub const DEFAULT_MAX_RELATIONAL_MUTATION_ROWS: usize = 250_000;
 pub const DEFAULT_MAX_RELATIONAL_MUTATION_BYTES: usize = 64 * 1024 * 1024;
+pub const MOBILE_EMBEDDED_MAX_RELATIONAL_MUTATION_ROWS: usize = 25_000;
+pub const MOBILE_EMBEDDED_MAX_RELATIONAL_MUTATION_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_RELATIONAL_INDEX_CHANGES: usize = 500_000;
 pub const DEFAULT_MAX_RELATIONAL_INDEX_CHANGE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_RELATIONAL_ROW_CHANGES: usize = 100_000;
@@ -248,6 +250,89 @@ pub const DEFAULT_MAX_RELATIONAL_PRIMARY_KEY_CHANGE_BYTES: usize = 256 * 1024;
 pub const RELATIONAL_PRIMARY_INDEX_NAME: &str = "__primary__";
 const RELATIONAL_UNIQUE_INDEX_PREFIX: &str = "__unique_";
 const RELATIONAL_FOREIGN_KEY_INDEX_PREFIX: &str = "__foreign_key_";
+
+/// Typed foreground relational-work policy shared by database configuration,
+/// resource profiles, SQL staging, and foreground commit admission (#1332).
+///
+/// Tightening this policy never alters WAL decode limits or blocks recovery,
+/// reclamation, or checkpoint replay of already-committed transactions, which
+/// continue to use [`RelationalMutationLimits::for_recovery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationalWorkPolicy {
+    pub max_mutation_rows: NonZeroUsize,
+    pub max_mutation_payload_bytes: NonZeroUsize,
+}
+
+impl RelationalWorkPolicy {
+    pub const fn new(
+        max_mutation_rows: NonZeroUsize,
+        max_mutation_payload_bytes: NonZeroUsize,
+    ) -> Self {
+        Self {
+            max_mutation_rows,
+            max_mutation_payload_bytes,
+        }
+    }
+
+    /// Default shared-host policy preserving the 250,000-row / 64 MiB ceiling.
+    pub const fn shared_host() -> Self {
+        Self {
+            max_mutation_rows: match NonZeroUsize::new(DEFAULT_MAX_RELATIONAL_MUTATION_ROWS) {
+                Some(value) => value,
+                None => panic!("default relational mutation row limit is non-zero"),
+            },
+            max_mutation_payload_bytes: match NonZeroUsize::new(
+                DEFAULT_MAX_RELATIONAL_MUTATION_BYTES,
+            ) {
+                Some(value) => value,
+                None => panic!("default relational mutation byte limit is non-zero"),
+            },
+        }
+    }
+
+    /// Tighter default for memory-constrained embedded hosts, aligned with the
+    /// `MobileEmbedded` mutation operation budget (25,000 rows / 8 MiB payload).
+    pub const fn mobile_embedded() -> Self {
+        Self {
+            max_mutation_rows: match NonZeroUsize::new(MOBILE_EMBEDDED_MAX_RELATIONAL_MUTATION_ROWS)
+            {
+                Some(value) => value,
+                None => panic!("mobile embedded relational mutation row limit is non-zero"),
+            },
+            max_mutation_payload_bytes: match NonZeroUsize::new(
+                MOBILE_EMBEDDED_MAX_RELATIONAL_MUTATION_BYTES,
+            ) {
+                Some(value) => value,
+                None => panic!("mobile embedded relational mutation byte limit is non-zero"),
+            },
+        }
+    }
+
+    /// Validates that the configured byte ceiling is representable as an
+    /// allocation size and returns the corresponding mutation limits.
+    pub fn validate(&self) -> Result<RelationalMutationLimits, hawdb_core::HawDBError> {
+        if self.max_mutation_payload_bytes.get() > isize::MAX as usize {
+            return Err(hawdb_core::HawDBError::Semantic(format!(
+                "relational work policy max_mutation_payload_bytes ({}) exceeds isize::MAX",
+                self.max_mutation_payload_bytes.get()
+            )));
+        }
+        Ok(self.mutation_limits())
+    }
+
+    pub const fn mutation_limits(&self) -> RelationalMutationLimits {
+        RelationalMutationLimits {
+            max_rows: self.max_mutation_rows,
+            max_payload_bytes: self.max_mutation_payload_bytes,
+        }
+    }
+}
+
+impl Default for RelationalWorkPolicy {
+    fn default() -> Self {
+        Self::shared_host()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelationalMutationLimits {
@@ -269,12 +354,7 @@ impl RelationalMutationLimits {
 
 impl Default for RelationalMutationLimits {
     fn default() -> Self {
-        Self {
-            max_rows: NonZeroUsize::new(DEFAULT_MAX_RELATIONAL_MUTATION_ROWS)
-                .expect("default relational mutation row limit is non-zero"),
-            max_payload_bytes: NonZeroUsize::new(DEFAULT_MAX_RELATIONAL_MUTATION_BYTES)
-                .expect("default relational mutation byte limit is non-zero"),
-        }
+        RelationalWorkPolicy::default().mutation_limits()
     }
 }
 

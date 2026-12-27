@@ -132,6 +132,7 @@ fn resource_profile_limits() -> crate::StorageResourceProfileLimits {
         max_output_rows: 64,
         max_output_payload_bytes: 1024 * 1024,
         require_fully_streamed: true,
+        relational_work_policy: crate::RelationalWorkPolicy::default(),
     }
 }
 

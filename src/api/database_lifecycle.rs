@@ -190,6 +190,7 @@ impl Database {
             ));
         }
         let mut config = effective_database_config(config);
+        config.relational_work_policy.validate()?;
         if config.relational_only_v9_recovery {
             if !config.read_only {
                 return Err(HawDBError::Semantic(

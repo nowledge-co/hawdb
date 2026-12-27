@@ -329,6 +329,7 @@ pub use hawdb_evidence::AccessControlPolicyReadiness;
 pub use hawdb_executor::{BoundedReadQueryOutput, QueryStreamOptions, QueryStreamReport};
 pub use hawdb_explain::{ExplainOutput, NowledgeGraphExplainOutput};
 pub type ExplainAnalyzeOutput = hawdb_explain::ExplainAnalyzeOutput<QueryOutput>;
+pub use hawdb_storage::relational::RelationalWorkPolicy;
 pub use hawdb_system_sql::{
     SlowQueryLogExportOptions, SlowQueryLogRecordSummary, SLOW_QUERY_LOG_EVENT_PROTOCOL,
 };
@@ -869,6 +870,7 @@ fn configure_relational_fast_paths(store: &mut GraphStore, config: &DatabaseConf
         config.relational_monotonic_append_fast_path,
     );
     store.set_legacy_relational_checkpoint_file_enabled(config.legacy_relational_checkpoint_file);
+    store.set_relational_mutation_limits(config.relational_work_policy.mutation_limits());
 }
 
 impl Default for Database {

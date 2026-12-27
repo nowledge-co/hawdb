@@ -1063,7 +1063,7 @@ fn stage_relational_sql_transaction(
                 .relational_state
                 .stage_transaction_with_authoritative_index_outcomes_and_row_capture(
                     transaction,
-                    hawdb_storage::relational::RelationalMutationLimits::default(),
+                    runtime.config.relational_work_policy.mutation_limits(),
                     hawdb_storage::relational::RelationalOverflowConfig::default(),
                     index.capture_limits(),
                     index,
@@ -1078,7 +1078,7 @@ fn stage_relational_sql_transaction(
             .relational_state
             .stage_transaction_with_outcomes_and_row_capture(
                 transaction,
-                hawdb_storage::relational::RelationalMutationLimits::default(),
+                runtime.config.relational_work_policy.mutation_limits(),
                 hawdb_storage::relational::RelationalOverflowConfig::default(),
                 capture_mutation_rows,
             )

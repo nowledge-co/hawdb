@@ -223,6 +223,7 @@ pub fn run_storage_resource_profile(mut args: CliArgs) -> Result<()> {
             "--max-output-payload-bytes",
         )?,
         require_fully_streamed,
+        relational_work_policy: hawdb::RelationalWorkPolicy::default(),
     };
     let db = Database::open_with_config(
         path,
