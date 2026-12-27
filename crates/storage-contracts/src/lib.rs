@@ -27,6 +27,7 @@
 pub mod adjacency;
 pub mod mutation;
 pub mod object;
+pub mod ports;
 pub mod predicate;
 pub mod projection;
 pub mod read_view;
@@ -39,6 +40,12 @@ pub mod spill_io;
 pub use adjacency::{AdjacencyDirection, OrderedAdjacencyEntry};
 pub use hawdb_core::ids::{NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord};
 pub use object::{identity_digest, identity_hasher, ObjectKind, ObjectReference};
+pub use ports::{
+    verify_object_reference, BlockReader, CommitPublicationPort, ConsumerProgress,
+    ControlCoordinationPort, FencingToken, LeaseState, ObjectMetadata, ObjectStorePort,
+    ObjectValue, ObjectVersion, ProgressStore, ProgressUpdate, PutCondition, StoragePortError,
+    StoragePortResult, TailDeltaEntry, TailOverlay,
+};
 pub use projection::{ProjectedGraphDefinition, ProjectedRelationshipPredicate};
 pub use relational::{
     RelationalKey, RelationalOverflowRef, RelationalScalarType, RelationalValue, RelationalValueRef,
