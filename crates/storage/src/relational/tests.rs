@@ -6698,6 +6698,83 @@ fn capture_size_estimates_match_wire_without_allocating_wide_keys() {
 }
 
 #[test]
+fn slice8_key_len_replay_tracker_and_index_refresh_avoid_heap_allocations() {
+    let key = RelationalKey(vec![
+        RelationalValue::Null,
+        RelationalValue::Boolean(true),
+        RelationalValue::BigInt(42),
+        RelationalValue::Text("alpha\0beta".to_string()),
+        RelationalValue::Bytea(vec![0, 1, 2, 0]),
+    ]);
+    let expected_len = ordered_key::encode_ordered_relational_key(&key)
+        .unwrap()
+        .len();
+    let change = RelationalRowChange {
+        table: "orders".into(),
+        primary_key: key.clone(),
+        row: None,
+    };
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    let counted_len = ordered_key::encoded_ordered_relational_key_len(&key).unwrap();
+    let row_est = estimated_row_change_encoding_bytes(&change);
+    let replay_est = estimated_replay_access_encoding_bytes("orders", &key);
+    let alloc_bytes = observer.finish_bytes();
+    assert_eq!(counted_len, expected_len);
+    assert_eq!(row_est, Some(13 + "orders".len() + expected_len));
+    assert_eq!(replay_est, Some(16 + "orders".len() + expected_len));
+    assert_eq!(alloc_bytes, 0);
+
+    // Second key in an existing table must not allocate table.to_string() or CheckpointWorkContext.
+    let mut tracker =
+        RelationalReplayAccessTracker::new(RelationalRowChangeCaptureLimits::default(), None);
+    let k1 = RelationalKey(vec![RelationalValue::BigInt(1)]);
+    let k2 = RelationalKey(vec![RelationalValue::BigInt(2)]);
+    tracker.record("orders", &k1).unwrap();
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    tracker.record("orders", &k2).unwrap();
+    let tracker_bytes = observer.finish_bytes();
+    // Only the cloned Vec<RelationalValue> (1 * size_of::<RelationalValue>()) is allocated.
+    assert_eq!(tracker_bytes, std::mem::size_of::<RelationalValue>());
+
+    // Tables without secondary indexes must skip required_index_definitions() and allocate 0 bytes.
+    let pk_only_state = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                    name: "district".into(),
+                    columns: vec![
+                        RelationalColumnSchema {
+                            name: "d_id".into(),
+                            scalar_type: RelationalScalarType::BigInt,
+                            nullable: false,
+                            default: None,
+                        },
+                        RelationalColumnSchema {
+                            name: "d_next_o_id".into(),
+                            scalar_type: RelationalScalarType::BigInt,
+                            nullable: false,
+                            default: None,
+                        },
+                    ],
+                    primary_key: vec!["d_id".into()],
+                    unique_constraints: Vec::new(),
+                    indexes: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    materialized_view: None,
+                })],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    let mut next_state = pk_only_state.clone();
+    let keys = BTreeSet::from([k1]);
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    refresh_indexes_for_keys(&pk_only_state, &mut next_state, "district", &keys, true).unwrap();
+    assert_eq!(observer.finish_bytes(), 0);
+}
+
+#[test]
 fn row_capture_rejects_wide_key_before_copy_and_keeps_canonical_state() {
     let base = RelationalState::default()
         .stage_transaction(

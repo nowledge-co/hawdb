@@ -1652,7 +1652,12 @@ impl RelationalReplayAccessTracker {
             context.checkpoint().map_err(RelationalError::from_work)?;
             (name, key)
         } else {
-            (Some(table.to_string()), primary_key.clone())
+            let owned_table = if self.entries.contains_key(table) {
+                None
+            } else {
+                Some(table.to_string())
+            };
+            (owned_table, primary_key.clone())
         };
         let unit = self
             .allocations
@@ -9623,7 +9628,15 @@ pub(crate) fn index_includes_row(
     index: &RelationalIndexDefinition,
     row: &RelationalRow,
 ) -> Result<bool, RelationalError> {
-    match &index.predicate {
+    index_includes_row_parts(schema, index.predicate.as_ref(), row)
+}
+
+fn index_includes_row_parts(
+    schema: &RelationalTableSchema,
+    predicate: Option<&RelationalPredicate>,
+    row: &RelationalRow,
+) -> Result<bool, RelationalError> {
+    match predicate {
         Some(predicate) => Ok(predicate_truth(schema, row, predicate)? == Some(true)),
         None => Ok(true),
     }
@@ -9983,13 +9996,15 @@ fn refresh_indexes_for_keys_with_allocations(
             .get(table)
             .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?,
     );
-    let definition_context =
-        allocations.map(|context| crate::background::CheckpointDecodeContext {
-            work: context.work.clone(),
-            memory: Default::default(),
-        });
-    let index_definitions =
-        required_index_definitions_with_allocations(&schema, definition_context.as_ref())?;
+    if schema.unique_constraints.is_empty()
+        && schema.indexes.is_empty()
+        && schema.foreign_keys.is_empty()
+    {
+        if !next.segments.contains_key(table) {
+            return Err(RelationalError::Schema(format!("unknown table {table}")));
+        }
+        return Ok(());
+    }
     let previous_segment = previous.segments.get(table);
     let next_segment = next
         .segments
@@ -9997,83 +10012,138 @@ fn refresh_indexes_for_keys_with_allocations(
         .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
     let next_segment = mutable_segment_with_allocations(next_segment, allocations)?;
 
+    if allocations.is_none() {
+        for (ordinal, columns) in schema.unique_constraints.iter().enumerate() {
+            let name = relational_unique_index_name(ordinal);
+            refresh_secondary_index_with_allocations(
+                &schema,
+                table,
+                &name,
+                columns,
+                &[],
+                RelationalIndexRole::UniqueConstraint,
+                None,
+                keys,
+                enforce_unique,
+                previous_segment,
+                next_segment,
+                None,
+            )?;
+        }
+        for index in &schema.indexes {
+            let role = if index.unique {
+                RelationalIndexRole::DeclaredUnique
+            } else {
+                RelationalIndexRole::Secondary
+            };
+            refresh_secondary_index_with_allocations(
+                &schema,
+                table,
+                &index.name,
+                &index.columns,
+                &index.included_columns,
+                role,
+                index.predicate.as_ref(),
+                keys,
+                enforce_unique,
+                previous_segment,
+                next_segment,
+                None,
+            )?;
+        }
+        for (ordinal, foreign_key) in schema.foreign_keys.iter().enumerate() {
+            let name = relational_foreign_key_index_name(ordinal);
+            refresh_secondary_index_with_allocations(
+                &schema,
+                table,
+                &name,
+                &foreign_key.columns,
+                &[],
+                RelationalIndexRole::ForeignKeySupport,
+                None,
+                keys,
+                enforce_unique,
+                previous_segment,
+                next_segment,
+                None,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let definition_context =
+        allocations.map(|context| crate::background::CheckpointDecodeContext {
+            work: context.work.clone(),
+            memory: Default::default(),
+        });
+    let index_definitions =
+        required_index_definitions_with_allocations(&schema, definition_context.as_ref())?;
     for index in index_definitions
         .into_iter()
         .filter(|index| index.role != RelationalIndexRole::Primary)
     {
-        let position_context =
-            allocations.map(|context| crate::background::CheckpointDecodeContext {
-                work: context.work.clone(),
-                memory: Default::default(),
-            });
-        let positions =
-            column_positions_with_allocations(&schema, &index.columns, position_context.as_ref())?;
-        let included_positions = column_positions_with_allocations(
+        refresh_secondary_index_with_allocations(
             &schema,
+            table,
+            &index.name,
+            &index.columns,
             &index.included_columns,
-            position_context.as_ref(),
+            index.role,
+            index.predicate.as_ref(),
+            keys,
+            enforce_unique,
+            previous_segment,
+            next_segment,
+            allocations,
         )?;
-        let previous_rows = previous_segment.map(|segment| &segment.rows);
-        let next_rows = &next_segment.rows;
-        let postings = next_segment.indexes.get_mut(&index.name).ok_or_else(|| {
-            RelationalError::Corruption(format!(
-                "table {table} is missing materialized index {}",
-                index.name
-            ))
-        })?;
-        for primary_key in keys {
-            if secondary_index_entry_unchanged(
-                &schema,
-                &index,
-                &positions,
-                &included_positions,
-                previous_rows,
-                next_rows,
-                primary_key,
-            )? {
-                continue;
-            }
-            if let Some(previous_row) = previous_rows.and_then(|rows| rows.get(primary_key)) {
-                if !index_entry_includes_row(&schema, &index, previous_row, &positions)? {
-                    continue;
-                }
-                let key_context =
-                    allocations.map(|context| crate::background::CheckpointDecodeContext {
-                        work: context.work.clone(),
-                        memory: Default::default(),
-                    });
-                let index_key = index_storage_key_with_allocations(
-                    previous_row,
-                    &positions,
-                    &included_positions,
-                    key_context.as_ref(),
-                )?;
-                match allocations {
-                    Some(context) => postings.remove_posting_with_allocations(
-                        &index_key,
-                        primary_key,
-                        Some(context),
-                    )?,
-                    None => postings.remove_posting(&index_key, primary_key),
-                }
-            }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_secondary_index_with_allocations(
+    schema: &RelationalTableSchema,
+    table: &str,
+    index_name: &str,
+    columns: &[String],
+    included_columns: &[String],
+    role: RelationalIndexRole,
+    predicate: Option<&RelationalPredicate>,
+    keys: &BTreeSet<RelationalKey>,
+    enforce_unique: bool,
+    previous_segment: Option<&Arc<RelationalTableSegment>>,
+    next_segment: &mut RelationalTableSegment,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<(), RelationalError> {
+    let position_context = allocations.map(|context| crate::background::CheckpointDecodeContext {
+        work: context.work.clone(),
+        memory: Default::default(),
+    });
+    let positions = column_positions_with_allocations(schema, columns, position_context.as_ref())?;
+    let included_positions =
+        column_positions_with_allocations(schema, included_columns, position_context.as_ref())?;
+    let previous_rows = previous_segment.map(|segment| &segment.rows);
+    let next_rows = &next_segment.rows;
+    let postings = next_segment.indexes.get_mut(index_name).ok_or_else(|| {
+        RelationalError::Corruption(format!(
+            "table {table} is missing materialized index {index_name}"
+        ))
+    })?;
+    for primary_key in keys {
+        if secondary_index_entry_unchanged(
+            schema,
+            role,
+            predicate,
+            &positions,
+            &included_positions,
+            previous_rows,
+            next_rows,
+            primary_key,
+        )? {
+            continue;
         }
-        for primary_key in keys {
-            if secondary_index_entry_unchanged(
-                &schema,
-                &index,
-                &positions,
-                &included_positions,
-                previous_rows,
-                next_rows,
-                primary_key,
-            )? {
-                continue;
-            }
-            let Some(row) = next_rows.get(primary_key) else {
-                continue;
-            };
-            if !index_entry_includes_row(&schema, &index, row, &positions)? {
+        if let Some(previous_row) = previous_rows.and_then(|rows| rows.get(primary_key)) {
+            if !index_entry_includes_row_parts(schema, role, predicate, previous_row, &positions)? {
                 continue;
             }
             let key_context =
@@ -10081,28 +10151,65 @@ fn refresh_indexes_for_keys_with_allocations(
                     work: context.work.clone(),
                     memory: Default::default(),
                 });
-            let logical_key = row_key_with_allocations(row, &positions, key_context.as_ref())?;
-            if enforce_unique
-                && index.role.is_unique()
-                && postings
-                    .prefix_primary_keys(&logical_key, 2)
-                    .into_iter()
-                    .any(|existing| existing != primary_key)
-            {
-                return Err(RelationalError::Constraint(format!(
-                    "unique index {} on table {table} has a duplicate key",
-                    index.name
-                )));
-            }
             let index_key = index_storage_key_with_allocations(
-                row,
+                previous_row,
                 &positions,
                 &included_positions,
                 key_context.as_ref(),
             )?;
-            let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
-            postings.insert_posting_with_allocations(index_key, primary_key, allocations)?;
+            match allocations {
+                Some(context) => postings.remove_posting_with_allocations(
+                    &index_key,
+                    primary_key,
+                    Some(context),
+                )?,
+                None => postings.remove_posting(&index_key, primary_key),
+            }
         }
+    }
+    for primary_key in keys {
+        if secondary_index_entry_unchanged(
+            schema,
+            role,
+            predicate,
+            &positions,
+            &included_positions,
+            previous_rows,
+            next_rows,
+            primary_key,
+        )? {
+            continue;
+        }
+        let Some(row) = next_rows.get(primary_key) else {
+            continue;
+        };
+        if !index_entry_includes_row_parts(schema, role, predicate, row, &positions)? {
+            continue;
+        }
+        let key_context = allocations.map(|context| crate::background::CheckpointDecodeContext {
+            work: context.work.clone(),
+            memory: Default::default(),
+        });
+        let logical_key = row_key_with_allocations(row, &positions, key_context.as_ref())?;
+        if enforce_unique
+            && role.is_unique()
+            && postings
+                .prefix_primary_keys(&logical_key, 2)
+                .into_iter()
+                .any(|existing| existing != primary_key)
+        {
+            return Err(RelationalError::Constraint(format!(
+                "unique index {index_name} on table {table} has a duplicate key",
+            )));
+        }
+        let index_key = index_storage_key_with_allocations(
+            row,
+            &positions,
+            &included_positions,
+            key_context.as_ref(),
+        )?;
+        let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
+        postings.insert_posting_with_allocations(index_key, primary_key, allocations)?;
     }
     Ok(())
 }
@@ -10111,9 +10218,11 @@ fn refresh_indexes_for_keys_with_allocations(
 /// bit-exact indexed and included column values) is unchanged between
 /// `previous_rows` and `next_rows`, so both remove and insert passes can skip
 /// key allocations and CoW clones (#2163).
+#[allow(clippy::too_many_arguments)]
 fn secondary_index_entry_unchanged(
     schema: &RelationalTableSchema,
-    index: &RelationalIndexDefinition,
+    role: RelationalIndexRole,
+    predicate: Option<&RelationalPredicate>,
     positions: &[usize],
     included_positions: &[usize],
     previous_rows: Option<&RelationalRowPages>,
@@ -10126,8 +10235,10 @@ fn secondary_index_entry_unchanged(
     ) else {
         return Ok(false);
     };
-    let prev_included = index_entry_includes_row(schema, index, previous_row, positions)?;
-    let next_included = index_entry_includes_row(schema, index, next_row, positions)?;
+    let prev_included =
+        index_entry_includes_row_parts(schema, role, predicate, previous_row, positions)?;
+    let next_included =
+        index_entry_includes_row_parts(schema, role, predicate, next_row, positions)?;
     if prev_included != next_included {
         return Ok(false);
     }
@@ -10744,13 +10855,10 @@ fn capture_relational_primary_key_changes(
             if previous.row(table, primary_key) == next.row(table, primary_key) {
                 continue;
             }
-            let key_bytes = match ordered_key::encode_ordered_relational_key(primary_key) {
-                Ok(encoded) => encoded.len(),
-                Err(_) => {
-                    return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
-                        reason: RelationalPrimaryKeyChangeRebuildReason::UnsupportedKeyEncoding,
-                    };
-                }
+            let Ok(key_bytes) = ordered_key::encoded_ordered_relational_key_len(primary_key) else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::UnsupportedKeyEncoding,
+                };
             };
             let Some(next_entry_count) = entry_count.checked_add(1) else {
                 return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
@@ -10809,13 +10917,7 @@ fn estimated_row_change_encoding_bytes_parts(
     row: Option<&RelationalRow>,
 ) -> Option<usize> {
     const FIXED_BYTES: usize = 1 + 3 * 4;
-    let key_bytes = ordered_key::CheckpointKeyEncoding::new(
-        primary_key,
-        &[],
-        &crate::background::CheckpointWorkContext::default(),
-    )
-    .ok()?
-    .encoded_len();
+    let key_bytes = ordered_key::encoded_ordered_relational_key_len(primary_key).ok()?;
     let row_bytes = match row {
         Some(row) => row.estimated_payload_bytes().checked_add(
             row.values()
@@ -10835,13 +10937,7 @@ fn estimated_replay_access_encoding_bytes(
     primary_key: &RelationalKey,
 ) -> Option<usize> {
     const FIXED_BYTES: usize = 2 * 8;
-    let key_bytes = ordered_key::CheckpointKeyEncoding::new(
-        primary_key,
-        &[],
-        &crate::background::CheckpointWorkContext::default(),
-    )
-    .ok()?
-    .encoded_len();
+    let key_bytes = ordered_key::encoded_ordered_relational_key_len(primary_key).ok()?;
     FIXED_BYTES.checked_add(table.len())?.checked_add(key_bytes)
 }
 
@@ -10877,8 +10973,18 @@ fn index_entry_includes_row(
     row: &RelationalRow,
     positions: &[usize],
 ) -> Result<bool, RelationalError> {
-    Ok(index_includes_row(schema, index, row)?
-        && (!index.role.is_unique()
+    index_entry_includes_row_parts(schema, index.role, index.predicate.as_ref(), row, positions)
+}
+
+fn index_entry_includes_row_parts(
+    schema: &RelationalTableSchema,
+    role: RelationalIndexRole,
+    predicate: Option<&RelationalPredicate>,
+    row: &RelationalRow,
+    positions: &[usize],
+) -> Result<bool, RelationalError> {
+    Ok(index_includes_row_parts(schema, predicate, row)?
+        && (!role.is_unique()
             || !positions
                 .iter()
                 .any(|&position| matches!(row.values()[position], RelationalValue::Null))))

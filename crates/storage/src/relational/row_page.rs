@@ -452,8 +452,7 @@ impl ImmutableRelationalRowPage {
         limits: RelationalRowPageLimits,
     ) -> Result<u64, RelationalRowPageError> {
         let key_len = |key: &RelationalKey| {
-            encode_ordered_relational_key(key)
-                .map(|key| key.len())
+            super::ordered_key::encoded_ordered_relational_key_len(key)
                 .map_err(|error| RelationalRowPageError::Admission(error.to_string()))
         };
         let mut total = ROW_PAGE_HEADER_BYTES as u64;
