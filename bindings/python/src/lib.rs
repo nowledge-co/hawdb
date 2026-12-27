@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod arrow_table;
+mod concurrent;
 mod database;
 mod errors;
 mod retained;
@@ -32,6 +33,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+pub use concurrent::{
+    open_concurrent, ConcurrentDatabase, ConcurrentReadTransaction, ConcurrentTransaction,
+};
 pub use database::{open, Database, QueryCounters, QueryResult, ReadTransaction, Transaction};
 pub use errors::register_exceptions;
 
@@ -261,12 +265,15 @@ fn _hawdb(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_class::<Database>()?;
+    module.add_class::<ConcurrentDatabase>()?;
     #[cfg(feature = "boundary-profiling")]
     module.add_function(wrap_pyfunction!(_boundary_profile_snapshot, module)?)?;
     module.add_class::<QueryResult>()?;
     module.add_class::<QueryCounters>()?;
     module.add_class::<Transaction>()?;
     module.add_class::<ReadTransaction>()?;
+    module.add_class::<ConcurrentTransaction>()?;
+    module.add_class::<ConcurrentReadTransaction>()?;
     module.add_class::<retained::RetainedCursor>()?;
     module.add_class::<retained::RetainedOptions>()?;
     module.add_class::<retained::RetainedBatch>()?;
@@ -274,6 +281,7 @@ fn _hawdb(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<retained::node::RetainedNodeCursor>()?;
     module.add_class::<retained::node::RetainedNodeView>()?;
     module.add_function(wrap_pyfunction!(open, module)?)?;
+    module.add_function(wrap_pyfunction!(open_concurrent, module)?)?;
     module.add_function(wrap_pyfunction!(capabilities, module)?)?;
     module.add_function(wrap_pyfunction!(probe_storage, module)?)?;
     module.add_function(wrap_pyfunction!(upgrade_status, module)?)?;
