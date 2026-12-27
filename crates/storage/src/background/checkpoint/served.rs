@@ -122,7 +122,7 @@ const DRAW_PAYLOAD_BYTES: u64 = std::mem::size_of::<PooledPermit>() as u64;
 ///   meet one retryable refusal while slack is held: the governor cannot
 ///   reclaim it synchronously.
 #[doc(hidden)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CheckpointServedCharges {
     leases: Mutex<LeaseList>,
 }
@@ -150,9 +150,27 @@ thread_local! {
 /// (#2163). Because every `release()` allocates a fresh `PoolGen` and marks the
 /// old one `released`, a delayed drop can never collide with or underflow a
 /// later generation (ABA-free without `unsafe`).
+///
+/// Within a single generation, `state_seq` acts as a monotonic 64-bit seqlock
+/// sequence number:
+/// - odd: fast-path draws are disabled or metadata (`epoch`, `reserved`,
+///   `min_ceiling`) is being mutated under `CheckpointServedCharges::leases`.
+/// - even: fast-path draws are enabled against the published metadata snapshot.
+///
+/// Any `disable_fast()` / `reclaim()` / `reclaim_surplus_for()` / `release()`
+/// advances `state_seq` to an odd value with `SeqCst` before reading `drawn`
+/// with `SeqCst`. `try_fast_draw` performs its `drawn` CAS with `SeqCst` and
+/// then re-checks `state_seq == seq` with `SeqCst` (rolling back `drawn` on
+/// mismatch). Because `state_seq` never repeats an earlier even value, an
+/// in-place shrink followed by republishing the same controller `epoch` cannot
+/// ABA-match `try_fast_draw`, preventing both `drawn > reserved` overspend and
+/// `min_ceiling` bypass.
 #[derive(Debug)]
 struct PoolGen {
     id: u64,
+    /// Monotonic 64-bit publication sequence: odd = disabled/mutating,
+    /// even = published and eligible for lock-free draws.
+    state_seq: AtomicU64,
     /// Equals the controller's `pooled_admission` epoch when lock-free draws
     /// are enabled; otherwise [`FAST_DRAW_DISABLED`].
     epoch: AtomicU64,
@@ -161,9 +179,13 @@ struct PoolGen {
     /// Bytes covered by `Pool::chunks` for this generation; modified only
     /// under `CheckpointServedCharges::leases` lock.
     reserved: AtomicU64,
-    /// Authoritative count of bytes held by live `PooledPermit` draws of this
-    /// generation.
+    /// Authoritative count of bytes held by live and in-flight speculative
+    /// `PooledPermit` draws of this generation.
     drawn: AtomicU64,
+    /// Bytes held by committed live `PooledPermit`s (excluding speculative
+    /// `try_fast_draw` attempts that fail `state_seq` validation and roll back).
+    #[cfg(test)]
+    committed_drawn: AtomicU64,
     /// Lowest memory ceiling admitted by any live chunk (`u64::MAX` if empty).
     min_ceiling: AtomicU64,
     /// Back-reference used only on the rare surplus-chunk reclaim path in
@@ -175,31 +197,56 @@ impl PoolGen {
     fn new(id: u64, charges: Weak<CheckpointServedCharges>) -> Self {
         Self {
             id,
+            state_seq: AtomicU64::new(1),
             epoch: AtomicU64::new(FAST_DRAW_DISABLED),
             released: AtomicBool::new(false),
             reserved: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
+            #[cfg(test)]
+            committed_drawn: AtomicU64::new(0),
             min_ceiling: AtomicU64::new(u64::MAX),
             charges,
         }
     }
 
     fn disable_fast(&self) {
-        self.epoch.store(FAST_DRAW_DISABLED, Ordering::SeqCst);
+        let seq = self.state_seq.load(Ordering::Relaxed);
+        if seq & 1 == 0 {
+            self.state_seq
+                .store(seq.saturating_add(1), Ordering::SeqCst);
+        }
+        self.epoch.store(FAST_DRAW_DISABLED, Ordering::Release);
     }
 
     fn publish_fast(&self, epoch: u64, reserved: u64, ceiling: Option<u64>) {
+        let mut seq = self.state_seq.load(Ordering::Relaxed);
+        if seq & 1 == 0 {
+            seq = seq.saturating_add(1);
+            self.state_seq.store(seq, Ordering::SeqCst);
+        }
+        if seq == u64::MAX {
+            // Stay permanently disabled on theoretical u64 overflow.
+            self.epoch.store(FAST_DRAW_DISABLED, Ordering::Release);
+            return;
+        }
+        self.epoch.store(epoch, Ordering::Release);
         self.reserved.store(reserved, Ordering::Release);
         self.min_ceiling
             .store(ceiling.unwrap_or(u64::MAX), Ordering::Release);
-        self.epoch.store(epoch, Ordering::SeqCst);
+        // Publish the next even sequence with SeqCst to pair with the reader's
+        // final SeqCst check.
+        self.state_seq.store(seq + 1, Ordering::SeqCst);
     }
 
     /// Attempts a lock-free draw against this generation's active chunks.
-    /// Returns `true` only if `drawn` was incremented while `epoch` remained
-    /// enabled and matching `admission` under `SeqCst` ordering.
+    /// Returns `true` only if `drawn` was incremented while `state_seq`
+    /// remained at the exact even sequence observed before reading metadata.
     fn try_fast_draw(&self, admission: u64, charged: u64, ceiling: u64) -> bool {
         if self.released.load(Ordering::Acquire) {
+            return false;
+        }
+        let seq = self.state_seq.load(Ordering::Acquire);
+        if seq & 1 != 0 {
             return false;
         }
         if self.epoch.load(Ordering::Acquire) != admission {
@@ -209,6 +256,9 @@ impl PoolGen {
             return false;
         }
         let reserved = self.reserved.load(Ordering::Acquire);
+        if self.state_seq.load(Ordering::Acquire) != seq {
+            return false;
+        }
         let mut cur = self.drawn.load(Ordering::Relaxed);
         loop {
             let Some(next) = cur.checked_add(charged) else {
@@ -225,9 +275,13 @@ impl PoolGen {
                 Err(actual) => cur = actual,
             }
         }
-        // Re-check epoch with SeqCst: any concurrent release/reclaim stores
-        // FAST_DRAW_DISABLED with SeqCst before reading `drawn` and shrinking.
-        if self.epoch.load(Ordering::SeqCst) == admission {
+        // Re-check monotonic state_seq with SeqCst: any concurrent disable,
+        // reclaim, or release stores an odd state_seq with SeqCst before
+        // reading `drawn`, and any later republish advances to a strictly
+        // larger even sequence (no ABA).
+        if self.state_seq.load(Ordering::SeqCst) == seq {
+            #[cfg(test)]
+            self.committed_drawn.fetch_add(charged, Ordering::Release);
             true
         } else {
             self.drawn.fetch_sub(charged, Ordering::AcqRel);
@@ -286,7 +340,13 @@ impl Pool {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(self.generation.clone()),
+                Ok(_) => {
+                    #[cfg(test)]
+                    self.generation
+                        .committed_drawn
+                        .fetch_add(charged, Ordering::Release);
+                    return Some(self.generation.clone());
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -365,6 +425,14 @@ impl Pool {
 
     fn sync_fast_state(&self) {
         if !self.chunks.is_empty() && self.backoff_until.is_none() {
+            let ceiling = self.ceiling.unwrap_or(u64::MAX);
+            if self.generation.state_seq.load(Ordering::Relaxed) & 1 == 0
+                && self.generation.epoch.load(Ordering::Relaxed) == self.epoch
+                && self.generation.reserved.load(Ordering::Relaxed) == self.reserved
+                && self.generation.min_ceiling.load(Ordering::Relaxed) == ceiling
+            {
+                return;
+            }
             self.generation
                 .publish_fast(self.epoch, self.reserved, self.ceiling);
         } else {
@@ -375,16 +443,22 @@ impl Pool {
 
 impl Drop for CheckpointServedCharges {
     fn drop(&mut self) {
-        if let Ok(list) = self.leases.get_mut() {
-            list.pool.generation.disable_fast();
-            list.pool.generation.released.store(true, Ordering::Release);
-        }
+        // Handle a poisoned mutex so `released` is always set before this
+        // allocation is freed and its address can be reused (TLS cache safety).
+        let list = self
+            .leases
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.pool.generation.disable_fast();
+        list.pool.generation.released.store(true, Ordering::Release);
     }
 }
 
 impl CheckpointServedCharges {
     pub fn new() -> Arc<Self> {
-        let charges = Arc::new(Self::default());
+        let charges = Arc::new(Self {
+            leases: Mutex::new(LeaseList::default()),
+        });
         let weak = Arc::downgrade(&charges);
         {
             let mut list = charges.lock();
@@ -458,6 +532,17 @@ impl CheckpointServedCharges {
         (
             list.pool.reserved,
             list.pool.generation.drawn.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The governor bytes the pool holds and the bytes held by committed live
+    /// `PooledPermit`s (excluding speculative `try_fast_draw` rollbacks).
+    #[cfg(test)]
+    fn pool_live_bytes(&self) -> (u64, u64) {
+        let list = self.lock();
+        (
+            list.pool.reserved,
+            list.pool.generation.committed_drawn.load(Ordering::Acquire),
         )
     }
 
@@ -675,6 +760,10 @@ impl Drop for PooledPermit {
         if self.charged == 0 || self.pool_gen.released.load(Ordering::Acquire) {
             return;
         }
+        #[cfg(test)]
+        self.pool_gen
+            .committed_drawn
+            .fetch_sub(self.charged, Ordering::Release);
         let prev = self
             .pool_gen
             .drawn
@@ -1161,7 +1250,6 @@ mod tests {
     #[ignore = "local release microbenchmark for #2163"]
     fn bench_served_reserve_and_drop() {
         use std::hint::black_box;
-        use std::time::Instant;
 
         const ITERS: usize = 200_000;
         const ROUNDS: usize = 5;
@@ -1264,6 +1352,84 @@ mod tests {
     }
 
     #[test]
+    fn state_seq_advances_monotonically_across_same_epoch_republish() {
+        let (controller, charges, task) = catch_up_task(64 << 20);
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let p = task.reserve_working_memory(128).unwrap().unwrap();
+        let (seq_initial, epoch_initial) = {
+            let list = charges.lock();
+            (
+                list.pool.generation.state_seq.load(Ordering::SeqCst),
+                list.pool.generation.epoch.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(seq_initial & 1, 0, "published state_seq must be even");
+        assert_eq!(epoch_initial, controller.pooled_admission().unwrap());
+
+        // Reclaim transitions state_seq to an odd value.
+        charges.reclaim_slack();
+        let seq_disabled = {
+            let list = charges.lock();
+            list.pool.generation.state_seq.load(Ordering::SeqCst)
+        };
+        assert_eq!(seq_disabled & 1, 1, "reclaimed state_seq must be odd");
+        assert!(seq_disabled > seq_initial);
+
+        // Republishing under the exact same controller epoch must advance
+        // state_seq to a strictly larger even value (preventing ABA).
+        {
+            let list = charges.lock();
+            list.pool.sync_fast_state();
+            let seq_republished = list.pool.generation.state_seq.load(Ordering::SeqCst);
+            let epoch_republished = list.pool.generation.epoch.load(Ordering::SeqCst);
+            assert_eq!(epoch_republished, epoch_initial);
+            assert_eq!(seq_republished & 1, 0, "republished state_seq must be even");
+            assert!(
+                seq_republished > seq_disabled,
+                "state_seq must advance monotonically across same-epoch republish"
+            );
+        }
+
+        // Calling sync_fast_state with unchanged metadata must not bump seq.
+        {
+            let list = charges.lock();
+            let before = list.pool.generation.state_seq.load(Ordering::SeqCst);
+            list.pool.sync_fast_state();
+            let after = list.pool.generation.state_seq.load(Ordering::SeqCst);
+            assert_eq!(before, after);
+        }
+
+        drop(p);
+        charges.release();
+        assert_eq!(controller.live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn drop_marks_generation_released_even_when_mutex_is_poisoned() {
+        let charges = CheckpointServedCharges::new();
+        let pool_gen = charges.lock().pool.generation.clone();
+        // Poison the mutex deliberately.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = charges.leases.lock().unwrap();
+            panic!("poison leases mutex");
+        }));
+        assert!(poisoned.is_err());
+        assert!(charges.leases.is_poisoned());
+        assert!(!pool_gen.released.load(Ordering::Acquire));
+
+        drop(charges);
+        assert!(
+            pool_gen.released.load(Ordering::Acquire),
+            "Drop must mark generation released even when leases mutex is poisoned"
+        );
+        assert_eq!(
+            pool_gen.state_seq.load(Ordering::SeqCst) & 1,
+            1,
+            "Drop must leave state_seq odd/disabled even when poisoned"
+        );
+    }
+
+    #[test]
     fn concurrent_reserve_drop_reclaim_and_release_never_leak_or_underflow() {
         let (controller, charges, task) = catch_up_task(64 << 20);
         let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
@@ -1271,9 +1437,14 @@ mod tests {
             for worker in 0..4 {
                 let task = task.clone();
                 let charges = charges.clone();
+                let controller = controller.clone();
                 s.spawn(move || {
                     let _catch_up =
                         super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+                    let served = ServedController {
+                        inner: controller.clone(),
+                        charges: charges.clone(),
+                    };
                     let mut held = Vec::new();
                     for step in 0..2_000 {
                         let size = if step % 97 == 0 {
@@ -1283,9 +1454,19 @@ mod tests {
                         } else {
                             128
                         };
-                        if let Ok(Some(permit)) = task.reserve_working_memory(size) {
+                        if worker == 3 && step % 19 == 0 {
+                            // Mix low-ceiling draws that must not consume high-ceiling slack.
+                            if let Ok(permit) = served.reserve(128, POOL_CHUNK_BYTES / 2) {
+                                held.push(permit);
+                            }
+                        } else if let Ok(Some(permit)) = task.reserve_working_memory(size) {
                             held.push(permit);
                         }
+                        let (reserved, committed_drawn) = charges.pool_live_bytes();
+                        assert!(
+                            committed_drawn <= reserved,
+                            "drawn {committed_drawn} exceeded reserved {reserved}"
+                        );
                         if held.len() > 64 {
                             held.drain(..32);
                         }
