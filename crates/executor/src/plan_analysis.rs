@@ -333,6 +333,38 @@ pub(crate) fn active_is_ordered_aggregate(plan: &PhysicalPlan) -> bool {
     with_active_annotations(|a| a.is_some_and(|a| a.is_ordered_aggregate(plan)))
 }
 
+fn missing_properties<'a>(
+    existing: &std::collections::BTreeMap<String, hawdb_core::Value>,
+    requested: &'a BTreeSet<String>,
+) -> std::borrow::Cow<'a, BTreeSet<String>> {
+    if requested
+        .iter()
+        .all(|prop| !existing.contains_key(prop.as_str()))
+    {
+        return std::borrow::Cow::Borrowed(requested);
+    }
+    std::borrow::Cow::Owned(
+        requested
+            .iter()
+            .filter(|prop| !existing.contains_key(prop.as_str()))
+            .cloned()
+            .collect(),
+    )
+}
+
+fn merge_hydrated_properties(
+    target: &mut std::collections::BTreeMap<String, hawdb_core::Value>,
+    projected: std::collections::BTreeMap<String, hawdb_core::Value>,
+) {
+    if target.is_empty() {
+        *target = projected;
+        return;
+    }
+    for (k, v) in projected {
+        target.insert(k, v);
+    }
+}
+
 /// Hydrates deferred properties (or full records) onto surviving rows emitted
 /// by `TopNExec` or finite `LimitExec`, and materializes any deferred
 /// projection items that were hoisted across the `TopNExec` / `LimitExec`.
@@ -374,11 +406,7 @@ pub(crate) fn hydrate_deferred_batch(
                     }
                 }
                 Some(missing_props) => {
-                    let needed: BTreeSet<String> = missing_props
-                        .iter()
-                        .filter(|prop| !existing.properties.contains_key(prop.as_str()))
-                        .cloned()
-                        .collect();
+                    let needed = missing_properties(&existing.properties, missing_props);
                     if needed.is_empty() {
                         continue;
                     }
@@ -395,9 +423,7 @@ pub(crate) fn hydrate_deferred_batch(
                         )));
                     };
                     if let Some(target) = binding.nodes.get_mut(variable) {
-                        for (k, v) in projected.properties {
-                            target.properties.insert(k, v);
-                        }
+                        merge_hydrated_properties(&mut target.properties, projected.properties);
                     }
                 }
             }
@@ -429,11 +455,7 @@ pub(crate) fn hydrate_deferred_batch(
                     }
                 }
                 Some(missing_props) => {
-                    let needed: BTreeSet<String> = missing_props
-                        .iter()
-                        .filter(|prop| !existing.properties.contains_key(prop.as_str()))
-                        .cloned()
-                        .collect();
+                    let needed = missing_properties(&existing.properties, missing_props);
                     if needed.is_empty() {
                         continue;
                     }
@@ -449,9 +471,10 @@ pub(crate) fn hydrate_deferred_batch(
                         AdmittedRelationshipRead::Relationship(admitted) => {
                             let (projected, _alloc) = admitted.into_parts();
                             if let Some(target) = binding.relationships.get_mut(variable) {
-                                for (k, v) in projected.properties {
-                                    target.properties.insert(k, v);
-                                }
+                                merge_hydrated_properties(
+                                    &mut target.properties,
+                                    projected.properties,
+                                );
                             }
                         }
                         AdmittedRelationshipRead::Missing | AdmittedRelationshipRead::Stopped => {
@@ -2164,5 +2187,48 @@ mod slot_group_key_demand_tests {
             annotations.node_property_projections.get(&plan_ptr(inner)),
             None
         );
+    }
+
+    #[test]
+    fn deferred_hydration_borrows_all_missing_and_moves_empty_target_map() {
+        use std::borrow::Cow;
+        let requested = BTreeSet::from(["name".to_string(), "city".to_string()]);
+        let empty = std::collections::BTreeMap::new();
+        let all_missing = missing_properties(&empty, &requested);
+        assert!(matches!(all_missing, Cow::Borrowed(_)));
+        assert_eq!(all_missing.as_ref(), &requested);
+
+        let partial = std::collections::BTreeMap::from([(
+            "name".to_string(),
+            hawdb_core::Value::String("alice".into()),
+        )]);
+        let subset = missing_properties(&partial, &requested);
+        assert!(matches!(subset, Cow::Owned(_)));
+        assert_eq!(subset.as_ref(), &BTreeSet::from(["city".to_string()]));
+
+        let full = std::collections::BTreeMap::from([
+            (
+                "name".to_string(),
+                hawdb_core::Value::String("alice".into()),
+            ),
+            ("city".to_string(), hawdb_core::Value::String("sf".into())),
+        ]);
+        assert!(missing_properties(&full, &requested).is_empty());
+
+        let mut dst = std::collections::BTreeMap::new();
+        let src = std::collections::BTreeMap::from([("a".to_string(), hawdb_core::Value::Int(1))]);
+        let src_first_ptr = src.get("a").unwrap() as *const hawdb_core::Value;
+        merge_hydrated_properties(&mut dst, src);
+        assert_eq!(
+            dst.get("a").unwrap() as *const hawdb_core::Value,
+            src_first_ptr
+        );
+
+        merge_hydrated_properties(
+            &mut dst,
+            std::collections::BTreeMap::from([("b".to_string(), hawdb_core::Value::Int(2))]),
+        );
+        assert_eq!(dst.get("a"), Some(&hawdb_core::Value::Int(1)));
+        assert_eq!(dst.get("b"), Some(&hawdb_core::Value::Int(2)));
     }
 }
