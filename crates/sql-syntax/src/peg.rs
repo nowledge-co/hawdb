@@ -123,6 +123,7 @@ impl Grammar {
         root: &'static str,
         limits: Limits,
     ) -> Result<ParseTree, SyntaxError> {
+        let token_count = tokens.len();
         let mut memo = MemoTable::new(self.rules.len());
         let mut parser = Matcher {
             grammar: self,
@@ -130,9 +131,9 @@ impl Grammar {
             tokens,
             limits,
             memo: &mut memo,
-            nodes: Vec::new(),
-            edges: Vec::new(),
-            captures: Vec::new(),
+            nodes: Vec::with_capacity(token_count.saturating_mul(3).clamp(16, 1024)),
+            edges: Vec::with_capacity(token_count.saturating_mul(3).clamp(16, 1024)),
+            captures: Vec::with_capacity(token_count.clamp(16, 256)),
             steps: 0,
             depth: 0,
             nesting_depth: [0; 2],
@@ -445,7 +446,7 @@ impl<'a> Matcher<'a, '_> {
 
     fn rule(&mut self, root: usize, start: usize) -> Result<(usize, NodeId), Failure> {
         use program::*;
-        let mut work: Vec<ProgramFrame<'a>> = Vec::new();
+        let mut work: Vec<ProgramFrame<'a>> = Vec::with_capacity(self.tokens.len().clamp(16, 256));
         let mut pc = 0;
         let mut position = start;
         let mut matched = false;
@@ -797,7 +798,8 @@ pub fn validate_sql_expression_depth(
     tokens: &[Token],
 ) -> Result<(), SyntaxError> {
     let mut heights = vec![None; tree.nodes.len()];
-    let mut pending = vec![(tree.root, false)];
+    let mut pending = Vec::with_capacity(tree.nodes.len().clamp(8, 128));
+    pending.push((tree.root, false));
     while let Some((id, visited)) = pending.pop() {
         if heights[id].is_some() {
             continue;
