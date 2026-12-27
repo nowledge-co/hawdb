@@ -1030,6 +1030,7 @@ fn stage_relational_sql_transaction(
     state: &mut DatabaseTransactionState,
     transaction: hawdb_storage::relational::RelationalTransaction,
     capture_mutation_rows: bool,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<StagedRelationalSqlTransaction> {
     let mut index_capture = None;
     let mut row_capture = None;
@@ -1076,11 +1077,12 @@ fn stage_relational_sql_transaction(
     } else {
         state
             .relational_state
-            .stage_transaction_with_outcomes_and_row_capture(
+            .stage_transaction_with_outcomes_row_capture_and_context(
                 transaction,
                 runtime.config.relational_work_policy.mutation_limits(),
                 hawdb_storage::relational::RelationalOverflowConfig::default(),
                 capture_mutation_rows,
+                task_context,
             )
             .map_err(map_transaction_relational_error)?
     };
@@ -1395,7 +1397,13 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 .store(),
         )?;
         let transaction = plan.transaction;
-        let staged = stage_relational_sql_transaction(runtime, state, transaction.clone(), true)?;
+        let staged = stage_relational_sql_transaction(
+            runtime,
+            state,
+            transaction.clone(),
+            true,
+            options.task_context,
+        )?;
         if staged.mutation_outcomes.len() != plan.ctes.len() {
             return Err(HawDBError::StorageIntegrity(format!(
                 "data-modifying CTE statement planned {} mutations but staging produced {} outcomes",
@@ -1536,6 +1544,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
         state,
         transaction.clone(),
         compiled.returning.is_some(),
+        options.task_context,
     )?;
     if staged.mutation_outcomes.len() > 1 {
         return Err(HawDBError::StorageIntegrity(

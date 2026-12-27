@@ -1860,6 +1860,11 @@ impl RelationalRow {
         }
     }
 
+    fn with_memory(mut self, memory: crate::background::CheckpointAllocationOwner) -> Self {
+        self._memory = memory;
+        self
+    }
+
     pub fn values(&self) -> &[RelationalValue] {
         &self.values
     }
@@ -3564,6 +3569,7 @@ impl RelationalState {
                 capture_mutation_rows,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context: None,
             },
         )?;
         Ok(RelationalTransactionStageResult {
@@ -3599,6 +3605,27 @@ impl RelationalState {
         overflow_config: RelationalOverflowConfig,
         capture_mutation_rows: bool,
     ) -> Result<(Self, Vec<RelationalMutationOutcome>), RelationalError> {
+        self.stage_transaction_with_outcomes_row_capture_and_context(
+            transaction,
+            limits,
+            overflow_config,
+            capture_mutation_rows,
+            None,
+        )
+    }
+
+    /// Stages a relational transaction with foreground runtime-task context
+    /// wired into synchronous materialized-view maintenance live-memory
+    /// reservations and cancellation checks.
+    #[doc(hidden)]
+    pub fn stage_transaction_with_outcomes_row_capture_and_context(
+        &self,
+        transaction: RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        capture_mutation_rows: bool,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<(Self, Vec<RelationalMutationOutcome>), RelationalError> {
         self.require_materialized_rows("relational transaction")?;
         admit_transaction(&transaction, limits)?;
         let result = apply_transaction_inner(
@@ -3611,6 +3638,7 @@ impl RelationalState {
                 capture_mutation_rows,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context,
                 ..TransactionApplyOptions::materialized()
             },
         )?;
@@ -3929,6 +3957,7 @@ impl RelationalState {
                 capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context: None,
             },
         )?;
         Ok((
@@ -4094,6 +4123,7 @@ impl RelationalState {
                 capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context: None,
             },
         )?;
         Ok((
@@ -4152,6 +4182,7 @@ impl RelationalState {
                 capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context: None,
             },
         )?;
         Ok((
@@ -4243,6 +4274,7 @@ impl RelationalState {
                 capture_mutation_rows,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context: None,
             },
         )?;
         Ok((
@@ -4335,6 +4367,7 @@ impl RelationalState {
                 capture_mutation_rows: false,
                 checkpoint_allocations: allocations,
                 checkpoint_access: Some(expected_replay_access),
+                task_context: None,
             },
         )?;
         let replay_access =
@@ -4428,6 +4461,7 @@ impl RelationalState {
                 capture_mutation_rows: false,
                 checkpoint_allocations: allocations,
                 checkpoint_access: Some(expected_replay_access),
+                task_context: None,
             },
         )?;
         if replay_access.as_ref() != Some(expected_replay_access) {
@@ -4687,6 +4721,7 @@ impl RelationalState {
                 capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context: None,
             },
         )?;
         Ok(search_index_hydration_targets)
@@ -5262,6 +5297,7 @@ impl RelationalState {
                 capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
+                task_context: None,
             },
         )?;
         Ok((
@@ -6871,6 +6907,15 @@ impl RelationalError {
         }
     }
 
+    /// Preserves a runtime-task stop while converting live-memory refusals
+    /// into relational admission diagnostics.
+    pub(crate) fn from_memory(error: hawdb_core::RuntimeMemoryError) -> Self {
+        match error {
+            hawdb_core::RuntimeMemoryError::Stopped(reason) => Self::Stopped(reason),
+            error => Self::Admission(error.to_string()),
+        }
+    }
+
     /// The typed kind of a constraint or schema refusal.
     pub const fn kind(&self) -> Option<hawdb_core::RelationalErrorKind> {
         match self {
@@ -6961,6 +7006,7 @@ struct TransactionApplyOptions<'a> {
     capture_mutation_rows: bool,
     checkpoint_allocations: Option<&'a crate::background::CheckpointDecodeContext>,
     checkpoint_access: Option<&'a RelationalReplayAccessSet>,
+    task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
 }
 
 impl TransactionApplyOptions<'_> {
@@ -6976,6 +7022,7 @@ impl TransactionApplyOptions<'_> {
             capture_mutation_rows: false,
             checkpoint_allocations: None,
             checkpoint_access: None,
+            task_context: None,
         }
     }
 }
@@ -7009,6 +7056,7 @@ fn apply_transaction_with_index_changes(
             capture_mutation_rows: false,
             checkpoint_allocations: None,
             checkpoint_access: None,
+            task_context: None,
         },
     )?;
     Ok((
@@ -7409,6 +7457,7 @@ fn apply_transaction_inner(
         capture_mutation_rows,
         checkpoint_allocations,
         checkpoint_access,
+        task_context,
     } = options;
     debug_assert!(!capture_mutation_rows || capture_mutation_outcomes);
     let primary_key_lookup = transaction_uses_primary_key_predicate_lookup(
@@ -8214,6 +8263,7 @@ fn apply_transaction_inner(
                         overflow_config,
                         allocations: checkpoint_allocations,
                         replay_access_tracker: replay_access_tracker.as_mut(),
+                        task_context,
                     },
                 )?;
             }
@@ -8228,6 +8278,7 @@ fn apply_transaction_inner(
                     overflow_config,
                     allocations: checkpoint_allocations,
                     replay_access_tracker: replay_access_tracker.as_mut(),
+                    task_context,
                 },
             )?;
             for (table, max_rows, max_work_units) in backfill_chunks {
@@ -8246,6 +8297,7 @@ fn apply_transaction_inner(
                         overflow_config,
                         allocations: checkpoint_allocations,
                         replay_access_tracker: replay_access_tracker.as_mut(),
+                        task_context,
                     },
                 )?;
                 if completed {

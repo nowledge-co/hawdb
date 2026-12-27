@@ -485,12 +485,142 @@ pub(super) struct MaintenanceOptions<'a> {
     pub overflow_config: RelationalOverflowConfig,
     pub allocations: Option<&'a crate::background::CheckpointDecodeContext>,
     pub replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
+    pub task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
+}
+
+/// RAII live-memory reservation backed by `hawdb_core::RuntimeMemoryPermit`
+/// (wired to `hawdb_qos::RuntimeGovernor` for foreground maintenance).
+struct LiveReservation {
+    permit: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+}
+
+impl LiveReservation {
+    const fn empty() -> Self {
+        Self { permit: None }
+    }
+
+    fn into_allocation_owner(self) -> crate::background::CheckpointAllocationOwner {
+        match self.permit {
+            Some(permit) => crate::background::CheckpointAllocationOwner::from_permit(permit),
+            None => Default::default(),
+        }
+    }
+}
+
+/// Holds live-memory reservations for a growing collection (`keys`,
+/// `view_keys`), coalescing compatible permits to keep metadata O(1).
+#[derive(Default)]
+struct LiveReservationGroup {
+    permits: Vec<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+}
+
+impl LiveReservationGroup {
+    fn push(&mut self, reservation: LiveReservation) {
+        let Some(incoming) = reservation.permit else {
+            return;
+        };
+        if let Some(last) = self.permits.last_mut() {
+            if let Err(returned) = last.merge(incoming) {
+                self.permits.push(returned);
+            }
+        } else {
+            self.permits.push(incoming);
+        }
+    }
+}
+
+/// A hydrated row paired with its live-memory reservation. Dropping `LiveRow`
+/// immediately releases its live bytes while cumulative logical work remains.
+pub(super) struct LiveRow {
+    row: RelationalRow,
+    _reservation: LiveReservation,
+}
+
+impl std::ops::Deref for LiveRow {
+    type Target = RelationalRow;
+
+    fn deref(&self) -> &Self::Target {
+        &self.row
+    }
+}
+
+fn resident_value_live_bytes(value: &RelationalValue) -> usize {
+    std::mem::size_of::<RelationalValue>().saturating_add(value.estimated_payload_bytes())
+}
+
+fn hydrated_value_live_bytes(value: &RelationalValue) -> (usize, usize) {
+    match value {
+        RelationalValue::Overflow(reference) => {
+            let uncompressed = usize::try_from(reference.uncompressed_bytes).unwrap_or(usize::MAX);
+            let compressed = usize::try_from(reference.compressed_bytes).unwrap_or(usize::MAX);
+            (
+                std::mem::size_of::<RelationalValue>().saturating_add(uncompressed),
+                compressed,
+            )
+        }
+        other => (resident_value_live_bytes(other), 0),
+    }
+}
+
+fn key_live_bytes(key: &RelationalKey) -> usize {
+    std::mem::size_of::<RelationalKey>().saturating_add(
+        key.0
+            .iter()
+            .map(resident_value_live_bytes)
+            .fold(0usize, usize::saturating_add),
+    )
+}
+
+fn output_row_live_bytes(payload_bytes: usize, column_count: usize) -> usize {
+    std::mem::size_of::<RelationalRow>()
+        .saturating_add(std::mem::size_of::<Vec<RelationalValue>>())
+        .saturating_add(crate::background::CheckpointAllocationOwner::METADATA_BYTES)
+        .saturating_add(column_count.saturating_mul(std::mem::size_of::<RelationalValue>()))
+        .saturating_add(payload_bytes)
+}
+
+fn row_live_bytes(row: &RelationalRow) -> usize {
+    output_row_live_bytes(row.estimated_payload_bytes(), row.values().len())
+}
+
+fn encoded_key_retained_bytes(key: &RelationalKey) -> usize {
+    let encoded_bytes = 16usize.saturating_add(
+        key.0
+            .iter()
+            .map(|value| 16usize.saturating_add(value.estimated_payload_bytes()))
+            .fold(0usize, usize::saturating_add),
+    );
+    std::mem::size_of::<RelationalKey>()
+        .saturating_add(std::mem::size_of::<RelationalValue>())
+        .saturating_add(encoded_bytes)
+}
+
+fn bind_foreground_live_context(
+    task: Option<&hawdb_core::RuntimeTaskContext>,
+) -> Option<std::borrow::Cow<'_, hawdb_core::RuntimeTaskContext>> {
+    let task = task?;
+    if task.memory_controller().is_some() {
+        return Some(std::borrow::Cow::Borrowed(task));
+    }
+    let ceiling_bytes = task
+        .memory_reservation()
+        .map(hawdb_core::RuntimeMemoryReservation::memory_bytes)?;
+    // Reuse the caller permit's governor reservation without a second admission
+    // or double-charging `admitted_memory_bytes`.
+    let controller = task.target_reserved_memory_controller(ceiling_bytes)?;
+    Some(std::borrow::Cow::Owned(
+        task.clone().with_memory_controller(controller),
+    ))
 }
 
 struct MaintenanceBudget<'a> {
     allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
+    view_keys_live: LiveReservationGroup,
     limits: RelationalMutationLimits,
+    /// Cumulative logical row work units (monotonically non-decreasing).
     rows: usize,
+    /// Cumulative logical payload work bytes (monotonically non-decreasing).
     bytes: usize,
     hydration: RelationalHydrationBudget,
     replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
@@ -501,9 +631,12 @@ impl<'a> MaintenanceBudget<'a> {
         limits: RelationalMutationLimits,
         allocations: Option<&'a crate::background::CheckpointDecodeContext>,
         replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
+        task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
     ) -> Self {
         Self {
             allocations,
+            task_context,
+            view_keys_live: LiveReservationGroup::default(),
             limits,
             rows: 0,
             bytes: 0,
@@ -516,6 +649,40 @@ impl<'a> MaintenanceBudget<'a> {
             },
             replay_access_tracker,
         }
+    }
+
+    /// True when foreground live-memory reservations are routed through
+    /// `RuntimeTaskContext` (never combined with recovery `CheckpointDecodeContext`).
+    fn live_memory_active(&self) -> bool {
+        self.allocations.is_none() && self.task_context.is_some()
+    }
+
+    fn runtime_task_context(&self) -> Option<&'a hawdb_core::RuntimeTaskContext> {
+        self.task_context
+            .or_else(|| self.allocations.map(|context| context.work.task_context()))
+    }
+
+    /// Reserves simultaneously live bytes before allocation. Returns an empty
+    /// guard when no foreground `RuntimeTaskContext` is bound (or during
+    /// recovery, which owns its separate `CheckpointDecodeContext`).
+    fn reserve_live(&self, bytes: usize) -> Result<LiveReservation, RelationalError> {
+        if !self.live_memory_active() {
+            return Ok(LiveReservation::empty());
+        }
+        let task = self.task_context.expect("checked live_memory_active");
+        if bytes == 0 {
+            task.checkpoint().map_err(RelationalError::Stopped)?;
+            return Ok(LiveReservation::empty());
+        }
+        let requested = u64::try_from(bytes).map_err(|_| {
+            RelationalError::Admission(
+                "materialized view live memory reservation overflows u64".into(),
+            )
+        })?;
+        let permit = task
+            .reserve_working_memory(requested)
+            .map_err(RelationalError::from_memory)?;
+        Ok(LiveReservation { permit })
     }
 
     pub(super) fn record_replay_access(
@@ -556,6 +723,8 @@ impl<'a> MaintenanceBudget<'a> {
                 )
                 .map_err(RelationalError::from_admission)?;
             context.checkpoint().map_err(RelationalError::from_work)?;
+        } else if let Some(task) = self.task_context {
+            task.checkpoint().map_err(RelationalError::Stopped)?;
         }
         Ok(())
     }
@@ -565,19 +734,45 @@ impl<'a> MaintenanceBudget<'a> {
         state: &RelationalState,
         table: &str,
         key: &RelationalKey,
-    ) -> Result<Option<RelationalRow>, RelationalError> {
+    ) -> Result<Option<LiveRow>, RelationalError> {
         self.ensure_rows(1)?;
         self.record_replay_access(table, key)?;
-        let row = state.hydrate_row_with_context(
-            table,
-            key,
-            &mut self.hydration,
-            self.allocations.map(|context| context.work.task_context()),
-        )?;
-        if let Some(row) = &row {
-            self.charge(1, row.estimated_payload_bytes())?;
-        }
-        Ok(row)
+        let Some(resident) = state.row(table, key) else {
+            return Ok(None);
+        };
+        let (retained_bytes, decode_scratch_bytes) = resident.values().iter().fold(
+            (
+                std::mem::size_of::<RelationalRow>()
+                    .saturating_add(std::mem::size_of::<Vec<RelationalValue>>()),
+                0usize,
+            ),
+            |(retained, scratch), value| {
+                let (val_retained, val_scratch) = hydrated_value_live_bytes(value);
+                (
+                    retained.saturating_add(val_retained),
+                    scratch.saturating_add(val_scratch),
+                )
+            },
+        );
+        // Reserve the hydrated row and any overflow decode scratch BEFORE
+        // allocating; scratch drops immediately after hydration returns while
+        // the returned `LiveRow` retains only the hydrated row's bytes.
+        let reservation = self.reserve_live(retained_bytes)?;
+        let _decode_scratch = if decode_scratch_bytes > 0 {
+            self.reserve_live(decode_scratch_bytes)?
+        } else {
+            LiveReservation::empty()
+        };
+        let task_context = self.runtime_task_context();
+        let row = state.hydrate_row_with_context(table, key, &mut self.hydration, task_context)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        self.charge(1, row.estimated_payload_bytes())?;
+        Ok(Some(LiveRow {
+            row,
+            _reservation: reservation,
+        }))
     }
 
     fn copy_value(&mut self, value: &RelationalValue) -> Result<RelationalValue, RelationalError> {
@@ -604,6 +799,7 @@ pub(super) fn init_deferred_search_index(
         overflow_config,
         allocations,
         replay_access_tracker,
+        task_context,
     } = options;
     let schema = Arc::clone(
         next.schemas
@@ -621,7 +817,14 @@ pub(super) fn init_deferred_search_index(
         Arc::clone(next.schemas.get(&definition.source).ok_or_else(|| {
             RelationalError::Schema(format!("unknown table {}", definition.source))
         })?);
-    let mut budget = MaintenanceBudget::new(limits, allocations, replay_access_tracker);
+    let bound_task = if allocations.is_none() {
+        bind_foreground_live_context(task_context)
+    } else {
+        None
+    };
+    let effective_task = bound_task.as_deref().or(task_context);
+    let mut budget =
+        MaintenanceBudget::new(limits, allocations, replay_access_tracker, effective_task);
     let view_keys = changed_table_keys_with_allocations(changed_keys, &schema.name, allocations)?;
     search_index::init_deferred_backfill(search_index::SearchMaintenance {
         previous,
@@ -662,6 +865,7 @@ pub(super) fn backfill_search_index_chunk(
         overflow_config,
         allocations,
         replay_access_tracker,
+        task_context,
     } = options;
     let schema = Arc::clone(
         next.schemas
@@ -679,7 +883,14 @@ pub(super) fn backfill_search_index_chunk(
         Arc::clone(next.schemas.get(&definition.source).ok_or_else(|| {
             RelationalError::Schema(format!("unknown table {}", definition.source))
         })?);
-    let mut budget = MaintenanceBudget::new(limits, allocations, replay_access_tracker);
+    let bound_task = if allocations.is_none() {
+        bind_foreground_live_context(task_context)
+    } else {
+        None
+    };
+    let effective_task = bound_task.as_deref().or(task_context);
+    let mut budget =
+        MaintenanceBudget::new(limits, allocations, replay_access_tracker, effective_task);
     let view_keys = changed_table_keys_with_allocations(changed_keys, &schema.name, allocations)?;
     let (rows_backfilled, completed) = search_index::backfill_chunk(
         search_index::SearchMaintenance {
@@ -746,7 +957,7 @@ pub(super) fn collect_search_index_hydration_targets(
     changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
     limits: RelationalMutationLimits,
 ) -> Result<Vec<SparseSearchIndexHydrationTarget>, RelationalError> {
-    let mut budget = MaintenanceBudget::new(limits, None, None);
+    let mut budget = MaintenanceBudget::new(limits, None, None, None);
     let mut targets = Vec::new();
     for schema in next.schemas.values() {
         let (Some(definition), Some(spec)) =
@@ -789,19 +1000,32 @@ pub(super) fn maintain(
         overflow_config,
         allocations,
         replay_access_tracker,
+        task_context,
     } = options;
+    let bound_task = if allocations.is_none() {
+        bind_foreground_live_context(task_context)
+    } else {
+        None
+    };
+    let effective_task = bound_task.as_deref().or(task_context);
+    let mut budget =
+        MaintenanceBudget::new(limits, allocations, replay_access_tracker, effective_task);
+    let view_count = next
+        .schemas
+        .values()
+        .filter(|schema| schema.materialized_view.is_some())
+        .count();
+    let _schemas_live = budget.reserve_live(
+        view_count.saturating_mul(std::mem::size_of::<Arc<RelationalTableSchema>>()),
+    )?;
     let schemas = collect_results_with_allocations(
         next.schemas
             .values()
             .filter(|schema| schema.materialized_view.is_some())
             .map(|schema| Ok(Arc::clone(schema))),
-        next.schemas
-            .values()
-            .filter(|schema| schema.materialized_view.is_some())
-            .count(),
+        view_count,
         allocations,
     )?;
-    let mut budget = MaintenanceBudget::new(limits, allocations, replay_access_tracker);
     for schema in schemas {
         let definition = schema.materialized_view.as_ref().expect("view schema");
         validate_definition(next, &schema)?;
@@ -811,6 +1035,7 @@ pub(super) fn maintain(
                 .get(&definition.source)
                 .expect("validated source"),
         );
+        let mut keys_live = LiveReservationGroup::default();
         let keys = if rebuild {
             let rows = &next.segments[&source.name].rows;
             // Reject known read + output costs before allocating backfill keys.
@@ -826,6 +1051,12 @@ pub(super) fn maintain(
             budget.ensure_rows(rows.len().saturating_add(outputs))?;
             let mut keys = BTreeSet::new();
             for (key, _) in rows.iter() {
+                keys_live.push(
+                    budget.reserve_live(
+                        crate::cow::checkpoint_tree_node_bytes::<RelationalKey, ()>()
+                            .saturating_add(key_live_bytes(key)),
+                    )?,
+                );
                 budget.charge(
                     0,
                     key.0
@@ -839,6 +1070,12 @@ pub(super) fn maintain(
         } else if let Some(keys) = changed_keys.get(&source.name) {
             let mut copied = BTreeSet::new();
             for key in keys {
+                keys_live.push(
+                    budget.reserve_live(
+                        crate::cow::checkpoint_tree_node_bytes::<RelationalKey, ()>()
+                            .saturating_add(key_live_bytes(key)),
+                    )?,
+                );
                 insert_changed_key_with_allocations(&mut copied, key, allocations)?;
             }
             copied
@@ -865,8 +1102,15 @@ pub(super) fn maintain(
         } else if definition.grouped() {
             let mut deltas = BTreeMap::<RelationalKey, GroupDelta>::new();
             if rebuild && definition.group_by.is_empty() {
+                let state_live = budget.reserve_live(
+                    crate::cow::checkpoint_tree_node_bytes::<RelationalKey, GroupDelta>()
+                        .saturating_add(GroupDelta::estimated_live_bytes(definition)),
+                )?;
                 budget.charge(0, GroupDelta::estimated_bytes(definition))?;
-                deltas.insert(RelationalKey(Vec::new()), GroupDelta::new(definition));
+                deltas.insert(
+                    RelationalKey(Vec::new()),
+                    GroupDelta::new(definition, state_live),
+                );
             }
             for key in &keys {
                 if !rebuild && let Some(row) = budget.read(previous, &source.name, key)? {
@@ -888,14 +1132,22 @@ pub(super) fn maintain(
                         &mut budget,
                     )?;
                 }
-                let key = encoded_key(&group)?;
+                let (key, key_live) = encoded_key_with_live(&group, &budget)?;
                 let old = if rebuild {
                     None
                 } else {
                     budget.read(previous, &schema.name, &key)?
                 };
-                let row =
-                    apply_group_delta(definition, &group, &key, old.as_ref(), delta, &mut budget)?;
+                let row = apply_group_delta(
+                    definition,
+                    &group,
+                    &key,
+                    old.as_deref(),
+                    delta,
+                    &mut budget,
+                )?;
+                drop(old);
+                drop(group);
                 write_output(
                     next,
                     &schema,
@@ -905,14 +1157,35 @@ pub(super) fn maintain(
                     overflow_config,
                     &mut budget,
                 )?;
+                drop(key_live);
             }
         } else {
             for key in keys {
-                let output_key = encoded_key(&key)?;
+                let (output_key, output_key_live) = encoded_key_with_live(&key, &budget)?;
                 let row = budget.read(next, &source.name, &key)?;
                 // Evaluate errors explicitly; filter NULL is SQL UNKNOWN.
                 let row = match row {
                     Some(row) if matches_filter(definition, &source, &row)? => {
+                        let projected_payload = definition
+                            .columns
+                            .iter()
+                            .map(|column| {
+                                let MaterializedViewExpression::Column(name) = &column.expression
+                                else {
+                                    unreachable!("projection view")
+                                };
+                                value(&source, &row, name).estimated_payload_bytes()
+                            })
+                            .fold(0usize, usize::saturating_add);
+                        let key_payload = output_key
+                            .0
+                            .iter()
+                            .map(RelationalValue::estimated_payload_bytes)
+                            .fold(0usize, usize::saturating_add);
+                        let row_live = budget.reserve_live(output_row_live_bytes(
+                            projected_payload.saturating_add(key_payload),
+                            definition.columns.len().saturating_add(output_key.0.len()),
+                        ))?;
                         let mut values = definition
                             .columns
                             .iter()
@@ -925,7 +1198,10 @@ pub(super) fn maintain(
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         values.extend(output_key.0.iter().cloned());
-                        Some(RelationalRow::new(values))
+                        Some(
+                            RelationalRow::new(values)
+                                .with_memory(row_live.into_allocation_owner()),
+                        )
                     }
                     _ => None,
                 };
@@ -941,8 +1217,10 @@ pub(super) fn maintain(
                     overflow_config,
                     &mut budget,
                 )?;
+                drop(output_key_live);
             }
         }
+        drop(keys_live);
         insert_table_name_with_allocations(touched, &schema.name, allocations)?;
     }
     Ok(())
@@ -968,6 +1246,10 @@ fn write_output(
         .map(|mut row| {
             budget.charge(0, row.estimated_payload_bytes())?;
             validate_row(schema, &row)?;
+            if row._memory.is_empty() && budget.live_memory_active() {
+                let row_live = budget.reserve_live(row_live_bytes(&row))?;
+                row = row.with_memory(row_live.into_allocation_owner());
+            }
             if let Some(context) = budget.allocations {
                 row =
                     RelationalRow::reconstruct_with_allocations(&row, Some(context), |ordinal| {
@@ -1000,6 +1282,13 @@ fn write_output(
         }
         segment.rows.remove(&key);
     }
+    if !changed_keys.contains(&key) {
+        let view_key_live = budget.reserve_live(
+            crate::cow::checkpoint_tree_node_bytes::<RelationalKey, ()>()
+                .saturating_add(key_live_bytes(&key)),
+        )?;
+        budget.view_keys_live.push(view_key_live);
+    }
     insert_changed_key_with_allocations(changed_keys, &key, budget.allocations)?;
     Ok(())
 }
@@ -1028,11 +1317,29 @@ fn encoded_key(key: &RelationalKey) -> Result<RelationalKey, RelationalError> {
     )]))
 }
 
+fn encoded_key_with_live(
+    key: &RelationalKey,
+    budget: &MaintenanceBudget<'_>,
+) -> Result<(RelationalKey, LiveReservation), RelationalError> {
+    // Scratch covers the temporary `RelationalRow` clone during encoding and
+    // is released immediately when this function returns; `retained` covers the
+    // encoded key until the caller finishes using it.
+    let _scratch = budget.reserve_live(
+        key_live_bytes(key)
+            .saturating_add(std::mem::size_of::<RelationalRow>())
+            .saturating_add(std::mem::size_of::<Vec<RelationalValue>>()),
+    )?;
+    let retained = budget.reserve_live(encoded_key_retained_bytes(key))?;
+    Ok((encoded_key(key)?, retained))
+}
+
 struct GroupDelta {
     rows: i128,
     values: Vec<i128>,
     counts: Vec<i128>,
     extrema: Vec<RelationalValue>,
+    extrema_live: Vec<LiveReservation>,
+    _state_live: LiveReservation,
 }
 
 impl GroupDelta {
@@ -1048,17 +1355,38 @@ impl GroupDelta {
             .saturating_mul(2 * std::mem::size_of::<i128>() + extrema_bytes)
     }
 
-    fn new(definition: &MaterializedViewDefinition) -> Self {
+    fn estimated_live_bytes(definition: &MaterializedViewDefinition) -> usize {
+        let extrema_overhead = if definition.has_extrema() {
+            definition
+                .columns
+                .len()
+                .saturating_mul(std::mem::size_of::<LiveReservation>())
+        } else {
+            0
+        };
+        std::mem::size_of::<Self>()
+            .saturating_add(Self::estimated_bytes(definition))
+            .saturating_add(extrema_overhead)
+    }
+
+    fn new(definition: &MaterializedViewDefinition, state_live: LiveReservation) -> Self {
         let columns = definition.columns.len();
+        let has_extrema = definition.has_extrema();
         Self {
             rows: 0,
             values: vec![0; columns],
             counts: vec![0; columns],
-            extrema: if definition.has_extrema() {
+            extrema: if has_extrema {
                 vec![RelationalValue::Null; columns]
             } else {
                 Vec::new()
             },
+            extrema_live: if has_extrema {
+                (0..columns).map(|_| LiveReservation::empty()).collect()
+            } else {
+                Vec::new()
+            },
+            _state_live: state_live,
         }
     }
 }
@@ -1074,6 +1402,12 @@ fn add_group_delta(
     if !matches_filter(definition, source, row)? {
         return Ok(());
     }
+    let group_bytes = definition
+        .group_by
+        .iter()
+        .map(|name| resident_value_live_bytes(value(source, row, name)))
+        .fold(std::mem::size_of::<RelationalKey>(), usize::saturating_add);
+    let group_live = budget.reserve_live(group_bytes)?;
     let group = RelationalKey(
         definition
             .group_by
@@ -1081,12 +1415,54 @@ fn add_group_delta(
             .map(|name| budget.copy_value(value(source, row, name)))
             .collect::<Result<_, _>>()?,
     );
-    if !deltas.contains_key(&group) {
-        budget.charge(0, GroupDelta::estimated_bytes(definition))?;
+    match deltas.entry(group) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let mut state_live = budget.reserve_live(
+                crate::cow::checkpoint_tree_node_bytes::<RelationalKey, GroupDelta>()
+                    .saturating_add(GroupDelta::estimated_live_bytes(definition)),
+            )?;
+            // Ownership of `group_live` transfers into `GroupDelta._state_live`
+            // only when this group is inserted; repeated hits release it immediately.
+            let group_live = if let Some(permit) = group_live.permit {
+                if let Some(target) = state_live.permit.as_mut() {
+                    match target.merge(permit) {
+                        Ok(()) => LiveReservation::empty(),
+                        Err(returned) => LiveReservation {
+                            permit: Some(returned),
+                        },
+                    }
+                } else {
+                    LiveReservation {
+                        permit: Some(permit),
+                    }
+                }
+            } else {
+                LiveReservation::empty()
+            };
+            budget.charge(0, GroupDelta::estimated_bytes(definition))?;
+            let mut delta = GroupDelta::new(definition, state_live);
+            if group_live.permit.is_some() {
+                delta.extrema_live.push(group_live);
+            }
+            accumulate_group_delta(definition, source, row, sign, &mut delta, budget)?;
+            entry.insert(delta);
+            Ok(())
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            drop(group_live);
+            accumulate_group_delta(definition, source, row, sign, entry.get_mut(), budget)
+        }
     }
-    let delta = deltas
-        .entry(group)
-        .or_insert_with(|| GroupDelta::new(definition));
+}
+
+fn accumulate_group_delta(
+    definition: &MaterializedViewDefinition,
+    source: &RelationalTableSchema,
+    row: &RelationalRow,
+    sign: i128,
+    delta: &mut GroupDelta,
+    budget: &mut MaintenanceBudget<'_>,
+) -> Result<(), RelationalError> {
     delta.rows += sign;
     for (position, column) in definition.columns.iter().enumerate() {
         match &column.expression {
@@ -1096,6 +1472,7 @@ fn add_group_delta(
                         &column.expression,
                         value(source, row, input),
                         &mut delta.extrema[position],
+                        &mut delta.extrema_live[position],
                         budget,
                     )?;
                 }
@@ -1124,6 +1501,7 @@ fn merge_extremum(
     expression: &MaterializedViewExpression,
     candidate: &RelationalValue,
     current: &mut RelationalValue,
+    current_live: &mut LiveReservation,
     budget: &mut MaintenanceBudget<'_>,
 ) -> Result<(), RelationalError> {
     if !matches!(candidate, RelationalValue::Null)
@@ -1134,7 +1512,11 @@ fn merge_extremum(
                 candidate > current
             })
     {
+        // Reserve the replacement extremum before copying; assigning
+        // `*current_live` immediately releases the superseded extremum's bytes.
+        let replacement_live = budget.reserve_live(resident_value_live_bytes(candidate))?;
         *current = budget.copy_value(candidate)?;
+        *current_live = replacement_live;
     }
     Ok(())
 }
@@ -1169,6 +1551,7 @@ fn merge_unchanged_extrema(
                                 &column.expression,
                                 value(source, &row, input),
                                 &mut delta.extrema[position],
+                                &mut delta.extrema_live[position],
                                 budget,
                             )?;
                         }
@@ -1218,8 +1601,45 @@ fn apply_group_delta(
     if rows == 0 && !definition.group_by.is_empty() {
         return Ok(None);
     }
-    let mut values = Vec::new();
-    let mut counts = Vec::new();
+    let mut sum_count = 0usize;
+    let mut output_payload = key
+        .0
+        .iter()
+        .map(RelationalValue::estimated_payload_bytes)
+        .fold(8usize, usize::saturating_add);
+    for (position, column) in definition.columns.iter().enumerate() {
+        match &column.expression {
+            MaterializedViewExpression::Column(input) => {
+                let group_pos = definition
+                    .group_by
+                    .iter()
+                    .position(|name| name == input)
+                    .expect("group column");
+                output_payload =
+                    output_payload.saturating_add(group.0[group_pos].estimated_payload_bytes());
+            }
+            MaterializedViewExpression::Min(_) | MaterializedViewExpression::Max(_) => {
+                output_payload = output_payload
+                    .saturating_add(delta.extrema[position].estimated_payload_bytes());
+            }
+            MaterializedViewExpression::Count(_) => {
+                output_payload = output_payload.saturating_add(8);
+            }
+            MaterializedViewExpression::Sum(_) => {
+                sum_count += 1;
+                output_payload = output_payload.saturating_add(16);
+            }
+        }
+    }
+    let column_count = definition
+        .columns
+        .len()
+        .saturating_add(key.0.len())
+        .saturating_add(1)
+        .saturating_add(sum_count);
+    let row_live = budget.reserve_live(output_row_live_bytes(output_payload, column_count))?;
+    let mut values = Vec::with_capacity(column_count);
+    let mut counts = Vec::with_capacity(sum_count);
     for (position, column) in definition.columns.iter().enumerate() {
         values.push(match &column.expression {
             MaterializedViewExpression::Column(input) => {
@@ -1255,7 +1675,9 @@ fn apply_group_delta(
     values.extend(key.0.iter().cloned());
     values.push(bigint(rows)?);
     values.extend(counts);
-    Ok(Some(RelationalRow::new(values)))
+    Ok(Some(
+        RelationalRow::new(values).with_memory(row_live.into_allocation_owner()),
+    ))
 }
 
 #[cfg(test)]
@@ -1263,7 +1685,7 @@ mod tests {
     use super::*;
 
     fn budget() -> MaintenanceBudget<'static> {
-        MaintenanceBudget::new(RelationalMutationLimits::default(), None, None)
+        MaintenanceBudget::new(RelationalMutationLimits::default(), None, None, None)
     }
 
     #[test]
@@ -1272,7 +1694,7 @@ mod tests {
             max_rows: std::num::NonZeroUsize::new(3).unwrap(),
             max_payload_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
         };
-        let budget = MaintenanceBudget::new(limits, None, None);
+        let budget = MaintenanceBudget::new(limits, None, None, None);
         assert_eq!(budget.hydration.max_rows, limits.max_rows.get());
         assert_eq!(
             budget.hydration.max_compressed_bytes,
@@ -1318,5 +1740,544 @@ mod tests {
             budget.charge(0, 1),
             Err(RelationalError::Admission(_))
         ));
+    }
+
+    mod live_memory_tests {
+        use super::*;
+        use hawdb_core::{
+            RuntimeCancellationToken, RuntimeMemoryController, RuntimeMemoryError,
+            RuntimeMemoryPermit, RuntimeTaskContext,
+        };
+        use hawdb_qos::{
+            IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimePermit,
+            RuntimeWorkRequest,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Debug, Default)]
+        struct LiveLedger {
+            live_bytes: AtomicU64,
+            peak_live_bytes: AtomicU64,
+            reserves: AtomicU64,
+            drops: AtomicU64,
+        }
+
+        impl LiveLedger {
+            fn add(&self, bytes: u64) {
+                let current = self.live_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+                self.peak_live_bytes.fetch_max(current, Ordering::SeqCst);
+                self.reserves.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn sub(&self, bytes: u64) {
+                self.live_bytes.fetch_sub(bytes, Ordering::SeqCst);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Debug)]
+        struct ObservingPermit {
+            inner: Box<dyn RuntimeMemoryPermit>,
+            ledger: Arc<LiveLedger>,
+            bytes: u64,
+        }
+
+        impl RuntimeMemoryPermit for ObservingPermit {
+            fn bytes(&self) -> u64 {
+                self.bytes
+            }
+
+            fn merge(
+                &mut self,
+                mut incoming: Box<dyn RuntimeMemoryPermit>,
+            ) -> Result<(), Box<dyn RuntimeMemoryPermit>> {
+                let Some(other) = incoming
+                    .as_any_mut()
+                    .and_then(|value| value.downcast_mut::<Self>())
+                else {
+                    return Err(incoming);
+                };
+                if !Arc::ptr_eq(&self.ledger, &other.ledger) {
+                    return Err(incoming);
+                }
+                let placeholder: Box<dyn RuntimeMemoryPermit> = Box::new(NoopPermit);
+                let inner = std::mem::replace(&mut other.inner, placeholder);
+                match self.inner.merge(inner) {
+                    Ok(()) => {
+                        self.bytes += other.bytes;
+                        other.bytes = 0;
+                        Ok(())
+                    }
+                    Err(returned) => {
+                        other.inner = returned;
+                        Err(incoming)
+                    }
+                }
+            }
+
+            fn shrink_to(&mut self, bytes: u64) -> bool {
+                let Some(released) = self.bytes.checked_sub(bytes) else {
+                    return false;
+                };
+                if !self.inner.shrink_to(bytes) {
+                    return false;
+                }
+                self.ledger.live_bytes.fetch_sub(released, Ordering::SeqCst);
+                self.bytes = bytes;
+                true
+            }
+
+            fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+                Some(self)
+            }
+        }
+
+        impl Drop for ObservingPermit {
+            fn drop(&mut self) {
+                self.ledger.sub(self.bytes);
+            }
+        }
+
+        #[derive(Debug)]
+        struct NoopPermit;
+
+        impl RuntimeMemoryPermit for NoopPermit {
+            fn bytes(&self) -> u64 {
+                0
+            }
+        }
+
+        #[derive(Debug)]
+        struct ObservingController {
+            inner: Arc<dyn RuntimeMemoryController>,
+            ledger: Arc<LiveLedger>,
+        }
+
+        impl RuntimeMemoryController for ObservingController {
+            fn reserve(
+                &self,
+                bytes: u64,
+                ceiling: u64,
+            ) -> Result<Box<dyn RuntimeMemoryPermit>, RuntimeMemoryError> {
+                let inner = self.inner.reserve(bytes, ceiling)?;
+                let tracked = inner.bytes();
+                self.ledger.add(tracked);
+                Ok(Box::new(ObservingPermit {
+                    inner,
+                    ledger: Arc::clone(&self.ledger),
+                    bytes: tracked,
+                }))
+            }
+        }
+
+        fn foreground_governor(
+            ceiling: u64,
+        ) -> (
+            RuntimeGovernor,
+            RuntimePermit,
+            RuntimeTaskContext,
+            Arc<LiveLedger>,
+        ) {
+            let governor = RuntimeGovernor::detect(
+                RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(ceiling),
+                    ..RuntimeGovernorConfig::shared_host()
+                },
+                IoConcurrencyBudget::new(2, 1),
+            );
+            governor.pin_resources();
+            let permit = governor
+                .try_admit(RuntimeWorkRequest::foreground_mutation(ceiling))
+                .expect("admit foreground mutation");
+            let bound = permit.bind_task_context(RuntimeTaskContext::default());
+            let task = bind_foreground_live_context(Some(&bound))
+                .expect("foreground mutation permit binds reserved controller")
+                .into_owned();
+            let inner = Arc::clone(task.memory_controller().expect("governor controller"));
+            let ledger = Arc::new(LiveLedger::default());
+            let task = task.with_memory_controller(Arc::new(ObservingController {
+                inner,
+                ledger: Arc::clone(&ledger),
+            }));
+            (governor, permit, task, ledger)
+        }
+
+        fn events_schema() -> RelationalTableSchema {
+            RelationalTableSchema {
+                name: "events".into(),
+                columns: vec![
+                    RelationalColumnSchema {
+                        name: "id".into(),
+                        scalar_type: RelationalScalarType::BigInt,
+                        nullable: false,
+                        default: None,
+                    },
+                    RelationalColumnSchema {
+                        name: "grp".into(),
+                        scalar_type: RelationalScalarType::Text,
+                        nullable: false,
+                        default: None,
+                    },
+                    RelationalColumnSchema {
+                        name: "payload".into(),
+                        scalar_type: RelationalScalarType::Text,
+                        nullable: false,
+                        default: None,
+                    },
+                ],
+                primary_key: vec!["id".into()],
+                unique_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+                indexes: vec![RelationalIndexSchema {
+                    name: "idx_events_grp".into(),
+                    columns: vec!["grp".into()],
+                    included_columns: Vec::new(),
+                    unique: false,
+                    predicate: None,
+                }],
+                materialized_view: None,
+            }
+        }
+
+        fn extrema_view_schema(source: &RelationalTableSchema) -> RelationalTableSchema {
+            MaterializedViewDefinition {
+                source: "events".into(),
+                columns: vec![
+                    MaterializedViewColumn {
+                        name: "grp".into(),
+                        expression: MaterializedViewExpression::Column("grp".into()),
+                    },
+                    MaterializedViewColumn {
+                        name: "max_payload".into(),
+                        expression: MaterializedViewExpression::Max("payload".into()),
+                    },
+                ],
+                group_by: vec!["grp".into()],
+                filter: None,
+                search: None,
+            }
+            .table_schema("events_max".into(), source)
+            .expect("valid extrema view schema")
+        }
+
+        fn event_row(id: i64, grp: &str, payload: String) -> RelationalRow {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(id),
+                RelationalValue::Text(grp.into()),
+                RelationalValue::Text(payload),
+            ])
+        }
+
+        fn base_state_with_view() -> (RelationalState, RelationalTableSchema) {
+            let source = events_schema();
+            let view = extrema_view_schema(&source);
+            let tx = RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(source.clone()),
+                    RelationalWrite::CreateTable(view),
+                ],
+            };
+            let state = RelationalState::default()
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .expect("create base table and view");
+            (state, source)
+        }
+
+        #[test]
+        fn foreground_live_memory_distinguishes_live_from_cumulative_work() {
+            let (base, _) = base_state_with_view();
+            let (governor, permit, task, ledger) = foreground_governor(4 * 1024 * 1024);
+
+            // Insert 12 rows into the same group with strictly ascending 2 KiB
+            // payloads so MAX is replaced 11 times. Cumulative logical work
+            // includes every hydrated/copied/superseded payload, while peak
+            // live memory must stay bounded to a fraction of that total.
+            let rows: Vec<RelationalRow> = (0..12i64)
+                .map(|i| {
+                    let prefix = char::from(b'a' + (i as u8));
+                    let payload = format!("{prefix}{}", "x".repeat(2047));
+                    event_row(i, "hot", payload)
+                })
+                .collect();
+            let tx = RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "events".into(),
+                    rows,
+                    mode: RelationalInsertMode::Error,
+                }],
+            };
+            let (committed, _) = base
+                .stage_transaction_with_outcomes_row_capture_and_context(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                    false,
+                    Some(&task),
+                )
+                .expect("commit fits foreground memory ceiling");
+
+            let view_row = committed.rows("events_max").next().expect("view row").1;
+            assert!(matches!(
+                &view_row.values()[1],
+                RelationalValue::Text(s) if s.starts_with('l') && s.len() == 2048
+            ));
+
+            // Peak live bytes during staging includes key/row/extremum overlap
+            // but stays far below cumulative work of 12 x 2 KiB copies + 11
+            // superseded 2 KiB extrema (~46 KiB+).
+            let peak = ledger.peak_live_bytes.load(Ordering::SeqCst);
+            let live_after_commit = ledger.live_bytes.load(Ordering::SeqCst);
+            assert!(
+                peak > live_after_commit,
+                "peak={peak} live={live_after_commit}"
+            );
+            assert!(
+                peak < 24 * 1024,
+                "expected superseded extrema to release live bytes; peak={peak}"
+            );
+            assert!(
+                live_after_commit >= 2048,
+                "retained view row must stay charged"
+            );
+
+            drop(committed);
+            assert_eq!(ledger.live_bytes.load(Ordering::SeqCst), 0);
+            drop(task);
+            drop(permit);
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        }
+
+        #[test]
+        fn foreground_live_memory_refuses_over_budget_atomically() {
+            let (base, _) = base_state_with_view();
+            let (governor, permit, task, ledger) = foreground_governor(2048);
+
+            let tx = RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "events".into(),
+                    rows: vec![event_row(1, "hot", "p".repeat(8192))],
+                    mode: RelationalInsertMode::Error,
+                }],
+            };
+            let result = base.stage_transaction_with_outcomes_row_capture_and_context(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+                false,
+                Some(&task),
+            );
+            assert!(
+                matches!(result, Err(RelationalError::Admission(_))),
+                "expected admission refusal, got {result:?}"
+            );
+            // Base state is completely untouched: zero partial source or view publish.
+            assert_eq!(base.rows("events").count(), 0);
+            assert_eq!(base.rows("events_max").count(), 0);
+            assert_eq!(ledger.live_bytes.load(Ordering::SeqCst), 0);
+            drop(task);
+            drop(permit);
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        }
+
+        #[test]
+        fn foreground_live_memory_releases_on_rollback_and_cancellation() {
+            let (base, _) = base_state_with_view();
+
+            // Rollback: drop staged state without committing.
+            let (governor, permit, task, ledger) = foreground_governor(1024 * 1024);
+            let tx = RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "events".into(),
+                    rows: vec![event_row(1, "g", "r".repeat(4096))],
+                    mode: RelationalInsertMode::Error,
+                }],
+            };
+            let (staged, _) = base
+                .stage_transaction_with_outcomes_row_capture_and_context(
+                    tx.clone(),
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                    false,
+                    Some(&task),
+                )
+                .expect("stage succeeds");
+            assert!(ledger.live_bytes.load(Ordering::SeqCst) >= 4096);
+            drop(staged);
+            assert_eq!(ledger.live_bytes.load(Ordering::SeqCst), 0);
+            drop(task);
+            drop(permit);
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+            // Cancellation: stopped token fails cleanly with typed Stopped and zero leaks.
+            let token = RuntimeCancellationToken::new();
+            let (governor, permit, _, _) = foreground_governor(1024 * 1024);
+            let bound =
+                permit.bind_task_context(RuntimeTaskContext::without_deadline(token.clone()));
+            let bound = bind_foreground_live_context(Some(&bound))
+                .expect("foreground mutation permit binds reserved controller")
+                .into_owned();
+            let inner = Arc::clone(bound.memory_controller().expect("governor controller"));
+            let cancel_ledger = Arc::new(LiveLedger::default());
+            let cancel_task = bound.with_memory_controller(Arc::new(ObservingController {
+                inner,
+                ledger: Arc::clone(&cancel_ledger),
+            }));
+            token.cancel();
+            let result = base.stage_transaction_with_outcomes_row_capture_and_context(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+                false,
+                Some(&cancel_task),
+            );
+            assert!(
+                matches!(result, Err(RelationalError::Stopped(_))),
+                "expected Stopped, got {result:?}"
+            );
+            assert_eq!(base.rows("events").count(), 0);
+            assert_eq!(base.rows("events_max").count(), 0);
+            assert_eq!(cancel_ledger.live_bytes.load(Ordering::SeqCst), 0);
+            drop(cancel_task);
+            drop(permit);
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        }
+
+        #[test]
+        fn foreground_retained_snapshot_shares_ownership_without_double_charge() {
+            let (base, _) = base_state_with_view();
+            let (governor, permit, task, ledger) = foreground_governor(2 * 1024 * 1024);
+
+            // Commit v1 with one 4 KiB view row.
+            let insert_v1 = RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "events".into(),
+                    rows: vec![event_row(1, "g", "a".repeat(4096))],
+                    mode: RelationalInsertMode::Error,
+                }],
+            };
+            let (state_v1, _) = base
+                .stage_transaction_with_outcomes_row_capture_and_context(
+                    insert_v1,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                    false,
+                    Some(&task),
+                )
+                .expect("commit v1");
+            let v1_live = ledger.live_bytes.load(Ordering::SeqCst);
+            assert!(v1_live >= 4096);
+
+            // Retaining a snapshot shares `RelationalRow._memory` without charging twice.
+            let snapshot_v1 = state_v1.clone();
+            assert_eq!(ledger.live_bytes.load(Ordering::SeqCst), v1_live);
+
+            // Commit v2 replacing the view row with an 8 KiB payload.
+            let insert_v2 = RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "events".into(),
+                    rows: vec![event_row(2, "g", "b".repeat(8192))],
+                    mode: RelationalInsertMode::Error,
+                }],
+            };
+            let (state_v2, _) = state_v1
+                .stage_transaction_with_outcomes_row_capture_and_context(
+                    insert_v2,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                    false,
+                    Some(&task),
+                )
+                .expect("commit v2");
+            let both_live = ledger.live_bytes.load(Ordering::SeqCst);
+            assert!(both_live > v1_live);
+
+            // Dropping state_v1 must NOT release v1's charge while snapshot_v1 still holds it.
+            drop(state_v1);
+            assert_eq!(ledger.live_bytes.load(Ordering::SeqCst), both_live);
+
+            // Dropping snapshot_v1 releases exactly v1's charge; v2 stays held.
+            drop(snapshot_v1);
+            let v2_live = ledger.live_bytes.load(Ordering::SeqCst);
+            assert_eq!(both_live - v2_live, v1_live);
+
+            // Dropping state_v2 releases the remaining bytes completely.
+            drop(state_v2);
+            assert_eq!(ledger.live_bytes.load(Ordering::SeqCst), 0);
+            drop(task);
+            drop(permit);
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        }
+
+        #[test]
+        fn recovery_staging_remains_independent_of_foreground_quota() {
+            let (base, _) = base_state_with_view();
+            let tx = RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "events".into(),
+                    rows: vec![event_row(1, "g", "z".repeat(4096))],
+                    mode: RelationalInsertMode::Error,
+                }],
+            };
+
+            // A tight foreground quota refuses this transaction.
+            let (fg_gov, fg_permit, fg_task, fg_ledger) = foreground_governor(1024);
+            assert!(matches!(
+                base.stage_transaction_with_outcomes_row_capture_and_context(
+                    tx.clone(),
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                    false,
+                    Some(&fg_task),
+                ),
+                Err(RelationalError::Admission(_))
+            ));
+            assert_eq!(fg_ledger.live_bytes.load(Ordering::SeqCst), 0);
+
+            // Recovery uses its own CheckpointDecodeContext and recovery limits,
+            // unaffected by the tight foreground quota above.
+            let rec_gov = RuntimeGovernor::detect(
+                RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(16 * 1024 * 1024),
+                    ..RuntimeGovernorConfig::shared_host()
+                },
+                IoConcurrencyBudget::new(2, 1),
+            );
+            rec_gov.pin_resources();
+            let rec_permit = rec_gov
+                .try_admit(RuntimeWorkRequest::background_maintenance(16 * 1024 * 1024))
+                .expect("admit recovery");
+            let work = crate::background::CheckpointWorkContext::new(
+                rec_permit.bind_task_context(RuntimeTaskContext::default()),
+            );
+            let context = crate::background::CheckpointDecodeContext {
+                work: work.clone(),
+                memory: Default::default(),
+            };
+            let (recovered, _, _) = base
+                .stage_materialized_recovery_with_allocations(
+                    RelationalMaterializedRecoveryStage {
+                        transaction: tx,
+                        mutation_limits: RelationalMutationLimits::for_recovery(),
+                        overflow_config: RelationalOverflowConfig::default(),
+                        index_capture_limits: None,
+                        row_capture_limits: None,
+                    },
+                    &context,
+                )
+                .expect("recovery succeeds independently of foreground quota");
+            assert_eq!(recovered.rows("events_max").count(), 1);
+            drop(recovered);
+            drop(context);
+            drop(work);
+            drop(rec_permit);
+            assert_eq!(rec_gov.snapshot().admitted_memory_bytes, 0);
+            drop(fg_task);
+            drop(fg_permit);
+            assert_eq!(fg_gov.snapshot().admitted_memory_bytes, 0);
+        }
     }
 }

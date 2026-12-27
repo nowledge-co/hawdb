@@ -692,17 +692,17 @@ pub(super) fn collect_hydration_target(
     for key in keys {
         let old = budget.read(previous, &source.name, key)?;
         let new = budget.read(next, &source.name, key)?;
-        let (old_terms, _) = analyzed_document(spec, source, old.as_ref(), budget)?;
-        let (new_terms, _) = analyzed_document(spec, source, new.as_ref(), budget)?;
+        let (old_terms, _) = analyzed_document(spec, source, old.as_deref(), budget)?;
+        let (new_terms, _) = analyzed_document(spec, source, new.as_deref(), budget)?;
         let old_filters = if old_terms.is_empty() {
             Vec::new()
         } else {
-            document_filter_keys(spec, source, old.as_ref(), budget)?
+            document_filter_keys(spec, source, old.as_deref(), budget)?
         };
         let new_filters = if new_terms.is_empty() {
             Vec::new()
         } else {
-            document_filter_keys(spec, source, new.as_ref(), budget)?
+            document_filter_keys(spec, source, new.as_deref(), budget)?
         };
         if old_terms == new_terms && old_filters == new_filters {
             continue;
@@ -899,7 +899,7 @@ pub(super) fn backfill_chunk(
             let (terms, _) = analyzed_document(
                 maintenance.spec,
                 maintenance.source,
-                row.as_ref(),
+                row.as_deref(),
                 maintenance.budget,
             )?;
             let filter_work = if terms.is_empty() {
@@ -1023,17 +1023,19 @@ pub(super) fn maintain(
         };
         // Overflowed TEXT is hydrated by the maintenance read before analysis.
         let new = index.budget.read(index.next, &source.name, key)?;
-        let (old_terms, old_length) = analyzed_document(spec, source, old.as_ref(), index.budget)?;
-        let (new_terms, new_length) = analyzed_document(spec, source, new.as_ref(), index.budget)?;
+        let (old_terms, old_length) =
+            analyzed_document(spec, source, old.as_deref(), index.budget)?;
+        let (new_terms, new_length) =
+            analyzed_document(spec, source, new.as_deref(), index.budget)?;
         let old_filters = if old_terms.is_empty() {
             Vec::new()
         } else {
-            document_filter_keys(spec, source, old.as_ref(), index.budget)?
+            document_filter_keys(spec, source, old.as_deref(), index.budget)?
         };
         let new_filters = if new_terms.is_empty() {
             Vec::new()
         } else {
-            document_filter_keys(spec, source, new.as_ref(), index.budget)?
+            document_filter_keys(spec, source, new.as_deref(), index.budget)?
         };
         if old_terms == new_terms && old_filters == new_filters {
             continue;
@@ -1588,7 +1590,7 @@ mod tests {
             max_rows: std::num::NonZeroUsize::new(16).unwrap(),
             max_payload_bytes: std::num::NonZeroUsize::new(tag_encoded_len + 1024).unwrap(),
         };
-        let mut tight_budget = MaintenanceBudget::new(tight_limits, None, None);
+        let mut tight_budget = MaintenanceBudget::new(tight_limits, None, None, None);
         let observation = crate::test_allocator::AllocationObservation::start_all();
         let error = document_filter_keys(&spec, &source, Some(&row), &mut tight_budget)
             .expect_err("zero-heavy BYTEA must exceed the tight maintenance budget");
@@ -1610,7 +1612,7 @@ mod tests {
             max_payload_bytes: std::num::NonZeroUsize::new(tag_encoded_len + blob_encoded_len)
                 .unwrap(),
         };
-        let mut generous_budget = MaintenanceBudget::new(generous_limits, None, None);
+        let mut generous_budget = MaintenanceBudget::new(generous_limits, None, None, None);
         let keys = document_filter_keys(&spec, &source, Some(&row), &mut generous_budget)
             .expect("sufficient budget must encode both INCLUDE keys");
         assert_eq!(keys.len(), 2);

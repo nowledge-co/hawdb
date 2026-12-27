@@ -89,6 +89,19 @@ impl CheckpointAllocationOwner {
         self.head.is_none()
     }
 
+    /// Wraps a single already-admitted runtime memory permit so it stays alive
+    /// through clones and COW snapshots and releases when the last owner drops.
+    pub(crate) fn from_permit(permit: Box<dyn RuntimeMemoryPermit>) -> Self {
+        Self {
+            head: Some(Arc::new(Allocation {
+                buffer: Mutex::new(Some(permit)),
+                address: AtomicUsize::new(0),
+                next: None,
+                metadata: Mutex::new(None),
+            })),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
         let mut nodes = 0usize;
