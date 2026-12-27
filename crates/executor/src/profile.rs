@@ -50,8 +50,9 @@ impl QuerySchema {
     }
 
     pub fn empty() -> Self {
+        static EMPTY_COLUMNS: OnceLock<Arc<[String]>> = OnceLock::new();
         Self {
-            columns: Arc::from([]),
+            columns: Arc::clone(EMPTY_COLUMNS.get_or_init(|| Arc::from([]))),
         }
     }
 
@@ -285,7 +286,18 @@ pub struct QueryRows {
 
 impl QueryRows {
     pub fn empty() -> Self {
-        Self::from_flat_values_unchecked(QuerySchema::empty(), Vec::new(), 0)
+        static EMPTY_STORAGE: OnceLock<Arc<QueryRowStorage>> = OnceLock::new();
+        Self {
+            storage: Arc::clone(EMPTY_STORAGE.get_or_init(|| {
+                Arc::new(QueryRowStorage {
+                    schema: QuerySchema::empty(),
+                    values: QueryStoredValues::Flat(Vec::new()),
+                    row_count: 0,
+                    retained_memory: None,
+                })
+            })),
+            indexed_rows: OnceLock::new(),
+        }
     }
 
     /// Builds rows whose columns follow `schema` rather than map key order.
@@ -311,22 +323,6 @@ impl QueryRows {
             }))?;
         }
         Ok(builder.finish())
-    }
-
-    fn from_flat_values_unchecked(
-        schema: QuerySchema,
-        values: Vec<Value>,
-        row_count: usize,
-    ) -> Self {
-        Self {
-            storage: Arc::new(QueryRowStorage {
-                schema,
-                values: QueryStoredValues::Flat(values),
-                row_count,
-                retained_memory: None,
-            }),
-            indexed_rows: OnceLock::new(),
-        }
     }
 
     pub fn schema(&self) -> &QuerySchema {
@@ -1377,5 +1373,23 @@ mod tests {
                 ("id".into(), Value::Int(7)),
             ])
         );
+    }
+
+    #[test]
+    fn empty_schema_and_rows_reuse_shared_storage_without_allocating() {
+        // Warm OnceLock initializers before measuring steady-state calls.
+        let first_schema = QuerySchema::empty();
+        let first_rows = QueryRows::empty();
+
+        let guard = crate::test_allocator::ThreadAllocationGuard::start();
+        let second_schema = QuerySchema::empty();
+        let second_rows = QueryRows::empty();
+        let allocated_bytes = guard.allocated_bytes();
+
+        assert_eq!(allocated_bytes, 0);
+        assert!(Arc::ptr_eq(&first_schema.columns, &second_schema.columns));
+        assert!(Arc::ptr_eq(&first_rows.storage, &second_rows.storage));
+        assert!(second_rows.is_empty());
+        assert!(second_rows.schema().is_empty());
     }
 }

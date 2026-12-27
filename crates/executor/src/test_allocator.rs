@@ -82,6 +82,10 @@ impl ThreadAllocationGuard {
         Self(std::marker::PhantomData)
     }
 
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        ALLOCATED_BYTES.with(Cell::get)
+    }
+
     pub(crate) fn live_bytes(&self) -> isize {
         let allocated = ALLOCATED_BYTES.with(Cell::get) as isize;
         let deallocated = DEALLOCATED_BYTES.with(Cell::get) as isize;

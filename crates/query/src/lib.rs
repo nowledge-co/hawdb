@@ -38,7 +38,9 @@ impl QueryIdentity {
         } else {
             Cow::Borrowed(query_language)
         };
-        let normalized_query = normalize_query(&query_language, query_text);
+        let normalized_query =
+            Normalizer::new(&query_language, query_text, NormalizationMode::Identity)
+                .normalize_arc();
         Self::from_normalized(&query_language, query_text, normalized_query)
     }
 
@@ -59,14 +61,15 @@ impl QueryIdentity {
             Cow::Borrowed(query_language)
         };
         let (identity, plan_cache_key) =
-            Normalizer::new(&language, query_text, NormalizationMode::PlanCache).normalize_pair();
+            Normalizer::new(&language, query_text, NormalizationMode::PlanCache)
+                .normalize_pair_arc();
         (
             Self::from_normalized(&language, query_text, identity),
             plan_cache_key,
         )
     }
 
-    fn from_normalized(query_language: &str, query_text: &str, normalized_query: String) -> Self {
+    fn from_normalized(query_language: &str, query_text: &str, normalized_query: Arc<str>) -> Self {
         let query_digest = versioned_hash_arc(
             "hawdb-query-digest",
             QUERY_DIGEST_PROTOCOL_VERSION,
@@ -80,7 +83,7 @@ impl QueryIdentity {
             &[query_language.as_bytes(), query_text.as_bytes()],
         );
         Self {
-            normalized_query: Arc::from(normalized_query),
+            normalized_query,
             query_digest,
             query_text_hash,
         }
@@ -233,39 +236,83 @@ impl NormalizedToken<'_> {
             .expect("normalized token length overflow")
     }
 
-    fn append_to(self, output: &mut String) {
+    fn append_to<W: Write>(self, output: &mut W) {
         let (kind, value_len) = self.header();
-        write!(output, "{kind}:{value_len}:").expect("writing to a String cannot fail");
+        write!(output, "{kind}:{value_len}:").expect("writing to an in-memory buffer cannot fail");
         match self {
             Self::Keyword(value) | Self::LowercaseLiteralValue(value) => {
                 // These variants come from the scanner's ASCII identifiers.
                 for byte in value.bytes() {
-                    output.push(char::from(byte.to_ascii_lowercase()));
+                    output
+                        .write_char(char::from(byte.to_ascii_lowercase()))
+                        .expect("writing to an in-memory buffer cannot fail");
                 }
             }
             Self::ParameterOrdinal(value) => {
-                write!(output, "{value}").expect("writing to a String cannot fail");
+                write!(output, "{value}").expect("writing to an in-memory buffer cannot fail");
             }
             Self::SingleQuotedLiteral(value) => {
-                output.push('\'');
-                output.push_str(value);
-                output.push('\'');
+                output
+                    .write_char('\'')
+                    .expect("writing to an in-memory buffer cannot fail");
+                output
+                    .write_str(value)
+                    .expect("writing to an in-memory buffer cannot fail");
+                output
+                    .write_char('\'')
+                    .expect("writing to an in-memory buffer cannot fail");
             }
             Self::DoubleQuotedLiteral(value) => {
-                output.push('"');
-                output.push_str(value);
-                output.push('"');
+                output
+                    .write_char('"')
+                    .expect("writing to an in-memory buffer cannot fail");
+                output
+                    .write_str(value)
+                    .expect("writing to an in-memory buffer cannot fail");
+                output
+                    .write_char('"')
+                    .expect("writing to an in-memory buffer cannot fail");
             }
-            Self::InvalidQuote(value) => output.push(value),
+            Self::InvalidQuote(value) => {
+                output
+                    .write_char(value)
+                    .expect("writing to an in-memory buffer cannot fail");
+            }
             Self::Identifier(value)
             | Self::ParameterName(value)
             | Self::LiteralShape(value)
             | Self::LiteralValue(value)
             | Self::QuotedIdentifier(value)
-            | Self::Symbol(value) => output.push_str(value),
+            | Self::Symbol(value) => output
+                .write_str(value)
+                .expect("writing to an in-memory buffer cannot fail"),
         }
     }
 }
+
+struct StackUtf8<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Write for StackUtf8<N> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let src = text.as_bytes();
+        let end = self.len.checked_add(src.len()).ok_or(std::fmt::Error)?;
+        if end > N {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(src);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn initial_token_capacity(input_bytes: usize) -> usize {
+    (input_bytes / 3).clamp(8, 256)
+}
+
+const STACK_NORMALIZED_QUERY_BYTES: usize = 1024;
 
 struct Normalizer<'a> {
     query_language: &'a str,
@@ -289,7 +336,7 @@ impl<'a> Normalizer<'a> {
             input,
             position: 0,
             parameters: BTreeMap::new(),
-            tokens: Vec::new(),
+            tokens: Vec::with_capacity(initial_token_capacity(input.len())),
             mode,
         }
     }
@@ -299,9 +346,19 @@ impl<'a> Normalizer<'a> {
         Self::render(&self.tokens)
     }
 
-    fn normalize_pair(mut self) -> (String, String) {
+    fn normalize_arc(mut self) -> Arc<str> {
+        self.scan();
+        Self::render_arc(&self.tokens)
+    }
+
+    fn normalize_pair_arc(mut self) -> (Arc<str>, String) {
         self.scan();
         let plan_cache_key = Self::render(&self.tokens);
+        self.rewrite_for_identity();
+        (Self::render_arc(&self.tokens), plan_cache_key)
+    }
+
+    fn rewrite_for_identity(&mut self) {
         for token in &mut self.tokens {
             *token = match *token {
                 NormalizedToken::ParameterName(name) => {
@@ -320,7 +377,6 @@ impl<'a> Normalizer<'a> {
                 token => token,
             };
         }
-        (Self::render(&self.tokens), plan_cache_key)
     }
 
     fn scan(&mut self) {
@@ -351,21 +407,45 @@ impl<'a> Normalizer<'a> {
         }
     }
 
-    fn render(tokens: &[NormalizedToken<'_>]) -> String {
-        let byte_len = tokens
+    fn serialized_len(tokens: &[NormalizedToken<'_>]) -> usize {
+        tokens
             .iter()
             .try_fold(tokens.len().saturating_sub(1), |length, token| {
                 length.checked_add(token.serialized_len())
             })
-            .expect("normalized query length overflow");
-        let mut output = String::with_capacity(byte_len);
+            .expect("normalized query length overflow")
+    }
+
+    fn write_tokens<W: Write>(tokens: &[NormalizedToken<'_>], output: &mut W) {
         for (index, token) in tokens.iter().copied().enumerate() {
             if index != 0 {
-                output.push(' ');
+                output
+                    .write_char(' ')
+                    .expect("writing to an in-memory buffer cannot fail");
             }
-            token.append_to(&mut output);
+            token.append_to(output);
         }
+    }
+
+    fn render(tokens: &[NormalizedToken<'_>]) -> String {
+        let mut output = String::with_capacity(Self::serialized_len(tokens));
+        Self::write_tokens(tokens, &mut output);
         output
+    }
+
+    fn render_arc(tokens: &[NormalizedToken<'_>]) -> Arc<str> {
+        let byte_len = Self::serialized_len(tokens);
+        if byte_len <= STACK_NORMALIZED_QUERY_BYTES {
+            let mut buffer = StackUtf8::<STACK_NORMALIZED_QUERY_BYTES> {
+                bytes: [0u8; STACK_NORMALIZED_QUERY_BYTES],
+                len: 0,
+            };
+            Self::write_tokens(tokens, &mut buffer);
+            let text = std::str::from_utf8(&buffer.bytes[..buffer.len])
+                .expect("normalized query buffer is valid UTF-8");
+            return Arc::from(text);
+        }
+        Arc::from(Self::render(tokens))
     }
 
     fn normalize_parameter(&mut self) {
@@ -886,6 +966,27 @@ mod tests {
                     normalize_query_for_plan_cache(language, query),
                     "{language:?}: {query}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn stack_normalized_identity_matches_fallback_across_buffer_boundary() {
+        assert_eq!(initial_token_capacity(0), 8);
+        assert_eq!(initial_token_capacity(72), 24);
+        assert_eq!(initial_token_capacity(100_000), 256);
+
+        for count in [1usize, 32, 60, 80, 140] {
+            let values = (0..count)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO t VALUES ({values})");
+            let expected = normalize_query("sql", &sql);
+            let identity = QueryIdentity::new("sql", &sql);
+            assert_eq!(identity.normalized_query(), expected);
+            if expected.len() > STACK_NORMALIZED_QUERY_BYTES {
+                assert!(identity.normalized_query().len() > STACK_NORMALIZED_QUERY_BYTES);
             }
         }
     }
