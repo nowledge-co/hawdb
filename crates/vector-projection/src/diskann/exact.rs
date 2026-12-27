@@ -102,12 +102,14 @@ pub(super) fn filtered_work(nodes: usize, eligible: usize, ordinal_ids: bool) ->
 /// IDs equal ordinals) that traversal did not score and leaves the
 /// exact nearest `top_k` in `scratch.beam`. Scored vertices that the beam has
 /// already dropped are worse than `top_k` retained ones.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn complete(
     graph: &impl DiskAnnRead,
     query: &hawdb_core::vector::PreparedVectorQuery<'_>,
     top_k: usize,
     filter: Option<(CandidateSet<'_>, bool)>,
     scratch: &mut Scratch,
+    distance_scratch: &mut DiskAnnDistanceScratch,
     options: DiskAnnSearchOptions<'_>,
     report: &mut DiskAnnSearchReport,
 ) -> Result<()> {
@@ -120,6 +122,7 @@ pub(super) fn complete(
     let mut scorer = QueryScorer {
         graph,
         query,
+        scratch: distance_scratch,
         task: options.task,
     };
     let mut evaluate = |ordinal, report: &mut DiskAnnSearchReport| -> Result<()> {

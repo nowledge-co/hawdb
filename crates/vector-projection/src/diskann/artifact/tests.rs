@@ -1145,3 +1145,211 @@ fn diskann_rabitq_view_cached_segments_match_uncached_raw_reads() {
     drop(opened);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn f16_scratch_distances_and_mem_batch_match_single_bits_and_error_contracts() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb_hdann003_f16_scratch_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count = 128usize;
+    for (dim, metric) in [
+        (12usize, VectorDistance::Cosine),
+        (128usize, VectorDistance::Cosine),
+        (128usize, VectorDistance::Euclidean),
+    ] {
+        let entries: Vec<(u64, Vec<f32>)> = (0..count as u64)
+            .map(|id| {
+                let mut v: Vec<f32> = (0..dim)
+                    .map(|d| (((id * 37 + d as u64 * 19) % 127) as f32 / 127.0) - 0.5)
+                    .collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+                for x in &mut v {
+                    *x /= norm;
+                }
+                (id, v)
+            })
+            .collect();
+        let query: Vec<f32> = (0..dim).map(|d| ((d as f32) * 0.13 + 0.25).sin()).collect();
+        let prepared =
+            hawdb_core::vector::PreparedVectorQuery::for_distance(metric, &query, || Ok(()))
+                .unwrap();
+        let graph = DiskAnnIndex::build(
+            dim,
+            metric,
+            entries.clone(),
+            DiskAnnBuildConfig::default(),
+            None,
+        )
+        .unwrap();
+
+        // DiskAnnIndex::distances_prepared must be bit-identical to 4 single calls.
+        let batch = [0u32, 3, 41, 127];
+        let mem_batch = graph.distances_prepared(&prepared, batch, None).unwrap();
+        let mem_single = batch.map(|ord| graph.distance_prepared(&prepared, ord, None).unwrap());
+        assert_eq!(
+            mem_batch.map(f64::to_bits),
+            mem_single.map(f64::to_bits),
+            "mem batch dim={dim} metric={metric:?}"
+        );
+        // Out-of-bounds ordinal must still fail cleanly.
+        assert!(graph
+            .distances_prepared(&prepared, [0, 1, count as u32, 3], None)
+            .is_err());
+
+        let rabitq_stage = dir.join(format!("rabitq_{dim}_{metric:?}.stage"));
+        let rabitq_cfg = crate::ProjectionBuildConfig::new(dim, crate::ProjectionIdentity::new(1))
+            .with_metric(match metric {
+                VectorDistance::Cosine => crate::ProjectionMetric::Cosine,
+                VectorDistance::Euclidean => crate::ProjectionMetric::SquaredL2,
+            })
+            .with_bit_width(crate::RaBitQBitWidth::Four)
+            .with_segment_rows(64);
+        let mut rabitq_writer =
+            crate::ProjectionWriter::create_staged(&rabitq_stage, rabitq_cfg).unwrap();
+        for (id, vec) in &entries {
+            rabitq_writer.push(*id, vec).unwrap();
+        }
+        let (rabitq_path, _) = rabitq_writer.finish_staged().unwrap();
+        let mut rabitq_file = std::fs::File::open(&rabitq_path).unwrap();
+        let rabitq_len = rabitq_file.metadata().unwrap().len();
+        let ann_path = dir.join(format!("graph_{dim}_{metric:?}.hdann003"));
+        {
+            let mut out = std::fs::File::create(&ann_path).unwrap();
+            graph
+                .write_f16_artifact_with_rabitq(
+                    &mut out,
+                    identity(),
+                    &mut rabitq_file,
+                    rabitq_len,
+                    None,
+                )
+                .unwrap();
+            out.sync_all().unwrap();
+        }
+        let file = {
+            #[cfg(feature = "storage-io")]
+            {
+                hawdb_storage::file_io::File::open(&ann_path).unwrap()
+            }
+            #[cfg(not(feature = "storage-io"))]
+            {
+                std::fs::File::open(&ann_path).unwrap()
+            }
+        };
+        let opened =
+            FileDiskAnn::open_admitted_file(file, identity(), &Admission::default()).unwrap();
+
+        let mut scratch = DiskAnnDistanceScratch::default();
+        for ord in [0u32, 7, 63, 127] {
+            let expected = opened.distance_prepared(&prepared, ord, None).unwrap();
+            let actual = opened
+                .distance_prepared_with_scratch(&prepared, ord, &mut scratch, None)
+                .unwrap();
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "f16 single scratch dim={dim} metric={metric:?} ord={ord}"
+            );
+        }
+        let f16_expected = opened.distances_prepared(&prepared, batch, None).unwrap();
+        let f16_actual = opened
+            .distances_prepared_with_scratch(&prepared, batch, &mut scratch, None)
+            .unwrap();
+        assert_eq!(
+            f16_actual.map(f64::to_bits),
+            f16_expected.map(f64::to_bits),
+            "f16 batch scratch dim={dim} metric={metric:?}"
+        );
+        assert!(opened
+            .distances_prepared_with_scratch(&prepared, [0, 1, 2, count as u32], &mut scratch, None)
+            .is_err());
+
+        // Search results must match the unbatched fallback wrapper bit-for-bit.
+        struct Unbatched<'a, R>(&'a R);
+        impl<R: DiskAnnRead> DiskAnnRead for Unbatched<'_, R> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn dimension(&self) -> usize {
+                self.0.dimension()
+            }
+            fn max_degree(&self) -> usize {
+                self.0.max_degree()
+            }
+            fn metric(&self) -> VectorDistance {
+                self.0.metric()
+            }
+            fn entry_point(&self) -> Option<u32> {
+                self.0.entry_point()
+            }
+            fn ids_are_sorted(&self) -> bool {
+                self.0.ids_are_sorted()
+            }
+            fn id(&self, ordinal: u32) -> Result<u64> {
+                self.0.id(ordinal)
+            }
+            fn neighbors(&self, ordinal: u32) -> Result<impl Iterator<Item = u32>> {
+                self.0.neighbors(ordinal)
+            }
+            fn distance(
+                &self,
+                query: &[f32],
+                ordinal: u32,
+                task: Option<&RuntimeTaskContext>,
+            ) -> Result<f64> {
+                self.0.distance(query, ordinal, task)
+            }
+            fn distance_prepared(
+                &self,
+                query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+                ordinal: u32,
+                task: Option<&RuntimeTaskContext>,
+            ) -> Result<f64> {
+                self.0.distance_prepared(query, ordinal, task)
+            }
+        }
+        let opts = DiskAnnSearchOptions {
+            beam_width: 32,
+            max_visited: 10_000,
+            ..DiskAnnSearchOptions::default()
+        };
+        let mem_out = search_diskann(&graph, &query, 10, None, opts).unwrap();
+        let mem_ref = search_diskann(&Unbatched(&graph), &query, 10, None, opts).unwrap();
+        assert_eq!(mem_out.report, mem_ref.report);
+        assert_eq!(
+            mem_out
+                .hits
+                .iter()
+                .map(|h| (h.id, h.distance.to_bits()))
+                .collect::<Vec<_>>(),
+            mem_ref
+                .hits
+                .iter()
+                .map(|h| (h.id, h.distance.to_bits()))
+                .collect::<Vec<_>>()
+        );
+
+        let f16_out = search_diskann(&opened, &query, 10, None, opts).unwrap();
+        let f16_ref = search_diskann(&Unbatched(&opened), &query, 10, None, opts).unwrap();
+        assert_eq!(f16_out.report, f16_ref.report);
+        assert_eq!(
+            f16_out
+                .hits
+                .iter()
+                .map(|h| (h.id, h.distance.to_bits()))
+                .collect::<Vec<_>>(),
+            f16_ref
+                .hits
+                .iter()
+                .map(|h| (h.id, h.distance.to_bits()))
+                .collect::<Vec<_>>()
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
