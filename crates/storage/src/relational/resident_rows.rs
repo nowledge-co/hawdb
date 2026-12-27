@@ -92,6 +92,31 @@ impl RelationalRowPages {
         }
     }
 
+    /// Classifies an insertion into `page`, returning `NoOp` when the existing
+    /// row is bit-identical so callers skip CoW cloning of both the page and
+    /// `page_bytes`.
+    fn classify_insert(
+        page: &BTreeMap<RelationalKey, RelationalRow>,
+        key: &RelationalKey,
+        row: &RelationalRow,
+    ) -> InsertPlan {
+        match page.get_key_value(key) {
+            Some((stored, previous)) => {
+                if rows_bit_identical(previous, row) {
+                    return InsertPlan::NoOp(previous.clone());
+                }
+                InsertPlan::Mutate {
+                    removed: Some(relational_row_entry_bytes(stored, previous)),
+                    added: relational_row_entry_bytes(stored, row),
+                }
+            }
+            None => InsertPlan::Mutate {
+                removed: None,
+                added: relational_row_entry_bytes(key, row),
+            },
+        }
+    }
+
     /// Exact sum of [`relational_row_entry_bytes`] over all resident rows.
     pub(super) fn entry_bytes(&self) -> u128 {
         self.entry_bytes
@@ -670,7 +695,14 @@ impl RelationalRowPages {
         let index = self
             .page_index(&key)
             .expect("non-empty relational row pages have a target page");
-        let (removed, added) = Self::insert_entry_bytes(&self.pages[index], &key, &row);
+        let (removed, added) = match Self::classify_insert(&self.pages[index], &key, &row) {
+            InsertPlan::NoOp(previous) => {
+                // Bit-identical update: preserve the shared CoW page,
+                // directory, and `page_bytes` Arc untouched (#2163).
+                return Some(previous);
+            }
+            InsertPlan::Mutate { removed, added } => (removed, added),
+        };
         let new_page_bytes = {
             let pb = self.ensure_page_bytes();
             pb[index]
@@ -742,6 +774,29 @@ impl RelationalRowPages {
             })
             .count()
     }
+}
+
+enum InsertPlan {
+    NoOp(RelationalRow),
+    Mutate {
+        removed: Option<usize>,
+        added: usize,
+    },
+}
+
+fn rows_bit_identical(left: &RelationalRow, right: &RelationalRow) -> bool {
+    let lv = left.values();
+    let rv = right.values();
+    if lv.len() != rv.len() {
+        return false;
+    }
+    lv.iter().zip(rv.iter()).all(|(a, b)| match (a, b) {
+        (RelationalValue::DoublePrecision(x), RelationalValue::DoublePrecision(y)) => {
+            x.to_bits() == y.to_bits()
+        }
+        (RelationalValue::Vector(x), RelationalValue::Vector(y)) => x.encoded() == y.encoded(),
+        _ => a == b,
+    })
 }
 
 fn page_entry_bytes(page: &BTreeMap<RelationalKey, RelationalRow>) -> usize {
@@ -836,5 +891,57 @@ mod tests {
             assert_eq!(got, page_entry_bytes(page), "after remove page {idx}");
         }
         assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
+    }
+
+    #[test]
+    fn noop_update_preserves_shared_snapshot_page_and_page_bytes_arc() {
+        let mut pages = RelationalRowPages::default();
+        for id in 0..512i64 {
+            pages.insert(
+                key(id),
+                RelationalRow::new(vec![
+                    RelationalValue::BigInt(id),
+                    RelationalValue::DoublePrecision(0.0),
+                    RelationalValue::Text("stable".to_string()),
+                ]),
+            );
+        }
+        let snapshot = pages.clone();
+        let total_pages = pages.page_count();
+        assert_eq!(pages.shared_page_count(&snapshot), total_pages);
+        let pb_before = pages.page_bytes.as_ref().unwrap().clone();
+
+        // Bit-identical single-row updates must leave every page and page_bytes Arc shared.
+        let prev = pages.insert(
+            key(42),
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(42),
+                RelationalValue::DoublePrecision(0.0),
+                RelationalValue::Text("stable".to_string()),
+            ]),
+        );
+        assert!(prev.is_some());
+        assert_eq!(pages.shared_page_count(&snapshot), total_pages);
+        assert!(Arc::ptr_eq(pages.page_bytes.as_ref().unwrap(), &pb_before));
+
+        // Sign-bit difference (-0.0 vs +0.0) must NOT be treated as a no-op.
+        pages.insert(
+            key(42),
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(42),
+                RelationalValue::DoublePrecision(-0.0),
+                RelationalValue::Text("stable".to_string()),
+            ]),
+        );
+        assert_eq!(pages.shared_page_count(&snapshot), total_pages - 1);
+        let updated = pages.get(&key(42)).unwrap();
+        match &updated.values()[1] {
+            RelationalValue::DoublePrecision(v) => {
+                assert_eq!(v.to_bits(), (-0.0f64).to_bits());
+            }
+            other => panic!("unexpected value {other:?}"),
+        }
+        assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
+        assert_eq!(snapshot.entry_bytes(), snapshot.recomputed_entry_bytes());
     }
 }

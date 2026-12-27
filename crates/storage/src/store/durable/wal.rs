@@ -37,7 +37,7 @@ use hawdb_storage::{
         available_storage_space, StorageDebtController, StoragePressureSignals,
         StoragePressureSnapshot,
     },
-    telemetry::WalAppendTelemetry,
+    telemetry::{WalAppendTelemetry, WalSyncKind, WalSyncTelemetry},
 };
 use std::io::Write;
 use std::sync::Arc;
@@ -216,6 +216,28 @@ impl DurableStore {
         self.wal_sync_group.is_some()
     }
 
+    fn record_wal_sync_telemetry(
+        &self,
+        kind: WalSyncKind,
+        success: bool,
+        sync_data_micros: u64,
+        namespace_sync_micros: u64,
+        total_micros: u64,
+        wal_bytes: u64,
+    ) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_wal_sync(WalSyncTelemetry {
+                kind,
+                success,
+                sync_data_micros,
+                namespace_sync_micros,
+                total_micros,
+                wal_bytes,
+                generation: self.wal_generation,
+            });
+        }
+    }
+
     pub(in crate::store) fn finish_wal_sync_group(&mut self) -> Result<WalSyncGroupFlush> {
         let Some(group) = self.wal_sync_group.take() else {
             return Ok(WalSyncGroupFlush::default());
@@ -225,26 +247,53 @@ impl DurableStore {
         }
         wal_group_sync_failpoint()?;
         let started = std::time::Instant::now();
-        self.protect_wal_sync(self.wal_bytes, self.next_lsn)?;
-        let file = self.wal_append_file.as_ref().ok_or_else(|| {
-            HawDBError::Storage(
-                "WAL sync group has entries without an open append handle".to_string(),
-            )
-        })?;
-        self.require_captured_wal_append(file)?;
-        file.file().sync_data()?;
-        if group.requires_parent_sync() || !self.wal_namespace_known_durable {
-            #[cfg(test)]
-            crate::store::read_dependencies::source_sync_failpoint(
-                crate::store::read_dependencies::SourceSyncFailure::Directory,
-            )?;
-            self.sync_wal_namespace()?;
-            self.wal_namespace_known_durable = true;
-        }
-        self.require_captured_wal_append(file)?;
+        let has_telemetry = self.telemetry.is_some();
+        let mut sync_data_micros = 0u64;
+        let mut namespace_sync_micros = 0u64;
+        let wal_bytes = self.wal_bytes;
+        let sync_result: Result<()> = (|| {
+            self.protect_wal_sync(self.wal_bytes, self.next_lsn)?;
+            let file = self.wal_append_file.as_ref().ok_or_else(|| {
+                HawDBError::Storage(
+                    "WAL sync group has entries without an open append handle".to_string(),
+                )
+            })?;
+            self.require_captured_wal_append(file)?;
+            let data_started = has_telemetry.then(std::time::Instant::now);
+            let data_result = file.file().sync_data();
+            if let Some(t) = data_started {
+                sync_data_micros = elapsed_micros(t);
+            }
+            data_result?;
+            if group.requires_parent_sync() || !self.wal_namespace_known_durable {
+                #[cfg(test)]
+                crate::store::read_dependencies::source_sync_failpoint(
+                    crate::store::read_dependencies::SourceSyncFailure::Directory,
+                )?;
+                let ns_started = has_telemetry.then(std::time::Instant::now);
+                let ns_result = self.sync_wal_namespace();
+                if let Some(t) = ns_started {
+                    namespace_sync_micros = elapsed_micros(t);
+                }
+                ns_result?;
+                self.wal_namespace_known_durable = true;
+            }
+            self.require_captured_wal_append(file)?;
+            Ok(())
+        })();
+        let total_micros = elapsed_micros(started);
+        self.record_wal_sync_telemetry(
+            WalSyncKind::SyncGroup,
+            sync_result.is_ok(),
+            sync_data_micros,
+            namespace_sync_micros,
+            total_micros,
+            wal_bytes,
+        );
+        sync_result?;
         self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
         process_crash_failpoint("after_wal_sync");
-        Ok(group.into_flush(elapsed_micros(started)))
+        Ok(group.into_flush(total_micros))
     }
 
     pub(in crate::store) fn wal_age_millis(&self) -> Option<u64> {
@@ -598,13 +647,23 @@ impl DurableStore {
                 "projection source WAL length changed outside the committed boundary".into(),
             ));
         }
-        self.protect_wal_sync(self.wal_bytes, self.next_lsn)?;
+        let has_telemetry = self.telemetry.is_some();
+        let started = has_telemetry.then(std::time::Instant::now);
+        let mut sync_data_micros = 0u64;
+        let mut namespace_sync_micros = 0u64;
+        let wal_bytes = self.wal_bytes;
         let synchronization: Result<()> = (|| {
+            self.protect_wal_sync(self.wal_bytes, self.next_lsn)?;
             #[cfg(test)]
             crate::store::read_dependencies::source_sync_failpoint(
                 crate::store::read_dependencies::SourceSyncFailure::Wal,
             )?;
-            file.file().sync_data()?;
+            let data_started = has_telemetry.then(std::time::Instant::now);
+            let data_result = file.file().sync_data();
+            if let Some(t) = data_started {
+                sync_data_micros = elapsed_micros(t);
+            }
+            data_result?;
             // Relaxed creation can leave the WAL name unsynchronized even
             // though the complete transaction was flushed to the OS.
             if !self.wal_namespace_known_durable {
@@ -612,11 +671,26 @@ impl DurableStore {
                 crate::store::read_dependencies::source_sync_failpoint(
                     crate::store::read_dependencies::SourceSyncFailure::Directory,
                 )?;
-                self.sync_wal_namespace()?;
+                let ns_started = has_telemetry.then(std::time::Instant::now);
+                let ns_result = self.sync_wal_namespace();
+                if let Some(t) = ns_started {
+                    namespace_sync_micros = elapsed_micros(t);
+                }
+                ns_result?;
                 self.wal_namespace_known_durable = true;
             }
             self.require_captured_wal_append(&file)
         })();
+        if let Some(t) = started {
+            self.record_wal_sync_telemetry(
+                WalSyncKind::SourcePrefix,
+                synchronization.is_ok(),
+                sync_data_micros,
+                namespace_sync_micros,
+                elapsed_micros(t),
+                wal_bytes,
+            );
+        }
         synchronization.map_err(|error| {
             let message =
                 format!("projection source synchronization outcome is uncertain: {error}");
@@ -1129,22 +1203,48 @@ impl DurableStore {
         let mut fsync_micros = 0;
         if self.durability == DurabilityPolicy::SyncOnEveryWrite {
             let started = std::time::Instant::now();
-            // A relaxed interval publishes a fence; synchronous-only stores
-            // normally have none. Avoid an fstat per commit when there is no
-            // fence to validate against.
-            if self.load_wal_recovery_fence()?.is_some() {
-                self.protect_wal_sync(file.file().metadata()?.len(), self.next_lsn + 1)?;
-            }
-            file.file().sync_data()?;
-            if created || !self.wal_namespace_known_durable {
-                #[cfg(test)]
-                crate::store::read_dependencies::source_sync_failpoint(
-                    crate::store::read_dependencies::SourceSyncFailure::Directory,
-                )?;
-                self.sync_wal_namespace()?;
-                self.wal_namespace_known_durable = true;
-            }
+            let has_telemetry = self.telemetry.is_some();
+            let mut sync_data_micros = 0u64;
+            let mut namespace_sync_micros = 0u64;
+            let wal_bytes = self.wal_bytes;
+            let sync_result: Result<()> = (|| {
+                // A relaxed interval publishes a fence; synchronous-only stores
+                // normally have none. Avoid an fstat per commit when there is no
+                // fence to validate against.
+                if self.load_wal_recovery_fence()?.is_some() {
+                    self.protect_wal_sync(file.file().metadata()?.len(), self.next_lsn + 1)?;
+                }
+                let data_started = has_telemetry.then(std::time::Instant::now);
+                let data_result = file.file().sync_data();
+                if let Some(t) = data_started {
+                    sync_data_micros = elapsed_micros(t);
+                }
+                data_result?;
+                if created || !self.wal_namespace_known_durable {
+                    #[cfg(test)]
+                    crate::store::read_dependencies::source_sync_failpoint(
+                        crate::store::read_dependencies::SourceSyncFailure::Directory,
+                    )?;
+                    let ns_started = has_telemetry.then(std::time::Instant::now);
+                    let ns_result = self.sync_wal_namespace();
+                    if let Some(t) = ns_started {
+                        namespace_sync_micros = elapsed_micros(t);
+                    }
+                    ns_result?;
+                    self.wal_namespace_known_durable = true;
+                }
+                Ok(())
+            })();
             fsync_micros = elapsed_micros(started);
+            self.record_wal_sync_telemetry(
+                WalSyncKind::Append,
+                sync_result.is_ok(),
+                sync_data_micros,
+                namespace_sync_micros,
+                fsync_micros,
+                wal_bytes,
+            );
+            sync_result?;
         }
         self.require_captured_wal_append(file)?;
         Ok(fsync_micros)
@@ -1832,6 +1932,145 @@ mod tests {
             snapshot.state,
             hawdb_storage::pressure::DiskCapacityState::Healthy
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_sync_telemetry_records_append_sync_group_and_source_prefix() {
+        use hawdb_storage::telemetry::{
+            StorageTelemetrySink, WalAppendTelemetry, WalSyncTelemetry,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug, Default)]
+        struct RecordingSink {
+            appends: Mutex<Vec<WalAppendTelemetry>>,
+            syncs: Mutex<Vec<WalSyncTelemetry>>,
+        }
+
+        impl StorageTelemetrySink for RecordingSink {
+            fn record_wal_append(&self, event: WalAppendTelemetry) {
+                self.appends.lock().unwrap().push(event);
+            }
+
+            fn record_wal_sync(&self, event: WalSyncTelemetry) {
+                self.syncs.lock().unwrap().push(event);
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("hawdb-wal-sync-telemetry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = Arc::new(RecordingSink::default());
+        let mut catalog = crate::schema::Catalog::default();
+        let mut store = crate::store::GraphStore::open_with_durability(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+        )
+        .unwrap();
+        store.durable.as_mut().unwrap().telemetry = Some(sink.clone());
+
+        // 1. Direct synchronous WAL append emits WalSyncKind::Append.
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .append_single(
+                &WalOp::CreateNode {
+                    id: crate::ids::NodeId(1),
+                    label: "Item".into(),
+                    properties: Default::default(),
+                },
+                StoragePressureSignals::default(),
+            )
+            .unwrap();
+        {
+            let syncs = sink.syncs.lock().unwrap();
+            assert_eq!(syncs.len(), 1);
+            assert_eq!(syncs[0].kind, WalSyncKind::Append);
+            assert!(syncs[0].success);
+            assert!(syncs[0].wal_bytes > 0);
+            assert!(
+                syncs[0].total_micros
+                    >= syncs[0]
+                        .sync_data_micros
+                        .saturating_add(syncs[0].namespace_sync_micros)
+            );
+        }
+
+        // 2. Sync group flush emits WalSyncKind::SyncGroup.
+        {
+            let durable = store.durable.as_mut().unwrap();
+            assert!(durable.begin_wal_sync_group().unwrap());
+            durable
+                .append_single(
+                    &WalOp::CreateNode {
+                        id: crate::ids::NodeId(2),
+                        label: "Item".into(),
+                        properties: Default::default(),
+                    },
+                    StoragePressureSignals::default(),
+                )
+                .unwrap();
+            let flush = durable.finish_wal_sync_group().unwrap();
+            assert_eq!(flush.entry_count, 1);
+        }
+        {
+            let syncs = sink.syncs.lock().unwrap();
+            assert_eq!(syncs.len(), 2);
+            assert_eq!(syncs[1].kind, WalSyncKind::SyncGroup);
+            assert!(syncs[1].success);
+            assert!(
+                syncs[1].total_micros
+                    >= syncs[1]
+                        .sync_data_micros
+                        .saturating_add(syncs[1].namespace_sync_micros)
+            );
+        }
+
+        // 3. Relaxed source prefix sync emits WalSyncKind::SourcePrefix.
+        drop(store);
+        let mut store = crate::store::GraphStore::open_with_durability(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+        )
+        .unwrap();
+        store.durable.as_mut().unwrap().telemetry = Some(sink.clone());
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .append_single(
+                &WalOp::CreateNode {
+                    id: crate::ids::NodeId(3),
+                    label: "Item".into(),
+                    properties: Default::default(),
+                },
+                StoragePressureSignals::default(),
+            )
+            .unwrap();
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .synchronize_source_prefix()
+            .unwrap();
+        {
+            let syncs = sink.syncs.lock().unwrap();
+            assert_eq!(syncs.len(), 3);
+            assert_eq!(syncs[2].kind, WalSyncKind::SourcePrefix);
+            assert!(syncs[2].success);
+            assert!(
+                syncs[2].total_micros
+                    >= syncs[2]
+                        .sync_data_micros
+                        .saturating_add(syncs[2].namespace_sync_micros)
+            );
+        }
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
