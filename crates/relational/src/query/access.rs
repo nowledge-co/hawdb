@@ -110,6 +110,22 @@ pub(super) fn choose_base_access(
         collect_conjunctive_equalities(predicate, &mut equalities);
         collect_conjunctive_in_lists(predicate, &mut raw_in_lists);
     }
+    if !projection.force_full_scan
+        && planning.cost_context == hawdb_optimizer::RelationalAccessCostContext::default()
+        && schema.unique_constraints.is_empty()
+        && schema.indexes.is_empty()
+        && !schema.primary_key.is_empty()
+        && raw_in_lists.is_empty()
+        && (!prefer_ordered_access || order_by.is_empty())
+        && equalities.len() >= schema.primary_key.len()
+        && schema.primary_key.len() <= 4
+        && let Some(key) =
+            try_bind_primary_key_equalities(&equalities, parameters, schema, table, qualifier)?
+    {
+        let mut candidate = single_primary_key_candidate(schema, key);
+        fields.apply_access_coverage(&mut candidate.descriptor, table, schema)?;
+        return Ok(candidate);
+    }
     let mut bound = BTreeMap::<&str, RelationalValue>::new();
     for (column, value) in equalities {
         if column
@@ -349,14 +365,82 @@ pub(super) fn complete_key(
     columns: &[String],
     bound: &BTreeMap<&str, RelationalValue>,
 ) -> Option<RelationalKey> {
-    if columns.is_empty() {
+    let first = bound.get(columns.first()?.as_str())?;
+    if columns[1..]
+        .iter()
+        .any(|column| !bound.contains_key(column.as_str()))
+    {
         return None;
     }
-    columns
-        .iter()
-        .map(|column| bound.get(column.as_str()).cloned())
-        .collect::<Option<Vec<_>>>()
-        .map(RelationalKey)
+    let mut values = Vec::with_capacity(columns.len());
+    values.push(first.clone());
+    for column in &columns[1..] {
+        values.push(bound[column.as_str()].clone());
+    }
+    Some(RelationalKey(values))
+}
+
+fn try_bind_primary_key_equalities(
+    equalities: &[(&SqlColumnRef, &hawdb_sql::SqlValue)],
+    parameters: &[Value],
+    schema: &RelationalTableSchema,
+    table: &str,
+    qualifier: &str,
+) -> Result<Option<RelationalKey>> {
+    let pk_len = schema.primary_key.len();
+    debug_assert!(pk_len > 0 && pk_len <= 4);
+    let mut slots: [Option<RelationalValue>; 4] = [None, None, None, None];
+    let mut matched = 0usize;
+    for &(column, value) in equalities {
+        if column
+            .qualifier
+            .as_deref()
+            .is_some_and(|candidate| candidate != table && candidate != qualifier)
+        {
+            continue;
+        }
+        let Some(position) = schema.column_position(&column.name) else {
+            continue;
+        };
+        let value = value_to_relational_as(
+            bind_sql_value(value, parameters)?,
+            schema.columns[position].scalar_type,
+        )?;
+        if matches!(value, RelationalValue::Null) {
+            continue;
+        }
+        if !schema.columns[position]
+            .scalar_type
+            .same_value_domain(value.scalar_type())
+        {
+            continue;
+        }
+        let last_match = schema
+            .primary_key
+            .iter()
+            .enumerate()
+            .rfind(|(pk_index, pk_column)| *pk_column == &column.name && slots[*pk_index].is_none())
+            .map(|(pk_index, _)| pk_index);
+        let Some(last_match) = last_match else {
+            continue;
+        };
+        for (pk_index, pk_column) in schema.primary_key.iter().enumerate() {
+            if pk_index != last_match && pk_column == &column.name && slots[pk_index].is_none() {
+                slots[pk_index] = Some(value.clone());
+                matched += 1;
+            }
+        }
+        slots[last_match] = Some(value);
+        matched += 1;
+    }
+    if matched != pk_len {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(pk_len);
+    for slot in slots.into_iter().take(pk_len) {
+        values.push(slot.expect("matched primary-key column"));
+    }
+    Ok(Some(RelationalKey(values)))
 }
 
 pub(super) fn index_access_candidate(

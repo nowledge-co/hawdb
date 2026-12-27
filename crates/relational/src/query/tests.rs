@@ -1499,3 +1499,127 @@ fn migrated_plan_admission_retains_cancellation_before_memory_error() {
         "{error}"
     );
 }
+
+#[test]
+fn complete_key_uses_exact_capacity_and_short_circuits_missing_columns() {
+    let cols = vec!["d_w_id".to_string(), "d_id".to_string()];
+    let mut bound = std::collections::BTreeMap::new();
+    assert!(super::access::complete_key(&[], &bound).is_none());
+    bound.insert("d_w_id", RelationalValue::BigInt(1));
+    assert!(super::access::complete_key(&cols, &bound).is_none());
+    bound.insert("d_id", RelationalValue::BigInt(2));
+    let key = super::access::complete_key(&cols, &bound).expect("complete primary key");
+    assert_eq!(
+        key.0,
+        vec![RelationalValue::BigInt(1), RelationalValue::BigInt(2)]
+    );
+    assert_eq!(key.0.capacity(), cols.len());
+}
+
+#[test]
+fn primary_key_fast_path_preserves_first_write_wins_errors_and_cached_field_plan() {
+    let mut state = RelationalState::default();
+    let ddl = "CREATE TABLE district (d_w_id BIGINT NOT NULL, d_id BIGINT NOT NULL, d_tax DOUBLE PRECISION NOT NULL, PRIMARY KEY (d_w_id, d_id))";
+    let transaction =
+        compile_relational_statement_sql(ddl, &[], &state).expect("compile CREATE TABLE district");
+    state = state
+        .stage_transaction(
+            transaction,
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("apply CREATE TABLE district");
+
+    let parse_select = |sql: &str| match hawdb_sql::prepare_postgres_sql(sql)
+        .expect("parse SELECT")
+        .statement
+    {
+        SqlStatement::Select(select) => select,
+        other => panic!("expected SELECT, got {other:?}"),
+    };
+
+    let read_modes = RelationalQueryReadModes::new(
+        RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+        RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+    );
+    let limits = batched_index_join_limits();
+
+    // Duplicate PK equality preserves first-write-wins key binding and exact cached field-plan parity.
+    let select_dup =
+        parse_select("SELECT d_tax FROM district WHERE d_w_id = 1 AND d_id = 2 AND d_w_id = 99");
+    let fields = plan_relational_field_plan(&select_dup, &state).expect("plan fields");
+    let uncached = super::preparation::prepare_syntax_access_plan(
+        &select_dup,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .expect("uncached access plan");
+    let cached = super::preparation::prepare_syntax_access_plan_with_field_plan(
+        &select_dup,
+        &[],
+        &state,
+        read_modes,
+        limits,
+        Some(&fields),
+    )
+    .expect("cached field-plan access plan");
+    assert_eq!(
+        uncached.base_access.descriptor,
+        cached.base_access.descriptor
+    );
+    match cached.base_access.access {
+        RelationalBaseAccess::PrimaryKey(key) => {
+            assert_eq!(
+                key.0,
+                vec![RelationalValue::BigInt(1), RelationalValue::BigInt(2)]
+            );
+            assert_eq!(key.0.capacity(), 2);
+        }
+        other => panic!("expected PrimaryKey fast-path access, got {other:?}"),
+    }
+
+    // Complete PK still propagates literal binding errors on trailing non-PK equalities.
+    let select_bad_param =
+        parse_select("SELECT d_tax FROM district WHERE d_w_id = 1 AND d_id = 2 AND d_tax = $1");
+    let err = super::preparation::prepare_syntax_access_plan(
+        &select_bad_param,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    // Partial PK falls back to PrimaryKeyRange cleanly.
+    let select_partial = parse_select("SELECT d_tax FROM district WHERE d_w_id = 1");
+    let partial = super::preparation::prepare_syntax_access_plan(
+        &select_partial,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .expect("partial PK access plan");
+    assert_eq!(
+        partial.base_access.descriptor.kind,
+        RelationalAccessPathKind::PrimaryKeyRange
+    );
+
+    // NULL PK equality falls back cleanly rather than selecting PrimaryKey.
+    let select_null = parse_select("SELECT d_tax FROM district WHERE d_w_id = 1 AND d_id = NULL");
+    let null_plan = super::preparation::prepare_syntax_access_plan(
+        &select_null,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .expect("null PK access plan");
+    assert_ne!(
+        null_plan.base_access.descriptor.kind,
+        RelationalAccessPathKind::PrimaryKey
+    );
+}
