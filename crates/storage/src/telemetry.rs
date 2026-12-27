@@ -28,6 +28,31 @@ pub struct WalAppendTelemetry {
     pub generation: u64,
 }
 
+/// Identifies which WAL durability barrier produced a [`WalSyncTelemetry`] event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalSyncKind {
+    Append,
+    SyncGroup,
+    SourcePrefix,
+}
+
+/// Low-overhead wall-clock breakdown for one WAL `sync_data` / directory sync
+/// barrier (#2163), distinguishing file data sync from parent-directory sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalSyncTelemetry {
+    pub kind: WalSyncKind,
+    pub success: bool,
+    pub sync_data_micros: u64,
+    pub namespace_sync_micros: u64,
+    pub total_micros: u64,
+    pub wal_bytes: u64,
+    pub generation: u64,
+}
+
 pub trait StorageTelemetrySink: Debug + Send + Sync {
     fn record_wal_append(&self, event: WalAppendTelemetry);
+
+    /// Records per-phase wall-clock latency for each WAL durability barrier.
+    /// Default no-op keeps existing sinks source-compatible.
+    fn record_wal_sync(&self, _event: WalSyncTelemetry) {}
 }
