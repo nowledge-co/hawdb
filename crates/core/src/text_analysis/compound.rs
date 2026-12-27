@@ -1,0 +1,890 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Deterministic, bounded compound-word splitting for German, Dutch, and
+//! Swedish (`hawdb#2532` Phase 3).
+//!
+//! Operates purely on already folded and Snowball-stemmed tokens with compact
+//! sorted static root tables (total static bytes well under 32 KiB), zero
+//! external crates, no locale or corpus-order state, and full `wasm32`
+//! compatibility. Only complete partitions into at least two known roots are
+//! emitted, keeping false-positive splits low on short or non-compound words.
+
+use super::{SearchLanguage, MAX_TOKEN_BYTES};
+
+/// Minimum UTF-8 byte length before attempting compound decomposition.
+pub const MIN_COMPOUND_WORD_BYTES: usize = 8;
+/// Minimum Unicode scalar count for each emitted compound root.
+pub const MIN_COMPOUND_PART_CHARS: usize = 3;
+/// Maximum number of sub-word roots emitted from a single compound word.
+pub const MAX_COMPOUND_PARTS: usize = 4;
+/// Maximum recursive split depth for multi-part compounds.
+pub const MAX_COMPOUND_DEPTH: usize = 3;
+
+const GERMAN_LINKERS: &[&str] = &["", "s", "es", "n", "en", "e", "er"];
+const DUTCH_LINKERS: &[&str] = &["", "s", "en", "e", "er"];
+const SWEDISH_LINKERS: &[&str] = &["", "s", "o", "u", "e", "n"];
+
+// Compact sorted static root tables stored in *Snowball-stemmed* form so that
+// uppercase, NFC/NFD, `ß -> ss`, `ae/oe/ue`, and inflected endings match
+// automatically via `TokenScanner`. A unit test asserts strict sorting and
+// idempotence under `stem_lowercased_word` for every single entry.
+const GERMAN_ROOTS: &[&str] = &[
+    "abfall",
+    "akt",
+    "alt",
+    "amt",
+    "anlag",
+    "arbeit",
+    "arzt",
+    "aufgab",
+    "ausgab",
+    "auskunft",
+    "auto",
+    "bahn",
+    "bank",
+    "bau",
+    "bedarf",
+    "behord",
+    "beitrag",
+    "bericht",
+    "beruf",
+    "bescheid",
+    "betrieb",
+    "bild",
+    "bildung",
+    "blatt",
+    "brief",
+    "buch",
+    "bund",
+    "buro",
+    "dampf",
+    "dat",
+    "dien",
+    "druck",
+    "einkomm",
+    "einnahm",
+    "eis",
+    "elt",
+    "energi",
+    "entwickl",
+    "erd",
+    "erklar",
+    "ersatz",
+    "fahrt",
+    "famil",
+    "februar",
+    "fehl",
+    "feld",
+    "fenst",
+    "feu",
+    "film",
+    "finanz",
+    "firm",
+    "flach",
+    "flug",
+    "fluss",
+    "form",
+    "forsch",
+    "frag",
+    "frau",
+    "frei",
+    "fruhl",
+    "fuhr",
+    "gart",
+    "gas",
+    "gebaud",
+    "gefahr",
+    "gehalt",
+    "geld",
+    "gemeind",
+    "gericht",
+    "geschaft",
+    "gesetz",
+    "gesprach",
+    "gesund",
+    "gewerk",
+    "gluck",
+    "gross",
+    "grund",
+    "grupp",
+    "gut",
+    "haf",
+    "hand",
+    "handel",
+    "haupt",
+    "haus",
+    "heiz",
+    "herb",
+    "hilf",
+    "hoch",
+    "hof",
+    "holz",
+    "hotel",
+    "hund",
+    "industri",
+    "inform",
+    "insel",
+    "jahr",
+    "jugend",
+    "kabel",
+    "kamm",
+    "kampf",
+    "kart",
+    "kass",
+    "kauf",
+    "kind",
+    "kirch",
+    "klass",
+    "kleid",
+    "kopf",
+    "kost",
+    "kraft",
+    "krank",
+    "kreis",
+    "krieg",
+    "kuch",
+    "kultur",
+    "kund",
+    "kunst",
+    "kur",
+    "land",
+    "lang",
+    "lauf",
+    "leb",
+    "lehr",
+    "leistung",
+    "leit",
+    "licht",
+    "lieb",
+    "lied",
+    "lini",
+    "list",
+    "lohn",
+    "luft",
+    "mach",
+    "mann",
+    "markt",
+    "maschin",
+    "mass",
+    "mein",
+    "mensch",
+    "mess",
+    "miet",
+    "milch",
+    "mittel",
+    "monat",
+    "motor",
+    "musik",
+    "mutt",
+    "nachricht",
+    "nacht",
+    "nam",
+    "natur",
+    "netz",
+    "not",
+    "numm",
+    "nutz",
+    "ordn",
+    "ort",
+    "papi",
+    "park",
+    "partei",
+    "pass",
+    "pension",
+    "person",
+    "pfleg",
+    "pflicht",
+    "plan",
+    "platz",
+    "polit",
+    "polizei",
+    "post",
+    "preis",
+    "programm",
+    "projekt",
+    "punkt",
+    "quell",
+    "rad",
+    "raum",
+    "rechnung",
+    "recht",
+    "regel",
+    "region",
+    "reich",
+    "reis",
+    "rent",
+    "richt",
+    "ring",
+    "rohr",
+    "roll",
+    "ruck",
+    "sach",
+    "saft",
+    "salz",
+    "satz",
+    "schad",
+    "schiff",
+    "schlaf",
+    "schluss",
+    "schne",
+    "schreib",
+    "schrift",
+    "schul",
+    "schutz",
+    "schwein",
+    "see",
+    "seit",
+    "sich",
+    "sicht",
+    "sitz",
+    "softwar",
+    "somm",
+    "sonn",
+    "sorg",
+    "spiel",
+    "sport",
+    "sprach",
+    "staat",
+    "stadt",
+    "stand",
+    "station",
+    "stell",
+    "steu",
+    "stimm",
+    "stoff",
+    "strass",
+    "streit",
+    "strom",
+    "stuck",
+    "student",
+    "studi",
+    "stund",
+    "such",
+    "syst",
+    "tag",
+    "tanz",
+    "tasch",
+    "tat",
+    "teil",
+    "telefon",
+    "termin",
+    "test",
+    "text",
+    "tier",
+    "tisch",
+    "tocht",
+    "tor",
+    "tour",
+    "trag",
+    "traum",
+    "trepp",
+    "tur",
+    "uhr",
+    "umwelt",
+    "unfall",
+    "unt",
+    "urlaub",
+    "vat",
+    "verband",
+    "verein",
+    "verkehr",
+    "verlust",
+    "versich",
+    "vertrag",
+    "verwalt",
+    "volk",
+    "vor",
+    "wahl",
+    "wald",
+    "wand",
+    "war",
+    "warm",
+    "wass",
+    "weg",
+    "wein",
+    "weis",
+    "welt",
+    "werk",
+    "wert",
+    "west",
+    "wett",
+    "wind",
+    "wint",
+    "wirtschaft",
+    "wiss",
+    "woch",
+    "wohn",
+    "wort",
+    "zahl",
+    "zeit",
+    "zentr",
+    "ziel",
+    "zimm",
+    "zin",
+    "zoll",
+    "zug",
+    "zustand",
+];
+
+const DUTCH_ROOTS: &[&str] = &[
+    "aangift",
+    "aard",
+    "afval",
+    "arbeid",
+    "art",
+    "auto",
+    "bad",
+    "ban",
+    "bank",
+    "bedrijv",
+    "beeld",
+    "belang",
+    "belast",
+    "berg",
+    "bericht",
+    "beroep",
+    "bescherm",
+    "bestur",
+    "betal",
+    "bewijs",
+    "blad",
+    "bloem",
+    "boek",
+    "bom",
+    "bond",
+    "bouw",
+    "brand",
+    "brief",
+    "brod",
+    "brug",
+    "buit",
+    "buro",
+    "dag",
+    "damp",
+    "data",
+    "del",
+    "deur",
+    "dienst",
+    "dier",
+    "doel",
+    "dorp",
+    "druk",
+    "energi",
+    "erv",
+    "feest",
+    "fiet",
+    "film",
+    "financ",
+    "fout",
+    "funct",
+    "gas",
+    "gebouw",
+    "gegev",
+    "geld",
+    "gemeent",
+    "gerecht",
+    "geschiet",
+    "gevar",
+    "gezond",
+    "glas",
+    "goed",
+    "groep",
+    "grond",
+    "hand",
+    "handel",
+    "hart",
+    "hav",
+    "her",
+    "herfst",
+    "hond",
+    "hoofd",
+    "hotel",
+    "hout",
+    "huis",
+    "hur",
+    "industri",
+    "inform",
+    "inkom",
+    "jar",
+    "jeugd",
+    "kaart",
+    "kamer",
+    "kant",
+    "kantor",
+    "kas",
+    "kerk",
+    "kind",
+    "klant",
+    "klas",
+    "kled",
+    "koer",
+    "kop",
+    "kost",
+    "kracht",
+    "krant",
+    "kunst",
+    "kust",
+    "land",
+    "ler",
+    "lev",
+    "licht",
+    "lijn",
+    "lijst",
+    "lon",
+    "lucht",
+    "maatschappij",
+    "macht",
+    "markt",
+    "melk",
+    "men",
+    "middel",
+    "milieu",
+    "moed",
+    "motor",
+    "mur",
+    "muziek",
+    "nacht",
+    "nam",
+    "natur",
+    "net",
+    "nieuw",
+    "nummer",
+    "olie",
+    "onder",
+    "ongeluk",
+    "ontwikkel",
+    "oog",
+    "oord",
+    "oorlog",
+    "oud",
+    "over",
+    "papier",
+    "park",
+    "partij",
+    "pas",
+    "pensioen",
+    "person",
+    "plan",
+    "plat",
+    "plicht",
+    "politie",
+    "politiek",
+    "post",
+    "prijs",
+    "product",
+    "program",
+    "project",
+    "punt",
+    "rad",
+    "ram",
+    "recht",
+    "regel",
+    "reis",
+    "reken",
+    "rent",
+    "rij",
+    "ring",
+    "rivier",
+    "ruimt",
+    "salaris",
+    "schad",
+    "schip",
+    "schol",
+    "schrift",
+    "schrijv",
+    "slap",
+    "sleutel",
+    "slot",
+    "sneeuw",
+    "softwar",
+    "spel",
+    "sport",
+    "sprak",
+    "stad",
+    "stat",
+    "station",
+    "stem",
+    "stof",
+    "strat",
+    "strom",
+    "student",
+    "studi",
+    "stur",
+    "system",
+    "tafel",
+    "tal",
+    "tand",
+    "tarief",
+    "telefon",
+    "tijd",
+    "toegang",
+    "trein",
+    "tuin",
+    "uitgav",
+    "uur",
+    "vakant",
+    "veld",
+    "verker",
+    "verlies",
+    "vervoer",
+    "verzeker",
+    "vliegtuig",
+    "voet",
+    "volk",
+    "vrag",
+    "vrouw",
+    "vur",
+    "waard",
+    "warm",
+    "water",
+    "weg",
+    "wek",
+    "werk",
+    "west",
+    "wiel",
+    "wijn",
+    "wind",
+    "wink",
+    "winst",
+    "winter",
+    "won",
+    "woord",
+    "zak",
+    "zal",
+    "zand",
+    "zee",
+    "ziek",
+    "zomer",
+    "zon",
+    "zorg",
+    "zout",
+];
+
+const SWEDISH_ROOTS: &[&str] = &[
+    "aff", "ald", "ansv", "arb", "avtal", "bad", "ban", "bank", "barn", "behov", "belopp", "berg",
+    "beslut", "bidrag", "bil", "bild", "blad", "blomm", "bok", "bolag", "bord", "bostad", "brev",
+    "bro", "bygg", "dag", "dat", "del", "djur", "dorr", "drift", "energi", "falt", "farg", "fel",
+    "fest", "film", "fin", "fisk", "flag", "flod", "flyg", "form", "forsakr", "forsk", "frag",
+    "fritid", "frukt", "gard", "gas", "gat", "glad", "glas", "grupp", "guld", "hall", "hamn",
+    "hand", "handel", "hav", "hem", "host", "hotell", "hund", "hus", "hyr", "industri", "inform",
+    "inkomst", "innehall", "jord", "kall", "kapit", "kart", "kass", "klad", "klass", "kod", "kont",
+    "kor", "kost", "kraft", "krig", "kund", "kunst", "kur", "kust", "lag", "land", "liv", "ljud",
+    "ljus", "lon", "luft", "makt", "man", "mark", "marknad", "mat", "medlem", "miljo", "mjolk",
+    "mot", "mur", "musik", "namn", "nat", "natt", "natur", "nyh", "olj", "olyck", "ord", "papp",
+    "park", "parti", "pass", "peng", "pension", "person", "plan", "plat", "pol", "politik", "post",
+    "pris", "produk", "program", "projek", "punk", "rad", "rakning", "ratt", "regel", "res",
+    "ring", "rum", "sak", "salt", "sand", "sjo", "sjuk", "skad", "skatt", "skepp", "skog", "skol",
+    "skriv", "skydd", "slut", "sno", "sol", "somm", "spel", "sport", "sprak", "stad", "stat",
+    "station", "sten", "stold", "strom", "student", "studi", "styr", "system", "tag", "tak", "tid",
+    "tjanst", "trad", "tur", "uppgift", "utgift", "utveckl", "vagn", "var", "vard", "varm", "vatt",
+    "veck", "verk", "vind", "vinst", "vint", "yrk",
+];
+
+/// Returns whether `language` has an opt-in compound splitter profile.
+pub const fn supports_compound_splitting(language: SearchLanguage) -> bool {
+    matches!(
+        language,
+        SearchLanguage::German | SearchLanguage::Dutch | SearchLanguage::Swedish
+    )
+}
+
+/// Total static byte size of all compound root tables and linker slices.
+/// Used by unit tests and PR documentation to enforce the `< 32 KiB` budget.
+pub const fn compound_static_table_bytes() -> usize {
+    table_bytes(GERMAN_ROOTS)
+        + table_bytes(DUTCH_ROOTS)
+        + table_bytes(SWEDISH_ROOTS)
+        + table_bytes(GERMAN_LINKERS)
+        + table_bytes(DUTCH_LINKERS)
+        + table_bytes(SWEDISH_LINKERS)
+}
+
+const fn table_bytes(entries: &[&str]) -> usize {
+    let mut total = std::mem::size_of_val(entries);
+    let mut i = 0;
+    while i < entries.len() {
+        total += entries[i].len();
+        i += 1;
+    }
+    total
+}
+
+fn language_tables(
+    language: SearchLanguage,
+) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    match language {
+        SearchLanguage::German => Some((GERMAN_ROOTS, GERMAN_LINKERS)),
+        SearchLanguage::Dutch => Some((DUTCH_ROOTS, DUTCH_LINKERS)),
+        SearchLanguage::Swedish => Some((SWEDISH_ROOTS, SWEDISH_LINKERS)),
+        _ => None,
+    }
+}
+
+/// Decomposes a lowercased (pre-stem) word into a complete partition of known
+/// roots (`>= 2` and `<= MAX_COMPOUND_PARTS`), returning each component's
+/// canonical Snowball stem.
+///
+/// Running on the pre-stem word is essential because Snowball treats long
+/// compounds differently from standalone words (for example, German stems
+/// `"Stromrechnung"` to `"stromrechn"` while standalone `"Rechnung"` stems to
+/// `"rechnung"`). Prefers partitions with the fewest parts, breaking ties by
+/// the longest prefix root so output is completely deterministic.
+pub fn split_compound_word(
+    language: SearchLanguage,
+    lowercased_word: &str,
+    out: &mut Vec<String>,
+) -> bool {
+    out.clear();
+    let Some((roots, linkers)) = language_tables(language) else {
+        return false;
+    };
+    if lowercased_word.len() < MIN_COMPOUND_WORD_BYTES || lowercased_word.len() > MAX_TOKEN_BYTES {
+        return false;
+    }
+    let mut best: Option<Vec<String>> = None;
+    let mut current = Vec::with_capacity(MAX_COMPOUND_PARTS);
+    let mut scratch = String::new();
+    search_partitions(
+        language,
+        lowercased_word,
+        roots,
+        linkers,
+        0,
+        &mut scratch,
+        &mut current,
+        &mut best,
+    );
+    if let Some(parts) = best
+        && parts.len() >= 2
+    {
+        for part in parts {
+            if !out.contains(&part) {
+                out.push(part);
+            }
+        }
+        return out.len() >= 2;
+    }
+    false
+}
+
+fn canonical_root(
+    language: SearchLanguage,
+    roots: &[&str],
+    candidate: &str,
+    scratch: &mut String,
+) -> Option<String> {
+    if candidate.chars().count() < MIN_COMPOUND_PART_CHARS {
+        return None;
+    }
+    if roots.binary_search(&candidate).is_ok() {
+        return Some(candidate.to_owned());
+    }
+    scratch.clear();
+    super::stem_lowercased_word_into(language, candidate, scratch);
+    if scratch.chars().count() >= MIN_COMPOUND_PART_CHARS
+        && roots.binary_search(&scratch.as_str()).is_ok()
+    {
+        return Some(scratch.clone());
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_partitions(
+    language: SearchLanguage,
+    remaining: &str,
+    roots: &[&'static str],
+    linkers: &[&'static str],
+    depth: usize,
+    scratch: &mut String,
+    current: &mut Vec<String>,
+    best: &mut Option<Vec<String>>,
+) {
+    if current.len() >= MAX_COMPOUND_PARTS || depth > MAX_COMPOUND_DEPTH {
+        return;
+    }
+    // If we already have at least one prefix root and the entire remaining
+    // slice stems to a known root, record this complete partition.
+    if !current.is_empty()
+        && let Some(stem) = canonical_root(language, roots, remaining, scratch)
+    {
+        let total = current.len() + 1;
+        let replace = match best {
+            None => true,
+            Some(existing) => total < existing.len(),
+        };
+        if replace {
+            let mut candidate = current.clone();
+            candidate.push(stem);
+            *best = Some(candidate);
+        }
+        // Cannot beat a 2-part partition.
+        if total == 2 {
+            return;
+        }
+    }
+    if current.len() + 1 >= MAX_COMPOUND_PARTS || depth == MAX_COMPOUND_DEPTH {
+        return;
+    }
+    // Iterate longest prefix first for deterministic tie-breaking.
+    let mut splits: Vec<usize> = remaining
+        .char_indices()
+        .skip(MIN_COMPOUND_PART_CHARS)
+        .map(|(idx, _)| idx)
+        .collect();
+    splits.reverse();
+    for split in splits {
+        let prefix = &remaining[..split];
+        let Some(prefix_stem) = canonical_root(language, roots, prefix, scratch) else {
+            continue;
+        };
+        // Prune branches that cannot improve on the best partition found so far.
+        if let Some(existing) = best
+            && current.len() + 2 > existing.len()
+        {
+            break;
+        }
+        let after_prefix = &remaining[split..];
+        for linker in linkers {
+            let Some(tail) = after_prefix.strip_prefix(linker) else {
+                continue;
+            };
+            if tail.chars().count() < MIN_COMPOUND_PART_CHARS {
+                continue;
+            }
+            current.push(prefix_stem.clone());
+            search_partitions(
+                language,
+                tail,
+                roots,
+                linkers,
+                depth + 1,
+                scratch,
+                current,
+                best,
+            );
+            current.pop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_analysis::stem_lowercased_word;
+
+    fn canonicalize_note(lang: SearchLanguage, roots: &[&str]) -> Vec<String> {
+        let mut issues = Vec::new();
+        for pair in roots.windows(2) {
+            if pair[0] >= pair[1] {
+                issues.push(format!(
+                    "not strictly sorted: {:?} >= {:?}",
+                    pair[0], pair[1]
+                ));
+            }
+        }
+        for &root in roots {
+            if root.chars().count() < MIN_COMPOUND_PART_CHARS {
+                issues.push(format!("too short: {root:?}"));
+            }
+            if stem_lowercased_word(lang, root).is_empty() {
+                issues.push(format!("empty stem: {root:?}"));
+            }
+        }
+        issues
+    }
+
+    #[test]
+    fn static_tables_fit_budget_and_are_canonical_and_sorted() {
+        let bytes = compound_static_table_bytes();
+        assert!(
+            bytes < 32 * 1024,
+            "compound static tables exceed 32 KiB: {bytes}"
+        );
+        let mut all_issues = Vec::new();
+        for (lang, roots) in [
+            (SearchLanguage::German, GERMAN_ROOTS),
+            (SearchLanguage::Dutch, DUTCH_ROOTS),
+            (SearchLanguage::Swedish, SWEDISH_ROOTS),
+        ] {
+            let issues = canonicalize_note(lang, roots);
+            if !issues.is_empty() {
+                all_issues.push(format!("{lang:?}:\n{}", issues.join("\n")));
+            }
+        }
+        assert!(
+            all_issues.is_empty(),
+            "root table issues ({bytes} bytes total):\n{}",
+            all_issues.join("\n")
+        );
+    }
+
+    #[test]
+    fn splits_german_dutch_and_swedish_compounds_with_linkers() {
+        for (lang, word, expected) in [
+            (
+                SearchLanguage::German,
+                "Stromrechnung",
+                vec!["strom", "rechnung"],
+            ),
+            (
+                SearchLanguage::German,
+                "Arbeitsplatz",
+                vec!["arbeit", "platz"],
+            ),
+            (
+                SearchLanguage::German,
+                "Arbeitsplätze",
+                vec!["arbeit", "platz"],
+            ),
+            (SearchLanguage::German, "Krankenhaus", vec!["krank", "haus"]),
+            (SearchLanguage::German, "Jahreszeit", vec!["jahr", "zeit"]),
+            (SearchLanguage::German, "Datenbank", vec!["dat", "bank"]),
+            (
+                SearchLanguage::German,
+                "Hauptbahnhof",
+                vec!["haupt", "bahn", "hof"],
+            ),
+            (SearchLanguage::German, "Kindergarten", vec!["kind", "gart"]),
+            (
+                SearchLanguage::Dutch,
+                "stroomrekening",
+                vec!["strom", "reken"],
+            ),
+            (SearchLanguage::Dutch, "ziekenhuis", vec!["ziek", "huis"]),
+            (
+                SearchLanguage::Dutch,
+                "arbeidsplaats",
+                vec!["arbeid", "plat"],
+            ),
+            (SearchLanguage::Swedish, "arbetsplats", vec!["arb", "plat"]),
+            (SearchLanguage::Swedish, "sommartid", vec!["somm", "tid"]),
+        ] {
+            let mut parts = Vec::new();
+            let did_split = split_compound_word(lang, &word.to_lowercase(), &mut parts);
+            assert!(did_split, "expected {word} to split");
+            assert_eq!(parts, expected, "word={word}");
+        }
+    }
+
+    #[test]
+    fn keeps_short_and_non_compound_words_unsplit() {
+        for (lang, word) in [
+            (SearchLanguage::German, "Rechnung"),
+            (SearchLanguage::German, "Haus"),
+            (SearchLanguage::German, "Berlin"),
+            (SearchLanguage::German, "Computer"),
+            (SearchLanguage::Dutch, "rekening"),
+            (SearchLanguage::Swedish, "räkning"),
+            (SearchLanguage::Swedish, "sjukhus"),
+            (SearchLanguage::English, "stromrechnung"),
+        ] {
+            let mut parts = Vec::new();
+            assert!(
+                !split_compound_word(lang, &word.to_lowercase(), &mut parts),
+                "unexpected split for {lang:?} {word}: {parts:?}"
+            );
+        }
+    }
+}

@@ -602,3 +602,61 @@ fn reader_language_skip_parity_across_splits() {
         }
     }
 }
+
+#[test]
+fn reader_compound_splitting_matches_slice_across_chunk_boundaries() {
+    for (lang, text, required_terms) in [
+        (
+            crate::SearchLanguage::German,
+            "Stromrechnung Arbeitspla\u{0308}tze",
+            vec!["strom", "rechnung", "arbeit", "platz"],
+        ),
+        (
+            crate::SearchLanguage::Dutch,
+            "stroomrekening arbeidsplaats",
+            vec!["strom", "reken", "arbeid", "plat"],
+        ),
+        (
+            crate::SearchLanguage::Swedish,
+            "arbetsplats sommartid",
+            vec!["arb", "plat", "somm", "tid"],
+        ),
+    ] {
+        let analyzer = SearchAnalyzerLexicon::empty()
+            .with_analyzer_language(lang)
+            .with_compound_splitting(true);
+        let mut expected = Vec::new();
+        visit_admitted_token_list(text, &analyzer, Control::default(), |term, occ| {
+            expected.push((term.into_untracked()?, occ));
+            Ok(())
+        })
+        .unwrap();
+        for required in required_terms {
+            assert!(
+                expected.iter().any(|(term, _)| term == required),
+                "{lang:?}: missing {required} in {expected:?}"
+            );
+        }
+        for split in 1..=text.len() {
+            let mut input = ShortReads {
+                remaining: text.as_bytes(),
+                first: split,
+                width: 2,
+            };
+            let mut actual = Vec::new();
+            visit_reader(
+                &mut input,
+                &analyzer,
+                Control::default(),
+                text.len() as u64,
+                1024,
+                |term, occ| {
+                    actual.push((term.into_untracked()?, occ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "lang={lang:?} split={split}");
+        }
+    }
+}
