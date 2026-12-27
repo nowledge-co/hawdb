@@ -27,12 +27,9 @@ use hawdb_core::{parse_versioned_magic, StorageFormatError, VersionedMagic};
 use hawdb_storage::immutable_object::ObjectReference;
 use hawdb_storage::ports::{verify_object_reference, BlockReader, StoragePortError};
 
+use crate::artifact::{footer_bytes, footer_magic};
 use crate::error::ProjectionError;
 use crate::model::{ProjectionManifest, SegmentDescriptor};
-
-// Matches `crate::artifact::{FOOTER_MAGIC, FOOTER_BYTES}` (`SKRQBF01`).
-const FOOTER_MAGIC: &[u8; 8] = b"SKRQBF01";
-const FOOTER_BYTES: usize = 8 + 4 + FOOTER_MAGIC.len();
 
 /// Explicit read bounds enforced before and after calling [`BlockReader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,12 +241,12 @@ pub struct VerifiedVectorArtifact {
 
 impl VerifiedVectorArtifact {
     fn decode(reference: ObjectReference, bytes: Vec<u8>) -> Result<Self, VectorBlockReadError> {
-        if bytes.len() < FOOTER_BYTES {
+        if bytes.len() < footer_bytes() {
             return Err(VectorBlockReadError::InvalidArtifact(
                 "artifact is shorter than the footer".to_owned(),
             ));
         }
-        let footer_start = bytes.len() - FOOTER_BYTES;
+        let footer_start = bytes.len() - footer_bytes();
         let footer = &bytes[footer_start..];
         let manifest_bytes =
             u64::from_le_bytes(footer[..8].try_into().expect("fixed footer length"));
@@ -265,13 +262,13 @@ impl VerifiedVectorArtifact {
                 ),
             ));
         }
-        if &footer[12..] != FOOTER_MAGIC {
+        if &footer[12..] != footer_magic() {
             return Err(VectorBlockReadError::InvalidArtifact(
                 "footer magic mismatch".to_owned(),
             ));
         }
         let manifest_offset = (bytes.len() as u64)
-            .checked_sub(FOOTER_BYTES as u64)
+            .checked_sub(footer_bytes() as u64)
             .and_then(|offset| offset.checked_sub(manifest_bytes))
             .ok_or_else(|| {
                 VectorBlockReadError::InvalidArtifact("manifest length exceeds artifact".to_owned())
