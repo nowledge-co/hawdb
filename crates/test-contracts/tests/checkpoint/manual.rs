@@ -186,6 +186,7 @@ fn manual_checkpoint_without_background_admission_completes_durable_publication(
     }
 }
 
+#[cfg(feature = "full")]
 fn embedded_governor() -> hawdb::RuntimeGovernor {
     hawdb::RuntimeGovernor::new(
         hawdb::RuntimeGovernorConfig::shared_host(),
@@ -207,6 +208,7 @@ fn embedded_governor() -> hawdb::RuntimeGovernor {
     )
 }
 
+#[cfg(feature = "full")]
 fn embedded_handle(root: &Fixture, governor: hawdb::RuntimeGovernor) -> hawdb::EmbeddedStoreHandle {
     let options =
         hawdb::EmbeddedStoreOpenOptions::graph_only(root.path(), hawdb::GraphMode::WritableCutover)
@@ -220,6 +222,7 @@ fn embedded_handle(root: &Fixture, governor: hawdb::RuntimeGovernor) -> hawdb::E
     handle
 }
 
+#[cfg(feature = "full")]
 fn embedded_state_after_reopen(root: &Fixture) -> (u64, Option<u64>, usize) {
     let mut recovered = Database::open_with_config(
         root.path(),
@@ -245,12 +248,14 @@ fn embedded_state_after_reopen(root: &Fixture) -> (u64, Option<u64>, usize) {
     )
 }
 
+#[cfg(feature = "full")]
 fn copied_embedded_state(root: &Fixture) -> (u64, Option<u64>, usize) {
     let copied = Fixture::new("manual-checkpoint");
     copy_project(root.path(), copied.path());
     embedded_state_after_reopen(&copied)
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn embedded_checkpoint_is_available_with_background_io_saturated() {
     let root = Fixture::new("manual-checkpoint");
@@ -295,6 +300,7 @@ fn embedded_checkpoint_is_available_with_background_io_saturated() {
     );
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn embedded_checkpoint_retains_foreground_io_refusal_and_refunds() {
     let root = Fixture::new("manual-checkpoint");

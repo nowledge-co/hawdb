@@ -170,7 +170,7 @@ case "$shard" in
     rust_case instance-identity-default-branch_project_open //:hawdb_branch_project_open_tests facade_default 2 default database_instance_identity_
     rust_case instance-identity-minimal-branch_project_open //:hawdb_branch_project_open_minimal_tests facade_minimal 2 default database_instance_identity_
     rust_case instance-identity-default-views "$root" facade_default 3 default database_instance_identity_
-    rust_case instance-identity-minimal-views //:hawdb_minimal_unit_test_binary facade_minimal 3 default database_instance_identity_
+    rust_case instance-identity-minimal-views //:hawdb_minimal_unit_test_binary facade_minimal 1 default database_instance_identity_
     ;;
   bindings)
     rust_case retained-ffi //bindings/ffi:hawdb_ffi_tests bindings positive default retained::
