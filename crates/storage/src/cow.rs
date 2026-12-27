@@ -1006,7 +1006,10 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         Self::split_oversized_segment(segments, index);
     }
 
-    pub fn get_mut(&mut self, key: &K) -> Option<CowMapValueMut<'_, V>> {
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<CowMapValueMut<'_, V>>
+    where
+        K: Borrow<Q>,
+    {
         self.settle_consolidation_debt_correction();
         let index = self.segment_index(key)?;
         if !self.segments[index].contains_key(key) {
