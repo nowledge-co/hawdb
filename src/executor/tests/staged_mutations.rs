@@ -172,7 +172,7 @@ fn resolved_endpoints_create_exactly_what_per_row_scans_create() {
             ),
             (
                 relationship(&[("id", "src")], "Missing", &[("id", "dst")]),
-                1,
+                0,
             ),
         ] {
             let rows = rows();

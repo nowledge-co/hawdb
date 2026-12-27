@@ -43,8 +43,6 @@ pub struct StagedMutations {
     mutations: Vec<GraphMutation>,
     ledger: QueryMemoryLedger,
     charge: QueryMemoryLease,
-    /// Endpoint resolution's pattern-map lease, held until the commit.
-    endpoint_charge: Option<QueryMemoryLease>,
     charges_list: bool,
 }
 
@@ -53,7 +51,6 @@ pub struct StagedMutations {
 #[derive(Debug)]
 pub struct StagedCharge {
     _mutations: QueryMemoryLease,
-    _endpoints: Option<QueryMemoryLease>,
 }
 
 /// What [`StagedMutations::resolve_endpoints`] did.
@@ -97,7 +94,6 @@ impl StagedMutations {
             mutations: Vec::new(),
             ledger: ledger.clone(),
             charge,
-            endpoint_charge: None,
             charges_list,
         })
     }
@@ -175,7 +171,6 @@ impl StagedMutations {
             self.mutations,
             StagedCharge {
                 _mutations: self.charge,
-                _endpoints: self.endpoint_charge,
             },
         )
     }
@@ -191,7 +186,7 @@ impl StagedMutations {
         limits: MutationLimits,
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<EndpointResolutionReport> {
-        let (report, endpoint_charge) = super::preflight::resolve_matched_relationship_endpoints(
+        let (report, _copy_charge) = super::preflight::resolve_matched_relationship_endpoints(
             &mut self.mutations,
             catalog,
             store,
@@ -203,9 +198,6 @@ impl StagedMutations {
             None,
             task_context,
         )?;
-        if endpoint_charge.is_some() {
-            self.endpoint_charge = endpoint_charge;
-        }
         Ok(report)
     }
 
@@ -218,7 +210,7 @@ impl StagedMutations {
         limits: MutationLimits,
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<EndpointResolutionReport> {
-        let (report, endpoint_charge) = super::preflight::resolve_matched_relationship_endpoints(
+        let (report, _copy_charge) = super::preflight::resolve_matched_relationship_endpoints(
             &mut self.mutations,
             catalog,
             store,
@@ -230,9 +222,6 @@ impl StagedMutations {
             Some(super::preflight::MatchedEndpointKind::Create),
             task_context,
         )?;
-        if endpoint_charge.is_some() {
-            self.endpoint_charge = endpoint_charge;
-        }
         Ok(report)
     }
 }

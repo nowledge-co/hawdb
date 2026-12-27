@@ -18,15 +18,7 @@ use std::mem::size_of;
 /// represents an unlabelled all-nodes scan, kept distinct from a named `""`
 /// label.
 type PatternKey = (Option<LabelId>, Vec<String>);
-type Matches = BTreeMap<Vec<Value>, MatchedIds>;
-
-#[derive(Debug, Default)]
-struct MatchedIds {
-    ids: Vec<NodeId>,
-    /// Whether any live (existing-label) mutation references this key, so the
-    /// scan may fail closed as soon as `max_affected_rows` is exceeded.
-    enforce_limit: bool,
-}
+type Matches = BTreeMap<Vec<Value>, Vec<NodeId>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::mutation) enum MatchedEndpointKind {
@@ -167,7 +159,7 @@ fn label_is_missing(catalog: &Catalog, label: &str) -> bool {
 }
 
 fn endpoint_entry_bytes(values: &[Value]) -> usize {
-    size_of::<(Vec<Value>, MatchedIds)>() * 3
+    size_of::<(Vec<Value>, Vec<NodeId>)>() * 3
         + values.iter().map(value_memory_bytes).sum::<usize>()
 }
 
@@ -207,11 +199,11 @@ fn lookup_ids<'a>(
             names,
             values,
         } => {
-            let entry = patterns
+            let ids = patterns
                 .get(&(label_id, names))
                 .and_then(|matches| matches.get(&values))
-                .expect("every staged endpoint key was registered before resolution");
-            Some(entry.ids.as_slice())
+                .expect("every live staged endpoint key was registered before resolution");
+            Some(ids.as_slice())
         }
     }
 }
@@ -232,8 +224,9 @@ pub(in crate::mutation) struct EndpointResolutionLedger<'a> {
 /// `accounting.ledger`.
 ///
 /// When `accounting.row_charge` is `Some`, rewritten filter copies are charged
-/// there so `StagedMutations::charged_bytes` reflects them; otherwise they are
-/// charged to the returned lease.
+/// there and this returns `None` (the temporary pattern-map charge drops
+/// before return); otherwise rewritten copies are charged to a separate
+/// returned lease.
 pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
     mutations: &mut [GraphMutation],
     catalog: &Catalog,
@@ -273,8 +266,11 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
         let Some(endpoints) = MatchedEndpoints::from_mutation(mutation, only) else {
             continue;
         };
-        let row_live = !label_is_missing(catalog, endpoints.source_label)
-            && !label_is_missing(catalog, endpoints.target_label);
+        if label_is_missing(catalog, endpoints.source_label)
+            || label_is_missing(catalog, endpoints.target_label)
+        {
+            continue;
+        }
         for (label, filter) in [
             (endpoints.source_label, endpoints.source_filter),
             (endpoints.target_label, endpoints.target_filter),
@@ -298,19 +294,9 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
                 )?;
             }
             let matches = patterns.entry(key).or_default();
-            match matches.entry(values) {
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if row_live {
-                        entry.get_mut().enforce_limit = true;
-                    }
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    index_charge.grow(endpoint_entry_bytes(entry.key()))?;
-                    entry.insert(MatchedIds {
-                        ids: Vec::new(),
-                        enforce_limit: row_live,
-                    });
-                }
+            if let std::collections::btree_map::Entry::Vacant(entry) = matches.entry(values) {
+                index_charge.grow(endpoint_entry_bytes(entry.key()))?;
+                entry.insert(Vec::new());
             }
         }
     }
@@ -357,18 +343,18 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
                 else {
                     return Ok(ScanControl::Continue);
                 };
-                if let Some(entry) = matches.get_mut(&values) {
-                    if entry.enforce_limit && entry.ids.len() == limits.max_affected_rows.get() {
+                if let Some(ids) = matches.get_mut(&values) {
+                    if ids.len() == limits.max_affected_rows.get() {
                         return Err(HawDBError::Execution(format!(
                             "mutation would exceed max_mutation_affected_rows {}",
                             limits.max_affected_rows.get()
                         )));
                     }
                     // Account for Vec's next capacity before retaining another id.
-                    if entry.ids.len() == entry.ids.capacity() {
-                        index_charge.grow(entry.ids.capacity().max(4) * size_of::<NodeId>())?;
+                    if ids.len() == ids.capacity() {
+                        index_charge.grow(ids.capacity().max(4) * size_of::<NodeId>())?;
                     }
-                    entry.ids.push(node.id);
+                    ids.push(node.id);
                 }
                 Ok(ScanControl::Continue)
             };
@@ -400,18 +386,24 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
             report.label_scans += 1;
         }
         runtime_checkpoint(task_context)?;
-        for entry in matches.values_mut() {
+        for ids in matches.values_mut() {
             // Commit visits ids in ascending order, as the label scan did.
-            entry.ids.sort_unstable();
-            entry.ids.dedup();
+            ids.sort_unstable();
+            ids.dedup();
         }
+    }
+
+    enum RowRewrite {
+        Skip,
+        EmptyMerge,
+        Live { creates_nothing: bool },
     }
 
     // Pass 1: validate every live row in commit order before rewriting any
     // row or allocating any per-row id copy.
     let mut affected = 0usize;
     let mut exact = true;
-    let mut creates_nothing_flags = Vec::new();
+    let mut rewrites = Vec::new();
     for (index, mutation) in mutations.iter().enumerate() {
         if index.is_multiple_of(DEFAULT_EXECUTION_BATCH_ROWS) {
             runtime_checkpoint(task_context)?;
@@ -419,11 +411,15 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
         let Some(endpoints) = MatchedEndpoints::from_mutation(mutation, only) else {
             continue;
         };
-        if endpoints.kind == MatchedEndpointKind::Create
-            && (label_is_missing(catalog, endpoints.source_label)
-                || label_is_missing(catalog, endpoints.target_label))
+        if label_is_missing(catalog, endpoints.source_label)
+            || label_is_missing(catalog, endpoints.target_label)
         {
-            creates_nothing_flags.push(None);
+            rewrites.push(match endpoints.kind {
+                MatchedEndpointKind::Create => RowRewrite::Skip,
+                // MERGE keeps its rewritten empty-id invariant for pre-commit
+                // RETURN projections without checking or scanning either side.
+                MatchedEndpointKind::Merge => RowRewrite::EmptyMerge,
+            });
             continue;
         }
         let resolved = [
@@ -458,14 +454,30 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
         // A row with an empty endpoint creates/merges nothing. While every
         // earlier row's count is exact the checks above already raised any
         // error the commit would, so the other side's ids need not be copied.
-        creates_nothing_flags.push(Some(
-            exact && resolved.iter().flatten().any(|ids| ids.is_empty()),
-        ));
+        rewrites.push(RowRewrite::Live {
+            creates_nothing: exact && resolved.iter().flatten().any(|ids| ids.is_empty()),
+        });
     }
 
-    // Pass 2: rewrite rows now that the entire batch fits `limits`.
+    // Pass 2: rewrite rows now that the entire batch fits `limits`. When
+    // `row_charge` is `None`, retain only the rewritten-copy charge so the
+    // temporary pattern-map charge drops before returning.
     let mut row_charge = row_charge;
-    let mut flag_iter = creates_nothing_flags.into_iter();
+    let mut copy_charge = if row_charge.is_none() {
+        Some(
+            ledger
+                .account_with_budget_option(
+                    QueryMemoryClass::BlockingState,
+                    "matched endpoint copies",
+                    ledger.budget_bytes(),
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+                )
+                .reserve(0)?,
+        )
+    } else {
+        None
+    };
+    let mut rewrite_iter = rewrites.into_iter();
     for (index, mutation) in mutations.iter_mut().enumerate() {
         if index.is_multiple_of(DEFAULT_EXECUTION_BATCH_ROWS) {
             runtime_checkpoint(task_context)?;
@@ -473,23 +485,30 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
         let Some(endpoints) = MatchedEndpointsMut::from_mutation(mutation, only) else {
             continue;
         };
-        let Some(creates_nothing) = flag_iter.next().expect("checked every target mutation") else {
-            continue;
+        let (resolved, creates_nothing) = match rewrite_iter
+            .next()
+            .expect("checked every target mutation")
+        {
+            RowRewrite::Skip => continue,
+            RowRewrite::EmptyMerge => ([Some(&[][..]), Some(&[][..])], true),
+            RowRewrite::Live { creates_nothing } => (
+                [
+                    lookup_ids(
+                        &patterns,
+                        catalog,
+                        endpoints.source_label,
+                        endpoints.source_filter,
+                    ),
+                    lookup_ids(
+                        &patterns,
+                        catalog,
+                        endpoints.target_label,
+                        endpoints.target_filter,
+                    ),
+                ],
+                creates_nothing,
+            ),
         };
-        let resolved = [
-            lookup_ids(
-                &patterns,
-                catalog,
-                endpoints.source_label,
-                endpoints.source_filter,
-            ),
-            lookup_ids(
-                &patterns,
-                catalog,
-                endpoints.target_label,
-                endpoints.target_filter,
-            ),
-        ];
         for (ids, filter) in resolved
             .into_iter()
             .zip([endpoints.source_filter, endpoints.target_filter])
@@ -504,13 +523,15 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
             let growth = property_filter_memory_bytes(&rewritten).saturating_sub(before);
             match row_charge.as_deref_mut() {
                 Some(charge) => charge.grow(growth)?,
-                None => index_charge.grow(growth)?,
+                None => copy_charge.as_mut().expect("copy charge").grow(growth)?,
             }
             *filter = Some(rewritten);
             report.rewritten_endpoints += 1;
         }
     }
-    Ok((report, Some(index_charge)))
+    drop(patterns);
+    drop(index_charge);
+    Ok((report, copy_charge))
 }
 
 /// Resolve against the same statement snapshot that staging/commit will use.
