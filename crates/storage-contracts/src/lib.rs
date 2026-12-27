@@ -25,6 +25,7 @@
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod adjacency;
+pub mod crdt;
 pub mod mutation;
 pub mod object;
 pub mod ports;
@@ -38,6 +39,10 @@ pub mod snapshot;
 pub mod spill_io;
 
 pub use adjacency::{AdjacencyDirection, OrderedAdjacencyEntry};
+pub use crdt::{
+    CausalOrder, CrdtError, CrdtMerge, CrdtResult, HybridLogicalClock, LwwRegister, LwwTombstone,
+    ReplicaId, VersionVector, MAX_REPLICAS,
+};
 pub use hawdb_core::ids::{NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord};
 pub use object::{identity_digest, identity_hasher, ObjectKind, ObjectReference};
 pub use ports::{
