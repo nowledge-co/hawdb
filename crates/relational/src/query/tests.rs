@@ -1623,3 +1623,106 @@ fn primary_key_fast_path_preserves_first_write_wins_errors_and_cached_field_plan
         RelationalAccessPathKind::PrimaryKey
     );
 }
+
+#[test]
+fn cached_bound_select_caches_streaming_projection_for_single_table_paths() {
+    let mut state = RelationalState::default();
+    let ddl = "CREATE TABLE district (d_w_id BIGINT NOT NULL, d_id BIGINT NOT NULL, d_tax DOUBLE PRECISION NOT NULL, d_next_o_id BIGINT NOT NULL, PRIMARY KEY (d_w_id, d_id))";
+    let transaction =
+        compile_relational_statement_sql(ddl, &[], &state).expect("compile CREATE TABLE district");
+    state = state
+        .stage_transaction(
+            transaction,
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("apply CREATE TABLE district");
+    let insert = compile_relational_statement_sql(
+        "INSERT INTO district VALUES (1, 1, 0.08, 100)",
+        &[],
+        &state,
+    )
+    .expect("compile INSERT district");
+    state = state
+        .stage_transaction(
+            insert,
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("apply INSERT district");
+
+    let read_modes = RelationalQueryReadModes::new(
+        RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+        RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+    );
+    let limits = batched_index_join_limits();
+    let memory = hawdb_executor::ExecutionMemoryConfig::default();
+    let resources = RelationalQueryResourceContext::new(
+        RelationalJoinEnumerationConfig::default(),
+        limits,
+        &memory,
+        None,
+    );
+
+    for (sql, params) in [
+        (
+            "SELECT d_tax, d_next_o_id FROM district WHERE d_w_id = $1 AND d_id = $2",
+            vec![Value::Int(1), Value::Int(1)],
+        ),
+        ("SELECT d_tax, d_next_o_id FROM district", vec![]),
+        (
+            "SELECT d_tax, d_next_o_id FROM district ORDER BY d_w_id, d_id",
+            vec![],
+        ),
+    ] {
+        let prepared_sql = hawdb_sql::prepare_postgres_sql(sql).expect("parse SELECT");
+        let SqlStatement::Select(raw_select) = &prepared_sql.statement else {
+            panic!("expected SELECT");
+        };
+        let slot = hawdb_sql::BoundRelationalPlanSlot::default();
+        let (first, first_snap) = super::preparation::prepare_cached_bound_select_with_snapshot(
+            raw_select,
+            &slot,
+            &params,
+            &state,
+            read_modes,
+            resources,
+            RelationalSqlStageTimings::default(),
+        )
+        .expect("first prepare");
+        assert!(first.bound.streaming_projection.is_some());
+        let first_ptr = std::sync::Arc::as_ptr(&first.bound);
+        let mut first_exec = first
+            .execution
+            .admit(&state, read_modes, resources)
+            .unwrap();
+        first_exec.planning_snapshot = Some(first_snap);
+        let first_out =
+            super::execution::execute_borrowed_select_timed(first, &params, first_exec).unwrap();
+
+        let (second, second_snap) = super::preparation::prepare_cached_bound_select_with_snapshot(
+            raw_select,
+            &slot,
+            &params,
+            &state,
+            read_modes,
+            resources,
+            RelationalSqlStageTimings::default(),
+        )
+        .expect("second prepare");
+        assert!(std::ptr::eq(
+            first_ptr,
+            std::sync::Arc::as_ptr(&second.bound)
+        ));
+        let mut second_exec = second
+            .execution
+            .admit(&state, read_modes, resources)
+            .unwrap();
+        second_exec.planning_snapshot = Some(second_snap);
+        let second_out =
+            super::execution::execute_borrowed_select_timed(second, &params, second_exec).unwrap();
+
+        assert_eq!(second_out.rows, first_out.rows);
+        assert_eq!(second_out.rows.len(), 1);
+    }
+}

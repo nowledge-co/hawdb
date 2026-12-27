@@ -473,3 +473,29 @@ fn conjunctive_in_lists_extract_only_positive_conjuncts() {
     assert_eq!(lists[0].0.name, "thread_storage_id");
     assert_eq!(lists[0].1.len(), 2);
 }
+
+#[test]
+fn visit_conjunctive_equalities_matches_collect_order_and_duplicates() {
+    let predicate = and(
+        and(
+            compare("a", SqlComparisonOp::Eq, 1),
+            compare("b", SqlComparisonOp::Eq, 2),
+        ),
+        and(
+            compare("a", SqlComparisonOp::Eq, 3),
+            or(
+                compare("ignored", SqlComparisonOp::Eq, 4),
+                compare("also_ignored", SqlComparisonOp::Eq, 5),
+            ),
+        ),
+    );
+    let mut collected = Vec::new();
+    collect_conjunctive_equalities(&predicate, &mut collected);
+    let mut visited = Vec::new();
+    visit_conjunctive_equalities(&predicate, &mut |col, val| visited.push((col, val)));
+    assert_eq!(visited, collected);
+    assert_eq!(visited.len(), 3);
+    assert_eq!(visited[0].0.name, "a");
+    assert_eq!(visited[1].0.name, "b");
+    assert_eq!(visited[2].0.name, "a");
+}
