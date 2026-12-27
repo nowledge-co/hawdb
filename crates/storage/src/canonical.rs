@@ -2528,6 +2528,29 @@ impl CanonicalSegmentReader {
     ) -> Result<Option<T>, CanonicalSegmentError> {
         self.ensure_healthy()?;
         let result = (|| {
+            if !point_read_scope::is_open() {
+                let (descriptor, _) = self.find_descriptor_for_id(kind, id)?;
+                let Some(descriptor) = descriptor else {
+                    return Ok(None);
+                };
+                let read = self.read_segment_with_report(&descriptor)?;
+                let directory = self.point_directory_for(&descriptor, &read.payload)?;
+                let values_validated = directory.is_some();
+                return point_directory::locate_point_frame(
+                    self.manifest.generation,
+                    &descriptor,
+                    &read.payload,
+                    directory.as_deref(),
+                    id,
+                )?
+                .map(|frame| {
+                    consume(
+                        &read.payload[frame.payload_start..frame.payload_end],
+                        values_validated,
+                    )
+                })
+                .transpose();
+            }
             let segment =
                 match point_read_scope::retained_segment(self.point_read_identity, kind, id) {
                     Some(segment) => segment,
@@ -3151,11 +3174,12 @@ impl CanonicalSegmentReader {
         CanonicalSegmentError,
     > {
         point_read_scope::record_descriptor_seek();
-        let mut lower_bound = Vec::with_capacity(9);
-        lower_bound.push(kind.tag());
-        lower_bound.extend_from_slice(&id.to_be_bytes());
-        // Point reads select a segment by id range only; skip bloom copies.
-        let (selected, report) = self.next_descriptor_from_selected(kind, &lower_bound, false)?;
+        let mut lower_bound = [0u8; 9];
+        lower_bound[0] = kind.tag();
+        lower_bound[1..].copy_from_slice(&id.to_be_bytes());
+        // Point reads select a segment by id range only; skip bloom and key copies.
+        let (selected, report) =
+            self.next_descriptor_from_selected(kind, &lower_bound, false, false)?;
         let descriptor = selected.and_then(|(_, descriptor)| {
             (descriptor.min_record_id <= id && id <= descriptor.max_record_id).then_some(descriptor)
         });
@@ -3167,7 +3191,7 @@ impl CanonicalSegmentReader {
         kind: CanonicalSegmentKind,
         lower_bound: &[u8],
     ) -> CanonicalDescriptorSeekResult {
-        self.next_descriptor_from_selected(kind, lower_bound, true)
+        self.next_descriptor_from_selected(kind, lower_bound, true, true)
     }
 
     fn next_descriptor_from_selected(
@@ -3175,6 +3199,7 @@ impl CanonicalSegmentReader {
         kind: CanonicalSegmentKind,
         lower_bound: &[u8],
         with_blooms: bool,
+        keep_key: bool,
     ) -> CanonicalDescriptorSeekResult {
         let limits = GraphDescriptorTreeReadLimits {
             max_descriptors: NonZeroU64::new(1)
@@ -3191,7 +3216,10 @@ impl CanonicalSegmentReader {
                         value,
                         with_blooms,
                     ) {
-                        Ok(descriptor) => selected = Some((key.to_vec(), descriptor)),
+                        Ok(descriptor) => {
+                            let retained_key = if keep_key { key.to_vec() } else { Vec::new() };
+                            selected = Some((retained_key, descriptor));
+                        }
                         Err(error) => decode_error = Some(error),
                     }
                     Ok(GraphDescriptorTreeScanControl::Stop)
