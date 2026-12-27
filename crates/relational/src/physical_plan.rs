@@ -1458,29 +1458,56 @@ pub(crate) fn validate_prepared_select_parts(
         ));
     }
     let physical_plan = access_plan.physical_join_plan()?;
-    if physical_plan.root.relation_count() != statement.joins.len().saturating_add(1) {
+    let relation_count = physical_plan.root.relation_count();
+    if relation_count != statement.joins.len().saturating_add(1) {
         return Err(HawDBError::Execution(format!(
             "physical relational join plan has {} relations for a {}-join SELECT",
-            physical_plan.root.relation_count(),
+            relation_count,
             statement.joins.len()
         )));
     }
-    let mut bindings = BTreeSet::new();
-    let mut duplicate = None;
-    physical_plan.root.visit_relations(&mut |relation| {
-        if !bindings.insert(relation.binding) {
-            duplicate = Some(relation.binding);
+    if relation_count > 1 {
+        let mut seen_bindings = 0u64;
+        let mut overflow_bindings: Option<BTreeSet<_>> = None;
+        let mut duplicate = None;
+        physical_plan.root.visit_relations(&mut |relation| {
+            let id = relation.binding.get();
+            if let Some(set) = overflow_bindings.as_mut() {
+                if !set.insert(relation.binding) {
+                    duplicate = Some(relation.binding);
+                }
+            } else if id < u64::BITS {
+                let bit = 1u64 << id;
+                if (seen_bindings & bit) != 0 {
+                    duplicate = Some(relation.binding);
+                } else {
+                    seen_bindings |= bit;
+                }
+            } else {
+                let mut set = BTreeSet::new();
+                let mut bits = seen_bindings;
+                while bits != 0 {
+                    let existing = bits.trailing_zeros();
+                    set.insert(BindingId::new(existing));
+                    bits &= bits - 1;
+                }
+                set.insert(relation.binding);
+                overflow_bindings = Some(set);
+            }
+        });
+        if let Some(binding) = duplicate {
+            return Err(HawDBError::Execution(format!(
+                "physical relational join plan repeats binding {}",
+                binding.get()
+            )));
         }
-    });
-    if let Some(binding) = duplicate {
-        return Err(HawDBError::Execution(format!(
-            "physical relational join plan repeats binding {}",
-            binding.get()
-        )));
     }
     physical_plan.validate()?;
     validate_prepared_physical_join_plan_accesses(&physical_plan.root, true)?;
-    planned_tree_operator_cardinality_profiles_with_cost_contexts(physical_plan, cost_contexts)?;
+    validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+        physical_plan,
+        cost_contexts,
+    )?;
     if let Some(selection) = &access_plan.join_selection {
         if selection.join_bindings.len() != statement.joins.len() {
             return Err(HawDBError::Execution(format!(
@@ -1570,12 +1597,30 @@ pub fn validate_prepared_physical_join_plan_accesses(
     }
 }
 
+fn access_columns_match<'a>(
+    access_columns: &BTreeSet<String>,
+    columns: impl Iterator<Item = &'a str> + Clone,
+) -> bool {
+    columns
+        .clone()
+        .all(|column| access_columns.contains(column))
+        && access_columns
+            .iter()
+            .all(|target| columns.clone().any(|column| column == target.as_str()))
+}
+
 pub fn base_access_matches_descriptor(candidate: &RelationalAccessCandidate) -> bool {
     match (&candidate.descriptor.kind, &candidate.access) {
         (RelationalAccessPathKind::PrimaryKey, RelationalBaseAccess::PrimaryKey(key)) => {
             candidate.descriptor.equality_prefix_len == key.0.len()
-                && candidate.descriptor.access_columns
-                    == candidate.descriptor.index_columns.iter().cloned().collect()
+                && access_columns_match(
+                    &candidate.descriptor.access_columns,
+                    candidate
+                        .descriptor
+                        .index_columns
+                        .iter()
+                        .map(String::as_str),
+                )
         }
         (RelationalAccessPathKind::PrimaryKey, RelationalBaseAccess::PrimaryKeyIn(keys)) => {
             candidate.descriptor.equality_prefix_len == candidate.descriptor.index_columns.len()
@@ -1583,8 +1628,14 @@ pub fn base_access_matches_descriptor(candidate: &RelationalAccessCandidate) -> 
                 && keys
                     .iter()
                     .all(|key| key.0.len() == candidate.descriptor.equality_prefix_len)
-                && candidate.descriptor.access_columns
-                    == candidate.descriptor.index_columns.iter().cloned().collect()
+                && access_columns_match(
+                    &candidate.descriptor.access_columns,
+                    candidate
+                        .descriptor
+                        .index_columns
+                        .iter()
+                        .map(String::as_str),
+                )
         }
         (RelationalAccessPathKind::Index, RelationalBaseAccess::Index { name, scan }) => {
             candidate.descriptor.name == *name
@@ -1614,14 +1665,18 @@ pub fn join_access_matches_descriptor(candidate: &RelationalJoinAccessCandidate)
     match (&candidate.descriptor.kind, &candidate.access) {
         (RelationalAccessPathKind::PrimaryKey, RelationalJoinAccess::PrimaryKey(columns)) => {
             candidate.descriptor.equality_prefix_len == columns.len()
-                && candidate.descriptor.access_columns
-                    == columns.iter().map(|(column, _)| column.clone()).collect()
+                && access_columns_match(
+                    &candidate.descriptor.access_columns,
+                    columns.iter().map(|(column, _)| column.as_str()),
+                )
         }
         (RelationalAccessPathKind::Index, RelationalJoinAccess::Index { name, columns }) => {
             candidate.descriptor.name == *name
                 && candidate.descriptor.equality_prefix_len == columns.len()
-                && candidate.descriptor.access_columns
-                    == columns.iter().map(|(column, _)| column.clone()).collect()
+                && access_columns_match(
+                    &candidate.descriptor.access_columns,
+                    columns.iter().map(|(column, _)| column.as_str()),
+                )
         }
         (RelationalAccessPathKind::FullScan, RelationalJoinAccess::FullScan) => {
             candidate.descriptor.equality_prefix_len == 0
@@ -1656,6 +1711,78 @@ pub fn planned_tree_operator_cardinality_profiles(
         tree,
         &RelationalJoinCostContexts::default(),
     )
+}
+
+/// Validates operator-profile IDs, slot coverage, and join cost agreement
+/// without cloning table names or access descriptors.
+pub(crate) fn validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+    tree: &RelationalPhysicalJoinPlan,
+    cost_contexts: &RelationalJoinCostContexts,
+) -> Result<()> {
+    let relation_count = tree.root.relation_count();
+    let mut seen_mask = if relation_count > 0 { 1u64 } else { 0u64 };
+    let mut seen_heap = (relation_count > u64::BITS as usize).then(|| {
+        let mut seen = vec![false; relation_count];
+        seen[0] = true;
+        seen
+    });
+    let cost = tree.root.visit_costs(cost_contexts, &mut |node, _cost| {
+        if let RelationalPhysicalJoinNode::Join { operator_id, .. } = node {
+            let index = operator_id.get().checked_sub(1).ok_or_else(|| {
+                HawDBError::Execution("physical join has an invalid operator id".to_string())
+            })?;
+            if index >= relation_count {
+                return Err(HawDBError::Execution(format!(
+                    "physical join operator {} is outside the plan profile",
+                    operator_id.get()
+                )));
+            }
+            if let Some(seen) = seen_heap.as_mut() {
+                if seen[index] {
+                    return Err(HawDBError::Execution(format!(
+                        "physical join repeats operator {}",
+                        operator_id.get()
+                    )));
+                }
+                seen[index] = true;
+            } else {
+                let bit = 1u64 << index;
+                if (seen_mask & bit) != 0 {
+                    return Err(HawDBError::Execution(format!(
+                        "physical join repeats operator {}",
+                        operator_id.get()
+                    )));
+                }
+                seen_mask |= bit;
+            }
+        }
+        Ok(())
+    })?;
+    if cost != tree.cost_breakdown {
+        return Err(HawDBError::Execution(
+            "physical join operator estimates diverge from the selected join cost".to_string(),
+        ));
+    }
+    if let Some(seen) = seen_heap {
+        if let Some(index) = seen.iter().position(|present| !present) {
+            return Err(HawDBError::Execution(format!(
+                "physical join plan has no operator profile at index {index}"
+            )));
+        }
+    } else {
+        let expected_mask = if relation_count == u64::BITS as usize {
+            u64::MAX
+        } else {
+            (1u64 << relation_count) - 1
+        };
+        if seen_mask != expected_mask {
+            let index = (expected_mask & !seen_mask).trailing_zeros() as usize;
+            return Err(HawDBError::Execution(format!(
+                "physical join plan has no operator profile at index {index}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn planned_tree_operator_cardinality_profiles_with_cost_contexts(

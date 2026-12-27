@@ -248,11 +248,24 @@ fn hash_join_validation_allows_base_index_for_inner_build_and_rejects_for_left_b
 
 #[test]
 fn profiles_reject_invalid_ids_duplicates_and_cost_drift() {
+    let default_contexts = RelationalJoinCostContexts::default();
     let valid = sample(4);
     planned_tree_operator_cardinality_profiles(&valid).unwrap();
+    validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+        &valid,
+        &default_contexts,
+    )
+    .unwrap();
     let mut cost = valid.clone();
     cost.cost_breakdown.cpu ^= 1;
     assert!(error(planned_tree_operator_cardinality_profiles(&cost)).contains("estimates diverge"));
+    assert!(error(
+        validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+            &cost,
+            &default_contexts,
+        )
+    )
+    .contains("estimates diverge"));
     let mut outside = valid.clone();
     let RelationalPhysicalJoinNode::Join { operator_id, .. } = &mut outside.root else {
         unreachable!()
@@ -260,6 +273,13 @@ fn profiles_reject_invalid_ids_duplicates_and_cost_drift() {
     *operator_id = RelationalOperatorId::from_plan_index(usize::MAX);
     assert!(error(planned_tree_operator_cardinality_profiles(&outside))
         .contains("outside the plan profile"));
+    assert!(error(
+        validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+            &outside,
+            &default_contexts,
+        )
+    )
+    .contains("outside the plan profile"));
     let mut duplicate = valid.clone();
     let RelationalPhysicalJoinNode::Join { operator_id, .. } = &mut duplicate.root else {
         unreachable!()
@@ -269,6 +289,13 @@ fn profiles_reject_invalid_ids_duplicates_and_cost_drift() {
         error(planned_tree_operator_cardinality_profiles(&duplicate))
             .contains("repeats operator 1")
     );
+    assert!(error(
+        validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+            &duplicate,
+            &default_contexts,
+        )
+    )
+    .contains("repeats operator 1"));
 }
 
 #[test]

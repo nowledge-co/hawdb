@@ -282,10 +282,10 @@ impl<'a> RelationalPipelineState<'a> {
         }
     }
 
-    pub(super) fn operator_cardinality_profiles(
-        &self,
+    pub(super) fn take_operator_cardinality_profiles(
+        &mut self,
     ) -> Vec<RelationalOperatorCardinalityProfile> {
-        self.operator_cardinality_profiles.clone()
+        std::mem::take(&mut self.operator_cardinality_profiles)
     }
 
     pub(super) fn finish(&self) -> Result<()> {
