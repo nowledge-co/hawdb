@@ -59,6 +59,7 @@ pub(super) struct DeferredBranchAdmission {
     pub(super) durability: DurabilityPolicy,
     pub(super) scheduler: LocalQosScheduler,
     pub(super) telemetry: Option<Arc<dyn TelemetrySink>>,
+    pub(super) wal_sync_telemetry_enabled: bool,
     pub(super) disk_capacity_observer:
         Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
     pub(super) governor: Option<hawdb_qos::RuntimeGovernor>,
@@ -747,6 +748,10 @@ fn recover_default_branch(
     crate::store::StoreTelemetry::set_telemetry_sink(
         &mut candidate.runtime.get_mut()?.store,
         pending.telemetry.clone(),
+    );
+    crate::store::StoreTelemetry::set_wal_sync_telemetry_enabled(
+        &mut candidate.runtime.get_mut()?.store,
+        pending.wal_sync_telemetry_enabled,
     );
     candidate
         .runtime

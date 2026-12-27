@@ -2627,6 +2627,7 @@ impl GraphStore {
             segment_cache_admission_rejection_count: cache.admission_rejection_count,
             segment_cache_digest_mismatch_count: cache.digest_mismatch_count,
             graph_index_reads: self.graph_index_read_metrics.snapshot(),
+            wal_sync: self.wal_sync_metrics(),
             relational_rows: self
                 .relational_row_pages
                 .residency_report(self.commit_epoch, &self.relational_state),

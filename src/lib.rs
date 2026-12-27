@@ -822,11 +822,12 @@ pub use store::{
     StoragePressureSnapshot, StoragePressureState, StorageProbe, StorageReclamationWatermark,
     StorageRecoveryReport, StorageResidencyMode, StorageResidencyReport, StorageRestoreReport,
     StorageScrubReport, UnservedGraphPropertyIndex, WalDoctorOptions, WalRepairAcknowledgement,
-    WalReplayConfig, WalTailRepairPlan, WalTailRepairReason, WalTailRepairReport,
-    DENSE_ADJACENCY_DEGREE_THRESHOLD, DERIVED_ARTIFACT_REPAIR_PROTOCOL,
-    RELATIONAL_CONSTRAINT_QUALIFICATION_PROTOCOL, RELATIONAL_INDEX_VIEW_QUALIFICATION_PROTOCOL,
-    STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION, STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION,
-    SYNC_STATISTICS_MAX_RECORDS, WAL_DOCTOR_REPAIR_PROTOCOL,
+    WalReplayConfig, WalSyncKind, WalSyncMetricsSnapshot, WalSyncPhaseSnapshot, WalTailRepairPlan,
+    WalTailRepairReason, WalTailRepairReport, DENSE_ADJACENCY_DEGREE_THRESHOLD,
+    DERIVED_ARTIFACT_REPAIR_PROTOCOL, RELATIONAL_CONSTRAINT_QUALIFICATION_PROTOCOL,
+    RELATIONAL_INDEX_VIEW_QUALIFICATION_PROTOCOL, STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION,
+    STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION, SYNC_STATISTICS_MAX_RECORDS,
+    WAL_DOCTOR_REPAIR_PROTOCOL,
 };
 #[cfg(feature = "opentelemetry")]
 pub use telemetry::OpenTelemetryMetrics;

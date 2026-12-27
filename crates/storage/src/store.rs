@@ -37,7 +37,10 @@ struct RuntimeGovernorBackgroundPermit {
 
 impl hawdb_storage::background::BackgroundWorkPermit for RuntimeGovernorBackgroundPermit {}
 
-struct RootStorageTelemetry(Arc<dyn TelemetrySink>);
+struct RootStorageTelemetry {
+    sink: Arc<dyn TelemetrySink>,
+    wal_sync_metrics: Arc<hawdb_storage::telemetry::WalSyncMetrics>,
+}
 
 impl std::fmt::Debug for RootStorageTelemetry {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,7 +50,7 @@ impl std::fmt::Debug for RootStorageTelemetry {
 
 impl hawdb_storage::telemetry::StorageTelemetrySink for RootStorageTelemetry {
     fn record_wal_append(&self, event: hawdb_storage::telemetry::WalAppendTelemetry) {
-        self.0.record_kernel(hawdb_telemetry::KernelTelemetry {
+        self.sink.record_kernel(hawdb_telemetry::KernelTelemetry {
             operation: hawdb_telemetry::KernelTelemetryOperation::WalAppend,
             success: event.success,
             elapsed_micros: event.elapsed_micros,
@@ -56,6 +59,10 @@ impl hawdb_storage::telemetry::StorageTelemetrySink for RootStorageTelemetry {
             fsync_micros: event.fsync_micros,
             generation: Some(event.generation),
         });
+    }
+
+    fn record_wal_sync(&self, event: hawdb_storage::telemetry::WalSyncTelemetry) {
+        self.wal_sync_metrics.record(event);
     }
 }
 
@@ -1249,6 +1256,7 @@ pub struct GraphStore {
     canonical_adjacency: Option<CanonicalAdjacencyReader>,
     persistent_property_projection: Option<PersistentPropertyProjectionReader>,
     graph_index_read_metrics: Arc<GraphIndexReadMetrics>,
+    wal_sync_metrics: Arc<hawdb_storage::telemetry::WalSyncMetrics>,
     canonical_base_out_of_core: bool,
     /// Opened strictly read-only for relational recovery without loading
     /// graph checkpoint/WAL state. Any graph/Cypher read fails closed.
@@ -1364,11 +1372,25 @@ pub use hawdb_storage::scan::GraphScanControl;
 #[doc(hidden)]
 pub trait StoreTelemetry {
     fn set_telemetry_sink(&mut self, telemetry: Option<std::sync::Arc<dyn TelemetrySink>>);
+
+    fn set_wal_sync_telemetry_enabled(&mut self, _enabled: bool) {}
+
+    fn wal_sync_metrics(&self) -> WalSyncMetricsSnapshot {
+        WalSyncMetricsSnapshot::default()
+    }
 }
 
 impl StoreTelemetry for GraphStore {
     fn set_telemetry_sink(&mut self, telemetry: Option<std::sync::Arc<dyn TelemetrySink>>) {
         GraphStore::set_telemetry_sink(self, telemetry);
+    }
+
+    fn set_wal_sync_telemetry_enabled(&mut self, enabled: bool) {
+        GraphStore::set_wal_sync_telemetry_enabled(self, enabled);
+    }
+
+    fn wal_sync_metrics(&self) -> WalSyncMetricsSnapshot {
+        GraphStore::wal_sync_metrics(self)
     }
 }
 
@@ -1510,6 +1532,7 @@ pub use hawdb_storage::{
         OptimizerStatisticsRecomputeCounts, RelationalRowStorageResidencyReport,
         StorageResidencyReport, UnservedGraphPropertyIndex,
     },
+    telemetry::{WalSyncKind, WalSyncMetricsSnapshot, WalSyncPhaseSnapshot},
 };
 
 pub use hawdb_storage::graph_overlay::{GraphNodeIterator, GraphRelationshipIterator};
@@ -2676,6 +2699,7 @@ impl GraphStore {
             canonical_adjacency: None,
             persistent_property_projection: None,
             graph_index_read_metrics: Arc::new(GraphIndexReadMetrics::default()),
+            wal_sync_metrics: Arc::default(),
             canonical_base_out_of_core: false,
             relational_only_recovery,
             skipped_v9_graph_format_error,
@@ -3190,8 +3214,26 @@ impl GraphStore {
 
     pub fn set_telemetry_sink(&mut self, telemetry: Option<Arc<dyn TelemetrySink>>) {
         if let Some(durable) = &mut self.durable {
-            durable.telemetry = telemetry.map(|sink| Arc::new(RootStorageTelemetry(sink)) as _);
+            durable.telemetry = telemetry.map(|sink| {
+                Arc::new(RootStorageTelemetry {
+                    sink,
+                    wal_sync_metrics: Arc::clone(&self.wal_sync_metrics),
+                }) as _
+            });
         }
+    }
+
+    pub fn set_wal_sync_telemetry_enabled(&mut self, enabled: bool) {
+        if let Some(durable) = &mut self.durable {
+            durable.wal_sync_metrics = enabled.then(|| Arc::clone(&self.wal_sync_metrics));
+        }
+    }
+
+    pub fn wal_sync_metrics(&self) -> WalSyncMetricsSnapshot {
+        let enabled = self.durable.as_ref().is_some_and(|durable| {
+            durable.wal_sync_metrics.is_some() || durable.telemetry.is_some()
+        });
+        self.wal_sync_metrics.snapshot(enabled)
     }
 
     pub fn disk_capacity_policy(&self) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {
@@ -3551,6 +3593,7 @@ impl GraphStore {
             canonical_adjacency: self.canonical_adjacency.clone(),
             persistent_property_projection: self.persistent_property_projection.clone(),
             graph_index_read_metrics: Arc::clone(&self.graph_index_read_metrics),
+            wal_sync_metrics: Arc::clone(&self.wal_sync_metrics),
             canonical_base_out_of_core: self.canonical_base_out_of_core,
             relational_only_recovery: self.relational_only_recovery,
             skipped_v9_graph_format_error: self.skipped_v9_graph_format_error.clone(),

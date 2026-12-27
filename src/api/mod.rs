@@ -433,6 +433,7 @@ pub struct Database {
     derived_artifact_root_pins:
         BTreeMap<u64, Option<Arc<hawdb_storage::branch_root_pins::RootPin>>>,
     telemetry: Option<Arc<dyn TelemetrySink>>,
+    wal_sync_telemetry_enabled: bool,
     disk_capacity_observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
     runtime_governor: Option<hawdb_qos::RuntimeGovernor>,
     retained_runtime: Arc<retained_query::RetainedRuntime>,
@@ -943,6 +944,7 @@ impl Default for Database {
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
             disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),

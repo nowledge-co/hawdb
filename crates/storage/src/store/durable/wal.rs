@@ -216,6 +216,10 @@ impl DurableStore {
         self.wal_sync_group.is_some()
     }
 
+    fn has_wal_sync_telemetry(&self) -> bool {
+        self.telemetry.is_some() || self.wal_sync_metrics.is_some()
+    }
+
     fn record_wal_sync_telemetry(
         &self,
         kind: WalSyncKind,
@@ -225,16 +229,19 @@ impl DurableStore {
         total_micros: u64,
         wal_bytes: u64,
     ) {
+        let event = WalSyncTelemetry {
+            kind,
+            success,
+            sync_data_micros,
+            namespace_sync_micros,
+            total_micros,
+            wal_bytes,
+            generation: self.wal_generation,
+        };
         if let Some(telemetry) = &self.telemetry {
-            telemetry.record_wal_sync(WalSyncTelemetry {
-                kind,
-                success,
-                sync_data_micros,
-                namespace_sync_micros,
-                total_micros,
-                wal_bytes,
-                generation: self.wal_generation,
-            });
+            telemetry.record_wal_sync(event);
+        } else if let Some(metrics) = &self.wal_sync_metrics {
+            metrics.record(event);
         }
     }
 
@@ -247,7 +254,7 @@ impl DurableStore {
         }
         wal_group_sync_failpoint()?;
         let started = std::time::Instant::now();
-        let has_telemetry = self.telemetry.is_some();
+        let has_telemetry = self.has_wal_sync_telemetry();
         let mut sync_data_micros = 0u64;
         let mut namespace_sync_micros = 0u64;
         let wal_bytes = self.wal_bytes;
@@ -649,7 +656,7 @@ impl DurableStore {
             ));
         }
         self.protect_wal_sync(self.wal_bytes, self.next_lsn)?;
-        let has_telemetry = self.telemetry.is_some();
+        let has_telemetry = self.has_wal_sync_telemetry();
         let started = has_telemetry.then(std::time::Instant::now);
         let mut sync_data_micros = 0u64;
         let mut namespace_sync_micros = 0u64;
@@ -1209,7 +1216,7 @@ impl DurableStore {
         let mut fsync_micros = 0;
         if self.durability == DurabilityPolicy::SyncOnEveryWrite {
             let started = std::time::Instant::now();
-            let has_telemetry = self.telemetry.is_some();
+            let has_telemetry = self.has_wal_sync_telemetry();
             let mut sync_data_micros = 0u64;
             let mut namespace_sync_micros = 0u64;
             let wal_bytes = self.wal_bytes.saturating_add(record_bytes);
@@ -2081,6 +2088,167 @@ mod tests {
                         .saturating_add(syncs[2].namespace_sync_micros)
             );
         }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_sync_metrics_toggle_and_root_sink_avoid_double_counting() {
+        use hawdb_telemetry::{QueryTelemetry, TelemetrySink};
+        use std::sync::Arc;
+
+        #[derive(Debug, Default)]
+        struct NoopRootSink;
+
+        impl TelemetrySink for NoopRootSink {
+            fn record_query(&self, _event: QueryTelemetry<'_>) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-wal-sync-metrics-toggle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = crate::schema::Catalog::default();
+        let mut store = crate::store::GraphStore::open_with_durability(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+        )
+        .unwrap();
+
+        // 1. Default disabled state records nothing.
+        assert!(!store.wal_sync_metrics().enabled);
+        assert_eq!(store.wal_sync_metrics().total_count(), 0);
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .append_single(
+                &WalOp::CreateNode {
+                    id: crate::ids::NodeId(1),
+                    label: "Item".into(),
+                    properties: Default::default(),
+                },
+                StoragePressureSignals::default(),
+            )
+            .unwrap();
+        assert_eq!(store.wal_sync_metrics().total_count(), 0);
+        assert!(!store.storage_residency_report().wal_sync.enabled);
+
+        // 2. Enabling without any custom sink records Append + SyncGroup directly.
+        store.set_wal_sync_telemetry_enabled(true);
+        assert!(store.wal_sync_metrics().enabled);
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .append_single(
+                &WalOp::CreateNode {
+                    id: crate::ids::NodeId(2),
+                    label: "Item".into(),
+                    properties: Default::default(),
+                },
+                StoragePressureSignals::default(),
+            )
+            .unwrap();
+        assert_eq!(store.wal_sync_metrics().phase(WalSyncKind::Append).count, 1);
+        {
+            let durable = store.durable.as_mut().unwrap();
+            assert!(durable.begin_wal_sync_group().unwrap());
+            durable
+                .append_single(
+                    &WalOp::CreateNode {
+                        id: crate::ids::NodeId(3),
+                        label: "Item".into(),
+                        properties: Default::default(),
+                    },
+                    StoragePressureSignals::default(),
+                )
+                .unwrap();
+            durable.finish_wal_sync_group().unwrap();
+        }
+        let report_snap = store.storage_residency_report().wal_sync;
+        assert!(report_snap.enabled);
+        assert_eq!(report_snap.phase(WalSyncKind::Append).count, 1);
+        assert_eq!(report_snap.phase(WalSyncKind::SyncGroup).count, 1);
+        assert!(report_snap.phase(WalSyncKind::Append).wal_bytes_total > 0);
+        assert!(report_snap.phase(WalSyncKind::SyncGroup).wal_bytes_total > 0);
+
+        // 3. Disabling stops recording while retaining captured totals.
+        store.set_wal_sync_telemetry_enabled(false);
+        assert!(!store.wal_sync_metrics().enabled);
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .append_single(
+                &WalOp::CreateNode {
+                    id: crate::ids::NodeId(4),
+                    label: "Item".into(),
+                    properties: Default::default(),
+                },
+                StoragePressureSignals::default(),
+            )
+            .unwrap();
+        assert_eq!(store.wal_sync_metrics().phase(WalSyncKind::Append).count, 1);
+
+        // 4. Attaching a root TelemetrySink routes events via RootStorageTelemetry
+        // exactly once (even when set_wal_sync_telemetry_enabled(true) is also set).
+        store.set_wal_sync_telemetry_enabled(true);
+        store.set_telemetry_sink(Some(Arc::new(NoopRootSink)));
+        assert!(store.wal_sync_metrics().enabled);
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .append_single(
+                &WalOp::CreateNode {
+                    id: crate::ids::NodeId(5),
+                    label: "Item".into(),
+                    properties: Default::default(),
+                },
+                StoragePressureSignals::default(),
+            )
+            .unwrap();
+        assert_eq!(store.wal_sync_metrics().phase(WalSyncKind::Append).count, 2);
+
+        // 5. SourcePrefix is bucketed separately under SyncOnCheckpoint.
+        drop(store);
+        let mut store = crate::store::GraphStore::open_with_durability(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+        )
+        .unwrap();
+        store.set_wal_sync_telemetry_enabled(true);
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .append_single(
+                &WalOp::CreateNode {
+                    id: crate::ids::NodeId(6),
+                    label: "Item".into(),
+                    properties: Default::default(),
+                },
+                StoragePressureSignals::default(),
+            )
+            .unwrap();
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .synchronize_source_prefix()
+            .unwrap();
+        assert_eq!(
+            store
+                .wal_sync_metrics()
+                .phase(WalSyncKind::SourcePrefix)
+                .count,
+            1
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

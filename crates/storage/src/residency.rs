@@ -61,6 +61,8 @@ pub struct StorageResidencyReport {
     pub segment_cache_admission_rejection_count: u64,
     pub segment_cache_digest_mismatch_count: u64,
     pub graph_index_reads: GraphIndexReadMetricsSnapshot,
+    /// Aggregated WAL durability barrier timings when telemetry is enabled (#2163).
+    pub wal_sync: crate::telemetry::WalSyncMetricsSnapshot,
     pub relational_rows: RelationalRowStorageResidencyReport,
     pub relational_indexes: RelationalIndexStorageResidencyReport,
 }
