@@ -321,6 +321,8 @@ pub(crate) fn stream_expand_binding_admitted(
         .and_then(|name| binding.relationships.get(name))
         .map(|relationship| relationship.id);
     let mut matched = false;
+    let mut target_key: Option<std::sync::Arc<str>> = None;
+    let mut rel_key: Option<std::sync::Arc<str>> = None;
     let control = if rel_type_id.is_none()
         || spec.rel_variable.is_some()
         || !spec.rel_properties.is_empty()
@@ -372,6 +374,8 @@ pub(crate) fn stream_expand_binding_admitted(
                         binding,
                         Some((spec.target_variable, target)),
                         spec.rel_variable.map(|name| (name, relationship)),
+                        Some(&mut target_key),
+                        Some(&mut rel_key),
                     ),
                     target_id: Some(target_id),
                     hop: 1,
@@ -398,8 +402,15 @@ pub(crate) fn stream_expand_binding_admitted(
             memory,
             task_context,
             &mut |target, hop| {
-                let (control, target_matched) =
-                    stream_expanded_node_binding(binding, &spec, filters, target, hop, consumer)?;
+                let (control, target_matched) = stream_expanded_node_binding(
+                    binding,
+                    &spec,
+                    filters,
+                    target,
+                    hop,
+                    &mut target_key,
+                    consumer,
+                )?;
                 matched |= target_matched;
                 Ok(control)
             },
@@ -472,19 +483,19 @@ fn owned_expanded_binding(
     binding: &Binding,
     target: Option<(&str, NodeRecord)>,
     relationship: Option<(&str, RelRecord)>,
+    target_key: Option<&mut Option<std::sync::Arc<str>>>,
+    rel_key: Option<&mut Option<std::sync::Arc<str>>>,
 ) -> Binding {
-    let mut nodes = binding
-        .nodes
-        .without(target.as_ref().map(|(name, _)| *name));
-    let mut relationships = binding
-        .relationships
-        .without(relationship.as_ref().map(|(name, _)| *name));
-    if let Some((name, node)) = target {
-        nodes.insert(name.to_string(), node);
-    }
-    if let Some((name, row)) = relationship {
-        relationships.insert(name.to_string(), row);
-    }
+    let nodes = match target {
+        Some((name, node)) => binding.nodes.with_replaced_shared(name, target_key, node),
+        None => binding.nodes.clone(),
+    };
+    let relationships = match relationship {
+        Some((name, row)) => binding
+            .relationships
+            .with_replaced_shared(name, rel_key, row),
+        None => binding.relationships.clone(),
+    };
     Binding {
         values: binding.values.clone(),
         nodes,
@@ -498,6 +509,7 @@ fn stream_expanded_node_binding(
     filters: &AdjacencyExpandFilters<'_>,
     target: NodeRecord,
     hop: usize,
+    target_key: &mut Option<std::sync::Arc<str>>,
     consumer: &mut impl ExpandedBindingConsumer,
 ) -> Result<(ScanControl, bool)> {
     if binding
@@ -521,7 +533,13 @@ fn stream_expanded_node_binding(
     );
     consumer
         .push(preview, || ExpandedBinding {
-            binding: owned_expanded_binding(binding, Some((spec.target_variable, target)), None),
+            binding: owned_expanded_binding(
+                binding,
+                Some((spec.target_variable, target)),
+                None,
+                Some(target_key),
+                None,
+            ),
             target_id: Some(target_id),
             hop,
         })
@@ -553,6 +571,7 @@ pub(crate) fn stream_zero_hop_expand_binding(
         ))
     })?;
     let mut matched = false;
+    let mut target_key: Option<std::sync::Arc<str>> = None;
     let control = visit_zero_hop_expand_target(
         context.store,
         source.id,
@@ -567,6 +586,7 @@ pub(crate) fn stream_zero_hop_expand_binding(
                 context.filters,
                 target,
                 hop,
+                &mut target_key,
                 consumer,
             )?;
             matched |= target_matched;
