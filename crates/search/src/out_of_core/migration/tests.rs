@@ -3115,6 +3115,115 @@ fn metadata_block_remains_charged_until_consumed() {
     assert_eq!(account.available_bytes(), limit.get());
 }
 
+#[test]
+fn metadata_read_documents_by_ids_skips_unmatched_records_and_budgets() {
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+    let dir = TempDir::new("metadata-read-by-ids-filter");
+    let mut docs = sample_documents(2, 4);
+    // Give the unmatched sibling record a large metadata payload so decoding
+    // it would clearly exceed the tight budget reserved for the matched ID.
+    docs[1]
+        .metadata
+        .insert("large_unmatched".to_string(), "x".repeat(4096));
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::MetadataBlocks,
+        None,
+    );
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let artifact = &reader.segments[0];
+    let segment = &artifact.descriptor.segments[0];
+    let layout =
+        SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id).unwrap();
+    let target = metadata_blocks::SegmentRef {
+        artifact,
+        segment,
+        layout,
+        max_uncompressed_bytes: u64::MAX,
+    };
+    let all = metadata_blocks::read_all_documents(
+        target,
+        None,
+        &mut SearchOutOfCoreMetrics::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let index = metadata_blocks::read_index(
+        artifact,
+        segment,
+        layout.metadata,
+        &mut SearchOutOfCoreMetrics::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let entry = &index.entries[0];
+    assert_eq!(entry.document_count, 2);
+    let wanted: BTreeSet<&str> = [all[0].id.as_str()].into_iter().collect();
+    let doc_bytes = |doc: &SearchMetadataDocument| {
+        size_of::<SearchMetadataDocument>()
+            + doc.id.len()
+            + doc
+                .metadata
+                .iter()
+                .map(|(k, v)| crate::build_memory::MAP_ENTRY_BYTES + k.len() + v.len())
+                .sum::<usize>()
+    };
+    let index_bytes = index.entries.len() * size_of::<metadata_blocks::BlockEntry>()
+        + index
+            .entries
+            .iter()
+            .map(|e| e.first_id.len() + e.last_id.len())
+            .sum::<usize>();
+    let matched_bytes = doc_bytes(&all[0]);
+    let all_block_bytes: usize = all.iter().map(doc_bytes).sum();
+    let tight_budget = index_bytes + entry.uncompressed_len as usize + matched_bytes + 512;
+    assert!(
+        tight_budget < index_bytes + entry.uncompressed_len as usize + all_block_bytes,
+        "tight budget {tight_budget} must stay below full-block materialization"
+    );
+    let limit = std::num::NonZeroUsize::new(tight_budget).unwrap();
+    let account = QueryMemoryLedger::new(limit).account(
+        QueryMemoryClass::ExternalRead,
+        "metadata read by ids",
+        limit,
+    );
+    let mut got = Vec::new();
+    metadata_blocks::read_documents_by_ids(
+        target,
+        &wanted,
+        &mut SearchOutOfCoreMetrics::default(),
+        Some(&account),
+        None,
+        |doc| {
+            got.push((doc.id.clone(), doc.vector_ordinal, doc.metadata.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    let expected: Vec<_> = all
+        .iter()
+        .take(1)
+        .map(|doc| (doc.id.clone(), doc.vector_ordinal, doc.metadata.clone()))
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(account.available_bytes(), limit.get());
+
+    // Missing ID in an otherwise valid block still fails closed.
+    let missing: BTreeSet<&str> = ["__missing_id__"].into_iter().collect();
+    assert!(metadata_blocks::read_documents_by_ids(
+        target,
+        &missing,
+        &mut SearchOutOfCoreMetrics::default(),
+        None,
+        None,
+        |_| Ok(()),
+    )
+    .is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn legacy_read_only_reader_holds_native_migration_exclusion_and_allows_publication() {

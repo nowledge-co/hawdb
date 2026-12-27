@@ -887,6 +887,7 @@ fn parse_block_records(
     entry: &BlockEntry,
     keys: Option<&crate::MetadataKeys>,
     selected_local: Option<&[usize]>,
+    wanted_ids: Option<&BTreeSet<&str>>,
     mut memory: RecordMemory<'_>,
     mut visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
 ) -> Result<()> {
@@ -921,15 +922,16 @@ fn parse_block_records(
         previous_id = Some(id);
 
         let local_index = count as usize;
-        let include = match selected_local {
-            Some(selected) => {
+        let include = match (selected_local, wanted_ids) {
+            (Some(selected), _) => {
                 let matched = selected.get(selected_pos) == Some(&local_index);
                 if matched {
                     selected_pos += 1;
                 }
                 matched
             }
-            None => true,
+            (None, Some(wanted)) => wanted.contains(id),
+            (None, None) => true,
         };
 
         let pairs_start = at;
@@ -1075,6 +1077,7 @@ pub(super) fn visit_segment(
                 entry,
                 plan.keys(),
                 Some(&local),
+                None,
                 RecordMemory::Temporary(Some(context.memory)),
                 |document| visit(&document),
             )?;
@@ -1098,6 +1101,7 @@ pub(super) fn visit_segment(
             &block.bytes,
             entry,
             plan.keys(),
+            None,
             None,
             RecordMemory::Temporary(Some(context.memory)),
             |document| {
@@ -1166,12 +1170,11 @@ pub(super) fn read_documents_by_ids(
             entry,
             None,
             None,
+            Some(&wanted),
             RecordMemory::Temporary(memory),
             |document| {
-                if wanted.contains(document.id.as_str()) {
-                    matched += 1;
-                    visit(&document)?;
-                }
+                matched += 1;
+                visit(&document)?;
                 Ok(())
             },
         )?;
@@ -1234,6 +1237,7 @@ pub(super) fn read_block_for_id(
         entry,
         None,
         None,
+        None,
         RecordMemory::Cached(&mut lease),
         |document| {
             docs.push(document);
@@ -1279,6 +1283,7 @@ pub(super) fn read_all_documents(
             &block.bytes,
             entry,
             keys,
+            None,
             None,
             RecordMemory::Temporary(memory),
             |document| {
