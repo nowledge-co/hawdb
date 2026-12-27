@@ -257,6 +257,17 @@ impl<T: Clone> GraphSlots<T> {
         key_cache: Option<&mut Option<Arc<str>>>,
         value: T,
     ) -> Self {
+        self.with_replaced_shared_arc(name, key_cache, Arc::new(value))
+    }
+
+    /// Like [`Self::with_replaced_shared`], reusing an already-allocated `Arc<T>`
+    /// so repeated target hits avoid allocating a fresh `ArcInner<T>`.
+    pub(crate) fn with_replaced_shared_arc(
+        &self,
+        name: &str,
+        key_cache: Option<&mut Option<Arc<str>>>,
+        value: Arc<T>,
+    ) -> Self {
         let entries = self.entries();
         let position = self.position(name);
         let key = match position {
@@ -266,7 +277,7 @@ impl<T: Clone> GraphSlots<T> {
                 None => Arc::from(name),
             },
         };
-        let new_slot = (key, Arc::new(value));
+        let new_slot = (key, value);
         if entries.is_empty() {
             return Self {
                 slots: Some(Arc::new(SlotStorage::One([new_slot]))),
@@ -737,5 +748,20 @@ mod tests {
             assert_eq!(shrinking.len(), i);
         }
         assert!(shrinking.slots.is_none());
+    }
+
+    #[test]
+    fn with_replaced_shared_arc_reuses_existing_arc_without_new_allocation() {
+        let shared = Arc::new(42u64);
+        let mut key_cache = None;
+        let slots = GraphSlots::default().with_replaced_shared_arc(
+            "target",
+            Some(&mut key_cache),
+            Arc::clone(&shared),
+        );
+        assert!(Arc::ptr_eq(
+            slots.get_shared("target").expect("inserted slot"),
+            &shared
+        ));
     }
 }

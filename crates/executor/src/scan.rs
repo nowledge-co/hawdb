@@ -288,10 +288,30 @@ pub fn stream_expand_binding(
     )
 }
 
+/// Reusable per-operator expand state (slot key caches and live `Weak` target
+/// node records) valid within one immutable `GraphStore` snapshot.
+#[derive(Default)]
+pub(crate) struct ExpandScratch {
+    target_cache: crate::traversal::TargetNodeCache,
+    target_key: Option<std::sync::Arc<str>>,
+    rel_key: Option<std::sync::Arc<str>>,
+}
+
 pub(crate) fn stream_expand_binding_admitted(
     binding: &Binding,
     spec: AdjacencyExpandSpec<'_>,
     context: ExpandReadContext<'_>,
+    consumer: &mut impl ExpandedBindingConsumer,
+) -> Result<ScanControl> {
+    let mut scratch = ExpandScratch::default();
+    stream_expand_binding_admitted_cached(binding, spec, context, &mut scratch, consumer)
+}
+
+pub(crate) fn stream_expand_binding_admitted_cached(
+    binding: &Binding,
+    spec: AdjacencyExpandSpec<'_>,
+    context: ExpandReadContext<'_>,
+    scratch: &mut ExpandScratch,
     consumer: &mut impl ExpandedBindingConsumer,
 ) -> Result<ScanControl> {
     let ExpandReadContext {
@@ -321,8 +341,11 @@ pub(crate) fn stream_expand_binding_admitted(
         .and_then(|name| binding.relationships.get(name))
         .map(|relationship| relationship.id);
     let mut matched = false;
-    let mut target_key: Option<std::sync::Arc<str>> = None;
-    let mut rel_key: Option<std::sync::Arc<str>> = None;
+    let ExpandScratch {
+        target_cache,
+        target_key,
+        rel_key,
+    } = scratch;
     let control = if rel_type_id.is_none()
         || spec.rel_variable.is_some()
         || !spec.rel_properties.is_empty()
@@ -374,8 +397,8 @@ pub(crate) fn stream_expand_binding_admitted(
                         binding,
                         Some((spec.target_variable, target)),
                         spec.rel_variable.map(|name| (name, relationship)),
-                        Some(&mut target_key),
-                        Some(&mut rel_key),
+                        Some(&mut *target_key),
+                        Some(&mut *rel_key),
                     ),
                     target_id: Some(target_id),
                     hop: 1,
@@ -388,7 +411,7 @@ pub(crate) fn stream_expand_binding_admitted(
                 "typed bounded expand is missing a relationship type".to_string(),
             ));
         };
-        crate::traversal::visit_bounded_expand_targets_projected(
+        crate::traversal::visit_bounded_expand_target_arcs_projected(
             store,
             BoundedExpandSpec {
                 source: source.id,
@@ -399,17 +422,12 @@ pub(crate) fn stream_expand_binding_admitted(
                 max_hops: spec.max_hops,
             },
             target_properties,
+            target_cache,
             memory,
             task_context,
             &mut |target, hop| {
-                let (control, target_matched) = stream_expanded_node_binding(
-                    binding,
-                    &spec,
-                    filters,
-                    target,
-                    hop,
-                    &mut target_key,
-                    consumer,
+                let (control, target_matched) = stream_expanded_node_arc_binding(
+                    binding, &spec, filters, target, hop, target_key, consumer,
                 )?;
                 matched |= target_matched;
                 Ok(control)
@@ -501,6 +519,75 @@ fn owned_expanded_binding(
         nodes,
         relationships,
     }
+}
+
+fn owned_expanded_binding_arc(
+    binding: &Binding,
+    target: Option<(&str, std::sync::Arc<NodeRecord>)>,
+    relationship: Option<(&str, RelRecord)>,
+    target_key: Option<&mut Option<std::sync::Arc<str>>>,
+    rel_key: Option<&mut Option<std::sync::Arc<str>>>,
+) -> Binding {
+    let nodes = match target {
+        Some((name, node)) => binding
+            .nodes
+            .with_replaced_shared_arc(name, target_key, node),
+        None => binding.nodes.clone(),
+    };
+    let relationships = match relationship {
+        Some((name, row)) => binding
+            .relationships
+            .with_replaced_shared(name, rel_key, row),
+        None => binding.relationships.clone(),
+    };
+    Binding {
+        values: binding.values.clone(),
+        nodes,
+        relationships,
+    }
+}
+
+fn stream_expanded_node_arc_binding(
+    binding: &Binding,
+    spec: &AdjacencyExpandSpec<'_>,
+    filters: &AdjacencyExpandFilters<'_>,
+    target: std::sync::Arc<NodeRecord>,
+    hop: usize,
+    target_key: &mut Option<std::sync::Arc<str>>,
+    consumer: &mut impl ExpandedBindingConsumer,
+) -> Result<(ScanControl, bool)> {
+    if binding
+        .nodes
+        .get(spec.target_variable)
+        .is_some_and(|node| node.id != target.id)
+        || filters
+            .target_scan_filter
+            .is_some_and(|filter| !node_matches_property_filter(&target, filter))
+    {
+        return Ok((ScanControl::Continue, false));
+    }
+    let target_id = target.id;
+    let preview = expanded_binding_preview(
+        binding,
+        Some((spec.target_variable, &target)),
+        None,
+        [None, None],
+        Some(target_id),
+        hop,
+    );
+    consumer
+        .push(preview, || ExpandedBinding {
+            binding: owned_expanded_binding_arc(
+                binding,
+                Some((spec.target_variable, target)),
+                None,
+                Some(target_key),
+                None,
+            ),
+            target_id: Some(target_id),
+            hop,
+        })
+        .map(|control| (control, true))
 }
 
 fn stream_expanded_node_binding(

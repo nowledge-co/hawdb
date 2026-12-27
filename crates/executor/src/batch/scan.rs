@@ -928,6 +928,7 @@ pub(super) fn stream_adjacency_expand_batches(
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
     let mut output_spare_slot_bytes = 0usize;
+    let mut expand_scratch = crate::scan::ExpandScratch::default();
     let mut expand_batch = |batch: BindingBatch| -> Result<BatchControl> {
         runtime_checkpoint(context.task_context)?;
         for binding in batch {
@@ -976,7 +977,7 @@ pub(super) fn stream_adjacency_expand_batches(
                     &mut visit_candidate,
                 )?
             } else {
-                stream_expand_binding_admitted(
+                crate::scan::stream_expand_binding_admitted_cached(
                     &binding,
                     spec,
                     crate::scan::ExpandReadContext {
@@ -993,6 +994,7 @@ pub(super) fn stream_adjacency_expand_batches(
                         task_context: context.task_context,
                         observer: context.observer,
                     },
+                    &mut expand_scratch,
                     &mut visit_candidate,
                 )?
             };
