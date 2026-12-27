@@ -522,6 +522,18 @@ fn bind_streaming_projection_for_select<'a>(
     joins: &'a [PlannedJoin<'a>],
     tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
 ) -> Option<BoundStreamingProjection> {
+    if joins.is_empty()
+        && select.joins.is_empty()
+        && tree_execution.is_none_or(|execution| execution.tree.root.relation_count() == 1)
+    {
+        return BoundStreamingProjection::bind(
+            &select.projection,
+            base_schema,
+            &select.from_table().name,
+            base_qualifier,
+        )
+        .ok();
+    }
     if let Some(execution) = tree_execution {
         let bindings = &execution.tree.root.output_schema().bindings;
         let mut relations = Vec::with_capacity(bindings.len());

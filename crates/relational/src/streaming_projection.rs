@@ -25,15 +25,9 @@ use hawdb_storage::relational::{RelationalTableSchema, RelationalValueRef};
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct BoundStreamingProjection {
-    columns: Box<[BoundStreamingColumn]>,
+    columns: Box<[BoundStreamingValue]>,
     schema: QuerySchema,
     row_name_bytes: usize,
-}
-
-#[derive(Clone)]
-struct BoundStreamingColumn {
-    value: BoundStreamingValue,
-    output_name: String,
 }
 
 #[derive(Clone, Copy)]
@@ -50,16 +44,22 @@ impl BoundStreamingProjection {
         table: &str,
         qualifier: &str,
     ) -> Result<Self> {
-        let mut columns = Vec::new();
+        let initial_cap = projection
+            .iter()
+            .map(|item| match item {
+                SelectProjection::Wildcard => schema.columns.len(),
+                SelectProjection::Expression { .. } => 1,
+            })
+            .sum();
+        let mut columns = Vec::with_capacity(initial_cap);
+        let mut output_names = Vec::with_capacity(initial_cap);
         for item in projection {
             match item {
                 SelectProjection::Wildcard => {
-                    columns.extend(schema.columns.iter().enumerate().map(|(ordinal, column)| {
-                        BoundStreamingColumn {
-                            value: BoundStreamingValue::Column(0, ordinal),
-                            output_name: column.name.clone(),
-                        }
-                    }));
+                    for (ordinal, column) in schema.columns.iter().enumerate() {
+                        columns.push(BoundStreamingValue::Column(0, ordinal));
+                        output_names.push(column.name.clone());
+                    }
                 }
                 SelectProjection::Expression {
                     expression:
@@ -70,13 +70,11 @@ impl BoundStreamingProjection {
                     alias,
                     ..
                 } => {
-                    columns.push(BoundStreamingColumn {
-                        value: BoundStreamingValue::Column(
-                            0,
-                            bind_streaming_column(name, schema, table, qualifier)?,
-                        ),
-                        output_name: alias.clone().unwrap_or_else(|| name.name.clone()),
-                    });
+                    columns.push(BoundStreamingValue::Column(
+                        0,
+                        bind_streaming_column(name, schema, table, qualifier)?,
+                    ));
+                    output_names.push(alias.clone().unwrap_or_else(|| name.name.clone()));
                 }
                 SelectProjection::Expression { expression, alias } => match expression {
                     Expr {
@@ -99,10 +97,8 @@ impl BoundStreamingProjection {
                         crate::query_value::validate_octet_length_type(Some(
                             schema.columns[ordinal].scalar_type.logical_type(),
                         ))?;
-                        columns.push(BoundStreamingColumn {
-                            value: BoundStreamingValue::OctetLength(0, ordinal),
-                            output_name: alias.clone().unwrap_or_else(|| name.clone()),
-                        });
+                        columns.push(BoundStreamingValue::OctetLength(0, ordinal));
+                        output_names.push(alias.clone().unwrap_or_else(|| name.clone()));
                     }
                     Expr {
                         kind:
@@ -114,10 +110,8 @@ impl BoundStreamingProjection {
                             },
                         ..
                     } if name == "uuidv7" && arguments.is_empty() => {
-                        columns.push(BoundStreamingColumn {
-                            value: BoundStreamingValue::UuidV7,
-                            output_name: alias.clone().unwrap_or_else(|| name.clone()),
-                        });
+                        columns.push(BoundStreamingValue::UuidV7);
+                        output_names.push(alias.clone().unwrap_or_else(|| name.clone()));
                     }
                     _ => {
                         return Err(HawDBError::Semantic(
@@ -128,7 +122,7 @@ impl BoundStreamingProjection {
                 },
             }
         }
-        Self::finish_bind(columns)
+        Self::finish_bind(columns, output_names)
     }
 
     pub fn bind_multi(
@@ -136,18 +130,27 @@ impl BoundStreamingProjection {
         relations: &[(&RelationalTableSchema, &str, &str)],
         wildcard_order: &[usize],
     ) -> Result<Self> {
-        let mut columns = Vec::new();
+        let initial_cap = projection
+            .iter()
+            .map(|item| match item {
+                SelectProjection::Wildcard => wildcard_order
+                    .iter()
+                    .map(|&idx| relations[idx].0.columns.len())
+                    .sum(),
+                SelectProjection::Expression { .. } => 1,
+            })
+            .sum();
+        let mut columns = Vec::with_capacity(initial_cap);
+        let mut output_names = Vec::with_capacity(initial_cap);
         for item in projection {
             match item {
                 SelectProjection::Wildcard => {
                     for &binding_idx in wildcard_order {
                         let schema = relations[binding_idx].0;
-                        columns.extend(schema.columns.iter().enumerate().map(
-                            |(ordinal, column)| BoundStreamingColumn {
-                                value: BoundStreamingValue::Column(binding_idx, ordinal),
-                                output_name: column.name.clone(),
-                            },
-                        ));
+                        for (ordinal, column) in schema.columns.iter().enumerate() {
+                            columns.push(BoundStreamingValue::Column(binding_idx, ordinal));
+                            output_names.push(column.name.clone());
+                        }
                     }
                 }
                 SelectProjection::Expression {
@@ -160,10 +163,8 @@ impl BoundStreamingProjection {
                     ..
                 } => {
                     let (binding_idx, ordinal, _) = bind_multi_streaming_column(name, relations)?;
-                    columns.push(BoundStreamingColumn {
-                        value: BoundStreamingValue::Column(binding_idx, ordinal),
-                        output_name: alias.clone().unwrap_or_else(|| name.name.clone()),
-                    });
+                    columns.push(BoundStreamingValue::Column(binding_idx, ordinal));
+                    output_names.push(alias.clone().unwrap_or_else(|| name.name.clone()));
                 }
                 SelectProjection::Expression { expression, alias } => match expression {
                     Expr {
@@ -182,10 +183,8 @@ impl BoundStreamingProjection {
                         crate::query_value::validate_octet_length_type(Some(
                             scalar_type.logical_type(),
                         ))?;
-                        columns.push(BoundStreamingColumn {
-                            value: BoundStreamingValue::OctetLength(binding_idx, ordinal),
-                            output_name: alias.clone().unwrap_or_else(|| name.clone()),
-                        });
+                        columns.push(BoundStreamingValue::OctetLength(binding_idx, ordinal));
+                        output_names.push(alias.clone().unwrap_or_else(|| name.clone()));
                     }
                     Expr {
                         kind:
@@ -197,10 +196,8 @@ impl BoundStreamingProjection {
                             },
                         ..
                     } if name == "uuidv7" && arguments.is_empty() => {
-                        columns.push(BoundStreamingColumn {
-                            value: BoundStreamingValue::UuidV7,
-                            output_name: alias.clone().unwrap_or_else(|| name.clone()),
-                        });
+                        columns.push(BoundStreamingValue::UuidV7);
+                        output_names.push(alias.clone().unwrap_or_else(|| name.clone()));
                     }
                     _ => {
                         return Err(HawDBError::Semantic(
@@ -211,24 +208,32 @@ impl BoundStreamingProjection {
                 },
             }
         }
-        Self::finish_bind(columns)
+        Self::finish_bind(columns, output_names)
     }
 
-    fn finish_bind(columns: Vec<BoundStreamingColumn>) -> Result<Self> {
-        let mut names = std::collections::BTreeSet::new();
-        if let Some(duplicate) = columns
-            .iter()
-            .find(|column| !names.insert(column.output_name.as_str()))
-        {
+    fn finish_bind(columns: Vec<BoundStreamingValue>, output_names: Vec<String>) -> Result<Self> {
+        let duplicate = if output_names.len() <= 16 {
+            output_names.iter().enumerate().find_map(|(idx, name)| {
+                output_names[..idx]
+                    .iter()
+                    .any(|prev| prev == name)
+                    .then_some(name)
+            })
+        } else {
+            let mut names = std::collections::BTreeSet::new();
+            output_names
+                .iter()
+                .find(|name| !names.insert(name.as_str()))
+        };
+        if let Some(duplicate) = duplicate {
             return Err(HawDBError::Semantic(format!(
-                "relational projection contains duplicate output column {}",
-                duplicate.output_name
+                "relational projection contains duplicate output column {duplicate}"
             )));
         }
-        let schema = QuerySchema::try_new(columns.iter().map(|column| column.output_name.clone()))?;
-        let row_name_bytes = columns.iter().fold(0usize, |total, column| {
-            total.saturating_add(column.output_name.len())
-        });
+        let row_name_bytes = output_names
+            .iter()
+            .fold(0usize, |total, name| total.saturating_add(name.len()));
+        let schema = QuerySchema::try_new(output_names)?;
         Ok(Self {
             columns: columns.into_boxed_slice(),
             schema,
@@ -257,13 +262,13 @@ impl BoundStreamingProjection {
             .columns
             .iter()
             .try_fold(self.row_name_bytes, |bytes, column| {
-                let payload = match column.value {
+                let payload = match column {
                     BoundStreamingValue::Column(binding, ordinal) => {
-                        resolve(binding, ordinal)?.estimated_payload_bytes()
+                        resolve(*binding, *ordinal)?.estimated_payload_bytes()
                     }
                     BoundStreamingValue::UuidV7 => 16,
                     BoundStreamingValue::OctetLength(binding, ordinal) => {
-                        crate::query_value::octet_length(resolve(binding, ordinal)?)?
+                        crate::query_value::octet_length(resolve(*binding, *ordinal)?)?
                             .estimated_payload_bytes()
                     }
                 };
@@ -302,13 +307,13 @@ impl BoundStreamingProjection {
             .columns
             .iter()
             .try_fold(self.row_name_bytes, |bytes, column| {
-                let payload = match column.value {
+                let payload = match column {
                     BoundStreamingValue::Column(binding, ordinal) => {
-                        resolve(binding, ordinal)?.estimated_payload_bytes()
+                        resolve(*binding, *ordinal)?.estimated_payload_bytes()
                     }
                     BoundStreamingValue::UuidV7 => 16,
                     BoundStreamingValue::OctetLength(binding, ordinal) => {
-                        crate::query_value::octet_length(resolve(binding, ordinal)?)?
+                        crate::query_value::octet_length(resolve(*binding, *ordinal)?)?
                             .estimated_payload_bytes()
                     }
                 };
@@ -326,13 +331,13 @@ impl BoundStreamingProjection {
         let previous_payload_bytes = *payload_bytes;
         *payload_bytes = payload_bytes.saturating_add(self.row_name_bytes);
         let result = output.try_push_values(self.columns.iter().map(|column| {
-            let value = match column.value {
+            let value = match column {
                 BoundStreamingValue::Column(binding, ordinal) => {
-                    relational_ref_to_value(resolve(binding, ordinal)?)?
+                    relational_ref_to_value(resolve(*binding, *ordinal)?)?
                 }
                 BoundStreamingValue::UuidV7 => Value::Uuid(hawdb_core::generate_uuidv7()?),
                 BoundStreamingValue::OctetLength(binding, ordinal) => relational_ref_to_value(
-                    crate::query_value::octet_length(resolve(binding, ordinal)?)?,
+                    crate::query_value::octet_length(resolve(*binding, *ordinal)?)?,
                 )?,
             };
             *payload_bytes =
@@ -459,6 +464,32 @@ mod tests {
             error,
             HawDBError::Semantic(
                 "relational projection contains duplicate output column value".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn wide_projection_over_16_columns_rejects_duplicates() {
+        let items = (0..17)
+            .map(|i| {
+                let alias = if i == 16 {
+                    "c0".to_string()
+                } else {
+                    format!("c{i}")
+                };
+                format!("id AS {alias}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let projection = projection(&format!("SELECT {items} FROM records"));
+        let error = match BoundStreamingProjection::bind(&projection, &schema(), "records", "r") {
+            Ok(_) => panic!("duplicate output column past inline threshold must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            HawDBError::Semantic(
+                "relational projection contains duplicate output column c0".to_string()
             )
         );
     }
