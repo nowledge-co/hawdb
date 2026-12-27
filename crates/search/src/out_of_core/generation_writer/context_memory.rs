@@ -350,6 +350,13 @@ impl Options {
                 .max(crate::out_of_core::manifest_version::LANGUAGE_ANALYZER_VERSION);
             self.min_reader_version_floor = Some(floor);
         }
+        if reader.compound_splitting() {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(crate::out_of_core::manifest_version::COMPOUND_SPLITTING_VERSION);
+            self.min_reader_version_floor = Some(floor);
+        }
         Ok(())
     }
 

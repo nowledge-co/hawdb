@@ -672,3 +672,75 @@ fn typed_language_and_combined_selectors_enforce_distinct_reader_versions() {
         Err(HawDBError::Storage(_))
     ));
 }
+
+#[test]
+fn compound_splitting_selector_pins_v13_and_rejects_mismatched_reopen() {
+    use crate::SearchAnalyzerLexicon;
+    use crate::SearchLanguage;
+
+    let root = Dir::new("compound-splitting-v13");
+    let path = root.search();
+    let compound_lexicon = SearchAnalyzerLexicon::default()
+        .with_analyzer_language(SearchLanguage::German)
+        .with_compound_splitting(true);
+    let options = SearchOutOfCoreGenerationBuildOptions {
+        source_graph_commit_epoch: Some(7),
+        analyzer_lexicon: compound_lexicon.clone(),
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&path, options).unwrap();
+    writer
+        .push(row("c1", "Stromrechnung für März").into_document())
+        .unwrap();
+    writer.finish().unwrap();
+
+    let bytes = selector(&path);
+    let manifest = read_as(&bytes, READER_VERSION).unwrap();
+    assert_eq!(manifest.min_reader_version, COMPOUND_SPLITTING_VERSION);
+    assert_eq!(manifest.format_version, READER_VERSION);
+    assert!(manifest.compound_splitting);
+    for supported in BASE_VERSION..COMPOUND_SPLITTING_VERSION {
+        assert_refused(
+            read_as(&bytes, supported).unwrap_err(),
+            COMPOUND_SPLITTING_VERSION,
+            supported,
+        );
+    }
+    // Forged selector dropping min_reader_version below v13 or dropping
+    // analyzer_language must fail strict decode as Storage.
+    let forged_v12 = future_selector(&bytes, |body| {
+        body.insert(
+            "min_reader_version".into(),
+            LANGUAGE_ANALYZER_VERSION.into(),
+        );
+    });
+    assert!(matches!(
+        read_as(&forged_v12, READER_VERSION),
+        Err(HawDBError::Storage(_))
+    ));
+    let forged_no_lang = future_selector(&bytes, |body| {
+        body.remove("analyzer_language");
+        body.insert("lexical_analyzer_mode".into(), "legacy".into());
+    });
+    assert!(matches!(
+        read_as(&forged_no_lang, READER_VERSION),
+        Err(HawDBError::Storage(_))
+    ));
+
+    // Reopening with compound_splitting=false must fail closed.
+    let non_compound_lexicon =
+        SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::German);
+    let mismatch = crate::out_of_core::SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &path,
+        Default::default(),
+        non_compound_lexicon,
+    );
+    assert!(matches!(mismatch, Err(HawDBError::Semantic(_))));
+    let ok = crate::out_of_core::SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &path,
+        Default::default(),
+        compound_lexicon,
+    )
+    .unwrap();
+    assert!(ok.compound_splitting());
+}

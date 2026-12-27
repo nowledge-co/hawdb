@@ -111,6 +111,12 @@ pub enum SearchIndexAnalyzer {
     /// Swedish Snowball stemming with NFC/ligature preprocessing, universal
     /// post-folding, and Han/Kana/Hangul unigrams/bigrams.
     Swedish,
+    /// German Snowball stemming with opt-in deterministic compound splitting.
+    GermanCompound,
+    /// Dutch Snowball stemming with opt-in deterministic compound splitting.
+    DutchCompound,
+    /// Swedish Snowball stemming with opt-in deterministic compound splitting.
+    SwedishCompound,
 }
 
 impl SearchIndexAnalyzer {
@@ -133,20 +139,30 @@ impl SearchIndexAnalyzer {
         match self {
             Self::CjkNgram | Self::UnicodeFold => None,
             Self::English => Some(SearchLanguage::English),
-            Self::German => Some(SearchLanguage::German),
+            Self::German | Self::GermanCompound => Some(SearchLanguage::German),
             Self::French => Some(SearchLanguage::French),
             Self::Spanish => Some(SearchLanguage::Spanish),
             Self::Italian => Some(SearchLanguage::Italian),
             Self::Portuguese => Some(SearchLanguage::Portuguese),
-            Self::Dutch => Some(SearchLanguage::Dutch),
-            Self::Swedish => Some(SearchLanguage::Swedish),
+            Self::Dutch | Self::DutchCompound => Some(SearchLanguage::Dutch),
+            Self::Swedish | Self::SwedishCompound => Some(SearchLanguage::Swedish),
         }
+    }
+
+    pub const fn compound_splitting(self) -> bool {
+        matches!(
+            self,
+            Self::GermanCompound | Self::DutchCompound | Self::SwedishCompound
+        )
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::CjkNgram => "cjk_ngram",
             Self::UnicodeFold => "unicode_fold",
+            Self::GermanCompound => "german_compound",
+            Self::DutchCompound => "dutch_compound",
+            Self::SwedishCompound => "swedish_compound",
             _ => self.language().expect("language variant").as_str(),
         }
     }
@@ -156,6 +172,12 @@ impl SearchIndexAnalyzer {
             Some(Self::CjkNgram)
         } else if name.eq_ignore_ascii_case("unicode_fold") {
             Some(Self::UnicodeFold)
+        } else if name.eq_ignore_ascii_case("german_compound") {
+            Some(Self::GermanCompound)
+        } else if name.eq_ignore_ascii_case("dutch_compound") {
+            Some(Self::DutchCompound)
+        } else if name.eq_ignore_ascii_case("swedish_compound") {
+            Some(Self::SwedishCompound)
         } else {
             SearchLanguage::parse(name).map(Self::from_language)
         }
@@ -173,6 +195,9 @@ impl SearchIndexAnalyzer {
             Self::Portuguese => 8,
             Self::Dutch => 9,
             Self::Swedish => 10,
+            Self::GermanCompound => 11,
+            Self::DutchCompound => 12,
+            Self::SwedishCompound => 13,
         }
     }
 
@@ -188,6 +213,9 @@ impl SearchIndexAnalyzer {
             8 => Some(Self::Portuguese),
             9 => Some(Self::Dutch),
             10 => Some(Self::Swedish),
+            11 => Some(Self::GermanCompound),
+            12 => Some(Self::DutchCompound),
+            13 => Some(Self::SwedishCompound),
             _ => None,
         }
     }
@@ -213,6 +241,7 @@ impl SearchIndexAnalyzer {
         mut visit: impl FnMut(&str) -> Result<(), E>,
     ) -> Result<(), E> {
         TokenScanner::new(self.language(), self == Self::UnicodeFold, false)
+            .with_compound_splitting(self.compound_splitting())
             .scan(text, |_, token| visit(token))
     }
 
@@ -270,6 +299,7 @@ impl SearchIndexAnalyzer {
             Ok(())
         };
         TokenScanner::new(self.language(), self == Self::UnicodeFold, true)
+            .with_compound_splitting(self.compound_splitting())
             .scan(text, |_, token| insert(token))?;
         Ok(terms.into_iter().collect())
     }
@@ -1764,7 +1794,7 @@ mod tests {
         assert_eq!(german.name(), "german");
         assert_eq!(german.tag(), 4);
         assert_eq!(SearchIndexAnalyzer::from_tag(4), Some(german));
-        assert_eq!(SearchIndexAnalyzer::from_tag(11), None);
+        assert_eq!(SearchIndexAnalyzer::from_tag(14), None);
         assert_eq!(
             german.index_tokens("Rechnung Rechnungen"),
             ["rechnung", "rechnung"]
@@ -1840,5 +1870,40 @@ mod tests {
         assert_eq!(terms.get("rechnung"), Some(&1));
         assert_eq!(terms.get("verlang"), Some(&1));
         assert!(admitted > 0);
+    }
+
+    #[test]
+    fn compound_analyzers_round_trip_tags_and_match_component_queries() {
+        for (tag, name, doc, query, expected_sub) in [
+            (
+                11u8,
+                "german_compound",
+                "Stromrechnung",
+                "Rechnung",
+                "rechnung",
+            ),
+            (12u8, "dutch_compound", "arbeidsplaats", "plaats", "plat"),
+            (13u8, "swedish_compound", "arbetsplats", "plats", "plat"),
+        ] {
+            let analyzer = SearchIndexAnalyzer::parse(name).expect(name);
+            assert_eq!(analyzer.name(), name);
+            assert_eq!(analyzer.tag(), tag);
+            assert_eq!(SearchIndexAnalyzer::from_tag(tag), Some(analyzer));
+            assert!(analyzer.compound_splitting());
+            let tokens = analyzer.index_tokens(doc);
+            assert!(
+                tokens.iter().any(|t| t == expected_sub),
+                "{name}: expected {expected_sub} in {tokens:?}"
+            );
+            let qterms = analyzer.query_terms(query);
+            assert!(
+                qterms.iter().any(|t| t == expected_sub),
+                "{name}: {qterms:?}"
+            );
+        }
+        // Existing frozen German analyzer (tag 4) must NOT split compounds.
+        let frozen_german = SearchIndexAnalyzer::from_tag(4).unwrap();
+        assert!(!frozen_german.compound_splitting());
+        assert_eq!(frozen_german.index_tokens("Stromrechnung"), ["stromrechn"]);
     }
 }

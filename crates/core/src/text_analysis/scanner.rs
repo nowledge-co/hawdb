@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    fold_char_into, fold_fullwidth, is_ideographic, is_word_combining_mark,
+    fold_char_into, fold_fullwidth, is_ideographic, is_word_combining_mark, split_compound_word,
     stem_lowercased_word_into, SearchLanguage,
 };
 use std::ops::Range;
@@ -15,6 +15,7 @@ pub struct TokenScanner {
     language: Option<SearchLanguage>,
     fold: bool,
     query: bool,
+    compound_splitting: bool,
     word: String,
     stem: String,
     oversized: bool,
@@ -30,6 +31,7 @@ impl TokenScanner {
             language,
             fold: fold || language.is_some(),
             query,
+            compound_splitting: false,
             word: String::new(),
             stem: String::new(),
             oversized: false,
@@ -38,6 +40,14 @@ impl TokenScanner {
             previous: None,
             lone: false,
         }
+    }
+
+    /// Enables opt-in deterministic compound splitting for German, Dutch, and
+    /// Swedish. Disabled by default so frozen analyzer profiles remain
+    /// bit-identical.
+    pub fn with_compound_splitting(mut self, enabled: bool) -> Self {
+        self.compound_splitting = enabled;
+        self
     }
 
     pub fn scan<E>(
@@ -80,6 +90,18 @@ impl TokenScanner {
                             && !alternate.is_empty()
                         {
                             emit(self.start..self.offset, &alternate)?;
+                        }
+                    }
+                }
+                if self.compound_splitting
+                    && let Some(language) = self.language
+                {
+                    let mut parts = Vec::new();
+                    if split_compound_word(language, &self.word, &mut parts) {
+                        for part in parts {
+                            if part != *token && part.len() <= MAX_TOKEN_BYTES {
+                                emit(self.start..self.offset, &part)?;
+                            }
                         }
                     }
                 }
@@ -167,5 +189,36 @@ impl TokenScanner {
     ) -> Result<(), E> {
         self.flush_word(&mut emit)?;
         self.flush_run(&mut emit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compound_splitting_preserves_utf8_spans_across_nfc_and_nfd() {
+        let text = "Ihre Stromrechnung und Arbeitspla\u{0308}tze!";
+        let mut emitted = Vec::new();
+        let Ok(()) = TokenScanner::new(Some(SearchLanguage::German), true, false)
+            .with_compound_splitting(true)
+            .scan::<std::convert::Infallible>(text, |span, token| {
+                emitted.push((text[span].to_owned(), token.to_owned()));
+                Ok(())
+            });
+        assert!(emitted.contains(&("Stromrechnung".into(), "stromrechn".into())));
+        assert!(emitted.contains(&("Stromrechnung".into(), "strom".into())));
+        assert!(emitted.contains(&("Stromrechnung".into(), "rechnung".into())));
+        assert!(emitted.contains(&("Arbeitspla\u{0308}tze".into(), "arbeit".into())));
+        assert!(emitted.contains(&("Arbeitspla\u{0308}tze".into(), "platz".into())));
+
+        // Without opt-in compound splitting, output stays strictly unsplit.
+        let mut frozen = Vec::new();
+        let Ok(()) = TokenScanner::new(Some(SearchLanguage::German), true, false)
+            .scan::<std::convert::Infallible>("Stromrechnung", |_, token| {
+            frozen.push(token.to_owned());
+            Ok(())
+        });
+        assert_eq!(frozen, vec!["stromrechn"]);
     }
 }

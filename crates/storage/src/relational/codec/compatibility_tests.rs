@@ -502,7 +502,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         folded_decoded.rows("events_fold").collect::<Vec<_>>(),
         folded_state.rows("events_fold").collect::<Vec<_>>()
     );
-    // Tags 3..=10 (Snowball language analyzers) round-trip through WAL and checkpoint.
+    // Tags 3..=13 (Snowball language & compound analyzers) round-trip through WAL and checkpoint.
     for analyzer in [
         SearchIndexAnalyzer::English,
         SearchIndexAnalyzer::German,
@@ -512,6 +512,9 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         SearchIndexAnalyzer::Portuguese,
         SearchIndexAnalyzer::Dutch,
         SearchIndexAnalyzer::Swedish,
+        SearchIndexAnalyzer::GermanCompound,
+        SearchIndexAnalyzer::DutchCompound,
+        SearchIndexAnalyzer::SwedishCompound,
     ] {
         let name = format!("events_{}", analyzer.name());
         let lang_index = MaterializedViewDefinition {
@@ -562,7 +565,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
             state.rows(&name).collect::<Vec<_>>()
         );
     }
-    // Tag 11 is unknown and must fail closed with UnsupportedFeature.
+    // Tag 14 is unknown and must fail closed with UnsupportedFeature.
     let mut bad_tag_wal = folded_wal;
     let tag_pos = bad_tag_wal
         .windows(b"search_body_column".len())
@@ -570,7 +573,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         .unwrap()
         + b"search_body_column".len();
     assert_eq!(bad_tag_wal[tag_pos], 2);
-    bad_tag_wal[tag_pos] = 11;
+    bad_tag_wal[tag_pos] = 14;
     let digest = integrity_digest(&bad_tag_wal[HEADER_BYTES..]);
     bad_tag_wal[28..32].copy_from_slice(&digest.crc32c.get().to_le_bytes());
     bad_tag_wal[32..64].copy_from_slice(digest.sha256.as_bytes());
@@ -579,7 +582,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         &StorageFormatError::UnsupportedFeature {
             format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
             feature: "search index analyzer",
-            tag: 11,
+            tag: 14,
         },
     );
 }

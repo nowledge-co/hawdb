@@ -78,9 +78,13 @@ pub(crate) const LEGACY_LANGUAGE_ANALYZER_VERSION: u16 = 11;
 /// Version 12 uses a single stem per word and SQL-compatible CJK terms.
 pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 12;
 
+/// Version 13 adds optional `compound_splitting: true` on the selector manifest
+/// for deterministic opt-in German/Dutch/Swedish compound splitting (#2532).
+pub(crate) const COMPOUND_SPLITTING_VERSION: u16 = 13;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = LANGUAGE_ANALYZER_VERSION;
+pub(super) const READER_VERSION: u16 = COMPOUND_SPLITTING_VERSION;
 
 pub(super) const fn base_version() -> u16 {
     BASE_VERSION

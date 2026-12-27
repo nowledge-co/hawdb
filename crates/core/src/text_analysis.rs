@@ -10,6 +10,11 @@
 
 use unicode_normalization::char::decompose_canonical;
 
+mod compound;
+pub use compound::{
+    compound_static_table_bytes, split_compound_word, supports_compound_splitting,
+    MAX_COMPOUND_DEPTH, MAX_COMPOUND_PARTS, MIN_COMPOUND_PART_CHARS, MIN_COMPOUND_WORD_BYTES,
+};
 mod scanner;
 pub use scanner::{TokenScanner, MAX_TOKEN_BYTES};
 mod stemmer;

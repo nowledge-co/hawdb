@@ -1622,6 +1622,8 @@ pub struct SearchAnalyzerLexicon {
     analyzer_language: Option<SearchLanguage>,
     // Only migration may open pre-unification projections with v5 semantics.
     legacy_language: bool,
+    // Opt-in deterministic compound splitting for German/Dutch/Swedish (#2532).
+    compound_splitting: bool,
 }
 
 impl SearchAnalyzerLexicon {
@@ -1641,15 +1643,18 @@ impl SearchAnalyzerLexicon {
             lexical_analyzer_mode: SearchLexicalAnalyzerMode::Legacy,
             analyzer_language: None,
             legacy_language: false,
+            compound_splitting: false,
         }
     }
 
     /// Selects the lexical analyzer mode (`Legacy` v3 by default, or opt-in
-    /// `UnicodeFold` v4). Selecting `Legacy` clears any language stemmer.
+    /// `UnicodeFold` v4). Selecting `Legacy` clears any language stemmer and
+    /// compound splitting.
     pub fn with_lexical_analyzer_mode(mut self, mode: SearchLexicalAnalyzerMode) -> Self {
         self.lexical_analyzer_mode = mode;
         if mode == SearchLexicalAnalyzerMode::Legacy {
             self.analyzer_language = None;
+            self.compound_splitting = false;
         }
         self
     }
@@ -1675,15 +1680,29 @@ impl SearchAnalyzerLexicon {
         }
     }
 
-    /// Clears any configured Snowball language analyzer.
+    /// Clears any configured Snowball language analyzer and compound splitting.
     pub fn without_analyzer_language(mut self) -> Self {
         self.analyzer_language = None;
+        self.compound_splitting = false;
         self
     }
 
     /// Returns the configured Snowball language analyzer, if any.
     pub fn analyzer_language(&self) -> Option<SearchLanguage> {
         self.analyzer_language
+    }
+
+    /// Opts into or out of deterministic compound splitting for German, Dutch,
+    /// and Swedish. Disabled by default so existing projection digests are
+    /// unaffected.
+    pub fn with_compound_splitting(mut self, enabled: bool) -> Self {
+        self.compound_splitting = enabled;
+        self
+    }
+
+    /// Returns whether opt-in compound splitting is enabled.
+    pub fn compound_splitting(&self) -> bool {
+        self.compound_splitting
     }
 
     /// Convenience builder to opt into or out of the v4 `UnicodeFold` analyzer.

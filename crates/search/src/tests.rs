@@ -2095,6 +2095,27 @@ fn search_index_language_stemming_german_english_and_digest_stability() {
         ),
         analyzer_digest(&legacy)
     );
+    // Compound splitting shifts both digest paths and is cleared by Legacy /
+    // without_analyzer_language().
+    let de_compound = de.clone().with_compound_splitting(true);
+    assert_ne!(analyzer_digest(&de), analyzer_digest(&de_compound));
+    let task = hawdb_core::RuntimeTaskContext::default();
+    assert_eq!(
+        crate::lexical_projection::analyzer_digest_with_context(&de_compound, &task).unwrap(),
+        analyzer_digest(&de_compound)
+    );
+    assert_eq!(
+        crate::lexical_projection::analyzer_digest_with_context(&de, &task).unwrap(),
+        analyzer_digest(&de)
+    );
+    let cleared_lang = de_compound.clone().without_analyzer_language();
+    assert!(!cleared_lang.compound_splitting());
+    assert_eq!(analyzer_digest(&cleared_lang), analyzer_digest(&fold));
+    let cleared_legacy = de_compound
+        .clone()
+        .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy);
+    assert!(!cleared_legacy.compound_splitting());
+    assert_eq!(analyzer_digest(&cleared_legacy), analyzer_digest(&legacy));
 
     let mut de_index = SearchIndex::in_memory().with_analyzer_lexicon(de);
     de_index

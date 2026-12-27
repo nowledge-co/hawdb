@@ -339,7 +339,8 @@ fn visit_language_chunks(
                 .reserve(2 * MAX_TOKEN_BYTES * (4 + 3 * size_of::<char>()))
         })
         .transpose()?;
-    let mut scanner = TokenScanner::new(Some(language), true, control.query);
+    let mut scanner = TokenScanner::new(Some(language), true, control.query)
+        .with_compound_splitting(analyzer.compound_splitting());
     // Zero is the collector's unseen marker. Overlapping CJK tokens share
     // offsets, but only aliases from one scanner event share an identifier.
     let mut identifier = 0;

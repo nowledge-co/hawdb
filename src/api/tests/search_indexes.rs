@@ -2222,6 +2222,128 @@ fn search_index_language_analyzers_stem_oracle_and_dump() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn search_index_compound_splitting_bm25_and_logical_dump_round_trip() {
+    let path = unique_test_dir("search-index-compound-splitting");
+    let cases = [
+        (
+            "german_compound",
+            "Stromrechnung für März",
+            "Rechnung",
+            "Nur ein Haus",
+        ),
+        (
+            "dutch_compound",
+            "stroomrekening januari",
+            "rekening",
+            "Alleen een huis",
+        ),
+        (
+            "swedish_compound",
+            "ny arbetsplats idag",
+            "plats",
+            "Bara ett hus",
+        ),
+    ];
+    let expected_scores: Vec<(String, Vec<(i64, u64)>)>;
+    {
+        let mut db = Database::open(&path).unwrap();
+        let mut collected = Vec::new();
+        for (analyzer, doc_match, query, doc_miss) in cases {
+            let tbl = format!("t_{analyzer}");
+            let idx = format!("i_{analyzer}");
+            db.query_sql(&format!(
+                "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, body TEXT)"
+            ))
+            .unwrap();
+            db.query_sql(&format!(
+                "CREATE SEARCH INDEX {idx} ON {tbl} (body) WITH (analyzer = '{analyzer}')"
+            ))
+            .unwrap();
+            db.query_sql(&format!(
+                "INSERT INTO {tbl} (id, body) VALUES (1, '{doc_match}'), (2, '{doc_miss}')"
+            ))
+            .unwrap();
+            let res = db
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 5) ORDER BY score DESC, id ASC"
+                ))
+                .unwrap();
+            assert_eq!(res.rows.len(), 1, "analyzer={analyzer} query={query}");
+            assert_eq!(res.rows[0]["id"], Value::Int(1));
+            let rows = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let id = match row["id"] {
+                        Value::Int(v) => v,
+                        ref other => panic!("unexpected id: {other:?}"),
+                    };
+                    let bits = match row["score"] {
+                        Value::Float(v) => v.to_bits(),
+                        ref other => panic!("unexpected score: {other:?}"),
+                    };
+                    assert!(f64::from_bits(bits) > 0.0);
+                    (id, bits)
+                })
+                .collect::<Vec<_>>();
+            collected.push((analyzer.to_owned(), rows));
+        }
+        db.checkpoint().unwrap();
+        expected_scores = collected;
+    }
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    for (i, (analyzer, _, query, _)) in cases.iter().enumerate() {
+        let idx = format!("i_{analyzer}");
+        let res = imported
+            .query_sql(&format!(
+                "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 5) ORDER BY score DESC, id ASC"
+            ))
+            .unwrap();
+        let actual = res
+            .rows
+            .iter()
+            .map(|row| {
+                let id = match row["id"] {
+                    Value::Int(v) => v,
+                    ref other => panic!("unexpected id: {other:?}"),
+                };
+                let bits = match row["score"] {
+                    Value::Float(v) => v.to_bits(),
+                    ref other => panic!("unexpected score: {other:?}"),
+                };
+                (id, bits)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual, expected_scores[i].1,
+            "logical dump round-trip mismatch for {analyzer}"
+        );
+        let indexes = imported
+            .query_sql(&format!(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = '{idx}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            indexes.rows[0]["indexdef"],
+            Value::String(
+                format!(
+                    "CREATE SEARCH INDEX \"{idx}\" ON public.\"t_{analyzer}\" (\"body\") WITH (analyzer = '{analyzer}')"
+                )
+            )
+        );
+    }
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 mod scan;
 
 #[test]

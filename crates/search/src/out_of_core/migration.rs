@@ -533,20 +533,23 @@ impl StartupSearchStorageMigration {
         let mut verified = verified;
         let expected_analyzer = self.target_analyzer_lexicon.lexical_analyzer_mode();
         let expected_language = self.target_analyzer_lexicon.analyzer_language();
+        let expected_compound = self.target_analyzer_lexicon.compound_splitting();
         if verified.manifest.generation != report.new_generation
             || verified.manifest.document_count != report.document_count
             || verified.manifest.document_count != expected_docs
             || verified.manifest.min_reader_version != report.new_min_reader_version
             || verified.lexical_analyzer_mode() != expected_analyzer
             || verified.analyzer_language() != expected_language
+            || verified.compound_splitting() != expected_compound
         {
             return Err(HawDBError::Storage(format!(
-                "reopened migrated search generation {} (docs={}, v{}, analyzer={:?}, lang={:?}) disagrees with committed migration {} (docs={}, v{}, analyzer={expected_analyzer:?}, lang={expected_language:?})",
+                "reopened migrated search generation {} (docs={}, v{}, analyzer={:?}, lang={:?}, compound={}) disagrees with committed migration {} (docs={}, v{}, analyzer={expected_analyzer:?}, lang={expected_language:?}, compound={expected_compound})",
                 verified.manifest.generation,
                 verified.manifest.document_count,
                 verified.manifest.min_reader_version,
                 verified.lexical_analyzer_mode(),
                 verified.analyzer_language(),
+                verified.compound_splitting(),
                 report.new_generation,
                 report.document_count,
                 report.new_min_reader_version,
@@ -668,15 +671,19 @@ fn preflight_storage_migration(
     let active_manifest = SearchOutOfCoreManifestBody::decode(&active_bytes)?;
     let source_analyzer = active_manifest.lexical_analyzer_mode;
     let source_language = active_manifest.analyzer_language;
+    let source_compound = active_manifest.compound_splitting;
     let mut source_lexicon = analyzer_lexicon
         .clone()
         .with_lexical_analyzer_mode(source_analyzer)
-        .with_optional_analyzer_language(source_language);
+        .with_optional_analyzer_language(source_language)
+        .with_compound_splitting(source_compound);
     source_lexicon.legacy_language = source_language.is_some()
         && active_manifest.min_reader_version == manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION;
     let requested_analyzer = analyzer_lexicon.lexical_analyzer_mode();
     let requested_language = analyzer_lexicon.analyzer_language();
+    let requested_compound = analyzer_lexicon.compound_splitting();
     let target_language = options.analyzer_language.or(source_language);
+    let target_compound = source_compound;
     let target_analyzer = options.lexical_analyzer_mode.unwrap_or_else(|| {
         if target_language.is_some() {
             crate::SearchLexicalAnalyzerMode::UnicodeFold
@@ -700,9 +707,15 @@ fn preflight_storage_migration(
             "configured analyzer_language {requested_language:?} disagrees with migration target {target_language:?}; set SearchStorageMigrationOptions::with_analyzer_language to migrate or match the active projection's language ({source_language:?})"
         )));
     }
+    if requested_compound != target_compound {
+        return Err(HawDBError::Semantic(format!(
+            "configured compound_splitting ({requested_compound}) disagrees with active projection's compound_splitting ({source_compound})"
+        )));
+    }
     let target_analyzer_lexicon = analyzer_lexicon
         .with_lexical_analyzer_mode(target_analyzer)
-        .with_optional_analyzer_language(target_language);
+        .with_optional_analyzer_language(target_language)
+        .with_compound_splitting(target_compound);
     if target_analyzer.rank() < source_analyzer.rank() {
         return Err(HawDBError::Semantic(format!(
             "cannot downgrade lexical analyzer mode from {source_analyzer:?} to {target_analyzer:?}; migrations support upgrades and same-mode compaction only"
@@ -735,7 +748,12 @@ fn preflight_storage_migration(
             target_language
                 .map(|_| manifest_version::LANGUAGE_ANALYZER_VERSION)
                 .unwrap_or(0),
-        );
+        )
+        .max(if target_compound {
+            manifest_version::COMPOUND_SPLITTING_VERSION
+        } else {
+            0
+        });
     let source_format = source_storage_format(&reader.manifest);
     let source_quantization = source_vector_quantization(&reader.manifest);
 
@@ -855,7 +873,8 @@ impl SearchOutOfCoreReader {
             .analyzer_lexicon
             .clone()
             .with_lexical_analyzer_mode(target_analyzer)
-            .with_optional_analyzer_language(target_language);
+            .with_optional_analyzer_language(target_language)
+            .with_compound_splitting(self.compound_splitting());
         build_options.embedding_manifest = self.embedding_manifest();
         build_options.vector_index_descriptor = self.vector_index_descriptor()?;
         build_options.lexical_max_document_source_bytes =
@@ -889,8 +908,8 @@ impl SearchOutOfCoreReader {
         // `MetadataBlocks`, `v6` for `CompactDeduplicated`, `v7` for
         // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`, `v9` for
         // `UnicodeFold`, `v10` for V5 typed metadata synopses, `v12` for
-        // `analyzer_language`). For `Compatible` (`<= v4`, `Float32`),
-        // `min_reader_version` follows `#1763`/`#1746`.
+        // `analyzer_language`, `v13` for `compound_splitting`). For `Compatible`
+        // (`<= v4`, `Float32`), `min_reader_version` follows `#1763`/`#1746`.
         let floor_version = target
             .min_reader_version()
             .max(
@@ -909,12 +928,18 @@ impl SearchOutOfCoreReader {
                 target_language
                     .map(|_| manifest_version::LANGUAGE_ANALYZER_VERSION)
                     .unwrap_or(0),
-            );
+            )
+            .max(if self.compound_splitting() {
+                manifest_version::COMPOUND_SPLITTING_VERSION
+            } else {
+                0
+            });
         if target != SearchOutOfCoreStorageFormat::Compatible
             || options.vector_quantization != SearchVectorQuantizationMode::Float32
             || target_analyzer != crate::SearchLexicalAnalyzerMode::Legacy
             || preserve_typed_synopsis
             || target_language.is_some()
+            || self.compound_splitting()
         {
             writer.set_min_reader_version_floor(floor_version);
         }

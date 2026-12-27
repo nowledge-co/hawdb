@@ -120,6 +120,7 @@ pub(super) struct PublishGenerationInput<'a> {
     pub(super) vector_quantization: crate::out_of_core::SearchVectorQuantizationMode,
     pub(super) lexical_analyzer_mode: crate::SearchLexicalAnalyzerMode,
     pub(super) analyzer_language: Option<crate::SearchLanguage>,
+    pub(super) compound_splitting: bool,
     pub(super) min_reader_version_floor: Option<u16>,
 }
 
@@ -587,6 +588,7 @@ pub(super) fn install_generation(
                 }
                 if active.lexical_analyzer_mode != input.lexical_analyzer_mode
                     || active.analyzer_language != input.analyzer_language
+                    || active.compound_splitting != input.compound_splitting
                 {
                     return if rebased {
                         Err(super::generation_changed(
@@ -595,11 +597,13 @@ pub(super) fn install_generation(
                         ))
                     } else {
                         Err(HawDBError::Semantic(format!(
-                            "search compaction lexical analyzer ({:?}, {:?}) disagrees with active generation ({:?}, {:?})",
+                            "search compaction lexical analyzer ({:?}, {:?}, compound={}) disagrees with active generation ({:?}, {:?}, compound={})",
                             input.lexical_analyzer_mode,
                             input.analyzer_language,
+                            input.compound_splitting,
                             active.lexical_analyzer_mode,
                             active.analyzer_language,
+                            active.compound_splitting,
                         )))
                     };
                 }
@@ -977,6 +981,7 @@ pub(super) fn install_generation(
         vector_quantization: input.vector_quantization,
         lexical_analyzer_mode: input.lexical_analyzer_mode,
         analyzer_language: input.analyzer_language,
+        compound_splitting: input.compound_splitting,
         vector_index_binding: input
             .vector_index_descriptor
             .map(crate::vector_index::encode),
