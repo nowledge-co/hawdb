@@ -25,7 +25,7 @@ use crate::cache::{
 use crate::file_io::File;
 use crate::graph_descriptor_page::{
     encode_verified_view, GraphDescriptorKind, GraphDescriptorPageError, GraphDescriptorPageRef,
-    GraphDescriptorPageView,
+    GraphDescriptorPageRefView, GraphDescriptorPageView,
 };
 use hawdb_integrity::IntegrityHasher;
 use std::collections::BTreeSet;
@@ -365,7 +365,14 @@ impl GraphDescriptorTreeDemandReader {
             (Some(leaf), _) => self.scan_retained_leaf(leaf, start, &mut state, consumer),
             (None, Some(root)) if start.range_may_match(root) => {
                 state.capture_leaf = retain_active;
-                self.scan_page(root, self.root.height, start, true, &mut state, consumer)
+                self.scan_page(
+                    root.as_view(),
+                    self.root.height,
+                    start,
+                    true,
+                    &mut state,
+                    consumer,
+                )
             }
             (None, Some(_) | None) => Ok(GraphDescriptorTreeScanControl::Continue),
         };
@@ -414,7 +421,7 @@ impl GraphDescriptorTreeDemandReader {
         state.verify_global_key_order = true;
         let control = match &self.root.root {
             Some(root) => self.scan_page(
-                root,
+                root.as_view(),
                 self.root.height,
                 GraphDescriptorTreeScanStart::All,
                 false,
@@ -485,21 +492,21 @@ impl GraphDescriptorTreeDemandReader {
 
     fn scan_page(
         &self,
-        reference: &GraphDescriptorPageRef,
+        reference: GraphDescriptorPageRefView<'_>,
         remaining_height: u32,
         start: GraphDescriptorTreeScanStart<'_>,
         use_cache: bool,
         state: &mut TraversalState,
         consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
-        state.admit_page(reference)?;
-        let page = self.read_page(reference, use_cache, &mut state.report)?;
+        state.admit_page(&reference)?;
+        let page = self.read_page(&reference, use_cache, &mut state.report)?;
         state.report.maximum_depth = state
             .report
             .maximum_depth
             .max(self.root.height.saturating_sub(remaining_height));
         self.scan_loaded_page(
-            (reference, &page),
+            (&reference, &page),
             remaining_height,
             start,
             use_cache,
@@ -518,23 +525,17 @@ impl GraphDescriptorTreeDemandReader {
         state: &mut TraversalState,
         consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
-        state.admit_page(&leaf.reference)?;
+        let view = leaf.reference.as_view();
+        state.admit_page(&view)?;
         state.report.retained_leaf_hits = 1;
         state.report.maximum_depth = state.report.maximum_depth.max(self.root.height);
-        self.scan_loaded_page(
-            (&leaf.reference, &leaf.page),
-            0,
-            start,
-            true,
-            state,
-            consumer,
-        )
+        self.scan_loaded_page((&view, &leaf.page), 0, start, true, state, consumer)
     }
 
     /// Scan a page already admitted and read (or retained) for `reference`.
     fn scan_loaded_page(
         &self,
-        (reference, page): (&GraphDescriptorPageRef, &GraphDescriptorPageView),
+        (reference, page): (&GraphDescriptorPageRefView<'_>, &GraphDescriptorPageView),
         remaining_height: u32,
         start: GraphDescriptorTreeScanStart<'_>,
         use_cache: bool,
@@ -572,7 +573,7 @@ impl GraphDescriptorTreeDemandReader {
                 // The last verified leaf reached is the likeliest to hold the
                 // next ascending prefix.
                 state.captured_leaf = Some(RetainedLeaf {
-                    reference: Arc::new(reference.clone()),
+                    reference: Arc::new(reference.to_owned_ref()),
                     page: page.clone(),
                 });
             }
@@ -632,14 +633,13 @@ impl GraphDescriptorTreeDemandReader {
                 } else {
                     first + offset
                 };
-                let (lower, upper) = page.child_bounds(index)?;
-                if !start.bounds_may_match(lower, upper) {
+                let child = page.child_view(index, self.config.page_limits)?;
+                if !start.bounds_may_match(child.lower_bound, child.upper_bound) {
                     // Ordered, disjoint ranges cannot match this prefix later.
                     break;
                 }
-                let child = page.child(index, self.config.page_limits)?;
                 if self.scan_page(
-                    &child,
+                    child,
                     remaining_height - 1,
                     start,
                     use_cache,
@@ -656,7 +656,7 @@ impl GraphDescriptorTreeDemandReader {
 
     fn read_page(
         &self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
         use_cache: bool,
         report: &mut GraphDescriptorTreeReadReport,
     ) -> Result<GraphDescriptorPageView, GraphDescriptorTreeError> {
@@ -674,7 +674,7 @@ impl GraphDescriptorTreeDemandReader {
                 .cache_hits
                 .checked_add(1)
                 .ok_or_else(|| admission("graph descriptor cache hit accounting overflow"))?;
-            return GraphDescriptorPageView::from_verified_cache(
+            return GraphDescriptorPageView::from_verified_cache_validated(
                 encoded.into_bytes(),
                 reference,
                 self.root.kind,
@@ -716,7 +716,7 @@ impl GraphDescriptorTreeDemandReader {
         file.read_exact(&mut encoded)?;
         report.storage_bytes_read = next_storage_bytes;
         let (encoded, mut memory) = encode_verified_view(
-            reference,
+            &reference.to_owned_ref(),
             self.root.kind,
             self.root.source_commit_epoch,
             encoded,
@@ -761,7 +761,7 @@ impl GraphDescriptorTreeDemandReader {
             crate::cache::SegmentBytes::from_admitted(encoded, memory.take())
                 .map_err(|error| admission(error.to_string()))?
         };
-        GraphDescriptorPageView::from_verified_cache(
+        GraphDescriptorPageView::from_verified_cache_validated(
             encoded,
             reference,
             self.root.kind,
@@ -773,7 +773,7 @@ impl GraphDescriptorTreeDemandReader {
 
     fn validate_selected_reference(
         &self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
     ) -> Result<(), GraphDescriptorTreeError> {
         reference
             .validate(self.config.page_limits)
@@ -880,7 +880,7 @@ impl TraversalState {
             visited: if dense_tracking {
                 VisitedPages::dense(root_page_count)?
             } else {
-                VisitedPages::Sparse(BTreeSet::new())
+                VisitedPages::inline()
             },
             leaf_pages: 0,
             previous_key: None,
@@ -892,7 +892,7 @@ impl TraversalState {
 
     fn admit_page(
         &mut self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
     ) -> Result<(), GraphDescriptorTreeError> {
         if !self.visited.insert(reference)? {
             return Err(corrupt(
@@ -927,12 +927,28 @@ impl TraversalState {
     }
 }
 
+const INLINE_VISITED_PAGES: usize = 8;
+
 enum VisitedPages {
+    Inline {
+        entries: [(u64, u64, u64); INLINE_VISITED_PAGES],
+        len: usize,
+    },
     Sparse(BTreeSet<(u64, u64, u64)>),
-    Dense { words: Vec<u64>, page_count: u64 },
+    Dense {
+        words: Vec<u64>,
+        page_count: u64,
+    },
 }
 
 impl VisitedPages {
+    fn inline() -> Self {
+        Self::Inline {
+            entries: [(0, 0, 0); INLINE_VISITED_PAGES],
+            len: 0,
+        }
+    }
+
     fn dense(page_count: u64) -> Result<Self, GraphDescriptorTreeError> {
         let word_count = page_count
             .checked_add(u64::BITS as u64 - 1)
@@ -948,14 +964,32 @@ impl VisitedPages {
 
     fn insert(
         &mut self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
     ) -> Result<bool, GraphDescriptorTreeError> {
+        let key = (
+            reference.artifact_id,
+            reference.physical_generation,
+            reference.page_id.get(),
+        );
         match self {
-            Self::Sparse(visited) => Ok(visited.insert((
-                reference.artifact_id,
-                reference.physical_generation,
-                reference.page_id.get(),
-            ))),
+            Self::Inline { entries, len } => {
+                if entries[..*len].contains(&key) {
+                    return Ok(false);
+                }
+                if *len < INLINE_VISITED_PAGES {
+                    entries[*len] = key;
+                    *len += 1;
+                    return Ok(true);
+                }
+                let mut visited = BTreeSet::new();
+                for &existing in &entries[..*len] {
+                    visited.insert(existing);
+                }
+                visited.insert(key);
+                *self = Self::Sparse(visited);
+                Ok(true)
+            }
+            Self::Sparse(visited) => Ok(visited.insert(key)),
             Self::Dense { words, page_count } => {
                 let page_id = reference.page_id.get();
                 if page_id > *page_count {

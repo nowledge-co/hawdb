@@ -134,14 +134,15 @@ impl GraphDescriptorPageView {
     /// checksum, identity, framing, ordering and bounds validation. Warm reads
     /// recheck the selecting reference and current codec limits without hashing
     /// or allocating all the other entries again.
-    pub(crate) fn from_verified_cache(
+    /// Same as a full verified-cache check when the caller already validated
+    /// `reference` against `limits` immediately before lookup.
+    pub(crate) fn from_verified_cache_validated(
         bytes: SegmentBytes,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
         kind: GraphDescriptorKind,
         epoch: u64,
         limits: GraphDescriptorPageLimits,
     ) -> Result<Self, GraphDescriptorPageError> {
-        reference.validate(limits)?;
         let physical_len = usize::try_from(reference.length.get()).map_err(|_| {
             GraphDescriptorPageError::Admission(
                 "descriptor page length exceeds address space".into(),
@@ -192,9 +193,12 @@ impl GraphDescriptorPageView {
             leaf,
         };
         let (lower, upper) = if leaf {
-            (page.leaf_entry(0)?.0, page.leaf_entry(count - 1)?.0)
+            (page.leaf_key(0)?, page.leaf_key(count - 1)?)
         } else {
-            (page.child_bounds(0)?.0, page.child_bounds(count - 1)?.1)
+            (
+                page.child_lower_bound(0)?,
+                page.child_upper_bound(count - 1)?,
+            )
         };
         if lower != reference.lower_bound || upper != reference.upper_bound {
             return Err(corrupt(
@@ -228,18 +232,25 @@ impl GraphDescriptorPageView {
         let mut low = 0;
         let mut high = self.count;
         let mut comparisons = 0;
-        while low < high {
-            comparisons += 1;
-            let middle = low + (high - low) / 2;
-            let key = if self.leaf {
-                self.leaf_entry(middle)?.0
-            } else {
-                self.child_bounds(middle)?.1
-            };
-            if key < target {
-                low = middle + 1;
-            } else {
-                high = middle;
+        if self.leaf {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.leaf_key(middle)? < target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+        } else {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.child_upper_bound(middle)? < target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
             }
         }
         Ok((low, comparisons))
@@ -253,21 +264,34 @@ impl GraphDescriptorPageView {
         let mut low = 0;
         let mut high = self.count;
         let mut comparisons = 0;
-        while low < high {
-            comparisons += 1;
-            let middle = low + (high - low) / 2;
-            let key = if self.leaf {
-                self.leaf_entry(middle)?.0
-            } else {
-                self.child_bounds(middle)?.0
-            };
-            if key <= target {
-                low = middle + 1;
-            } else {
-                high = middle;
+        if self.leaf {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.leaf_key(middle)? <= target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+        } else {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.child_lower_bound(middle)? <= target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
             }
         }
         Ok((low, comparisons))
+    }
+
+    pub(crate) fn leaf_key(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {
+        let entry = self.entry(index)?;
+        let (key, _) = decode_bytes(entry, 0, usize::MAX, "verified leaf key")?;
+        Ok(key)
     }
 
     pub(crate) fn leaf_entry(
@@ -280,22 +304,31 @@ impl GraphDescriptorPageView {
         Ok((key, value))
     }
 
-    pub(crate) fn child_bounds(
-        &self,
-        index: usize,
-    ) -> Result<(&[u8], &[u8]), GraphDescriptorPageError> {
+    fn child_lower_bound(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {
         let entry = self.entry(index)?;
-        let (lower, offset) = decode_bytes(entry, 76, usize::MAX, "verified child lower bound")?;
-        let (upper, _) = decode_bytes(entry, offset, usize::MAX, "verified child upper bound")?;
-        Ok((lower, upper))
+        let (lower, _) = decode_bytes(entry, 76, usize::MAX, "verified child lower bound")?;
+        Ok(lower)
     }
 
-    pub(crate) fn child(
+    fn child_upper_bound(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {
+        let entry = self.entry(index)?;
+        let len_bytes = entry
+            .get(76..80)
+            .ok_or_else(|| corrupt("truncated verified child lower bound length"))?;
+        let lower_len = read_u32(len_bytes) as usize;
+        let offset = 80usize
+            .checked_add(lower_len)
+            .ok_or_else(|| corrupt("verified child lower bound length overflow"))?;
+        let (upper, _) = decode_bytes(entry, offset, usize::MAX, "verified child upper bound")?;
+        Ok(upper)
+    }
+
+    pub(crate) fn child_view(
         &self,
         index: usize,
         limits: GraphDescriptorPageLimits,
-    ) -> Result<GraphDescriptorPageRef, GraphDescriptorPageError> {
-        decode_page_ref(self.entry(index)?, limits)
+    ) -> Result<GraphDescriptorPageRefView<'_>, GraphDescriptorPageError> {
+        decode_page_ref_view(self.entry(index)?, limits)
     }
 
     fn entry(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {
