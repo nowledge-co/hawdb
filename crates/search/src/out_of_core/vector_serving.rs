@@ -220,6 +220,22 @@ impl BoundedLayeredProjectionHits {
         }
     }
 
+    fn would_admit(&self, layer: usize, ordinal: u64, score: f64, logical_id: &str) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        if self.heap.len() < self.limit {
+            return true;
+        }
+        let Reverse(worst) = self.heap.peek().expect("a full nonempty heap has a root");
+        score
+            .total_cmp(&worst.score)
+            .then_with(|| worst.logical_id.as_deref().cmp(&Some(logical_id)))
+            .then_with(|| worst.layer.cmp(&layer))
+            .then_with(|| worst.ordinal.cmp(&ordinal))
+            .is_gt()
+    }
+
     fn push(&mut self, candidate: LayeredProjectionHit) -> RabitqResult<()> {
         if self.limit == 0 {
             return Ok(());
@@ -1781,6 +1797,9 @@ impl SearchOutOfCoreReader {
                 }
                 previous = Some(ordinal);
                 mapped += 1;
+                if !selected.would_admit(layer, ordinal, candidate.score, id) {
+                    return Ok(());
+                }
                 let _copy_memory = query
                     .map(|query| query.memory.reserve(id.len()))
                     .transpose()?;
@@ -2099,5 +2118,34 @@ mod tests {
         hits.push(candidate(2, "long", 0.0)).unwrap();
         let (result, _) = hits.finish();
         assert_eq!(result[0].logical_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn would_admit_matches_push_ordering_and_skips_worse_candidates() {
+        let empty = BoundedLayeredProjectionHits::new(0, 0);
+        assert!(!empty.would_admit(0, 0, 10.0, "a"));
+
+        let mut hits = BoundedLayeredProjectionHits::new(1, 2);
+        assert!(hits.would_admit(0, 0, 1.0, "m"));
+        hits.push(LayeredProjectionHit {
+            layer: 1,
+            ordinal: 5,
+            score: 1.0,
+            logical_id: Some("m".into()),
+        })
+        .unwrap();
+
+        // Worse score, worse id tie, worse layer tie, worse ordinal tie, exact tie.
+        assert!(!hits.would_admit(0, 0, 0.5, "a"));
+        assert!(!hits.would_admit(0, 0, 1.0, "z"));
+        assert!(!hits.would_admit(2, 0, 1.0, "m"));
+        assert!(!hits.would_admit(1, 6, 1.0, "m"));
+        assert!(!hits.would_admit(1, 5, 1.0, "m"));
+
+        // Strictly better score, id tie, layer tie, and ordinal tie.
+        assert!(hits.would_admit(9, 9, 1.1, "z"));
+        assert!(hits.would_admit(9, 9, 1.0, "a"));
+        assert!(hits.would_admit(0, 9, 1.0, "m"));
+        assert!(hits.would_admit(1, 4, 1.0, "m"));
     }
 }

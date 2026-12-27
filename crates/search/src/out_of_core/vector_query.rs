@@ -121,6 +121,38 @@ impl SearchOutOfCoreReader {
         )
     }
 
+    /// Visits every `(ordinal, id)` entry of a segment from its verified head
+    /// without reading any vector payload row.
+    pub(super) fn visit_vector_segment_ids(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+        visit: impl FnMut(u64, &str) -> Result<()>,
+    ) -> Result<()> {
+        let (range, expected) = self.vector_expectation(artifact, segment)?;
+        let stats = match context {
+            Some(context) => vector_segment::visit_ids(
+                &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
+                expected,
+                visit,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
+            None => vector_segment::visit_ids(
+                &mut PlainVectorSource {
+                    file: &artifact.vector_payload,
+                    offset: range.offset,
+                },
+                expected,
+                visit,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
+        };
+        record_vector_reads(metrics, stats);
+        Ok(())
+    }
+
     fn vector_expectation<'a>(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,

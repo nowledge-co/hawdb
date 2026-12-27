@@ -144,6 +144,14 @@ impl SearchOutOfCoreReader {
         }
         let mut offset = CANDIDATE_FILE_HEADER.len() as u64;
         let mut cardinality = 0usize;
+        let mut encoded_memory = context
+            .map(|context| context.memory.reserve(0))
+            .transpose()?;
+        let mut encoded = Vec::new();
+        let visibility_only_filter = predicates.is_empty()
+            && typed_predicates.is_empty()
+            && !typed_predicates.is_unsatisfiable()
+            && eligibility.is_none();
 
         for (layer, artifact) in self.segments.iter().enumerate() {
             for segment in &artifact.descriptor.segments {
@@ -183,80 +191,82 @@ impl SearchOutOfCoreReader {
                 report.segment_scanned_document_count = report
                     .segment_scanned_document_count
                     .saturating_add(visible_count);
-                let mut encoded_memory = context
-                    .map(|context| context.memory.reserve(0))
-                    .transpose()?;
-                let mut encoded = Vec::new();
+                encoded.clear();
                 let mut block_cardinality = 0usize;
-                // Shared by the postings and scan paths: postings documents
-                // already satisfy every predicate.
-                let mut append = |document: &SearchMetadataDocument,
-                                  satisfied_legacy: bool,
-                                  satisfied_typed: bool| {
-                    if let Some(eligibility) = &eligibility {
-                        eligibility.charge_visit()?;
-                    }
-                    if !self
-                        .visibility
-                        .is_visible(artifact.content_segment_id, &document.id)
-                        || filter
-                            .overlay
-                            .is_some_and(|overlay| overlay.is_superseded(&document.id))
-                    {
-                        return Ok(());
-                    }
-                    if !satisfied_legacy
-                        && !crate::search_metadata_matches_predicates(
-                            &document.id,
-                            &document.metadata,
-                            predicates,
-                        )
-                    {
-                        return Ok(());
-                    }
-                    if !satisfied_typed
-                        && !crate::typed_predicates::evaluate_typed_predicates(
-                            &document.id,
-                            &document.metadata,
-                            typed_predicates,
-                            &mut typed_report.malformed_typed_metadata_count,
-                        )
-                    {
-                        return Ok(());
-                    }
-                    if let Some(eligibility) = &mut eligibility
-                        && !eligibility.admit(document)?
-                    {
-                        return Ok(());
-                    }
-                    let id_len = u32::try_from(document.id.len()).map_err(|_| {
-                        HawDBError::Storage(format!(
-                            "search candidate id {} exceeds the supported length",
-                            document.id
-                        ))
-                    })?;
-                    let required = crate::build_memory::checked_add(
-                        encoded.len(),
-                        crate::build_memory::checked_add(document.id.len(), 12)?,
-                    )?;
-                    if let Some(memory) = &mut encoded_memory
-                        && required > encoded.capacity()
-                    {
-                        // Grow only when the next record does not fit.
-                        let limit = usize::try_from(self.config.max_candidate_block_bytes.get())
-                            .unwrap_or(usize::MAX);
-                        let capacity =
-                            required.max(encoded.capacity().saturating_mul(2).min(limit));
-                        crate::build_memory::reserve_capacity(&mut encoded, capacity, memory)?;
-                    }
-                    encoded.extend_from_slice(&id_len.to_le_bytes());
-                    encoded.extend_from_slice(document.id.as_bytes());
-                    encoded.extend_from_slice(
-                        &document.vector_ordinal.unwrap_or(u64::MAX).to_le_bytes(),
-                    );
-                    block_cardinality = block_cardinality.saturating_add(1);
-                    Ok(())
-                };
+                // Shared by the postings, vector-head, and metadata scan paths.
+                let mut append_entry =
+                    |id: &str,
+                     vector_ordinal: Option<u64>,
+                     document: Option<&SearchMetadataDocument>,
+                     satisfied_legacy: bool,
+                     satisfied_typed: bool| {
+                        if let Some(eligibility) = &eligibility {
+                            eligibility.charge_visit()?;
+                        }
+                        if !self.visibility.is_visible(artifact.content_segment_id, id)
+                            || filter
+                                .overlay
+                                .is_some_and(|overlay| overlay.is_superseded(id))
+                        {
+                            return Ok(());
+                        }
+                        if !satisfied_legacy {
+                            let document = document
+                                .expect("legacy predicate check requires metadata document");
+                            if !crate::search_metadata_matches_predicates(
+                                &document.id,
+                                &document.metadata,
+                                predicates,
+                            ) {
+                                return Ok(());
+                            }
+                        }
+                        if !satisfied_typed {
+                            let document =
+                                document.expect("typed predicate check requires metadata document");
+                            if !crate::typed_predicates::evaluate_typed_predicates(
+                                &document.id,
+                                &document.metadata,
+                                typed_predicates,
+                                &mut typed_report.malformed_typed_metadata_count,
+                            ) {
+                                return Ok(());
+                            }
+                        }
+                        if let Some(eligibility) = &mut eligibility {
+                            let document =
+                                document.expect("eligibility check requires metadata document");
+                            if !eligibility.admit(document)? {
+                                return Ok(());
+                            }
+                        }
+                        let id_len = u32::try_from(id.len()).map_err(|_| {
+                            HawDBError::Storage(format!(
+                                "search candidate id {id} exceeds the supported length"
+                            ))
+                        })?;
+                        let required = crate::build_memory::checked_add(
+                            encoded.len(),
+                            crate::build_memory::checked_add(id.len(), 12)?,
+                        )?;
+                        if let Some(memory) = &mut encoded_memory
+                            && required > encoded.capacity()
+                        {
+                            // Grow only when the next record does not fit.
+                            let limit =
+                                usize::try_from(self.config.max_candidate_block_bytes.get())
+                                    .unwrap_or(usize::MAX);
+                            let capacity =
+                                required.max(encoded.capacity().saturating_mul(2).min(limit));
+                            crate::build_memory::reserve_capacity(&mut encoded, capacity, memory)?;
+                        }
+                        encoded.extend_from_slice(&id_len.to_le_bytes());
+                        encoded.extend_from_slice(id.as_bytes());
+                        encoded
+                            .extend_from_slice(&vector_ordinal.unwrap_or(u64::MAX).to_le_bytes());
+                        block_cardinality = block_cardinality.saturating_add(1);
+                        Ok(())
+                    };
                 // Equality filters read only the matching documents' postings;
                 // other filters decode only the predicates' fields (#1613).
                 let mut indexed = false;
@@ -269,7 +279,7 @@ impl SearchOutOfCoreReader {
                             query,
                             metrics,
                             context,
-                            |document| append(document, true, true),
+                            |id, vector_ordinal| append_entry(id, vector_ordinal, None, true, true),
                         )?;
                     } else if let Some(selection) =
                         self.select_postings_segment(artifact, segment, query, metrics, context)?
@@ -291,7 +301,13 @@ impl SearchOutOfCoreReader {
                                     ),
                                     |document| {
                                         if query.matches_residual(document) {
-                                            append(document, true, typed_predicates.is_empty())?;
+                                            append_entry(
+                                                &document.id,
+                                                document.vector_ordinal,
+                                                Some(document),
+                                                true,
+                                                typed_predicates.is_empty(),
+                                            )?;
                                         }
                                         Ok(())
                                     },
@@ -313,7 +329,13 @@ impl SearchOutOfCoreReader {
                                     }
                                     selected.next();
                                     if query.matches_residual(&document) {
-                                        append(&document, true, typed_predicates.is_empty())?;
+                                        append_entry(
+                                            &document.id,
+                                            document.vector_ordinal,
+                                            Some(&document),
+                                            true,
+                                            typed_predicates.is_empty(),
+                                        )?;
                                     }
                                 }
                                 debug_assert!(selected.next().is_none());
@@ -326,6 +348,23 @@ impl SearchOutOfCoreReader {
                 } else if prefiltered {
                     report.postings_prefiltered_segment_count =
                         report.postings_prefiltered_segment_count.saturating_add(1);
+                } else if visibility_only_filter
+                    && Self::artifact_layout_range(artifact, segment.segment_id)?
+                        .vectors
+                        .entry_count
+                        == segment.document_count
+                {
+                    // When every document in the segment has a vector and only
+                    // visibility/overlay filtering applies, read verified
+                    // `(ordinal, id)` entries from the vector segment head
+                    // instead of decompressing every metadata block.
+                    self.visit_vector_segment_ids(
+                        artifact,
+                        segment,
+                        metrics,
+                        context,
+                        |ordinal, id| append_entry(id, Some(ordinal), None, true, true),
+                    )?;
                 } else if let Some(context) = context {
                     self.visit_query_metadata_segment(
                         artifact,
@@ -333,13 +372,27 @@ impl SearchOutOfCoreReader {
                         metrics,
                         context,
                         super::metadata_query::MetadataVisit::all(Some(&keys)),
-                        |document| append(document, false, typed_predicates.is_empty()),
+                        |document| {
+                            append_entry(
+                                &document.id,
+                                document.vector_ordinal,
+                                Some(document),
+                                false,
+                                typed_predicates.is_empty(),
+                            )
+                        },
                     )?;
                 } else {
                     for document in
                         self.read_metadata_segment_keys(artifact, segment, metrics, Some(&keys))?
                     {
-                        append(&document, false, typed_predicates.is_empty())?;
+                        append_entry(
+                            &document.id,
+                            document.vector_ordinal,
+                            Some(&document),
+                            false,
+                            typed_predicates.is_empty(),
+                        )?;
                     }
                 }
                 if encoded.len() as u64 > self.config.max_candidate_block_bytes.get() {

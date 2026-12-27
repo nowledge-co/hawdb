@@ -600,7 +600,6 @@ pub(super) fn visit_selected_by_id_with_external(
 }
 
 /// Visits every document ID of a segment without reading any vector row.
-#[cfg(all(test, feature = "vector-search"))]
 pub(super) fn visit_ids(
     source: &mut impl Source,
     expected: Expected<'_>,

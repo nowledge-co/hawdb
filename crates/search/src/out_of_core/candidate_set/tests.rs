@@ -345,3 +345,82 @@ fn cancelled_candidate_spill_retains_funded_debt_until_fresh_original_cleanup() 
     drop(parent);
     assert_eq!(project.metrics().open, 0);
 }
+
+#[test]
+fn visibility_only_all_vector_candidate_scan_skips_metadata_blocks() {
+    let dir = Directory(crate::test_temp_dir().join(format!(
+        "candidate-vec-head-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let row = |id: u64, seed: f32| crate::SearchProjectionRow {
+        kind: crate::SearchProjectionKind::Memory,
+        external_id: format!("{id:04}"),
+        title: format!("doc {id}"),
+        body: format!("body {id}"),
+        embedding: Some(vec![seed, 1.0 - seed, 0.5, 0.25]),
+        source_id: None,
+        metadata: BTreeMap::from([("team".to_string(), "alpha".to_string())]),
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, Default::default()).unwrap();
+    let mut expected_ids = BTreeSet::new();
+    for id in 0..8u64 {
+        let doc = row(id, (id as f32 + 1.0) / 10.0).into_document();
+        expected_ids.insert(doc.id.clone());
+        writer.push(doc).unwrap();
+    }
+    writer.finish().unwrap();
+
+    // Update doc 1 and delete doc 2 so visibility retractions are non-empty.
+    let updated = row(1, 0.9);
+    expected_ids.remove("memory:0002");
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        crate::SearchProjectionDelta {
+            upserts: vec![updated],
+            deletes: vec!["memory:0002".to_string()],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    drop(reader);
+
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(!reader.visibility.is_empty());
+    let empty_filters = BTreeMap::new();
+    let predicates =
+        hawdb_optimizer_predicate::SearchPredicateSet::from_metadata_filters(&empty_filters)
+            .unwrap();
+    let mut report = SearchPredicatePushdownReport::default();
+    let mut metrics = SearchOutOfCoreMetrics::default();
+    let set = reader
+        .build_candidate_set(
+            CandidateFilter {
+                predicates: &predicates,
+                typed_predicates: None,
+                eligible: None,
+                overlay: None,
+            },
+            &mut report,
+            &mut metrics,
+            None,
+            None,
+            super::super::query_output::Memory(None),
+        )
+        .unwrap();
+    assert_eq!(metrics.metadata_segment_bytes_read, 0);
+    assert!(metrics.vector_segment_bytes_read > 0);
+    let actual_ids = set
+        .entries_for_test()
+        .into_iter()
+        .map(|(_, _, id, ordinal)| {
+            assert!(ordinal.is_some());
+            id
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual_ids, expected_ids);
+}
