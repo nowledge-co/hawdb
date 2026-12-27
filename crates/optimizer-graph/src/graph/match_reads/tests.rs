@@ -118,6 +118,7 @@ fn projections(plan: &PhysicalPlan) -> Vec<BTreeMap<String, Vec<String>>> {
             }
             PhysicalPlan::ProjectExec { input, .. }
             | PhysicalPlan::AggregateExec { input, .. }
+            | PhysicalPlan::AdjacencyExpandExec { input, .. }
             | PhysicalPlan::FilterExec { input, .. }
             | PhysicalPlan::SortExec { input, .. }
             | PhysicalPlan::TopNExec { input, .. }
@@ -981,5 +982,145 @@ fn shortest_path_projection_mode_narrows_to_length_and_node_properties() {
     assert_eq!(
         mode_for(ProjectionExpression::Column("p".into())),
         ShortestPathProjectionMode::Full
+    );
+}
+
+#[test]
+fn slot_retaining_aggregates_forward_only_upper_demand_for_variable_keys() {
+    use hawdb_plan_cypher::GraphGroupKeys;
+
+    let aggregate = |graph_keys, group_keys: Vec<(&str, &str)>, items: Vec<Aggregation>| {
+        PhysicalPlan::AggregateExec {
+            graph_keys,
+            group_keys: group_keys
+                .into_iter()
+                .map(|(expr, name)| Projection {
+                    expression: variable(expr),
+                    name: name.into(),
+                })
+                .collect(),
+            items,
+            input: Box::new(chain(None)),
+        }
+    };
+    let count_c = Aggregation {
+        function: AggregateFunction::Count,
+        target: AggregateTarget::Variable("c".into()),
+        distinct: false,
+        name: "cnt".into(),
+    };
+
+    // `WITH DISTINCT b` with identity-only downstream use projects `b` to `{}`.
+    let distinct_identity = project(
+        vec![ProjectionExpression::Id {
+            variable: "b".into(),
+        }],
+        aggregate(GraphGroupKeys::DistinctSlots, vec![("b", "b")], Vec::new()),
+    );
+    assert_eq!(
+        analyzed(distinct_identity),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+
+    // `WITH b, count(c) AS cnt` reading `b.name` projects `b` to `{name}` and `c` to `{}`.
+    let slot_property = project(
+        vec![
+            property("b", "name"),
+            ProjectionExpression::Column("cnt".into()),
+        ],
+        aggregate(
+            GraphGroupKeys::Slots,
+            vec![("b", "b")],
+            vec![count_c.clone()],
+        ),
+    );
+    assert_eq!(
+        analyzed(slot_property),
+        vec![expected(&[("a", &["id"]), ("b", &["name"]), ("c", &[])])]
+    );
+
+    // Returning the whole node still reads every property of `b`.
+    for graph_keys in [GraphGroupKeys::Slots, GraphGroupKeys::DistinctSlots] {
+        let whole = project(
+            vec![variable("b")],
+            aggregate(graph_keys, vec![("b", "b")], Vec::new()),
+        );
+        assert_eq!(
+            analyzed(whole),
+            vec![expected(&[("a", &["id"]), ("c", &[])])]
+        );
+    }
+
+    // Swapped/renamed keys must not leak upper demand across names.
+    let swapped = project(
+        vec![property("a", "name"), property("b", "age")],
+        aggregate(
+            GraphGroupKeys::Slots,
+            vec![("a", "b"), ("b", "a")],
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        analyzed(swapped),
+        vec![expected(&[
+            ("a", &["age", "id"]),
+            ("b", &["name"]),
+            ("c", &[])
+        ])]
+    );
+
+    // `GraphGroupKeys::Values` outputs entity maps and must read whole records.
+    let values = project(
+        vec![property("b", "name")],
+        aggregate(GraphGroupKeys::Values, vec![("b", "b")], vec![count_c]),
+    );
+    assert_eq!(
+        analyzed(values),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // `DistinctExec` directly above `AggregateExec(Slots)` stays conservative.
+    let under_distinct = project(
+        vec![property("b", "name")],
+        PhysicalPlan::DistinctExec {
+            input: Box::new(aggregate(
+                GraphGroupKeys::Slots,
+                vec![("b", "b")],
+                Vec::new(),
+            )),
+        },
+    );
+    assert_eq!(
+        analyzed(under_distinct),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // `AdjacencyExpandExec` above `WITH DISTINCT b` forwards identity-only
+    // demand on `b` through the slot-retaining aggregate to `GraphMatchExec`.
+    let under_expand = project(
+        vec![property("g", "id")],
+        PhysicalPlan::AdjacencyExpandExec {
+            source_variable: "b".into(),
+            source_label: String::new(),
+            rel_variable: Some("r2".into()),
+            rel_type: "R".into(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Outgoing,
+            target_variable: "g".into(),
+            target_label: String::new(),
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            graph_budget: None,
+            input: Box::new(aggregate(
+                GraphGroupKeys::DistinctSlots,
+                vec![("b", "b")],
+                Vec::new(),
+            )),
+        },
+    );
+    assert_eq!(
+        analyzed(under_expand),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
     );
 }

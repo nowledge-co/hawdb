@@ -64,17 +64,21 @@ impl Demand {
         }
     }
 
-    fn merge(&mut self, other: &Demand) {
-        for (variable, need) in &other.0 {
-            match need {
-                Need::Whole => self.whole(variable),
-                Need::Properties(properties) => {
-                    self.identity(variable);
-                    for property in properties {
-                        self.property(variable, property);
-                    }
+    fn merge_need(&mut self, variable: &str, need: &Need) {
+        match need {
+            Need::Whole => self.whole(variable),
+            Need::Properties(properties) => {
+                self.identity(variable);
+                for property in properties {
+                    self.property(variable, property);
                 }
             }
+        }
+    }
+
+    fn merge(&mut self, other: &Demand) {
+        for (variable, need) in &other.0 {
+            self.merge_need(variable, need);
         }
     }
 
@@ -923,16 +927,44 @@ fn analyze_demand(
         PhysicalPlan::AggregateExec {
             group_keys,
             items,
+            graph_keys,
             input,
-            ..
         } => {
-            for key in group_keys {
-                expression_demand(&key.expression, &mut demand);
-            }
-            for item in items {
-                aggregate_demand(item.function, &item.target, &mut demand);
-            }
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            // Mirror optimizer-graph's `match_reads` forwarding: when
+            // `graph_keys.retains_slots()`, `Variable` group keys group by
+            // identity and leave in the graph slot named `key.name` (#1484).
+            let input_demand = if graph_keys.retains_slots() {
+                let mut input_demand = Demand::default();
+                for key in group_keys {
+                    if let ProjectionExpression::Variable { variable } = &key.expression {
+                        input_demand.identity(variable);
+                        if let Some(need) = demand.0.get(&key.name) {
+                            input_demand.merge_need(variable, need);
+                        }
+                    } else {
+                        expression_demand(&key.expression, &mut input_demand);
+                    }
+                }
+                for item in items {
+                    aggregate_demand(item.function, &item.target, &mut input_demand);
+                }
+                input_demand
+            } else {
+                for key in group_keys {
+                    expression_demand(&key.expression, &mut demand);
+                }
+                for item in items {
+                    aggregate_demand(item.function, &item.target, &mut demand);
+                }
+                demand
+            };
+            analyze_demand(
+                input,
+                input_demand,
+                has_deferred_ancestor,
+                true,
+                annotations,
+            );
         }
         PhysicalPlan::FilterExec { predicate, input } => {
             predicate_demand(predicate, &mut demand);
@@ -2016,5 +2048,121 @@ mod stacksafe_tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod slot_group_key_demand_tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_with_slot_group_keys_forwards_only_upper_demand_to_input_scan() {
+        let scan = PhysicalPlan::SeqNodeScan {
+            variable: "f".into(),
+            label: "Person".into(),
+        };
+        let make_plan =
+            |graph_keys, return_expr, group_keys: Vec<(&str, &str)>| PhysicalPlan::ProjectExec {
+                items: vec![Projection {
+                    expression: return_expr,
+                    name: "out".into(),
+                }],
+                input: Box::new(PhysicalPlan::AggregateExec {
+                    group_keys: group_keys
+                        .into_iter()
+                        .map(|(expr, name)| Projection {
+                            expression: ProjectionExpression::Variable {
+                                variable: expr.into(),
+                            },
+                            name: name.into(),
+                        })
+                        .collect(),
+                    items: Vec::new(),
+                    graph_keys,
+                    input: Box::new(scan.clone()),
+                }),
+            };
+
+        // Identity-only `WITH DISTINCT f` projects scan to `{}` (not Whole).
+        let distinct_plan = make_plan(
+            GraphGroupKeys::DistinctSlots,
+            ProjectionExpression::Id {
+                variable: "f".into(),
+            },
+            vec![("f", "f")],
+        );
+        let mut annotations = PlanMemoryAnnotations::default();
+        analyze_demand(
+            &distinct_plan,
+            Demand::default(),
+            false,
+            false,
+            &mut annotations,
+        );
+        let PhysicalPlan::ProjectExec { input: agg, .. } = &distinct_plan else {
+            unreachable!();
+        };
+        let PhysicalPlan::AggregateExec { input: inner, .. } = agg.as_ref() else {
+            unreachable!();
+        };
+        assert_eq!(
+            annotations.node_property_projections.get(&plan_ptr(inner)),
+            Some(&BTreeSet::new())
+        );
+
+        // Property read `WITH f AS g RETURN g.name` forwards `{name}` onto `f`.
+        let renamed_plan = make_plan(
+            GraphGroupKeys::Slots,
+            ProjectionExpression::Property {
+                variable: "g".into(),
+                property: "name".into(),
+            },
+            vec![("f", "g")],
+        );
+        let mut annotations = PlanMemoryAnnotations::default();
+        analyze_demand(
+            &renamed_plan,
+            Demand::default(),
+            false,
+            false,
+            &mut annotations,
+        );
+        let PhysicalPlan::ProjectExec { input: agg, .. } = &renamed_plan else {
+            unreachable!();
+        };
+        let PhysicalPlan::AggregateExec { input: inner, .. } = agg.as_ref() else {
+            unreachable!();
+        };
+        assert_eq!(
+            annotations.node_property_projections.get(&plan_ptr(inner)),
+            Some(&BTreeSet::from(["name".to_string()]))
+        );
+
+        // `GraphGroupKeys::Values` outputs maps and must keep `Whole` (no projection).
+        let values_plan = make_plan(
+            GraphGroupKeys::Values,
+            ProjectionExpression::Id {
+                variable: "f".into(),
+            },
+            vec![("f", "f")],
+        );
+        let mut annotations = PlanMemoryAnnotations::default();
+        analyze_demand(
+            &values_plan,
+            Demand::default(),
+            false,
+            false,
+            &mut annotations,
+        );
+        let PhysicalPlan::ProjectExec { input: agg, .. } = &values_plan else {
+            unreachable!();
+        };
+        let PhysicalPlan::AggregateExec { input: inner, .. } = agg.as_ref() else {
+            unreachable!();
+        };
+        assert_eq!(
+            annotations.node_property_projections.get(&plan_ptr(inner)),
+            None
+        );
     }
 }
