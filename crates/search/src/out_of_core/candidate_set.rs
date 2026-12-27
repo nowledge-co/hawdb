@@ -463,7 +463,7 @@ impl SearchOutOfCoreReader {
                 blocks,
                 cardinality,
                 max_block_bytes: self.config.max_candidate_block_bytes.get(),
-                cache: Mutex::new(None),
+                cache: Mutex::new(CacheState::default()),
                 _memory: block_memory,
             }),
             _memory: box_memory,
@@ -494,7 +494,9 @@ impl CandidateSet<'_> {
     pub(super) fn vector_allowlist_working_bytes(&self, layer: usize) -> Result<u64> {
         match self {
             Self::All(_) => Ok(0),
-            Self::Spilled(set) => set.vector_allowlist_layout(layer).map(|(_, bytes)| bytes),
+            Self::Spilled(set) => set
+                .vector_allowlist_layout(layer)
+                .map(|(_, _, bytes)| bytes),
         }
     }
 
@@ -558,8 +560,12 @@ impl CandidateSet<'_> {
         };
         let mut metrics = SearchOutOfCoreMetrics::default();
         let mut entries = Vec::new();
+        let mut scratch = BlockBuffer::default();
         for block in &set.blocks {
-            let bytes = set.read_block_bytes(block, &mut metrics).unwrap();
+            let length = set.checked_block_length(block).unwrap();
+            let bytes = set
+                .read_block_bytes_into(block, length, &mut scratch, &mut metrics)
+                .unwrap();
             let mut offset = 0;
             while offset < bytes.len() {
                 let length =
@@ -633,6 +639,12 @@ struct CandidateCache {
     _memory: Option<QueryMemoryLease>,
 }
 
+#[derive(Debug, Default)]
+struct CacheState {
+    entry: Option<CandidateCache>,
+    scratch: BlockBuffer,
+}
+
 #[derive(Debug)]
 struct CandidateEntry {
     id: String,
@@ -643,7 +655,7 @@ pub(super) struct SpilledCandidateSet<'a> {
     blocks: Vec<CandidateBlock>,
     cardinality: usize,
     max_block_bytes: u64,
-    cache: Mutex<Option<CandidateCache>>,
+    cache: Mutex<CacheState>,
     _memory: Option<QueryMemoryLease>,
 }
 
@@ -661,28 +673,31 @@ impl SpilledCandidateSet<'_> {
             .iter()
             .filter(|block| block.cardinality > 0 && block.contains_range(id))
         {
-            if cache.as_ref().is_none_or(|cached| {
+            if cache.entry.as_ref().is_none_or(|cached| {
                 cached.layer != block.layer || cached.segment_id != block.segment_id
             }) {
-                let bytes = self.read_block_bytes(block, metrics)?;
+                let length = self.checked_block_length(block)?;
                 let memory = self
                     .file
                     .context()
                     .map(|context| {
                         context.memory.reserve(add(
-                            bytes.len(),
+                            length,
                             mul(block.cardinality, size_of::<CandidateEntry>())?,
                         )?)
                     })
                     .transpose()?;
-                *cache = Some(CandidateCache {
+                let CacheState { entry, scratch } = &mut *cache;
+                let bytes = self.read_block_bytes_into(block, length, scratch, metrics)?;
+                let entries = decode_candidate_entries(bytes, block.cardinality)?;
+                *entry = Some(CandidateCache {
                     layer: block.layer,
                     segment_id: block.segment_id,
-                    entries: decode_candidate_entries(&bytes, block.cardinality)?,
+                    entries,
                     _memory: memory,
                 });
             }
-            if cache.as_ref().is_some_and(|cached| {
+            if cache.entry.as_ref().is_some_and(|cached| {
                 cached
                     .entries
                     .binary_search_by(|value| value.id.as_str().cmp(id))
@@ -695,7 +710,7 @@ impl SpilledCandidateSet<'_> {
     }
 
     #[cfg(feature = "vector-search")]
-    fn vector_allowlist_layout(&self, layer: usize) -> Result<(usize, u64)> {
+    fn vector_allowlist_layout(&self, layer: usize) -> Result<(usize, u64, u64)> {
         let cardinality = self
             .blocks
             .iter()
@@ -721,7 +736,7 @@ impl SpilledCandidateSet<'_> {
             .ok_or_else(|| {
                 HawDBError::Storage("search vector allowlist working set overflow".to_string())
             })?;
-        Ok((cardinality, required_working_bytes))
+        Ok((cardinality, max_block_bytes, required_working_bytes))
     }
 
     #[cfg(feature = "vector-search")]
@@ -733,7 +748,8 @@ impl SpilledCandidateSet<'_> {
         task_context: Option<&crate::RuntimeTaskContext>,
         metrics: &mut SearchOutOfCoreMetrics,
     ) -> Result<Ordinals> {
-        let (cardinality, required_working_bytes) = self.vector_allowlist_layout(layer)?;
+        let (cardinality, max_block_bytes, required_working_bytes) =
+            self.vector_allowlist_layout(layer)?;
         // `max_bytes` is the scan's remaining working set; `budget_option`
         // names the setting that bound it. Over budget is a resource refusal.
         if required_working_bytes > max_bytes {
@@ -759,6 +775,13 @@ impl SpilledCandidateSet<'_> {
         } else {
             ordinals.values = Vec::with_capacity(cardinality);
         }
+        let max_block_len = usize::try_from(max_block_bytes).map_err(|_| {
+            HawDBError::Storage("search candidate block length exceeds usize".to_string())
+        })?;
+        let mut scratch = BlockBuffer::default();
+        if max_block_len > 0 {
+            scratch.prepare(max_block_len, self.file.context())?;
+        }
         for block in self.blocks.iter().filter(|block| block.layer == layer) {
             if let Some(task_context) = task_context {
                 task_context
@@ -768,8 +791,9 @@ impl SpilledCandidateSet<'_> {
             if block.cardinality == 0 {
                 continue;
             }
-            let bytes = self.read_block_bytes(block, metrics)?;
-            decode_candidate_ordinals_into(&bytes, block.cardinality, &mut ordinals.values)?;
+            let length = self.checked_block_length(block)?;
+            let bytes = self.read_block_bytes_into(block, length, &mut scratch, metrics)?;
+            decode_candidate_ordinals_into(bytes, block.cardinality, &mut ordinals.values)?;
         }
         if ordinals.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(HawDBError::Storage(
@@ -779,44 +803,57 @@ impl SpilledCandidateSet<'_> {
         Ok(ordinals)
     }
 
-    fn read_block_bytes(
-        &self,
-        block: &CandidateBlock,
-        metrics: &mut SearchOutOfCoreMetrics,
-    ) -> Result<BlockBytes> {
+    fn checked_block_length(&self, block: &CandidateBlock) -> Result<usize> {
         if block.length > self.max_block_bytes {
             return Err(HawDBError::Storage(format!(
                 "search candidate block {} exceeds its read budget",
                 block.segment_id
             )));
         }
-        let length = usize::try_from(block.length).map_err(|_| {
+        usize::try_from(block.length).map_err(|_| {
             HawDBError::Storage("search candidate block length exceeds usize".to_string())
-        })?;
-        let memory = self
-            .file
-            .context()
-            .map(|context| context.memory.reserve(length))
-            .transpose()?;
-        let mut bytes = BlockBytes {
-            values: vec![0u8; length],
-            _memory: memory,
-        };
-        self.file.read_exact_at(block.offset, &mut bytes.values)?;
+        })
+    }
+
+    fn read_block_bytes_into<'b>(
+        &self,
+        block: &CandidateBlock,
+        length: usize,
+        buffer: &'b mut BlockBuffer,
+        metrics: &mut SearchOutOfCoreMetrics,
+    ) -> Result<&'b [u8]> {
+        let bytes = buffer.prepare(length, self.file.context())?;
+        self.file.read_exact_at(block.offset, bytes)?;
         metrics.candidate_block_reads = metrics.candidate_block_reads.saturating_add(1);
         metrics.candidate_bytes_read = metrics.candidate_bytes_read.saturating_add(block.length);
         Ok(bytes)
     }
 }
 
-struct BlockBytes {
+#[derive(Debug, Default)]
+struct BlockBuffer {
     values: Vec<u8>,
-    _memory: Option<QueryMemoryLease>,
+    memory: Option<QueryMemoryLease>,
 }
-impl std::ops::Deref for BlockBytes {
-    type Target = [u8];
-    fn deref(&self) -> &Self::Target {
-        &self.values
+impl BlockBuffer {
+    fn prepare(&mut self, length: usize, context: Option<QueryContext<'_>>) -> Result<&mut [u8]> {
+        if length > self.values.capacity() {
+            let memory = context
+                .map(|context| context.memory.reserve(length))
+                .transpose()?;
+            let mut values = Vec::with_capacity(length);
+            if context.is_some() && values.capacity() != length {
+                return Err(HawDBError::Execution(
+                    "candidate block buffer exceeded admission".into(),
+                ));
+            }
+            values.resize(length, 0);
+            self.values = values;
+            self.memory = memory;
+        } else if length > self.values.len() {
+            self.values.resize(length, 0);
+        }
+        Ok(&mut self.values[..length])
     }
 }
 

@@ -159,7 +159,7 @@ fn set<'a>(context: QueryContext<'a>, scratch: &'a ScratchDirectory) -> SpilledC
         blocks,
         cardinality: 2,
         max_block_bytes: 1024,
-        cache: Mutex::new(None),
+        cache: Mutex::new(CacheState::default()),
         _memory: None,
     }
 }
@@ -197,7 +197,7 @@ fn candidate_ordinals_over_working_budget_are_a_typed_refusal() {
     with_query(|_, _, _, context, scratch| {
         let set = set(context, scratch);
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let (_, required) = set.vector_allowlist_layout(0).unwrap();
+        let (_, _, required) = set.vector_allowlist_layout(0).unwrap();
         // One byte short of the allowlist and its largest block is a resource
         // refusal naming the option the caller says bound it (#1767).
         let Err(error) = set.vector_ordinals_for_layer(
@@ -423,4 +423,88 @@ fn visibility_only_all_vector_candidate_scan_skips_metadata_blocks() {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(actual_ids, expected_ids);
+}
+
+#[test]
+#[cfg(feature = "vector-search")]
+fn candidate_block_reads_reuse_single_buffer_across_multiple_blocks() {
+    with_query(|_, _, memory, context, scratch| {
+        let baseline = memory.ledger.snapshot().used_bytes;
+        let mut buffer = BlockBuffer::default();
+        let first_ptr = buffer.prepare(18, Some(context)).unwrap().as_ptr();
+        let shrunk_ptr = buffer.prepare(14, Some(context)).unwrap().as_ptr();
+        assert_eq!(shrunk_ptr, first_ptr);
+        let regrown_ptr = buffer.prepare(16, Some(context)).unwrap().as_ptr();
+        assert_eq!(regrown_ptr, first_ptr);
+        assert_eq!(buffer.values.capacity(), 18);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline + 18);
+        let larger = buffer.prepare(24, Some(context)).unwrap();
+        assert_eq!(larger.len(), 24);
+        assert_eq!(buffer.values.capacity(), 24);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline + 24);
+        drop(buffer);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+
+        let mut file =
+            SpillFile::create(&Default::default(), Some(context), Some(scratch), true).unwrap();
+        let ids = ["a", "bbbbb", "ccc", "dddddddddd"];
+        let mut blocks = Vec::new();
+        let mut offset = 0u64;
+        let mut total_bytes = 0u64;
+        for (segment_id, id) in ids.into_iter().enumerate() {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(id.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(id.as_bytes());
+            bytes.extend_from_slice(&(segment_id as u64).to_le_bytes());
+            file.write_all(&bytes).unwrap();
+            blocks.push(CandidateBlock {
+                layer: 0,
+                segment_id: segment_id as u64,
+                first_document_id: id.into(),
+                last_document_id: id.into(),
+                offset,
+                length: bytes.len() as u64,
+                cardinality: 1,
+            });
+            offset += bytes.len() as u64;
+            total_bytes += bytes.len() as u64;
+        }
+        file.sync_all().unwrap();
+        let set = SpilledCandidateSet {
+            file,
+            blocks,
+            cardinality: ids.len(),
+            max_block_bytes: 1024,
+            cache: Mutex::new(CacheState::default()),
+            _memory: None,
+        };
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let (_, max_block_bytes, required) = set.vector_allowlist_layout(0).unwrap();
+        assert_eq!(max_block_bytes, (4 + ids[3].len() + 8) as u64);
+        let ordinals = set
+            .vector_ordinals_for_layer(
+                0,
+                required,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes,
+                Some(context.task),
+                &mut metrics,
+            )
+            .unwrap();
+        assert_eq!(ordinals.values, [0, 1, 2, 3]);
+        assert_eq!(metrics.candidate_block_reads, ids.len() as u64);
+        assert_eq!(metrics.candidate_bytes_read, total_bytes);
+        for id in ids {
+            assert!(set.contains(id, &mut metrics).unwrap());
+        }
+        assert!(!set.contains("zzz", &mut metrics).unwrap());
+        assert_eq!(metrics.candidate_block_reads, (ids.len() * 2) as u64);
+        assert_eq!(metrics.candidate_bytes_read, total_bytes * 2);
+        drop(set);
+        assert_eq!(
+            memory.ledger.snapshot().used_bytes,
+            baseline + ordinals.capacity() * size_of::<u64>()
+        );
+        drop(ordinals);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+    });
 }
