@@ -23,6 +23,8 @@ const VERIFY_BYTES: usize = 16 << 10;
 const WRITE_BUFFER_BYTES: usize = 64 << 10;
 const RECORD_PREFIX_BYTES: usize = 24;
 const GRAPH_PREFIX_BYTES_V3: usize = 20;
+const F16_STACK_DIM: usize = 256;
+const F16_STACK_BYTE_SCRATCH: usize = F16_STACK_DIM * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiskAnnScalarType {
@@ -287,12 +289,18 @@ impl DiskAnnBaseSource {
                 })?;
                 let vector_offset = self.metadata.vector_section_offset()? as u64;
                 let byte_len = dimension.saturating_mul(2);
-                byte_scratch.resize(byte_len, 0);
                 let row_offset = vector_offset
                     .checked_add((ordinal as u64).saturating_mul(byte_len as u64))
                     .ok_or_else(|| corrupt("DiskANN f16 vector offset overflow"))?;
-                read_exact_at_file(file, byte_scratch, row_offset)?;
-                crate::f16::decode_f16_bytes(byte_scratch, out);
+                let mut stack_bytes = [0u8; F16_STACK_BYTE_SCRATCH];
+                let raw = if let Some(buf) = stack_bytes.get_mut(..byte_len) {
+                    buf
+                } else {
+                    byte_scratch.resize(byte_len, 0);
+                    byte_scratch.as_mut_slice()
+                };
+                read_exact_at_file(file, raw, row_offset)?;
+                crate::f16::decode_f16_bytes(raw, out);
                 if self.rabitq_verified_segments.is_some()
                     && out.iter().any(|value| !value.is_finite())
                 {
@@ -323,12 +331,18 @@ impl DiskAnnBaseSource {
         })?;
         let vector_offset = self.metadata.vector_section_offset()? as u64;
         let byte_len = dimension.saturating_mul(2);
-        byte_scratch.resize(byte_len, 0);
         let row_offset = vector_offset
             .checked_add((ordinal as u64).saturating_mul(byte_len as u64))
             .ok_or_else(|| corrupt("DiskANN f16 vector offset overflow"))?;
-        read_exact_at_file(file, byte_scratch, row_offset)?;
-        for (dst, &chunk) in out.iter_mut().zip(byte_scratch.as_chunks::<2>().0) {
+        let mut stack_bytes = [0u8; F16_STACK_BYTE_SCRATCH];
+        let raw = if let Some(buf) = stack_bytes.get_mut(..byte_len) {
+            buf
+        } else {
+            byte_scratch.resize(byte_len, 0);
+            byte_scratch.as_mut_slice()
+        };
+        read_exact_at_file(file, raw, row_offset)?;
+        for (dst, &chunk) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
             *dst = crate::f16::f16_bits_to_f32(u16::from_le_bytes(chunk));
         }
         if self.rabitq_verified_segments.is_some() && out.iter().any(|value| !value.is_finite()) {
@@ -1664,18 +1678,30 @@ impl<R> DiskAnnRead for FileDiskAnn<R> {
                 })
             }
             DiskAnnScalarType::Float16 => {
-                let mut vec = Vec::with_capacity(self.dimension());
+                let dimension = self.dimension();
                 let mut byte_scratch = Vec::new();
-                self.source.read_embedding_by_ordinal_with_scratch(
-                    ordinal,
-                    &mut byte_scratch,
-                    &mut vec,
-                    task,
-                )?;
-                with_distance_work(task, |checkpoint| {
-                    self.metric()
-                        .distance_slices_with_work(query, &vec, checkpoint)
-                })
+                if dimension <= F16_STACK_DIM {
+                    let mut stack_floats = [0.0f32; F16_STACK_DIM];
+                    let row = &mut stack_floats[..dimension];
+                    self.source
+                        .read_f16_embedding_into(ordinal, &mut byte_scratch, row, task)?;
+                    with_distance_work(task, |checkpoint| {
+                        self.metric()
+                            .distance_slices_with_work(query, row, checkpoint)
+                    })
+                } else {
+                    let mut vec = Vec::with_capacity(dimension);
+                    self.source.read_embedding_by_ordinal_with_scratch(
+                        ordinal,
+                        &mut byte_scratch,
+                        &mut vec,
+                        task,
+                    )?;
+                    with_distance_work(task, |checkpoint| {
+                        self.metric()
+                            .distance_slices_with_work(query, &vec, checkpoint)
+                    })
+                }
             }
         }
     }
@@ -1718,26 +1744,33 @@ impl<R> DiskAnnRead for FileDiskAnn<R> {
                 })
             }
             DiskAnnScalarType::Float16 => {
-                let mut distances = [0.0; 4];
-                let mut vec = Vec::with_capacity(self.dimension());
+                let dimension = self.dimension();
                 let mut byte_scratch = Vec::new();
-                for (distance, ordinal) in distances.iter_mut().zip(ordinals) {
-                    checkpoint(task)?;
-                    self.source.read_embedding_by_ordinal_with_scratch(
-                        ordinal,
-                        &mut byte_scratch,
-                        &mut vec,
-                        task,
-                    )?;
-                    *distance = with_distance_work(task, |checkpoint| {
-                        self.metric().distance_slices_with_work(
-                            query.coordinates(),
-                            &vec,
-                            checkpoint,
-                        )
-                    })?;
+                if dimension <= F16_STACK_DIM {
+                    let batch_len = dimension * 4;
+                    let mut stack_floats = [0.0f32; F16_STACK_DIM * 4];
+                    for (slot, ordinal) in ordinals.into_iter().enumerate() {
+                        let start = slot * dimension;
+                        self.source.read_f16_embedding_into(
+                            ordinal,
+                            &mut byte_scratch,
+                            &mut stack_floats[start..start + dimension],
+                            task,
+                        )?;
+                    }
+                    let rows = [
+                        &stack_floats[..dimension],
+                        &stack_floats[dimension..dimension * 2],
+                        &stack_floats[dimension * 2..dimension * 3],
+                        &stack_floats[dimension * 3..batch_len],
+                    ];
+                    with_distance_work(task, |checkpoint| {
+                        query.distances_slices_with_work(self.metric(), rows, checkpoint)
+                    })
+                } else {
+                    let mut scratch = DiskAnnDistanceScratch::default();
+                    self.distances_prepared_with_scratch(query, ordinals, &mut scratch, task)
                 }
-                Ok(distances)
             }
         }
     }
