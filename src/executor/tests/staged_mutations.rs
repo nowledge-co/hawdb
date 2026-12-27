@@ -172,7 +172,7 @@ fn resolved_endpoints_create_exactly_what_per_row_scans_create() {
             ),
             (
                 relationship(&[("id", "src")], "Missing", &[("id", "dst")]),
-                1,
+                0,
             ),
         ] {
             let rows = rows();
@@ -620,4 +620,89 @@ fn create_node_lists_execute_through_the_storage_neutral_batch_contract() {
         rows,
         vec![BTreeMap::from([("total".into(), Value::Int(1))])]
     );
+}
+
+#[test]
+fn unlabelled_and_propertyless_create_endpoints_resolve_through_unified_resolver() {
+    let cases = [
+        (
+            "unlabelled",
+            BatchMutationOperation::CreateMatchedRelationship(Box::new(BatchMatchedRelationship {
+                source_label: String::new(),
+                source_properties: BTreeMap::from([(
+                    "id".into(),
+                    BatchMutationValue::RowProperty("src".into()),
+                )]),
+                target_label: String::new(),
+                target_properties: BTreeMap::from([(
+                    "id".into(),
+                    BatchMutationValue::RowProperty("dst".into()),
+                )]),
+                rel_type: "KNOWS".into(),
+                rel_properties: BTreeMap::new(),
+            })),
+            vec![
+                row(&[("src", Value::Int(3)), ("dst", Value::Int(7))]),
+                row(&[("src", Value::Int(1)), ("dst", Value::Int(PEOPLE + 9))]),
+            ],
+            1,
+        ),
+        (
+            "propertyless",
+            BatchMutationOperation::CreateMatchedRelationship(Box::new(BatchMatchedRelationship {
+                source_label: "Other".into(),
+                source_properties: BTreeMap::new(),
+                target_label: "Person".into(),
+                target_properties: BTreeMap::from([(
+                    "id".into(),
+                    BatchMutationValue::RowProperty("dst".into()),
+                )]),
+                rel_type: "KNOWS".into(),
+                rel_properties: BTreeMap::new(),
+            })),
+            vec![
+                row(&[("dst", Value::Int(7))]),
+                row(&[("dst", Value::Int(1))]),
+            ],
+            2,
+        ),
+    ];
+
+    for (name, operation, input_rows, expected_patterns) in cases {
+        let (mut expected_catalog, mut expected_store) = graph(false);
+        let unresolved = materialize_unwind_mutations(
+            &input_rows,
+            "r",
+            &operation,
+            MutationLimits::default(),
+            None,
+        )
+        .unwrap();
+        let expected = commit(&mut expected_store, &mut expected_catalog, unresolved);
+
+        let (mut catalog, mut store) = graph(false);
+        let mut staged = stage_unwind_mutations(
+            &input_rows,
+            "r",
+            &operation,
+            MutationLimits::default(),
+            &ledger(256 * 1024 * 1024),
+            None,
+        )
+        .unwrap();
+        let report = staged
+            .resolve_endpoints(
+                &catalog,
+                &GraphStoreExecutionAdapter(&store),
+                MutationLimits::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(report.patterns, expected_patterns, "{name}");
+        assert_eq!(report.label_scans, expected_patterns, "{name}");
+        assert_eq!(report.rewritten_endpoints, input_rows.len() * 2, "{name}");
+        let (mutations, _charge) = staged.into_parts();
+        let actual = commit(&mut store, &mut catalog, mutations);
+        assert_eq!(actual, expected, "{name}");
+    }
 }

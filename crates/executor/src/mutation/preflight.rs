@@ -45,6 +45,9 @@ use std::collections::BTreeMap;
 mod endpoints;
 mod relationship;
 pub use endpoints::resolve_relationship_merge_endpoints;
+pub(super) use endpoints::{
+    resolve_matched_relationship_endpoints, EndpointResolutionLedger, MatchedEndpointKind,
+};
 
 /// Executes a mutation plan with the default execution memory configuration.
 pub fn execute_mutation_with_store(
@@ -146,7 +149,7 @@ pub fn execute_mutation_counted(
         let ledger = QueryMemoryLedger::for_query(memory, task_context)?;
         let mut staged =
             stage_unwind_mutations(rows, variable, operation, limits, &ledger, task_context)?;
-        staged.resolve_endpoints(catalog, &*store, limits, memory, task_context)?;
+        staged.resolve_endpoints(catalog, &*store, limits, task_context)?;
         return commit_staged_mutations_counted(
             plan,
             staged,
@@ -476,7 +479,7 @@ pub fn materialize_unwind_mutations(
 }
 
 /// [`materialize_unwind_mutations`] as a staged batch, ready for
-/// [`StagedMutations::resolve_matched_endpoints`]. The mutation list keeps the
+/// [`StagedMutations::resolve_endpoints`]. The mutation list keeps the
 /// `UNWIND` contract and is bounded by `limits` only; endpoint resolution
 /// charges its scans, id maps and the id lists it copies into the endpoint
 /// filters to `ledger`.

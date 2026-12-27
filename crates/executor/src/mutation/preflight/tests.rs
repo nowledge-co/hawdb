@@ -1170,3 +1170,63 @@ fn relationship_endpoints_keep_unlabelled_matches_distinct_from_empty_named_labe
     assert_eq!(store.projected_scans.get(), 1);
     assert_eq!(store.projected_visits.get(), 3);
 }
+
+#[test]
+fn relationship_endpoints_skip_missing_label_merge_without_scanning_or_refusing() {
+    let (catalog, store) = fixture(2_000);
+    let mut mutation = endpoint_merge(None, score_filter(0));
+    let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mut mutation else {
+        panic!()
+    };
+    request.target_label = "Missing".into();
+    let mut mutations = vec![mutation];
+    let limits = MutationLimits {
+        max_affected_rows: NonZeroUsize::new(10).unwrap(),
+        ..MutationLimits::default()
+    };
+    let lease = resolve_relationship_merge_endpoints(
+        &mut mutations,
+        &catalog,
+        &store,
+        limits,
+        &crate::ExecutionMemoryConfig::default(),
+        None,
+    )
+    .unwrap()
+    .expect("copy lease");
+    assert_eq!(store.projected_scans.get(), 0);
+    assert_eq!(store.index_lookups.get(), 0);
+    let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mutations[0] else {
+        panic!()
+    };
+    assert!(endpoints::resolved_ids(&request.source_filter).is_empty());
+    assert!(endpoints::resolved_ids(&request.target_filter).is_empty());
+    // Pattern-map charge was released before returning; only the rewritten
+    // empty-id filters remain charged.
+    assert!(
+        lease.bytes() < 512,
+        "unexpected retained bytes: {}",
+        lease.bytes()
+    );
+}
+
+#[test]
+fn staged_endpoint_resolution_releases_pattern_map_charge_before_return() {
+    let (catalog, store) = fixture(2_000);
+    let ledger = QueryMemoryLedger::new(NonZeroUsize::new(256 * 1024 * 1024).unwrap());
+    let probe = ledger.account(
+        crate::QueryMemoryClass::BlockingState,
+        "probe",
+        ledger.budget_bytes(),
+    );
+    let mut staged = StagedMutations::uncharged_list(&ledger).unwrap();
+    staged
+        .push(endpoint_merge(score_filter(0), score_filter(-1)))
+        .unwrap();
+    let report = staged
+        .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+        .unwrap();
+    assert_eq!(report.patterns, 1);
+    let total_used = ledger.budget_bytes().get() - probe.query_available_bytes();
+    assert_eq!(total_used, staged.charged_bytes());
+}

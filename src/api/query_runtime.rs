@@ -1129,7 +1129,6 @@ impl Database {
                                 &runtime.catalog,
                                 &read_store,
                                 mutation_limits,
-                                &self.config.execution_memory,
                                 task_context,
                             )?;
                             Ok::<_, HawDBError>(staged)
