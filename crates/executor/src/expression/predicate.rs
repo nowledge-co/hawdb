@@ -618,6 +618,16 @@ fn evaluate_predicate_truth(
             value,
         } => predicate_ordering_truth(binding_property(binding, variable, property), *op, value),
         Predicate::ExpressionEq { expression, value } => {
+            if let (
+                ProjectionExpression::Variable { variable: left },
+                ProjectionExpression::Variable { variable: right },
+            ) = (expression, value)
+                && let Some(equal) = super::value::compare_graph_variables(binding, left, right)
+            {
+                return Ok(equal
+                    .map(PredicateTruth::from_bool)
+                    .unwrap_or(PredicateTruth::Unknown));
+            }
             let actual = evaluate(expression)?;
             let expected = evaluate(value)?;
             predicate_comparison_truth(
@@ -627,6 +637,16 @@ fn evaluate_predicate_truth(
             )
         }
         Predicate::ExpressionNotEq { expression, value } => {
+            if let (
+                ProjectionExpression::Variable { variable: left },
+                ProjectionExpression::Variable { variable: right },
+            ) = (expression, value)
+                && let Some(equal) = super::value::compare_graph_variables(binding, left, right)
+            {
+                return Ok(equal
+                    .map(|equal| PredicateTruth::from_bool(!equal))
+                    .unwrap_or(PredicateTruth::Unknown));
+            }
             let actual = evaluate(expression)?;
             let expected = evaluate(value)?;
             predicate_comparison_truth(
