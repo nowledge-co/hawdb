@@ -32,6 +32,7 @@ pub mod projection;
 pub mod read_view;
 pub mod relational;
 pub mod scan;
+pub mod snapshot;
 #[doc(hidden)]
 pub mod spill_io;
 
@@ -49,3 +50,4 @@ pub use scan::{
     RelationshipSeedConstraints, ScanPredicate, ScanPruningReport, ScanPruningStrategy,
     ScanPruningTargetKind, ScanSegmentFallback, SegmentReadExecutionReport,
 };
+pub use snapshot::SnapshotIdentity;

@@ -15,6 +15,7 @@
 use crate::cache::ManifestGeneration;
 
 pub use hawdb_storage_contracts::read_view::*;
+pub use hawdb_storage_contracts::SnapshotIdentity;
 
 /// The immutable identity of one published database read.
 ///
@@ -219,6 +220,41 @@ impl PublishedReadView {
             Some(checkpoint_commit_epoch) if checkpoint_commit_epoch < self.visible_commit_epoch
         )
     }
+
+    /// Projects this local read pin into the storage-neutral
+    /// [`SnapshotIdentity`] contract, separating local `committed_lsn` from
+    /// remote `s3_durable_lsn`.
+    pub const fn to_snapshot_identity(self, s3_durable_lsn: Option<u64>) -> SnapshotIdentity {
+        let (
+            physical_generation,
+            graph_generation,
+            adjacency_generation,
+            property_projection_generation,
+        ) = match self.checkpoint_commit_epoch {
+            Some(_) => (
+                Some(self.physical_generation),
+                Some(self.graph_generation),
+                Some(self.adjacency_generation),
+                Some(self.property_projection_generation),
+            ),
+            None => (None, None, None, None),
+        };
+        SnapshotIdentity {
+            committed_lsn: self.visible_commit_epoch,
+            s3_durable_lsn,
+            checkpoint_lsn: self.checkpoint_commit_epoch,
+            physical_generation,
+            graph_generation,
+            adjacency_generation,
+            property_projection_generation,
+        }
+    }
+
+    /// Projects this local read pin into a [`SnapshotIdentity`] with no remote
+    /// durability watermark (`s3_durable_lsn = None`).
+    pub const fn to_local_snapshot_identity(self) -> SnapshotIdentity {
+        self.to_snapshot_identity(None)
+    }
 }
 
 // The extra family must not grow the original pin on 64-bit targets.
@@ -297,5 +333,60 @@ mod generation_identity_tests {
                 .collect::<Vec<_>>(),
             vec![0, 6]
         );
+    }
+
+    #[test]
+    fn to_snapshot_identity_preserves_absent_and_checkpointed_coordinates() {
+        let no_checkpoint = PublishedReadView::new(5, None, None);
+        let local = no_checkpoint.to_local_snapshot_identity();
+        assert_eq!(
+            local,
+            SnapshotIdentity {
+                committed_lsn: 5,
+                s3_durable_lsn: None,
+                checkpoint_lsn: None,
+                physical_generation: None,
+                graph_generation: None,
+                adjacency_generation: None,
+                property_projection_generation: None,
+            }
+        );
+        assert!(!local.is_s3_durable());
+        assert!(!local.checkpoint_is_current());
+        assert!(!local.has_delta_after_checkpoint());
+
+        let checkpointed = PublishedReadView::new(12, Some(10), Some(ManifestGeneration(7)))
+            .with_graph_generation(Some(ManifestGeneration(5)))
+            .with_adjacency_generation(Some(ManifestGeneration(2)))
+            .with_property_projection_generation(Some(ManifestGeneration(6)));
+        let lagging = checkpointed.to_snapshot_identity(Some(10));
+        assert_eq!(
+            lagging,
+            SnapshotIdentity {
+                committed_lsn: 12,
+                s3_durable_lsn: Some(10),
+                checkpoint_lsn: Some(10),
+                physical_generation: Some(7),
+                graph_generation: Some(5),
+                adjacency_generation: Some(2),
+                property_projection_generation: Some(6),
+            }
+        );
+        assert!(!lagging.is_s3_durable());
+        assert!(!lagging.checkpoint_is_current());
+        assert!(lagging.has_delta_after_checkpoint());
+
+        let current_durable = PublishedReadView::new(10, Some(10), Some(ManifestGeneration(7)))
+            .to_snapshot_identity(Some(10));
+        assert!(current_durable.is_s3_durable());
+        assert!(current_durable.checkpoint_is_current());
+        assert!(!current_durable.has_delta_after_checkpoint());
+
+        let encoded = serde_json::to_string(&lagging).unwrap();
+        let decoded: SnapshotIdentity = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, lagging);
+
+        #[cfg(target_pointer_width = "64")]
+        assert!(std::mem::size_of::<PublishedReadView>() <= 56);
     }
 }
