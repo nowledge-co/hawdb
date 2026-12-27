@@ -142,8 +142,9 @@ impl std::fmt::Debug for QueryMemoryLedgerInner {
 
 /// Operators register their accounts while the plan is set up. Reserving room
 /// for a typical plan when the query starts keeps that registration from
-/// reallocating the table under the ledger lock.
-const INITIAL_ACCOUNT_CAPACITY: usize = 16;
+/// reallocating the table under the ledger lock; 8 slots cover simple queries
+/// and most plans without wasting 320+ bytes per short statement.
+const INITIAL_ACCOUNT_CAPACITY: usize = 8;
 
 #[derive(Debug)]
 struct ElasticLedgerAdmission {
@@ -265,10 +266,31 @@ impl QueryMemoryLedgerState {
     }
 }
 
+#[derive(Debug, Clone)]
+enum AccountOwner {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl AccountOwner {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(owner) => owner,
+            Self::Shared(owner) => owner.as_ref(),
+        }
+    }
+}
+
+impl std::fmt::Display for AccountOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug)]
 struct QueryMemoryAccountState {
     class: QueryMemoryClass,
-    owner: Arc<str>,
+    owner: AccountOwner,
     budget_bytes: usize,
     budget_option: hawdb_core::ResourceBudgetOption,
     used_bytes: usize,
@@ -391,8 +413,12 @@ impl QueryMemoryLedger {
         Ok(ledger)
     }
 
-    pub(crate) fn budget_bytes(&self) -> NonZeroUsize {
+    pub fn query_budget_bytes(&self) -> NonZeroUsize {
         NonZeroUsize::new(self.inner.budget_bytes).unwrap()
+    }
+
+    pub(crate) fn budget_bytes(&self) -> NonZeroUsize {
+        self.query_budget_bytes()
     }
 
     pub(crate) fn source_account(
@@ -404,7 +430,7 @@ impl QueryMemoryLedger {
         self.source_account_retaining(
             owner,
             source_budget,
-            self.account(QueryMemoryClass::BlockingState, owner, retained_budget),
+            self.account_static(QueryMemoryClass::BlockingState, owner, retained_budget),
         )
     }
 
@@ -414,7 +440,7 @@ impl QueryMemoryLedger {
         source_budget: NonZeroUsize,
         retained: QueryMemoryAccount,
     ) -> QueryMemoryAccount {
-        self.account(QueryMemoryClass::ExternalRead, owner, source_budget)
+        self.account_static(QueryMemoryClass::ExternalRead, owner, source_budget)
             .with_retained_state(retained)
     }
 
@@ -487,6 +513,38 @@ impl QueryMemoryLedger {
         )
     }
 
+    /// Registers an account whose owner label is a static string without
+    /// allocating a shared `Arc<str>`.
+    pub fn account_static(
+        &self,
+        class: QueryMemoryClass,
+        owner: &'static str,
+        budget_bytes: NonZeroUsize,
+    ) -> QueryMemoryAccount {
+        self.account_static_with_budget_option(
+            class,
+            owner,
+            budget_bytes,
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
+        )
+    }
+
+    /// Registers a static-owner account with an explicit budget-option origin.
+    pub fn account_static_with_budget_option(
+        &self,
+        class: QueryMemoryClass,
+        owner: &'static str,
+        budget_bytes: NonZeroUsize,
+        budget_option: hawdb_core::ResourceBudgetOption,
+    ) -> QueryMemoryAccount {
+        self.register_account(
+            class,
+            AccountOwner::Static(owner),
+            budget_bytes,
+            budget_option,
+        )
+    }
+
     /// Creates an account with an explicit origin for its effective byte limit.
     pub fn account_with_budget_option(
         &self,
@@ -496,7 +554,17 @@ impl QueryMemoryLedger {
         budget_option: hawdb_core::ResourceBudgetOption,
     ) -> QueryMemoryAccount {
         // Caller code must run before locking: conversion can panic or re-enter the ledger.
-        let owner = owner.into();
+        let owner = AccountOwner::Shared(owner.into());
+        self.register_account(class, owner, budget_bytes, budget_option)
+    }
+
+    fn register_account(
+        &self,
+        class: QueryMemoryClass,
+        owner: AccountOwner,
+        budget_bytes: NonZeroUsize,
+        budget_option: hawdb_core::ResourceBudgetOption,
+    ) -> QueryMemoryAccount {
         let mut state = lock_recover(&self.inner.state);
         let account_id = state.accounts.len() as u64;
         state.accounts.push(QueryMemoryAccountState {
@@ -542,7 +610,7 @@ impl QueryMemoryLedger {
         lock_recover(&self.inner.state)
             .accounts
             .iter()
-            .filter(|account| account.class == class && account.owner.as_ref() == owner)
+            .filter(|account| account.class == class && account.owner.as_str() == owner)
             .map(|account| account.used_bytes)
             .sum()
     }
@@ -1182,7 +1250,7 @@ impl QueryMemoryAccount {
         let (class, owner) = {
             let state = lock_recover(&self.ledger.inner.state);
             let account = state.registered_account(self.account_id);
-            (account.class, Arc::clone(&account.owner))
+            (account.class, account.owner.clone())
         };
         let origin = hawdb_core::ResourceBudgetOption::QueryMemoryAccountSubAccountBudget;
         let mut child_ledger = QueryMemoryLedger::new_with_budget_option(budget, origin);
@@ -1191,7 +1259,7 @@ impl QueryMemoryAccount {
         Arc::get_mut(&mut child_ledger.inner)
             .expect("new child ledger is unique")
             .elastic_closed = self.ledger.inner.elastic_closed.clone();
-        let mut child = child_ledger.account_with_budget_option(class, owner, budget, origin);
+        let mut child = child_ledger.register_account(class, owner, budget, origin);
         child.backing = Some(backing);
         Ok(child)
     }

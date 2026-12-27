@@ -192,11 +192,10 @@ fn flush_batched_index_join_rows<'a>(
                 qualifier: right_relation.qualifier.as_str(),
             },
         ))?;
-    let predicate_account = execution.memory_ledger.account(
+    let predicate_account = execution.memory_ledger.account_static(
         QueryMemoryClass::BlockingState,
         "StreamingPredicate IN set",
-        std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
-            .expect("query budget is non-zero"),
+        execution.memory_ledger.query_budget_bytes(),
     );
     let bound_pushed = right_relation
         .pushed_predicates
@@ -394,7 +393,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
     let mut batch = Vec::new();
     let mut batch_tracker = OperatorMemoryTracker::with_account(
         execution.memory.batch_payload_bytes,
-        execution.memory_ledger.account(
+        execution.memory_ledger.account_static(
             QueryMemoryClass::PipelineBatch,
             "RelationalBatchedIndexJoin input batch",
             execution.memory.batch_payload_bytes,

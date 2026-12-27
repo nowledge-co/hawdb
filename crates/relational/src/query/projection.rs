@@ -176,11 +176,10 @@ impl<R: crate::index_runtime::RelationalIndexStoreReader> BindingBatchSource<()>
             self.batch_memory,
             self.memory_ledger,
         );
-        let account = self.memory_ledger.account(
+        let account = self.memory_ledger.account_static(
             super::QueryMemoryClass::PipelineBatch,
             "relational projection copies",
-            NonZeroUsize::new(self.memory_ledger.snapshot().budget_bytes)
-                .expect("query budget is non-zero"),
+            self.memory_ledger.query_budget_bytes(),
         );
         let mut control = BatchControl::Continue;
         visit_relational_rows(
@@ -274,7 +273,7 @@ impl BindingBatchSource<()> for ProjectedSortKeyBatchSource<'_> {
         execution_limit: ExecutionLimit,
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
-        let account = self.memory_ledger.account(
+        let account = self.memory_ledger.account_static(
             super::QueryMemoryClass::PipelineBatch,
             "relational DISTINCT ordering copies",
             self.memory.query_memory_bytes,
@@ -531,7 +530,7 @@ pub(super) fn execute_blocking_projection<'a>(
             },
         )?;
     } else {
-        let copies = memory_ledger.account(
+        let copies = memory_ledger.account_static(
             super::QueryMemoryClass::PipelineBatch,
             "relational ordering copies",
             memory.query_memory_bytes,
