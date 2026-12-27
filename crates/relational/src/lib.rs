@@ -305,24 +305,30 @@ fn insert_column_positions(
     if names.is_empty() {
         return Ok((0..arity).collect());
     }
-    let mut seen = std::collections::BTreeSet::new();
-    names
-        .iter()
-        .map(|name| {
-            let position = columns
-                .iter()
-                .position(|column| column.name == *name)
-                .ok_or_else(|| {
-                    HawDBError::Semantic(format!("table {table} has no column {name}"))
-                })?;
-            if !seen.insert(position) {
-                return Err(HawDBError::Semantic(format!(
-                    "INSERT column {name} is specified more than once"
-                )));
-            }
-            Ok(position)
-        })
-        .collect()
+    let mut seen_mask = 0u64;
+    let mut seen = (columns.len() > 64).then(std::collections::BTreeSet::new);
+    let mut positions = Vec::with_capacity(names.len());
+    for name in names {
+        let position = columns
+            .iter()
+            .position(|column| column.name == *name)
+            .ok_or_else(|| HawDBError::Semantic(format!("table {table} has no column {name}")))?;
+        let duplicate = if let Some(seen) = &mut seen {
+            !seen.insert(position)
+        } else {
+            let bit = 1u64 << position;
+            let exists = (seen_mask & bit) != 0;
+            seen_mask |= bit;
+            exists
+        };
+        if duplicate {
+            return Err(HawDBError::Semantic(format!(
+                "INSERT column {name} is specified more than once"
+            )));
+        }
+        positions.push(position);
+    }
+    Ok(positions)
 }
 
 #[doc(hidden)]
