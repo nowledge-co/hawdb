@@ -46,12 +46,16 @@ pub(super) fn heap_charge(key: &String, template: &PreparedPostgresStatement) ->
     };
     sum([
         Some(key.capacity()),
-        // Arc owns its two counters and the complete inline template.
+        // Arc owns its two counters, the inline template, and the lazy
+        // identity slot + conservative QueryIdentity reservation.
         Some(
-            size_of::<PreparedPostgresStatement>()
-                + 2 * size_of::<usize>()
+            size_of::<super::CachedMutationTemplate>()
+                + size_of::<PreparedPostgresStatement>()
+                + size_of::<std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>>()
+                + 4 * size_of::<usize>()
                 + align_of::<PreparedPostgresStatement>()
-                - 1,
+                - 1
+                + key.len().saturating_mul(2).saturating_add(256),
         ),
         template
             .parameters

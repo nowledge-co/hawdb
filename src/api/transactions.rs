@@ -934,6 +934,7 @@ pub(crate) fn execute_recorded_database_transaction_sql_request(
                 | crate::sql::SqlStatement::Query(_)
                 | crate::sql::SqlStatement::Explain(_)
         );
+        let bound_plan = prepared.bound_plan.clone();
         let result = execute_database_transaction_prepared_sql(
             runtime,
             state,
@@ -951,13 +952,23 @@ pub(crate) fn execute_recorded_database_transaction_sql_request(
         if reads && let Ok(branch_runtime) = db.runtime.get() {
             branch_runtime.store.poison_on_storage_error(&result);
         }
+        let query_identity = observability::resolve_cached_sql_query_identity(
+            bound_plan.as_deref(),
+            Some(&runtime.relational_plan_template_cache),
+            request.sql,
+        );
         db.record_statement_execution(
             "sql",
             request.sql,
             statement_kind,
             started,
             result.as_ref().map(|result| &result.output),
-            StatementExecutionContext::default(),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|cached| cached.as_ref(request.sql)),
+                ..StatementExecutionContext::default()
+            },
         );
         result
     })();
