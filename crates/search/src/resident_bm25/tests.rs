@@ -329,7 +329,7 @@ fn resident_hybrid_query_preserves_legacy_bm25_fusion_windows_and_pages() {
                     let rank =
                         |rank: Option<usize>| rank.filter(|r| window.is_none_or(|w| *r <= w));
                     let vr = rank(vector.vector_rank);
-                    let tr = rank(text_ranks.get(&vector.id).copied());
+                    let tr = rank(text_ranks.get(vector.id.as_str()).copied());
                     let score = crate::weighted_rrf_score(
                         crate::rrf_child_score(vr),
                         crate::rrf_child_score(tr),

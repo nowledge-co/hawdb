@@ -4914,8 +4914,8 @@ impl SearchIndex {
             None
         };
         let vector_scores = vector_execution
-            .as_ref()
-            .map(|execution| execution.scores.clone())
+            .as_mut()
+            .map(|execution| std::mem::take(&mut execution.scores))
             .unwrap_or_default();
         let retained_text_score_limit = match mode {
             SearchMode::Text => Some(options.offset.saturating_add(limit)),
@@ -5112,8 +5112,12 @@ impl SearchIndex {
                     .as_mut()
                     .map(|execution| std::mem::take(&mut execution.candidate_ids))
                     .unwrap_or_default(),
-                top_hit_ids: top_ranked_ids(&vector_window_ranks, limit),
-                top_candidates: top_ranked_candidates(&vector_window_ranks, &vector_scores, limit),
+                top_hit_ids: top_ranked_ids(vector_window_ranks.as_ref(), limit),
+                top_candidates: top_ranked_candidates(
+                    vector_window_ranks.as_ref(),
+                    &vector_scores,
+                    limit,
+                ),
             },
             SearchRetrieverReport {
                 name: "text".to_string(),
@@ -5189,8 +5193,12 @@ impl SearchIndex {
                 fallback_reason_codes: text_fallback_reason_codes,
                 fallback_reasons: text_fallback_reasons,
                 candidate_top_ids: Vec::new(),
-                top_hit_ids: top_ranked_ids(&text_window_ranks, limit),
-                top_candidates: top_ranked_candidates(&text_window_ranks, &text_scores, limit),
+                top_hit_ids: top_ranked_ids(text_window_ranks.as_ref(), limit),
+                top_candidates: top_ranked_candidates(
+                    text_window_ranks.as_ref(),
+                    &text_scores,
+                    limit,
+                ),
             },
         ];
         for retriever in &mut retrievers {
@@ -5200,33 +5208,49 @@ impl SearchIndex {
                 }
             }
         }
-        let mut scored_candidates = vector_scores
-            .keys()
-            .chain(text_scores.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|id| {
-                let vector_score = vector_scores.get(&id).copied().unwrap_or(0.0);
-                let text_score = text_scores.get(&id).copied().unwrap_or(0.0);
-                let vector_rank = match mode {
-                    SearchMode::Hybrid => vector_window_ranks.get(&id).copied(),
-                    SearchMode::Vector | SearchMode::Text => vector_ranks.get(&id).copied(),
+        struct BorrowedScoredCandidate<'a> {
+            id: &'a str,
+            score: f64,
+            vector_score: f64,
+            text_score: f64,
+            rrf_score: f64,
+            vector_rrf_score: f64,
+            text_rrf_score: f64,
+            vector_rank: Option<usize>,
+            text_rank: Option<usize>,
+        }
+        struct CandidateScoringContext<'a> {
+            mode: SearchMode,
+            fusion_weights: SearchFusionWeights,
+            vector_scores: &'a BTreeMap<String, f64>,
+            text_scores: &'a BTreeMap<String, f64>,
+            vector_ranks: &'a BTreeMap<&'a str, usize>,
+            text_ranks: &'a BTreeMap<&'a str, usize>,
+            vector_window_ranks: &'a BTreeMap<&'a str, usize>,
+            text_window_ranks: &'a BTreeMap<&'a str, usize>,
+        }
+        impl CandidateScoringContext<'_> {
+            fn score<'id>(&self, id: &'id str) -> Option<BorrowedScoredCandidate<'id>> {
+                let vector_score = self.vector_scores.get(id).copied().unwrap_or(0.0);
+                let text_score = self.text_scores.get(id).copied().unwrap_or(0.0);
+                let vector_rank = match self.mode {
+                    SearchMode::Hybrid => self.vector_window_ranks.get(id).copied(),
+                    SearchMode::Vector | SearchMode::Text => self.vector_ranks.get(id).copied(),
                 };
-                let text_rank = match mode {
-                    SearchMode::Hybrid => text_window_ranks.get(&id).copied(),
-                    SearchMode::Vector | SearchMode::Text => text_ranks.get(&id).copied(),
+                let text_rank = match self.mode {
+                    SearchMode::Hybrid => self.text_window_ranks.get(id).copied(),
+                    SearchMode::Vector | SearchMode::Text => self.text_ranks.get(id).copied(),
                 };
                 let vector_rrf_score = rrf_child_score(vector_rank);
                 let text_rrf_score = rrf_child_score(text_rank);
                 let rrf_score =
-                    weighted_rrf_score(vector_rrf_score, text_rrf_score, options.fusion_weights);
-                let score = match mode {
+                    weighted_rrf_score(vector_rrf_score, text_rrf_score, self.fusion_weights);
+                let score = match self.mode {
                     SearchMode::Hybrid => rrf_score,
                     SearchMode::Vector => vector_score,
                     SearchMode::Text => text_score,
                 };
-                (score > 0.0).then_some(SearchScoredCandidate {
+                (score > 0.0).then_some(BorrowedScoredCandidate {
                     id,
                     score,
                     vector_score,
@@ -5237,14 +5261,44 @@ impl SearchIndex {
                     vector_rank,
                     text_rank,
                 })
-            })
-            .collect::<Vec<_>>();
+            }
+        }
+        let scoring = CandidateScoringContext {
+            mode,
+            fusion_weights: options.fusion_weights,
+            vector_scores: &vector_scores,
+            text_scores: &text_scores,
+            vector_ranks: &vector_ranks,
+            text_ranks: &text_ranks,
+            vector_window_ranks: vector_window_ranks.as_ref(),
+            text_window_ranks: text_window_ranks.as_ref(),
+        };
+        let mut scored_candidates = if text_scores.is_empty() {
+            vector_scores
+                .keys()
+                .filter_map(|id| scoring.score(id.as_str()))
+                .collect::<Vec<_>>()
+        } else if vector_scores.is_empty() {
+            text_scores
+                .keys()
+                .filter_map(|id| scoring.score(id.as_str()))
+                .collect::<Vec<_>>()
+        } else {
+            vector_scores
+                .keys()
+                .chain(text_scores.keys())
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|id| scoring.score(id))
+                .collect::<Vec<_>>()
+        };
         scored_candidates.sort_by(|left, right| {
             right
                 .score
                 .partial_cmp(&left.score)
                 .unwrap_or(Ordering::Equal)
-                .then_with(|| left.id.cmp(&right.id))
+                .then_with(|| left.id.cmp(right.id))
         });
         let total_hits = if mode == SearchMode::Text && segmented_lexical_projection_used {
             lexical_matching_document_count
@@ -5260,7 +5314,7 @@ impl SearchIndex {
             .take(limit)
         {
             let document = filtered_documents
-                .binary_search_by(|document| document.id.cmp(&candidate.id))
+                .binary_search_by(|document| document.id.as_str().cmp(candidate.id))
                 .ok()
                 .and_then(|index| filtered_documents.get(index).copied())
                 .ok_or_else(|| {
@@ -5283,7 +5337,7 @@ impl SearchIndex {
             )
             .expect("unbounded matched-span collection cannot exhaust its admission limit");
             hits.push(SearchHit {
-                id: candidate.id,
+                id: candidate.id.to_owned(),
                 score: if mode == SearchMode::Vector {
                     self.vector_scoring.exposed(candidate.score)
                 } else {
@@ -6768,10 +6822,10 @@ fn value_to_projection_string(value: &Value) -> String {
     }
 }
 
-fn ranked_scores(scores: &BTreeMap<String, f64>) -> BTreeMap<String, usize> {
+fn ranked_scores(scores: &BTreeMap<String, f64>) -> BTreeMap<&str, usize> {
     let mut ranked = scores
         .iter()
-        .map(|(id, score)| (id.clone(), *score))
+        .map(|(id, score)| (id.as_str(), *score))
         .collect::<Vec<_>>();
     ranked.sort_by(|(left_id, left_score), (right_id, right_score)| {
         right_score
@@ -6846,23 +6900,25 @@ fn search_empty_reasons(
     truncation_reasons.to_vec()
 }
 
-fn window_ranks(
-    ranks: &BTreeMap<String, usize>,
+fn window_ranks<'a>(
+    ranks: &'a BTreeMap<&'a str, usize>,
     rank_window: Option<usize>,
-) -> BTreeMap<String, usize> {
+) -> std::borrow::Cow<'a, BTreeMap<&'a str, usize>> {
     let Some(rank_window) = rank_window else {
-        return ranks.clone();
+        return std::borrow::Cow::Borrowed(ranks);
     };
-    ranks
-        .iter()
-        .filter_map(|(id, rank)| (*rank <= rank_window).then_some((id.clone(), *rank)))
-        .collect()
+    std::borrow::Cow::Owned(
+        ranks
+            .iter()
+            .filter_map(|(&id, &rank)| (rank <= rank_window).then_some((id, rank)))
+            .collect(),
+    )
 }
 
 fn top_ranked_ids<K: AsRef<str> + Ord>(ranks: &BTreeMap<K, usize>, limit: usize) -> Vec<String> {
     let mut ranked = ranks
         .iter()
-        .map(|(id, rank)| (id.as_ref().to_owned(), *rank))
+        .map(|(id, &rank)| (id.as_ref(), rank))
         .collect::<Vec<_>>();
     ranked.sort_by(|(left_id, left_rank), (right_id, right_rank)| {
         left_rank
@@ -6872,7 +6928,7 @@ fn top_ranked_ids<K: AsRef<str> + Ord>(ranks: &BTreeMap<K, usize>, limit: usize)
     ranked
         .into_iter()
         .take(limit)
-        .map(|(id, _rank)| id)
+        .map(|(id, _rank)| id.to_owned())
         .collect()
 }
 
@@ -6883,23 +6939,22 @@ fn top_ranked_candidates<K: AsRef<str> + Ord>(
 ) -> Vec<SearchRetrieverCandidate> {
     let mut ranked = ranks
         .iter()
-        .filter_map(|(id, rank)| {
+        .filter_map(|(id, &rank)| {
             scores
                 .get(id.as_ref())
-                .map(|score| SearchRetrieverCandidate {
-                    id: id.as_ref().to_owned(),
-                    rank: *rank,
-                    score: *score,
-                })
+                .map(|&score| (id.as_ref(), rank, score))
         })
         .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| {
-        left.rank
-            .cmp(&right.rank)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    ranked.truncate(limit);
+    ranked.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0)));
     ranked
+        .into_iter()
+        .take(limit)
+        .map(|(id, rank, score)| SearchRetrieverCandidate {
+            id: id.to_owned(),
+            rank,
+            score,
+        })
+        .collect()
 }
 
 fn retriever_candidate_set_report(
@@ -10786,6 +10841,51 @@ fn test_temp_dir() -> PathBuf {
     // Bazel sandboxes can reuse PIDs while sharing the host TMPDIR.
     // Use the per-action directory to keep fixture names independent.
     std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+#[cfg(test)]
+mod borrowed_ranking_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn ranked_scores_and_window_ranks_borrow_without_cloning_ids() {
+        let scores = BTreeMap::from([
+            ("c".to_string(), 1.0),
+            ("b".to_string(), 2.0),
+            ("a".to_string(), 2.0),
+            ("d".to_string(), 0.5),
+        ]);
+        let ranks = ranked_scores(&scores);
+        assert_eq!(
+            ranks,
+            BTreeMap::from([("a", 1usize), ("b", 2), ("c", 3), ("d", 4)])
+        );
+
+        let full = window_ranks(&ranks, None);
+        assert!(matches!(full, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(full.as_ref(), &ranks));
+
+        let windowed = window_ranks(&ranks, Some(2));
+        assert!(matches!(windowed, Cow::Owned(_)));
+        assert_eq!(
+            windowed.as_ref(),
+            &BTreeMap::from([("a", 1usize), ("b", 2)])
+        );
+
+        assert_eq!(top_ranked_ids(full.as_ref(), 3), vec!["a", "b", "c"]);
+        let top = top_ranked_candidates(full.as_ref(), &scores, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].id, "a");
+        assert_eq!(top[0].rank, 1);
+        assert_eq!(top[0].score, 2.0);
+        assert_eq!(top[1].id, "b");
+        assert_eq!(top[1].rank, 2);
+        assert_eq!(top[1].score, 2.0);
+
+        let tied = BTreeMap::from([("b", 1usize), ("a", 1usize), ("c", 2usize)]);
+        assert_eq!(top_ranked_ids(&tied, 2), vec!["a", "b"]);
+    }
 }
 
 #[cfg(test)]
