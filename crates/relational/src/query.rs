@@ -596,7 +596,7 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
         )?;
         let mut execution = prepared.execution.admit(state, read_modes, resources)?;
         execution.planning_snapshot = Some(snapshot);
-        return execution::execute_borrowed_select_timed(&prepared, parameters, execution);
+        return execution::execute_borrowed_select_timed(prepared, parameters, execution);
     }
     let prepared = Arc::unwrap_or_clone(prepared_sql.template);
     match prepared.statement {
@@ -765,7 +765,7 @@ fn execute_select_statement_with_filter<'a, R: RelationalQueryStoreReader>(
     )?;
     let mut execution = prepared.execution.admit(state, read_modes, resources)?;
     execution.planning_snapshot = Some(snapshot);
-    execute_select_timed(&prepared, parameters, execution, subquery_filter)
+    execution::execute_select_owned_timed(prepared, parameters, execution, subquery_filter)
 }
 
 #[doc(hidden)]
