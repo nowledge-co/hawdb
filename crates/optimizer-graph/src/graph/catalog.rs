@@ -595,11 +595,29 @@ impl OptimizerCatalog {
     }
 
     pub(super) fn label_count(&self, label: &str) -> u64 {
-        self.label_counts.get(label).copied().unwrap_or(1).max(1)
+        if !label.contains(':') {
+            return self.label_counts.get(label).copied().unwrap_or(1).max(1);
+        }
+        // Repeated-label patterns (e.g. `:Post:Comment`) match any listed label.
+        // Sum each distinct known label's count (missing labels contribute 0),
+        // bounded by `node_count` when known, and keep the optimizer's 1-row floor.
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for part in label.split(':') {
+            if part.is_empty() || !seen.insert(part) {
+                continue;
+            }
+            if let Some(count) = self.label_counts.get(part).copied() {
+                total = total.saturating_add(count);
+            }
+        }
+        self.node_count
+            .map_or(total, |nodes| total.min(nodes))
+            .max(1)
     }
 
-    /// Nodes a scan of `label` visits: the label's nodes, or every node for
-    /// an empty label.
+    /// Nodes a scan of `label` visits: the label's nodes (or the deduplicated
+    /// sum across a repeated-label pattern), or every node for an empty label.
     pub(super) fn scan_population(&self, label: &str) -> u64 {
         if !label.is_empty() {
             return self.label_count(label);
@@ -1845,5 +1863,42 @@ mod tests {
                 .max(1)
                 .saturating_mul(2)
         );
+    }
+
+    #[test]
+    fn label_count_sums_distinct_known_labels_in_repeated_label_patterns() {
+        let catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                label_counts: BTreeMap::from([
+                    ("Post".into(), 200),
+                    ("Comment".into(), 800),
+                    ("Zero".into(), 0),
+                    ("Huge".into(), u64::MAX),
+                ]),
+                ..OptimizerCatalogStatistics::default()
+            },
+        );
+
+        assert_eq!(catalog.label_count("Post"), 200);
+        assert_eq!(catalog.label_count("Post:Comment"), 1_000);
+        assert_eq!(catalog.label_count("Comment:Post"), 1_000);
+        assert_eq!(catalog.label_count("Post:Post:Comment"), 1_000);
+        assert_eq!(catalog.label_count("Post:Missing"), 200);
+        assert_eq!(catalog.label_count(":Post::Comment:"), 1_000);
+        assert_eq!(catalog.label_count("MissingA:MissingB"), 1);
+        assert_eq!(catalog.label_count("Zero:Missing"), 1);
+        assert_eq!(catalog.label_count("::"), 1);
+        assert_eq!(catalog.label_count("Huge:Post"), u64::MAX);
+        assert_eq!(catalog.scan_population("Post:Comment"), 1_000);
+
+        let mut capped = catalog.clone();
+        capped.node_count = Some(900);
+        assert_eq!(capped.label_count("Post:Comment"), 900);
+        assert_eq!(capped.label_count("Post:Missing"), 200);
+        assert_eq!(capped.scan_population("Post:Comment"), 900);
+
+        capped.node_count = Some(0);
+        assert_eq!(capped.label_count("Post:Comment"), 1);
     }
 }
