@@ -1209,11 +1209,22 @@ impl PreparedRelationalAccessPlan {
             .from_alias
             .as_deref()
             .unwrap_or(statement.from_table().name.as_str());
+        let base_access = if statement.joins.is_empty() {
+            RelationalAccessCandidate {
+                descriptor: self.base_access.descriptor.clone(),
+                access: std::mem::replace(
+                    &mut self.base_access.access,
+                    RelationalBaseAccess::FullScan,
+                ),
+            }
+        } else {
+            self.base_access.clone()
+        };
         let mut root = RelationalPhysicalJoinNode::relation(
             base_binding,
             statement.from_table().name.clone(),
             base_qualifier.to_string(),
-            RelationalPhysicalAccess::Base(self.base_access.clone()),
+            RelationalPhysicalAccess::Base(base_access),
         );
         for (index, (join, access)) in statement.joins.iter().zip(&self.join_accesses).enumerate() {
             let binding = if let Some(selection) = selection {
@@ -1263,6 +1274,19 @@ impl PreparedRelationalAccessPlan {
                 "prepared relational SELECT has no finalized physical join plan".to_string(),
             )
         })
+    }
+
+    /// Returns the active base access, reading from the single-table physical
+    /// plan node when `finalize_physical_join_plan_with_cost_contexts` moved
+    /// ownership there to avoid cloning `RelationalBaseAccess`.
+    pub(crate) fn effective_base_access(&self) -> &RelationalBaseAccess {
+        if let Some(tree) = &self.physical_join_plan
+            && let RelationalPhysicalJoinNode::Relation(relation) = &tree.root
+            && let RelationalPhysicalAccess::Base(candidate) = &relation.access
+        {
+            return &candidate.access;
+        }
+        &self.base_access.access
     }
 }
 
@@ -1437,7 +1461,10 @@ pub(crate) fn validate_prepared_select_parts(
             access_plan.join_accesses.len()
         )));
     }
-    if !base_access_matches_descriptor(&access_plan.base_access) {
+    if !base_access_matches_parts(
+        &access_plan.base_access.descriptor,
+        access_plan.effective_base_access(),
+    ) {
         return Err(HawDBError::Execution(
             "prepared relational SELECT has an inconsistent base access path".to_string(),
         ));
@@ -1585,52 +1612,50 @@ fn access_columns_match<'a>(
 }
 
 pub fn base_access_matches_descriptor(candidate: &RelationalAccessCandidate) -> bool {
-    match (&candidate.descriptor.kind, &candidate.access) {
+    base_access_matches_parts(&candidate.descriptor, &candidate.access)
+}
+
+pub(crate) fn base_access_matches_parts(
+    descriptor: &RelationalAccessPathDescriptor,
+    access: &RelationalBaseAccess,
+) -> bool {
+    match (&descriptor.kind, access) {
         (RelationalAccessPathKind::PrimaryKey, RelationalBaseAccess::PrimaryKey(key)) => {
-            candidate.descriptor.equality_prefix_len == key.0.len()
+            descriptor.equality_prefix_len == key.0.len()
                 && access_columns_match(
-                    &candidate.descriptor.access_columns,
-                    candidate
-                        .descriptor
-                        .index_columns
-                        .iter()
-                        .map(String::as_str),
+                    &descriptor.access_columns,
+                    descriptor.index_columns.iter().map(String::as_str),
                 )
         }
         (RelationalAccessPathKind::PrimaryKey, RelationalBaseAccess::PrimaryKeyIn(keys)) => {
-            candidate.descriptor.equality_prefix_len == candidate.descriptor.index_columns.len()
-                && !candidate.descriptor.unique_point
+            descriptor.equality_prefix_len == descriptor.index_columns.len()
+                && !descriptor.unique_point
                 && keys
                     .iter()
-                    .all(|key| key.0.len() == candidate.descriptor.equality_prefix_len)
+                    .all(|key| key.0.len() == descriptor.equality_prefix_len)
                 && access_columns_match(
-                    &candidate.descriptor.access_columns,
-                    candidate
-                        .descriptor
-                        .index_columns
-                        .iter()
-                        .map(String::as_str),
+                    &descriptor.access_columns,
+                    descriptor.index_columns.iter().map(String::as_str),
                 )
         }
         (RelationalAccessPathKind::Index, RelationalBaseAccess::Index { name, scan }) => {
-            candidate.descriptor.name == *name
-                && candidate.descriptor.equality_prefix_len == scan.prefix.0.len()
+            descriptor.name == *name && descriptor.equality_prefix_len == scan.prefix.0.len()
         }
         (RelationalAccessPathKind::Index, RelationalBaseAccess::IndexIn { name, prefixes }) => {
-            candidate.descriptor.name == *name
-                && candidate.descriptor.equality_prefix_len > 0
-                && candidate.descriptor.order_prefix_len == 0
-                && !candidate.descriptor.unique_point
+            descriptor.name == *name
+                && descriptor.equality_prefix_len > 0
+                && descriptor.order_prefix_len == 0
+                && !descriptor.unique_point
                 && prefixes
                     .iter()
-                    .all(|prefix| prefix.0.len() == candidate.descriptor.equality_prefix_len)
+                    .all(|prefix| prefix.0.len() == descriptor.equality_prefix_len)
         }
         (RelationalAccessPathKind::PrimaryKeyRange, RelationalBaseAccess::PrimaryKeyRange(_)) => {
-            candidate.descriptor.equality_prefix_len < candidate.descriptor.index_columns.len()
-                && !candidate.descriptor.reverse_order
+            descriptor.equality_prefix_len < descriptor.index_columns.len()
+                && !descriptor.reverse_order
         }
         (RelationalAccessPathKind::FullScan, RelationalBaseAccess::FullScan) => {
-            candidate.descriptor.equality_prefix_len == 0
+            descriptor.equality_prefix_len == 0
         }
         _ => false,
     }

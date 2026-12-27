@@ -30,7 +30,9 @@ const RESOURCE_EXHAUSTED: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeCancellationToken {
-    state: Arc<RuntimeCancellationState>,
+    /// `None` represents an immutable uncancelled token with zero heap
+    /// allocation (`Option<Arc<_>>` has the same size as `Arc<_>`).
+    state: Option<Arc<RuntimeCancellationState>>,
 }
 
 #[derive(Debug)]
@@ -46,12 +48,12 @@ struct RuntimeCancellationState {
 impl Default for RuntimeCancellationToken {
     fn default() -> Self {
         Self {
-            state: Arc::new(RuntimeCancellationState {
+            state: Some(Arc::new(RuntimeCancellationState {
                 cancellation_reason: AtomicU8::new(NOT_CANCELLED),
                 parents: [None, None],
                 next_waiter_id: AtomicU64::new(1),
                 waiters: Mutex::new(BTreeMap::new()),
-            }),
+            })),
         }
     }
 }
@@ -59,6 +61,16 @@ impl Default for RuntimeCancellationToken {
 impl RuntimeCancellationToken {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a zero-allocation token that can never transition to cancelled.
+    ///
+    /// Intended for internal fallback paths that only poll cancellation state
+    /// when a caller supplied no cancellation token. Calling [`Self::cancel`]
+    /// or [`Self::cancel_for_resource_exhaustion`] returns `false`.
+    #[inline]
+    pub const fn uncancelled() -> Self {
+        Self { state: None }
     }
 
     pub fn cancel(&self) -> bool {
@@ -73,8 +85,10 @@ impl RuntimeCancellationToken {
     }
 
     fn cancel_with_code(&self, reason: u8) -> bool {
-        if self
-            .state
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        if state
             .cancellation_reason
             .compare_exchange(NOT_CANCELLED, reason, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -82,8 +96,7 @@ impl RuntimeCancellationToken {
             return false;
         }
         let waiters = {
-            let mut waiters = self
-                .state
+            let mut waiters = state
                 .waiters
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -106,11 +119,12 @@ impl RuntimeCancellationToken {
     /// which selects the same reason in the same depth-first order.
     #[inline]
     fn reason(&self) -> Option<RuntimeCancellationReason> {
-        let code = self.state.cancellation_reason.load(Ordering::Acquire);
-        if code == NOT_CANCELLED && self.state.parents[0].is_none() {
+        let state = self.state.as_ref()?;
+        let code = state.cancellation_reason.load(Ordering::Acquire);
+        if code == NOT_CANCELLED && state.parents[0].is_none() {
             return None;
         }
-        Self::reason_of(&self.state, code)
+        Self::reason_of(state, code)
     }
 
     #[cold]
@@ -128,27 +142,33 @@ impl RuntimeCancellationToken {
     }
 
     pub fn child(&self) -> Self {
+        if self.state.is_none() {
+            return Self::new();
+        }
         Self {
-            state: Arc::new(RuntimeCancellationState {
+            state: Some(Arc::new(RuntimeCancellationState {
                 cancellation_reason: AtomicU8::new(NOT_CANCELLED),
                 parents: [Some(self.clone()), None],
                 next_waiter_id: AtomicU64::new(1),
                 waiters: Mutex::new(BTreeMap::new()),
-            }),
+            })),
         }
     }
 
     fn linked(&self, other: &Self) -> Self {
-        if Arc::ptr_eq(&self.state, &other.state) {
-            return self.child();
-        }
-        Self {
-            state: Arc::new(RuntimeCancellationState {
-                cancellation_reason: AtomicU8::new(NOT_CANCELLED),
-                parents: [Some(self.clone()), Some(other.clone())],
-                next_waiter_id: AtomicU64::new(1),
-                waiters: Mutex::new(BTreeMap::new()),
-            }),
+        match (&self.state, &other.state) {
+            (None, None) => Self::new(),
+            (Some(_), None) => self.child(),
+            (None, Some(_)) => other.child(),
+            (Some(left), Some(right)) if Arc::ptr_eq(left, right) => self.child(),
+            (Some(_), Some(_)) => Self {
+                state: Some(Arc::new(RuntimeCancellationState {
+                    cancellation_reason: AtomicU8::new(NOT_CANCELLED),
+                    parents: [Some(self.clone()), Some(other.clone())],
+                    next_waiter_id: AtomicU64::new(1),
+                    waiters: Mutex::new(BTreeMap::new()),
+                })),
+            },
         }
     }
 
@@ -180,25 +200,30 @@ impl Future for RuntimeCancellationFuture<'_> {
             return Poll::Ready(());
         }
 
+        if self.token.state.is_none() {
+            return Poll::Pending;
+        }
         if self.registrations.is_empty() {
             let mut pending = vec![self.token];
             let mut visited = BTreeSet::new();
             while let Some(current) = pending.pop() {
-                if !visited.insert(Arc::as_ptr(&current.state)) {
+                let Some(state) = current.state.as_ref() else {
+                    continue;
+                };
+                if !visited.insert(Arc::as_ptr(state)) {
                     continue;
                 }
-                let waiter_id = current.state.next_waiter_id.fetch_add(1, Ordering::Relaxed);
-                current
-                    .state
+                let waiter_id = state.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+                state
                     .waiters
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(waiter_id, context.waker().clone());
                 self.registrations.push(RuntimeCancellationRegistration {
-                    state: Arc::downgrade(&current.state),
+                    state: Arc::downgrade(state),
                     waiter_id,
                 });
-                pending.extend(current.state.parents.iter().flatten());
+                pending.extend(state.parents.iter().flatten());
             }
         } else {
             for registration in &self.registrations {
@@ -1216,7 +1241,7 @@ mod tests {
         // Root tokens answer from their own state; descendants walk parents
         // depth first, first parent before second (#1651).
         let root = RuntimeCancellationToken::new();
-        assert!(root.state.parents[0].is_none());
+        assert!(root.state.as_ref().unwrap().parents[0].is_none());
         assert_eq!(root.reason(), None);
         let first = RuntimeCancellationToken::new();
         let second = RuntimeCancellationToken::new();
@@ -1388,13 +1413,45 @@ mod tests {
         let mut context = Context::from_waker(&waker);
         let mut cancelled = Box::pin(combined.cancellation().cancelled());
         assert!(cancelled.as_mut().poll(&mut context).is_pending());
-        assert_eq!(parent.cancellation.state.waiters.lock().unwrap().len(), 1);
-        assert_eq!(request.cancellation.state.waiters.lock().unwrap().len(), 1);
+        assert_eq!(
+            parent
+                .cancellation
+                .state
+                .as_ref()
+                .unwrap()
+                .waiters
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            request
+                .cancellation
+                .state
+                .as_ref()
+                .unwrap()
+                .waiters
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
         drop(cancelled);
-        assert!(parent.cancellation.state.waiters.lock().unwrap().is_empty());
+        assert!(parent
+            .cancellation
+            .state
+            .as_ref()
+            .unwrap()
+            .waiters
+            .lock()
+            .unwrap()
+            .is_empty());
         assert!(request
             .cancellation
             .state
+            .as_ref()
+            .unwrap()
             .waiters
             .lock()
             .unwrap()
