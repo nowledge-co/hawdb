@@ -168,7 +168,7 @@ fn many_block_generation_resumes_small_io_reservations_without_restarting() {
     // agreement proves the incremental page builder preserved its binding.
     let binding =
         checkpoint_block_manifest::decode(&store.read(generation.manifest()).unwrap()).unwrap();
-    binding.verify(&store, &expected_table).unwrap();
+    checkpoint_block_manifest::verify(&binding, &store, &expected_table).unwrap();
     for entry in references.table_data().entries() {
         authenticate_entry(&store, entry).unwrap();
         let bytes = store.read(entry.block).unwrap();

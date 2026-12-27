@@ -590,7 +590,7 @@ fn publishes_a_complete_generation_and_reopens_it() {
             checkpoint_block_table::decode(&store.read(published.table()).unwrap()).unwrap();
         let manifest =
             checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
-        manifest.verify(store, &table).unwrap();
+        checkpoint_block_manifest::verify(&manifest, store, &table).unwrap();
         assert_eq!(manifest.descriptors(), published.descriptors());
         (table, manifest)
     };
@@ -637,7 +637,7 @@ fn publishes_an_empty_generation_and_reuses_identical_objects() {
     assert!(table.is_empty());
     let manifest =
         checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
-    manifest.verify(&store, &table).unwrap();
+    checkpoint_block_manifest::verify(&manifest, &store, &table).unwrap();
 
     let repeated =
         publish_checkpoint_block_generation(&mut store, 1, 1, CheckpointBlockEntries::new())
@@ -793,7 +793,7 @@ fn refuses_a_generation_with_an_unverified_spill_closure() {
         ));
     }
     let manifest =
-        CheckpointBlockManifest::from_table_and_descriptors(&store, 1, 1, table, descriptors)
+        checkpoint_block_manifest::from_table_and_descriptors(&store, 1, 1, table, descriptors)
             .unwrap();
     let encoded = checkpoint_block_manifest::encode(&manifest).unwrap();
     let reference = ObjectReference::for_bytes(
@@ -1086,7 +1086,7 @@ fn automatic_metadata_mark_yields_and_completes_multiple_large_roots_without_quo
     assert!(references.table().byte_length > 4 * 1024 * 1024);
     // Two live roots share their large table and payloads. The old per-root
     // ledger amplified this sharing and could never fit supported inventories.
-    let binding = CheckpointBlockManifest::from_table_and_descriptors(
+    let binding = checkpoint_block_manifest::from_table_and_descriptors(
         &store,
         8,
         10,

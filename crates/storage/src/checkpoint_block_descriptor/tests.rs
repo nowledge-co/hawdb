@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::checkpoint_block_manifest::{
-    CheckpointBlockDescriptorReference, CheckpointBlockManifest, CheckpointBlockManifestError,
+    self, CheckpointBlockDescriptorReference, CheckpointBlockManifestError,
 };
 use crate::checkpoint_block_table::CheckpointBlockTable;
 use hawdb_integrity::IntegrityHasher;
@@ -553,7 +553,7 @@ fn manifest_rejects_self_consistent_roots_that_do_not_match_the_table() {
         &encode_page(PageKind::Root, &empty_root).unwrap(),
     );
     assert!(matches!(
-        CheckpointBlockManifest::from_table_and_descriptors(
+        checkpoint_block_manifest::from_table_and_descriptors(
             &store,
             1,
             1,
@@ -605,7 +605,7 @@ fn manifest_rejects_self_consistent_roots_that_do_not_match_the_table() {
         &encode_page(PageKind::Root, &root_page).unwrap(),
     );
     assert!(matches!(
-        CheckpointBlockManifest::from_table_and_descriptors(
+        checkpoint_block_manifest::from_table_and_descriptors(
             &store,
             1,
             1,

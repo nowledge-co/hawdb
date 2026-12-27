@@ -154,8 +154,6 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/storage/src/canonical_adjacency.rs` | `const MANIFEST_FORMAT_VERSION: u16 = 2;` |
 | `crates/storage/src/canonical_adjacency.rs` | `const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKADDS02";` |
 | `crates/storage/src/canonical_adjacency.rs` | `const DESCRIPTOR_VALUE_VERSION: u16 = 2;` |
-| `crates/storage/src/checkpoint_block_manifest.rs` | `pub const BLOCK_MANIFEST_MAGIC: &[u8; 8] = b"SKNBMF01";` |
-| `crates/storage/src/checkpoint_block_manifest.rs` | `pub const BLOCK_MANIFEST_FORMAT_VERSION: u16 = 2;` |
 | `crates/storage/src/column_group/deletion.rs` | `const DELETION_VECTOR_VERSION: u32 = 1;` |
 | `crates/storage/src/column_group/group.rs` | `const DIRECTORY_VERSION: u32 = 1;` |
 | `crates/storage/src/column_group/manifest.rs` | `const MANIFEST_MAGIC: &[u8; 9] = b"SKNCOLM01";` |
@@ -260,6 +258,8 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/storage-codec/src/checkpoint_block.rs` | `pub const BLOCK_FORMAT_VERSION: u16 = 2;` |
 | `crates/storage-codec/src/checkpoint_block_descriptor.rs` | `pub const BLOCK_DESCRIPTOR_MAGIC: &[u8; 8] = b"SKNBDS01";` |
 | `crates/storage-codec/src/checkpoint_block_descriptor.rs` | `pub const BLOCK_DESCRIPTOR_FORMAT_VERSION: u16 = 1;` |
+| `crates/storage-codec/src/checkpoint_block_manifest.rs` | `pub const BLOCK_MANIFEST_MAGIC: &[u8; 8] = b"SKNBMF01";` |
+| `crates/storage-codec/src/checkpoint_block_manifest.rs` | `pub const BLOCK_MANIFEST_FORMAT_VERSION: u16 = 2;` |
 | `crates/storage-codec/src/checkpoint_block_table.rs` | `pub const BLOCK_TABLE_MAGIC: &[u8; 8] = b"SKNBLT01";` |
 | `crates/storage-codec/src/checkpoint_block_table.rs` | `pub const BLOCK_TABLE_FORMAT_VERSION: u16 = 2;` |
 
