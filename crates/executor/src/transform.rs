@@ -200,7 +200,7 @@ pub(crate) fn stream_projection_batches_with_liveness(
             for mut binding in batch {
                 runtime_checkpoint(context.task_context)?;
                 let mut layout = working.reserve(prep_bytes)?;
-                let mut values = Vec::with_capacity(items.len());
+                let mut values = InlineProjectedValues::with_capacity(items.len());
                 for item in items {
                     values.push(prepared.evaluate_in_graph(
                         &item.expression,
@@ -226,7 +226,7 @@ pub(crate) fn stream_projection_batches_with_liveness(
                     &output_graph_binding,
                     items
                         .iter()
-                        .zip(&values)
+                        .zip(values.iter())
                         .map(|(item, value)| (item.name.as_str(), value.as_ref())),
                 );
                 if bytes <= context.memory.batch_payload_bytes.get()
@@ -239,7 +239,7 @@ pub(crate) fn stream_projection_batches_with_liveness(
                         return Ok(BatchControl::Stop);
                     }
                     layout = working.reserve(prep_bytes)?;
-                    values = Vec::with_capacity(items.len());
+                    values = InlineProjectedValues::with_capacity(items.len());
                     for item in items {
                         values.push(prepared.evaluate_in_graph(
                             &item.expression,
@@ -254,7 +254,7 @@ pub(crate) fn stream_projection_batches_with_liveness(
                         &output_graph_binding,
                         items
                             .iter()
-                            .zip(&values)
+                            .zip(values.iter())
                             .map(|(item, value)| (item.name.as_str(), value.as_ref())),
                     );
                 }
@@ -367,9 +367,131 @@ pub(crate) fn stream_projection_batches_with_liveness(
     })
 }
 
+const INLINE_PROJECTED_VALUES: usize = 4;
+
+// Intentional inline stack buffer to avoid a per-row Vec heap allocation on
+// <= 4-column projections; never stored in long-lived or recursive structures.
+#[allow(clippy::large_enum_variant)]
+enum InlineProjectedValues<'a> {
+    Inline {
+        slots: [Option<ProjectedValue<'a>>; INLINE_PROJECTED_VALUES],
+        len: usize,
+    },
+    Heap(Vec<ProjectedValue<'a>>),
+}
+
+impl<'a> InlineProjectedValues<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= INLINE_PROJECTED_VALUES {
+            Self::Inline {
+                slots: [const { None }; INLINE_PROJECTED_VALUES],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    fn push(&mut self, value: ProjectedValue<'a>) {
+        match self {
+            Self::Inline { slots, len } if *len < INLINE_PROJECTED_VALUES => {
+                slots[*len] = Some(value);
+                *len += 1;
+            }
+            Self::Inline { slots, len } => {
+                let mut heap = Vec::with_capacity((*len + 1).max(INLINE_PROJECTED_VALUES * 2));
+                for slot in slots.iter_mut().take(*len) {
+                    heap.push(slot.take().expect("inline projected slot populated"));
+                }
+                heap.push(value);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push(value),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(heap) => heap.len(),
+        }
+    }
+
+    fn iter(&self) -> InlineProjectedValuesRefIter<'_, 'a> {
+        InlineProjectedValuesRefIter {
+            values: self,
+            index: 0,
+        }
+    }
+}
+
+struct InlineProjectedValuesRefIter<'r, 'a> {
+    values: &'r InlineProjectedValues<'a>,
+    index: usize,
+}
+
+impl<'r, 'a> Iterator for InlineProjectedValuesRefIter<'r, 'a> {
+    type Item = &'r ProjectedValue<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.index;
+        let item = match self.values {
+            InlineProjectedValues::Inline { slots, len } if current < *len => {
+                slots[current].as_ref()
+            }
+            InlineProjectedValues::Heap(heap) => heap.get(current),
+            _ => None,
+        }?;
+        self.index = current + 1;
+        Some(item)
+    }
+}
+
+impl<'a> IntoIterator for InlineProjectedValues<'a> {
+    type Item = ProjectedValue<'a>;
+    type IntoIter = InlineProjectedValuesIntoIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Inline { slots, len } => InlineProjectedValuesIntoIter::Inline {
+                slots,
+                index: 0,
+                len,
+            },
+            Self::Heap(heap) => InlineProjectedValuesIntoIter::Heap(heap.into_iter()),
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum InlineProjectedValuesIntoIter<'a> {
+    Inline {
+        slots: [Option<ProjectedValue<'a>>; INLINE_PROJECTED_VALUES],
+        index: usize,
+        len: usize,
+    },
+    Heap(std::vec::IntoIter<ProjectedValue<'a>>),
+}
+
+impl<'a> Iterator for InlineProjectedValuesIntoIter<'a> {
+    type Item = ProjectedValue<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { slots, index, len } if *index < *len => {
+                let item = slots[*index].take();
+                *index += 1;
+                item
+            }
+            Self::Inline { .. } => None,
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+}
+
 fn plan_unique_projection_values<'a>(
     items: &'a [Projection],
-    values: Vec<ProjectedValue<'_>>,
+    values: InlineProjectedValues<'_>,
     input: &BTreeMap<String, Value>,
 ) -> Vec<(&'a str, Option<Value>, Option<&'a str>)> {
     let mut claimed_cols: Vec<&'a str> = Vec::new();
@@ -691,3 +813,38 @@ pub fn stream_limit_batches(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod inline_projected_values_tests {
+    use super::*;
+
+    #[test]
+    fn inline_projected_values_stays_inline_up_to_four_and_promotes_cleanly() {
+        let mut values = InlineProjectedValues::with_capacity(INLINE_PROJECTED_VALUES);
+        for i in 0..INLINE_PROJECTED_VALUES {
+            values.push(ProjectedValue::scalar(Value::Int(i as i64)));
+            assert_eq!(values.len(), i + 1);
+            assert!(matches!(values, InlineProjectedValues::Inline { .. }));
+        }
+        let borrowed: Vec<i64> = values
+            .iter()
+            .map(|v| match v.as_ref() {
+                Value::Int(n) => *n,
+                other => panic!("expected Int, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(borrowed, vec![0, 1, 2, 3]);
+
+        values.push(ProjectedValue::scalar(Value::Int(4)));
+        assert_eq!(values.len(), 5);
+        assert!(matches!(values, InlineProjectedValues::Heap(_)));
+        let owned: Vec<i64> = values
+            .into_iter()
+            .map(|v| match v.into_owned() {
+                Value::Int(n) => n,
+                other => panic!("expected Int, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(owned, vec![0, 1, 2, 3, 4]);
+    }
+}
