@@ -77,14 +77,39 @@ pub(super) fn execute_select_timed<'state>(
         parameters,
         execution,
         subquery_filter,
+        None,
     )?;
     output.stage_timings = prepared.stage_timings;
     output.stage_timings.execute_nanos = elapsed_nanos(started);
     Ok(output)
 }
 
+pub(super) fn execute_select_owned_timed<'state>(
+    prepared: PreparedRelationalSelect,
+    parameters: &[Value],
+    execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
+    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+) -> Result<RelationalQueryOutput> {
+    let started = Instant::now();
+    let stage_timings = prepared.stage_timings;
+    let mut output = execute_owned_select_parts(
+        &prepared.statement,
+        &prepared.output_schema,
+        prepared.access_plan,
+        &prepared.join_planning,
+        &prepared.execution,
+        None,
+        parameters,
+        execution,
+        subquery_filter,
+    )?;
+    output.stage_timings = stage_timings;
+    output.stage_timings.execute_nanos = elapsed_nanos(started);
+    Ok(output)
+}
+
 pub(super) fn execute_borrowed_select_timed<'state>(
-    prepared: &'state super::preparation::BorrowedPreparedSelect,
+    prepared: super::preparation::BorrowedPreparedSelect,
     parameters: &[Value],
     execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
 ) -> Result<RelationalQueryOutput> {
@@ -97,21 +122,57 @@ pub(super) fn execute_borrowed_select_timed<'state>(
     } else {
         Some(&prepared.bound.field_plan)
     };
-    let mut output = execute_select_parts_with_filter(
-        PreparedSelectParts {
-            select: &prepared.bound.statement,
-            output_schema: &prepared.bound.output_schema,
-            access_plan: &prepared.access_plan,
-            join_planning: &prepared.join_planning,
-            execution: &prepared.execution,
-            cached_field_plan,
-        },
+    let stage_timings = prepared.stage_timings;
+    let mut output = execute_owned_select_parts(
+        &prepared.bound.statement,
+        &prepared.bound.output_schema,
+        prepared.access_plan,
+        &prepared.join_planning,
+        &prepared.execution,
+        cached_field_plan,
         parameters,
         execution,
         None,
     )?;
-    output.stage_timings = prepared.stage_timings;
+    output.stage_timings = stage_timings;
     output.stage_timings.execute_nanos = elapsed_nanos(started);
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_owned_select_parts<'state>(
+    select: &hawdb_sql::SelectStatement,
+    output_schema: &hawdb_executor::QuerySchema,
+    access_plan: crate::physical_plan::PreparedRelationalAccessPlan,
+    join_planning: &hawdb_optimizer::RelationalJoinPlanningOutcome,
+    exec_descriptor: &crate::physical_plan::PreparedRelationalExecutionDescriptor,
+    cached_field_plan: Option<&crate::field_plan::RelationalFieldPlan>,
+    parameters: &[Value],
+    execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
+    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+) -> Result<RelationalQueryOutput> {
+    let mut moved_single_profile = None;
+    let mut output = execute_select_parts_with_filter(
+        PreparedSelectParts {
+            select,
+            output_schema,
+            access_plan: &access_plan,
+            join_planning,
+            execution: exec_descriptor,
+            cached_field_plan,
+        },
+        parameters,
+        execution,
+        subquery_filter,
+        (exec_descriptor.mode != PreparedRelationalExecutionMode::Aggregate)
+            .then_some(&mut moved_single_profile),
+    )?;
+    if moved_single_profile == Some(true) {
+        output.access_path = crate::physical_plan::finish_single_table_access_ownership(
+            access_plan,
+            &mut output.operator_cardinality_profiles[0],
+        )?;
+    }
     Ok(output)
 }
 
@@ -133,6 +194,7 @@ pub(super) fn execute_select<'state>(
         parameters,
         execution,
         None,
+        None,
     )
 }
 
@@ -146,10 +208,11 @@ struct PreparedSelectParts<'state> {
 }
 
 fn execute_select_parts_with_filter<'state>(
-    prepared: PreparedSelectParts<'state>,
+    prepared: PreparedSelectParts<'_>,
     parameters: &[Value],
     execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
     subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    defer_single_table_ownership: Option<&mut Option<bool>>,
 ) -> Result<RelationalQueryOutput> {
     let select = prepared.select;
     let output_schema = prepared.output_schema;
@@ -159,11 +222,26 @@ fn execute_select_parts_with_filter<'state>(
         .planning_snapshot
         .as_ref()
         .map_or(&default_cost_contexts, |snapshot| &snapshot.cost_contexts);
-    let operator_cardinality_profiles =
-        crate::physical_plan::planned_tree_operator_cardinality_profiles_with_cost_contexts(
-            prepared.access_plan.physical_join_plan()?,
-            cost_contexts,
-        )?;
+    let physical_plan = prepared.access_plan.physical_join_plan()?;
+    let (operator_cardinality_profiles, deferred_single) = if defer_single_table_ownership.is_some()
+        && let Some(placeholder) =
+            crate::physical_plan::single_table_cardinality_profile_placeholder(
+                physical_plan,
+                cost_contexts,
+            )? {
+        (vec![placeholder], true)
+    } else {
+        (
+            crate::physical_plan::planned_tree_operator_cardinality_profiles_with_cost_contexts(
+                physical_plan,
+                cost_contexts,
+            )?,
+            false,
+        )
+    };
+    if let Some(flag) = defer_single_table_ownership {
+        *flag = Some(deferred_single);
+    }
     let AdmittedRelationalExecution {
         state,
         index_read_mode,
@@ -184,10 +262,17 @@ fn execute_select_parts_with_filter<'state>(
         })?;
     let base_qualifier = select
         .from_alias
-        .clone()
-        .unwrap_or_else(|| select.from_table().name.clone());
+        .as_deref()
+        .unwrap_or(select.from_table().name.as_str());
     let base_access = &prepared.access_plan.base_access;
-    let (access_path, join_access_paths) = prepared_access_descriptors(prepared.access_plan);
+    let (access_path, join_access_paths) = if deferred_single {
+        (
+            crate::physical_plan::empty_access_path_descriptor(),
+            Vec::new(),
+        )
+    } else {
+        prepared_access_descriptors(prepared.access_plan)
+    };
     let mut planned_joins = Vec::with_capacity(select.joins.len());
     for (index, (join, join_access)) in select
         .joins
@@ -270,7 +355,7 @@ fn execute_select_parts_with_filter<'state>(
         parameters,
         state,
         base_schema,
-        base_qualifier: &base_qualifier,
+        base_qualifier,
         base_access: &base_access.access,
         joins: &planned_joins,
         tree_execution: Some(&physical_execution),

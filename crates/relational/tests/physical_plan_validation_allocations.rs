@@ -195,3 +195,116 @@ fn descriptor_access_matching_is_zero_allocation() {
         "descriptor matching must perform zero heap allocations, got {calls} calls ({bytes} bytes)"
     );
 }
+
+#[test]
+fn physical_join_plan_validate_is_zero_allocation_and_rejects_mismatches() {
+    use hawdb_expression::BindingId;
+    use hawdb_optimizer::{estimate_relational_access_path_cost, RelationalOperatorId};
+    use hawdb_relational::physical_plan::{
+        RelationalPhysicalAccess, RelationalPhysicalJoinNode, RelationalPhysicalJoinPlan,
+        RelationalPhysicalOutputBinding, RelationalPhysicalOutputSchema,
+    };
+    use hawdb_sql::{Expr, ExprKind, SqlJoinKind, SqlSourceLocation, SqlSourceSpan};
+    use std::sync::Arc;
+
+    let pk_base = || {
+        RelationalPhysicalAccess::Base(RelationalAccessCandidate {
+            descriptor: descriptor(
+                RelationalAccessPathKind::PrimaryKey,
+                "PRIMARY",
+                &["d_w_id", "d_id"],
+            ),
+            access: RelationalBaseAccess::PrimaryKey(RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(1),
+            ])),
+        })
+    };
+    let single_node = RelationalPhysicalJoinNode::relation(
+        BindingId::new(0),
+        "district".to_string(),
+        "d".to_string(),
+        pk_base(),
+    );
+    let cost =
+        estimate_relational_access_path_cost(single_node.first_relation().access.descriptor());
+    let single_plan = RelationalPhysicalJoinPlan::new(single_node, cost);
+
+    let span = SqlSourceSpan {
+        start: SqlSourceLocation { line: 1, column: 1 },
+        end: SqlSourceLocation { line: 1, column: 1 },
+    };
+    let pred = Expr {
+        kind: ExprKind::Value(hawdb_sql::SqlValue::Literal(hawdb_core::Value::Bool(true))),
+        span,
+    };
+    let left = RelationalPhysicalJoinNode::relation(
+        BindingId::new(0),
+        "district".to_string(),
+        "d".to_string(),
+        pk_base(),
+    );
+    let right = RelationalPhysicalJoinNode::relation(
+        BindingId::new(1),
+        "warehouse".to_string(),
+        "w".to_string(),
+        RelationalPhysicalAccess::Probe(RelationalJoinAccessCandidate {
+            descriptor: descriptor(RelationalAccessPathKind::PrimaryKey, "PRIMARY", &["w_id"]),
+            access: RelationalJoinAccess::PrimaryKey(vec![(
+                "w_id".to_string(),
+                SqlColumnRef {
+                    qualifier: Some("d".to_string()),
+                    name: "d_w_id".to_string(),
+                },
+            )]),
+        }),
+    );
+    let join_node = RelationalPhysicalJoinNode::join(
+        RelationalOperatorId::from_plan_index(1),
+        SqlJoinKind::Inner,
+        vec![pred],
+        left,
+        right,
+    )
+    .unwrap();
+    let join_plan = RelationalPhysicalJoinPlan::new(join_node, cost);
+
+    let guard = AllocGuard::start_all();
+    single_plan.validate().unwrap();
+    join_plan.validate().unwrap();
+    let (calls, bytes) = guard.finish();
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "physical plan validate() must perform zero heap allocations, got {calls} calls ({bytes} bytes)"
+    );
+
+    // Corrupt single-table output schema still rejected with identical message.
+    let mut bad_single = single_plan.clone();
+    if let RelationalPhysicalJoinNode::Relation(rel) = &mut bad_single.root {
+        rel.output_schema = RelationalPhysicalOutputSchema {
+            bindings: Arc::from([RelationalPhysicalOutputBinding {
+                binding: BindingId::new(0),
+                table: "district".to_string(),
+                qualifier: "wrong".to_string(),
+            }]),
+        };
+    }
+    let err = bad_single.root.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("physical relation d has an inconsistent output schema"),
+        "{err}"
+    );
+
+    // Corrupt join output schema (wrong binding order) still rejected.
+    let mut bad_join = join_plan.clone();
+    if let RelationalPhysicalJoinNode::Join { output_schema, .. } = &mut bad_join.root {
+        *output_schema =
+            RelationalPhysicalOutputSchema::relation(BindingId::new(0), "district", "d");
+    }
+    let err = bad_join.root.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("physical join has an inconsistent output schema"),
+        "{err}"
+    );
+}
