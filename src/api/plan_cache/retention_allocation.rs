@@ -18,6 +18,7 @@ thread_local! {
 }
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static LARGEST: AtomicUsize = AtomicUsize::new(0);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 // Highest net live bytes since the window opened; frees of older blocks go negative.
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 
@@ -28,6 +29,7 @@ fn allocated(bytes: usize) {
     crate::test_heap::allocated(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
         let live = LIVE.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         LARGEST.fetch_max(bytes, Ordering::Relaxed);
         PEAK.fetch_max(live as isize, Ordering::Relaxed);
     }
@@ -87,12 +89,16 @@ impl Window {
     pub(crate) fn new() -> Self {
         LIVE.store(0, Ordering::Relaxed);
         LARGEST.store(0, Ordering::Relaxed);
+        ALLOCS.store(0, Ordering::Relaxed);
         PEAK.store(0, Ordering::Relaxed);
         TRACK.set(true);
         Self
     }
     fn retained(&self) -> usize {
         LIVE.load(Ordering::Relaxed)
+    }
+    fn allocations(&self) -> usize {
+        ALLOCS.load(Ordering::Relaxed)
     }
     /// Highest net live bytes this thread allocated while the window was open.
     pub(crate) fn peak(&self) -> usize {
@@ -560,4 +566,82 @@ fn row_unwind_refuses_large_output_before_copying() {
     assert_eq!(ledger.snapshot().used_bytes, 0);
     drop(error);
     drop(window);
+}
+
+#[test]
+fn repeated_query_identity_and_plan_cache_key_allocate_zero_times() {
+    let planning_cache = SharedState::new(OptimizerPlanningCache::default());
+    let query = "MATCH (n:Memory {id: $id}) WHERE n.kind = $kind RETURN n.title LIMIT $limit";
+    let (expected_identity, expected_plan_key) =
+        hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", query);
+    let (first_identity, first_plan_key) =
+        OptimizerPlanningCache::query_identity_and_plan_cache_key(
+            &planning_cache,
+            query,
+            Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+        );
+    assert_eq!(first_identity, expected_identity);
+    assert_eq!(first_plan_key.as_ref(), expected_plan_key);
+    let window = Window::new();
+    for _ in 0..8 {
+        let (identity, plan_key) = OptimizerPlanningCache::query_identity_and_plan_cache_key(
+            &planning_cache,
+            query,
+            Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+        );
+        assert_eq!(
+            identity.normalized_query(),
+            expected_identity.normalized_query()
+        );
+        assert_eq!(identity.query_digest(), expected_identity.query_digest());
+        assert_eq!(
+            identity.query_text_hash(),
+            expected_identity.query_text_hash()
+        );
+        assert_eq!(plan_key.as_ref(), expected_plan_key);
+    }
+    assert_eq!(
+        window.allocations(),
+        0,
+        "repeated query identity/plan-cache key lookup allocated on hit"
+    );
+    drop(window);
+
+    // Disabled cache (`Some(0)`) retains nothing.
+    let disabled_cache = SharedState::new(OptimizerPlanningCache::default());
+    let (disabled_identity, disabled_key) =
+        OptimizerPlanningCache::query_identity_and_plan_cache_key(&disabled_cache, query, Some(0));
+    assert_eq!(disabled_identity, expected_identity);
+    assert_eq!(disabled_key.as_ref(), expected_plan_key);
+    assert!(disabled_cache.borrow().query_identities.is_none());
+
+    // Adversarial oversized queries are refused without bloating the cache.
+    let oversized = format!(
+        "MATCH (n:Memory) WHERE n.note = '{}' RETURN n",
+        "x".repeat(MAX_QUERY_IDENTITY_ENTRY_BYTES + 64)
+    );
+    let (big_identity, big_key) = OptimizerPlanningCache::query_identity_and_plan_cache_key(
+        &planning_cache,
+        &oversized,
+        Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+    );
+    let (expected_big_id, expected_big_key) =
+        hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", &oversized);
+    assert_eq!(big_identity, expected_big_id);
+    assert_eq!(big_key.as_ref(), expected_big_key);
+    assert_eq!(
+        planning_cache
+            .borrow()
+            .query_identities
+            .as_ref()
+            .unwrap()
+            .entries
+            .stats()
+            .entries,
+        1
+    );
+
+    // `invalidate()` clears cached query identities.
+    planning_cache.borrow_mut().invalidate();
+    assert!(planning_cache.borrow().query_identities.is_none());
 }
