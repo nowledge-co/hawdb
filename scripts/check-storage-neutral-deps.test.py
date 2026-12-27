@@ -57,6 +57,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hawdb-storage-codec"
+version = "0.45.0"
+dependencies = [
+ "hawdb-core",
+ "hawdb-integrity",
+ "hawdb-storage-contracts",
+]
+
+[[package]]
 name = "hawdb-plan-cypher"
 version = "0.45.0"
 dependencies = [
@@ -98,6 +107,16 @@ rust_library(
     deps = all_crate_deps(normal = True) + [
         "//crates/core:hawdb_core",
         "//crates/integrity:hawdb_integrity",
+    ],
+)
+""",
+        "crates/storage-codec/BUILD.bazel": """
+rust_library(
+    name = "hawdb_storage_codec",
+    deps = all_crate_deps(normal = True) + [
+        "//crates/core:hawdb_core",
+        "//crates/integrity:hawdb_integrity",
+        "//crates/storage-contracts:hawdb_storage_contracts",
     ],
 )
 """,
@@ -156,8 +175,8 @@ class StorageNeutralDepsTest(unittest.TestCase):
     def test_detects_cargo_transitive_explain_executor_storage_path(self) -> None:
         lock = (self.root / "Cargo.lock").read_text(encoding="utf-8")
         lock = lock.replace(
-            ' "hawdb-storage-contracts",\n]',
-            ' "hawdb-executor",\n "hawdb-storage-contracts",\n]',
+            'name = "hawdb-explain"\nversion = "0.45.0"\ndependencies = [\n "hawdb-core",\n "hawdb-plan-cypher",\n "hawdb-storage-contracts",\n]',
+            'name = "hawdb-explain"\nversion = "0.45.0"\ndependencies = [\n "hawdb-core",\n "hawdb-plan-cypher",\n "hawdb-executor",\n "hawdb-storage-contracts",\n]',
             1,
         )
         (self.root / "Cargo.lock").write_text(lock, encoding="utf-8")
@@ -269,6 +288,48 @@ rust_library(
         self.assertTrue(
             any(
                 "Bazel: forbidden transitive dependency from `//crates/executor:hawdb_executor`: //crates/executor:hawdb_executor -> //crates/storage:hawdb_storage"
+                in e
+                for e in errors
+            ),
+            errors,
+        )
+
+    def test_detects_storage_codec_storage_leak_in_cargo_and_bazel(self) -> None:
+        lock = (self.root / "Cargo.lock").read_text(encoding="utf-8")
+        lock = lock.replace(
+            'name = "hawdb-storage-codec"\nversion = "0.45.0"\ndependencies = [\n "hawdb-core",\n "hawdb-integrity",\n "hawdb-storage-contracts",\n]',
+            'name = "hawdb-storage-codec"\nversion = "0.45.0"\ndependencies = [\n "hawdb-core",\n "hawdb-integrity",\n "hawdb-storage",\n "hawdb-storage-contracts",\n]',
+        )
+        (self.root / "Cargo.lock").write_text(lock, encoding="utf-8")
+
+        codec_build = self.root / "crates/storage-codec/BUILD.bazel"
+        codec_build.write_text(
+            """
+rust_library(
+    name = "hawdb_storage_codec",
+    deps = [
+        "//crates/core:hawdb_core",
+        "//crates/integrity:hawdb_integrity",
+        "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
+    ],
+)
+""",
+            encoding="utf-8",
+        )
+
+        errors = CHECK.check_workspace(self.root)
+        self.assertTrue(
+            any(
+                "Cargo: forbidden transitive dependency from `hawdb-storage-codec`: hawdb-storage-codec -> hawdb-storage"
+                in e
+                for e in errors
+            ),
+            errors,
+        )
+        self.assertTrue(
+            any(
+                "Bazel: forbidden transitive dependency from `//crates/storage-codec:hawdb_storage_codec`: //crates/storage-codec:hawdb_storage_codec -> //crates/storage:hawdb_storage"
                 in e
                 for e in errors
             ),

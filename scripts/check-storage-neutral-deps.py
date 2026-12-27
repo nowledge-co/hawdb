@@ -15,12 +15,13 @@
 
 """Verify transitive storage-neutral crate isolation in both Cargo and Bazel.
 
-Checks that storage-neutral crates (`hawdb-storage-contracts`, `hawdb-explain`,
-`hawdb-plan-cypher`, and `hawdb-executor`) do not transitively pull in the
-embedded filesystem storage engine (`hawdb-storage`) — and that pure contract
-and explain/plan crates also do not pull in `hawdb-executor` — in either the
-resolved Cargo dependency graph (`Cargo.lock`) or the Bazel `rust_library`
-target graph (`crates/*/BUILD.bazel`).
+Checks that storage-neutral crates (`hawdb-storage-contracts`,
+`hawdb-storage-codec`, `hawdb-explain`, `hawdb-plan-cypher`, and
+`hawdb-executor`) do not transitively pull in the embedded filesystem storage
+engine (`hawdb-storage`) — and that pure contract, codec, and explain/plan
+crates also do not pull in `hawdb-executor` — in either the resolved Cargo
+dependency graph (`Cargo.lock`) or the Bazel `rust_library` target graph
+(`crates/*/BUILD.bazel`).
 """
 
 from __future__ import annotations
@@ -33,6 +34,14 @@ import sys
 
 CARGO_FORBIDDEN_TRANSITIVE: dict[str, tuple[str, ...]] = {
     "hawdb-storage-contracts": (
+        "hawdb-storage",
+        "hawdb-executor",
+        "fs2",
+        "memmap2",
+        "zstd",
+        "rayon",
+    ),
+    "hawdb-storage-codec": (
         "hawdb-storage",
         "hawdb-executor",
         "fs2",
@@ -61,6 +70,10 @@ CARGO_FORBIDDEN_TRANSITIVE: dict[str, tuple[str, ...]] = {
 
 BAZEL_FORBIDDEN_TRANSITIVE: dict[str, tuple[str, ...]] = {
     "//crates/storage-contracts:hawdb_storage_contracts": (
+        "//crates/storage:hawdb_storage",
+        "//crates/executor:hawdb_executor",
+    ),
+    "//crates/storage-codec:hawdb_storage_codec": (
         "//crates/storage:hawdb_storage",
         "//crates/executor:hawdb_executor",
     ),

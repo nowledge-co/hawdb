@@ -36,6 +36,7 @@ VERSION_SOURCE = Path("crates/storage/src/persistent_format.rs")
 # Crates that own persistent codecs, manifests or segment layouts.
 SCANNED = [
     Path("crates/storage/src"),
+    Path("crates/storage-codec/src"),
     Path("crates/search/src"),
     Path("crates/vector-projection/src"),
     Path("crates/relational/src"),

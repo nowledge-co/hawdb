@@ -17,8 +17,8 @@
 //! This codec is intentionally independent of a generation manifest and the
 //! checkpoint writer. See `docs/specs/BLOCK_COW_CHECKPOINT_SPEC.md`.
 
-use crate::immutable_object::{ObjectKind, ObjectReference};
 use hawdb_integrity::{Crc32cHasher, IntegrityHasher, Sha256Digest, SHA256_BYTES};
+use hawdb_storage_contracts::{ObjectKind, ObjectReference};
 use std::fmt::{self, Display, Formatter};
 
 pub const BLOCK_MAGIC: &[u8; 8] = b"SKNBLK01";

@@ -55,7 +55,7 @@ pub mod canonical_block;
 #[doc(hidden)]
 pub mod checkpoint;
 #[doc(hidden)]
-pub mod checkpoint_block;
+pub use hawdb_storage_codec::checkpoint_block;
 #[doc(hidden)]
 pub mod checkpoint_block_descriptor;
 #[doc(hidden)]
@@ -186,7 +186,7 @@ pub mod transaction_locks;
 pub mod version;
 #[doc(hidden)]
 pub mod wal;
-pub mod wire;
+pub use hawdb_storage_codec::wire;
 
 #[cfg(test)]
 mod file_lock_tests;
