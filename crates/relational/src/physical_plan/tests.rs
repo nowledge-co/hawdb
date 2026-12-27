@@ -789,3 +789,88 @@ fn physical_plan_differential_campaign() {
     assert_eq!(checks, 40_960);
     println!("hawdb-relational-physical-plan-fuzz-v1: 128 seeds, 8192 cases, {checks} complete plan outcomes");
 }
+
+#[test]
+fn single_table_finalize_moves_base_access_and_keeps_validation_intact() {
+    let state = state();
+    let mut single_stmt = statement();
+    single_stmt.joins.clear();
+    single_stmt.selection = None;
+    let key = hawdb_storage::relational::RelationalKey(vec![
+        hawdb_storage::relational::RelationalValue::BigInt(1),
+    ]);
+    let pk_descriptor = RelationalAccessPathDescriptor {
+        kind: RelationalAccessPathKind::PrimaryKey,
+        name: "__primary_key".to_string(),
+        index_columns: vec!["id".to_string()],
+        access_columns: ["id".to_string()].into_iter().collect(),
+        equality_prefix_len: 1,
+        order_prefix_len: 0,
+        exclusive_range: false,
+        range: None,
+        reverse_order: false,
+        unique_point: true,
+        covering: false,
+        requires_row_fetch: false,
+        estimated_rows: 1,
+    };
+    let mut single_plan = PreparedRelationalAccessPlan {
+        base_access: RelationalAccessCandidate {
+            descriptor: pk_descriptor,
+            access: RelationalBaseAccess::PrimaryKey(key.clone()),
+        },
+        join_accesses: Vec::new(),
+        join_selection: None,
+        physical_join_plan: None,
+    };
+    single_plan
+        .finalize_physical_join_plan(&single_stmt, &state, Mode::Materialized)
+        .unwrap();
+    // Ownership moved to the single-table physical plan root; descriptor remains intact.
+    assert!(matches!(
+        single_plan.base_access.access,
+        RelationalBaseAccess::FullScan
+    ));
+    assert_eq!(
+        single_plan.base_access.descriptor.kind,
+        RelationalAccessPathKind::PrimaryKey
+    );
+    match single_plan.effective_base_access() {
+        RelationalBaseAccess::PrimaryKey(moved) => assert_eq!(moved, &key),
+        other => panic!("expected moved PrimaryKey access, got {other:?}"),
+    }
+    let mut bad = prepared(single_stmt, single_plan);
+    bad.validate().unwrap();
+
+    // Mutating base_access.descriptor is still caught by validation.
+    bad.access_plan.base_access.descriptor.equality_prefix_len = 2;
+    assert!(error(bad.validate()).contains("inconsistent base access path"));
+
+    // Multi-join plans keep base_access.access in place.
+    let mut join_plan = access_plan(false);
+    join_plan.base_access = RelationalAccessCandidate {
+        descriptor: RelationalAccessPathDescriptor {
+            kind: RelationalAccessPathKind::PrimaryKey,
+            name: "__primary_key".to_string(),
+            index_columns: vec!["id".to_string()],
+            access_columns: ["id".to_string()].into_iter().collect(),
+            equality_prefix_len: 1,
+            order_prefix_len: 0,
+            exclusive_range: false,
+            range: None,
+            reverse_order: false,
+            unique_point: true,
+            covering: false,
+            requires_row_fetch: false,
+            estimated_rows: 1,
+        },
+        access: RelationalBaseAccess::PrimaryKey(key.clone()),
+    };
+    join_plan
+        .finalize_physical_join_plan(&statement(), &state, Mode::Materialized)
+        .unwrap();
+    assert!(matches!(
+        join_plan.base_access.access,
+        RelationalBaseAccess::PrimaryKey(ref retained) if retained == &key
+    ));
+}

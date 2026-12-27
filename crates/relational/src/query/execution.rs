@@ -23,6 +23,7 @@ use super::{
     RelationalRowExecutionEvidence, RelationalSqlStageTimings, Result, Value,
 };
 use hawdb_optimizer::RelationalJoinCostContexts;
+use std::borrow::Cow;
 
 pub(super) fn explain_select(
     prepared: &PreparedRelationalSelect,
@@ -70,7 +71,7 @@ pub(super) fn execute_select_timed<'state>(
             select: &prepared.statement,
             output_schema: &prepared.output_schema,
             access_plan: &prepared.access_plan,
-            join_planning: &prepared.join_planning,
+            join_planning: Cow::Borrowed(&prepared.join_planning),
             execution: &prepared.execution,
             cached_field_plan: None,
         },
@@ -96,7 +97,7 @@ pub(super) fn execute_select_owned_timed<'state>(
         &prepared.statement,
         &prepared.output_schema,
         prepared.access_plan,
-        &prepared.join_planning,
+        prepared.join_planning,
         &prepared.execution,
         None,
         parameters,
@@ -127,7 +128,7 @@ pub(super) fn execute_borrowed_select_timed<'state>(
         &prepared.bound.statement,
         &prepared.bound.output_schema,
         prepared.access_plan,
-        &prepared.join_planning,
+        prepared.join_planning,
         &prepared.execution,
         cached_field_plan,
         parameters,
@@ -144,7 +145,7 @@ fn execute_owned_select_parts<'state>(
     select: &hawdb_sql::SelectStatement,
     output_schema: &hawdb_executor::QuerySchema,
     access_plan: crate::physical_plan::PreparedRelationalAccessPlan,
-    join_planning: &hawdb_optimizer::RelationalJoinPlanningOutcome,
+    join_planning: hawdb_optimizer::RelationalJoinPlanningOutcome,
     exec_descriptor: &crate::physical_plan::PreparedRelationalExecutionDescriptor,
     cached_field_plan: Option<&crate::field_plan::RelationalFieldPlan>,
     parameters: &[Value],
@@ -157,7 +158,7 @@ fn execute_owned_select_parts<'state>(
             select,
             output_schema,
             access_plan: &access_plan,
-            join_planning,
+            join_planning: Cow::Owned(join_planning),
             execution: exec_descriptor,
             cached_field_plan,
         },
@@ -187,7 +188,7 @@ pub(super) fn execute_select<'state>(
             select: &prepared.statement,
             output_schema: &prepared.output_schema,
             access_plan: &prepared.access_plan,
-            join_planning: &prepared.join_planning,
+            join_planning: Cow::Borrowed(&prepared.join_planning),
             execution: &prepared.execution,
             cached_field_plan: None,
         },
@@ -202,7 +203,7 @@ struct PreparedSelectParts<'state> {
     select: &'state hawdb_sql::SelectStatement,
     output_schema: &'state hawdb_executor::QuerySchema,
     access_plan: &'state crate::physical_plan::PreparedRelationalAccessPlan,
-    join_planning: &'state hawdb_optimizer::RelationalJoinPlanningOutcome,
+    join_planning: Cow<'state, hawdb_optimizer::RelationalJoinPlanningOutcome>,
     execution: &'state crate::physical_plan::PreparedRelationalExecutionDescriptor,
     cached_field_plan: Option<&'state crate::field_plan::RelationalFieldPlan>,
 }
@@ -264,7 +265,7 @@ fn execute_select_parts_with_filter<'state>(
         .from_alias
         .as_deref()
         .unwrap_or(select.from_table().name.as_str());
-    let base_access = &prepared.access_plan.base_access;
+    let base_access = prepared.access_plan.effective_base_access();
     let (access_path, join_access_paths) = if deferred_single {
         (
             crate::physical_plan::empty_access_path_descriptor(),
@@ -299,7 +300,9 @@ fn execute_select_parts_with_filter<'state>(
             access: join_access.access.clone(),
         });
     }
-    let default_task = hawdb_core::RuntimeTaskContext::default();
+    let default_task = hawdb_core::RuntimeTaskContext::without_deadline(
+        hawdb_core::RuntimeCancellationToken::uncancelled(),
+    );
     let row_task = task_context.unwrap_or(&default_task);
     let field_plan = match prepared.cached_field_plan {
         Some(cached) => cached.clone(),
@@ -356,7 +359,7 @@ fn execute_select_parts_with_filter<'state>(
         state,
         base_schema,
         base_qualifier,
-        base_access: &base_access.access,
+        base_access,
         joins: &planned_joins,
         tree_execution: Some(&physical_execution),
         index_runtime: &index_runtime,
@@ -374,7 +377,7 @@ fn execute_select_parts_with_filter<'state>(
         return Ok(RelationalQueryOutput {
             rows: output.rows,
             stage_timings: RelationalSqlStageTimings::default(),
-            join_planning: join_planning.clone(),
+            join_planning: join_planning.into_owned(),
             operator_cardinality_profiles: pipeline.take_operator_cardinality_profiles(),
             intermediate_rows: pipeline.intermediate_rows,
             hydration: row_runtime.hydration(),
@@ -401,7 +404,7 @@ fn execute_select_parts_with_filter<'state>(
         return Ok(RelationalQueryOutput {
             rows: output.rows,
             stage_timings: RelationalSqlStageTimings::default(),
-            join_planning: join_planning.clone(),
+            join_planning: join_planning.into_owned(),
             operator_cardinality_profiles: pipeline.take_operator_cardinality_profiles(),
             intermediate_rows: pipeline.intermediate_rows,
             hydration: row_runtime.hydration(),
@@ -423,7 +426,7 @@ fn execute_select_parts_with_filter<'state>(
             super::aggregate::AggregateAccessMetadata {
                 access_path,
                 join_access_paths,
-                join_planning,
+                join_planning: &join_planning,
             },
         )?;
         output
@@ -440,7 +443,7 @@ fn execute_select_parts_with_filter<'state>(
     Ok(RelationalQueryOutput {
         rows: output.rows,
         stage_timings: RelationalSqlStageTimings::default(),
-        join_planning: join_planning.clone(),
+        join_planning: join_planning.into_owned(),
         operator_cardinality_profiles: pipeline.take_operator_cardinality_profiles(),
         intermediate_rows: pipeline.intermediate_rows,
         hydration: row_runtime.hydration(),
