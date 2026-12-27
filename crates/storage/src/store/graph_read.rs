@@ -3081,7 +3081,10 @@ impl GraphStore {
         let mut keys = self
             .property_index
             .iter_after(cursor.map(|value| (label_id, property.to_owned(), value.clone())));
-        let mut postings: Option<(&Value, std::collections::btree_set::Iter<'_, NodeId>)> = None;
+        let mut postings: Option<(
+            &Value,
+            hawdb_storage::graph_index::PropertyPostingRefIter<'_, NodeId>,
+        )> = None;
         let mut live = std::iter::from_fn(|| loop {
             if let Some((value, ids)) = &mut postings {
                 if let Err(error) = checkpoint() {

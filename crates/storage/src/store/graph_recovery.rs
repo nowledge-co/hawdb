@@ -150,23 +150,23 @@ impl GraphStore {
         let mut ops = Vec::with_capacity(nodes.len() + relationships.len());
         ops.extend(
             nodes
-                .iter()
+                .into_iter()
                 .map(|(id, label, properties)| WalOp::CreateNode {
-                    id: *id,
-                    label: label.clone(),
-                    properties: properties.clone(),
+                    id,
+                    label,
+                    properties,
                 }),
         );
         ops.extend(
             relationships
-                .iter()
+                .into_iter()
                 .map(
                     |(id, source, target, rel_type, properties)| WalOp::CreateRelationship {
-                        id: *id,
-                        source: *source,
-                        target: *target,
-                        rel_type: rel_type.clone(),
-                        properties: properties.clone(),
+                        id,
+                        source,
+                        target,
+                        rel_type,
+                        properties,
                     },
                 ),
         );
