@@ -7553,25 +7553,28 @@ impl SearchFilterSegmentSummary {
             let mut numeric_range: Option<SearchNumericRange> = None;
             let mut timestamp_range: Option<SearchTimestampRange> = None;
             for document in documents {
-                let actual_values = search_document_field_values(document, field);
-                if actual_values.is_empty() {
-                    continue;
-                }
-                present_count += 1;
-                for value in actual_values {
-                    field_values.insert(search_segment_summary_value(field, value.as_ref()));
-                    if let Some(number) = metadata_numeric_value(value.as_ref()) {
+                let mut has_value = false;
+                visit_document_field_values(document, field, |value| {
+                    has_value = true;
+                    let normalized = search_segment_summary_value_cow(field, value);
+                    if !field_values.contains(normalized.as_ref()) {
+                        field_values.insert(normalized.into_owned());
+                    }
+                    if let Some(number) = metadata_numeric_value(value) {
                         numeric_range = Some(match numeric_range {
                             Some(range) => range.with_value(number),
                             None => SearchNumericRange::point(number),
                         });
                     }
-                    if let Some(timestamp) = metadata_timestamp_value(value.as_ref()) {
+                    if let Some(timestamp) = metadata_timestamp_value(value) {
                         timestamp_range = Some(match timestamp_range {
                             Some(range) => range.with_value(timestamp),
                             None => SearchTimestampRange::point(timestamp),
                         });
                     }
+                });
+                if has_value {
+                    present_count += 1;
                 }
             }
             if present_count > 0 {
@@ -7948,16 +7951,17 @@ impl SearchSegmentDescriptorEntry {
                     observed_typed = true;
                     synopsis.observe_raw(raw);
                 }
-                let values = search_document_field_values(document, field);
-                if values.is_empty() {
-                    continue;
-                }
-                summary.present_count += 1;
-                for value in values {
-                    summary
-                        .values
-                        .insert(search_segment_summary_value(field, value.as_ref()));
-                    summary.update_range_summaries(value.as_ref());
+                let mut has_value = false;
+                visit_document_field_values(document, field, |value| {
+                    has_value = true;
+                    let normalized = search_segment_summary_value_cow(field, value);
+                    if !summary.values.contains(normalized.as_ref()) {
+                        summary.values.insert(normalized.into_owned());
+                    }
+                    summary.update_range_summaries(value);
+                });
+                if has_value {
+                    summary.present_count += 1;
                 }
             }
             metadata.insert(field.clone(), summary);
@@ -8291,11 +8295,52 @@ fn header_any_field_value(
     header.field(key).is_some_and(check)
 }
 
+fn visit_document_field_values(document: &SearchDocument, key: &str, visit: impl FnMut(&str)) {
+    use crate::document_encoding::HeaderSource;
+    visit_header_field_values(document.header(), key, visit);
+}
+
+fn visit_header_field_values(
+    header: crate::document_encoding::Header<'_>,
+    key: &str,
+    mut visit: impl FnMut(&str),
+) {
+    if key == "labels" || key.starts_with("metadata.") {
+        let Some(raw) = header.metadata.get(key) else {
+            return;
+        };
+        if raw.as_bytes().iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[')
+            && let Ok(values) = serde_json::from_str::<Vec<String>>(raw)
+        {
+            for value in values {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    visit(trimmed);
+                }
+            }
+            return;
+        }
+        for value in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            visit(value);
+        }
+        return;
+    }
+    if let Some(value) = header.field(key) {
+        visit(value);
+    }
+}
+
+#[cfg(test)]
 fn search_document_field_values<'a>(document: &'a SearchDocument, key: &str) -> Vec<Cow<'a, str>> {
     use crate::document_encoding::HeaderSource;
     search_header_field_values(document.header(), key)
 }
 
+#[cfg(test)]
 fn search_header_field_values<'a>(
     header: crate::document_encoding::Header<'a>,
     key: &str,
@@ -8310,6 +8355,7 @@ fn search_header_field_values<'a>(
     header.field(key).map(Cow::Borrowed).into_iter().collect()
 }
 
+#[cfg(test)]
 fn parse_label_metadata_values(value: &str) -> Vec<Cow<'_, str>> {
     if let Ok(values) = serde_json::from_str::<Vec<String>>(value) {
         return values
@@ -8354,18 +8400,31 @@ fn normalize_metadata_posting_value(key: &str, value: &str) -> String {
     }
 }
 
-fn search_segment_summary_value(key: &str, value: &str) -> String {
+fn search_segment_summary_value_cow<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
     match key {
         "kind" => normalized_projection_kind(value)
-            .map(str::to_string)
-            .unwrap_or_else(|| normalize_search_enum_value(value)),
-        key if search_field_is_enum_like(key) => normalize_search_enum_value(value),
-        _ => normalize_metadata_filter_value(value),
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(normalize_search_enum_value(value))),
+        key if search_field_is_enum_like(key) => Cow::Owned(normalize_search_enum_value(value)),
+        _ => normalize_metadata_filter_value_cow(value),
+    }
+}
+
+fn search_segment_summary_value(key: &str, value: &str) -> String {
+    search_segment_summary_value_cow(key, value).into_owned()
+}
+
+fn normalize_metadata_filter_value_cow(value: &str) -> Cow<'_, str> {
+    let trimmed = value.trim();
+    if trimmed.is_ascii() && !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
     }
 }
 
 fn normalize_metadata_filter_value(value: &str) -> String {
-    value.trim().to_lowercase()
+    normalize_metadata_filter_value_cow(value).into_owned()
 }
 
 fn metadata_numeric_value(value: &str) -> Option<f64> {
