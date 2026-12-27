@@ -748,7 +748,12 @@ fn preflight_storage_migration(
             target_language
                 .map(|_| manifest_version::LANGUAGE_ANALYZER_VERSION)
                 .unwrap_or(0),
-        );
+        )
+        .max(if target_compound {
+            manifest_version::COMPOUND_SPLITTING_VERSION
+        } else {
+            0
+        });
     let source_format = source_storage_format(&reader.manifest);
     let source_quantization = source_vector_quantization(&reader.manifest);
 
@@ -903,8 +908,8 @@ impl SearchOutOfCoreReader {
         // `MetadataBlocks`, `v6` for `CompactDeduplicated`, `v7` for
         // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`, `v9` for
         // `UnicodeFold`, `v10` for V5 typed metadata synopses, `v12` for
-        // `analyzer_language`). For `Compatible` (`<= v4`, `Float32`),
-        // `min_reader_version` follows `#1763`/`#1746`.
+        // `analyzer_language`, `v13` for `compound_splitting`). For `Compatible`
+        // (`<= v4`, `Float32`), `min_reader_version` follows `#1763`/`#1746`.
         let floor_version = target
             .min_reader_version()
             .max(
@@ -923,12 +928,18 @@ impl SearchOutOfCoreReader {
                 target_language
                     .map(|_| manifest_version::LANGUAGE_ANALYZER_VERSION)
                     .unwrap_or(0),
-            );
+            )
+            .max(if self.compound_splitting() {
+                manifest_version::COMPOUND_SPLITTING_VERSION
+            } else {
+                0
+            });
         if target != SearchOutOfCoreStorageFormat::Compatible
             || options.vector_quantization != SearchVectorQuantizationMode::Float32
             || target_analyzer != crate::SearchLexicalAnalyzerMode::Legacy
             || preserve_typed_synopsis
             || target_language.is_some()
+            || self.compound_splitting()
         {
             writer.set_min_reader_version_floor(floor_version);
         }
