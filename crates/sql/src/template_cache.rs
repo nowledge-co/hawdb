@@ -19,7 +19,7 @@ use hawdb_core::Result;
 use hawdb_plan_cache::{LfuCache, PlanCacheStats};
 use std::any::Any;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 mod mutation_retention;
 
@@ -81,6 +81,7 @@ struct CachedBoundPlanEntry {
 #[derive(Default)]
 pub struct BoundRelationalPlanSlot {
     cached: Mutex<Vec<CachedBoundPlanEntry>>,
+    query_identity: OnceLock<Arc<dyn Any + Send + Sync>>,
 }
 
 impl fmt::Debug for BoundRelationalPlanSlot {
@@ -141,12 +142,27 @@ impl BoundRelationalPlanSlot {
             },
         );
     }
+
+    pub fn get_or_init_query_identity<T: Any + Send + Sync>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> Option<&T> {
+        self.query_identity
+            .get_or_init(|| Arc::new(init()))
+            .downcast_ref::<T>()
+    }
 }
 
 #[derive(Debug)]
 struct CachedQueryTemplate {
     statement: Arc<PreparedPostgresStatement>,
     bound_plan: Arc<BoundRelationalPlanSlot>,
+}
+
+#[derive(Debug)]
+struct CachedMutationTemplate {
+    statement: Arc<PreparedPostgresStatement>,
+    query_identity: Arc<OnceLock<Arc<dyn Any + Send + Sync>>>,
 }
 
 #[doc(hidden)]
@@ -184,7 +200,7 @@ pub struct RelationalPlanTemplateCache {
 #[derive(Debug)]
 struct TemplateCaches {
     queries: LfuCache<String, Arc<CachedQueryTemplate>>,
-    mutations: LfuCache<String, Arc<PreparedPostgresStatement>>,
+    mutations: LfuCache<String, Arc<CachedMutationTemplate>>,
 }
 
 impl RelationalPlanTemplateCache {
@@ -215,10 +231,10 @@ impl RelationalPlanTemplateCache {
                     bound_plan: Some(Arc::clone(&cached.bound_plan)),
                 });
             }
-            if let Some(template) = entries.mutations.get(sql) {
+            if let Some(cached) = entries.mutations.get(sql) {
                 entries.queries.record_bypass();
                 return Ok(PreparedRelationalSql {
-                    template,
+                    template: Arc::clone(&cached.statement),
                     parse_nanos: 0,
                     bound_plan: None,
                 });
@@ -255,9 +271,14 @@ impl RelationalPlanTemplateCache {
                 SqlStatement::Insert(_) | SqlStatement::Update(_) | SqlStatement::Delete(_)
             ) {
                 if let Some(charge) = mutation_retention::heap_charge(&key, &template) {
-                    entries
-                        .mutations
-                        .insert_weighted(key, Arc::clone(&template), charge);
+                    entries.mutations.insert_weighted(
+                        key,
+                        Arc::new(CachedMutationTemplate {
+                            statement: Arc::clone(&template),
+                            query_identity: Arc::new(OnceLock::new()),
+                        }),
+                        charge,
+                    );
                 } else {
                     entries.mutations.record_rejected_admission();
                 }
@@ -268,6 +289,24 @@ impl RelationalPlanTemplateCache {
                 bound_plan: None,
             })
         }
+    }
+
+    pub fn get_or_init_mutation_query_identity<T: Any + Send + Sync>(
+        &self,
+        sql: &str,
+        init: impl FnOnce() -> T,
+    ) -> Option<Arc<T>> {
+        let slot = {
+            let mut entries = self.entries();
+            entries
+                .mutations
+                .get(sql)
+                .map(|cached| Arc::clone(&cached.query_identity))
+        }?;
+        // Compute identity outside the cache mutex so hashing/normalization
+        // never serializes unrelated cache lookups.
+        let value = slot.get_or_init(|| Arc::new(init()));
+        Arc::clone(value).downcast::<T>().ok()
     }
 
     pub fn stats(&self) -> PlanCacheStats {
@@ -457,5 +496,51 @@ mod tests {
         assert!(slot.get(1, shape_int).is_none());
         assert!(slot.get(2, shape_null).is_none());
         assert!(Arc::ptr_eq(&slot.get(2, shape_int).unwrap(), &plan_int));
+    }
+
+    #[test]
+    fn query_identity_slots_initialize_once_for_queries_and_mutations() {
+        let cache = RelationalPlanTemplateCache::new(Some(4));
+        let select = "SELECT id FROM items WHERE id = $1";
+        let prepared = cache.prepare(select).unwrap();
+        let slot = prepared.bound_plan.as_ref().unwrap();
+        let mut init_calls = 0usize;
+        let first = slot
+            .get_or_init_query_identity(|| {
+                init_calls += 1;
+                String::from("select-id")
+            })
+            .unwrap()
+            .as_ptr();
+        let second = slot
+            .get_or_init_query_identity(|| {
+                init_calls += 1;
+                String::from("different")
+            })
+            .unwrap()
+            .as_ptr();
+        assert_eq!(init_calls, 1);
+        assert_eq!(first, second);
+
+        let update = "UPDATE items SET body = $1 WHERE id = $2";
+        cache.prepare(update).unwrap();
+        let mut mut_calls = 0usize;
+        let m1 = cache
+            .get_or_init_mutation_query_identity(update, || {
+                mut_calls += 1;
+                String::from("update-id")
+            })
+            .unwrap();
+        let m2 = cache
+            .get_or_init_mutation_query_identity(update, || {
+                mut_calls += 1;
+                String::from("different")
+            })
+            .unwrap();
+        assert_eq!(mut_calls, 1);
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert!(cache
+            .get_or_init_mutation_query_identity("DELETE FROM uncached", || String::from("x"))
+            .is_none());
     }
 }

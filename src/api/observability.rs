@@ -130,6 +130,58 @@ impl std::fmt::Debug for StatementRecorder {
     }
 }
 
+pub(super) struct CachedSqlQueryIdentity {
+    sql_text: Box<str>,
+    identity: hawdb_query::QueryIdentity,
+}
+
+impl CachedSqlQueryIdentity {
+    fn new(sql_text: &str) -> Self {
+        Self {
+            sql_text: Box::from(sql_text),
+            identity: hawdb_query::QueryIdentity::new("sql", sql_text),
+        }
+    }
+
+    fn matches(&self, sql_text: &str) -> Option<&hawdb_query::QueryIdentity> {
+        (&*self.sql_text == sql_text).then_some(&self.identity)
+    }
+}
+
+pub(super) enum ResolvedSqlQueryIdentity<'a> {
+    Borrowed(&'a hawdb_query::QueryIdentity),
+    Owned(std::sync::Arc<CachedSqlQueryIdentity>),
+}
+
+impl ResolvedSqlQueryIdentity<'_> {
+    pub(super) fn as_ref(&self, sql_text: &str) -> Option<&hawdb_query::QueryIdentity> {
+        match self {
+            Self::Borrowed(identity) => Some(identity),
+            Self::Owned(cached) => cached.matches(sql_text),
+        }
+    }
+}
+
+pub(super) fn resolve_cached_sql_query_identity<'a>(
+    bound_plan: Option<&'a crate::sql::BoundRelationalPlanSlot>,
+    cache: Option<&crate::relational_sql::RelationalPlanTemplateCache>,
+    sql_text: &str,
+) -> Option<ResolvedSqlQueryIdentity<'a>> {
+    if let Some(slot) = bound_plan {
+        return slot
+            .get_or_init_query_identity(|| CachedSqlQueryIdentity::new(sql_text))
+            .and_then(|cached| cached.matches(sql_text))
+            .map(ResolvedSqlQueryIdentity::Borrowed);
+    }
+    cache
+        .and_then(|cache| {
+            cache.get_or_init_mutation_query_identity(sql_text, || {
+                CachedSqlQueryIdentity::new(sql_text)
+            })
+        })
+        .map(ResolvedSqlQueryIdentity::Owned)
+}
+
 impl StatementRecorder {
     pub(super) fn refresh_read_snapshot(&self, snapshot: &mut super::DatabaseReadTransaction) {
         snapshot.slow_query_snapshot = self.slow_query_log.borrow().snapshot();
@@ -628,6 +680,7 @@ impl Database {
             max_payload_bytes,
         } = request.output_limits;
         let statement_kind = sql_statement_kind(prepared.statement());
+        let bound_plan = prepared.bound_plan.clone();
         // One statement clock for the whole auto-commit statement: every
         // CURRENT_TIMESTAMP, now(), LOCALTIMESTAMP and clock default agrees.
         let query_result = hawdb_core::temporal::with_stable_statement_clock(|| {
@@ -1023,13 +1076,24 @@ impl Database {
                 })
             })()
         });
+        let cache = self
+            .runtime
+            .peek()
+            .map(|runtime| std::sync::Arc::clone(&runtime.relational_plan_template_cache));
+        let query_identity =
+            resolve_cached_sql_query_identity(bound_plan.as_deref(), cache.as_deref(), sql_text);
         self.record_statement_execution(
             "sql",
             sql_text,
             statement_kind,
             started,
             query_result.as_ref().map(|result| &result.output),
-            StatementExecutionContext::default(),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|cached| cached.as_ref(sql_text)),
+                ..StatementExecutionContext::default()
+            },
         );
         query_result
     }
