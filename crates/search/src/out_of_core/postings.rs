@@ -1073,7 +1073,7 @@ impl SearchOutOfCoreReader {
         query: &Query<'_>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
-        mut visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+        mut visit: impl FnMut(&str, Option<u64>) -> Result<()>,
     ) -> Result<bool> {
         let selected = self.with_postings_selection(
             artifact,
@@ -1101,19 +1101,7 @@ impl SearchOutOfCoreReader {
                         } else {
                             None
                         };
-                    let id = postings.id(index);
-                    let _memory = context
-                        .map(|context| {
-                            context
-                                .memory
-                                .reserve(add(size_of::<SearchMetadataDocument>(), id.len())?)
-                        })
-                        .transpose()?;
-                    visit(&SearchMetadataDocument {
-                        id: id.to_string(),
-                        vector_ordinal,
-                        metadata: BTreeMap::new(),
-                    })?;
+                    visit(postings.id(index), vector_ordinal)?;
                 }
                 Ok(())
             },
