@@ -376,16 +376,47 @@ fn compile_relational_mutation(
                 schema,
                 "INSERT",
             )?;
-            let positions = crate::insert_column_positions(
-                &insert.columns,
-                &insert.rows,
-                &schema.name,
-                &schema.columns,
-            )?;
-            let rows = insert
-                .rows
-                .iter()
-                .map(|values| {
+            let rows = if insert.columns.is_empty() {
+                let arity = insert.rows.first().map_or(0, Vec::len);
+                if insert.rows.is_empty()
+                    || insert.rows.iter().any(|row| row.len() != arity)
+                    || arity > schema.columns.len()
+                {
+                    return Err(HawDBError::Semantic(format!(
+                        "INSERT VALUES arity does not match columns of table {}",
+                        schema.name
+                    )));
+                }
+                let mut rows = Vec::with_capacity(insert.rows.len());
+                for values in &insert.rows {
+                    let mut row = Vec::with_capacity(schema.columns.len());
+                    for (position, value) in values.iter().enumerate() {
+                        let column = &schema.columns[position];
+                        row.push(
+                            bind_relational_value_as(value, parameters, column.scalar_type)
+                                .map_err(|error| {
+                                    HawDBError::Semantic(format!(
+                                        "failed to bind INSERT column {}: {error}",
+                                        column.name
+                                    ))
+                                })?,
+                        );
+                    }
+                    for column in &schema.columns[values.len()..] {
+                        row.push(materialize_column_default(column)?);
+                    }
+                    rows.push(RelationalRow::new(row));
+                }
+                rows
+            } else {
+                let positions = crate::insert_column_positions(
+                    &insert.columns,
+                    &insert.rows,
+                    &schema.name,
+                    &schema.columns,
+                )?;
+                let mut rows = Vec::with_capacity(insert.rows.len());
+                for values in &insert.rows {
                     let mut row = schema
                         .columns
                         .iter()
@@ -404,9 +435,10 @@ fn compile_relational_mutation(
                             ))
                         })?;
                     }
-                    Ok(RelationalRow::new(row))
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    rows.push(RelationalRow::new(row));
+                }
+                rows
+            };
             let write = if let Some(conflict) = &insert.on_conflict {
                 let action = match &conflict.action {
                     SqlConflictAction::DoNothing => RelationalConflictAction::DoNothing,
@@ -515,16 +547,13 @@ fn compile_relational_mutation(
                 .assignments
                 .iter()
                 .map(|assignment| {
-                    if schema.column_position(&assignment.column).is_none() {
-                        return Err(HawDBError::Semantic(format!(
+                    let position = schema.column_position(&assignment.column).ok_or_else(|| {
+                        HawDBError::Semantic(format!(
                             "table {} has no column {}",
                             schema.name, assignment.column
-                        )));
-                    }
-                    let target_type = schema.columns[schema
-                        .column_position(&assignment.column)
-                        .expect("assignment column was validated")]
-                    .scalar_type;
+                        ))
+                    })?;
+                    let target_type = schema.columns[position].scalar_type;
                     let value = match &assignment.value {
                         SqlAssignmentValue::Expression(expression) => {
                             RelationalUpdateValue::Numeric(numeric::compile_numeric(

@@ -478,3 +478,52 @@ fn streaming_scan_variable_width_in_list_falls_back_under_small_budget() {
         vec![Row::from([("id".into(), Value::Int(2))])]
     );
 }
+
+#[test]
+fn coerce_mutation_and_positional_insert_avoid_overhead_allocations() {
+    let state = state();
+    let params = vec![Value::Int(42), Value::String("ok".to_string())];
+    for sql in [
+        "INSERT INTO docs VALUES ($1, $2)",
+        "INSERT INTO docs (id, body) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+        "UPDATE docs SET body = $2 WHERE id = $1",
+        "DELETE FROM docs WHERE id = $1",
+    ] {
+        let prepared = hawdb_sql::prepare_postgres_sql(sql).unwrap();
+        let probe = PayloadProbe::start(1);
+        let coerced =
+            crate::literal_coercion::coerce_mutation(&prepared.statement, &state, &params).unwrap();
+        let allocated_bytes = probe.finish();
+        assert_eq!(allocated_bytes, 0, "coerce_mutation allocated for {sql}");
+        assert!(matches!(coerced, std::borrow::Cow::Borrowed(_)));
+    }
+
+    // Positional INSERT matches explicit column order and skips positions/default cloning.
+    let positional = hawdb_sql::prepare_postgres_sql("INSERT INTO docs VALUES ($1, $2)").unwrap();
+    let explicit =
+        hawdb_sql::prepare_postgres_sql("INSERT INTO docs (id, body) VALUES ($1, $2)").unwrap();
+    let p_params = vec![Value::Int(7), Value::String("payload".to_string())];
+    let compiled_pos = crate::statement::compile_prepared_relational_statement_with_result(
+        &positional,
+        &p_params,
+        &state,
+    )
+    .unwrap();
+    let compiled_exp = crate::statement::compile_prepared_relational_statement_with_result(
+        &explicit, &p_params, &state,
+    )
+    .unwrap();
+    assert_eq!(
+        compiled_pos.transaction.writes,
+        compiled_exp.transaction.writes
+    );
+
+    // Duplicate explicit column detection still rejects via the stack bitset.
+    let dup = hawdb_sql::prepare_postgres_sql("INSERT INTO docs (id, id) VALUES ($1, $2)").unwrap();
+    assert!(
+        crate::statement::compile_prepared_relational_statement_with_result(
+            &dup, &p_params, &state
+        )
+        .is_err()
+    );
+}
