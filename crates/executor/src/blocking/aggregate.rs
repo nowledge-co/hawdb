@@ -610,8 +610,8 @@ impl<'a> GroupAccumulator<'a> {
 /// otherwise as its map.
 fn finish_group(
     output: GroupOutput<'_>,
-    key: Vec<GroupKeyValue>,
-    states: Vec<AggregateState>,
+    key: impl IntoIterator<Item = GroupKeyValue>,
+    states: impl IntoIterator<Item = AggregateState>,
 ) -> Binding {
     let mut binding =
         group_output_binding(output.group_keys, key, output.graph_keys, output.catalog);
@@ -984,7 +984,9 @@ pub fn stream_ordered_grouped_aggregate_batches(
                 task_context,
                 graph.as_ref(),
             )?;
-            let same_group = current.as_ref().is_some_and(|acc| acc.key == key);
+            let same_group = current
+                .as_ref()
+                .is_some_and(|acc| acc.key.as_slice() == key.as_slice());
             if !same_group {
                 if let Some(finished) = current.take() {
                     let row = finished.finish();
@@ -1003,7 +1005,7 @@ pub fn stream_ordered_grouped_aggregate_batches(
                         return Ok(BatchControl::Stop);
                     }
                 }
-                let next_acc = GroupAccumulator::new(key, group_output);
+                let next_acc = GroupAccumulator::new(key.into_vec(), group_output);
                 let base_bytes = next_acc.base_memory_bytes();
                 ensure_operator_item_fits("AggregateExec", base_bytes, &tracker)?;
                 tracker.try_charge(base_bytes)?;
@@ -1216,7 +1218,7 @@ pub fn stream_grouped_aggregate_batches(
                 .iter()
                 .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
                 .collect::<Result<Vec<_>>>()?;
-            let key = HashedKey::new(key, &key_hasher);
+            let key = HashedKey::new(key.into_vec(), &key_hasher);
             if can_dedup_distinct
                 && distinct_seen_budget > 0
                 && let Some(entry) = groups.get_mut(&key)

@@ -20,9 +20,97 @@ fn partial_state_width_mismatch_error() -> HawDBError {
     HawDBError::Execution("AggregateExec partial state width mismatch".to_string())
 }
 
+enum PartialStates {
+    Empty,
+    Single(AggregateState),
+    Many(Vec<AggregateState>),
+}
+
+impl PartialStates {
+    fn from_vec(mut states: Vec<AggregateState>) -> Self {
+        match states.len() {
+            0 => Self::Empty,
+            1 => Self::Single(states.pop().expect("len checked to be 1")),
+            _ => Self::Many(states),
+        }
+    }
+
+    fn as_slice(&self) -> &[AggregateState] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(state) => std::slice::from_ref(state),
+            Self::Many(states) => states.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [AggregateState] {
+        match self {
+            Self::Empty => &mut [],
+            Self::Single(state) => std::slice::from_mut(state),
+            Self::Many(states) => states.as_mut_slice(),
+        }
+    }
+}
+
+enum PartialStatesIntoIter {
+    Empty,
+    Single(Option<AggregateState>),
+    Many(std::vec::IntoIter<AggregateState>),
+}
+
+impl Iterator for PartialStatesIntoIter {
+    type Item = AggregateState;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(state) => state.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match self {
+            Self::Empty => 0,
+            Self::Single(state) => usize::from(state.is_some()),
+            Self::Many(iter) => iter.len(),
+        };
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for PartialStatesIntoIter {}
+
+impl IntoIterator for PartialStates {
+    type Item = AggregateState;
+    type IntoIter = PartialStatesIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => PartialStatesIntoIter::Empty,
+            Self::Single(state) => PartialStatesIntoIter::Single(Some(state)),
+            Self::Many(states) => PartialStatesIntoIter::Many(states.into_iter()),
+        }
+    }
+}
+
+impl std::ops::Deref for PartialStates {
+    type Target = [AggregateState];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for PartialStates {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
 struct PartialGroup {
     ordinal: u64,
-    states: Vec<AggregateState>,
+    states: PartialStates,
 }
 
 impl PartialGroup {
@@ -32,9 +120,9 @@ impl PartialGroup {
 }
 
 struct PartialRunRow {
-    key: Vec<GroupKeyValue>,
+    key: GroupKey,
     ordinal: u64,
-    states: Vec<AggregateState>,
+    states: PartialStates,
 }
 
 impl PartialRunRow {
@@ -76,10 +164,8 @@ fn partial_group_payload_bytes(key: &[GroupKeyValue], states: &[AggregateState])
 
 fn partial_group_base_memory_bytes(key: &[GroupKeyValue]) -> usize {
     std::mem::size_of::<PartialGroup>()
-        .saturating_add(
-            std::mem::size_of::<Vec<GroupKeyValue>>().saturating_add(group_key_memory_bytes(key)),
-        )
-        .saturating_add(std::mem::size_of::<Vec<AggregateState>>())
+        .saturating_add(std::mem::size_of::<GroupKey>().saturating_add(group_key_memory_bytes(key)))
+        .saturating_add(std::mem::size_of::<PartialStates>())
         .saturating_add(std::mem::size_of::<usize>() * 6)
 }
 
@@ -104,20 +190,29 @@ fn partial_states_for_binding(
     catalog: &Catalog,
     binding: &Binding,
     graph: Option<&ExpressionGraph<'_>>,
-) -> Result<Vec<AggregateState>> {
-    items
-        .iter()
-        .map(|item| {
+) -> Result<PartialStates> {
+    match items {
+        [] => Ok(PartialStates::Empty),
+        [item] => {
             let mut state = AggregateState::new(item);
             state.update(item, catalog, binding, graph)?;
-            Ok(state)
-        })
-        .collect()
+            Ok(PartialStates::Single(state))
+        }
+        _ => items
+            .iter()
+            .map(|item| {
+                let mut state = AggregateState::new(item);
+                state.update(item, catalog, binding, graph)?;
+                Ok(state)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PartialStates::Many),
+    }
 }
 
 fn merge_partial_states(
     states: &mut [AggregateState],
-    incoming: Vec<AggregateState>,
+    incoming: impl IntoIterator<Item = AggregateState, IntoIter: ExactSizeIterator>,
 ) -> Result<()> {
     merge_partial_states_drain(states, incoming.into_iter())
 }
@@ -163,7 +258,7 @@ pub(super) fn stream_partial_aggregate_batches(
     );
     let mut spill_budget =
         SpillBudgetTracker::with_ledger("AggregateExec", memory, context.memory_ledger);
-    let mut groups = HashGroups::<Vec<GroupKeyValue>, PartialGroup>::default();
+    let mut groups = HashGroups::<GroupKey, PartialGroup>::default();
     let key_hasher = RandomState::new();
     let mut runs = Vec::<spill::SpillRun>::new();
     let mut ordinal = 0u64;
@@ -179,7 +274,7 @@ pub(super) fn stream_partial_aggregate_batches(
             AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg
         )
     });
-    let mut scratch_states = Vec::<AggregateState>::with_capacity(items.len());
+    let mut scratch_states = Vec::<AggregateState>::new();
 
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         runtime_checkpoint(context.task_context)?;
@@ -247,7 +342,7 @@ pub(super) fn stream_partial_aggregate_batches(
                             context.task_context,
                         )?);
                         tracker.reset();
-                        let incoming = std::mem::take(&mut scratch_states);
+                        let incoming = PartialStates::from_vec(std::mem::take(&mut scratch_states));
                         insert_partial_group(
                             &mut groups,
                             key,
@@ -383,10 +478,10 @@ fn partial_item_limit_error(
 }
 
 fn insert_partial_group(
-    groups: &mut HashGroups<Vec<GroupKeyValue>, PartialGroup>,
-    key: HashedKey<Vec<GroupKeyValue>>,
+    groups: &mut HashGroups<GroupKey, PartialGroup>,
+    key: HashedKey<GroupKey>,
     ordinal: u64,
-    states: Vec<AggregateState>,
+    states: PartialStates,
     tracker: &mut OperatorMemoryTracker,
     key_allocation: &mut crate::QueryMemoryLease,
     partial_item_limit: usize,
@@ -415,8 +510,8 @@ fn insert_partial_group(
 }
 
 fn finish_partial_group(
-    key: Vec<GroupKeyValue>,
-    states: Vec<AggregateState>,
+    key: GroupKey,
+    states: PartialStates,
     context: &AggregateExecutionContext<'_>,
 ) -> Binding {
     finish_group(
@@ -432,7 +527,7 @@ fn finish_partial_group(
 }
 
 fn emit_partial_groups(
-    groups: HashGroups<Vec<GroupKeyValue>, PartialGroup>,
+    groups: HashGroups<GroupKey, PartialGroup>,
     mut group_tracker: OperatorMemoryTracker,
     context: AggregateExecutionContext<'_>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
@@ -468,10 +563,10 @@ fn emit_partial_groups(
     Ok(BatchControl::Continue)
 }
 
-fn encode_partial_binding(key: Vec<GroupKeyValue>, states: Vec<AggregateState>) -> Result<Binding> {
+fn encode_partial_binding(key: GroupKey, states: PartialStates) -> Result<Binding> {
     let mut binding = Binding::values(BTreeMap::new());
     let mut encoded = Vec::with_capacity(states.len().saturating_add(1));
-    encoded.push(compact::encode_group_key(key, &mut binding));
+    encoded.push(compact::encode_group_key(key.into_vec(), &mut binding));
     for state in states {
         let value = match state {
             AggregateState::Count {
@@ -588,14 +683,18 @@ fn decode_partial_binding(
         ));
     }
     Ok(PartialRunRow {
-        key: compact::decode_group_key(key, &binding, invalid_partial_row)?,
+        key: GroupKey::from_vec(compact::decode_group_key(
+            key,
+            &binding,
+            invalid_partial_row,
+        )?),
         ordinal,
-        states,
+        states: PartialStates::from_vec(states),
     })
 }
 
 fn spill_partial_group_run(
-    groups: &mut HashGroups<Vec<GroupKeyValue>, PartialGroup>,
+    groups: &mut HashGroups<GroupKey, PartialGroup>,
     spill_budget: &mut SpillBudgetTracker,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<spill::SpillRun> {
@@ -959,5 +1058,40 @@ mod tests {
         let error = partial_group_memory_bytes_after_merge(&[], &states, &incoming).unwrap_err();
 
         assert!(error.to_string().contains("incompatible partial states"));
+    }
+
+    #[test]
+    fn partial_states_inlines_empty_and_single_and_preserves_merge_accounting() {
+        assert!(matches!(
+            PartialStates::from_vec(Vec::new()),
+            PartialStates::Empty
+        ));
+        let mut single = PartialStates::from_vec(vec![AggregateState::Count {
+            count: 3,
+            distinct: None,
+        }]);
+        assert!(matches!(single, PartialStates::Single(_)));
+        let incoming = PartialStates::from_vec(vec![AggregateState::Count {
+            count: 4,
+            distinct: None,
+        }]);
+        merge_partial_states(&mut single, incoming).unwrap();
+        let collected = single.into_iter().collect::<Vec<_>>();
+        assert!(matches!(
+            collected.as_slice(),
+            [AggregateState::Count {
+                count: 7,
+                distinct: None
+            }]
+        ));
+        let many = PartialStates::from_vec(vec![
+            AggregateState::Count {
+                count: 1,
+                distinct: None,
+            },
+            AggregateState::Min(Some(Value::Int(2))),
+        ]);
+        assert!(matches!(many, PartialStates::Many(_)));
+        assert_eq!(many.len(), 2);
     }
 }

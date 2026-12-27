@@ -31,6 +31,111 @@ pub(crate) enum GroupKeyValue {
     Relationship(Arc<RelRecord>),
 }
 
+/// Inline storage for grouping keys: zero heap allocation for 0- or 1-column
+/// GROUP BY keys (the common case in LDBC graph aggregations) while keeping
+/// slice `Hash`/`Eq`/`Ord` parity with `Vec<GroupKeyValue>`.
+#[derive(Debug, Clone)]
+pub(crate) enum GroupKey {
+    Empty,
+    Single(GroupKeyValue),
+    Many(Vec<GroupKeyValue>),
+}
+
+impl GroupKey {
+    pub(crate) fn from_vec(mut values: Vec<GroupKeyValue>) -> Self {
+        match values.len() {
+            0 => Self::Empty,
+            1 => Self::Single(values.pop().expect("len checked to be 1")),
+            _ => Self::Many(values),
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<GroupKeyValue> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[GroupKeyValue] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Many(values) => values.as_slice(),
+        }
+    }
+
+    pub(crate) fn into_iter_owned(self) -> GroupKeyIntoIter {
+        match self {
+            Self::Empty => GroupKeyIntoIter::Empty,
+            Self::Single(value) => GroupKeyIntoIter::Single(Some(value)),
+            Self::Many(values) => GroupKeyIntoIter::Many(values.into_iter()),
+        }
+    }
+}
+
+pub(crate) enum GroupKeyIntoIter {
+    Empty,
+    Single(Option<GroupKeyValue>),
+    Many(std::vec::IntoIter<GroupKeyValue>),
+}
+
+impl Iterator for GroupKeyIntoIter {
+    type Item = GroupKeyValue;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(value) => value.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl IntoIterator for GroupKey {
+    type Item = GroupKeyValue;
+    type IntoIter = GroupKeyIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_iter_owned()
+    }
+}
+
+impl std::ops::Deref for GroupKey {
+    type Target = [GroupKeyValue];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for GroupKey {}
+
+impl Hash for GroupKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 // Grouping charges and spill sizes count a key element as one `Value` slot.
 const _: () = assert!(std::mem::size_of::<GroupKeyValue>() == std::mem::size_of::<Value>());
 
@@ -129,7 +234,7 @@ pub(crate) fn group_key_memory_bytes(key: &[GroupKeyValue]) -> usize {
 /// the graph slot of its name; otherwise it leaves as its map.
 pub(crate) fn group_output_binding(
     group_keys: &[Projection],
-    key: Vec<GroupKeyValue>,
+    key: impl IntoIterator<Item = GroupKeyValue>,
     graph_keys: GraphGroupKeys,
     catalog: &Catalog,
 ) -> Binding {
@@ -280,39 +385,65 @@ impl KeyMemory {
         binding: &Binding,
         task_context: Option<&RuntimeTaskContext>,
         graph: Option<&ExpressionGraph<'_>>,
-    ) -> Result<PreparedKey<Vec<GroupKeyValue>>> {
+    ) -> Result<PreparedKey<GroupKey>> {
         runtime_checkpoint(task_context)?;
         let mut allocation = self.preparation.reserve(
             items
                 .len()
                 .saturating_mul(std::mem::size_of::<GroupKeyValue>()),
         )?;
-        let mut values = Vec::with_capacity(items.len());
         // Cheap entity keys stay on the fast path. Any expression evaluation
         // can consume the list work budget without observing cancellation, so
         // re-check before entering it and before copying a variable payload.
-        for item in items {
-            if let Some(entity) = entity_group_key(&item.expression, binding) {
-                values.push(entity);
+        let values = match items {
+            [] => GroupKey::Empty,
+            [item] => {
+                let value = if let Some(entity) = entity_group_key(&item.expression, binding) {
+                    entity
+                } else {
+                    runtime_checkpoint(task_context)?;
+                    let value = evaluate_projection_in_graph(
+                        &item.expression,
+                        catalog,
+                        binding,
+                        Some(&self.evaluation),
+                        graph,
+                    )?;
+                    if value.requires_materialization_checkpoint() {
+                        runtime_checkpoint(task_context)?;
+                    }
+                    GroupKeyValue::Value(value.into_owned_accounted(&mut allocation)?)
+                };
                 run_after_key_test_hook();
-                continue;
+                GroupKey::Single(value)
             }
-            runtime_checkpoint(task_context)?;
-            let value = evaluate_projection_in_graph(
-                &item.expression,
-                catalog,
-                binding,
-                Some(&self.evaluation),
-                graph,
-            )?;
-            if value.requires_materialization_checkpoint() {
-                runtime_checkpoint(task_context)?;
+            _ => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(entity) = entity_group_key(&item.expression, binding) {
+                        values.push(entity);
+                        run_after_key_test_hook();
+                        continue;
+                    }
+                    runtime_checkpoint(task_context)?;
+                    let value = evaluate_projection_in_graph(
+                        &item.expression,
+                        catalog,
+                        binding,
+                        Some(&self.evaluation),
+                        graph,
+                    )?;
+                    if value.requires_materialization_checkpoint() {
+                        runtime_checkpoint(task_context)?;
+                    }
+                    values.push(GroupKeyValue::Value(
+                        value.into_owned_accounted(&mut allocation)?,
+                    ));
+                    run_after_key_test_hook();
+                }
+                GroupKey::Many(values)
             }
-            values.push(GroupKeyValue::Value(
-                value.into_owned_accounted(&mut allocation)?,
-            ));
-            run_after_key_test_hook();
-        }
+        };
         runtime_checkpoint(task_context)?;
         Ok(PreparedKey { values, allocation })
     }
@@ -661,5 +792,34 @@ mod tests {
         assert_eq!(ledger.snapshot().used_bytes, key_bytes);
         drop(prepared);
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn group_key_inlines_empty_and_single_with_vec_hash_eq_ord_parity() {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        let hasher = RandomState::new();
+        let cases = [
+            vec![],
+            vec![GroupKeyValue::Value(Value::Int(7))],
+            vec![
+                GroupKeyValue::Value(Value::String("a".into())),
+                GroupKeyValue::Value(Value::Int(2)),
+            ],
+        ];
+        for vec_key in &cases {
+            let key = GroupKey::from_vec(vec_key.clone());
+            assert_eq!(key.as_slice(), vec_key.as_slice());
+            assert_eq!(hasher.hash_one(&key), hasher.hash_one(vec_key));
+            assert_eq!(key.clone().into_vec(), *vec_key);
+        }
+        let k0 = GroupKey::from_vec(cases[0].clone());
+        let k1 = GroupKey::from_vec(cases[1].clone());
+        let k2 = GroupKey::from_vec(cases[2].clone());
+        assert!(matches!(k0, GroupKey::Empty));
+        assert!(matches!(k1, GroupKey::Single(_)));
+        assert!(matches!(k2, GroupKey::Many(_)));
+        assert_eq!(k0.cmp(&k1), cases[0].cmp(&cases[1]));
+        assert_eq!(k1.cmp(&k2), cases[1].cmp(&cases[2]));
     }
 }
