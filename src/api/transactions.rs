@@ -1050,13 +1050,20 @@ fn stage_relational_sql_transaction(
         .relational_index_mode
         .requires_authoritative_indexes()
     {
-        if let Some(staged) = state.stage_sparse_authoritative_relational_statement(
-            transaction.clone(),
-            capture_mutation_rows,
-        )? {
+        if matches!(&state.relational_rows, Ok(Some(_))) {
+            let staged = state
+                .stage_sparse_authoritative_relational_statement(
+                    transaction,
+                    capture_mutation_rows,
+                )?
+                .expect("sparse authoritative rows view was checked above");
             index_capture = Some(staged.index_capture);
             row_capture = Some(staged.row_capture);
             (staged.state, staged.mutation_outcomes)
+        } else if let Err(error) = &state.relational_rows {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "authoritative transaction row view could not be pinned: {error}"
+            )));
         } else {
             let index = match &mut state.relational_index {
                 Ok(Some(index)) => index,

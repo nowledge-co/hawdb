@@ -57,6 +57,7 @@ impl Database {
                 },
             ),
             project_root_path: None,
+            branch_catalog_path: None,
 
             durability: DurabilityPolicy::default(),
 
@@ -297,6 +298,9 @@ impl Database {
             )?
         };
         let project_root_path = hawdb_storage::file_io::canonicalize(&project_root_path)?;
+        let branch_catalog_path = Some(branch_lifecycle::join_branch_catalog_path(
+            &project_root_path,
+        ));
         configure_search_projection_changefeed(&mut store, &config);
         configure_relational_fast_paths(&mut store, &config);
         let mut database = Self {
@@ -324,6 +328,7 @@ impl Database {
                 },
             ),
             project_root_path: Some(project_root_path),
+            branch_catalog_path,
 
             durability,
 
@@ -432,6 +437,9 @@ impl Database {
         };
         let files = metadata.file_descriptors().clone();
         let project_root_path = Some(files.root().to_path_buf());
+        let branch_catalog_path = project_root_path
+            .as_deref()
+            .map(branch_lifecycle::join_branch_catalog_path);
         let project = metadata.into_capture();
         let local_qos_scheduler = LocalQosScheduler::new(config.local_qos_policy);
         Ok(Self {
@@ -448,6 +456,7 @@ impl Database {
                 project,
             ),
             project_root_path,
+            branch_catalog_path,
             durability,
             slow_query_log: Arc::new(SharedState::new(system_sql::SlowQueryLog::new(
                 config.slow_query_log_capacity,
