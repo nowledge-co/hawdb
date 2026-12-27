@@ -33,6 +33,24 @@ pub use artifact::{
 };
 pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig, MappedVectors};
 
+/// Reusable per-query scratch for providers that decode coordinates on read
+/// (such as Float16 artifacts). Starts empty and allocates lazily on first use.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct DiskAnnDistanceScratch {
+    bytes: Vec<u8>,
+    floats: Vec<f32>,
+}
+
+impl DiskAnnDistanceScratch {
+    fn buffers_mut(&mut self, float_len: usize) -> (&mut Vec<u8>, &mut [f32]) {
+        if self.floats.len() < float_len {
+            self.floats.resize(float_len, 0.0);
+        }
+        (&mut self.bytes, &mut self.floats[..float_len])
+    }
+}
+
 /// A single immutable graph. Ordinals and links must belong to this same view.
 /// Implementations validate links, dimensions and vector payloads before serving.
 /// No method may acquire a newer root during a query.
@@ -82,6 +100,28 @@ pub trait DiskAnnRead {
             *distance = self.distance_prepared(query, ordinal, task)?;
         }
         Ok(distances)
+    }
+    /// Like [`Self::distance_prepared`], allowing providers that decode rows
+    /// (such as Float16 artifacts) to reuse per-query scratch buffers.
+    fn distance_prepared_with_scratch(
+        &self,
+        query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+        ordinal: u32,
+        _scratch: &mut DiskAnnDistanceScratch,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<f64> {
+        self.distance_prepared(query, ordinal, task)
+    }
+    /// Like [`Self::distances_prepared`], allowing providers that decode rows
+    /// to reuse per-query scratch buffers across batches.
+    fn distances_prepared_with_scratch(
+        &self,
+        query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+        ordinals: [u32; 4],
+        _scratch: &mut DiskAnnDistanceScratch,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<[f64; 4]> {
+        self.distances_prepared(query, ordinals, task)
     }
 }
 
@@ -248,8 +288,17 @@ fn search_diskann_inner(
     let required = options.working_memory_bound(graph.len(), top_k)?;
     require_memory(required, options.max_working_bytes)?;
     let mut scratch = Scratch::new(graph.len(), beam_width, options.max_visited)?;
+    let mut distance_scratch = DiskAnnDistanceScratch::default();
     let report = if let Some(candidates) = candidates.filter(|_| graph.ids_are_sorted()) {
-        traverse_filtered(graph, &query, top_k, candidates, &mut scratch, options)?
+        traverse_filtered(
+            graph,
+            &query,
+            top_k,
+            candidates,
+            &mut scratch,
+            &mut distance_scratch,
+            options,
+        )?
     } else {
         let filter = candidates.map_or(CandidateFilter::All, |set| {
             CandidateFilter::from_candidates(set, false)
@@ -271,6 +320,7 @@ fn search_diskann_inner(
             QueryScorer {
                 graph,
                 query: &query,
+                scratch: &mut distance_scratch,
                 task: options.task,
             },
         )?;
@@ -281,6 +331,7 @@ fn search_diskann_inner(
                 top_k,
                 None,
                 &mut scratch,
+                &mut distance_scratch,
                 options,
                 &mut report,
             )?;
@@ -1093,6 +1144,7 @@ fn traverse_filtered(
     top_k: usize,
     candidates: CandidateSet<'_>,
     scratch: &mut Scratch,
+    distance_scratch: &mut DiskAnnDistanceScratch,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<DiskAnnSearchReport> {
     scratch.reset(options.task)?;
@@ -1110,6 +1162,7 @@ fn traverse_filtered(
         score: QueryScorer {
             graph,
             query,
+            scratch: distance_scratch,
             task: options.task,
         },
         expand_rejected: true,
@@ -1197,7 +1250,16 @@ fn traverse_filtered(
         // No results have escaped. Reuse the admitted workspace and cumulative
         // work counters; already scored eligible nodes need no second distance.
         let domain = (!complete_domain).then_some((candidates, ordinal_ids));
-        exact::complete(graph, query, top_k, domain, scratch, options, &mut report)?;
+        exact::complete(
+            graph,
+            query,
+            top_k,
+            domain,
+            scratch,
+            distance_scratch,
+            options,
+            &mut report,
+        )?;
     }
     Ok(report)
 }
@@ -1386,16 +1448,18 @@ impl<F: FnMut(u32) -> Result<f64>> Scorer for F {
 struct QueryScorer<'a, 'q, G> {
     graph: &'a G,
     query: &'a hawdb_core::vector::PreparedVectorQuery<'q>,
+    scratch: &'a mut DiskAnnDistanceScratch,
     task: Option<&'a RuntimeTaskContext>,
 }
 
 impl<G: DiskAnnRead> Scorer for QueryScorer<'_, '_, G> {
     fn one(&mut self, ordinal: u32) -> Result<f64> {
-        self.graph.distance_prepared(self.query, ordinal, self.task)
+        self.graph
+            .distance_prepared_with_scratch(self.query, ordinal, self.scratch, self.task)
     }
     fn four(&mut self, ordinals: [u32; 4]) -> Result<[f64; 4]> {
         self.graph
-            .distances_prepared(self.query, ordinals, self.task)
+            .distances_prepared_with_scratch(self.query, ordinals, self.scratch, self.task)
     }
 }
 

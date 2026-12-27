@@ -305,6 +305,40 @@ impl DiskAnnBaseSource {
         }
     }
 
+    fn read_f16_embedding_into(
+        &self,
+        ordinal: u32,
+        byte_scratch: &mut Vec<u8>,
+        out: &mut [f32],
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        checkpoint(task)?;
+        if ordinal as usize >= self.metadata.node_count {
+            return Err(corrupt("DiskANN ordinal is outside its pinned graph"));
+        }
+        let dimension = self.metadata.dimension;
+        debug_assert_eq!(out.len(), dimension);
+        let file = self.file.as_ref().ok_or_else(|| {
+            configuration("float16 DiskANN artifact is missing backing file handle")
+        })?;
+        let vector_offset = self.metadata.vector_section_offset()? as u64;
+        let byte_len = dimension.saturating_mul(2);
+        byte_scratch.resize(byte_len, 0);
+        let row_offset = vector_offset
+            .checked_add((ordinal as u64).saturating_mul(byte_len as u64))
+            .ok_or_else(|| corrupt("DiskANN f16 vector offset overflow"))?;
+        read_exact_at_file(file, byte_scratch, row_offset)?;
+        for (dst, &chunk) in out.iter_mut().zip(byte_scratch.as_chunks::<2>().0) {
+            *dst = crate::f16::f16_bits_to_f32(u16::from_le_bytes(chunk));
+        }
+        if self.rabitq_verified_segments.is_some() && out.iter().any(|value| !value.is_finite()) {
+            return Err(corrupt(
+                "DiskANN f16 vector contains a non-finite coordinate",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn local_radius(&self, ordinal: u32) -> Result<f64> {
         let record = self.record(ordinal)?;
         let radius = read_f64(record, 8)?;
@@ -1704,6 +1738,68 @@ impl<R> DiskAnnRead for FileDiskAnn<R> {
                     })?;
                 }
                 Ok(distances)
+            }
+        }
+    }
+    fn distance_prepared_with_scratch(
+        &self,
+        query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+        ordinal: u32,
+        scratch: &mut DiskAnnDistanceScratch,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<f64> {
+        checkpoint(task)?;
+        match self.source.metadata.scalar_type {
+            DiskAnnScalarType::Float32 => self.distance_prepared(query, ordinal, task),
+            DiskAnnScalarType::Float16 => {
+                let dimension = self.dimension();
+                // Pre-size for 4-way batches on the first Float16 read so a
+                // query allocates its scratch buffer once without reallocating.
+                let float_cap = dimension.checked_mul(4).unwrap_or(dimension);
+                let (bytes, floats) = scratch.buffers_mut(float_cap);
+                let row = &mut floats[..dimension];
+                self.source
+                    .read_f16_embedding_into(ordinal, bytes, row, task)?;
+                with_distance_work(task, |checkpoint| {
+                    query.distance_slices_with_work(self.metric(), row, checkpoint)
+                })
+            }
+        }
+    }
+    fn distances_prepared_with_scratch(
+        &self,
+        query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+        ordinals: [u32; 4],
+        scratch: &mut DiskAnnDistanceScratch,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<[f64; 4]> {
+        checkpoint(task)?;
+        match self.source.metadata.scalar_type {
+            DiskAnnScalarType::Float32 => self.distances_prepared(query, ordinals, task),
+            DiskAnnScalarType::Float16 => {
+                let dimension = self.dimension();
+                let batch_len = dimension
+                    .checked_mul(4)
+                    .ok_or_else(|| corrupt("DiskANN f16 batch scratch size overflow"))?;
+                let (bytes, floats) = scratch.buffers_mut(batch_len);
+                for (slot, ordinal) in ordinals.into_iter().enumerate() {
+                    let start = slot * dimension;
+                    self.source.read_f16_embedding_into(
+                        ordinal,
+                        bytes,
+                        &mut floats[start..start + dimension],
+                        task,
+                    )?;
+                }
+                let rows = [
+                    &floats[..dimension],
+                    &floats[dimension..dimension * 2],
+                    &floats[dimension * 2..dimension * 3],
+                    &floats[dimension * 3..batch_len],
+                ];
+                with_distance_work(task, |checkpoint| {
+                    query.distances_slices_with_work(self.metric(), rows, checkpoint)
+                })
             }
         }
     }

@@ -1160,6 +1160,35 @@ impl DiskAnnRead for DiskAnnIndex {
             })
         })
     }
+    fn distances_prepared(
+        &self,
+        query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+        ordinals: [u32; 4],
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<[f64; 4]> {
+        if matches!(
+            &self.vectors,
+            Vectors::Incremental(inc)
+                if inc.base.metadata().scalar_type == DiskAnnScalarType::Float16
+        ) {
+            let mut distances = [0.0; 4];
+            for (distance, ordinal) in distances.iter_mut().zip(ordinals) {
+                checkpoint(task)?;
+                *distance = self.distance_prepared(query, ordinal, task)?;
+            }
+            return Ok(distances);
+        }
+        checkpoint(task)?;
+        let rows = [
+            self.vector(ordinals[0])?,
+            self.vector(ordinals[1])?,
+            self.vector(ordinals[2])?,
+            self.vector(ordinals[3])?,
+        ];
+        with_distance_work(task, |checkpoint| {
+            query.distances_slices_with_work(self.metric, rows, checkpoint)
+        })
+    }
 }
 
 pub(super) fn validate_config(dimension: usize, config: DiskAnnBuildConfig) -> Result<()> {
