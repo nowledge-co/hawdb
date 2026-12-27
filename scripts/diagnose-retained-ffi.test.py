@@ -71,6 +71,25 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual([command[1] for command in calls], [selector, selector])
             self.assertTrue(json.loads((Path(directory) / "parallel.json").read_text())["positive_terminal_summary"])
 
+    def test_extra_args_are_forwarded_in_both_modes(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            kwargs["stdout"].write(b"running 1 test\ntest result: ok. 1 passed;\n")
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            selector = "consumer::tests::windows_publication_refusal_preserves_receipt_and_native_lease"
+            diagnostic.diagnose(
+                Path("fixture.exe"), Path(directory), run, selector, ["--exact"]
+            )
+            self.assertEqual(calls[0], ["fixture.exe", selector, "--nocapture", "--exact"])
+            self.assertEqual(
+                calls[1],
+                ["fixture.exe", selector, "--nocapture", "--exact", "--test-threads=1"],
+            )
+
     def test_zero_exit_without_summary_is_not_complete(self):
         def run(command, **kwargs):
             kwargs["stdout"].write(b"running 19 tests\n")

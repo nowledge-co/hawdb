@@ -10,14 +10,19 @@ All hosted macOS lanes below run on manual dispatch. For affected changes, run
 the owning checks on a development Mac and record the evidence in the PR as
 described in [CONTRIBUTING.md](../CONTRIBUTING.md#local-macos-verification).
 
-Windows bindings run retained FFI and retained-node with captured, terse
-libtest output. The runner controls check both selectors, default concurrency,
-and rejection of a partial progress line without a summary.
-Missing-summary failures (#1404) retain the original
-failed gate and trigger two bounded direct-process diagnostic replays of the
-already built binary, with default and single-thread test execution. Each
-replay records raw stdout/stderr and a native decimal/hex exit code, timeout
-or launch error under `retained-ffi-diagnostic` or `retained-node-diagnostic`; it never qualifies the shard.
+All Windows native `rust_case` selections except `consumers-recovery-*`
+(which validate structured stdout via `vector_recovery_cases.py --validate-log`)
+run with libtest `--quiet` and captured output (#2060, #2406, #2496, #2545).
+The runner controls check `--quiet` on non-recovery selections (including
+`retained-ffi`, `retained-node`, `retained-arrow`, and
+`consumer-publication-refusal`), `--nocapture` on all seven recovery selections,
+default bindings concurrency, and rejection of partial progress lines without a
+summary. Missing-summary failures (#1404, #2060) on any positive or exact-count
+`rust_case` retain the original failed gate and trigger two bounded
+direct-process diagnostic replays of the already built binary with the same
+selector/filter flags, in default and single-thread test execution. Each replay
+records raw stdout/stderr and a native decimal/hex exit code, timeout or launch
+error under `<selection>-diagnostic`; it never qualifies the shard.
 The existing Windows native Clippy job runs
 `scripts/run-windows-native-bazel.test.sh`, including an incomplete zero-exit
 negative control and `diagnose-retained-ffi.test.py` controls for Windows crash
