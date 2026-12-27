@@ -883,8 +883,8 @@ fn compile_schema_statement(
 ) -> Result<Vec<RelationalWrite>> {
     match statement {
         SqlStatement::CreateTable(create) => {
-            let mut schema = compile_create_table(create)?;
-            bind_foreign_keys(&mut schema, state)?;
+            let (mut schema, fk_names) = compile_create_table(create)?;
+            bind_foreign_keys(&mut schema, &fk_names, state)?;
             Ok(vec![RelationalWrite::CreateTable(schema)])
         }
         SqlStatement::CreateIndex(create) => Ok(vec![compile_create_index(create, state)?]),
@@ -895,15 +895,23 @@ fn compile_schema_statement(
     }
 }
 
-fn bind_foreign_keys(schema: &mut RelationalTableSchema, state: &RelationalState) -> Result<()> {
+fn bind_foreign_keys(
+    schema: &mut RelationalTableSchema,
+    fk_names: &[Option<String>],
+    state: &RelationalState,
+) -> Result<()> {
     let mut foreign_keys = std::mem::take(&mut schema.foreign_keys);
-    for key in &mut foreign_keys {
+    for (index, key) in foreign_keys.iter_mut().enumerate() {
+        let label = fk_names
+            .get(index)
+            .and_then(Option::as_deref)
+            .map_or_else(|| "foreign key".to_string(), |name| format!("foreign key constraint '{name}'"));
         let parent = if key.referenced_table == schema.name {
             &*schema
         } else {
             state.table_schema(&key.referenced_table).ok_or_else(|| {
                 HawDBError::Semantic(format!(
-                    "foreign key references unknown table {}",
+                    "{label} references unknown table {}",
                     key.referenced_table
                 ))
             })?
@@ -912,9 +920,9 @@ fn bind_foreign_keys(schema: &mut RelationalTableSchema, state: &RelationalState
             key.referenced_columns = parent.primary_key.clone();
         }
         if key.columns.len() != key.referenced_columns.len() {
-            return Err(HawDBError::Semantic(
-                "foreign-key column counts must match".into(),
-            ));
+            return Err(HawDBError::Semantic(format!(
+                "{label} column counts must match"
+            )));
         }
         let referenced = key
             .referenced_columns
@@ -936,7 +944,7 @@ fn bind_foreign_keys(schema: &mut RelationalTableSchema, state: &RelationalState
             })
             .ok_or_else(|| {
                 HawDBError::Semantic(format!(
-                    "foreign key must reference a primary or unique key on {}",
+                    "{label} must reference a primary or unique key on {}",
                     key.referenced_table
                 ))
             })?;
@@ -960,7 +968,9 @@ fn bind_foreign_keys(schema: &mut RelationalTableSchema, state: &RelationalState
     Ok(())
 }
 
-fn compile_create_table(create: &CreateTableStatement) -> Result<RelationalTableSchema> {
+fn compile_create_table(
+    create: &CreateTableStatement,
+) -> Result<(RelationalTableSchema, Vec<Option<String>>)> {
     reject_non_public_schema(create.table.schema.as_deref())?;
     if !matches!(create.storage, SqlTableStorage::RowPage) {
         return Err(HawDBError::Semantic(
@@ -972,9 +982,22 @@ fn compile_create_table(create: &CreateTableStatement) -> Result<RelationalTable
             "content-store schema must not hide drift with IF NOT EXISTS".to_string(),
         ));
     }
+    let mut seen_constraint_names = std::collections::BTreeSet::new();
+    let mut register_name = |name: Option<&str>| -> Result<()> {
+        if let Some(name) = name
+            && !seen_constraint_names.insert(name.to_owned())
+        {
+            return Err(HawDBError::Semantic(format!(
+                "duplicate constraint name '{name}'"
+            )));
+        }
+        Ok(())
+    };
     let mut primary_key = Vec::new();
+    let mut primary_key_name: Option<String> = None;
     let mut unique_constraints = Vec::new();
     let mut foreign_keys = Vec::new();
+    let mut fk_names = Vec::new();
     for column in &create.columns {
         if column.primary_key {
             if !primary_key.is_empty() {
@@ -988,6 +1011,7 @@ fn compile_create_table(create: &CreateTableStatement) -> Result<RelationalTable
             unique_constraints.push(vec![column.name.clone()]);
         }
         if let Some(reference) = &column.references {
+            fk_names.push(None);
             foreign_keys.push(RelationalForeignKeySchema {
                 columns: vec![column.name.clone()],
                 referenced_table: reference.table.name.clone(),
@@ -998,17 +1022,36 @@ fn compile_create_table(create: &CreateTableStatement) -> Result<RelationalTable
         }
     }
     for constraint in &create.constraints {
-        match constraint {
+        let (name, inner) = match constraint {
+            SqlTableConstraint::Named { name, constraint } => {
+                register_name(Some(name.as_str()))?;
+                (Some(name.as_str()), constraint.as_ref())
+            }
+            other => (None, other),
+        };
+        match inner {
             SqlTableConstraint::PrimaryKey(columns) => {
                 if !primary_key.is_empty() {
-                    return Err(HawDBError::Semantic(
-                        "table declares more than one primary key".to_string(),
-                    ));
+                    return Err(HawDBError::Semantic(match name {
+                        Some(name) => {
+                            format!("table declares more than one primary key (constraint '{name}')")
+                        }
+                        None => "table declares more than one primary key".to_string(),
+                    }));
                 }
+                primary_key_name = name.map(str::to_owned);
                 primary_key = columns.clone();
             }
-            SqlTableConstraint::Unique(columns) => unique_constraints.push(columns.clone()),
+            SqlTableConstraint::Unique(columns) => {
+                if let Some(name) = name {
+                    return Err(HawDBError::Semantic(format!(
+                        "named UNIQUE constraint '{name}' is not supported"
+                    )));
+                }
+                unique_constraints.push(columns.clone());
+            }
             SqlTableConstraint::ForeignKey { columns, reference } => {
+                fk_names.push(name.map(str::to_owned));
                 foreign_keys.push(RelationalForeignKeySchema {
                     columns: columns.clone(),
                     referenced_table: reference.table.name.clone(),
@@ -1016,6 +1059,11 @@ fn compile_create_table(create: &CreateTableStatement) -> Result<RelationalTable
                     on_delete: compile_delete_referential_action(reference.on_delete)?,
                     on_update: compile_update_referential_action(reference.on_update)?,
                 });
+            }
+            SqlTableConstraint::Named { .. } => {
+                return Err(HawDBError::Semantic(
+                    "nested named constraint is not supported".to_string(),
+                ));
             }
         }
     }
@@ -1027,9 +1075,12 @@ fn compile_create_table(create: &CreateTableStatement) -> Result<RelationalTable
     let mut primary_key_columns = std::collections::BTreeSet::new();
     for column in &primary_key {
         if !column_names.contains(column.as_str()) || !primary_key_columns.insert(column.clone()) {
-            return Err(HawDBError::Semantic(format!(
-                "primary key references unknown or duplicate column {column}"
-            )));
+            return Err(HawDBError::Semantic(match primary_key_name.as_deref() {
+                Some(name) => format!(
+                    "primary key constraint '{name}' references unknown or duplicate column {column}"
+                ),
+                None => format!("primary key references unknown or duplicate column {column}"),
+            }));
         }
     }
     let columns = create
@@ -1044,15 +1095,18 @@ fn compile_create_table(create: &CreateTableStatement) -> Result<RelationalTable
             Ok(column)
         })
         .collect::<Result<_>>()?;
-    Ok(RelationalTableSchema {
-        materialized_view: None,
-        name: create.table.name.clone(),
-        columns,
-        primary_key,
-        unique_constraints,
-        foreign_keys,
-        indexes: Vec::new(),
-    })
+    Ok((
+        RelationalTableSchema {
+            materialized_view: None,
+            name: create.table.name.clone(),
+            columns,
+            primary_key,
+            unique_constraints,
+            foreign_keys,
+            indexes: Vec::new(),
+        },
+        fk_names,
+    ))
 }
 
 fn materialize_column_default(column: &RelationalColumnSchema) -> Result<RelationalValue> {
