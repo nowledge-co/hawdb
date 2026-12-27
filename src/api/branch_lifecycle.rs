@@ -571,6 +571,7 @@ impl Database {
             candidate.set_runtime_governor(governor.clone());
         }
         candidate.set_telemetry_sink(self.telemetry.clone());
+        candidate.set_wal_sync_telemetry_enabled(self.wal_sync_telemetry_enabled);
         candidate
             .set_disk_capacity_observer(self.disk_capacity_observer.clone())
             .map_err(BranchLifecycleError::storage)?;

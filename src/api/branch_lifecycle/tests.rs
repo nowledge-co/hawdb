@@ -2578,3 +2578,41 @@ fn initial_head_retry_reuses_only_an_empty_private_wal() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+#[test]
+fn use_branch_preserves_wal_sync_telemetry_enabled() {
+    let (_path, mut database, main) = initialized_database();
+    let child = database
+        .create_branch(create_request(&database, &main))
+        .unwrap();
+    assert!(!database.wal_sync_metrics().unwrap().enabled);
+
+    database.set_wal_sync_telemetry_enabled(true);
+    assert!(database.wal_sync_metrics().unwrap().enabled);
+
+    database.use_branch(BranchSelector::Id(child.id)).unwrap();
+    assert!(database.wal_sync_metrics().unwrap().enabled);
+    assert!(
+        database
+            .storage_residency_report()
+            .unwrap()
+            .wal_sync
+            .enabled
+    );
+
+    database
+        .query("CREATE (:Memory {id: 'child-wal-sync'})")
+        .unwrap();
+    assert!(
+        database
+            .wal_sync_metrics()
+            .unwrap()
+            .phase(crate::WalSyncKind::Append)
+            .count
+            >= 1
+    );
+
+    database.set_wal_sync_telemetry_enabled(false);
+    database.use_branch(BranchSelector::Id(main.id)).unwrap();
+    assert!(!database.wal_sync_metrics().unwrap().enabled);
+}

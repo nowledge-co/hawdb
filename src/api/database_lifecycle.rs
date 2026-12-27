@@ -73,6 +73,7 @@ impl Database {
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
             disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
@@ -339,6 +340,7 @@ impl Database {
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
             disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
@@ -459,6 +461,7 @@ impl Database {
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
             disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
@@ -559,6 +562,7 @@ impl Database {
         if let Some(pending) = self.runtime.pending_mut() {
             pending.wal_sync_telemetry_enabled = enabled;
         }
+        self.wal_sync_telemetry_enabled = enabled;
     }
 
     /// Returns the aggregated WAL sync timing snapshot for the active branch
