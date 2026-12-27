@@ -173,14 +173,8 @@ fn graph_binding_bytes(
     property_bytes: fn(&BTreeMap<String, Value>) -> usize,
 ) -> usize {
     graph_binding_parts_bytes(
-        binding
-            .nodes
-            .iter()
-            .map(|(name, node)| (name.as_str(), node)),
-        binding
-            .relationships
-            .iter()
-            .map(|(name, row)| (name.as_str(), row)),
+        binding.nodes.iter(),
+        binding.relationships.iter(),
         property_bytes,
     )
 }
@@ -265,17 +259,7 @@ pub(crate) fn binding_memory_bytes_with_values<'a>(
     binding: &'a Binding,
     values: impl Iterator<Item = (&'a str, &'a Value)>,
 ) -> usize {
-    binding_memory_bytes_with_parts(
-        values,
-        binding
-            .nodes
-            .iter()
-            .map(|(name, node)| (name.as_str(), node)),
-        binding
-            .relationships
-            .iter()
-            .map(|(name, row)| (name.as_str(), row)),
-    )
+    binding_memory_bytes_with_parts(values, binding.nodes.iter(), binding.relationships.iter())
 }
 
 pub(crate) fn binding_memory_bytes_with_parts<'a>(
@@ -316,15 +300,17 @@ pub(crate) fn graph_slot_memory_bytes(entries: usize) -> usize {
         return 0;
     }
     // A Vec grown one slot at a time has capacity at most max(4, 2*len).
+    // Each `(Arc<str>, Arc<T>)` slot is 3 words; each entry holds two 2-word
+    // Arc headers plus up to 1 word of alignment rounding for `Arc<str>`.
     std::mem::size_of::<Vec<usize>>()
         .saturating_add(2 * std::mem::size_of::<usize>())
         .saturating_add(
             entries
                 .saturating_mul(2)
                 .max(4)
-                .saturating_mul(2 * std::mem::size_of::<usize>()),
+                .saturating_mul(3 * std::mem::size_of::<usize>()),
         )
-        .saturating_add(entries.saturating_mul(10 * std::mem::size_of::<usize>()))
+        .saturating_add(entries.saturating_mul(5 * std::mem::size_of::<usize>()))
 }
 
 pub fn node_memory_bytes(node: &NodeRecord) -> usize {

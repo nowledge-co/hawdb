@@ -132,14 +132,8 @@ fn compact_distinct_entry_bytes(binding: &Binding) -> usize {
     );
     let graph_bytes = crate::binding::binding_memory_bytes_with_parts(
         std::iter::empty(),
-        binding
-            .nodes
-            .iter()
-            .map(|(name, node)| (name.as_str(), node)),
-        binding
-            .relationships
-            .iter()
-            .map(|(name, rel)| (name.as_str(), rel)),
+        binding.nodes.iter(),
+        binding.relationships.iter(),
     )
     .saturating_sub(std::mem::size_of::<Binding>());
     values_bytes.saturating_add(graph_bytes)

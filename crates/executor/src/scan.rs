@@ -449,18 +449,14 @@ fn expanded_binding_preview<'a>(
         binding
             .nodes
             .iter()
-            .filter(|(name, _)| target.is_none_or(|(replacement, _)| name.as_str() != replacement))
-            .map(|(name, node)| (name.as_str(), node))
+            .filter(|(name, _)| target.is_none_or(|(replacement, _)| *name != replacement))
             .chain(target)
     };
     let relationships = || {
         binding
             .relationships
             .iter()
-            .filter(|(name, _)| {
-                relationship.is_none_or(|(replacement, _)| name.as_str() != replacement)
-            })
-            .map(|(name, row)| (name.as_str(), row))
+            .filter(|(name, _)| relationship.is_none_or(|(replacement, _)| *name != replacement))
             .chain(relationship)
     };
     ExpandedBindingPreview {
