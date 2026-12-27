@@ -4391,6 +4391,14 @@ fn out_of_core_relationship_property_projection_prunes_and_merges_wal_delta() {
             "rank",
             PersistentPropertyProjectionKind::RelationshipRange,
         ));
+        assert!(
+            !manifest.definitions.iter().any(|definition| {
+                definition.label_id == LabelId(rel_type.0)
+                    && definition.property == "rank"
+                    && definition.kind == PersistentPropertyProjectionKind::RelationshipRange
+            }),
+            "new checkpoints must emit only RelationshipEquality (kind 5), not duplicate RelationshipRange (kind 6)"
+        );
         let graph_index_reads_before = store.storage_residency_report().graph_index_reads;
         corrupt_offset = property_projection_block_corrupt_offset(
             &path.join(property_projection_artifact_generation_file(1)),

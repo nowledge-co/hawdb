@@ -200,9 +200,12 @@ fn definition_strings_vector_and_shared_composite_grammar_keep_their_leases() {
         &memory,
     )
     .unwrap();
-    assert_eq!(definitions.len(), 3);
+    assert_eq!(definitions.len(), 2);
     assert_eq!(definitions[1].property, properties[0]);
-    assert_eq!(definitions[2].property, properties[0]);
+    assert_eq!(
+        definitions[1].kind,
+        PersistentPropertyProjectionKind::RelationshipEquality
+    );
     let capacity = definitions.capacity()
         * std::mem::size_of::<PersistentPropertyProjectionDefinition>()
         + definitions
