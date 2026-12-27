@@ -78,7 +78,7 @@ fn admitted_ranking_preserves_ties_windows_offsets_and_payload_lifetime() {
                 text_ranks.values,
                 crate::ranked_scores(&text)
                     .iter()
-                    .map(|(id, rank)| (id.as_str(), *rank))
+                    .map(|(&id, &rank)| (id, rank))
                     .collect()
             );
             let text_window = text_ranks.window(window, context).unwrap();
