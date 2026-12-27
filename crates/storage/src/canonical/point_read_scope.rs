@@ -157,6 +157,13 @@ pub(super) fn record_descriptor_seek() {
 #[inline(always)]
 pub(super) fn record_descriptor_seek() {}
 
+/// Whether a [`CanonicalPointReadScope`] is currently open on this thread.
+pub(super) fn is_open() -> bool {
+    SCOPE
+        .try_with(|scope| scope.borrow().depth > 0)
+        .unwrap_or(false)
+}
+
 /// The retained segment of `reader` that covers `id`, if a scope is open.
 pub(super) fn retained_segment(
     reader: u64,

@@ -817,3 +817,86 @@ fn validated_projection_early_exit_matches_full_walk_and_allocates_zero_bytes() 
     )
     .is_err());
 }
+
+#[test]
+fn unscoped_point_reads_skip_scope_rc_and_descriptor_key_copies() {
+    assert!(!point_read_scope::is_open());
+    let (path, manifest) = write("unscoped_no_rc", 3, LARGE_SEGMENT);
+    let cache = cache();
+    let reader = open(path.as_ref(), &manifest, &cache);
+    let empty = BTreeSet::new();
+    let ids: Vec<u64> = nodes(3).into_iter().take(64).map(|n| n.id.0).collect();
+    // Warm segment bytes and point directories.
+    for &id in &ids {
+        let _ = reader.get_projected_node(NodeId(id), &empty).unwrap();
+    }
+
+    // Verify next_descriptor_from still retains the 17-byte tree key while
+    // find_descriptor_for_id returns the same descriptor and rejects misses.
+    let mut lb = [0u8; 9];
+    lb[0] = CanonicalSegmentKind::Nodes.tag();
+    lb[1..].copy_from_slice(&ids[0].to_be_bytes());
+    let (with_key, _) = reader
+        .next_descriptor_from(CanonicalSegmentKind::Nodes, &lb)
+        .unwrap();
+    let (retained_key, full_desc) = with_key.expect("descriptor for first id");
+    assert_eq!(retained_key.len(), 17);
+    let (point_desc, _) = reader
+        .find_descriptor_for_id(CanonicalSegmentKind::Nodes, ids[0])
+        .unwrap();
+    let point_desc = point_desc.expect("point descriptor for first id");
+    assert_eq!(point_desc.segment_id, full_desc.segment_id);
+    assert_eq!(point_desc.min_record_id, full_desc.min_record_id);
+    assert_eq!(point_desc.max_record_id, full_desc.max_record_id);
+    assert!(reader
+        .find_descriptor_for_id(CanonicalSegmentKind::Nodes, u64::MAX)
+        .unwrap()
+        .0
+        .is_none());
+
+    // Measure unscoped point read vs descriptor seek overhead (independent of #2816).
+    let obs = crate::test_allocator::AllocationObservation::start_all();
+    for &id in &ids {
+        assert!(reader
+            .find_descriptor_for_id(CanonicalSegmentKind::Nodes, id)
+            .unwrap()
+            .0
+            .is_some());
+    }
+    let desc_stats = obs.finish_stats();
+
+    let obs = crate::test_allocator::AllocationObservation::start_all();
+    for &id in &ids {
+        assert!(reader
+            .get_projected_node(NodeId(id), &empty)
+            .unwrap()
+            .is_some());
+    }
+    let read_stats = obs.finish_stats();
+
+    // Without Rc<PointSegment>, the delta above find_descriptor_for_id stays well
+    // below an Rc<PointSegment> allocation (~200 B/op) both before and after #2816.
+    let extra_bytes_per_op = read_stats
+        .allocated_bytes
+        .saturating_sub(desc_stats.allocated_bytes)
+        / ids.len();
+    assert!(
+        extra_bytes_per_op < 100,
+        "unexpected per-op overhead above find_descriptor_for_id: {extra_bytes_per_op} B/op (read={read_stats:?}, desc={desc_stats:?})"
+    );
+
+    // Nested scopes update is_open() accurately and match unscoped reads.
+    let outer = CanonicalPointReadScope::enter();
+    assert!(point_read_scope::is_open());
+    {
+        let inner = CanonicalPointReadScope::enter();
+        assert!(point_read_scope::is_open());
+        let scoped = reader.get_projected_node(NodeId(ids[0]), &empty).unwrap();
+        drop(inner);
+        assert!(point_read_scope::is_open());
+        drop(outer);
+        assert!(!point_read_scope::is_open());
+        let unscoped = reader.get_projected_node(NodeId(ids[0]), &empty).unwrap();
+        assert_eq!(scoped, unscoped);
+    }
+}
