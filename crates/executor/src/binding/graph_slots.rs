@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::ops::Index;
 use std::sync::Arc;
 
-type Slot<T> = (Arc<String>, Arc<T>);
+type Slot<T> = (Arc<str>, Arc<T>);
 
 #[derive(Debug, Clone)]
 pub struct GraphSlots<T> {
@@ -40,7 +40,7 @@ impl<T> GraphSlots<T> {
     /// conversion path allocated a map node solely to discard it immediately.
     pub fn singleton(name: &str, value: T) -> Self {
         Self {
-            slots: Some(Arc::new(vec![(Arc::new(name.to_owned()), Arc::new(value))])),
+            slots: Some(Arc::new(vec![(Arc::from(name), Arc::new(value))])),
         }
     }
 
@@ -50,7 +50,7 @@ impl<T> GraphSlots<T> {
 
     fn position(&self, name: &str) -> Result<usize, usize> {
         self.entries()
-            .binary_search_by(|(key, _)| key.as_str().cmp(name))
+            .binary_search_by(|(key, _)| key.as_ref().cmp(name))
     }
 
     pub fn len(&self) -> usize {
@@ -70,7 +70,7 @@ impl<T> GraphSlots<T> {
     pub fn iter(&self) -> GraphSlotIter<'_, T> {
         GraphSlotIter(self.entries().iter())
     }
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.iter().map(|(name, _)| name)
     }
     pub fn values(&self) -> impl Iterator<Item = &T> {
@@ -98,7 +98,7 @@ impl<T: Clone> GraphSlots<T> {
                 Arc::new(value),
             ))),
             Err(i) => {
-                slots.insert(i, (Arc::new(name), Arc::new(value)));
+                slots.insert(i, (Arc::from(name), Arc::new(value)));
                 None
             }
         }
@@ -132,13 +132,13 @@ impl<T: Clone> GraphSlots<T> {
         let slots = self.entries_mut();
         match position {
             Ok(i) => slots[i].1 = value,
-            Err(i) => slots.insert(i, (Arc::new(name), value)),
+            Err(i) => slots.insert(i, (Arc::from(name), value)),
         }
     }
     /// Join graph slots without converting shared records back to owned values.
     pub(crate) fn extend_shared(&mut self, other: &Self) {
         for (name, value) in other.entries() {
-            let position = self.position(name.as_str());
+            let position = self.position(name.as_ref());
             let slots = self.entries_mut();
             match position {
                 Ok(i) => slots[i] = (Arc::clone(name), Arc::clone(value)),
@@ -179,12 +179,12 @@ impl<T: Clone> GraphSlots<T> {
         let Some(current) = self.slots.as_ref() else {
             return;
         };
-        if current.iter().all(|(name, _)| keep.contains(name.as_str())) {
+        if current.iter().all(|(name, _)| keep.contains(name.as_ref())) {
             return;
         }
         let retained: Vec<Slot<T>> = current
             .iter()
-            .filter(|(name, _)| keep.contains(name.as_str()))
+            .filter(|(name, _)| keep.contains(name.as_ref()))
             .map(|(name, value)| (Arc::clone(name), Arc::clone(value)))
             .collect();
         self.slots = if retained.is_empty() {
@@ -197,7 +197,7 @@ impl<T: Clone> GraphSlots<T> {
 
 pub struct GraphSlotIter<'a, T>(std::slice::Iter<'a, Slot<T>>);
 impl<'a, T> Iterator for GraphSlotIter<'a, T> {
-    type Item = (&'a String, &'a T);
+    type Item = (&'a str, &'a T);
     fn next(&mut self) -> Option<Self::Item> {
         self.0
             .next()
@@ -209,7 +209,7 @@ impl<'a, T> Iterator for GraphSlotIter<'a, T> {
 }
 impl<T> ExactSizeIterator for GraphSlotIter<'_, T> {}
 impl<'a, T> IntoIterator for &'a GraphSlots<T> {
-    type Item = (&'a String, &'a T);
+    type Item = (&'a str, &'a T);
     type IntoIter = GraphSlotIter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -223,7 +223,7 @@ impl<T: Clone> IntoIterator for GraphSlots<T> {
             .map(Arc::unwrap_or_clone)
             .unwrap_or_default()
             .into_iter()
-            .map(|(name, value)| (Arc::unwrap_or_clone(name), Arc::unwrap_or_clone(value)))
+            .map(|(name, value)| (name.as_ref().to_owned(), Arc::unwrap_or_clone(value)))
             .collect::<Vec<_>>()
             .into_iter()
     }
@@ -243,7 +243,7 @@ impl<T> From<BTreeMap<String, T>> for GraphSlots<T> {
             slots: Some(Arc::new(
                 values
                     .into_iter()
-                    .map(|(name, value)| (Arc::new(name), Arc::new(value)))
+                    .map(|(name, value)| (Arc::from(name), Arc::new(value)))
                     .collect(),
             )),
         }
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(
             values
                 .iter()
-                .map(|(key, value)| (key.as_str(), *value))
+                .map(|(key, value)| (key, *value))
                 .collect::<Vec<_>>(),
             [("a", 2), ("z", 3)]
         );
@@ -412,6 +412,28 @@ mod tests {
         assert_eq!(
             values.into_iter().collect::<BTreeMap<_, _>>(),
             BTreeMap::from([("a".into(), 2), ("z".into(), 3)])
+        );
+    }
+
+    #[test]
+    fn slot_names_use_shared_arc_str_without_extra_string_indirection() {
+        assert_eq!(
+            std::mem::size_of::<Slot<()>>(),
+            3 * std::mem::size_of::<usize>()
+        );
+        let original = GraphSlots::singleton("person", 42);
+        let mut extended = original.clone();
+        extended.insert("friend".into(), 99);
+        let mut joined = GraphSlots::new();
+        assert!(joined.insert_shared(&extended, "person"));
+        let orig_key = &original.entries()[0].0;
+        let ext_key = &extended.entries()[1].0;
+        let joined_key = &joined.entries()[0].0;
+        assert!(Arc::ptr_eq(orig_key, ext_key));
+        assert!(Arc::ptr_eq(orig_key, joined_key));
+        assert_eq!(
+            extended.keys().collect::<Vec<_>>(),
+            vec!["friend", "person"]
         );
     }
 }
