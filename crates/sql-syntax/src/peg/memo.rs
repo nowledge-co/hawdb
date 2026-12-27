@@ -154,7 +154,7 @@ impl<'a> Older<'a> {
                     entries[*len] = Some((position, memo));
                     *len += 1;
                 } else {
-                    let mut values = Vec::with_capacity(4);
+                    let mut values = Vec::with_capacity(9);
                     values.extend(entries.iter_mut().map(|entry| entry.take().unwrap()));
                     values.push((position, memo));
                     *self = Self::Small(values);

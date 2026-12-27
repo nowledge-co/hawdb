@@ -46,6 +46,14 @@ pub fn tokenize_with_config(input: &str, config: LexerConfig) -> Result<Vec<Toke
     tokenize_inner(input, config, false)
 }
 
+fn initial_token_capacity(input_bytes: usize, first_only: bool) -> usize {
+    if first_only {
+        1
+    } else {
+        (input_bytes / 3).clamp(8, 256)
+    }
+}
+
 fn tokenize_inner(
     input: &str,
     config: LexerConfig,
@@ -61,7 +69,7 @@ fn tokenize_inner(
     }
 
     let bytes = input.as_bytes();
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(initial_token_capacity(bytes.len(), first_only));
     let mut position = 0;
 
     while position < bytes.len() {
@@ -580,5 +588,14 @@ mod tests {
         )
         .expect_err("zero comment budget must fail");
         assert_eq!(error.code, SyntaxErrorCode::CommentNestingLimitExceeded);
+    }
+
+    #[test]
+    fn initial_token_capacity_stays_bounded() {
+        assert_eq!(initial_token_capacity(100, true), 1);
+        assert_eq!(initial_token_capacity(0, false), 8);
+        assert_eq!(initial_token_capacity(12, false), 8);
+        assert_eq!(initial_token_capacity(72, false), 24);
+        assert_eq!(initial_token_capacity(100_000, false), 256);
     }
 }
