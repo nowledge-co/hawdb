@@ -58,6 +58,7 @@ impl Database {
 }
 
 impl DatabaseReadTransaction {
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn storage_resource_profile_for_production_with_context(
         &mut self,
         prepared: super::query_runtime::PreparedRuntimeQuery,

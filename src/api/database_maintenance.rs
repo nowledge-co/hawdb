@@ -666,6 +666,7 @@ impl Database {
 
     /// Refuses explicit maintenance on a read-only handle before any
     /// admission is made (#2070).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn ensure_explicit_maintenance_writable(&self) -> Result<()> {
         self.ensure_writable()
     }
@@ -892,6 +893,7 @@ impl Database {
     /// epoch, and immutable COW checkpoint source under a brief exclusive
     /// database borrow so callers can run `source.prepare_with(...)` off-lock
     /// (#2203).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn begin_off_lock_checkpoint(
         &mut self,
     ) -> Result<(
@@ -913,10 +915,12 @@ impl Database {
         Ok((source, durable, commit_epoch, descriptor_operation))
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn current_commit_epoch(&self) -> Result<u64> {
         Ok(self.runtime.get()?.store.commit_epoch())
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn finish_noop_checkpoint(
         &mut self,
         reclamation_work: &hawdb_storage::background::CheckpointWorkContext,
@@ -931,6 +935,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn record_checkpoint_telemetry(
         &self,
         started: hawdb_core::time::Instant,

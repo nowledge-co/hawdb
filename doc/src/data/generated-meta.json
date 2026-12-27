@@ -12,6 +12,7 @@
     "background-maintenance",
     "full-text-search",
     "graph-analytics",
+    "nowledge-integration",
     "tokio-runtime",
     "vector-search"
   ],

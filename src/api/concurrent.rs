@@ -440,6 +440,7 @@ impl ConcurrentDatabase {
     /// guard or store lock, and the automatic checkpoint is not suspended.
     /// Anyone changing the admission order must keep that (#2070; pinned by
     /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn lock_checkpoint_serial(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.inner
             .checkpoint_serial
@@ -931,6 +932,7 @@ impl ConcurrentDatabase {
     /// Like [`Self::exclusive_database_lease`], but the wait also stops when
     /// `task` is cancelled or passes its deadline, with
     /// `HawDBError::RuntimeTaskStopped`.
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn exclusive_database_lease_with_task(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -952,6 +954,7 @@ impl ConcurrentDatabase {
     /// Acquires the exclusive database lease like
     /// [`Self::exclusive_database_lease_with_task`], returning `Ok(None)` if
     /// `deadline` passes before the lease is granted (#2145).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn exclusive_database_lease_with_deadline(
         &self,
         task: &hawdb_core::RuntimeTaskContext,

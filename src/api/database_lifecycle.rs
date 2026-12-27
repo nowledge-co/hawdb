@@ -89,6 +89,7 @@ impl Database {
 
     /// Returns the writable exclusive directory lease held by this database's
     /// active branch runtime, or an error for read-only or in-memory handles.
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(crate) fn exclusive_directory_lease(
         &self,
     ) -> Result<Arc<hawdb_storage::ownership::DatabaseDirectoryLease>> {
@@ -469,6 +470,7 @@ impl Database {
         &self.config
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn project_root_path(&self) -> Option<&Path> {
         self.project_root_path.as_deref()
     }
@@ -476,6 +478,7 @@ impl Database {
     /// Suspends automatic checkpoint background work across a pre-ready startup
     /// maintenance boundary (such as an authorized search storage format
     /// migration) before branch admission can arm the background worker.
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn suspend_automatic_checkpoint_for_startup(
         &self,
     ) -> Result<super::automatic_checkpoint::Suspension> {
@@ -608,6 +611,7 @@ impl Database {
             .ensure_disk_capacity_admits_destination(operation, destination)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn ensure_disk_capacity_admits_destination_write(
         &self,
         operation: &str,
@@ -638,6 +642,7 @@ impl Database {
             .ensure_disk_capacity_admits_directory(operation, directory, estimated_bytes)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn disk_capacity_snapshot_for_destination(
         &self,
         destination: &Path,
@@ -653,6 +658,7 @@ impl Database {
             .disk_capacity_snapshot_for_destination(destination, pending_bytes))
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn reclaim_obsolete_generations(&mut self) -> Result<u64> {
         let _checkpoint_suspension = self.runtime.suspend_automatic_checkpoint()?;
         self.runtime.release_suspended_checkpoint_source()?;
@@ -797,6 +803,7 @@ impl Database {
         self.set_runtime_governor(binding.governor().clone());
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn adopt_runtime_governor(&mut self, governor: hawdb_qos::RuntimeGovernor) {
         // Ownership transfer changes the budget for future reads only. Existing
         // snapshots and cursors retain their captured binding and refund owner.

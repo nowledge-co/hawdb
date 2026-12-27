@@ -21,6 +21,7 @@ HawDB uses compile-time Cargo features as a strict upper bound on available capa
 | `full-text-search` | Yes | Production | `hawdb-search/full-text-search` | Lexical indexing and BM25 search, gated again by the runtime capability matrix. |
 | `graph-analytics` | Yes | Production | `hawdb-search/graph-analytics` | Bounded CSR/CSC graph projection and analytics operators (`project_graph`, `page_rank`, `louvain`). |
 | `loom-tests` | No | Test / Internal | `hawdb-system-sql/loom-tests` | Loom concurrency-model verification tests. Not an application capability. |
+| `nowledge-integration` | Yes | Production | `dep:hawdb-bootstrap`, `dep:hawdb-compat`, `dep:hawdb-fuzz-contracts`, `dep:hawdb-readiness`, `dep:hawdb-route-ownership` | Nowledge Mem integration layer (`hawdb-bootstrap`, `hawdb-compat`, `hawdb-fuzz-contracts`, `hawdb-readiness`, `hawdb-route-ownership`), `EmbeddedStore`, canonical snapshots, and CLI binaries. `hawdb-evidence` remains unconditional. |
 | `opentelemetry` | No | Nightly / Monitoring | `hawdb-telemetry/opentelemetry` | Host-injected low-cardinality metrics adapter. HawDB does not install a global provider or open an OTLP endpoint. |
 | `qualification` | No | Internal / Offline | `hawdb-search/qualification` | Offline qualification ingress. Not a serving capability. |
 | `test-support` | No | Test / Internal | `hawdb-search/test-support`, `hawdb-storage/test-support` | Internal test and fault-injection hooks for storage and search verification. Not a production capability. |

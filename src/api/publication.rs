@@ -17,9 +17,9 @@ use crate::{HawDBError, Result};
 use hawdb_core::time::Instant;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::{
-    Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-};
+use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+#[cfg(any(test, feature = "nowledge-integration"))]
+use std::sync::{PoisonError, TryLockError};
 use std::time::Duration;
 
 const TASK_WAIT_SLICE: Duration = Duration::from_millis(10);
@@ -164,6 +164,7 @@ impl<S> DatabasePublicationOwner<S> {
     /// [`Self::read`] without waiting: `Ok(None)` while a writer holds or is
     /// queued for the state, so callers that must not stall behind a long
     /// write can report busy instead.
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn try_read(&self) -> Result<Option<DatabasePublicationReadGuard<'_, S>>> {
         #[cfg(any(test, feature = "qualification"))]
         let started = Instant::now();
@@ -211,6 +212,7 @@ impl<S> DatabasePublicationOwner<S> {
 
     /// Like [`Self::write`], but participates in the FIFO admission queue
     /// while honoring `task` cancellation and deadlines without busy-polling.
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(crate) fn write_with_task(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -220,6 +222,7 @@ impl<S> DatabasePublicationOwner<S> {
 
     /// Acquires the write lock like [`Self::write_with_task`], returning
     /// `Ok(None)` if `deadline` passes before the lock is granted (#2145).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn write_with_task_and_deadline(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -331,6 +334,7 @@ impl<S> DatabasePublicationOwner<S> {
         }))
     }
 
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(crate) fn try_write(
         &self,
     ) -> std::sync::TryLockResult<DatabasePublicationWriteGuard<'_, S>> {
@@ -413,6 +417,7 @@ impl<S> DatabasePublicationOwner<S> {
         }
     }
 
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.state.is_poisoned()
             || match self.gate.lock() {

@@ -17,15 +17,16 @@ use crate::error::{HawDBError, Result};
 use crate::value::Value;
 use hawdb_relational::system_schema::{
     decode_applied_system_schema_migration_query_row, engine_system_schema_registry,
-    is_engine_system_schema_bootstrap, read_applied_system_schema_migrations,
-    system_schema_migration_id, validate_applied_system_schema_migrations,
-    validate_engine_system_schema_registry_table, validate_system_schema_registry,
-    AppliedSystemSchemaMigration, SystemSchemaLedger, ENGINE_SYSTEM_SCHEMA_OWNER,
-    ENGINE_SYSTEM_SCHEMA_REGISTRY_INSERT_SQL, ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE,
+    read_applied_system_schema_migrations, system_schema_migration_id,
+    validate_applied_system_schema_migrations, validate_engine_system_schema_registry_table,
+    validate_system_schema_registry, AppliedSystemSchemaMigration, SystemSchemaLedger,
+    ENGINE_SYSTEM_SCHEMA_OWNER, ENGINE_SYSTEM_SCHEMA_REGISTRY_INSERT_SQL,
+    ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE,
 };
 #[cfg(feature = "nowledge-integration")]
 use hawdb_relational::system_schema::{
-    state_with_engine_system_schema, validate_engine_system_schema_state,
+    is_engine_system_schema_bootstrap, state_with_engine_system_schema,
+    validate_engine_system_schema_state,
 };
 pub use hawdb_relational::{
     SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
@@ -117,6 +118,7 @@ pub(crate) enum PostSchemaCheckpoint<'a> {
     /// run bound to its incremental memory controller (#2101), and the
     /// post-schema checkpoint runs under it with
     /// `CheckpointAdmission::Admitted` without admitting again.
+    #[cfg_attr(not(feature = "nowledge-integration"), allow(dead_code))]
     Admitted(&'a mut hawdb_storage::background::ExplicitCheckpointAdmission),
 }
 
@@ -934,6 +936,7 @@ impl Database {
             .collect()
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn has_only_engine_system_schema_bootstrap(&self) -> Result<bool> {
         is_engine_system_schema_bootstrap(self.runtime.get()?.store.relational_state())
     }

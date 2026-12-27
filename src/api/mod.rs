@@ -1283,6 +1283,7 @@ fn single_import_label(node: &CanonicalSnapshotNode) -> Result<String> {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 fn relational_state_counts(state: &hawdb_storage::relational::RelationalState) -> (usize, usize) {
     let table_count = state.table_schemas().count();
     let row_count = state

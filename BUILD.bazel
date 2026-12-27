@@ -474,7 +474,7 @@ _HAWDB_STORAGE_CRASH_MATRIX_TEST = "api::tests::storage_recovery::subprocess_cra
 
 genquery(
     name = "hawdb_graph_text_incompatible_variants",
-    expression = 'filter("//crates/(search|bootstrap|compat|fuzz-contracts|readiness|route-ownership):hawdb_(search|bootstrap|compat|fuzz_contracts|readiness|route_ownership)(_minimal|_graph_text|_acl)?$", deps(//:hawdb_graph_text))',
+    expression = 'filter("//crates/search:hawdb_search(_minimal|_acl)?$|//crates/(bootstrap|compat|fuzz-contracts|readiness|route-ownership):hawdb_(bootstrap|compat|fuzz_contracts|readiness|route_ownership)(_minimal|_graph_text|_acl)?$", deps(//:hawdb_graph_text))',
     scope = [":hawdb_graph_text"],
 )
 

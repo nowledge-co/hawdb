@@ -226,15 +226,18 @@ fn unsupported_active_wal_preserves_open_readiness_and_doctor_evidence() {
             drop(database);
             assert_eq!(files(&project.0), before);
         }
-        let options = hawdb::EmbeddedStoreOpenOptions::graph_only(
-            &project.0,
-            hawdb::GraphMode::WritableCutover,
-        );
-        let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
-            panic!("readiness accepted incompatible storage");
-        };
-        assert_refusal(error, &expected);
-        assert_eq!(files(&project.0), before);
+        #[cfg(feature = "nowledge-integration")]
+        {
+            let options = hawdb::EmbeddedStoreOpenOptions::graph_only(
+                &project.0,
+                hawdb::GraphMode::WritableCutover,
+            );
+            let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
+                panic!("readiness accepted incompatible storage");
+            };
+            assert_refusal(error, &expected);
+            assert_eq!(files(&project.0), before);
+        }
         assert_refusal(
             DatabaseDoctor::plan_wal_tail_repair(&project.0, WalDoctorOptions::default())
                 .unwrap_err(),
@@ -543,12 +546,17 @@ fn newer_wal_file_header_is_unsupported_format_without_repair() {
         assert_refusal(error, &expected);
         assert_eq!(files(&project.0), before);
     }
-    let options =
-        hawdb::EmbeddedStoreOpenOptions::graph_only(&project.0, hawdb::GraphMode::WritableCutover);
-    let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
-        panic!("readiness accepted incompatible storage");
-    };
-    assert_refusal(error, &expected);
+    #[cfg(feature = "nowledge-integration")]
+    {
+        let options = hawdb::EmbeddedStoreOpenOptions::graph_only(
+            &project.0,
+            hawdb::GraphMode::WritableCutover,
+        );
+        let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
+            panic!("readiness accepted incompatible storage");
+        };
+        assert_refusal(error, &expected);
+    }
     assert_refusal(
         DatabaseDoctor::plan_wal_tail_repair(&project.0, WalDoctorOptions::default()).unwrap_err(),
         &expected,

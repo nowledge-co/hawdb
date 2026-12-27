@@ -43,6 +43,10 @@ FEATURE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
         "Production",
         "QoS-admitted background schema, index, projection, and maintenance work.",
     ),
+    "nowledge-integration": (
+        "Production",
+        "Nowledge Mem integration layer (`hawdb-bootstrap`, `hawdb-compat`, `hawdb-fuzz-contracts`, `hawdb-readiness`, `hawdb-route-ownership`), `EmbeddedStore`, canonical snapshots, and CLI binaries. `hawdb-evidence` remains unconditional.",
+    ),
     "tokio-runtime": (
         "Production",
         "Owned or borrowed Tokio async adapter. The synchronous facade remains available when disabled.",
