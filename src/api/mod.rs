@@ -105,10 +105,10 @@ pub use graph_fold::{
     GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
 };
 pub use retention::{
-    RegisteredRetentionRule, RetentionCandidateRow, RetentionDecision, RetentionDecisionOutcome,
-    RetentionDependencyCheck, RetentionReasonCode, RetentionRuleDescriptor, RetentionRuleEvaluator,
-    RetentionRunBudgets, RetentionRunMode, RetentionRunReport, RetentionRunRequest,
-    RetentionTableIdentity, TableRetentionRegistry,
+    RegisteredRetentionRule, RetentionBatchReport, RetentionBatchRequest, RetentionCandidateRow,
+    RetentionDecision, RetentionDecisionOutcome, RetentionDependencyCheck, RetentionReasonCode,
+    RetentionRuleDescriptor, RetentionRuleEvaluator, RetentionRunBudgets, RetentionRunMode,
+    RetentionRunReport, RetentionRunRequest, RetentionTableIdentity, TableRetentionRegistry,
 };
 pub use search_index::{
     SearchIndexBackfillOptions, SearchIndexBackfillProgress,

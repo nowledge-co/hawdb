@@ -41,8 +41,13 @@
 
 use super::{query_runtime, Database, DatabaseInstanceIdentity, HawDBError, Result};
 use crate::value::Value;
+use hawdb_core::time::{Duration, Instant};
 use hawdb_core::{RuntimeTaskContext, Uuid};
 use hawdb_integrity::IntegrityHasher;
+use hawdb_qos::{
+    RuntimeGovernor, RuntimeIoReservationScope, RuntimePermit, RuntimeWorkKind,
+    RuntimeWorkPriority, RuntimeWorkRequest,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -88,6 +93,7 @@ pub enum RetentionReasonCode {
     EvaluatorError,
     TaskStopped,
     BudgetExceeded,
+    AdmissionDenied,
     IncompleteRead,
     RowChangedSinceEval,
     RowMissingOnRevalidate,
@@ -119,6 +125,7 @@ impl RetentionReasonCode {
             Self::EvaluatorError => "evaluator_error",
             Self::TaskStopped => "task_stopped",
             Self::BudgetExceeded => "budget_exceeded",
+            Self::AdmissionDenied => "admission_denied",
             Self::IncompleteRead => "incomplete_read",
             Self::RowChangedSinceEval => "row_changed_since_eval",
             Self::RowMissingOnRevalidate => "row_missing_on_revalidate",
@@ -301,6 +308,9 @@ pub struct RetentionRunBudgets {
     pub max_payload_bytes: usize,
     pub max_delete_rows: usize,
     pub max_reason_codes: usize,
+    /// Optional cooperative wall-clock deadline enforced at read, evaluation,
+    /// and apply/commit boundaries.
+    pub max_duration: Option<Duration>,
 }
 
 impl Default for RetentionRunBudgets {
@@ -311,6 +321,7 @@ impl Default for RetentionRunBudgets {
             max_payload_bytes: 16 << 20,
             max_delete_rows: 10_000,
             max_reason_codes: 32,
+            max_duration: None,
         }
     }
 }
@@ -323,6 +334,9 @@ pub struct RetentionRunRequest<'a> {
     pub mode: RetentionRunMode,
     pub budgets: RetentionRunBudgets,
     pub task_context: &'a RuntimeTaskContext,
+    /// Optional runtime governor used for background admission. When `None`,
+    /// the database's configured governor (if any) is still enforced.
+    pub governor: Option<&'a RuntimeGovernor>,
 }
 
 impl<'a> RetentionRunRequest<'a> {
@@ -338,6 +352,7 @@ impl<'a> RetentionRunRequest<'a> {
             mode,
             budgets: RetentionRunBudgets::default(),
             task_context,
+            governor: None,
         }
     }
 
@@ -345,6 +360,67 @@ impl<'a> RetentionRunRequest<'a> {
         self.budgets = budgets;
         self
     }
+
+    pub fn with_governor(mut self, governor: &'a RuntimeGovernor) -> Self {
+        self.governor = Some(governor);
+        self
+    }
+}
+
+/// Parameters for a fair, isolated multi-table retention batch.
+#[derive(Debug, Clone, Copy)]
+pub struct RetentionBatchRequest<'a> {
+    pub mode: RetentionRunMode,
+    pub budgets: RetentionRunBudgets,
+    pub max_tables: Option<usize>,
+    pub batch_max_duration: Option<Duration>,
+    pub task_context: &'a RuntimeTaskContext,
+    pub governor: Option<&'a RuntimeGovernor>,
+}
+
+impl<'a> RetentionBatchRequest<'a> {
+    pub fn new(mode: RetentionRunMode, task_context: &'a RuntimeTaskContext) -> Self {
+        Self {
+            mode,
+            budgets: RetentionRunBudgets::default(),
+            max_tables: None,
+            batch_max_duration: None,
+            task_context,
+            governor: None,
+        }
+    }
+
+    pub fn with_budgets(mut self, budgets: RetentionRunBudgets) -> Self {
+        self.budgets = budgets;
+        self
+    }
+
+    pub fn with_max_tables(mut self, max_tables: usize) -> Self {
+        self.max_tables = Some(max_tables);
+        self
+    }
+
+    pub fn with_batch_max_duration(mut self, max_duration: Duration) -> Self {
+        self.batch_max_duration = Some(max_duration);
+        self
+    }
+
+    pub fn with_governor(mut self, governor: &'a RuntimeGovernor) -> Self {
+        self.governor = Some(governor);
+        self
+    }
+}
+
+/// Aggregated outcome of an isolated multi-table retention batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionBatchReport {
+    pub reports: Vec<RetentionRunReport>,
+    pub skipped_tables: usize,
+    pub stopped_early: bool,
+    pub total_deleted: usize,
+    pub total_aborted: usize,
+    pub physical_reclaimed_bytes: u64,
+    pub elapsed: Duration,
 }
 
 /// Observable summary of a retention run.
@@ -369,6 +445,8 @@ pub struct RetentionRunReport {
     pub active_reader_snapshots: usize,
     pub work_units_used: usize,
     pub payload_bytes_read: usize,
+    pub elapsed: Duration,
+    pub governor_admitted: bool,
     pub aborted: bool,
     pub reason_codes: Vec<RetentionReasonCode>,
     pub table_identity: Option<RetentionTableIdentity>,
@@ -391,6 +469,8 @@ impl RetentionRunReport {
             active_reader_snapshots: 0,
             work_units_used: 0,
             payload_bytes_read: 0,
+            elapsed: Duration::ZERO,
+            governor_admitted: false,
             aborted: false,
             reason_codes: Vec::new(),
             table_identity: None,
@@ -420,6 +500,9 @@ pub struct TableRetentionRegistry {
     rules: BTreeMap<String, RegisteredRetentionRule>,
     next_generations: BTreeMap<String, u64>,
     evaluators: BTreeMap<String, Arc<dyn RetentionRuleEvaluator>>,
+    /// Round-robin cursor storing the last table visited by `run_all` so a
+    /// repeatedly slow or failing table never starves other tables.
+    last_scheduled_table: Option<String>,
 }
 
 impl TableRetentionRegistry {
@@ -559,11 +642,126 @@ impl TableRetentionRegistry {
 
     /// Runs a bounded retention pass (`DryRun` or `Apply`) for one table.
     ///
-    /// Never panics or bypasses MVCC/WAL protection. Any missing evaluator,
-    /// identity/generation mismatch, callback error, cancellation, incomplete
-    /// read, or budget exhaustion aborts conservatively with `deleted == 0`.
+    /// Never panics or bypasses MVCC/WAL protection or `RuntimeGovernor`
+    /// limits. Any missing evaluator, identity/generation mismatch, callback
+    /// error, cancellation, incomplete read, governor denial, or budget/time
+    /// exhaustion aborts conservatively with `deleted == 0`.
     pub fn run(&self, db: &mut Database, request: RetentionRunRequest<'_>) -> RetentionRunReport {
-        self.run_inner(db, request, None)
+        self.run_inner(db, request)
+    }
+
+    /// Evaluates and applies registered rules across all participating tables
+    /// in fair round-robin order, isolating each table so a slow, failing,
+    /// missing-implementation, or budget-exhausted table never blocks or
+    /// starves unrelated tables.
+    pub fn run_all(
+        &mut self,
+        db: &mut Database,
+        request: RetentionBatchRequest<'_>,
+    ) -> RetentionBatchReport {
+        let started = Instant::now();
+        let batch_deadline = request
+            .batch_max_duration
+            .and_then(|limit| started.checked_add(limit));
+        let mut table_names: Vec<(String, u64)> = self
+            .rules
+            .iter()
+            .map(|(name, rule)| (name.clone(), rule.rule_generation))
+            .collect();
+        if let Some(last) = self.last_scheduled_table.as_deref() {
+            let rotate_at = table_names
+                .iter()
+                .position(|(name, _)| name.as_str() > last)
+                .unwrap_or(0);
+            table_names.rotate_left(rotate_at);
+        }
+        let max_tables = request.max_tables.unwrap_or(table_names.len());
+        let mut report = RetentionBatchReport {
+            reports: Vec::new(),
+            skipped_tables: 0,
+            stopped_early: false,
+            total_deleted: 0,
+            total_aborted: 0,
+            physical_reclaimed_bytes: 0,
+            elapsed: Duration::ZERO,
+        };
+        for (idx, (table, generation)) in table_names.iter().enumerate() {
+            if idx >= max_tables
+                || query_runtime::query_runtime_checkpoint(Some(request.task_context)).is_err()
+                || deadline_exceeded(batch_deadline)
+            {
+                report.stopped_early = true;
+                report.skipped_tables = table_names.len() - idx;
+                break;
+            }
+            let mut per_table_req =
+                RetentionRunRequest::new(table, *generation, request.mode, request.task_context)
+                    .with_budgets(request.budgets);
+            if let Some(gov) = request.governor {
+                per_table_req = per_table_req.with_governor(gov);
+            }
+            let table_report = self.run_inner(db, per_table_req);
+            self.last_scheduled_table = Some(table.clone());
+            report.total_deleted = report.total_deleted.saturating_add(table_report.deleted);
+            if table_report.aborted {
+                report.total_aborted = report.total_aborted.saturating_add(1);
+            }
+            report.reports.push(table_report);
+        }
+        report.elapsed = started.elapsed();
+        report
+    }
+
+    /// Runs an explicit ordered list of `(table, expected_rule_generation)`
+    /// entries with per-table failure and budget isolation.
+    pub fn run_tables<S: AsRef<str>>(
+        &self,
+        db: &mut Database,
+        tables: &[(S, u64)],
+        request: RetentionBatchRequest<'_>,
+    ) -> RetentionBatchReport {
+        let started = Instant::now();
+        let batch_deadline = request
+            .batch_max_duration
+            .and_then(|limit| started.checked_add(limit));
+        let max_tables = request.max_tables.unwrap_or(tables.len());
+        let mut report = RetentionBatchReport {
+            reports: Vec::new(),
+            skipped_tables: 0,
+            stopped_early: false,
+            total_deleted: 0,
+            total_aborted: 0,
+            physical_reclaimed_bytes: 0,
+            elapsed: Duration::ZERO,
+        };
+        for (idx, (table, generation)) in tables.iter().enumerate() {
+            if idx >= max_tables
+                || query_runtime::query_runtime_checkpoint(Some(request.task_context)).is_err()
+                || deadline_exceeded(batch_deadline)
+            {
+                report.stopped_early = true;
+                report.skipped_tables = tables.len() - idx;
+                break;
+            }
+            let mut per_table_req = RetentionRunRequest::new(
+                table.as_ref(),
+                *generation,
+                request.mode,
+                request.task_context,
+            )
+            .with_budgets(request.budgets);
+            if let Some(gov) = request.governor {
+                per_table_req = per_table_req.with_governor(gov);
+            }
+            let table_report = self.run_inner(db, per_table_req);
+            report.total_deleted = report.total_deleted.saturating_add(table_report.deleted);
+            if table_report.aborted {
+                report.total_aborted = report.total_aborted.saturating_add(1);
+            }
+            report.reports.push(table_report);
+        }
+        report.elapsed = started.elapsed();
+        report
     }
 
     #[cfg(test)]
@@ -576,12 +774,12 @@ impl TableRetentionRegistry {
         self.run_inner_mut(db, request, Some(hook))
     }
 
-    fn run_inner(
-        &self,
-        db: &mut Database,
-        request: RetentionRunRequest<'_>,
-        _unused: Option<()>,
-    ) -> RetentionRunReport {
+    fn run_inner(&self, db: &mut Database, request: RetentionRunRequest<'_>) -> RetentionRunReport {
+        let started = Instant::now();
+        let deadline = request
+            .budgets
+            .max_duration
+            .and_then(|limit| started.checked_add(limit));
         let max_codes = request.budgets.max_reason_codes;
         let mut report = RetentionRunReport::new(
             request.table,
@@ -589,9 +787,10 @@ impl TableRetentionRegistry {
             request.mode,
         );
 
-        // Phase 0: preflight identity, generation, and evaluator checks.
+        // Phase 0: preflight identity, generation, deadline, governor, and evaluator checks.
         let Some(registered) = self.rules.get(request.table).cloned() else {
             report.abort_with(RetentionReasonCode::UnknownRuleGeneration, max_codes);
+            report.elapsed = started.elapsed();
             return report;
         };
         report.rule_id = registered.descriptor.rule_id.clone();
@@ -599,42 +798,77 @@ impl TableRetentionRegistry {
         report.table_identity = Some(registered.identity.clone());
         if registered.rule_generation != request.expected_rule_generation {
             report.abort_with(RetentionReasonCode::RuleGenerationMismatch, max_codes);
+            report.elapsed = started.elapsed();
+            return report;
+        }
+        if deadline_exceeded(deadline) {
+            report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
+            report.elapsed = started.elapsed();
             return report;
         }
         let Some(evaluator) = self.evaluators.get(&registered.descriptor.rule_id).cloned() else {
             report.abort_with(RetentionReasonCode::MissingRuleImplementation, max_codes);
+            report.elapsed = started.elapsed();
             return report;
         };
         let schema_meta = match verify_live_binding(db, &registered) {
             Ok(meta) => meta,
             Err(code) => {
                 report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
                 return report;
             }
         };
         report.active_reader_snapshots = schema_meta.active_reader_snapshots;
 
+        // Admit background maintenance work through the explicit or database-configured
+        // RuntimeGovernor. The permit stays held until this run returns so memory and
+        // concurrency limits are enforced across read, evaluation, and apply.
+        let effective_governor = request.governor.or(db.runtime_governor.as_ref());
+        let _permit = match admit_retention_work(effective_governor, request.budgets, &mut report) {
+            Ok(permit) => permit,
+            Err(code) => {
+                report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
+                return report;
+            }
+        };
+
         // Phase 1: bounded snapshot read; drop read transaction before callbacks.
-        let candidates = match read_candidates(db, &registered, &schema_meta, request, &mut report)
-        {
+        let candidates = match read_candidates(
+            db,
+            &registered,
+            &schema_meta,
+            request,
+            deadline,
+            &mut report,
+        ) {
             Ok(rows) => rows,
             Err(code) => {
                 report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
                 return report;
             }
         };
 
         // Phase 2: pure application callback evaluation (zero engine locks held).
-        let eligible_rows =
-            match evaluate_candidates(&candidates, evaluator.as_ref(), request, &mut report) {
-                Ok(rows) => rows,
-                Err(code) => {
-                    report.abort_with(code, max_codes);
-                    return report;
-                }
-            };
+        let eligible_rows = match evaluate_candidates(
+            &candidates,
+            evaluator.as_ref(),
+            request,
+            deadline,
+            &mut report,
+        ) {
+            Ok(rows) => rows,
+            Err(code) => {
+                report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
+                return report;
+            }
+        };
 
         if request.mode == RetentionRunMode::DryRun {
+            report.elapsed = started.elapsed();
             return report;
         }
 
@@ -645,8 +879,10 @@ impl TableRetentionRegistry {
             &schema_meta,
             &eligible_rows,
             request,
+            deadline,
             &mut report,
         );
+        report.elapsed = started.elapsed();
         report
     }
 
@@ -657,6 +893,11 @@ impl TableRetentionRegistry {
         request: RetentionRunRequest<'_>,
         hook: Option<impl FnOnce(&mut Self, &mut Database)>,
     ) -> RetentionRunReport {
+        let started = Instant::now();
+        let deadline = request
+            .budgets
+            .max_duration
+            .and_then(|limit| started.checked_add(limit));
         let max_codes = request.budgets.max_reason_codes;
         let mut report = RetentionRunReport::new(
             request.table,
@@ -666,6 +907,7 @@ impl TableRetentionRegistry {
 
         let Some(registered) = self.rules.get(request.table).cloned() else {
             report.abort_with(RetentionReasonCode::UnknownRuleGeneration, max_codes);
+            report.elapsed = started.elapsed();
             return report;
         };
         report.rule_id = registered.descriptor.rule_id.clone();
@@ -673,44 +915,76 @@ impl TableRetentionRegistry {
         report.table_identity = Some(registered.identity.clone());
         if registered.rule_generation != request.expected_rule_generation {
             report.abort_with(RetentionReasonCode::RuleGenerationMismatch, max_codes);
+            report.elapsed = started.elapsed();
+            return report;
+        }
+        if deadline_exceeded(deadline) {
+            report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
+            report.elapsed = started.elapsed();
             return report;
         }
         let Some(evaluator) = self.evaluators.get(&registered.descriptor.rule_id).cloned() else {
             report.abort_with(RetentionReasonCode::MissingRuleImplementation, max_codes);
+            report.elapsed = started.elapsed();
             return report;
         };
         let schema_meta = match verify_live_binding(db, &registered) {
             Ok(meta) => meta,
             Err(code) => {
                 report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
                 return report;
             }
         };
         report.active_reader_snapshots = schema_meta.active_reader_snapshots;
 
-        let candidates = match read_candidates(db, &registered, &schema_meta, request, &mut report)
-        {
-            Ok(rows) => rows,
+        let effective_governor = request.governor.or(db.runtime_governor.as_ref());
+        let _permit = match admit_retention_work(effective_governor, request.budgets, &mut report) {
+            Ok(permit) => permit,
             Err(code) => {
                 report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
                 return report;
             }
         };
 
-        let eligible_rows =
-            match evaluate_candidates(&candidates, evaluator.as_ref(), request, &mut report) {
-                Ok(rows) => rows,
-                Err(code) => {
-                    report.abort_with(code, max_codes);
-                    return report;
-                }
-            };
+        let candidates = match read_candidates(
+            db,
+            &registered,
+            &schema_meta,
+            request,
+            deadline,
+            &mut report,
+        ) {
+            Ok(rows) => rows,
+            Err(code) => {
+                report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
+                return report;
+            }
+        };
+
+        let eligible_rows = match evaluate_candidates(
+            &candidates,
+            evaluator.as_ref(),
+            request,
+            deadline,
+            &mut report,
+        ) {
+            Ok(rows) => rows,
+            Err(code) => {
+                report.abort_with(code, max_codes);
+                report.elapsed = started.elapsed();
+                return report;
+            }
+        };
 
         if let Some(hook) = hook {
             hook(self, db);
         }
 
         if request.mode == RetentionRunMode::DryRun {
+            report.elapsed = started.elapsed();
             return report;
         }
 
@@ -720,11 +994,14 @@ impl TableRetentionRegistry {
             &schema_meta,
             &eligible_rows,
             request,
+            deadline,
             &mut report,
         );
+        report.elapsed = started.elapsed();
         report
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_eligible(
         &self,
         db: &mut Database,
@@ -732,11 +1009,16 @@ impl TableRetentionRegistry {
         schema_meta: &LiveTableMeta,
         eligible_rows: &[RetentionCandidateRow],
         request: RetentionRunRequest<'_>,
+        deadline: Option<Instant>,
         report: &mut RetentionRunReport,
     ) {
         let max_codes = request.budgets.max_reason_codes;
         if query_runtime::query_runtime_checkpoint(Some(request.task_context)).is_err() {
             report.abort_with(RetentionReasonCode::TaskStopped, max_codes);
+            return;
+        }
+        if deadline_exceeded(deadline) {
+            report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
             return;
         }
         // Re-verify registry generation in case of concurrent replace/remove
@@ -800,6 +1082,10 @@ impl TableRetentionRegistry {
                 report.abort_with(RetentionReasonCode::TaskStopped, max_codes);
                 return;
             }
+            if deadline_exceeded(deadline) {
+                report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
+                return;
+            }
             if !consume_work(report, request.budgets.max_work_units) {
                 report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
                 return;
@@ -855,6 +1141,10 @@ impl TableRetentionRegistry {
             // Revalidate all declared referencing dependencies inside the tx.
             let mut dependency_blocked = false;
             for dep in &registered.descriptor.dependencies {
+                if deadline_exceeded(deadline) {
+                    report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
+                    return;
+                }
                 if !consume_work(report, request.budgets.max_work_units) {
                     report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
                     return;
@@ -926,6 +1216,10 @@ impl TableRetentionRegistry {
 
         if query_runtime::query_runtime_checkpoint(Some(request.task_context)).is_err() {
             report.abort_with(RetentionReasonCode::TaskStopped, max_codes);
+            return;
+        }
+        if deadline_exceeded(deadline) {
+            report.abort_with(RetentionReasonCode::BudgetExceeded, max_codes);
             return;
         }
 
@@ -1089,15 +1383,62 @@ fn verify_live_binding(
     })
 }
 
+fn deadline_exceeded(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|limit| Instant::now() >= limit)
+}
+
+fn admit_retention_work(
+    governor: Option<&RuntimeGovernor>,
+    budgets: RetentionRunBudgets,
+    report: &mut RetentionRunReport,
+) -> std::result::Result<Option<RuntimePermit>, RetentionReasonCode> {
+    let Some(governor) = governor else {
+        return Ok(None);
+    };
+    let request = RuntimeWorkRequest {
+        priority: RuntimeWorkPriority::Background,
+        kind: RuntimeWorkKind::Maintenance,
+        cpu_slots: 1,
+        memory_bytes: u64::try_from(budgets.max_payload_bytes).unwrap_or(u64::MAX),
+        retained_memory_bytes: 0,
+        io_slots: 0,
+        io_reservation_scope: RuntimeIoReservationScope::Task,
+        result_bytes: 0,
+        blocking: false,
+        label: Some("table_retention"),
+    };
+    match governor.try_admit(request) {
+        Ok(permit) => {
+            report.governor_admitted = true;
+            Ok(Some(permit))
+        }
+        Err(error) => {
+            report.push_reason(
+                RetentionReasonCode::custom(error.code.as_str()),
+                budgets.max_reason_codes,
+            );
+            Err(RetentionReasonCode::AdmissionDenied)
+        }
+    }
+}
+
 fn read_candidates(
     db: &Database,
     registered: &RegisteredRetentionRule,
     schema_meta: &LiveTableMeta,
     request: RetentionRunRequest<'_>,
+    deadline: Option<Instant>,
     report: &mut RetentionRunReport,
 ) -> std::result::Result<Vec<RetentionCandidateRow>, RetentionReasonCode> {
     if query_runtime::query_runtime_checkpoint(Some(request.task_context)).is_err() {
         return Err(RetentionReasonCode::TaskStopped);
+    }
+    if deadline_exceeded(deadline) {
+        report.push_reason(
+            RetentionReasonCode::IncompleteRead,
+            request.budgets.max_reason_codes,
+        );
+        return Err(RetentionReasonCode::BudgetExceeded);
     }
     let read_tx = db
         .begin_read_transaction_with_context(request.task_context)
@@ -1130,6 +1471,13 @@ fn read_candidates(
     for row in output.rows.iter() {
         if query_runtime::query_runtime_checkpoint(Some(request.task_context)).is_err() {
             return Err(RetentionReasonCode::TaskStopped);
+        }
+        if deadline_exceeded(deadline) {
+            report.push_reason(
+                RetentionReasonCode::IncompleteRead,
+                request.budgets.max_reason_codes,
+            );
+            return Err(RetentionReasonCode::BudgetExceeded);
         }
         if candidates.len() >= request.budgets.max_rows {
             report.push_reason(
@@ -1188,6 +1536,7 @@ fn evaluate_candidates(
     candidates: &[RetentionCandidateRow],
     evaluator: &dyn RetentionRuleEvaluator,
     request: RetentionRunRequest<'_>,
+    deadline: Option<Instant>,
     report: &mut RetentionRunReport,
 ) -> std::result::Result<Vec<RetentionCandidateRow>, RetentionReasonCode> {
     let max_codes = request.budgets.max_reason_codes;
@@ -1195,6 +1544,9 @@ fn evaluate_candidates(
     for candidate in candidates {
         if query_runtime::query_runtime_checkpoint(Some(request.task_context)).is_err() {
             return Err(RetentionReasonCode::TaskStopped);
+        }
+        if deadline_exceeded(deadline) {
+            return Err(RetentionReasonCode::BudgetExceeded);
         }
         if !consume_work(report, request.budgets.max_work_units) {
             return Err(RetentionReasonCode::BudgetExceeded);
@@ -1208,6 +1560,9 @@ fn evaluate_candidates(
                 return Err(RetentionReasonCode::EvaluatorError);
             }
         };
+        if deadline_exceeded(deadline) {
+            return Err(RetentionReasonCode::BudgetExceeded);
+        }
         if let Some(code) = outcome.reason_code {
             report.push_reason(code, max_codes);
         }
