@@ -6,6 +6,8 @@
 //! retain that entry without replaying bytes or weakening authentication.
 
 use super::*;
+use crate::checkpoint_block::CheckpointBlockKind;
+use hawdb_integrity::IntegrityHasher;
 
 #[derive(Debug)]
 enum Phase {
@@ -222,9 +224,7 @@ impl TableDecoder {
         // Only feed can populate this private Vec, from the same validating
         // stream used by the allocation-free marker. No full-table rescan.
         Ok((
-            CheckpointBlockTable {
-                entries: self.entries,
-            },
+            CheckpointBlockTable::from_validated_entries(self.entries),
             self.kinds,
             self.spills,
             self.memory,
