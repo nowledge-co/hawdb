@@ -839,7 +839,11 @@ impl GraphStore {
     #[doc(hidden)]
     pub fn checkpoint_source(&self) -> Self {
         let captured_at = std::time::Instant::now();
-        let mut source = self.snapshot();
+        // Checkpoints read data and replay WAL without validating MVCC writes.
+        // Avoid pinning `version_snapshot_pins` so foreground commits keep
+        // taking the constant-size baseline instead of cloning full version
+        // pages for the duration of background preparation (#2163).
+        let mut source = self.snapshot_for_read();
         source.checkpoint_capture_started = Some(captured_at);
         source.durable = self.durable.clone();
         if let Some(durable) = &mut source.durable
