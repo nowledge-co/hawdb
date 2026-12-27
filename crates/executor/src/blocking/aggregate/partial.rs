@@ -22,32 +22,99 @@ fn partial_state_width_mismatch_error() -> HawDBError {
 
 enum PartialStates {
     Empty,
-    Single(AggregateState),
+    Count(usize),
+    SumInt(i64),
+    SumFloat(f64),
+    Avg { sum: f64, count: usize },
     Many(Vec<AggregateState>),
 }
 
 impl PartialStates {
+    fn from_state(state: AggregateState) -> Self {
+        match state {
+            AggregateState::Count {
+                count,
+                distinct: None,
+            } => Self::Count(count),
+            AggregateState::Sum(SumTotal::Int(total)) => Self::SumInt(total),
+            AggregateState::Sum(SumTotal::Float(total)) => Self::SumFloat(total),
+            AggregateState::Avg { sum, count } => Self::Avg { sum, count },
+            other => Self::Many(vec![other]),
+        }
+    }
+
     fn from_vec(mut states: Vec<AggregateState>) -> Self {
         match states.len() {
             0 => Self::Empty,
-            1 => Self::Single(states.pop().expect("len checked to be 1")),
+            1 => Self::from_state(states.pop().expect("len checked to be 1")),
             _ => Self::Many(states),
         }
     }
 
-    fn as_slice(&self) -> &[AggregateState] {
+    fn len(&self) -> usize {
         match self {
-            Self::Empty => &[],
-            Self::Single(state) => std::slice::from_ref(state),
-            Self::Many(states) => states.as_slice(),
+            Self::Empty => 0,
+            Self::Count(_) | Self::SumInt(_) | Self::SumFloat(_) | Self::Avg { .. } => 1,
+            Self::Many(states) => states.len(),
         }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [AggregateState] {
+    fn payload_bytes(&self) -> usize {
         match self {
-            Self::Empty => &mut [],
-            Self::Single(state) => std::slice::from_mut(state),
-            Self::Many(states) => states.as_mut_slice(),
+            Self::Empty
+            | Self::Count(_)
+            | Self::SumInt(_)
+            | Self::SumFloat(_)
+            | Self::Avg { .. } => 0,
+            Self::Many(states) => states.iter().fold(0usize, |total, state| {
+                total.saturating_add(state.partial_memory_bytes())
+            }),
+        }
+    }
+
+    fn into_single_state(self) -> Option<AggregateState> {
+        match self {
+            Self::Count(count) => Some(AggregateState::Count {
+                count,
+                distinct: None,
+            }),
+            Self::SumInt(total) => Some(AggregateState::Sum(SumTotal::Int(total))),
+            Self::SumFloat(total) => Some(AggregateState::Sum(SumTotal::Float(total))),
+            Self::Avg { sum, count } => Some(AggregateState::Avg { sum, count }),
+            Self::Empty | Self::Many(_) => None,
+        }
+    }
+
+    fn update_all(
+        &mut self,
+        items: &[Aggregation],
+        catalog: &Catalog,
+        binding: &Binding,
+        graph: Option<&ExpressionGraph<'_>>,
+        tracker: &mut OperatorMemoryTracker,
+    ) -> Result<()> {
+        match self {
+            Self::Empty => Ok(()),
+            Self::Many(states) => {
+                for (state, item) in states.iter_mut().zip(items) {
+                    state.update(item, catalog, binding, graph)?;
+                }
+                Ok(())
+            }
+            inline => {
+                debug_assert_eq!(items.len(), 1);
+                let mut state = std::mem::replace(inline, Self::Empty)
+                    .into_single_state()
+                    .expect("non-empty inline PartialStates converts to AggregateState");
+                state.update(&items[0], catalog, binding, graph)?;
+                let next = Self::from_state(state);
+                let added = next.payload_bytes();
+                if added > 0 {
+                    tracker.try_charge(added)?;
+                }
+                *inline = next;
+                Ok(())
+            }
         }
     }
 }
@@ -88,23 +155,9 @@ impl IntoIterator for PartialStates {
     fn into_iter(self) -> Self::IntoIter {
         match self {
             Self::Empty => PartialStatesIntoIter::Empty,
-            Self::Single(state) => PartialStatesIntoIter::Single(Some(state)),
             Self::Many(states) => PartialStatesIntoIter::Many(states.into_iter()),
+            inline => PartialStatesIntoIter::Single(inline.into_single_state()),
         }
-    }
-}
-
-impl std::ops::Deref for PartialStates {
-    type Target = [AggregateState];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl std::ops::DerefMut for PartialStates {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.as_mut_slice()
     }
 }
 
@@ -142,46 +195,93 @@ pub(super) fn partial_aggregation_is_mergeable(item: &Aggregation) -> bool {
     }
 }
 
-fn partial_group_memory_bytes(key: &[GroupKeyValue], states: &[AggregateState]) -> usize {
-    partial_group_base_memory_bytes(key).saturating_add(
-        states.iter().fold(0usize, |total, state| {
-            total.saturating_add(state.partial_memory_bytes())
-        }),
-    )
+fn partial_group_memory_bytes(key: &[GroupKeyValue], states: &PartialStates) -> usize {
+    partial_group_base_memory_bytes().saturating_add(partial_group_payload_bytes(key, states))
 }
 
 fn partial_key_payload_bytes(key: &[GroupKeyValue]) -> usize {
-    group_key_memory_bytes(key)
+    match key {
+        [] => 0,
+        // `GroupKey::Single` lives inline inside `GroupEntry<GroupKey, PartialGroup>`;
+        // charge only heap or shared-record bytes outside `size_of::<GroupKeyValue>()`.
+        [GroupKeyValue::Value(value)] => {
+            value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>())
+        }
+        [_] => group_key_memory_bytes(key).saturating_sub(std::mem::size_of::<GroupKeyValue>()),
+        many => group_key_memory_bytes(many),
+    }
 }
 
-fn partial_group_payload_bytes(key: &[GroupKeyValue], states: &[AggregateState]) -> usize {
-    states
-        .iter()
-        .fold(partial_key_payload_bytes(key), |total, state| {
-            total.saturating_add(state.partial_memory_bytes())
-        })
+fn partial_group_payload_bytes(key: &[GroupKeyValue], states: &PartialStates) -> usize {
+    partial_key_payload_bytes(key).saturating_add(states.payload_bytes())
 }
 
-fn partial_group_base_memory_bytes(key: &[GroupKeyValue]) -> usize {
+fn partial_group_base_memory_bytes() -> usize {
+    // `PartialGroup` already contains `PartialStates`, and `HashGroups::array_bytes`
+    // accounts for `GroupEntry<GroupKey, PartialGroup>` itself. Do not double-charge
+    // `size_of::<PartialStates>()` or inline `GroupKey::Single` / `PartialStates` slots.
     std::mem::size_of::<PartialGroup>()
-        .saturating_add(std::mem::size_of::<GroupKey>().saturating_add(group_key_memory_bytes(key)))
-        .saturating_add(std::mem::size_of::<PartialStates>())
+        .saturating_add(std::mem::size_of::<GroupKey>())
         .saturating_add(std::mem::size_of::<usize>() * 6)
 }
 
-fn partial_group_memory_bytes_after_merge(
-    key: &[GroupKeyValue],
-    states: &[AggregateState],
+fn partial_states_payload_bytes_after_merge(
+    states: &PartialStates,
     incoming: &[AggregateState],
 ) -> Result<usize> {
     if states.len() != incoming.len() {
         return Err(partial_state_width_mismatch_error());
     }
-    states.iter().zip(incoming).try_fold(
-        partial_group_base_memory_bytes(key),
-        |total, (state, incoming)| {
-            Ok(total.saturating_add(state.partial_memory_bytes_after_merge(incoming)?))
-        },
+    match states {
+        PartialStates::Empty => Ok(0),
+        PartialStates::Many(current) => {
+            current
+                .iter()
+                .zip(incoming)
+                .try_fold(0usize, |total, (state, incoming)| {
+                    Ok(total.saturating_add(state.partial_memory_bytes_after_merge(incoming)?))
+                })
+        }
+        inline => {
+            let mut merged = match inline {
+                PartialStates::Count(count) => AggregateState::Count {
+                    count: *count,
+                    distinct: None,
+                },
+                PartialStates::SumInt(total) => AggregateState::Sum(SumTotal::Int(*total)),
+                PartialStates::SumFloat(total) => AggregateState::Sum(SumTotal::Float(*total)),
+                PartialStates::Avg { sum, count } => AggregateState::Avg {
+                    sum: *sum,
+                    count: *count,
+                },
+                PartialStates::Empty | PartialStates::Many(_) => unreachable!(),
+            };
+            let _ = merged.partial_memory_bytes_after_merge(&incoming[0])?;
+            merged.merge_partial(incoming[0].clone())?;
+            Ok(PartialStates::from_state(merged).payload_bytes())
+        }
+    }
+}
+
+fn partial_group_payload_bytes_after_merge(
+    key: &[GroupKeyValue],
+    states: &PartialStates,
+    incoming: &[AggregateState],
+) -> Result<usize> {
+    Ok(partial_key_payload_bytes(key)
+        .saturating_add(partial_states_payload_bytes_after_merge(states, incoming)?))
+}
+
+#[cfg(test)]
+fn partial_group_memory_bytes_after_merge(
+    key: &[GroupKeyValue],
+    states: &PartialStates,
+    incoming: &[AggregateState],
+) -> Result<usize> {
+    Ok(
+        partial_group_base_memory_bytes().saturating_add(partial_group_payload_bytes_after_merge(
+            key, states, incoming,
+        )?),
     )
 }
 
@@ -196,7 +296,7 @@ fn partial_states_for_binding(
         [item] => {
             let mut state = AggregateState::new(item);
             state.update(item, catalog, binding, graph)?;
-            Ok(PartialStates::Single(state))
+            Ok(PartialStates::from_state(state))
         }
         _ => items
             .iter()
@@ -211,23 +311,37 @@ fn partial_states_for_binding(
 }
 
 fn merge_partial_states(
-    states: &mut [AggregateState],
+    states: &mut PartialStates,
     incoming: impl IntoIterator<Item = AggregateState, IntoIter: ExactSizeIterator>,
 ) -> Result<()> {
     merge_partial_states_drain(states, incoming.into_iter())
 }
 
 fn merge_partial_states_drain(
-    states: &mut [AggregateState],
-    incoming: impl ExactSizeIterator<Item = AggregateState>,
+    states: &mut PartialStates,
+    mut incoming: impl ExactSizeIterator<Item = AggregateState>,
 ) -> Result<()> {
     if states.len() != incoming.len() {
         return Err(partial_state_width_mismatch_error());
     }
-    for (state, incoming) in states.iter_mut().zip(incoming) {
-        state.merge_partial(incoming)?;
+    match states {
+        PartialStates::Empty => Ok(()),
+        PartialStates::Many(current) => {
+            for (state, incoming) in current.iter_mut().zip(incoming) {
+                state.merge_partial(incoming)?;
+            }
+            Ok(())
+        }
+        inline => {
+            let mut state = std::mem::replace(inline, PartialStates::Empty)
+                .into_single_state()
+                .expect("non-empty inline PartialStates converts to AggregateState");
+            let next = incoming.next().expect("len checked to be 1");
+            state.merge_partial(next)?;
+            *inline = PartialStates::from_state(state);
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 pub(super) fn stream_partial_aggregate_batches(
@@ -293,10 +407,13 @@ pub(super) fn stream_partial_aggregate_batches(
 
             if let Some(group_index) = groups.find_index(&key) {
                 if all_fixed_size {
-                    let states = &mut groups.value_mut(group_index).states;
-                    for (state, item) in states.iter_mut().zip(items) {
-                        state.update(item, context.catalog, &binding, context.graph.as_ref())?;
-                    }
+                    groups.value_mut(group_index).states.update_all(
+                        items,
+                        context.catalog,
+                        &binding,
+                        context.graph.as_ref(),
+                        &mut tracker,
+                    )?;
                 } else {
                     scratch_states.clear();
                     for item in items {
@@ -306,11 +423,13 @@ pub(super) fn stream_partial_aggregate_batches(
                     }
                     let group = groups.value(group_index);
                     let previous_bytes = group.memory_bytes(&key.key);
-                    let next_bytes = partial_group_memory_bytes_after_merge(
+                    let next_payload_bytes = partial_group_payload_bytes_after_merge(
                         &key.key,
                         &group.states,
                         &scratch_states,
                     )?;
+                    let next_bytes =
+                        partial_group_base_memory_bytes().saturating_add(next_payload_bytes);
                     if next_bytes > partial_item_limit {
                         return Err(partial_item_limit_error(
                             &tracker,
@@ -318,12 +437,7 @@ pub(super) fn stream_partial_aggregate_batches(
                             partial_item_limit,
                         ));
                     }
-                    let delta = MemoryDelta::between(
-                        previous_bytes,
-                        next_bytes
-                            .saturating_sub(partial_group_base_memory_bytes(&key.key))
-                            .saturating_add(partial_key_payload_bytes(&key.key)),
-                    );
+                    let delta = MemoryDelta::between(previous_bytes, next_payload_bytes);
                     let needs_spill = tracker.should_spill(delta.added_bytes, context.task_context)
                         || (delta.added_bytes > 0
                             && match tracker.try_charge(delta.added_bytes) {
@@ -995,7 +1109,7 @@ mod tests {
     #[test]
     fn partial_merge_memory_preflight_matches_materialized_merge() {
         let key = vec![GroupKeyValue::Value(Value::String("group".to_string()))];
-        let states = vec![
+        let states = PartialStates::from_vec(vec![
             AggregateState::Count {
                 count: 3,
                 distinct: None,
@@ -1006,7 +1120,7 @@ mod tests {
                 sum: 12.0,
                 count: 3,
             },
-        ];
+        ]);
         let incoming = vec![
             AggregateState::Count {
                 count: 2,
@@ -1021,7 +1135,7 @@ mod tests {
         ];
 
         let expected = partial_group_memory_bytes_after_merge(&key, &states, &incoming).unwrap();
-        let mut materialized = states.clone();
+        let mut materialized = PartialStates::from_vec(states.into_iter().collect());
         merge_partial_states(&mut materialized, incoming).unwrap();
 
         assert_eq!(expected, partial_group_memory_bytes(&key, &materialized));
@@ -1030,7 +1144,9 @@ mod tests {
     #[test]
     fn partial_merge_memory_preflight_preserves_budget_boundary() {
         let key = vec![GroupKeyValue::Value(Value::Int(1))];
-        let states = vec![AggregateState::Min(Some(Value::String("z".repeat(8))))];
+        let states = PartialStates::from_vec(vec![AggregateState::Min(Some(Value::String(
+            "z".repeat(8),
+        )))]);
         let incoming = vec![AggregateState::Min(Some(Value::String("a".repeat(128))))];
         let previous_bytes = partial_group_memory_bytes(&key, &states);
         let next_bytes = partial_group_memory_bytes_after_merge(&key, &states, &incoming).unwrap();
@@ -1052,7 +1168,7 @@ mod tests {
 
     #[test]
     fn partial_merge_memory_preflight_rejects_incompatible_states() {
-        let states = vec![AggregateState::Min(None)];
+        let states = PartialStates::from_vec(vec![AggregateState::Min(None)]);
         let incoming = vec![AggregateState::Max(None)];
 
         let error = partial_group_memory_bytes_after_merge(&[], &states, &incoming).unwrap_err();
@@ -1062,6 +1178,7 @@ mod tests {
 
     #[test]
     fn partial_states_inlines_empty_and_single_and_preserves_merge_accounting() {
+        assert!(std::mem::size_of::<PartialStates>() <= 32);
         assert!(matches!(
             PartialStates::from_vec(Vec::new()),
             PartialStates::Empty
@@ -1070,7 +1187,11 @@ mod tests {
             count: 3,
             distinct: None,
         }]);
-        assert!(matches!(single, PartialStates::Single(_)));
+        assert!(matches!(single, PartialStates::Count(3)));
+        assert_eq!(
+            partial_group_payload_bytes(&[GroupKeyValue::Value(Value::Int(1))], &single),
+            0
+        );
         let incoming = PartialStates::from_vec(vec![AggregateState::Count {
             count: 4,
             distinct: None,
