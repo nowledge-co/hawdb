@@ -15,6 +15,7 @@
 //! Two-phase offline CSV import runner with fail-closed staging and rollback.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,13 +34,234 @@ use super::{
 use crate::api::{Database, DatabaseConfig};
 use crate::store::{DurabilityPolicy, GraphSnapshotNodeImport, GraphSnapshotRelationshipImport};
 
-struct PendingForeignKey {
+/// Parses canonical base-10 signed 64-bit integers with zero allocation.
+///
+/// Non-canonical representations such as `"01"`, `"-0"`, `"+1"`, or values
+/// overflowing `i64` return `None` so they stay distinct in the string table.
+fn parse_canonical_i64(key: &str) -> Option<i64> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let digits = if bytes[0] == b'-' {
+        if bytes.len() == 1 || bytes[1] == b'0' {
+            return None;
+        }
+        &bytes[1..]
+    } else {
+        if bytes[0] == b'0' && bytes.len() > 1 {
+            return None;
+        }
+        bytes
+    };
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    key.parse::<i64>().ok()
+}
+
+enum CompactKey {
+    Int(i64),
+    Str(Box<str>),
+}
+
+impl CompactKey {
+    fn from_key(key: &str) -> Self {
+        match parse_canonical_i64(key) {
+            Some(id) => Self::Int(id),
+            None => Self::Str(Box::from(key)),
+        }
+    }
+}
+
+impl fmt::Display for CompactKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(id) => write!(f, "{id}"),
+            Self::Str(s) => f.write_str(s),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GroupIds {
+    ints: HashMap<i64, NodeId>,
+    strs: HashMap<Box<str>, NodeId>,
+}
+
+impl GroupIds {
+    fn contains(&self, key: &str) -> bool {
+        match parse_canonical_i64(key) {
+            Some(id) => self.ints.contains_key(&id),
+            None => self.strs.contains_key(key),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<NodeId> {
+        match parse_canonical_i64(key) {
+            Some(id) => self.ints.get(&id).copied(),
+            None => self.strs.get(key).copied(),
+        }
+    }
+
+    fn get_compact(&self, key: &CompactKey) -> Option<NodeId> {
+        match key {
+            CompactKey::Int(id) => self.ints.get(id).copied(),
+            CompactKey::Str(s) => self.strs.get(s.as_ref()).copied(),
+        }
+    }
+
+    fn insert(&mut self, key: &str, node_id: NodeId) {
+        match parse_canonical_i64(key) {
+            Some(id) => {
+                self.ints.insert(id, node_id);
+            }
+            None => {
+                self.strs.insert(Box::from(key), node_id);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct IdMap {
+    groups: HashMap<String, GroupIds>,
+}
+
+impl IdMap {
+    fn group_mut(&mut self, group: &str) -> &mut GroupIds {
+        if !self.groups.contains_key(group) {
+            self.groups.insert(group.to_string(), GroupIds::default());
+        }
+        self.groups.get_mut(group).expect("inserted id group")
+    }
+
+    fn group(&self, group: &str) -> Option<&GroupIds> {
+        self.groups.get(group)
+    }
+}
+
+struct FkSpec {
     source_file: PathBuf,
+    target_group: String,
+    rel_type: String,
+}
+
+struct PendingForeignKey {
+    spec_idx: u32,
     line: u64,
     source_node: NodeId,
-    target_group: String,
-    target_key: String,
-    rel_type: String,
+    target_key: CompactKey,
+}
+
+struct StreamWriter {
+    db: Database,
+    batch_size: usize,
+    checkpoint_interval: u64,
+    since_checkpoint: u64,
+    checkpoints: u64,
+    node_batch: Vec<GraphSnapshotNodeImport>,
+    rel_batch: Vec<GraphSnapshotRelationshipImport>,
+}
+
+impl StreamWriter {
+    fn open(destination: &Path, work_dir: &Path, options: &BulkImportOptions) -> Result<Self> {
+        let mut config = DatabaseConfig::default();
+        if let Some(parent) = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            config.namespace_durability_anchor = Some(parent.to_path_buf());
+        }
+        let db = Database::open_with_durability_and_config(
+            work_dir,
+            DurabilityPolicy::SyncOnCheckpoint,
+            config,
+        )?;
+        Ok(Self {
+            db,
+            batch_size: options.batch_size.get(),
+            checkpoint_interval: options.checkpoint_interval.get() as u64,
+            since_checkpoint: 0,
+            checkpoints: 0,
+            node_batch: Vec::new(),
+            rel_batch: Vec::new(),
+        })
+    }
+
+    fn push_node(&mut self, node: GraphSnapshotNodeImport) -> Result<()> {
+        self.node_batch.push(node);
+        if self.node_batch.len() >= self.batch_size {
+            self.flush_nodes()?;
+        }
+        Ok(())
+    }
+
+    fn push_rel(&mut self, rel: GraphSnapshotRelationshipImport) -> Result<()> {
+        self.rel_batch.push(rel);
+        if self.rel_batch.len() >= self.batch_size {
+            self.flush_rels()?;
+        }
+        Ok(())
+    }
+
+    fn flush_nodes(&mut self) -> Result<()> {
+        if self.node_batch.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.node_batch);
+        let count = batch.len() as u64;
+        self.db.logical_dump_import_graph_batch(batch, Vec::new())?;
+        self.account_committed(count)
+    }
+
+    fn flush_rels(&mut self) -> Result<()> {
+        if self.rel_batch.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.rel_batch);
+        let count = batch.len() as u64;
+        self.db.logical_dump_import_graph_batch(Vec::new(), batch)?;
+        self.account_committed(count)
+    }
+
+    fn account_committed(&mut self, count: u64) -> Result<()> {
+        self.since_checkpoint += count;
+        if self.since_checkpoint >= self.checkpoint_interval {
+            self.db.checkpoint()?;
+            self.checkpoints += 1;
+            self.since_checkpoint = 0;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, post_import_cypher: &[String]) -> Result<(u64, usize)> {
+        self.db.checkpoint()?;
+        self.checkpoints += 1;
+
+        let mut post_import_statements_executed = 0usize;
+        for statement in post_import_cypher {
+            let trimmed = statement.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.db.query(trimmed)?;
+            post_import_statements_executed += 1;
+        }
+        if post_import_statements_executed > 0 {
+            self.db.checkpoint()?;
+            self.checkpoints += 1;
+        }
+        let checkpoints = self.checkpoints;
+        drop(self);
+        Ok((checkpoints, post_import_statements_executed))
+    }
+}
+
+fn record_unique(set: &mut BTreeSet<String>, value: &str) {
+    if !set.contains(value) {
+        set.insert(value.to_string());
+    }
 }
 
 enum TargetStage {
@@ -261,39 +483,54 @@ fn open_reader(
 
 pub(super) fn execute(destination: &Path, plan: &BulkImportPlan) -> Result<BulkImportReport> {
     let stage = TargetStage::prepare(destination)?;
-    let options = &plan.options;
+    let report = execute_staged(destination, stage.work_dir(), plan)?;
+    stage.publish()?;
+    Ok(report)
+}
 
-    // Phase 1: open and strictly parse every node and relationship file BEFORE
-    // publishing any database files so CSV/type/ID/endpoint errors leave an
-    // existing empty target directory untouched.
-    let mut id_map: HashMap<(String, String), NodeId> = HashMap::new();
-    let mut nodes_out: Vec<GraphSnapshotNodeImport> = Vec::new();
+fn execute_staged(
+    destination: &Path,
+    work_dir: &Path,
+    plan: &BulkImportPlan,
+) -> Result<BulkImportReport> {
+    let options = &plan.options;
+    // Open the staged database up front with SyncOnCheckpoint durability and
+    // stream validated rows directly in bounded batches. Any error drops
+    // `writer` (closing all DB handles) before `TargetStage::drop` deletes the
+    // staging directory or empties an existing empty target directory.
+    let mut writer = StreamWriter::open(destination, work_dir, options)?;
+
+    let mut id_map = IdMap::default();
+    let mut fk_specs: Vec<FkSpec> = Vec::new();
     let mut pending_fks: Vec<PendingForeignKey> = Vec::new();
     let mut labels = BTreeSet::new();
     let mut rel_types = BTreeSet::new();
     let mut next_node_id: u64 = 1;
+    let mut nodes_imported: u64 = 0;
 
     for source in &plan.nodes {
-        load_node_source(
+        nodes_imported += load_node_source(
             source,
             options,
             &mut id_map,
-            &mut nodes_out,
+            &mut writer,
+            &mut fk_specs,
             &mut pending_fks,
             &mut labels,
             &mut next_node_id,
         )?;
     }
+    writer.flush_nodes()?;
 
-    let mut rels_out: Vec<GraphSnapshotRelationshipImport> = Vec::new();
     let mut next_rel_id: u64 = 1;
+    let mut relationships_imported: u64 = 0;
 
     for source in &plan.relationships {
-        load_relationship_source(
+        relationships_imported += load_relationship_source(
             source,
             options,
             &id_map,
-            &mut rels_out,
+            &mut writer,
             &mut rel_types,
             &mut next_rel_id,
         )?;
@@ -301,105 +538,40 @@ pub(super) fn execute(destination: &Path, plan: &BulkImportPlan) -> Result<BulkI
 
     let mut fk_count: u64 = 0;
     for fk in pending_fks {
+        let spec = &fk_specs[fk.spec_idx as usize];
         let target_node = id_map
-            .get(&(fk.target_group.clone(), fk.target_key.clone()))
-            .copied()
+            .group(&spec.target_group)
+            .and_then(|group| group.get_compact(&fk.target_key))
             .ok_or_else(|| {
                 semantic_error(
-                    &fk.source_file,
+                    &spec.source_file,
                     Some(fk.line),
                     format!(
                         "foreign key references missing target node '{}' in group '{}'",
-                        fk.target_key, fk.target_group
+                        fk.target_key, spec.target_group
                     ),
                 )
             })?;
-        let rel_id = next_id(&mut next_rel_id, &fk.source_file, fk.line, "relationship")?;
-        rel_types.insert(fk.rel_type.clone());
-        rels_out.push((
+        let rel_id = next_id(&mut next_rel_id, &spec.source_file, fk.line, "relationship")?;
+        record_unique(&mut rel_types, &spec.rel_type);
+        writer.push_rel((
             rel_id,
             fk.source_node,
             target_node,
-            fk.rel_type,
+            spec.rel_type.clone(),
             BTreeMap::new(),
-        ));
+        ))?;
         fk_count += 1;
+        relationships_imported += 1;
     }
+    writer.flush_rels()?;
 
-    let nodes_imported = nodes_out.len() as u64;
-    let relationships_imported = rels_out.len() as u64;
+    // Free lookup tables before final checkpoint and post-import index builds.
+    drop(fk_specs);
+    drop(id_map);
 
-    // Phase 2: open target database with SyncOnCheckpoint durability and commit
-    // validated rows in bounded batches.
-    let mut config = DatabaseConfig::default();
-    if let Some(parent) = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        config.namespace_durability_anchor = Some(parent.to_path_buf());
-    }
-    let mut db = Database::open_with_durability_and_config(
-        stage.work_dir(),
-        DurabilityPolicy::SyncOnCheckpoint,
-        config,
-    )?;
-
-    let batch_size = options.batch_size.get();
-    let checkpoint_interval = options.checkpoint_interval.get() as u64;
-    let mut since_checkpoint: u64 = 0;
-    let mut checkpoints: u64 = 0;
-
-    let mut nodes_iter = nodes_out.into_iter();
-    loop {
-        let batch: Vec<_> = nodes_iter.by_ref().take(batch_size).collect();
-        if batch.is_empty() {
-            break;
-        }
-        let count = batch.len() as u64;
-        db.logical_dump_import_graph_batch(batch, Vec::new())?;
-        since_checkpoint += count;
-        if since_checkpoint >= checkpoint_interval {
-            db.checkpoint()?;
-            checkpoints += 1;
-            since_checkpoint = 0;
-        }
-    }
-
-    let mut rels_iter = rels_out.into_iter();
-    loop {
-        let batch: Vec<_> = rels_iter.by_ref().take(batch_size).collect();
-        if batch.is_empty() {
-            break;
-        }
-        let count = batch.len() as u64;
-        db.logical_dump_import_graph_batch(Vec::new(), batch)?;
-        since_checkpoint += count;
-        if since_checkpoint >= checkpoint_interval {
-            db.checkpoint()?;
-            checkpoints += 1;
-            since_checkpoint = 0;
-        }
-    }
-
-    db.checkpoint()?;
-    checkpoints += 1;
-
-    let mut post_import_statements_executed = 0usize;
-    for statement in &options.post_import_cypher {
-        let trimmed = statement.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        db.query(trimmed)?;
-        post_import_statements_executed += 1;
-    }
-    if post_import_statements_executed > 0 {
-        db.checkpoint()?;
-        checkpoints += 1;
-    }
-
-    drop(db);
-    stage.publish()?;
+    let (checkpoints, post_import_statements_executed) =
+        writer.finish(&options.post_import_cypher)?;
 
     Ok(BulkImportReport {
         nodes_imported,
@@ -412,15 +584,17 @@ pub(super) fn execute(destination: &Path, plan: &BulkImportPlan) -> Result<BulkI
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_node_source(
     source: &NodeCsvSource,
     options: &BulkImportOptions,
-    id_map: &mut HashMap<(String, String), NodeId>,
-    nodes_out: &mut Vec<GraphSnapshotNodeImport>,
+    id_map: &mut IdMap,
+    writer: &mut StreamWriter,
+    fk_specs: &mut Vec<FkSpec>,
     pending_fks: &mut Vec<PendingForeignKey>,
     labels: &mut BTreeSet<String>,
     next_node_id: &mut u64,
-) -> Result<()> {
+) -> Result<u64> {
     let delimiter = source.delimiter.unwrap_or(options.delimiter);
     let array_delimiter = source.array_delimiter.unwrap_or(options.array_delimiter);
     let mut reader = open_reader(&source.path, delimiter, options)?;
@@ -433,6 +607,26 @@ fn load_node_source(
     })?;
     let header = parse_node_header(source, &header_fields)?;
     let expected_cols = header.columns.len();
+
+    let mut fk_spec_ids = Vec::with_capacity(source.foreign_keys.len());
+    for spec in &source.foreign_keys {
+        let idx = u32::try_from(fk_specs.len()).map_err(|_| {
+            semantic_error(
+                &source.path,
+                Some(1),
+                "too many foreign-key column specifications",
+            )
+        })?;
+        fk_specs.push(FkSpec {
+            source_file: source.path.clone(),
+            target_group: spec.target_group.clone(),
+            rel_type: spec.rel_type.clone(),
+        });
+        fk_spec_ids.push(idx);
+    }
+
+    let group_ids = id_map.group_mut(&header.id_group);
+    let mut loaded: u64 = 0;
 
     while let Some(fields) = reader.next_record()? {
         let line = reader.records();
@@ -448,8 +642,7 @@ fn load_node_source(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| semantic_error(&source.path, Some(line), "node ID is empty"))?
-            .to_string();
+            .ok_or_else(|| semantic_error(&source.path, Some(line), "node ID is empty"))?;
 
         let label = match header.label_column {
             Some(idx) => {
@@ -477,8 +670,7 @@ fn load_node_source(
                 .expect("validated non-empty default_label"),
         };
 
-        let key = (header.id_group.clone(), ext_id.clone());
-        if id_map.contains_key(&key) {
+        if group_ids.contains(ext_id) {
             return Err(semantic_error(
                 &source.path,
                 Some(line),
@@ -546,16 +738,13 @@ fn load_node_source(
                     ty,
                     infer_list,
                 } => {
-                    let spec = &source.foreign_keys[*spec_index];
                     let target_key = raw.trim();
                     if !target_key.is_empty() {
                         pending_fks.push(PendingForeignKey {
-                            source_file: source.path.clone(),
+                            spec_idx: fk_spec_ids[*spec_index],
                             line,
                             source_node: node_id,
-                            target_group: spec.target_group.clone(),
-                            target_key: target_key.to_string(),
-                            rel_type: spec.rel_type.clone(),
+                            target_key: CompactKey::from_key(target_key),
                         });
                     }
                     if let Some(name) = property_name {
@@ -574,21 +763,22 @@ fn load_node_source(
             }
         }
 
-        id_map.insert(key, node_id);
-        labels.insert(label.clone());
-        nodes_out.push((node_id, label, properties));
+        group_ids.insert(ext_id, node_id);
+        record_unique(labels, &label);
+        writer.push_node((node_id, label, properties))?;
+        loaded += 1;
     }
-    Ok(())
+    Ok(loaded)
 }
 
 fn load_relationship_source(
     source: &RelationshipCsvSource,
     options: &BulkImportOptions,
-    id_map: &HashMap<(String, String), NodeId>,
-    rels_out: &mut Vec<GraphSnapshotRelationshipImport>,
+    id_map: &IdMap,
+    writer: &mut StreamWriter,
     rel_types: &mut BTreeSet<String>,
     next_rel_id: &mut u64,
-) -> Result<()> {
+) -> Result<u64> {
     let delimiter = source.delimiter.unwrap_or(options.delimiter);
     let array_delimiter = source.array_delimiter.unwrap_or(options.array_delimiter);
     let mut reader = open_reader(&source.path, delimiter, options)?;
@@ -601,6 +791,9 @@ fn load_relationship_source(
     })?;
     let header = parse_relationship_header(source, &header_fields)?;
     let expected_cols = header.columns.len();
+    let source_group = id_map.group(&header.source_group);
+    let target_group = id_map.group(&header.target_group);
+    let mut loaded: u64 = 0;
 
     while let Some(fields) = reader.next_record()? {
         let line = reader.records();
@@ -623,9 +816,8 @@ fn load_relationship_source(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| semantic_error(&source.path, Some(line), ":END_ID is empty"))?;
 
-        let source_node = id_map
-            .get(&(header.source_group.clone(), start_key.to_string()))
-            .copied()
+        let source_node = source_group
+            .and_then(|group| group.get(start_key))
             .ok_or_else(|| {
                 semantic_error(
                     &source.path,
@@ -636,9 +828,8 @@ fn load_relationship_source(
                     ),
                 )
             })?;
-        let target_node = id_map
-            .get(&(header.target_group.clone(), end_key.to_string()))
-            .copied()
+        let target_node = target_group
+            .and_then(|group| group.get(end_key))
             .ok_or_else(|| {
                 semantic_error(
                     &source.path,
@@ -694,10 +885,11 @@ fn load_relationship_source(
         }
 
         let rel_id = next_id(next_rel_id, &source.path, line, "relationship")?;
-        rel_types.insert(rel_type.clone());
-        rels_out.push((rel_id, source_node, target_node, rel_type, properties));
+        record_unique(rel_types, &rel_type);
+        writer.push_rel((rel_id, source_node, target_node, rel_type, properties))?;
+        loaded += 1;
     }
-    Ok(())
+    Ok(loaded)
 }
 
 fn next_id<T>(counter: &mut u64, path: &Path, line: u64, kind: &str) -> Result<T>

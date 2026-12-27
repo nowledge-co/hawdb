@@ -350,3 +350,175 @@ fn fail_closed_on_non_empty_target_duplicates_dangling_and_bad_inputs() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn streaming_multi_batch_mixed_ids_canonical_int_distinctness_and_deferred_fks() {
+    let root = unique_temp_dir("streaming_mixed");
+    // People reference places declared in a LATER CSV source (testing deferred FK
+    // resolution across streaming node batches and checkpoints).
+    let mut people_csv = String::from("id|name|homePlaceId\n");
+    // Mix canonical integers (including i64::MIN) with non-canonical numeric
+    // strings ("01", "+1", "-0", i64::MAX + 1) and string keys; all must stay
+    // distinct from "1" and "0".
+    let ids = [
+        "0",
+        "-0",
+        "1",
+        "01",
+        "+1",
+        "-1",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "p-alpha",
+        "p-beta",
+    ];
+    for (idx, id) in ids.iter().enumerate() {
+        let place_id = (idx % 3) + 1;
+        people_csv.push_str(&format!("{id}|person_{idx}|{place_id}\n"));
+    }
+    for i in 2..40 {
+        let place_id = (i % 10) + 1;
+        people_csv.push_str(&format!("{i}|person_num_{i}|{place_id}\n"));
+    }
+    let people = write_file(&root, "people.csv", &people_csv);
+
+    let mut places_csv = String::from("id|name\n");
+    for i in 1..=10 {
+        places_csv.push_str(&format!("{i}|place_{i}\n"));
+    }
+    let places = write_file(&root, "places.csv", &places_csv);
+
+    let mut knows_csv = String::from("src|dst|since\n");
+    knows_csv.push_str("0|-0|2020\n");
+    knows_csv.push_str("1|01|2021\n");
+    knows_csv.push_str("01|+1|2022\n");
+    knows_csv.push_str("-9223372036854775808|9223372036854775808|2022\n");
+    knows_csv.push_str("p-alpha|p-beta|2023\n");
+    for i in 2..39 {
+        knows_csv.push_str(&format!("{i}|{}|{}\n", i + 1, 2000 + i));
+    }
+    let knows = write_file(&root, "knows.csv", &knows_csv);
+
+    let mut person_src = NodeCsvSource::plain(people, "Person");
+    person_src.id_group = Some("Person".into());
+    person_src.foreign_keys.push(ForeignKeySpec {
+        column: "homePlaceId".into(),
+        target_group: "Place".into(),
+        rel_type: "LIVES_IN".into(),
+        drop_property: true,
+    });
+    let mut place_src = NodeCsvSource::plain(places, "Place");
+    place_src.id_group = Some("Place".into());
+    let rel_src = RelationshipCsvSource::plain(knows, "KNOWS", "Person", "Person");
+
+    let target = root.join("db");
+    let options = BulkImportOptions {
+        delimiter: b'|',
+        batch_size: NonZeroUsize::new(4).unwrap(),
+        checkpoint_interval: NonZeroUsize::new(17).unwrap(),
+        post_import_cypher: vec!["CREATE INDEX ON :Person(name)".to_string()],
+        ..BulkImportOptions::default()
+    };
+    let report = bulk_import(
+        &target,
+        &BulkImportPlan {
+            nodes: vec![person_src, place_src],
+            relationships: vec![rel_src],
+            options,
+        },
+    )
+    .expect("streaming multi-batch import");
+
+    assert_eq!(report.nodes_imported, 48 + 10);
+    assert_eq!(report.foreign_key_relationships_imported, 48);
+    assert_eq!(report.relationships_imported, 42 + 48);
+    assert_eq!(report.labels, vec!["Person", "Place"]);
+    assert_eq!(report.relationship_types, vec!["KNOWS", "LIVES_IN"]);
+    assert_eq!(report.post_import_statements_executed, 1);
+    assert!(report.checkpoints >= 9, "got {}", report.checkpoints);
+
+    let mut db = Database::open(&target).expect("reopen streamed db");
+    let count = db
+        .query("MATCH (p:Person) RETURN count(p) AS c")
+        .expect("count persons");
+    assert_eq!(count.rows[0]["c"], Value::Int(48));
+    let non_canon = db
+        .query("MATCH (a:Person {name: 'person_2'})-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) RETURN b.name AS mid, c.name AS end")
+        .expect("query distinct non-canonical ids");
+    assert_eq!(non_canon.rows.len(), 1);
+    assert_eq!(non_canon.rows[0]["mid"], Value::String("person_3".into()));
+    assert_eq!(non_canon.rows[0]["end"], Value::String("person_4".into()));
+    let fk_check = db
+        .query(
+            "MATCH (p:Person {name: 'person_0'})-[:LIVES_IN]->(pl:Place) RETURN pl.name AS place",
+        )
+        .expect("query deferred fk");
+    assert_eq!(fk_check.rows[0]["place"], Value::String("place_1".into()));
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn streaming_mid_batch_errors_leave_target_clean() {
+    let root = unique_temp_dir("streaming_rollback");
+    // Error in a later batch (after earlier batches were already flushed & checkpointed).
+    let mut bad_nodes_csv = String::from("id:ID(P),age:int,:LABEL\n");
+    for i in 1..=20 {
+        bad_nodes_csv.push_str(&format!("{i},{i},Person\n"));
+    }
+    bad_nodes_csv.push_str("21,not_an_int,Person\n");
+    let bad_nodes = write_file(&root, "bad_nodes.csv", &bad_nodes_csv);
+
+    let new_target = root.join("new_after_err");
+    let options = BulkImportOptions {
+        batch_size: NonZeroUsize::new(3).unwrap(),
+        checkpoint_interval: NonZeroUsize::new(5).unwrap(),
+        ..BulkImportOptions::default()
+    };
+    let err = bulk_import_neo4j_admin(
+        &new_target,
+        [NodeCsvSource::neo4j_admin(bad_nodes)],
+        [],
+        options.clone(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("expected integer"), "{err}");
+    assert!(!new_target.exists());
+
+    // Dangling FK resolved after multiple node batches leaves existing empty dir empty.
+    let mut people_csv = String::from("id|name|homePlaceId\n");
+    for i in 1..=15 {
+        people_csv.push_str(&format!("{i}|p_{i}|{}\n", if i == 14 { 999 } else { 1 }));
+    }
+    let people = write_file(&root, "people_bad_fk.csv", &people_csv);
+    let places = write_file(&root, "places_one.csv", "id|name\n1|Earth\n");
+    let mut person_src = NodeCsvSource::plain(people, "Person");
+    person_src.id_group = Some("Person".into());
+    person_src.foreign_keys.push(ForeignKeySpec {
+        column: "homePlaceId".into(),
+        target_group: "Place".into(),
+        rel_type: "LIVES_IN".into(),
+        drop_property: true,
+    });
+    let mut place_src = NodeCsvSource::plain(places, "Place");
+    place_src.id_group = Some("Place".into());
+
+    let empty_target = root.join("empty_after_fk_err");
+    fs::create_dir(&empty_target).unwrap();
+    let err = bulk_import(
+        &empty_target,
+        &BulkImportPlan {
+            nodes: vec![place_src, person_src],
+            relationships: Vec::new(),
+            options: BulkImportOptions {
+                delimiter: b'|',
+                ..options
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("missing target node"), "{err}");
+    assert!(fs::read_dir(&empty_target).unwrap().next().is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}
