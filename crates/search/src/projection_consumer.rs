@@ -216,8 +216,13 @@ impl From<HawDBError> for SearchProjectionConsumerError {
 
 pub type SearchProjectionConsumerResult<T> = std::result::Result<T, SearchProjectionConsumerError>;
 
+mod progress_bridge;
 mod registry;
 
+#[doc(hidden)]
+pub use progress_bridge::{
+    ConsumerProgressBridge, ConsumerProgressSnapshot, ConsumerWatermark, ProgressBridgeError,
+};
 #[doc(hidden)]
 pub use registry::{
     ConsumerRegistry, LoadedConsumerRegistry, Record, MAX_CONSUMERS, REGISTRY_OBJECT_KEY,
