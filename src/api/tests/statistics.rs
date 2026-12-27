@@ -615,3 +615,87 @@ fn external_optimizer_statistics_refresh_truncates_bounded_paths_instead_of_fail
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn read_only_query_and_stats_refresh_preserve_mvcc_conflicts() {
+    let path = unique_test_dir("stats-refresh-mvcc-read-snapshot");
+    let spill_root = path.join("spill");
+    let mut db = Database::open(&path).unwrap();
+    db.query("CREATE (:Item {id: 1, v: 0})").unwrap();
+
+    // Read-only Cypher query uses snapshot_for_read() without pinning history.
+    let read = db
+        .query_read_only_with_params_bounded(
+            "MATCH (n:Item {id: 1}) RETURN n.v AS v",
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(read.rows.len(), 1);
+
+    // External optimizer statistics refresh also uses snapshot_for_read().
+    let report = db
+        .refresh_optimizer_statistics_external(&crate::OptimizerStatisticsRefreshOptions {
+            memory_budget_bytes: 16 * 1024 * 1024,
+            max_spill_bytes: 256 * 1024 * 1024,
+            max_spill_runs: 1024,
+            max_input_records: 1_000_000,
+            max_generated_facts: 1_000_000,
+            max_path_expansions: 1_000_000,
+            spill_directory: spill_root,
+        })
+        .unwrap();
+    assert!(report.node_records_read >= 1);
+
+    // Verify concurrent writable transactions touching the same node still conflict.
+    let (_rt1, mut tx1) = db.transaction_parts(None).unwrap();
+    let (_rt2, mut tx2) = db.transaction_parts(None).unwrap();
+    let mut g1 = tx1.graph_transaction.take().unwrap();
+    let mut g2 = tx2.graph_transaction.take().unwrap();
+    g1.stage_mutation_with_limits(
+        hawdb_storage::store::GraphMutation::SetNodeProperty {
+            label: "Item".into(),
+            filter: None,
+            property: "v".into(),
+            value: Value::Int(10),
+        },
+        hawdb_storage::store::MutationLimits::default(),
+    )
+    .unwrap();
+    g2.stage_mutation_with_limits(
+        hawdb_storage::store::GraphMutation::SetNodeProperty {
+            label: "Item".into(),
+            filter: None,
+            property: "v".into(),
+            value: Value::Int(20),
+        },
+        hawdb_storage::store::MutationLimits::default(),
+    )
+    .unwrap();
+    assert!(!g1.is_read_only());
+    assert!(!g2.is_read_only());
+    let mut rt = db.runtime.get_mut().unwrap();
+    let rt_ref = &mut *rt;
+    rt_ref
+        .store
+        .commit_mutation_transaction_and_relational(
+            &mut rt_ref.catalog,
+            *g1,
+            hawdb_storage::relational::RelationalTransaction::default(),
+            hawdb_storage::store::MutationLimits::default(),
+        )
+        .unwrap();
+    let err = rt_ref
+        .store
+        .commit_mutation_transaction_and_relational(
+            &mut rt_ref.catalog,
+            *g2,
+            hawdb_storage::relational::RelationalTransaction::default(),
+            hawdb_storage::store::MutationLimits::default(),
+        )
+        .unwrap_err();
+    assert!(err.is_retryable_transaction_conflict(), "{err:?}");
+    drop(rt);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

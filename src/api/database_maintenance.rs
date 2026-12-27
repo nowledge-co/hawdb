@@ -1698,7 +1698,9 @@ impl Database {
             }
             let (_view, pin) = Self::pin_runtime_read_view(&branch_runtime);
             (
-                branch_runtime.store.snapshot(),
+                // Read-only statistics scan: physical retention is already held
+                // by `pin`, so avoid pinning MVCC conflict history (#2163).
+                branch_runtime.store.snapshot_for_read(),
                 branch_runtime.store.advanced_statistics_dirty_snapshot(),
                 branch_runtime.catalog.clone(),
                 branch_runtime.store.is_out_of_core(),

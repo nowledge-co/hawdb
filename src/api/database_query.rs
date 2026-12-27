@@ -45,7 +45,9 @@ impl Database {
                 ));
             }
             let mut catalog = self.runtime.get()?.catalog.clone();
-            let mut store = self.runtime.get()?.store.snapshot();
+            // Mutations were already rejected above; avoid pinning MVCC
+            // conflict history while executing this read-only query (#2163).
+            let mut store = self.runtime.get()?.store.snapshot_for_read();
             let parameters = BTreeMap::new();
             let memory = executor::ExecutionMemoryConfig::default();
             let mut external = executor::NoExternalReadOperator;
