@@ -45,22 +45,75 @@ impl Hasher for IdentityHasher {
 type IdentityBuildHasher = BuildHasherDefault<IdentityHasher>;
 
 #[derive(Debug, Default)]
+struct GraphSlotNames {
+    nodes: Vec<String>,
+    relationships: Vec<String>,
+}
+
+impl GraphSlotNames {
+    fn from_binding(binding: &Binding) -> Option<Box<Self>> {
+        if binding.nodes.is_empty() && binding.relationships.is_empty() {
+            return None;
+        }
+        Some(Box::new(Self {
+            nodes: binding.nodes.keys().map(str::to_owned).collect(),
+            relationships: binding.relationships.keys().map(str::to_owned).collect(),
+        }))
+    }
+
+    fn matches(&self, binding: &Binding) -> bool {
+        self.nodes.len() == binding.nodes.len()
+            && self.relationships.len() == binding.relationships.len()
+            && self
+                .nodes
+                .iter()
+                .map(String::as_str)
+                .eq(binding.nodes.keys())
+            && self
+                .relationships
+                .iter()
+                .map(String::as_str)
+                .eq(binding.relationships.keys())
+    }
+
+    fn memory_bytes(binding: &Binding) -> usize {
+        if binding.nodes.is_empty() && binding.relationships.is_empty() {
+            return 0;
+        }
+        let slot_bytes = |name: &str| std::mem::size_of::<String>().saturating_add(name.len());
+        std::mem::size_of::<Self>().saturating_add(
+            binding
+                .nodes
+                .keys()
+                .chain(binding.relationships.keys())
+                .fold(0usize, |total, name| total.saturating_add(slot_bytes(name))),
+        )
+    }
+}
+
+#[derive(Debug, Default)]
 struct DistinctSchemaInterner {
     schemas: Vec<Vec<String>>,
+    graph_schemas: Vec<Option<Box<GraphSlotNames>>>,
     memory_bytes: usize,
 }
 
 impl DistinctSchemaInterner {
     fn find(&self, binding: &Binding) -> Option<usize> {
-        self.schemas
-            .iter()
-            .position(|schema| schema.iter().eq(binding.values.keys()))
+        (0..self.schemas.len()).find(|&schema_id| self.matches(schema_id, binding))
     }
 
     fn matches(&self, schema_id: usize, binding: &Binding) -> bool {
-        self.schemas.get(schema_id).is_some_and(|schema| {
-            schema.len() == binding.values.len() && schema.iter().eq(binding.values.keys())
-        })
+        let Some(schema) = self.schemas.get(schema_id) else {
+            return false;
+        };
+        if schema.len() != binding.values.len() || !schema.iter().eq(binding.values.keys()) {
+            return false;
+        }
+        match self.graph_schemas.get(schema_id).and_then(Option::as_deref) {
+            None => binding.nodes.is_empty() && binding.relationships.is_empty(),
+            Some(graph) => graph.matches(binding),
+        }
     }
 
     fn next_schema_memory_bytes(binding: &Binding) -> usize {
@@ -72,11 +125,15 @@ impl DistinctSchemaInterner {
                     .saturating_add(std::mem::size_of::<String>())
                     .saturating_add(name.len())
             })
+            .saturating_add(GraphSlotNames::memory_bytes(binding))
     }
 
     fn insert(&mut self, binding: &Binding, memory_bytes: usize) -> usize {
         let schema_id = self.schemas.len();
         self.schemas.push(binding.values.keys().cloned().collect());
+        self.graph_schemas
+            .push(GraphSlotNames::from_binding(binding));
+        debug_assert_eq!(self.schemas.len(), self.graph_schemas.len());
         self.memory_bytes = self.memory_bytes.saturating_add(memory_bytes);
         schema_id
     }
@@ -147,6 +204,35 @@ fn ordered_distinct_values_bytes(values: &BTreeMap<String, Value>) -> usize {
     )
 }
 
+fn ordered_distinct_entity_ids_bytes(binding: &Binding) -> usize {
+    let slot_bytes = |name: &str| std::mem::size_of::<(String, u64)>().saturating_add(name.len());
+    binding
+        .nodes
+        .keys()
+        .chain(binding.relationships.keys())
+        .fold(0usize, |total, name| total.saturating_add(slot_bytes(name)))
+}
+
+fn ordered_distinct_entities_match(
+    last_node_ids: &[(String, u64)],
+    last_rel_ids: &[(String, u64)],
+    binding: &Binding,
+) -> bool {
+    last_node_ids.len() == binding.nodes.len()
+        && last_rel_ids.len() == binding.relationships.len()
+        && last_node_ids
+            .iter()
+            .map(|(name, id)| (name.as_str(), *id))
+            .eq(binding.nodes.iter().map(|(name, node)| (name, node.id.0)))
+        && last_rel_ids
+            .iter()
+            .map(|(name, id)| (name.as_str(), *id))
+            .eq(binding
+                .relationships
+                .iter()
+                .map(|(name, rel)| (name, rel.id.0)))
+}
+
 /// O(1)-memory streaming distinct when upstream rows are guaranteed ordered on
 /// all output value columns (#2341).
 pub fn stream_ordered_distinct_batches<P>(
@@ -176,6 +262,8 @@ pub fn stream_ordered_distinct_batches<P>(
         ),
     );
     let mut last_values: Option<BTreeMap<String, Value>> = None;
+    let mut last_node_ids: Vec<(String, u64)> = Vec::new();
+    let mut last_rel_ids: Vec<(String, u64)> = Vec::new();
     let mut last_bytes = 0usize;
     let mut input_rows = 0usize;
     let mut emitted_rows = 0usize;
@@ -184,24 +272,43 @@ pub fn stream_ordered_distinct_batches<P>(
         for binding in batch {
             runtime_checkpoint(context.task_context)?;
             input_rows = input_rows.saturating_add(1);
-            if last_values
-                .as_ref()
-                .is_some_and(|prev| prev == &binding.values)
-            {
+            if last_values.as_ref().is_some_and(|prev| {
+                prev == &binding.values
+                    && ordered_distinct_entities_match(&last_node_ids, &last_rel_ids, &binding)
+            }) {
                 continue;
             }
-            let next_bytes = ordered_distinct_values_bytes(&binding.values);
+            let next_bytes = ordered_distinct_values_bytes(&binding.values)
+                .saturating_add(ordered_distinct_entity_ids_bytes(&binding));
             ensure_operator_item_fits("DistinctExec", next_bytes, &tracker)?;
             // Drop and release the previous comparison state before charging
             // and cloning the next row so old and new copies never overlap in
             // memory and budget refusal never clones `binding.values`.
             last_values = None;
+            last_node_ids.clear();
+            last_rel_ids.clear();
             if last_bytes > 0 {
                 tracker.release(last_bytes);
                 last_bytes = 0;
             }
             tracker.try_charge(next_bytes)?;
             last_values = Some(binding.values.clone());
+            if !binding.nodes.is_empty() {
+                last_node_ids.extend(
+                    binding
+                        .nodes
+                        .iter()
+                        .map(|(name, node)| (name.to_owned(), node.id.0)),
+                );
+            }
+            if !binding.relationships.is_empty() {
+                last_rel_ids.extend(
+                    binding
+                        .relationships
+                        .iter()
+                        .map(|(name, rel)| (name.to_owned(), rel.id.0)),
+                );
+            }
             last_bytes = next_bytes;
             emitted_rows = emitted_rows.saturating_add(1);
             if output.push(binding, emit)? == BatchControl::Stop {
@@ -217,6 +324,8 @@ pub fn stream_ordered_distinct_batches<P>(
         Ok(BatchControl::Continue)
     })?;
     drop(last_values);
+    drop(last_node_ids);
+    drop(last_rel_ids);
     tracker.reset();
     context
         .observer
@@ -320,6 +429,18 @@ impl<'a> DistinctOperator<'a> {
         for value in binding.values.values() {
             value.hash(&mut hasher);
         }
+        if !binding.nodes.is_empty() {
+            binding.nodes.len().hash(&mut hasher);
+            for (_, node) in binding.nodes.iter() {
+                node.id.0.hash(&mut hasher);
+            }
+        }
+        if !binding.relationships.is_empty() {
+            binding.relationships.len().hash(&mut hasher);
+            for (_, rel) in binding.relationships.iter() {
+                rel.id.0.hash(&mut hasher);
+            }
+        }
         hasher.finish()
     }
 
@@ -329,7 +450,18 @@ impl<'a> DistinctOperator<'a> {
         };
         let matches = |index: usize| {
             let entry = &self.entries[index];
-            entry.schema_id == schema_id && entry.values.iter().eq(binding.values.values())
+            entry.schema_id == schema_id
+                && entry.values.iter().eq(binding.values.values())
+                && entry
+                    .nodes
+                    .values()
+                    .map(|node| node.id.0)
+                    .eq(binding.nodes.values().map(|node| node.id.0))
+                && entry
+                    .relationships
+                    .values()
+                    .map(|rel| rel.id.0)
+                    .eq(binding.relationships.values().map(|rel| rel.id.0))
         };
         match bucket {
             DistinctBucket::Single(index) => matches(*index),
@@ -623,6 +755,18 @@ fn spill_distinct_run(
         left.schema_id
             .cmp(&right.schema_id)
             .then_with(|| left.values.cmp(&right.values))
+            .then_with(|| {
+                left.nodes
+                    .values()
+                    .map(|node| node.id.0)
+                    .cmp(right.nodes.values().map(|node| node.id.0))
+            })
+            .then_with(|| {
+                left.relationships
+                    .values()
+                    .map(|rel| rel.id.0)
+                    .cmp(right.relationships.values().map(|rel| rel.id.0))
+            })
     });
     for entry in sorted {
         runtime_checkpoint(task_context)?;
@@ -678,12 +822,28 @@ struct DistinctRunRow {
 
 impl DistinctRunRow {
     fn cmp_key(&self, other: &Self) -> Ordering {
-        self.schema_id.cmp(&other.schema_id).then_with(|| {
-            self.binding
-                .values
-                .values()
-                .cmp(other.binding.values.values())
-        })
+        self.schema_id
+            .cmp(&other.schema_id)
+            .then_with(|| {
+                self.binding
+                    .values
+                    .values()
+                    .cmp(other.binding.values.values())
+            })
+            .then_with(|| {
+                self.binding
+                    .nodes
+                    .values()
+                    .map(|node| node.id.0)
+                    .cmp(other.binding.nodes.values().map(|node| node.id.0))
+            })
+            .then_with(|| {
+                self.binding
+                    .relationships
+                    .values()
+                    .map(|rel| rel.id.0)
+                    .cmp(other.binding.relationships.values().map(|rel| rel.id.0))
+            })
     }
 }
 

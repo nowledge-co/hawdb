@@ -471,3 +471,186 @@ fn elastic_distinct_spill_matches_fixed_results_with_competing_memory() {
     drop((owner, other));
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }
+
+#[test]
+fn distinct_deduplicates_node_and_relationship_slots_by_identity_in_memory_and_spill() {
+    use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
+
+    let node = |id: u64, tag: &str| {
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.nodes.insert(
+            "n".to_string(),
+            NodeRecord {
+                id: NodeId(id),
+                labels: std::collections::BTreeSet::new(),
+                properties: BTreeMap::from([("tag".to_string(), Value::String(tag.to_string()))]),
+            },
+        );
+        binding
+    };
+    let rel = |id: u64, tag: &str| {
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.relationships.insert(
+            "n".to_string(),
+            RelRecord {
+                id: RelId(id),
+                rel_type: hawdb_core::RelTypeId(1),
+                source: NodeId(1),
+                target: NodeId(2),
+                properties: BTreeMap::from([("tag".to_string(), Value::String(tag.to_string()))]),
+            },
+        );
+        binding
+    };
+    let null_value = || Binding::scalar("n", Value::Null);
+
+    let wide = "x".repeat(256);
+    let rows = vec![
+        node(1, &format!("first-{wide}")),
+        node(1, &format!("second-{wide}")),
+        node(2, &format!("first-{wide}")),
+        rel(10, &format!("r-first-{wide}")),
+        rel(10, &format!("r-second-{wide}")),
+        rel(20, &format!("r-first-{wide}")),
+        null_value(),
+        null_value(),
+    ];
+
+    for spill in [false, true] {
+        let directory = Directory::new();
+        let mut memory = memory(&directory, spill);
+        memory.batch_payload_bytes = NonZeroUsize::new(4096).unwrap();
+        if spill {
+            memory.blocking_operator_bytes = NonZeroUsize::new(1800).unwrap();
+            memory.max_spill_runs = NonZeroUsize::new(64).unwrap();
+        } else {
+            memory.blocking_operator_bytes = NonZeroUsize::new(16 * 1024).unwrap();
+        }
+        let ledger = QueryMemoryLedger::for_query(&memory, None).unwrap();
+        let reports = Reports::default();
+        let catalog = Catalog::default();
+        let mut source = Rows(rows.clone());
+        let mut actual = Vec::new();
+        stream_distinct_batches(
+            &(),
+            &mut source,
+            BlockingExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &reports,
+                graph: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                actual.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(actual.len(), 5, "spill={spill}");
+        assert_eq!(actual[0].nodes.get("n").unwrap().id, NodeId(1));
+        assert_eq!(
+            actual[0].nodes.get("n").unwrap().properties.get("tag"),
+            Some(&Value::String(format!("first-{wide}")))
+        );
+        assert_eq!(actual[1].nodes.get("n").unwrap().id, NodeId(2));
+        assert_eq!(actual[2].relationships.get("n").unwrap().id, RelId(10));
+        assert_eq!(
+            actual[2]
+                .relationships
+                .get("n")
+                .unwrap()
+                .properties
+                .get("tag"),
+            Some(&Value::String(format!("r-first-{wide}")))
+        );
+        assert_eq!(actual[3].relationships.get("n").unwrap().id, RelId(20));
+        assert_eq!(actual[4].values.get("n"), Some(&Value::Null));
+        if spill {
+            assert!(reports.0.borrow()[0].spill_run_count > 0);
+            assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+        }
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+}
+
+#[test]
+fn ordered_distinct_distinguishes_graph_slots_by_entity_identity() {
+    use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
+
+    let node = |id: u64, tag: &str| {
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.nodes.insert(
+            "n".to_string(),
+            NodeRecord {
+                id: NodeId(id),
+                labels: std::collections::BTreeSet::new(),
+                properties: BTreeMap::from([("tag".to_string(), Value::String(tag.to_string()))]),
+            },
+        );
+        binding
+    };
+    let rel = |id: u64, tag: &str| {
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.relationships.insert(
+            "r".to_string(),
+            RelRecord {
+                id: RelId(id),
+                rel_type: hawdb_core::RelTypeId(1),
+                source: NodeId(1),
+                target: NodeId(2),
+                properties: BTreeMap::from([("tag".to_string(), Value::String(tag.to_string()))]),
+            },
+        );
+        binding
+    };
+    let rows = vec![
+        node(1, "first"),
+        node(1, "second"),
+        node(2, "first"),
+        node(2, "second"),
+        rel(10, "r-first"),
+        rel(10, "r-second"),
+        rel(20, "r-first"),
+    ];
+    let directory = Directory::new();
+    let mut memory = memory(&directory, false);
+    memory.batch_payload_bytes = NonZeroUsize::new(4096).unwrap();
+    memory.blocking_operator_bytes = NonZeroUsize::new(16 * 1024).unwrap();
+    let ledger = QueryMemoryLedger::for_query(&memory, None).unwrap();
+    let reports = Reports::default();
+    let catalog = Catalog::default();
+    let mut source = Rows(rows);
+    let mut actual = Vec::new();
+    stream_ordered_distinct_batches(
+        &(),
+        &mut source,
+        BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &reports,
+            graph: None,
+        },
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            actual.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(actual.len(), 4);
+    assert_eq!(actual[0].nodes.get("n").unwrap().id, NodeId(1));
+    assert_eq!(
+        actual[0].nodes.get("n").unwrap().properties.get("tag"),
+        Some(&Value::String("first".to_string()))
+    );
+    assert_eq!(actual[1].nodes.get("n").unwrap().id, NodeId(2));
+    assert_eq!(actual[2].relationships.get("r").unwrap().id, RelId(10));
+    assert_eq!(actual[3].relationships.get("r").unwrap().id, RelId(20));
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
