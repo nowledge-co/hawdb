@@ -122,6 +122,7 @@ mod native_file_identity;
 #[doc(hidden)]
 pub mod ownership;
 pub mod persistent_format;
+pub mod ports;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod power_loss;
