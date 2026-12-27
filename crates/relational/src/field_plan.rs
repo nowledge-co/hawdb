@@ -86,17 +86,17 @@ pub fn resolve_relational_order_target<'a>(
 
 #[derive(Clone)]
 pub struct RelationalFieldPlan {
-    scan_fields: BTreeMap<String, Arc<[usize]>>,
-    scan_hydration_fields: BTreeMap<String, Arc<[usize]>>,
-    output_fields: BTreeMap<String, Arc<[usize]>>,
-    output_hydration_fields: BTreeMap<String, Arc<[usize]>>,
+    scan_fields: Arc<BTreeMap<String, Arc<[usize]>>>,
+    scan_hydration_fields: Arc<BTreeMap<String, Arc<[usize]>>>,
+    output_fields: Arc<BTreeMap<String, Arc<[usize]>>>,
+    output_hydration_fields: Arc<BTreeMap<String, Arc<[usize]>>>,
 }
 
 impl RelationalFieldPlan {
     pub(crate) fn all_columns(table: &str, count: usize) -> Self {
-        let fields: Arc<[usize]> = (0..count).collect::<Vec<_>>().into();
-        let one = BTreeMap::from([(table.to_owned(), fields)]);
-        Self::new(one.clone(), one.clone(), one)
+        let fields: Arc<[usize]> = Arc::from_iter(0..count);
+        let one = Arc::new(BTreeMap::from([(table.to_owned(), fields)]));
+        Self::new(Arc::clone(&one), Arc::clone(&one), one)
     }
 
     pub(crate) fn apply_access_coverage(
@@ -123,15 +123,16 @@ impl RelationalFieldPlan {
     }
 
     fn new(
-        scan_fields: BTreeMap<String, Arc<[usize]>>,
-        scan_hydration_fields: BTreeMap<String, Arc<[usize]>>,
-        output_fields: BTreeMap<String, Arc<[usize]>>,
+        scan_fields: Arc<BTreeMap<String, Arc<[usize]>>>,
+        scan_hydration_fields: Arc<BTreeMap<String, Arc<[usize]>>>,
+        output_fields: Arc<BTreeMap<String, Arc<[usize]>>>,
     ) -> Self {
+        let output_hydration_fields = Arc::clone(&output_fields);
         Self {
             scan_fields,
             scan_hydration_fields,
-            output_hydration_fields: output_fields.clone(),
             output_fields,
+            output_hydration_fields,
         }
     }
 
@@ -219,7 +220,7 @@ pub fn plan_relational_execution_field_plan(
 ) -> Result<RelationalFieldPlan> {
     let has_aggregate =
         select.having.is_some() || select.projection.iter().any(projection_contains_aggregate);
-    let output_fields = plan_requested_fields(select, state)?;
+    let output_fields = Arc::new(plan_requested_fields(select, state)?);
     let projects_before_order = order_by_uses_expression_alias(select)?;
     let defers_output_fields = (!select.order_by.is_empty()
         && !select.distinct
@@ -227,15 +228,31 @@ pub fn plan_relational_execution_field_plan(
         && !projects_before_order)
         || has_aggregate
         || !select.group_by.is_empty();
-    let scan_fields = if defers_output_fields && !streams_ordered_rows {
-        plan_scan_fields(select, state)?
+    let shared_scan_output = !(defers_output_fields && !streams_ordered_rows);
+    let scan_fields = if shared_scan_output {
+        Arc::clone(&output_fields)
     } else {
-        output_fields.clone()
+        Arc::new(plan_scan_fields(select, state)?)
     };
-    let scan_hydration_fields = plan_scan_hydration_fields(select, state, &scan_fields)?;
-    let mut plan = RelationalFieldPlan::new(scan_fields, scan_hydration_fields, output_fields);
-    plan.output_hydration_fields = plan_scan_hydration_fields(select, state, &plan.output_fields)?;
-    Ok(plan)
+    let has_metadata_candidate = select_has_metadata_only_candidate(select);
+    let scan_hydration_fields = if has_metadata_candidate {
+        Arc::new(plan_scan_hydration_fields(select, state, &scan_fields)?)
+    } else {
+        Arc::clone(&scan_fields)
+    };
+    let output_hydration_fields = if shared_scan_output {
+        Arc::clone(&scan_hydration_fields)
+    } else if has_metadata_candidate {
+        Arc::new(plan_scan_hydration_fields(select, state, &output_fields)?)
+    } else {
+        Arc::clone(&output_fields)
+    };
+    Ok(RelationalFieldPlan {
+        scan_fields,
+        scan_hydration_fields,
+        output_fields,
+        output_hydration_fields,
+    })
 }
 
 pub fn single_count_distinct_column(
@@ -452,12 +469,132 @@ fn plan_scan_hydration_fields(
         .collect())
 }
 
+enum FieldSet {
+    Inline(u64),
+    Heap(BTreeSet<usize>),
+}
+
+impl FieldSet {
+    fn for_column_count(count: usize) -> Self {
+        if count <= u64::BITS as usize {
+            Self::Inline(0)
+        } else {
+            Self::Heap(BTreeSet::new())
+        }
+    }
+
+    fn insert(&mut self, ordinal: usize) {
+        match self {
+            Self::Inline(bits) => *bits |= 1u64 << ordinal,
+            Self::Heap(set) => {
+                set.insert(ordinal);
+            }
+        }
+    }
+
+    fn extend_range(&mut self, count: usize) {
+        match self {
+            Self::Inline(bits) => {
+                if count == u64::BITS as usize {
+                    *bits = u64::MAX;
+                } else {
+                    *bits |= (1u64 << count) - 1;
+                }
+            }
+            Self::Heap(set) => set.extend(0..count),
+        }
+    }
+
+    fn into_arc_slice(self) -> Arc<[usize]> {
+        match self {
+            Self::Inline(mut bits) => {
+                let mut ordinals = [0usize; u64::BITS as usize];
+                let mut len = 0;
+                while bits != 0 {
+                    ordinals[len] = bits.trailing_zeros() as usize;
+                    len += 1;
+                    bits &= bits - 1;
+                }
+                Arc::from(&ordinals[..len])
+            }
+            Self::Heap(set) => Arc::from_iter(set),
+        }
+    }
+}
+
+fn is_metadata_only_function_expr(expression: &SqlExpression) -> bool {
+    matches!(
+        expression,
+        Expr {
+            kind: ExprKind::Function {
+                name,
+                arguments,
+                distinct: false,
+                filter: None,
+            },
+            ..
+        } if matches!(name.as_str(), "count" | "octet_length")
+            && matches!(
+                arguments.as_slice(),
+                [SqlFunctionArgument::Expression(Expr {
+                    kind: ExprKind::Column(_),
+                    ..
+                })]
+            )
+    )
+}
+
+fn expression_has_metadata_only_candidate(expression: &SqlExpression) -> bool {
+    let mut found = false;
+    expression.visit(&mut |node| {
+        if !found && is_metadata_only_function_expr(node) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn select_has_metadata_only_candidate(select: &SelectStatement) -> bool {
+    for projection in &select.projection {
+        if let SelectProjection::Expression { expression, .. } = projection
+            && !matches!(expression.kind, ExprKind::Column(_))
+            && expression_has_metadata_only_candidate(expression)
+        {
+            return true;
+        }
+    }
+    if let Some(having) = &select.having
+        && expression_has_metadata_only_candidate(having)
+    {
+        return true;
+    }
+    if let Some(selection) = &select.selection
+        && expression_has_metadata_only_candidate(selection)
+    {
+        return true;
+    }
+    if let Some(predicate) = &select.subquery_predicate {
+        let mut found = false;
+        predicate.visit_scalar_expressions(&mut |expression| {
+            if !found && expression_has_metadata_only_candidate(expression) {
+                found = true;
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    select
+        .joins
+        .iter()
+        .any(|join| expression_has_metadata_only_candidate(&join.on))
+}
+
 fn plan_fields(
     select: &SelectStatement,
     state: &RelationalState,
     include_projection: bool,
 ) -> Result<BTreeMap<String, Arc<[usize]>>> {
-    let mut bindings = Vec::with_capacity(select.joins.len() + 1);
     let base_schema = state
         .table_schema(&select.from_table().name)
         .ok_or_else(|| {
@@ -466,14 +603,33 @@ fn plan_fields(
                 select.from_table().name
             ))
         })?;
-    bindings.push(FieldBinding {
+    let base_binding = FieldBinding {
         table: &select.from_table().name,
         qualifier: select
             .from_alias
             .as_deref()
             .unwrap_or(&select.from_table().name),
         schema: base_schema,
-    });
+    };
+    if select.joins.is_empty() {
+        let bindings = [base_binding];
+        let mut single_set = FieldSet::for_column_count(base_schema.columns.len());
+        visit_select_field_ordinals(select, state, &bindings, include_projection, &mut |event| {
+            match event {
+                FieldEvent::Wildcard(binding) => {
+                    single_set.extend_range(binding.schema.columns.len());
+                }
+                FieldEvent::Column(_, ordinal) => single_set.insert(ordinal),
+            }
+        })?;
+        return Ok(BTreeMap::from([(
+            select.from_table().name.clone(),
+            single_set.into_arc_slice(),
+        )]));
+    }
+
+    let mut bindings = Vec::with_capacity(select.joins.len() + 1);
+    bindings.push(base_binding);
     for join in &select.joins {
         let schema = state.table_schema(&join.table.name).ok_or_else(|| {
             HawDBError::Semantic(format!("unknown relational table {}", join.table.name))
@@ -484,21 +640,71 @@ fn plan_fields(
             schema,
         });
     }
-    let mut planned = bindings
-        .iter()
-        .map(|binding| (binding.table.to_string(), BTreeSet::new()))
-        .collect::<BTreeMap<_, _>>();
-    let mut columns = Vec::new();
-    let mut subquery_columns = Vec::new();
+    let mut planned: BTreeMap<&str, FieldSet> = BTreeMap::new();
+    for binding in &bindings {
+        planned
+            .entry(binding.table)
+            .or_insert_with(|| FieldSet::for_column_count(binding.schema.columns.len()));
+    }
+    visit_select_field_ordinals(select, state, &bindings, include_projection, &mut |event| {
+        match event {
+            FieldEvent::Wildcard(binding) => {
+                planned
+                    .get_mut(binding.table)
+                    .expect("field plan contains every binding")
+                    .extend_range(binding.schema.columns.len());
+            }
+            FieldEvent::Column(table, ordinal) => {
+                planned
+                    .get_mut(table)
+                    .expect("resolved table has a field plan")
+                    .insert(ordinal);
+            }
+        }
+    })?;
+    Ok(planned
+        .into_iter()
+        .map(|(table, fields)| (table.to_string(), fields.into_arc_slice()))
+        .collect())
+}
+
+enum FieldEvent<'a> {
+    Wildcard(&'a FieldBinding<'a>),
+    Column(&'a str, usize),
+}
+
+fn record_expression_columns<'a>(
+    expression: &SqlExpression,
+    bindings: &'a [FieldBinding<'a>],
+    on_event: &mut impl FnMut(FieldEvent<'a>),
+) -> Result<()> {
+    let mut error = None;
+    expression.visit(&mut |node| {
+        if error.is_none()
+            && let Some(column) = node.as_column()
+        {
+            match resolve_field_binding(column, bindings) {
+                Ok((table, ordinal)) => on_event(FieldEvent::Column(table, ordinal)),
+                Err(err) => error = Some(err),
+            }
+        }
+    });
+    error.map_or(Ok(()), Err)
+}
+
+fn visit_select_field_ordinals<'a>(
+    select: &'a SelectStatement,
+    state: &RelationalState,
+    bindings: &'a [FieldBinding<'a>],
+    include_projection: bool,
+    on_event: &mut impl FnMut(FieldEvent<'a>),
+) -> Result<()> {
     if include_projection {
         for projection in &select.projection {
             match projection {
                 SelectProjection::Wildcard => {
-                    for binding in &bindings {
-                        planned
-                            .get_mut(binding.table)
-                            .expect("field plan contains every binding")
-                            .extend(0..binding.schema.columns.len());
+                    for binding in bindings {
+                        on_event(FieldEvent::Wildcard(binding));
                     }
                 }
                 SelectProjection::Expression {
@@ -508,9 +714,12 @@ fn plan_fields(
                             ..
                         },
                     ..
-                } => columns.push(name),
+                } => {
+                    let (table, ordinal) = resolve_field_binding(name, bindings)?;
+                    on_event(FieldEvent::Column(table, ordinal));
+                }
                 SelectProjection::Expression { expression, .. } => {
-                    collect_expression_columns(expression, &mut columns)
+                    record_expression_columns(expression, bindings, on_event)?;
                 }
             }
         }
@@ -523,14 +732,40 @@ fn plan_fields(
             if let SelectProjection::Expression { expression, .. } = projection
                 && (select.having.is_some() || expression_contains_aggregate(expression))
             {
-                collect_expression_columns(expression, &mut columns);
+                record_expression_columns(expression, bindings, on_event)?;
             }
         }
     }
     if let Some(selection) = &select.selection {
-        collect_expression_columns(selection, &mut columns);
+        record_expression_columns(selection, bindings, on_event)?;
+    }
+    if let Some(having) = &select.having {
+        record_expression_columns(having, bindings, on_event)?;
+    }
+    for join in &select.joins {
+        record_expression_columns(&join.on, bindings, on_event)?;
+    }
+    for column in &select.group_by {
+        let (table, ordinal) = resolve_field_binding(column, bindings)?;
+        on_event(FieldEvent::Column(table, ordinal));
+    }
+    for item in &select.order_by {
+        match resolve_relational_order_target(select, item)? {
+            RelationalOrderTarget::InputColumn(column) => {
+                let (table, ordinal) = resolve_field_binding(column, bindings)?;
+                on_event(FieldEvent::Column(table, ordinal));
+            }
+            RelationalOrderTarget::ProjectionColumn { column, .. } => {
+                let (table, ordinal) = resolve_field_binding(column, bindings)?;
+                on_event(FieldEvent::Column(table, ordinal));
+            }
+            RelationalOrderTarget::ProjectionExpression { expression, .. } => {
+                record_expression_columns(expression, bindings, on_event)?;
+            }
+        }
     }
     if let Some(predicate) = &select.subquery_predicate {
+        let mut subquery_columns = Vec::new();
         predicate.visit_scalar_expressions(&mut |expression| {
             expression.visit(&mut |expression| {
                 if let ExprKind::Column(column) = &expression.kind {
@@ -538,38 +773,13 @@ fn plan_fields(
                 }
             });
         });
-        collect_subquery_correlation_columns(predicate, &bindings, state, &mut subquery_columns)?;
-    }
-    if let Some(having) = &select.having {
-        collect_expression_columns(having, &mut columns);
-    }
-    for join in &select.joins {
-        collect_expression_columns(&join.on, &mut columns);
-    }
-    columns.extend(select.group_by.iter());
-    for item in &select.order_by {
-        match resolve_relational_order_target(select, item)? {
-            RelationalOrderTarget::InputColumn(column) => columns.push(column),
-            RelationalOrderTarget::ProjectionColumn { column, .. } => {
-                columns.push(column);
-            }
-            RelationalOrderTarget::ProjectionExpression { expression, .. } => {
-                collect_expression_columns(expression, &mut columns)
-            }
+        collect_subquery_correlation_columns(predicate, bindings, state, &mut subquery_columns)?;
+        for column in &subquery_columns {
+            let (table, ordinal) = resolve_field_binding(column, bindings)?;
+            on_event(FieldEvent::Column(table, ordinal));
         }
     }
-    columns.extend(subquery_columns.iter());
-    for column in columns {
-        let first = resolve_field_binding(column, &bindings)?;
-        planned
-            .get_mut(first.0)
-            .expect("resolved table has a field plan")
-            .insert(first.1);
-    }
-    Ok(planned
-        .into_iter()
-        .map(|(table, fields)| (table, Arc::from(fields.into_iter().collect::<Vec<_>>())))
-        .collect())
+    Ok(())
 }
 
 fn collect_subquery_correlation_columns(
@@ -824,23 +1034,9 @@ fn collect_expression_hydration_columns(
             ..
         } => value_columns.push(column.clone()),
         Expr {
-            kind:
-                ExprKind::Function {
-                    name,
-                    arguments,
-                    distinct: false,
-                    filter: None,
-                },
+            kind: ExprKind::Function { arguments, .. },
             ..
-        } if matches!(name.as_str(), "count" | "octet_length")
-            && matches!(
-                arguments.as_slice(),
-                [SqlFunctionArgument::Expression(Expr {
-                    kind: ExprKind::Column(_),
-                    ..
-                })]
-            ) =>
-        {
+        } if is_metadata_only_function_expr(expression) => {
             let [SqlFunctionArgument::Expression(Expr {
                 kind: ExprKind::Column(column),
                 ..
@@ -926,17 +1122,6 @@ fn collect_expression_hydration_columns(
             collect_expression_hydration_columns(pattern, metadata_columns, value_columns);
         }
     }
-}
-
-fn collect_expression_columns<'a>(
-    expression: &'a SqlExpression,
-    output: &mut Vec<&'a SqlColumnRef>,
-) {
-    expression.visit(&mut |expression| {
-        if let Some(column) = expression.as_column() {
-            output.push(column);
-        }
-    });
 }
 
 #[cfg(test)]
