@@ -25,10 +25,81 @@ use hawdb_storage::relational::{
     RelationalScalarType, RelationalTableSchema, RelationalValue, RelationalValueRef,
 };
 
+const INLINE_MULTI_SLOTS: usize = 4;
+
+enum MultiSlots {
+    Inline {
+        slots: [(usize, usize); INLINE_MULTI_SLOTS],
+        len: usize,
+    },
+    Heap(Box<[(usize, usize)]>),
+}
+
+impl MultiSlots {
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Inline { slots, len } => &slots[..*len],
+            Self::Heap(slots) => slots,
+        }
+    }
+}
+
+struct MultiSlotsBuilder {
+    inline: [(usize, usize); INLINE_MULTI_SLOTS],
+    len: usize,
+    heap: Option<Vec<(usize, usize)>>,
+}
+
+impl MultiSlotsBuilder {
+    fn new() -> Self {
+        Self {
+            inline: [(0, 0); INLINE_MULTI_SLOTS],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    fn push(&mut self, slot: (usize, usize)) -> usize {
+        if let Some(heap) = self.heap.as_mut() {
+            let index = heap.len();
+            heap.push(slot);
+            return index;
+        }
+        let index = self.len;
+        if index < INLINE_MULTI_SLOTS {
+            self.inline[index] = slot;
+            self.len = index + 1;
+            return index;
+        }
+        let mut heap = Vec::with_capacity(INLINE_MULTI_SLOTS * 2);
+        heap.extend_from_slice(&self.inline[..self.len]);
+        heap.push(slot);
+        self.heap = Some(heap);
+        index
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(heap) = self.heap.as_mut() {
+            heap.clear();
+        }
+    }
+
+    fn finish(self) -> MultiSlots {
+        match self.heap {
+            Some(heap) => MultiSlots::Heap(heap.into_boxed_slice()),
+            None => MultiSlots::Inline {
+                slots: self.inline,
+                len: self.len,
+            },
+        }
+    }
+}
+
 /// An internal, validated predicate plan. Row ownership remains with the caller.
 pub struct BoundStreamingPredicate {
     root: StreamingPredicate,
-    multi_slots: Option<Box<[(usize, usize)]>>,
+    multi_slots: Option<MultiSlots>,
 }
 
 impl BoundStreamingPredicate {
@@ -99,13 +170,12 @@ impl BoundStreamingPredicate {
         relations: &[(&RelationalTableSchema, &str, &str)],
         memory_account: Option<&QueryMemoryAccount>,
     ) -> Result<Self> {
-        let mut slots = Vec::<(usize, usize)>::new();
+        let mut slots = MultiSlotsBuilder::new();
         let root = {
             let mut resolve_column = |column: &SqlColumnRef| {
                 let (binding_idx, ordinal, scalar_type) =
                     bind_multi_streaming_column(column, relations)?;
-                let slot = slots.len();
-                slots.push((binding_idx, ordinal));
+                let slot = slots.push((binding_idx, ordinal));
                 Ok((slot, scalar_type))
             };
             let mut root_res = StreamingPredicate::bind_with(
@@ -118,19 +188,23 @@ impl BoundStreamingPredicate {
             // Re-validate comparison/like messages using actual multi-relation metadata if needed.
             if root_res.is_err() {
                 slots.clear();
+                let mut fallback_slots = Vec::new();
                 root_res = StreamingPredicate::bind_multi_exact(
                     predicate,
                     parameters,
                     relations,
-                    &mut slots,
+                    &mut fallback_slots,
                     memory_account,
                 );
+                for slot in fallback_slots {
+                    slots.push(slot);
+                }
             }
             root_res?
         };
         Ok(Self {
             root,
-            multi_slots: Some(slots.into_boxed_slice()),
+            multi_slots: Some(slots.finish()),
         })
     }
 
@@ -147,8 +221,9 @@ impl BoundStreamingPredicate {
     ) -> Result<Option<bool>> {
         let slots = self
             .multi_slots
-            .as_deref()
-            .expect("truth_multi requires bind_multi");
+            .as_ref()
+            .expect("truth_multi requires bind_multi")
+            .as_slice();
         self.root.truth(&|slot| {
             let (binding_idx, ordinal) = slots[slot];
             resolve(binding_idx, ordinal)
@@ -187,8 +262,8 @@ impl ConstInSet {
 }
 
 enum StreamingPredicate {
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
+    And(Box<[Self; 2]>),
+    Or(Box<[Self; 2]>),
     Not(Box<Self>),
     Compare {
         left: Scalar,
@@ -235,38 +310,38 @@ impl StreamingPredicate {
         memory_account: Option<&QueryMemoryAccount>,
     ) -> Result<Self> {
         match &predicate.kind {
-            ExprKind::And(left, right) => Ok(Self::And(
-                Box::new(Self::bind_with(
+            ExprKind::And(left, right) => Ok(Self::And(Box::new([
+                Self::bind_with(
                     left,
                     parameters,
                     resolve_column,
                     column_meta,
                     memory_account,
-                )?),
-                Box::new(Self::bind_with(
+                )?,
+                Self::bind_with(
                     right,
                     parameters,
                     resolve_column,
                     column_meta,
                     memory_account,
-                )?),
-            )),
-            ExprKind::Or(left, right) => Ok(Self::Or(
-                Box::new(Self::bind_with(
+                )?,
+            ]))),
+            ExprKind::Or(left, right) => Ok(Self::Or(Box::new([
+                Self::bind_with(
                     left,
                     parameters,
                     resolve_column,
                     column_meta,
                     memory_account,
-                )?),
-                Box::new(Self::bind_with(
+                )?,
+                Self::bind_with(
                     right,
                     parameters,
                     resolve_column,
                     column_meta,
                     memory_account,
-                )?),
-            )),
+                )?,
+            ]))),
             ExprKind::Not(predicate) => Ok(Self::Not(Box::new(Self::bind_with(
                 predicate,
                 parameters,
@@ -410,22 +485,28 @@ impl StreamingPredicate {
         resolve: &impl Fn(usize) -> Result<RelationalValueRef<'a>>,
     ) -> Result<Option<bool>> {
         match self {
-            Self::And(left, right) => match left.truth(resolve)? {
-                Some(false) => Ok(Some(false)),
-                Some(true) => right.truth(resolve),
-                None => match right.truth(resolve)? {
+            Self::And(pair) => {
+                let [left, right] = pair.as_ref();
+                match left.truth(resolve)? {
                     Some(false) => Ok(Some(false)),
-                    Some(true) | None => Ok(None),
-                },
-            },
-            Self::Or(left, right) => match left.truth(resolve)? {
-                Some(true) => Ok(Some(true)),
-                Some(false) => right.truth(resolve),
-                None => match right.truth(resolve)? {
+                    Some(true) => right.truth(resolve),
+                    None => match right.truth(resolve)? {
+                        Some(false) => Ok(Some(false)),
+                        Some(true) | None => Ok(None),
+                    },
+                }
+            }
+            Self::Or(pair) => {
+                let [left, right] = pair.as_ref();
+                match left.truth(resolve)? {
                     Some(true) => Ok(Some(true)),
-                    Some(false) | None => Ok(None),
-                },
-            },
+                    Some(false) => right.truth(resolve),
+                    None => match right.truth(resolve)? {
+                        Some(true) => Ok(Some(true)),
+                        Some(false) | None => Ok(None),
+                    },
+                }
+            }
             Self::Not(predicate) => predicate
                 .truth(resolve)
                 .map(|truth| truth.map(|value| !value)),
@@ -1091,5 +1172,82 @@ mod tests {
             drop(bound_not_in_no_null);
             assert_eq!(ledger.snapshot().used_bytes, 0);
         }
+    }
+
+    #[test]
+    fn multi_slots_inline_promotes_cleanly_and_and_or_pairs_preserve_truth() {
+        let mut builder = MultiSlotsBuilder::new();
+        for i in 0..INLINE_MULTI_SLOTS {
+            assert_eq!(builder.push((0, i)), i);
+        }
+        assert!(builder.heap.is_none());
+        assert_eq!(builder.push((1, 9)), INLINE_MULTI_SLOTS);
+        assert!(builder.heap.is_some());
+        builder.clear();
+        assert_eq!(builder.push((2, 7)), 0);
+        let frozen = builder.finish();
+        assert_eq!(frozen.as_slice(), &[(2, 7)]);
+
+        let schema = test_schema();
+        let pred_and = parse_predicate("id = 1 AND tag = 'x'");
+        let bound_and =
+            BoundStreamingPredicate::bind_multi(&pred_and, &[], &[(&schema, "items", "items")])
+                .unwrap();
+        assert!(matches!(bound_and.root, StreamingPredicate::And(_)));
+        assert!(matches!(
+            bound_and.multi_slots.as_ref().unwrap(),
+            MultiSlots::Inline { len: 2, .. }
+        ));
+        assert_eq!(
+            bound_and
+                .truth_multi(&|_, col| Ok(match col {
+                    0 => RelationalValueRef::BigInt(1),
+                    _ => RelationalValueRef::Null,
+                }))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            bound_and
+                .truth_multi(&|_, col| Ok(match col {
+                    0 => RelationalValueRef::BigInt(0),
+                    _ => RelationalValueRef::Null,
+                }))
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            bound_and
+                .truth_multi(&|_, col| Ok(match col {
+                    0 => RelationalValueRef::BigInt(1),
+                    _ => RelationalValueRef::Text("x"),
+                }))
+                .unwrap(),
+            Some(true)
+        );
+
+        let pred_or = parse_predicate("id = 1 OR tag = 'x'");
+        let bound_or =
+            BoundStreamingPredicate::bind_multi(&pred_or, &[], &[(&schema, "items", "items")])
+                .unwrap();
+        assert!(matches!(bound_or.root, StreamingPredicate::Or(_)));
+        assert_eq!(
+            bound_or
+                .truth_multi(&|_, col| Ok(match col {
+                    0 => RelationalValueRef::BigInt(1),
+                    _ => RelationalValueRef::Null,
+                }))
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            bound_or
+                .truth_multi(&|_, col| Ok(match col {
+                    0 => RelationalValueRef::BigInt(0),
+                    _ => RelationalValueRef::Null,
+                }))
+                .unwrap(),
+            None
+        );
     }
 }
