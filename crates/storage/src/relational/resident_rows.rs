@@ -79,7 +79,7 @@ impl RelationalRowPages {
     /// `page`. `BTreeMap::insert` keeps the stored key when it replaces a
     /// value, so a replacement is measured with the stored key.
     fn insert_entry_bytes(
-        page: &BTreeMap<RelationalKey, RelationalRow>,
+        page: &BTreeMap<Arc<RelationalKey>, RelationalRow>,
         key: &RelationalKey,
         row: &RelationalRow,
     ) -> (Option<usize>, usize) {
@@ -96,7 +96,7 @@ impl RelationalRowPages {
     /// row is bit-identical so callers skip CoW cloning of both the page and
     /// `page_bytes`.
     fn classify_insert(
-        page: &BTreeMap<RelationalKey, RelationalRow>,
+        page: &BTreeMap<Arc<RelationalKey>, RelationalRow>,
         key: &RelationalKey,
         row: &RelationalRow,
     ) -> InsertPlan {
@@ -235,7 +235,11 @@ impl RelationalRowPages {
             .get_unique_mut()
             .expect("private sparse row page");
         let (removed, added) = Self::insert_entry_bytes(page, &key, &row);
-        let replaced = page.insert(key, row);
+        let replaced = if let Some(existing) = page.get_mut(&key) {
+            Some(std::mem::replace(existing, row))
+        } else {
+            page.insert(Arc::new(key), row)
+        };
         self.account_entry(removed, Some(added));
         let base_bytes = if new_page { 0 } else { prev_last_bytes };
         self.last_page_bytes = Some(
@@ -306,7 +310,7 @@ impl RelationalRowPages {
         for (key, row) in self.pages[index].iter() {
             let key = key.clone_with_allocations(&page_allocations)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
-            rows.insert(key, row.clone());
+            rows.insert(Arc::new(key), row.clone());
             unit.finish();
         }
         work.checkpoint().map_err(RelationalError::from_work)?;
@@ -386,14 +390,18 @@ impl RelationalRowPages {
                 page_bytes = page_bytes.saturating_add(relational_row_entry_bytes(key, row));
                 let key = key.clone_with_allocations(&page_context)?;
                 let unit = work.start_unit().map_err(RelationalError::from_work)?;
-                rows.insert(key, row.clone());
+                rows.insert(Arc::new(key), row.clone());
                 unit.finish();
             }
         }
         let key = key.clone_with_allocations(&page_context)?;
         let (removed_bytes, added_bytes) = Self::insert_entry_bytes(&rows, &key, &row);
         let unit = work.start_unit().map_err(RelationalError::from_work)?;
-        let previous = rows.insert(key, row);
+        let previous = if let Some(existing) = rows.get_mut(&key) {
+            Some(std::mem::replace(existing, row))
+        } else {
+            rows.insert(Arc::new(key), row)
+        };
         unit.finish();
         page_bytes = page_bytes
             .saturating_sub(removed_bytes.unwrap_or(0))
@@ -413,7 +421,7 @@ impl RelationalRowPages {
                 .expect("nonempty split page")
                 .clone_with_allocations(&split_context)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
-            let right = rows.split_off(&split_key);
+            let right = rows.split_off(&Arc::new(split_key));
             unit.finish();
             Some(right)
         } else {
@@ -462,7 +470,7 @@ impl RelationalRowPages {
                 page_bytes = 0;
             }
             page_bytes = page_bytes.saturating_add(entry_bytes);
-            page.insert(key, row);
+            page.insert(Arc::new(key), row);
         }
         if !page.is_empty() {
             pages.push(crate::cow::CowSegment::from(page));
@@ -488,7 +496,7 @@ impl RelationalRowPages {
         }
         let index = self.pages.partition_point(|page| {
             page.last_key_value()
-                .is_some_and(|(last_key, _)| last_key < key)
+                .is_some_and(|(last_key, _)| last_key.as_ref() < key)
         });
         Some(index.min(self.pages.len() - 1))
     }
@@ -504,6 +512,7 @@ impl RelationalRowPages {
     ) -> Option<(&RelationalKey, &RelationalRow)> {
         self.page_index(key)
             .and_then(|index| self.pages[index].get_key_value(key))
+            .map(|(k, v)| (k.as_ref(), v))
     }
 
     pub(super) fn contains_key(&self, key: &RelationalKey) -> bool {
@@ -511,7 +520,9 @@ impl RelationalRowPages {
     }
 
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = (&RelationalKey, &RelationalRow)> {
-        self.pages.iter().flat_map(|page| page.iter())
+        self.pages
+            .iter()
+            .flat_map(|page| page.iter().map(|(k, v)| (k.as_ref(), v)))
     }
 
     pub(super) fn range(
@@ -538,23 +549,32 @@ impl RelationalRowPages {
             }
             .max(start)
         };
-        self.pages[start..end]
-            .iter()
-            .flat_map(move |page| page.range((range.lower.as_ref(), range.upper.as_ref())))
+        self.pages[start..end].iter().flat_map(move |page| {
+            page.range::<RelationalKey, _>((range.lower.as_ref(), range.upper.as_ref()))
+                .map(|(k, v)| (k.as_ref(), v))
+        })
     }
 
     pub(super) fn first_key_after(&self, after: Option<&RelationalKey>) -> Option<&RelationalKey> {
         let Some(after) = after else {
-            return self.pages.first()?.first_key_value().map(|(key, _)| key);
+            return self
+                .pages
+                .first()?
+                .first_key_value()
+                .map(|(key, _)| key.as_ref());
         };
-        let page = self
-            .pages
-            .partition_point(|page| page.last_key_value().is_none_or(|(last, _)| last <= after));
+        let page = self.pages.partition_point(|page| {
+            page.last_key_value()
+                .is_none_or(|(last, _)| last.as_ref() <= after)
+        });
         self.pages
             .get(page)?
-            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+            .range::<RelationalKey, _>((
+                std::ops::Bound::Excluded(after),
+                std::ops::Bound::Unbounded,
+            ))
             .next()
-            .map(|(key, _)| key)
+            .map(|(key, _)| key.as_ref())
     }
 
     pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = &RelationalRow> {
@@ -617,7 +637,7 @@ impl RelationalRowPages {
                 )?;
                 entry_bytes += relational_row_entry_bytes(&key, &row) as u128;
                 let unit = work.start_unit().map_err(RelationalError::from_work)?;
-                rows.insert(key, row);
+                rows.insert(Arc::new(key), row);
                 unit.finish();
             }
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
@@ -685,7 +705,11 @@ impl RelationalRowPages {
     ) -> Option<RelationalRow> {
         if self.pages.is_empty() {
             let added = relational_row_entry_bytes(&key, &row);
-            self.pages = vec![crate::cow::CowSegment::from(BTreeMap::from([(key, row)]))].into();
+            self.pages = vec![crate::cow::CowSegment::from(BTreeMap::from([(
+                Arc::new(key),
+                row,
+            )]))]
+            .into();
             self.len = 1;
             self.entry_bytes = added as u128;
             self.page_bytes = Some(Arc::new(vec![added]));
@@ -710,7 +734,14 @@ impl RelationalRowPages {
                 .saturating_add(added)
         };
         let pages = &mut *self.pages;
-        let previous = pages[index].insert(key, row);
+        let previous = if removed.is_some() {
+            Some(std::mem::replace(
+                pages[index].get_mut(&key).expect("classified existing key"),
+                row,
+            ))
+        } else {
+            pages[index].insert(Arc::new(key), row)
+        };
         let split_right_bytes = split_relational_row_page(pages, index, new_page_bytes);
         let pb = Arc::make_mut(self.page_bytes.as_mut().expect("initialized page_bytes"));
         if let Some(right_bytes) = split_right_bytes {
@@ -830,7 +861,7 @@ fn rows_bit_identical(left: &RelationalRow, right: &RelationalRow) -> bool {
             .all(|(a, b)| values_bit_identical(a, b))
 }
 
-fn page_entry_bytes(page: &BTreeMap<RelationalKey, RelationalRow>) -> usize {
+fn page_entry_bytes(page: &BTreeMap<Arc<RelationalKey>, RelationalRow>) -> usize {
     page.iter()
         .map(|(key, row)| relational_row_entry_bytes(key, row))
         .sum::<usize>()
@@ -1008,5 +1039,27 @@ mod tests {
         }
         assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
         assert_eq!(dec_snap.entry_bytes(), dec_snap.recomputed_entry_bytes());
+    }
+
+    #[test]
+    fn shared_page_cow_clone_and_update_reuse_arc_keys() {
+        assert_eq!(
+            std::mem::size_of::<Arc<RelationalKey>>(),
+            std::mem::size_of::<Arc<()>>()
+        );
+        let mut pages = RelationalRowPages::default();
+        for id in 0..64i64 {
+            pages.insert(key(id), row(id, "initial"));
+        }
+        let snapshot = pages.clone();
+        // Updating one row detaches the page while sharing every Arc<RelationalKey>
+        // (including the updated row's key itself via get_mut + mem::replace).
+        pages.insert(key(17), row(17, "updated"));
+        assert_eq!(pages.shared_page_count(&snapshot), 0);
+        for (live_key, snap_key) in pages.pages[0].keys().zip(snapshot.pages[0].keys()) {
+            assert!(Arc::ptr_eq(live_key, snap_key));
+        }
+        assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
+        assert_eq!(snapshot.entry_bytes(), snapshot.recomputed_entry_bytes());
     }
 }

@@ -2030,7 +2030,7 @@ const RELATIONAL_ROW_PAGE_MAX_ENTRIES: usize = 256;
 const RELATIONAL_ROW_PAGE_TARGET_BYTES: usize = 1024 * 1024;
 
 /// One immutable COW page of a [`RelationalRowPages`] map.
-type RelationalRowPage = crate::cow::CowSegment<BTreeMap<RelationalKey, RelationalRow>>;
+type RelationalRowPage = crate::cow::CowSegment<BTreeMap<Arc<RelationalKey>, RelationalRow>>;
 type RelationalRowDirectory = crate::cow::CowSegment<Vec<RelationalRowPage>>;
 
 fn relational_row_entry_bytes(key: &RelationalKey, row: &RelationalRow) -> usize {

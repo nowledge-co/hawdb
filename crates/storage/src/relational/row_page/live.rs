@@ -360,6 +360,12 @@ impl CowPageWeight for RelationalKey {
     }
 }
 
+impl CowPageWeight for Arc<RelationalKey> {
+    fn cow_page_bytes(&self) -> usize {
+        (**self).cow_page_bytes()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RelationalRowPageLiveEntry {
     commit_epoch: u64,
@@ -396,7 +402,7 @@ struct RelationalRowPageLiveOverlay {
     /// row/tombstone per primary key (#2204). Cloning shares immutable COW
     /// segments; point lookup is `O(log T + log N)` and range scans read one
     /// ordered live source regardless of commit count.
-    tables: BTreeMap<String, CowSegmentedMap<RelationalKey, RelationalRowPageLiveEntry>>,
+    tables: BTreeMap<String, CowSegmentedMap<Arc<RelationalKey>, RelationalRowPageLiveEntry>>,
     earliest_commit_epoch: Option<u64>,
     latest_commit_epoch: Option<u64>,
     batch_count: usize,
@@ -507,13 +513,15 @@ impl RelationalRowPageLiveOverlay {
         let mut tables = self.tables.clone();
         for change in changes {
             let table_map = tables.entry(change.table).or_default();
-            table_map.insert(
-                change.primary_key,
-                RelationalRowPageLiveEntry {
-                    commit_epoch,
-                    row: change.row,
-                },
-            );
+            let entry = RelationalRowPageLiveEntry {
+                commit_epoch,
+                row: change.row,
+            };
+            if let Some(mut existing) = table_map.get_mut(&change.primary_key) {
+                *existing = entry;
+            } else {
+                table_map.insert(Arc::new(change.primary_key), entry);
+            }
         }
         Ok(Self {
             tables,
@@ -589,15 +597,15 @@ pub(super) enum RelationalRowPageOverlayRangeValue {
 }
 
 struct RelationalRowPageLiveRangeCursor<'a> {
-    peeked: Option<(&'a RelationalKey, &'a RelationalRowPageLiveEntry)>,
-    iter: CowSegmentedRange<'a, RelationalKey, RelationalRowPageLiveEntry>,
+    peeked: Option<(&'a Arc<RelationalKey>, &'a RelationalRowPageLiveEntry)>,
+    iter: CowSegmentedRange<'a, Arc<RelationalKey>, RelationalRowPageLiveEntry>,
 }
 
 impl RelationalRowPageLiveRangeCursor<'_> {
     fn next(&mut self) -> Option<RelationalRowPageOverlayRangeEntry> {
         let (key, entry) = self.peeked.take().or_else(|| self.iter.next())?;
         Some(RelationalRowPageOverlayRangeEntry {
-            key: key.clone(),
+            key: (**key).clone(),
             value: RelationalRowPageOverlayRangeValue::Recovered(entry.recovered_value()),
             epoch: entry.commit_epoch,
         })

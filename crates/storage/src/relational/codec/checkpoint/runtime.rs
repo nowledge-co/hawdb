@@ -173,7 +173,7 @@ pub(crate) fn row_pages(
         }
         page_bytes = page_bytes.saturating_add(entry_bytes);
         total_entry_bytes += entry_bytes as u128;
-        page.insert(key, row);
+        page.insert(std::sync::Arc::new(key), row);
         unit.finish();
     }
     let unit = work.start_unit().map_err(work_error)?;
