@@ -36,6 +36,8 @@ pub use registered::{
     RegisteredConsumerPreparation, RegisteredConsumerProjector, RegisteredConsumerRecovery,
 };
 
+#[doc(hidden)]
+pub mod block_reader;
 mod control;
 #[doc(hidden)]
 pub mod generation_metadata;
