@@ -35,11 +35,20 @@ pub struct QuerySchema {
 impl QuerySchema {
     pub fn try_new(columns: impl IntoIterator<Item = String>) -> Result<Self> {
         let columns = columns.into_iter().collect::<Vec<_>>();
-        let mut unique = std::collections::BTreeSet::new();
-        if let Some(duplicate) = columns
-            .iter()
-            .find(|column| !unique.insert(column.as_str()))
-        {
+        let duplicate = if columns.len() <= 16 {
+            columns.iter().enumerate().find_map(|(index, column)| {
+                columns[..index]
+                    .iter()
+                    .any(|previous| previous == column)
+                    .then_some(column)
+            })
+        } else {
+            let mut unique = std::collections::BTreeSet::new();
+            columns
+                .iter()
+                .find(|column| !unique.insert(column.as_str()))
+        };
+        if let Some(duplicate) = duplicate {
             return Err(HawDBError::Semantic(format!(
                 "query result schema contains duplicate column {duplicate}"
             )));
