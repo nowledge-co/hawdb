@@ -1,18 +1,22 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! Carry grouped graph variables through `WITH` as graph slots (#1615).
+//! Carry grouped graph variables through `WITH` and `DISTINCT` projections as
+//! graph slots (#1615).
 //!
-//! An aggregating `WITH` that groups by a bound node or relationship variable,
-//! and a `WITH DISTINCT` that selects one, groups those keys by entity
-//! identity and keeps the first row's record. The record then leaves in the
-//! output row's graph slot of the same name instead of a materialized map
-//! column, so later clauses read the variable as a bound graph variable, as
-//! they do after `MATCH`. `WITH DISTINCT` is planned as such a grouping with
-//! no aggregates, which keeps its first-occurrence row order in memory.
+//! An aggregating `WITH` (including `WITH DISTINCT`) that groups by a bound
+//! node or relationship variable, a `WITH DISTINCT` that selects one, and a
+//! `RETURN DISTINCT` that selects or groups by one keep those keys as entity-
+//! identity graph slots instead of materializing full property maps before
+//! grouping, deduplication, sorting, or pagination. Non-aggregating `DISTINCT`
+//! projections are planned as `GraphGroupKeys::DistinctSlots` groupings with
+//! no aggregates (keeping first-occurrence order in memory); aggregating
+//! `DISTINCT` projections use `GraphGroupKeys::Slots` followed by
+//! `LogicalPlan::Distinct`, which keys graph slots by entity identity.
 //!
-//! `RETURN`, an aggregating `WITH DISTINCT` and every other shape keep
-//! materialized map columns.
+//! `RETURN DISTINCT` materializes slotted variables back into output columns
+//! only in the final `Project` after `Distinct`, `ORDER BY`, and `SKIP`/`LIMIT`.
+//! Non-`DISTINCT` `RETURN` and every other shape keep materialized map columns.
 
 use super::*;
 use std::cell::Cell;
@@ -46,7 +50,7 @@ pub(super) fn slot_names(
     with_clause: bool,
 ) -> BTreeMap<String, GraphEntityKind> {
     let mut slots = BTreeMap::new();
-    if !with_clause
+    if (!with_clause && !projection.distinct)
         || LEGACY_MAP_COLUMNS.with(Cell::get)
         // Runtime suffixes duplicate names; keep those projections unchanged.
         || planned.names() != names
@@ -63,10 +67,9 @@ pub(super) fn slot_names(
             group_keys,
             items,
             projections,
-        } if !projection.distinct
-            && !items
-                .iter()
-                .any(|item| matches!(item.target, AggregateTarget::Ranked { .. })) =>
+        } if !items
+            .iter()
+            .any(|item| matches!(item.target, AggregateTarget::Ranked { .. })) =>
         {
             for (projection, name) in projections.iter().zip(names) {
                 let ProjectionExpression::Column(column) = &projection.expression else {

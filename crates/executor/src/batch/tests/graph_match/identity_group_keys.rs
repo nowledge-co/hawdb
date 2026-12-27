@@ -395,13 +395,10 @@ fn identity_grouping_matches_map_grouping_on_random_graphs() {
         }
         let _ = std::fs::remove_dir_all(&directory);
     }
-    // Every WITH grouping or WITH DISTINCT over a bound variable carries slots;
-    // RETURN and an aggregating WITH DISTINCT keep map columns.
-    let map_columns = [
-        "MATCH (a)-[]->(b) WITH DISTINCT a, count(*) AS c RETURN a.name AS an, c",
-        "MATCH (a)-[]->(b) RETURN a, count(*) AS c",
-        "MATCH (a)-[r]->(b) RETURN DISTINCT r, b",
-    ];
+    // Every WITH grouping, WITH DISTINCT (including aggregating), and
+    // RETURN DISTINCT over a bound variable carries slots; only a plain
+    // aggregating RETURN keeps map columns.
+    let map_columns = ["MATCH (a)-[]->(b) RETURN a, count(*) AS c"];
     for (query, _) in QUERIES {
         assert_eq!(
             slotted_queries.contains(query),
