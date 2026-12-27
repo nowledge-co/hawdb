@@ -11,10 +11,43 @@ use std::sync::Arc;
 
 type Slot<T> = (Arc<str>, Arc<T>);
 
+#[derive(Debug)]
+enum SlotStorage<T> {
+    One([Slot<T>; 1]),
+    Two([Slot<T>; 2]),
+    Three([Slot<T>; 3]),
+    Heap(Box<[Slot<T>]>),
+}
+
+impl<T> SlotStorage<T> {
+    #[inline]
+    fn as_slice(&self) -> &[Slot<T>] {
+        match self {
+            Self::One(s) => s,
+            Self::Two(s) => s,
+            Self::Three(s) => s,
+            Self::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Slot<T>] {
+        match self {
+            Self::One(s) => s,
+            Self::Two(s) => s,
+            Self::Three(s) => s,
+            Self::Heap(s) => s,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphSlots<T> {
-    slots: Option<Arc<[Slot<T>]>>,
+    slots: Option<Arc<SlotStorage<T>>>,
 }
+
+// Keep GraphSlots a thin pointer so Binding does not grow (hawdb#2822 R1).
+const _: () = assert!(std::mem::size_of::<GraphSlots<()>>() == std::mem::size_of::<usize>());
 
 struct ReplaceSlotIter<'a, T> {
     entries: &'a [Slot<T>],
@@ -91,87 +124,28 @@ impl<'a, T> Iterator for RemoveSlotIter<'a, T> {
 
 impl<T> ExactSizeIterator for RemoveSlotIter<'_, T> {}
 
-/// Builds an `Arc<[Slot<T>]>` in a single allocation with zero `unsafe` for up
-/// to 8 slots (covering virtually all Cypher queries), avoiding the temporary
-/// `Vec` that `Arc::from_iter` allocates for custom iterators lacking `TrustedLen`.
-fn collect_exact_arc_slice<T>(mut iter: impl ExactSizeIterator<Item = Slot<T>>) -> Arc<[Slot<T>]> {
+/// Builds an `Arc<SlotStorage<T>>` as a thin pointer in a single allocation
+/// with zero `unsafe` for up to 3 slots (covering typical Cypher fanouts) and
+/// exact-sized `Box<[Slot<T>]>` for larger slot sets.
+fn collect_slot_storage<T>(
+    mut iter: impl ExactSizeIterator<Item = Slot<T>>,
+) -> Option<Arc<SlotStorage<T>>> {
     match iter.len() {
-        0 => Arc::from([]),
-        1 => {
-            let s: Arc<[Slot<T>; 1]> = Arc::new([iter.next().unwrap()]);
-            s
-        }
-        2 => {
-            let s: Arc<[Slot<T>; 2]> = Arc::new([iter.next().unwrap(), iter.next().unwrap()]);
-            s
-        }
-        3 => {
-            let s: Arc<[Slot<T>; 3]> = Arc::new([
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-            ]);
-            s
-        }
-        4 => {
-            let s: Arc<[Slot<T>; 4]> = Arc::new([
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-            ]);
-            s
-        }
-        5 => {
-            let s: Arc<[Slot<T>; 5]> = Arc::new([
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-            ]);
-            s
-        }
-        6 => {
-            let s: Arc<[Slot<T>; 6]> = Arc::new([
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-            ]);
-            s
-        }
-        7 => {
-            let s: Arc<[Slot<T>; 7]> = Arc::new([
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-            ]);
-            s
-        }
-        8 => {
-            let s: Arc<[Slot<T>; 8]> = Arc::new([
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-                iter.next().unwrap(),
-            ]);
-            s
-        }
+        0 => None,
+        1 => Some(Arc::new(SlotStorage::One([iter.next().unwrap()]))),
+        2 => Some(Arc::new(SlotStorage::Two([
+            iter.next().unwrap(),
+            iter.next().unwrap(),
+        ]))),
+        3 => Some(Arc::new(SlotStorage::Three([
+            iter.next().unwrap(),
+            iter.next().unwrap(),
+            iter.next().unwrap(),
+        ]))),
         len => {
             let mut out = Vec::with_capacity(len);
             out.extend(iter);
-            Arc::from(out)
+            Some(Arc::new(SlotStorage::Heap(out.into_boxed_slice())))
         }
     }
 }
@@ -180,12 +154,12 @@ fn build_slot_slice<T>(
     entries: &[Slot<T>],
     position: Result<usize, usize>,
     new_slot: Slot<T>,
-) -> Arc<[Slot<T>]> {
+) -> Arc<SlotStorage<T>> {
     let (target, replacing) = match position {
         Ok(i) => (i, true),
         Err(i) => (i, false),
     };
-    collect_exact_arc_slice(ReplaceSlotIter {
+    collect_slot_storage(ReplaceSlotIter {
         entries,
         index: 0,
         target,
@@ -193,6 +167,7 @@ fn build_slot_slice<T>(
         emitted_new: false,
         new_slot: Some(new_slot),
     })
+    .expect("inserting or replacing a slot yields at least one slot")
 }
 
 impl<T: PartialEq> PartialEq for GraphSlots<T> {
@@ -218,14 +193,16 @@ impl<T> GraphSlots<T> {
     /// Scans and mutation preflight bind exactly one record per row; the
     /// conversion path allocated a map node solely to discard it immediately.
     pub fn singleton(name: &str, value: T) -> Self {
-        let single: Arc<[Slot<T>; 1]> = Arc::new([(Arc::from(name), Arc::new(value))]);
         Self {
-            slots: Some(single),
+            slots: Some(Arc::new(SlotStorage::One([(
+                Arc::from(name),
+                Arc::new(value),
+            )]))),
         }
     }
 
     fn entries(&self) -> &[Slot<T>] {
-        self.slots.as_deref().unwrap_or(&[])
+        self.slots.as_deref().map_or(&[], SlotStorage::as_slice)
     }
 
     fn position(&self, name: &str) -> Result<usize, usize> {
@@ -266,8 +243,9 @@ impl<T> GraphSlots<T> {
 }
 
 impl<T: Clone> GraphSlots<T> {
-    fn clone_slice_arc(entries: &[Slot<T>]) -> Arc<[Slot<T>]> {
-        collect_exact_arc_slice(entries.iter().map(|(k, v)| (Arc::clone(k), Arc::clone(v))))
+    fn clone_slice_arc(entries: &[Slot<T>]) -> Arc<SlotStorage<T>> {
+        collect_slot_storage(entries.iter().map(|(k, v)| (Arc::clone(k), Arc::clone(v))))
+            .expect("cloning a non-empty slot slice yields at least one slot")
     }
 
     /// Returns a new slot set with `name` bound to `value` in a single slice
@@ -290,9 +268,8 @@ impl<T: Clone> GraphSlots<T> {
         };
         let new_slot = (key, Arc::new(value));
         if entries.is_empty() {
-            let single: Arc<[Slot<T>; 1]> = Arc::new([new_slot]);
             return Self {
-                slots: Some(single),
+                slots: Some(Arc::new(SlotStorage::One([new_slot]))),
             };
         }
         Self {
@@ -306,7 +283,7 @@ impl<T: Clone> GraphSlots<T> {
             Ok(i) => {
                 if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
                     return Some(Arc::unwrap_or_clone(std::mem::replace(
-                        &mut unique[i].1,
+                        &mut unique.as_mut_slice()[i].1,
                         Arc::new(value),
                     )));
                 }
@@ -320,8 +297,7 @@ impl<T: Clone> GraphSlots<T> {
                 let new_slot = (Arc::from(name), Arc::new(value));
                 let entries = self.entries();
                 self.slots = Some(if entries.is_empty() {
-                    let single: Arc<[Slot<T>; 1]> = Arc::new([new_slot]);
-                    single
+                    Arc::new(SlotStorage::One([new_slot]))
                 } else {
                     build_slot_slice(entries, Err(i), new_slot)
                 });
@@ -343,11 +319,11 @@ impl<T: Clone> GraphSlots<T> {
         if entries.len() == 1 {
             self.clear();
         } else {
-            self.slots = Some(collect_exact_arc_slice(RemoveSlotIter {
+            self.slots = collect_slot_storage(RemoveSlotIter {
                 entries,
                 index: 0,
                 skip: i,
-            }));
+            });
         }
         Some(value)
     }
@@ -356,9 +332,11 @@ impl<T: Clone> GraphSlots<T> {
         if let Some(slots) = self.slots.as_mut()
             && Arc::get_mut(slots).is_none()
         {
-            *slots = Self::clone_slice_arc(slots);
+            *slots = Self::clone_slice_arc(slots.as_slice());
         }
-        let entries = Arc::get_mut(self.slots.as_mut()?).expect("unique slot slice");
+        let entries = Arc::get_mut(self.slots.as_mut()?)
+            .expect("unique slot slice")
+            .as_mut_slice();
         Some(Arc::make_mut(&mut entries[i].1))
     }
     /// Binds `name` to a shared record without copying it.
@@ -367,7 +345,7 @@ impl<T: Clone> GraphSlots<T> {
         match position {
             Ok(i) => {
                 if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
-                    unique[i].1 = value;
+                    unique.as_mut_slice()[i].1 = value;
                     return;
                 }
                 let entries = self.entries();
@@ -378,8 +356,7 @@ impl<T: Clone> GraphSlots<T> {
                 let new_slot = (Arc::from(name), value);
                 let entries = self.entries();
                 self.slots = Some(if entries.is_empty() {
-                    let single: Arc<[Slot<T>; 1]> = Arc::new([new_slot]);
-                    single
+                    Arc::new(SlotStorage::One([new_slot]))
                 } else {
                     build_slot_slice(entries, Err(i), new_slot)
                 });
@@ -428,7 +405,7 @@ impl<T: Clone> GraphSlots<T> {
         for (k, v) in &other_entries[j..] {
             merged.push((Arc::clone(k), Arc::clone(v)));
         }
-        self.slots = Some(Arc::from(merged));
+        self.slots = collect_slot_storage(merged.into_iter());
     }
     /// Copies `name`'s slot from `other`, sharing its record. False when
     /// `other` has no such slot.
@@ -442,13 +419,12 @@ impl<T: Clone> GraphSlots<T> {
         if let Ok(i) = position
             && let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut)
         {
-            unique[i] = new_slot;
+            unique.as_mut_slice()[i] = new_slot;
             return true;
         }
         let entries = self.entries();
         self.slots = Some(if entries.is_empty() {
-            let single: Arc<[Slot<T>; 1]> = Arc::new([new_slot]);
-            single
+            Arc::new(SlotStorage::One([new_slot]))
         } else {
             build_slot_slice(entries, position, new_slot)
         });
@@ -473,19 +449,16 @@ impl<T: Clone> GraphSlots<T> {
         let Some(current) = self.slots.as_ref() else {
             return;
         };
-        if current.iter().all(|(name, _)| keep.contains(name.as_ref())) {
+        let entries = current.as_slice();
+        if entries.iter().all(|(name, _)| keep.contains(name.as_ref())) {
             return;
         }
-        let retained: Vec<Slot<T>> = current
+        let retained: Vec<Slot<T>> = entries
             .iter()
             .filter(|(name, _)| keep.contains(name.as_ref()))
             .map(|(name, value)| (Arc::clone(name), Arc::clone(value)))
             .collect();
-        self.slots = if retained.is_empty() {
-            None
-        } else {
-            Some(Arc::from(retained))
-        };
+        self.slots = collect_slot_storage(retained.into_iter());
     }
 }
 
@@ -532,11 +505,11 @@ impl<T> From<BTreeMap<String, T>> for GraphSlots<T> {
             return Self::new();
         }
         Self {
-            slots: Some(collect_exact_arc_slice(
+            slots: collect_slot_storage(
                 values
                     .into_iter()
                     .map(|(name, value)| (Arc::from(name), Arc::new(value))),
-            )),
+            ),
         }
     }
 }

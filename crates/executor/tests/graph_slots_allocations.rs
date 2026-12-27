@@ -99,7 +99,12 @@ impl Drop for AllocGuard {
 
 #[test]
 fn graph_slots_uses_single_arc_slice_without_vec_indirection_or_realloc() {
-    // singleton allocates only Arc<str> + Arc<T> + Arc<[Slot; 1]> (no inner Vec).
+    assert_eq!(
+        std::mem::size_of::<GraphSlots<u64>>(),
+        std::mem::size_of::<usize>(),
+        "GraphSlots must stay a thin pointer so Binding does not grow"
+    );
+    // singleton allocates only Arc<str> + Arc<T> + Arc<SlotStorage> (no inner Vec).
     let guard = AllocGuard::start_all();
     let mut unique = GraphSlots::singleton("person", 10u64);
     let (calls, reallocs) = guard.finish();
