@@ -418,3 +418,74 @@ fn label_filters_and_returns_read_no_full_records() {
     assert_eq!(reads.full_nodes, 0, "{reads:?}");
     assert_eq!(reads.full_relationships, 0, "{reads:?}");
 }
+
+#[test]
+fn with_distinct_and_group_keys_avoid_full_node_reads_for_identity_and_projected_uses() {
+    // `WITH DISTINCT f` followed by identity-only traversal reads no full nodes.
+    let distinct_traversal = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f) WITH DISTINCT f MATCH (f)-[:KNOWS]->(g) RETURN g.id AS g"
+    );
+    let plan = explain_plan(&distinct_traversal);
+    let line = plan
+        .lines()
+        .rfind(|line| line.contains("GraphMatchExec"))
+        .unwrap_or_else(|| panic!("no GraphMatchExec in:\n{plan}"));
+    assert!(line.contains(r#""f": {}"#), "{plan}");
+    let reads = check(&distinct_traversal, &["g=Int(3)", "g=Int(4)"], false);
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // `WITH f, count(m) AS n` reading only `f.name` projects `f` to `{"name"}`.
+    let grouped_property = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f)<-[:HAS_CREATOR]-(m) \
+         WITH f, count(m) AS n MATCH (f)-[:KNOWS]->(g) \
+         RETURN f.name AS f, g.id AS g, n"
+    );
+    let plan = explain_plan(&grouped_property);
+    let line = plan
+        .lines()
+        .rfind(|line| line.contains("GraphMatchExec"))
+        .unwrap_or_else(|| panic!("no GraphMatchExec in:\n{plan}"));
+    assert!(line.contains(r#""f": {"name"}"#), "{plan}");
+    let reads = check(
+        &grouped_property,
+        &[
+            r#"f=String("p2"), g=Int(4), n=Int(2)"#,
+            r#"f=String("p3"), g=Int(3), n=Int(2)"#,
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // Returning `f` as a whole node after `WITH DISTINCT f` still reads full records.
+    let distinct_whole = format!("{START}MATCH (s)-[:KNOWS]->(f) WITH DISTINCT f RETURN f AS f");
+    let mut db = Database::new();
+    populate(&mut db);
+    let (rows, reads) = run(&mut db, &distinct_whole, &BTreeMap::new());
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert!(row.contains("\"bio\"") && row.contains("\"name\""), "{row}");
+    }
+    assert!(reads.full_nodes >= 2, "{reads:?}");
+
+    // Swapped group-key aliases keep each variable's own downstream properties.
+    let swapped = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f) WITH s AS f, f AS s, count(*) AS n \
+         RETURN f.name AS f, s.id AS s, n"
+    );
+    let reads = check(
+        &swapped,
+        &[
+            r#"f=String("p1"), s=Int(2), n=Int(1)"#,
+            r#"f=String("p1"), s=Int(3), n=Int(1)"#,
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+}
+
+fn explain_plan(query: &str) -> String {
+    let mut db = Database::new();
+    populate(&mut db);
+    let explain = db.explain_query(query).unwrap();
+    explain.physical_plan.explain(0)
+}

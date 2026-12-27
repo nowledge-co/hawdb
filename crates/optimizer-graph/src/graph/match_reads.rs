@@ -131,23 +131,27 @@ impl Demand {
         }
     }
 
-    fn merge(&mut self, other: &Demand) {
-        for (variable, need) in &other.0 {
-            match need {
-                Need::Whole => self.whole(variable),
-                Need::Properties(properties) => {
-                    self.identity(variable);
-                    for property in properties {
-                        self.property(variable, property);
-                    }
-                }
-                Need::PathLengthOnly => self.path_length(variable),
-                Need::PathNodeProperties(properties) => {
-                    for property in properties {
-                        self.path_node_property(variable, property);
-                    }
+    fn merge_need(&mut self, variable: &str, need: &Need) {
+        match need {
+            Need::Whole => self.whole(variable),
+            Need::Properties(properties) => {
+                self.identity(variable);
+                for property in properties {
+                    self.property(variable, property);
                 }
             }
+            Need::PathLengthOnly => self.path_length(variable),
+            Need::PathNodeProperties(properties) => {
+                for property in properties {
+                    self.path_node_property(variable, property);
+                }
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Demand) {
+        for (variable, need) in &other.0 {
+            self.merge_need(variable, need);
         }
     }
 
@@ -240,20 +244,41 @@ fn project(
             graph_keys,
             input,
         } => {
-            // A graph key leaves as the record it grouped by, so demand from
-            // above on that name reaches the same variable's reads; a whole
-            // variable key reads every property anyway.
-            for key in &group_keys {
-                expression(&key.expression, &mut demand);
-            }
-            for item in &items {
-                aggregate(item.function, &item.target, &mut demand);
-            }
+            // When `graph_keys.retains_slots()`, a `Variable` group key groups
+            // by entity identity and emits the record in its graph slot under
+            // `key.name` (#1615). Forward only the upper demand for `key.name`
+            // onto the input variable so identity-only `WITH DISTINCT n` and
+            // `WITH n, count(*) AS c` do not force whole-entity reads (#1484).
+            let input_demand = if graph_keys.retains_slots() && !compared {
+                let mut input_demand = Demand::default();
+                for key in &group_keys {
+                    if let ProjectionExpression::Variable { variable } = &key.expression {
+                        input_demand.identity(variable);
+                        if let Some(need) = demand.0.get(&key.name) {
+                            input_demand.merge_need(variable, need);
+                        }
+                    } else {
+                        expression(&key.expression, &mut input_demand);
+                    }
+                }
+                for item in &items {
+                    aggregate(item.function, &item.target, &mut input_demand);
+                }
+                input_demand
+            } else {
+                for key in &group_keys {
+                    expression(&key.expression, &mut demand);
+                }
+                for item in &items {
+                    aggregate(item.function, &item.target, &mut demand);
+                }
+                demand
+            };
             PhysicalPlan::AggregateExec {
                 group_keys,
                 items,
                 graph_keys,
-                input: Box::new(project(*input, demand, false, walk)),
+                input: Box::new(project(*input, input_demand, false, walk)),
             }
         }
         PhysicalPlan::FilterExec { predicate, input } => {
@@ -298,6 +323,50 @@ fn project(
         PhysicalPlan::DistinctExec { input } => PhysicalPlan::DistinctExec {
             input: Box::new(project(*input, demand, true, walk)),
         },
+        PhysicalPlan::AdjacencyExpandExec {
+            source_variable,
+            source_label,
+            rel_variable,
+            rel_type,
+            rel_properties,
+            direction,
+            target_variable,
+            target_label,
+            min_hops,
+            max_hops,
+            optional,
+            graph_budget,
+            input,
+        } => {
+            // Expanding from `source_variable` reads only its identity and
+            // labels; newly bound `target_variable` and `rel_variable` stop
+            // demand from propagating to the input (unless they alias
+            // `source_variable`).
+            if let Some(rel_var) = &rel_variable
+                && rel_var != &source_variable
+            {
+                demand.0.remove(rel_var);
+            }
+            if target_variable != source_variable {
+                demand.0.remove(&target_variable);
+            }
+            demand.identity(&source_variable);
+            PhysicalPlan::AdjacencyExpandExec {
+                source_variable,
+                source_label,
+                rel_variable,
+                rel_type,
+                rel_properties,
+                direction,
+                target_variable,
+                target_label,
+                min_hops,
+                max_hops,
+                optional,
+                graph_budget,
+                input: Box::new(project(*input, demand, compared, walk)),
+            }
+        }
         PhysicalPlan::GraphMatchExec { program, input } => {
             let (program, mut input_demand) =
                 project_program(program, &demand, compared, &mut walk.projected);
