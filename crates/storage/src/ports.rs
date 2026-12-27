@@ -20,6 +20,7 @@
 //! `wasm32-unknown-unknown`, only the pure key-formatting helper
 //! [`block_object_key`] is exposed.
 
+pub use hawdb_storage_contracts::ports::*;
 use hawdb_storage_contracts::ObjectReference;
 
 /// Returns the canonical relative object key for a content-addressed

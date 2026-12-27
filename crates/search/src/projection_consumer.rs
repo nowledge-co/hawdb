@@ -219,7 +219,9 @@ pub type SearchProjectionConsumerResult<T> = std::result::Result<T, SearchProjec
 mod registry;
 
 #[doc(hidden)]
-pub use registry::{ConsumerRegistry, Record, MAX_CONSUMERS};
+pub use registry::{
+    ConsumerRegistry, LoadedConsumerRegistry, Record, MAX_CONSUMERS, REGISTRY_OBJECT_KEY,
+};
 
 #[cfg(test)]
 mod tests {
