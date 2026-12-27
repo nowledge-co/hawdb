@@ -49,11 +49,15 @@
 //! are indexed in a compact per-group table with a zero-allocation `i64` fast
 //! path for canonical decimal integers. Rows are committed in bounded batches
 //! via [`GraphStore::import_graph_rows_batch`], checkpointed periodically,
-//! and indexed through Cypher after the lookup tables are dropped.
+//! and indexed before the final checkpoint with `CurrentOnly` retention.
 
-use hawdb::{Database, DurabilityPolicy, Value};
+#[cfg(test)]
+use hawdb::Database;
+use hawdb::{DurabilityPolicy, Value};
 use hawdb_core::schema::Catalog;
-use hawdb_storage::config::{WalReplayConfig, DEFAULT_MAX_WAL_BATCH_OPERATIONS};
+use hawdb_storage::config::{
+    CheckpointGenerationRetention, WalReplayConfig, DEFAULT_MAX_WAL_BATCH_OPERATIONS,
+};
 use hawdb_storage::store::{GraphSnapshotNodeImport, GraphSnapshotRelationshipImport, GraphStore};
 use hawdb_storage::{NodeId, RelId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -287,6 +291,7 @@ impl BatchWriter {
                 max_bytes: None,
                 max_checkpoint_encoded_bytes: None,
                 max_checkpoint_decoded_bytes: None,
+                checkpoint_generation_retention: CheckpointGenerationRetention::CurrentOnly,
                 ..WalReplayConfig::default()
             },
         )?;
@@ -348,8 +353,15 @@ impl BatchWriter {
         Ok(())
     }
 
+    fn create_property_index(&mut self, label: &str, property: &str) -> Result<()> {
+        self.store
+            .create_property_index(&mut self.catalog, label, property)?;
+        Ok(())
+    }
+
     fn checkpoint(&mut self) -> Result<()> {
         self.store.checkpoint(&self.catalog)?;
+        self.store.reclaim_obsolete_generations(None)?;
         self.since_checkpoint = 0;
         Ok(())
     }
@@ -362,25 +374,27 @@ fn main() -> Result<()> {
         return Err(format!("{} must be empty or absent", database.display()).into());
     }
     let started = Instant::now();
-    let (node_count, relationship_count, streamed) = {
+    let (node_count, relationship_count, streamed, indexed) = {
         let mut writer = BatchWriter::open(&database, spec.batch_size, spec.checkpoint_interval)?;
         let (node_count, relationship_count) = stream_import(&spec, &mut writer)?;
         let streamed = started.elapsed();
         eprintln!(
             "streamed {node_count} nodes, {relationship_count} relationships in {streamed:?}"
         );
+        // Create declared indexes before the final checkpoint so property
+        // projections are built once instead of persisting a pre-index
+        // generation and retaining it alongside the indexed generation.
+        for (label, property) in &spec.indexes {
+            writer.create_property_index(label, property)?;
+        }
+        let indexed = started.elapsed();
+        eprintln!("indexes created at {indexed:?}");
         writer.checkpoint()?;
         eprintln!("graph checkpoint at {:?}", started.elapsed());
-        (node_count, relationship_count, streamed)
+        (node_count, relationship_count, streamed, indexed)
     };
     let imported = started.elapsed();
-    let mut db = Database::open(&database)?;
-    eprintln!("database opened at {:?}", started.elapsed());
-    for (label, property) in &spec.indexes {
-        db.query(&format!("CREATE INDEX ON :{label}({property})"))?;
-    }
-    eprintln!("indexes created at {:?}", started.elapsed());
-    db.checkpoint()?;
+    let _ = indexed;
     println!(
         "{{\"nodes\":{node_count},\"relationships\":{relationship_count},\"parse_ms\":{},\"import_ms\":{},\"total_ms\":{}}}",
         streamed.as_millis(),
@@ -1247,18 +1261,43 @@ mod tests {
             let mut writer =
                 BatchWriter::open(&db_dir, spec.batch_size, spec.checkpoint_interval).unwrap();
             let counts = stream_import(&spec, &mut writer).unwrap();
+            for (label, prop) in &spec.indexes {
+                writer.create_property_index(label, prop).unwrap();
+            }
             writer.checkpoint().unwrap();
             counts
         };
         assert_eq!(nodes, 7);
         assert_eq!(rels, 8); // 5 FK + 3 KNOWS
 
-        let mut db = Database::open(&db_dir).unwrap();
-        for (label, prop) in &spec.indexes {
-            db.query(&format!("CREATE INDEX ON :{label}({prop})"))
-                .unwrap();
+        let mut property_index_files = Vec::new();
+        let mut dirs = vec![db_dir.clone()];
+        let branches_dir = db_dir.join("branches");
+        if branches_dir.is_dir() {
+            for branch in std::fs::read_dir(&branches_dir).unwrap().flatten() {
+                let data_dir = branch.path().join("data");
+                if data_dir.is_dir() {
+                    dirs.push(data_dir);
+                }
+            }
         }
-        db.checkpoint().unwrap();
+        for dir in dirs {
+            for file in std::fs::read_dir(dir).unwrap().flatten() {
+                if let Some(name) = file.file_name().to_str()
+                    && name.starts_with("property-index.")
+                    && name.ends_with(".hawdb")
+                    && !name.ends_with(".manifest.hawdb")
+                {
+                    property_index_files.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            property_index_files.len() <= 1,
+            "expected at most one property-index generation, found {property_index_files:?}"
+        );
+
+        let mut db = Database::open(&db_dir).unwrap();
 
         let count = db.query("MATCH (p:Person) RETURN count(p) AS c").unwrap();
         assert_eq!(count.rows[0]["c"], Value::Int(5));

@@ -85,7 +85,33 @@ fn neo4j_admin_import_reopen_and_query_all_types() {
     assert_eq!(report.labels, vec!["Person"]);
     assert_eq!(report.relationship_types, vec!["KNOWS"]);
     assert_eq!(report.post_import_statements_executed, 1);
-    assert!(report.checkpoints >= 2);
+    assert_eq!(report.checkpoints, 1);
+
+    // Ensure post-import CREATE INDEX did not retain an obsolete pre-index
+    // property-index generation alongside the indexed generation.
+    let mut property_index_files = Vec::new();
+    let branches_dir = target.join("branches");
+    for entry in fs::read_dir(&branches_dir)
+        .expect("read branches dir")
+        .flatten()
+    {
+        let data_dir = entry.path().join("data");
+        if data_dir.is_dir() {
+            for file in fs::read_dir(&data_dir).expect("read data dir").flatten() {
+                if let Some(name) = file.file_name().to_str()
+                    && name.starts_with("property-index.")
+                    && name.ends_with(".hawdb")
+                    && !name.ends_with(".manifest.hawdb")
+                {
+                    property_index_files.push(name.to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        property_index_files.len() <= 1,
+        "expected at most one property-index generation, found {property_index_files:?}"
+    );
 
     // Reopen and verify all imported types and relationships via Cypher.
     let mut db = Database::open(&target).expect("reopen imported db");
@@ -435,7 +461,7 @@ fn streaming_multi_batch_mixed_ids_canonical_int_distinctness_and_deferred_fks()
     assert_eq!(report.labels, vec!["Person", "Place"]);
     assert_eq!(report.relationship_types, vec!["KNOWS", "LIVES_IN"]);
     assert_eq!(report.post_import_statements_executed, 1);
-    assert!(report.checkpoints >= 9, "got {}", report.checkpoints);
+    assert!(report.checkpoints >= 8, "got {}", report.checkpoints);
 
     let mut db = Database::open(&target).expect("reopen streamed db");
     let count = db

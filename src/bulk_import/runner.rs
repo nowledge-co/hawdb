@@ -33,6 +33,7 @@ use super::{
 };
 use crate::api::{Database, DatabaseConfig};
 use crate::store::{DurabilityPolicy, GraphSnapshotNodeImport, GraphSnapshotRelationshipImport};
+use hawdb_storage::config::CheckpointGenerationRetention;
 
 /// Parses canonical base-10 signed 64-bit integers with zero allocation.
 ///
@@ -166,7 +167,13 @@ struct StreamWriter {
 
 impl StreamWriter {
     fn open(destination: &Path, work_dir: &Path, options: &BulkImportOptions) -> Result<Self> {
-        let mut config = DatabaseConfig::default();
+        let mut config = DatabaseConfig {
+            // Offline import writes into a fresh staging directory; keeping only
+            // the current checkpoint generation avoids retaining superseded
+            // canonical/property-index/WAL generations on disk.
+            checkpoint_generation_retention: CheckpointGenerationRetention::CurrentOnly,
+            ..DatabaseConfig::default()
+        };
         if let Some(parent) = destination
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -236,9 +243,10 @@ impl StreamWriter {
     }
 
     fn finish(mut self, post_import_cypher: &[String]) -> Result<(u64, usize)> {
-        self.db.checkpoint()?;
-        self.checkpoints += 1;
-
+        // Run post-import statements (typically CREATE INDEX) before the final
+        // checkpoint so property projections are built once instead of writing
+        // a full pre-index generation and retaining it alongside the indexed
+        // generation after a second checkpoint.
         let mut post_import_statements_executed = 0usize;
         for statement in post_import_cypher {
             let trimmed = statement.trim();
@@ -248,10 +256,8 @@ impl StreamWriter {
             self.db.query(trimmed)?;
             post_import_statements_executed += 1;
         }
-        if post_import_statements_executed > 0 {
-            self.db.checkpoint()?;
-            self.checkpoints += 1;
-        }
+        self.db.checkpoint()?;
+        self.checkpoints += 1;
         let checkpoints = self.checkpoints;
         drop(self);
         Ok((checkpoints, post_import_statements_executed))
