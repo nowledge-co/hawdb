@@ -2823,3 +2823,213 @@ fn deferred_hydration_applies_to_seed_vector_and_relationship_scans() {
     assert_eq!(store.projected_node_reads.get(), 2);
     assert_eq!(rel_limit_ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn thread_repair_stats_respects_execution_limit_and_bounds_memory() {
+    let mut catalog = Catalog::default();
+    let thread_label = catalog.get_or_create_label("Thread");
+    let identity_label = catalog.get_or_create_label("ThreadIdentity");
+    let message_label = catalog.get_or_create_label("Message");
+    let memory_label = catalog.get_or_create_label("Memory");
+    let contains = catalog.get_or_create_rel_type("CONTAINS");
+    let compacts_to = catalog.get_or_create_rel_type("COMPACTS_TO");
+
+    let mut nodes = Vec::new();
+    let mut relationships = Vec::new();
+    let mut next_node = 0u64;
+    let mut next_rel = 0u64;
+    let pad = "p".repeat(1024);
+
+    // Insert 48 threads in reverse id order so the bounded heap must evict repeatedly.
+    // Total state across all 48 threads + 48 identities exceeds the 16 KiB budget,
+    // while keeping only the smallest 3 threads and their identity keys fits comfortably.
+    for idx in (0..48usize).rev() {
+        let tid = format!("thread-{idx:03}-{pad}");
+        let node_id = NodeId(next_node);
+        next_node += 1;
+        nodes.push(NodeRecord {
+            id: node_id,
+            labels: [thread_label].into_iter().collect(),
+            properties: BTreeMap::from([
+                ("id".into(), Value::String(tid.clone())),
+                (
+                    "thread_id".into(),
+                    Value::String(format!("logical-{idx:03}")),
+                ),
+                ("message_count".into(), Value::Int(idx as i64)),
+            ]),
+        });
+        let identity_copies = if idx < 3 { idx + 1 } else { 1 };
+        for copy in 0..identity_copies {
+            nodes.push(NodeRecord {
+                id: NodeId(next_node),
+                labels: [identity_label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::String(format!("ident-{idx:03}-{copy}"))),
+                    ("thread_node_id".into(), Value::String(tid.clone())),
+                ]),
+            });
+            next_node += 1;
+        }
+        if idx == 1 {
+            let msg_id = NodeId(next_node);
+            next_node += 1;
+            nodes.push(NodeRecord {
+                id: msg_id,
+                labels: [message_label].into_iter().collect(),
+                properties: BTreeMap::new(),
+            });
+            relationships.push(RelRecord {
+                id: RelId(next_rel),
+                source: node_id,
+                target: msg_id,
+                rel_type: contains,
+                properties: BTreeMap::new(),
+            });
+            next_rel += 1;
+        }
+        if idx == 2 {
+            let mem_id = NodeId(next_node);
+            next_node += 1;
+            nodes.push(NodeRecord {
+                id: mem_id,
+                labels: [memory_label].into_iter().collect(),
+                properties: BTreeMap::new(),
+            });
+            relationships.push(RelRecord {
+                id: RelId(next_rel),
+                source: node_id,
+                target: mem_id,
+                rel_type: compacts_to,
+                properties: BTreeMap::new(),
+            });
+            next_rel += 1;
+        }
+    }
+
+    // Add a duplicate id for `thread-000` with a later scan ordinal to verify stable tie-breaking.
+    let dup_tid = format!("thread-000-{pad}");
+    nodes.push(NodeRecord {
+        id: NodeId(next_node),
+        labels: [thread_label].into_iter().collect(),
+        properties: BTreeMap::from([
+            ("id".into(), Value::String(dup_tid)),
+            ("thread_id".into(), Value::String("logical-000-dup".into())),
+            ("message_count".into(), Value::Int(999)),
+        ]),
+    });
+
+    let store = store::ReadFixture {
+        nodes,
+        relationships,
+        ..Default::default()
+    };
+    let plan = PhysicalPlan::ThreadRepairStatsExec {
+        label: "Thread".into(),
+        identity_label: "ThreadIdentity".into(),
+        identity_ref_property: "thread_node_id".into(),
+        thread_id_property: "id".into(),
+        message_rel_type: "CONTAINS".into(),
+        message_label: "Message".into(),
+        memory_rel_type: "COMPACTS_TO".into(),
+        memory_label: "Memory".into(),
+    };
+    let memory = ExecutionMemoryConfig {
+        blocking_operator_bytes: nz(16 * 1024),
+        batch_rows: nz(16),
+        ..ExecutionMemoryConfig::default()
+    };
+    let observer = QueryExecutionObserver::default();
+
+    // LIMIT 0 short-circuits without returning rows or retaining memory.
+    let ledger0 = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let mut rows0 = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger0,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit {
+                output_rows: Some(0),
+            },
+        },
+        &mut |batch| {
+            rows0.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert!(rows0.is_empty());
+    assert_eq!(ledger0.snapshot().used_bytes, 0);
+
+    // Unlimited path fails closed under the tight 16 KiB budget.
+    let ledger_unbounded = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let unbounded_err = run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger_unbounded,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .unwrap_err();
+    assert!(
+        unbounded_err
+            .to_string()
+            .contains("exceeds blocking_operator_bytes"),
+        "unexpected error: {unbounded_err}"
+    );
+
+    // LIMIT 3 succeeds under the same 16 KiB budget and matches stable `id ASC` ordering.
+    let ledger3 = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let mut rows3 = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger3,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit {
+                output_rows: Some(3),
+            },
+        },
+        &mut |batch| {
+            rows3.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(rows3.len(), 3);
+    assert_eq!(ledger3.snapshot().used_bytes, 0);
+    assert_eq!(
+        rows3[0].values["t.thread_id"],
+        Value::String("logical-000".into())
+    );
+    assert_eq!(rows3[0].values["identity_refs"], Value::Int(1));
+    assert_eq!(rows3[0].values["legacy_messages"], Value::Int(0));
+    assert_eq!(rows3[0].values["COUNT(m)"], Value::Int(0));
+    assert_eq!(
+        rows3[1].values["t.thread_id"],
+        Value::String("logical-000-dup".into())
+    );
+    assert_eq!(rows3[1].values["identity_refs"], Value::Int(1));
+    assert_eq!(
+        rows3[2].values["t.thread_id"],
+        Value::String("logical-001".into())
+    );
+    assert_eq!(rows3[2].values["identity_refs"], Value::Int(2));
+    assert_eq!(rows3[2].values["legacy_messages"], Value::Int(1));
+    assert_eq!(rows3[2].values["COUNT(m)"], Value::Int(0));
+}

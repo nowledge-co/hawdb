@@ -102,7 +102,7 @@ impl ThreadRepairStatsSpec<'_> {
     pub(super) fn stream(
         self,
         context: BatchReadContext<'_>,
-        _execution_limit: ExecutionLimit,
+        execution_limit: ExecutionLimit,
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         let Self {
@@ -127,6 +127,7 @@ impl ThreadRepairStatsSpec<'_> {
                 memory_rel_type,
                 memory_label,
             },
+            execution_limit,
             context.kernel_context(),
             emit,
         )

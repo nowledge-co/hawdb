@@ -882,7 +882,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             message_label,
             memory_rel_type,
             memory_label,
-        } => dispatch.supported(|context, _execution_limit, emit| {
+        } => dispatch.supported(|context, execution_limit, emit| {
             ThreadRepairStatsSpec {
                 label,
                 identity_label,
@@ -893,7 +893,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
                 memory_rel_type,
                 memory_label,
             }
-            .stream(context, _execution_limit, emit)
+            .stream(context, execution_limit, emit)
         }),
         PhysicalPlan::GraphAlgorithmOutput(output) => {
             dispatch.supported(|context, execution_limit, emit| {
