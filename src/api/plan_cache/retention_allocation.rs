@@ -11,15 +11,15 @@ use hawdb_core::graph_rag::{
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 thread_local! {
     static TRACK: Cell<bool> = const { Cell::new(false) };
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    // Highest net live bytes since the window opened; frees of older blocks go negative.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
 }
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-// Highest net live bytes since the window opened; frees of older blocks go negative.
-static PEAK: AtomicIsize = AtomicIsize::new(0);
 
 struct Allocator;
 
@@ -27,9 +27,13 @@ fn allocated(bytes: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::test_heap::allocated(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
-        let live = LIVE.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
-        LARGEST.fetch_max(bytes, Ordering::Relaxed);
-        PEAK.fetch_max(live as isize, Ordering::Relaxed);
+        let _ = LIVE.try_with(|live| {
+            let next = live.get().wrapping_add(bytes);
+            live.set(next);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(next as isize)));
+        });
+        let _ = ALLOCS.try_with(|allocs| allocs.set(allocs.get().wrapping_add(1)));
+        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(bytes)));
     }
 }
 
@@ -37,7 +41,7 @@ fn deallocated(bytes: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::test_heap::freed(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
-        LIVE.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = LIVE.try_with(|live| live.set(live.get().wrapping_sub(bytes)));
     }
 }
 
@@ -85,18 +89,22 @@ pub(crate) struct Window;
 
 impl Window {
     pub(crate) fn new() -> Self {
-        LIVE.store(0, Ordering::Relaxed);
-        LARGEST.store(0, Ordering::Relaxed);
-        PEAK.store(0, Ordering::Relaxed);
+        LIVE.set(0);
+        LARGEST.set(0);
+        ALLOCS.set(0);
+        PEAK.set(0);
         TRACK.set(true);
         Self
     }
     fn retained(&self) -> usize {
-        LIVE.load(Ordering::Relaxed)
+        LIVE.get()
+    }
+    fn allocations(&self) -> usize {
+        ALLOCS.get()
     }
     /// Highest net live bytes this thread allocated while the window was open.
     pub(crate) fn peak(&self) -> usize {
-        PEAK.load(Ordering::Relaxed).max(0) as usize
+        PEAK.get().max(0) as usize
     }
 }
 
@@ -554,10 +562,88 @@ fn row_unwind_refuses_large_output_before_copying() {
     .unwrap_err();
     assert!(error.to_string().contains("batch_payload_bytes"), "{error}");
     assert!(
-        LARGEST.load(Ordering::Relaxed) < 1 << 20,
+        LARGEST.get() < 1 << 20,
         "UNWIND cloned the rejected payload"
     );
     assert_eq!(ledger.snapshot().used_bytes, 0);
     drop(error);
     drop(window);
+}
+
+#[test]
+fn repeated_query_identity_and_plan_cache_key_allocate_zero_times() {
+    let planning_cache = SharedState::new(OptimizerPlanningCache::default());
+    let query = "MATCH (n:Memory {id: $id}) WHERE n.kind = $kind RETURN n.title LIMIT $limit";
+    let (expected_identity, expected_plan_key) =
+        hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", query);
+    let (first_identity, first_plan_key) =
+        OptimizerPlanningCache::query_identity_and_plan_cache_key(
+            &planning_cache,
+            query,
+            Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+        );
+    assert_eq!(first_identity, expected_identity);
+    assert_eq!(first_plan_key.as_ref(), expected_plan_key);
+    let window = Window::new();
+    for _ in 0..8 {
+        let (identity, plan_key) = OptimizerPlanningCache::query_identity_and_plan_cache_key(
+            &planning_cache,
+            query,
+            Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+        );
+        assert_eq!(
+            identity.normalized_query(),
+            expected_identity.normalized_query()
+        );
+        assert_eq!(identity.query_digest(), expected_identity.query_digest());
+        assert_eq!(
+            identity.query_text_hash(),
+            expected_identity.query_text_hash()
+        );
+        assert_eq!(plan_key.as_ref(), expected_plan_key);
+    }
+    assert_eq!(
+        window.allocations(),
+        0,
+        "repeated query identity/plan-cache key lookup allocated on hit"
+    );
+    drop(window);
+
+    // Disabled cache (`Some(0)`) retains nothing.
+    let disabled_cache = SharedState::new(OptimizerPlanningCache::default());
+    let (disabled_identity, disabled_key) =
+        OptimizerPlanningCache::query_identity_and_plan_cache_key(&disabled_cache, query, Some(0));
+    assert_eq!(disabled_identity, expected_identity);
+    assert_eq!(disabled_key.as_ref(), expected_plan_key);
+    assert!(disabled_cache.borrow().query_identities.is_none());
+
+    // Adversarial oversized queries are refused without bloating the cache.
+    let oversized = format!(
+        "MATCH (n:Memory) WHERE n.note = '{}' RETURN n",
+        "x".repeat(MAX_QUERY_IDENTITY_ENTRY_BYTES + 64)
+    );
+    let (big_identity, big_key) = OptimizerPlanningCache::query_identity_and_plan_cache_key(
+        &planning_cache,
+        &oversized,
+        Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+    );
+    let (expected_big_id, expected_big_key) =
+        hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", &oversized);
+    assert_eq!(big_identity, expected_big_id);
+    assert_eq!(big_key.as_ref(), expected_big_key);
+    assert_eq!(
+        planning_cache
+            .borrow()
+            .query_identities
+            .as_ref()
+            .unwrap()
+            .entries
+            .stats()
+            .entries,
+        1
+    );
+
+    // `invalidate()` clears cached query identities.
+    planning_cache.borrow_mut().invalidate();
+    assert!(planning_cache.borrow().query_identities.is_none());
 }

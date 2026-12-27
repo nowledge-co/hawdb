@@ -309,7 +309,11 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
     let effective_max_optimizer_groups =
         optimizer_config_from_database_config(context.config).max_groups;
     let (query_identity, normalized_plan_cache_query) =
-        hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", cypher_text);
+        OptimizerPlanningCache::query_identity_and_plan_cache_key(
+            context.planning_cache,
+            cypher_text,
+            context.config.max_plan_cache_entries,
+        );
     let make_query_optimizer = || {
         CascadesOptimizer::with_context(context.optimizer.context().clone().with_query_identity(
             query_identity.normalized_query(),
@@ -596,7 +600,7 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
     record_access_control_plan_decision(&mut trace, context.access_control);
     if physical_cache_mode == PlanCacheMode::Use {
         let key = PlanCacheKey {
-            normalized_query: normalized_plan_cache_query,
+            normalized_query: normalized_plan_cache_query.as_ref().to_owned(),
             parameters: parameterized
                 .as_ref()
                 .expect("parameterized plan exists in use mode")

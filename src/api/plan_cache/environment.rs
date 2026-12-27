@@ -366,8 +366,47 @@ pub(super) struct CachedEnvironmentEntry {
     pub(super) environment: OptimizerEnvironmentKey,
 }
 
+const MAX_QUERY_IDENTITY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_QUERY_IDENTITY_ENTRY_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedQueryIdentity {
+    identity: hawdb_query::QueryIdentity,
+    plan_cache_key: Arc<str>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct QueryIdentityCache {
+    max_entries: Option<usize>,
+    pub(super) entries: LfuCache<String, CachedQueryIdentity>,
+}
+
+impl QueryIdentityCache {
+    fn new(max_entries: Option<usize>) -> Self {
+        Self {
+            max_entries,
+            entries: LfuCache::with_byte_limits(
+                max_entries,
+                Some(MAX_QUERY_IDENTITY_CACHE_BYTES),
+                Some(MAX_QUERY_IDENTITY_ENTRY_BYTES),
+            ),
+        }
+    }
+
+    fn heap_charge(key: &String, entry: &CachedQueryIdentity) -> Option<usize> {
+        let arc_headers = 4usize.checked_mul(2 * std::mem::size_of::<usize>())?;
+        key.capacity()
+            .checked_add(entry.identity.normalized_query().len())?
+            .checked_add(entry.identity.query_digest().len())?
+            .checked_add(entry.identity.query_text_hash().len())?
+            .checked_add(entry.plan_cache_key.len())?
+            .checked_add(arc_headers)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(in crate::api) struct OptimizerPlanningCache {
+    pub(super) query_identities: Option<QueryIdentityCache>,
     pub(super) parameter_bindings: Option<ParameterBindingCache>,
     pub(super) statistics: Option<Arc<GraphStatistics>>,
     pub(super) statistics_schema: Option<Arc<OptimizerSchemaKey>>,
@@ -447,6 +486,7 @@ impl OptimizerEnvironmentKey {
 
 impl OptimizerPlanningCache {
     pub(in crate::api) fn invalidate(&mut self) {
+        self.query_identities = None;
         self.parameter_bindings = None;
         self.statistics = None;
         self.statistics_schema = None;
@@ -460,6 +500,59 @@ impl OptimizerPlanningCache {
         self.cached_proof = None;
         self.cached_ordered_capabilities = None;
         self.cached_environments = [None, None, None, None];
+    }
+
+    pub(super) fn query_identity_and_plan_cache_key(
+        shared: &SharedState<Self>,
+        cypher_text: &str,
+        max_entries: Option<usize>,
+    ) -> (hawdb_query::QueryIdentity, Arc<str>) {
+        if max_entries == Some(0) {
+            let (identity, plan_cache_key) =
+                hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", cypher_text);
+            return (identity, Arc::from(plan_cache_key));
+        }
+        let cached = shared
+            .borrow_mut()
+            .query_identity_cache(max_entries)
+            .entries
+            .get(cypher_text);
+        if let Some(cached) = cached {
+            return (cached.identity, cached.plan_cache_key);
+        }
+        // Normalize and hash outside the shared planning-cache borrow.
+        let (identity, plan_cache_key) =
+            hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", cypher_text);
+        let plan_cache_key: Arc<str> = Arc::from(plan_cache_key);
+        // Reject oversized queries before allocating an owned cache key.
+        if cypher_text.len() <= MAX_QUERY_IDENTITY_ENTRY_BYTES {
+            let key = cypher_text.to_owned();
+            let entry = CachedQueryIdentity {
+                identity: identity.clone(),
+                plan_cache_key: Arc::clone(&plan_cache_key),
+            };
+            if let Some(charge) = QueryIdentityCache::heap_charge(&key, &entry) {
+                shared
+                    .borrow_mut()
+                    .query_identity_cache(max_entries)
+                    .entries
+                    .insert_weighted(key, entry, charge);
+            }
+        }
+        (identity, plan_cache_key)
+    }
+
+    fn query_identity_cache(&mut self, max_entries: Option<usize>) -> &mut QueryIdentityCache {
+        if self
+            .query_identities
+            .as_ref()
+            .is_none_or(|cache| cache.max_entries != max_entries)
+        {
+            self.query_identities = Some(QueryIdentityCache::new(max_entries));
+        }
+        self.query_identities
+            .as_mut()
+            .expect("query identity cache initialized above")
     }
 
     pub(super) fn parameterized(

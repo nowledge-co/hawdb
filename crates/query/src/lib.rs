@@ -25,9 +25,9 @@ pub const QUERY_TEXT_HASH_PROTOCOL_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryIdentity {
-    normalized_query: String,
+    normalized_query: Arc<str>,
     query_digest: Arc<str>,
-    query_text_hash: String,
+    query_text_hash: Arc<str>,
 }
 
 impl QueryIdentity {
@@ -73,14 +73,14 @@ impl QueryIdentity {
             "q",
             &[query_language.as_bytes(), normalized_query.as_bytes()],
         );
-        let query_text_hash = versioned_hash(
+        let query_text_hash = versioned_hash_arc(
             "hawdb-query-text",
             QUERY_TEXT_HASH_PROTOCOL_VERSION,
             "t",
             &[query_language.as_bytes(), query_text.as_bytes()],
         );
         Self {
-            normalized_query,
+            normalized_query: Arc::from(normalized_query),
             query_digest,
             query_text_hash,
         }
