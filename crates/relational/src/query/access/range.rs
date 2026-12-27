@@ -123,7 +123,7 @@ pub(super) fn primary_key_range_candidate(
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    bound: &BTreeMap<String, RelationalValue>,
+    bound: &BTreeMap<&str, RelationalValue>,
 ) -> Result<Option<RelationalAccessCandidate>> {
     let RelationalBaseAccessPlanning {
         order_by,
@@ -140,7 +140,7 @@ pub(super) fn primary_key_range_candidate(
     let prefix = RelationalKey(
         columns
             .iter()
-            .map_while(|column| bound.get(column).cloned())
+            .map_while(|column| bound.get(column.as_str()).cloned())
             .collect(),
     );
     let prefix_len = prefix.0.len();

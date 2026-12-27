@@ -110,7 +110,7 @@ pub(super) fn choose_base_access(
         collect_conjunctive_equalities(predicate, &mut equalities);
         collect_conjunctive_in_lists(predicate, &mut raw_in_lists);
     }
-    let mut bound = BTreeMap::<String, RelationalValue>::new();
+    let mut bound = BTreeMap::<&str, RelationalValue>::new();
     for (column, value) in equalities {
         if column
             .qualifier
@@ -136,7 +136,7 @@ pub(super) fn choose_base_access(
             // Different numeric domains need residual evaluation, never a rounded key.
             continue;
         }
-        match bound.entry(column.name.clone()) {
+        match bound.entry(column.name.as_str()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(value);
             }
@@ -146,7 +146,7 @@ pub(super) fn choose_base_access(
             }
         }
     }
-    let mut in_lists = BTreeMap::<String, BTreeSet<RelationalValue>>::new();
+    let mut in_lists = BTreeMap::<&str, BTreeSet<RelationalValue>>::new();
     for (column, values) in raw_in_lists {
         if column
             .qualifier
@@ -187,7 +187,7 @@ pub(super) fn choose_base_access(
         if !usable {
             continue;
         }
-        match in_lists.entry(column.name.clone()) {
+        match in_lists.entry(column.name.as_str()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(bound_set);
             }
@@ -200,42 +200,53 @@ pub(super) fn choose_base_access(
     let row_count = projection
         .row_count_override
         .unwrap_or_else(|| state.row_count(table));
-    let mut candidates = vec![RelationalAccessCandidate {
-        descriptor: RelationalAccessPathDescriptor {
-            kind: RelationalAccessPathKind::FullScan,
-            name: "__full_scan".to_string(),
-            index_columns: Vec::new(),
-            access_columns: BTreeSet::new(),
-            equality_prefix_len: 0,
-            order_prefix_len: 0,
-            exclusive_range: false,
-            range: None,
-            reverse_order: false,
-            unique_point: false,
-            covering: false,
-            requires_row_fetch: false,
-            estimated_rows: row_count.min(cardinality_limit).max(1),
-        },
-        access: RelationalBaseAccess::FullScan,
-    }];
+    let expected_candidates = if projection.force_full_scan {
+        1
+    } else {
+        1 + usize::from(!schema.primary_key.is_empty())
+            + schema.unique_constraints.len().saturating_mul(2)
+            + schema.indexes.len().saturating_mul(2)
+    };
+    let mut descriptors = Vec::with_capacity(expected_candidates);
+    let mut accesses = Vec::with_capacity(expected_candidates);
+    descriptors.push(RelationalAccessPathDescriptor {
+        kind: RelationalAccessPathKind::FullScan,
+        name: "__full_scan".to_string(),
+        index_columns: Vec::new(),
+        access_columns: BTreeSet::new(),
+        equality_prefix_len: 0,
+        order_prefix_len: 0,
+        exclusive_range: false,
+        range: None,
+        reverse_order: false,
+        unique_point: false,
+        covering: false,
+        requires_row_fetch: false,
+        estimated_rows: row_count.min(cardinality_limit).max(1),
+    });
+    accesses.push(RelationalBaseAccess::FullScan);
 
     if !projection.force_full_scan {
         if let Some(candidate) = primary_key_candidate(&planning, &bound, &in_lists, row_count)? {
-            candidates.push(candidate);
+            descriptors.push(candidate.descriptor);
+            accesses.push(candidate.access);
         } else if let Some(candidate) = range::primary_key_range_candidate(&planning, &bound)? {
-            candidates.push(candidate);
+            descriptors.push(candidate.descriptor);
+            accesses.push(candidate.access);
         }
         for (ordinal, columns) in schema.unique_constraints.iter().enumerate() {
             let name = relational_unique_index_name(ordinal);
             if let Some(candidate) =
                 index_access_candidate(&planning, name.clone(), columns, true, &bound)?
             {
-                candidates.push(candidate);
+                descriptors.push(candidate.descriptor);
+                accesses.push(candidate.access);
             }
             if let Some(candidate) =
                 index_in_access_candidate(&planning, name, columns, true, &bound, &in_lists)?
             {
-                candidates.push(candidate);
+                descriptors.push(candidate.descriptor);
+                accesses.push(candidate.access);
             }
         }
         for index in &schema.indexes {
@@ -256,7 +267,8 @@ pub(super) fn choose_base_access(
                 index.unique,
                 &bound,
             )? {
-                candidates.push(candidate);
+                descriptors.push(candidate.descriptor);
+                accesses.push(candidate.access);
             }
             if let Some(candidate) = index_in_access_candidate(
                 &planning,
@@ -266,59 +278,83 @@ pub(super) fn choose_base_access(
                 &bound,
                 &in_lists,
             )? {
-                candidates.push(candidate);
+                descriptors.push(candidate.descriptor);
+                accesses.push(candidate.access);
             }
         }
     }
 
     // Coverage must participate in costing before skyline pruning and selection.
-    for candidate in &mut candidates {
-        fields.apply_access_coverage(&mut candidate.descriptor, table, schema)?;
+    for descriptor in &mut descriptors {
+        fields.apply_access_coverage(descriptor, table, schema)?;
     }
-    let ordered_candidates = candidates
-        .iter()
-        .filter(|candidate| {
-            prefer_ordered_access
-                && !order_by.is_empty()
-                && candidate.descriptor.order_prefix_len == order_by.len()
+    if descriptors.len() == 1 {
+        return Ok(RelationalAccessCandidate {
+            descriptor: descriptors.pop().expect("full scan descriptor"),
+            access: accesses.pop().expect("full scan access"),
+        });
+    }
+    if prefer_ordered_access && !order_by.is_empty() {
+        let len = descriptors.len();
+        let mut any_ordered = false;
+        let mut ordered_mask = 0u64;
+        let mut ordered_heap = (len > u64::BITS as usize).then(|| vec![false; len]);
+        for (index, descriptor) in descriptors.iter().enumerate() {
+            let eligible = descriptor.order_prefix_len == order_by.len()
                 && predicate_is_covered_by_access(
-                    predicate,
-                    &candidate.descriptor,
-                    order_by,
-                    table,
-                    qualifier,
-                )
-        })
-        .map(|candidate| candidate.descriptor.clone())
-        .collect::<Vec<_>>();
-    let descriptors = if ordered_candidates.is_empty() {
-        candidates
-            .iter()
-            .map(|candidate| candidate.descriptor.clone())
-            .collect()
-    } else {
-        ordered_candidates
-    };
-    let selected = select_relational_access_path_with_context(descriptors, planning.cost_context)
-        .map_err(|error| HawDBError::Execution(format!("invalid relational access path: {error}")))?
-        .expect("full scan is always an access-path candidate");
-    let position = candidates
-        .iter()
-        .position(|candidate| candidate.descriptor == selected)
-        .expect("selected relational access path came from the candidate set");
-    Ok(candidates.swap_remove(position))
+                    predicate, descriptor, order_by, table, qualifier,
+                );
+            if eligible {
+                any_ordered = true;
+                if let Some(flags) = ordered_heap.as_mut() {
+                    flags[index] = true;
+                } else {
+                    ordered_mask |= 1u64 << index;
+                }
+            }
+        }
+        if any_ordered {
+            let mut idx = 0usize;
+            descriptors.retain(|_| {
+                let keep = ordered_heap
+                    .as_deref()
+                    .map_or_else(|| (ordered_mask & (1u64 << idx)) != 0, |flags| flags[idx]);
+                idx += 1;
+                keep
+            });
+            let mut idx = 0usize;
+            accesses.retain(|_| {
+                let keep = ordered_heap
+                    .as_deref()
+                    .map_or_else(|| (ordered_mask & (1u64 << idx)) != 0, |flags| flags[idx]);
+                idx += 1;
+                keep
+            });
+        }
+    }
+    debug_assert_eq!(descriptors.len(), accesses.len());
+    let position = hawdb_optimizer::select_relational_access_path_index_with_context(
+        &descriptors,
+        planning.cost_context,
+    )
+    .map_err(|error| HawDBError::Execution(format!("invalid relational access path: {error}")))?
+    .expect("full scan is always an access-path candidate");
+    Ok(RelationalAccessCandidate {
+        descriptor: descriptors.swap_remove(position),
+        access: accesses.swap_remove(position),
+    })
 }
 
 pub(super) fn complete_key(
     columns: &[String],
-    bound: &BTreeMap<String, RelationalValue>,
+    bound: &BTreeMap<&str, RelationalValue>,
 ) -> Option<RelationalKey> {
     if columns.is_empty() {
         return None;
     }
     columns
         .iter()
-        .map(|column| bound.get(column).cloned())
+        .map(|column| bound.get(column.as_str()).cloned())
         .collect::<Option<Vec<_>>>()
         .map(RelationalKey)
 }
@@ -331,11 +367,11 @@ pub(super) fn index_access_candidate(
     name: String,
     columns: &[String],
     unique: bool,
-    bound: &BTreeMap<String, RelationalValue>,
+    bound: &BTreeMap<&str, RelationalValue>,
 ) -> Result<Option<RelationalAccessCandidate>> {
     let prefix = columns
         .iter()
-        .map_while(|column| bound.get(column).cloned())
+        .map_while(|column| bound.get(column.as_str()).cloned())
         .collect::<Vec<_>>();
     index_access_candidate_for_prefix(planning, name, columns, unique, RelationalKey(prefix))
 }
@@ -345,8 +381,8 @@ fn primary_key_candidate(
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    bound: &BTreeMap<String, RelationalValue>,
-    in_lists: &BTreeMap<String, BTreeSet<RelationalValue>>,
+    bound: &BTreeMap<&str, RelationalValue>,
+    in_lists: &BTreeMap<&str, BTreeSet<RelationalValue>>,
     row_count: usize,
 ) -> Result<Option<RelationalAccessCandidate>> {
     let schema = planning.schema;
@@ -430,8 +466,8 @@ fn primary_key_in_candidate(
 
 fn expand_in_list_prefixes(
     columns: &[String],
-    bound: &BTreeMap<String, RelationalValue>,
-    in_lists: &BTreeMap<String, BTreeSet<RelationalValue>>,
+    bound: &BTreeMap<&str, RelationalValue>,
+    in_lists: &BTreeMap<&str, BTreeSet<RelationalValue>>,
     require_full: bool,
 ) -> Option<(usize, Vec<RelationalKey>)> {
     if columns.is_empty() || in_lists.is_empty() {
@@ -441,7 +477,7 @@ fn expand_in_list_prefixes(
     let mut prefix_len = 0usize;
     let mut used_in_list = false;
     for column in columns {
-        let column_values = match (bound.get(column), in_lists.get(column)) {
+        let column_values = match (bound.get(column.as_str()), in_lists.get(column.as_str())) {
             (Some(eq_value), Some(set)) => {
                 used_in_list = true;
                 if set.contains(eq_value) {
@@ -512,12 +548,12 @@ fn index_in_access_candidate(
     name: String,
     columns: &[String],
     unique: bool,
-    bound: &BTreeMap<String, RelationalValue>,
-    in_lists: &BTreeMap<String, BTreeSet<RelationalValue>>,
+    bound: &BTreeMap<&str, RelationalValue>,
+    in_lists: &BTreeMap<&str, BTreeSet<RelationalValue>>,
 ) -> Result<Option<RelationalAccessCandidate>> {
     let bound_prefix_len = columns
         .iter()
-        .take_while(|column| bound.contains_key(*column))
+        .take_while(|column| bound.contains_key(column.as_str()))
         .count();
     let Some((prefix_len, prefixes)) = expand_in_list_prefixes(columns, bound, in_lists, false)
     else {
@@ -1526,5 +1562,110 @@ mod partial_index_tests {
             "items",
             "i",
         ));
+    }
+
+    #[test]
+    fn contradictory_secondary_index_eq_and_in_does_not_collide() {
+        let mut state = RelationalState::default();
+        let ddl = crate::compile_relational_statement_sql(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT)",
+            &[],
+            &state,
+        )
+        .unwrap();
+        state = state
+            .stage_transaction(ddl, Default::default(), Default::default())
+            .unwrap();
+        let idx =
+            crate::compile_relational_statement_sql("CREATE INDEX idx_a ON t (a)", &[], &state)
+                .unwrap();
+        state = state
+            .stage_transaction(idx, Default::default(), Default::default())
+            .unwrap();
+        for (id, a) in [(1, 1), (2, 2), (3, 3)] {
+            let ins = crate::compile_relational_statement_sql(
+                &format!("INSERT INTO t VALUES ({id}, {a})"),
+                &[],
+                &state,
+            )
+            .unwrap();
+            state = state
+                .stage_transaction(ins, Default::default(), Default::default())
+                .unwrap();
+        }
+        let prepared =
+            hawdb_sql::prepare_postgres_sql("SELECT id FROM t WHERE a = 1 AND a IN (2, 3)")
+                .unwrap();
+        let hawdb_sql::SqlStatement::Select(select) = prepared.statement else {
+            panic!("expected SELECT");
+        };
+        let schema = state.table_schema("t").unwrap();
+        let fields =
+            crate::field_plan::plan_relational_execution_field_plan(&select, &state, false)
+                .unwrap();
+        let selected = choose_base_access(RelationalBaseAccessPlanning {
+            cost_context: hawdb_optimizer::RelationalAccessCostContext::default(),
+            index_read_mode: crate::index_runtime::RelationalIndexReadMode::<
+                crate::RelationalMaterializedReader,
+            >::Materialized,
+            index_runtime: None,
+            fields: &fields,
+            predicate: select.selection.as_ref(),
+            order_by: &select.order_by,
+            prefer_ordered_access: false,
+            parameters: &[],
+            state: &state,
+            schema,
+            table: "t",
+            qualifier: "t",
+            cardinality_limit: usize::MAX,
+            projection: RelationalProjectionAccessPlanning::default(),
+        })
+        .unwrap();
+        // Contradictory equality + IN on non-unique secondary index must never panic or mismatch.
+        assert_eq!(selected.descriptor.kind, RelationalAccessPathKind::Index);
+        assert_eq!(selected.descriptor.name, "idx_a");
+    }
+
+    #[test]
+    fn index_selector_matches_owned_selector_for_duplicate_and_range_descriptors() {
+        let base = |name: &str, range: Option<hawdb_optimizer::RelationalRangeAccess>| {
+            RelationalAccessPathDescriptor {
+                kind: RelationalAccessPathKind::Index,
+                name: name.to_string(),
+                index_columns: vec!["a".to_string(), "b".to_string()],
+                access_columns: BTreeSet::from(["a".to_string()]),
+                equality_prefix_len: 1,
+                order_prefix_len: 0,
+                exclusive_range: false,
+                range,
+                reverse_order: false,
+                unique_point: false,
+                covering: false,
+                requires_row_fetch: true,
+                estimated_rows: 1,
+            }
+        };
+        let range_desc = base(
+            "idx_a",
+            Some(hawdb_optimizer::RelationalRangeAccess {
+                column: "b".to_string(),
+                lower_inclusive: Some(true),
+                upper_inclusive: Some(false),
+                empty: false,
+            }),
+        );
+        let candidates = vec![base("idx_a", None), base("idx_a", None), range_desc.clone()];
+        let ctx = hawdb_optimizer::RelationalAccessCostContext::default();
+        let owned = select_relational_access_path_with_context(candidates.clone(), ctx)
+            .unwrap()
+            .unwrap();
+        let idx =
+            hawdb_optimizer::select_relational_access_path_index_with_context(&candidates, ctx)
+                .unwrap()
+                .unwrap();
+        assert_eq!(candidates[idx], owned);
+        assert_eq!(idx, 2);
+        assert_eq!(candidates[idx].range, range_desc.range);
     }
 }
