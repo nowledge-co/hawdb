@@ -11,16 +11,15 @@ use hawdb_core::graph_rag::{
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 thread_local! {
     static TRACK: Cell<bool> = const { Cell::new(false) };
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    // Highest net live bytes since the window opened; frees of older blocks go negative.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
 }
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-// Highest net live bytes since the window opened; frees of older blocks go negative.
-static PEAK: AtomicIsize = AtomicIsize::new(0);
 
 struct Allocator;
 
@@ -28,10 +27,13 @@ fn allocated(bytes: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::test_heap::allocated(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
-        let live = LIVE.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        LARGEST.fetch_max(bytes, Ordering::Relaxed);
-        PEAK.fetch_max(live as isize, Ordering::Relaxed);
+        let _ = LIVE.try_with(|live| {
+            let next = live.get().wrapping_add(bytes);
+            live.set(next);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(next as isize)));
+        });
+        let _ = ALLOCS.try_with(|allocs| allocs.set(allocs.get().wrapping_add(1)));
+        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(bytes)));
     }
 }
 
@@ -39,7 +41,7 @@ fn deallocated(bytes: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::test_heap::freed(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
-        LIVE.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = LIVE.try_with(|live| live.set(live.get().wrapping_sub(bytes)));
     }
 }
 
@@ -87,22 +89,22 @@ pub(crate) struct Window;
 
 impl Window {
     pub(crate) fn new() -> Self {
-        LIVE.store(0, Ordering::Relaxed);
-        LARGEST.store(0, Ordering::Relaxed);
-        ALLOCS.store(0, Ordering::Relaxed);
-        PEAK.store(0, Ordering::Relaxed);
+        LIVE.set(0);
+        LARGEST.set(0);
+        ALLOCS.set(0);
+        PEAK.set(0);
         TRACK.set(true);
         Self
     }
     fn retained(&self) -> usize {
-        LIVE.load(Ordering::Relaxed)
+        LIVE.get()
     }
     fn allocations(&self) -> usize {
-        ALLOCS.load(Ordering::Relaxed)
+        ALLOCS.get()
     }
     /// Highest net live bytes this thread allocated while the window was open.
     pub(crate) fn peak(&self) -> usize {
-        PEAK.load(Ordering::Relaxed).max(0) as usize
+        PEAK.get().max(0) as usize
     }
 }
 
@@ -560,7 +562,7 @@ fn row_unwind_refuses_large_output_before_copying() {
     .unwrap_err();
     assert!(error.to_string().contains("batch_payload_bytes"), "{error}");
     assert!(
-        LARGEST.load(Ordering::Relaxed) < 1 << 20,
+        LARGEST.get() < 1 << 20,
         "UNWIND cloned the rejected payload"
     );
     assert_eq!(ledger.snapshot().used_bytes, 0);
