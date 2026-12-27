@@ -787,6 +787,26 @@ fn resolve_row_value(value: &BatchMutationValue, variable: &str, row: &Value) ->
         BatchMutationValue::Converted { function, input } => {
             function.apply_unaccounted(&resolve_row_value(input, variable, row)?)
         }
+        BatchMutationValue::Map(entries) => entries
+            .iter()
+            .map(|(key, entry)| Ok((key.clone(), resolve_row_value(entry, variable, row)?)))
+            .collect::<Result<BTreeMap<_, _>>>()
+            .map(Value::Map),
+        BatchMutationValue::Temporal {
+            function,
+            arguments,
+        } => {
+            let arguments = arguments
+                .iter()
+                .map(|argument| resolve_row_value(argument, variable, row))
+                .collect::<Result<Vec<_>>>()?;
+            hawdb_core::temporal::evaluate(
+                *function,
+                &arguments,
+                hawdb_core::temporal::statement_now(),
+            )
+            .map_err(|error| HawDBError::Semantic(error.to_string()))
+        }
     }
 }
 

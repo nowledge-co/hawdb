@@ -137,6 +137,16 @@ pub enum BatchMutationValue {
         function: hawdb_core::ConversionFunction,
         input: Box<BatchMutationValue>,
     },
+    /// A map literal whose entries may depend on the row (for temporal
+    /// function arguments such as `datetime({epochMillis: toInteger(row.ts)})`).
+    Map(BTreeMap<String, BatchMutationValue>),
+    /// A temporal function over row-dependent arguments, evaluated during
+    /// staging under the statement clock with the read path's NULL and error
+    /// rules.
+    Temporal {
+        function: hawdb_core::TemporalFunction,
+        arguments: Vec<BatchMutationValue>,
+    },
 }
 
 /// Where `LOAD CSV` reads its file.
@@ -1328,6 +1338,16 @@ impl hawdb_core::RetainedHeapBytes for BatchMutationValue {
             Self::Converted { function, input } => hawdb_core::checked_retained_heap_sum([
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(function),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(input),
+            ]),
+            Self::Map(entries) => hawdb_core::checked_retained_heap_sum([
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(entries),
+            ]),
+            Self::Temporal {
+                function,
+                arguments,
+            } => hawdb_core::checked_retained_heap_sum([
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(function),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(arguments),
             ]),
         }
     }
