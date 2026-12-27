@@ -439,6 +439,7 @@ impl Database {
                     durability,
                     scheduler: local_qos_scheduler.clone(),
                     telemetry: None,
+                    wal_sync_telemetry_enabled: false,
                     disk_capacity_observer: None,
                     governor: None,
                 },
@@ -543,6 +544,30 @@ impl Database {
 
     pub fn telemetry_sink_configured(&self) -> bool {
         self.telemetry.is_some()
+    }
+
+    /// Enables or disables lock-free WAL durability barrier timing
+    /// aggregation (`Append` / `SyncGroup` / `SourcePrefix`) without requiring
+    /// a custom [`TelemetrySink`] (#2163).
+    pub fn set_wal_sync_telemetry_enabled(&mut self, enabled: bool) {
+        if let Some(mut runtime) = self.runtime.peek_mut() {
+            crate::store::StoreTelemetry::set_wal_sync_telemetry_enabled(
+                &mut runtime.store,
+                enabled,
+            );
+        }
+        if let Some(pending) = self.runtime.pending_mut() {
+            pending.wal_sync_telemetry_enabled = enabled;
+        }
+    }
+
+    /// Returns the aggregated WAL sync timing snapshot for the active branch
+    /// store (#2163). Also included in [`Self::storage_residency_report`].
+    pub fn wal_sync_metrics(&self) -> Result<crate::store::WalSyncMetricsSnapshot> {
+        let runtime = self.runtime.get()?;
+        Ok(crate::store::StoreTelemetry::wal_sync_metrics(
+            &runtime.store,
+        ))
     }
 
     pub fn disk_capacity_policy(&self) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {

@@ -169,6 +169,7 @@ pub(super) struct DurableStore {
     max_record_bytes: Option<usize>,
     max_batch_operations: Option<usize>,
     pub(super) telemetry: Option<Arc<dyn StorageTelemetrySink>>,
+    pub(super) wal_sync_metrics: Option<Arc<hawdb_storage::telemetry::WalSyncMetrics>>,
     wal_sync_group: Option<WalSyncGroupState>,
     // Process-local knowledge, initialized only from the durable checkpoint.
     // Reading/replaying a WAL or choosing a synchronous future write policy
@@ -974,6 +975,7 @@ impl DurableStore {
             max_record_bytes,
             max_batch_operations,
             telemetry: None,
+            wal_sync_metrics: None,
             wal_sync_group: None,
             known_durable_commit_epoch: manifest.checkpoint_commit_epoch,
             wal_namespace_known_durable: false,
