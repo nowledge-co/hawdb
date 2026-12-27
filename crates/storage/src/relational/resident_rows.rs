@@ -784,13 +784,8 @@ enum InsertPlan {
     },
 }
 
-fn rows_bit_identical(left: &RelationalRow, right: &RelationalRow) -> bool {
-    let lv = left.values();
-    let rv = right.values();
-    if lv.len() != rv.len() {
-        return false;
-    }
-    lv.iter().zip(rv.iter()).all(|(a, b)| match (a, b) {
+pub(super) fn values_bit_identical(left: &RelationalValue, right: &RelationalValue) -> bool {
+    match (left, right) {
         (RelationalValue::Null, RelationalValue::Null) => true,
         (RelationalValue::Boolean(x), RelationalValue::Boolean(y)) => x == y,
         (RelationalValue::BigInt(x), RelationalValue::BigInt(y)) => x == y,
@@ -822,7 +817,17 @@ fn rows_bit_identical(left: &RelationalRow, right: &RelationalRow) -> bool {
             | RelationalValue::Overflow(_),
             _,
         ) => false,
-    })
+    }
+}
+
+fn rows_bit_identical(left: &RelationalRow, right: &RelationalRow) -> bool {
+    let lv = left.values();
+    let rv = right.values();
+    lv.len() == rv.len()
+        && lv
+            .iter()
+            .zip(rv.iter())
+            .all(|(a, b)| values_bit_identical(a, b))
 }
 
 fn page_entry_bytes(page: &BTreeMap<RelationalKey, RelationalRow>) -> usize {

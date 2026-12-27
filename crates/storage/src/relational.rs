@@ -9137,25 +9137,50 @@ fn apply_update(
         .get_mut(table)
         .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
     let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-    for (old_key, _, _) in &updates {
-        insert_changed_key_with_allocations(changed_keys, old_key, checkpoint_allocations)?;
-        if let Some(context) = checkpoint_allocations {
-            segment
-                .rows
-                .prepare_checkpoint_copy_for_key(old_key, &context.work)?;
+    let all_in_place = updates
+        .iter()
+        .all(|(old_key, new_key, _)| old_key == new_key);
+    if all_in_place {
+        // Non-PK updates replace rows in place without a remove+insert cycle:
+        // this skips one redundant CoW page clone per update and lets
+        // `RelationalRowPages::insert` preserve shared pages on no-op updates (#2163).
+        for (_, new_key, row) in updates {
+            insert_changed_key_with_allocations(changed_keys, &new_key, checkpoint_allocations)?;
+            if let Some(context) = checkpoint_allocations {
+                segment
+                    .rows
+                    .prepare_checkpoint_copy_for_key(&new_key, &context.work)?;
+            }
+            let replaced =
+                segment
+                    .rows
+                    .insert_with_allocations(new_key, row, checkpoint_allocations)?;
+            debug_assert!(
+                replaced.is_some(),
+                "in-place UPDATE must replace an existing row in table {table}"
+            );
         }
-        segment.rows.remove(old_key);
-    }
-    for (_, new_key, row) in updates {
-        insert_changed_key_with_allocations(changed_keys, &new_key, checkpoint_allocations)?;
-        if segment
-            .rows
-            .insert_with_allocations(new_key, row, checkpoint_allocations)?
-            .is_some()
-        {
-            return Err(RelationalError::Constraint(format!(
-                "UPDATE creates a duplicate primary key in table {table}"
-            )));
+    } else {
+        for (old_key, _, _) in &updates {
+            insert_changed_key_with_allocations(changed_keys, old_key, checkpoint_allocations)?;
+            if let Some(context) = checkpoint_allocations {
+                segment
+                    .rows
+                    .prepare_checkpoint_copy_for_key(old_key, &context.work)?;
+            }
+            segment.rows.remove(old_key);
+        }
+        for (_, new_key, row) in updates {
+            insert_changed_key_with_allocations(changed_keys, &new_key, checkpoint_allocations)?;
+            if segment
+                .rows
+                .insert_with_allocations(new_key, row, checkpoint_allocations)?
+                .is_some()
+            {
+                return Err(RelationalError::Constraint(format!(
+                    "UPDATE creates a duplicate primary key in table {table}"
+                )));
+            }
         }
     }
     Ok((matched.len(), returned_rows))
@@ -9988,6 +10013,8 @@ fn refresh_indexes_for_keys_with_allocations(
             &index.included_columns,
             position_context.as_ref(),
         )?;
+        let previous_rows = previous_segment.map(|segment| &segment.rows);
+        let next_rows = &next_segment.rows;
         let postings = next_segment.indexes.get_mut(&index.name).ok_or_else(|| {
             RelationalError::Corruption(format!(
                 "table {table} is missing materialized index {}",
@@ -9995,9 +10022,18 @@ fn refresh_indexes_for_keys_with_allocations(
             ))
         })?;
         for primary_key in keys {
-            if let Some(previous_row) =
-                previous_segment.and_then(|segment| segment.rows.get(primary_key))
-            {
+            if secondary_index_entry_unchanged(
+                &schema,
+                &index,
+                &positions,
+                &included_positions,
+                previous_rows,
+                next_rows,
+                primary_key,
+            )? {
+                continue;
+            }
+            if let Some(previous_row) = previous_rows.and_then(|rows| rows.get(primary_key)) {
                 if !index_entry_includes_row(&schema, &index, previous_row, &positions)? {
                     continue;
                 }
@@ -10023,7 +10059,18 @@ fn refresh_indexes_for_keys_with_allocations(
             }
         }
         for primary_key in keys {
-            let Some(row) = next_segment.rows.get(primary_key) else {
+            if secondary_index_entry_unchanged(
+                &schema,
+                &index,
+                &positions,
+                &included_positions,
+                previous_rows,
+                next_rows,
+                primary_key,
+            )? {
+                continue;
+            }
+            let Some(row) = next_rows.get(primary_key) else {
                 continue;
             };
             if !index_entry_includes_row(&schema, &index, row, &positions)? {
@@ -10058,6 +10105,44 @@ fn refresh_indexes_for_keys_with_allocations(
         }
     }
     Ok(())
+}
+
+/// Returns `true` when `primary_key`'s secondary index entry (inclusion plus
+/// bit-exact indexed and included column values) is unchanged between
+/// `previous_rows` and `next_rows`, so both remove and insert passes can skip
+/// key allocations and CoW clones (#2163).
+fn secondary_index_entry_unchanged(
+    schema: &RelationalTableSchema,
+    index: &RelationalIndexDefinition,
+    positions: &[usize],
+    included_positions: &[usize],
+    previous_rows: Option<&RelationalRowPages>,
+    next_rows: &RelationalRowPages,
+    primary_key: &RelationalKey,
+) -> Result<bool, RelationalError> {
+    let (Some(previous_row), Some(next_row)) = (
+        previous_rows.and_then(|rows| rows.get(primary_key)),
+        next_rows.get(primary_key),
+    ) else {
+        return Ok(false);
+    };
+    let prev_included = index_entry_includes_row(schema, index, previous_row, positions)?;
+    let next_included = index_entry_includes_row(schema, index, next_row, positions)?;
+    if prev_included != next_included {
+        return Ok(false);
+    }
+    if !prev_included {
+        return Ok(true);
+    }
+    Ok(positions
+        .iter()
+        .chain(included_positions.iter())
+        .all(|&pos| {
+            resident_rows::values_bit_identical(
+                &previous_row.values()[pos],
+                &next_row.values()[pos],
+            )
+        }))
 }
 
 fn clone_string_with_allocations(
