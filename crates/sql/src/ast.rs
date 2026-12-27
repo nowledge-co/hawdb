@@ -710,6 +710,13 @@ pub enum SqlTableConstraint {
         columns: Vec<String>,
         reference: SqlForeignKeyReference,
     },
+    /// A `CONSTRAINT <name>` wrapper around a table (or promoted named column)
+    /// constraint, keeping existing unnamed variants and their `Debug` output
+    /// unchanged.
+    Named {
+        name: String,
+        constraint: Box<SqlTableConstraint>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -517,7 +517,9 @@ impl Fold<'_> {
             for item in self.tree.children(items) {
                 let item = self.first(*item);
                 if self.tree.nodes[item].name == Some("HawColumn") {
-                    columns.push(self.column(item)?);
+                    let (column, mut promoted) = self.column(item, true)?;
+                    columns.push(column);
+                    constraints.append(&mut promoted);
                 } else {
                     constraints.push(self.constraint(item)?);
                 }
@@ -726,7 +728,11 @@ impl Fold<'_> {
             }
         }
     }
-    fn column(&self, node: NodeId) -> Result<SqlColumnDefinition> {
+    fn column(
+        &self,
+        node: NodeId,
+        allow_named: bool,
+    ) -> Result<(SqlColumnDefinition, Vec<SqlTableConstraint>)> {
         let mut column = SqlColumnDefinition {
             name: self.ident(self.child(node, "Identifier")),
             data_type: self.data_type(self.child(node, "HawType"))?,
@@ -736,20 +742,56 @@ impl Fold<'_> {
             unique: false,
             references: None,
         };
+        let mut promoted = Vec::new();
         for option in self.children(node, "HawColumnOption") {
-            if self.has(option, "HawNamedConstraint") {
-                return Err(semantic("named column constraints are not supported"));
-            }
-            let option = self.first(option);
+            let (constraint_name, option) = self.named_constraint(option)?;
             match self.tree.nodes[option].name {
+                Some("HawPrimaryColumn") => {
+                    column.nullable = false;
+                    if let Some(name) = constraint_name {
+                        if !allow_named {
+                            return Err(semantic(format!(
+                                "named column constraint '{name}' is not supported here"
+                            )));
+                        }
+                        promoted.push(SqlTableConstraint::Named {
+                            name,
+                            constraint: Box::new(SqlTableConstraint::PrimaryKey(vec![
+                                column.name.clone()
+                            ])),
+                        });
+                    } else {
+                        column.primary_key = true;
+                    }
+                }
+                Some("HawReference") => {
+                    let reference = self.reference(option)?;
+                    if let Some(name) = constraint_name {
+                        if !allow_named {
+                            return Err(semantic(format!(
+                                "named column constraint '{name}' is not supported here"
+                            )));
+                        }
+                        promoted.push(SqlTableConstraint::Named {
+                            name,
+                            constraint: Box::new(SqlTableConstraint::ForeignKey {
+                                columns: vec![column.name.clone()],
+                                reference,
+                            }),
+                        });
+                    } else {
+                        column.references = Some(reference);
+                    }
+                }
+                _ if constraint_name.is_some() => {
+                    return Err(semantic(format!(
+                        "named column constraint '{}' is not supported",
+                        constraint_name.unwrap()
+                    )));
+                }
                 Some("HawNotNull") => column.nullable = false,
                 Some("HawNull") => column.nullable = true,
-                Some("HawPrimaryColumn") => {
-                    column.primary_key = true;
-                    column.nullable = false;
-                }
                 Some("HawUnique") => column.unique = true,
-                Some("HawReference") => column.references = Some(self.reference(option)?),
                 Some("HawDefault") => {
                     let expr = self.expr(self.child(option, "Or"));
                     column.default = Some(
@@ -804,7 +846,7 @@ impl Fold<'_> {
                 _ => return Err(semantic("unsupported PostgreSQL column option")),
             }
         }
-        Ok(column)
+        Ok((column, promoted))
     }
     fn reference(&self, node: NodeId) -> Result<SqlForeignKeyReference> {
         if self.has(node, "HawReferenceUnsupported") {
@@ -848,13 +890,31 @@ impl Fold<'_> {
             on_update: on_update.unwrap_or(SqlReferentialAction::NoAction),
         })
     }
-    fn constraint(&self, node: NodeId) -> Result<SqlTableConstraint> {
-        if self.has(node, "HawNamedConstraint") {
-            return Err(semantic("named table constraints are not supported"));
+    fn named_constraint(&self, node: NodeId) -> Result<(Option<String>, NodeId)> {
+        let mut children = self.tree.children(node).iter().copied();
+        let first = children.next().expect("constraint body");
+        if self.tree.nodes[first].name == Some("HawNamedConstraint") {
+            let name = self.ident(self.child(first, "Identifier"));
+            if name.is_empty() {
+                return Err(semantic("constraint name must not be empty"));
+            }
+            let body = children.next().expect("named constraint body");
+            Ok((Some(name), body))
+        } else {
+            Ok((None, first))
         }
-        let node = self.first(node);
+    }
+    fn constraint(&self, node: NodeId) -> Result<SqlTableConstraint> {
+        let (name, node) = self.named_constraint(node)?;
         match self.tree.nodes[node].name {
             Some("HawPrimaryConstraint") | Some("HawUniqueConstraint") => {
+                if self.tree.nodes[node].name == Some("HawUniqueConstraint")
+                    && let Some(name) = name
+                {
+                    return Err(semantic(format!(
+                        "named UNIQUE constraint '{name}' is not supported"
+                    )));
+                }
                 if self.has(node, "HawNullsDistinct") {
                     return Err(semantic("unsupported UNIQUE clause"));
                 }
@@ -869,22 +929,39 @@ impl Fold<'_> {
                 let columns = columns.into_iter().map(|c| c.column.name).collect();
                 Ok(
                     if self.tree.nodes[node].name == Some("HawPrimaryConstraint") {
-                        SqlTableConstraint::PrimaryKey(columns)
+                        let constraint = SqlTableConstraint::PrimaryKey(columns);
+                        match name {
+                            Some(name) => SqlTableConstraint::Named {
+                                name,
+                                constraint: Box::new(constraint),
+                            },
+                            None => constraint,
+                        }
                     } else {
                         SqlTableConstraint::Unique(columns)
                     },
                 )
             }
-            Some("HawForeignConstraint") => Ok(SqlTableConstraint::ForeignKey {
-                columns: self.names(
-                    self.child(node, "HawNames"),
-                    "foreign-key columns must be unqualified",
-                )?,
-                reference: self.reference(self.child(node, "HawReference"))?,
-            }),
-            _ => Err(semantic(
-                "CHECK and inline index constraints are not supported",
-            )),
+            Some("HawForeignConstraint") => {
+                let constraint = SqlTableConstraint::ForeignKey {
+                    columns: self.names(
+                        self.child(node, "HawNames"),
+                        "foreign-key columns must be unqualified",
+                    )?,
+                    reference: self.reference(self.child(node, "HawReference"))?,
+                };
+                Ok(match name {
+                    Some(name) => SqlTableConstraint::Named {
+                        name,
+                        constraint: Box::new(constraint),
+                    },
+                    None => constraint,
+                })
+            }
+            _ => Err(semantic(match name {
+                Some(name) => format!("CHECK and inline index constraint '{name}' is not supported"),
+                None => "CHECK and inline index constraints are not supported".into(),
+            })),
         }
     }
     fn storage(&self, node: NodeId) -> Result<SqlTableStorage> {
@@ -1095,7 +1172,7 @@ impl Fold<'_> {
             AlterTableAddColumnStatement {
                 table: self.table(self.child(node, "Name"))?,
                 if_not_exists: self.has(operation, "HawIfNotExists"),
-                column: self.column(self.child(operation, "HawColumn"))?,
+                column: self.column(self.child(operation, "HawColumn"), false)?.0,
             },
         ))
     }
