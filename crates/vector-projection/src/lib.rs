@@ -43,6 +43,9 @@
 
 mod advisor;
 mod artifact;
+#[cfg(feature = "storage-io")]
+#[doc(hidden)]
+pub mod block_reader;
 mod build;
 mod codec;
 mod delta;
