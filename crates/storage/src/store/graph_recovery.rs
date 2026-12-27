@@ -983,7 +983,7 @@ impl GraphStore {
                     })?;
                     let repair =
                         super::doctor::automatic_wal_tail_repair_locked(repair_directory, config)?;
-                    durable.wal_bytes = repair.retained_wal_len;
+                    durable.set_synced_wal_bytes(repair.retained_wal_len);
                     durable.wal_tail_repair = Some(repair.clone());
                     tail_repair = Some(repair);
                     torn_tail_reason = Some(reason);

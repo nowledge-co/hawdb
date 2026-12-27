@@ -1813,7 +1813,7 @@ impl CheckpointCandidate {
         // the candidate's own generation. Without this the adopted runtime
         // reports only the checkpoint epoch as durable (#2066).
         durable.advance_known_durable_commit_epoch(store.commit_epoch);
-        durable.wal_bytes = bytes;
+        durable.set_synced_wal_bytes(bytes);
         self.captured_wal_bytes = original.wal_bytes;
         self.captured_next_lsn = expected_lsn;
         self.candidate_wal_bytes = bytes;

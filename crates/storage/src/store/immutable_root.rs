@@ -2121,7 +2121,7 @@ impl GraphStore {
         // The publication primitive already validated this exact successor.
         // No fallible IO may separate a durable selector switch from adopting
         // its complete in-memory WAL/head identity.
-        durable.wal_bytes = head.active_wal.byte_length;
+        durable.set_synced_wal_bytes(head.active_wal.byte_length);
         durable.wal_commit_epoch = self.commit_epoch;
         durable.wal_tail_repair = None;
         self.branch_root_pin = prepared._root_pin;
@@ -2424,10 +2424,11 @@ impl GraphStore {
             super::doctor::reject_pending_wal_doctor_repair(repair_directory)?;
             None
         };
-        durable.wal_bytes = match captured_file.as_ref() {
+        let wal_bytes = match captured_file.as_ref() {
             Some(file) => file.metadata()?.len(),
             None => fs::metadata(path)?.len(),
         };
+        durable.set_synced_wal_bytes(wal_bytes);
         self.storage_recovery_report = combine_recovery_reports(
             before,
             self.replay_wal_interval_with_file(catalog, replay_config, source, captured_file)?,

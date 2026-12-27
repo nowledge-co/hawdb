@@ -573,8 +573,8 @@ impl DurableStore {
         self.safe_reclaim_commit_epoch = manifest.safe_reclaim_commit_epoch;
         self.wal_replay_start_lsn = manifest.wal_replay_start_lsn;
         self.next_lsn = manifest.next_lsn;
-        self.wal_bytes = fs::metadata(&self.wal_path)?.len();
-        self.synced_wal_bytes = self.wal_bytes;
+        let wal_bytes = fs::metadata(&self.wal_path)?.len();
+        self.set_synced_wal_bytes(wal_bytes);
         if manifest.next_lsn == manifest.wal_replay_start_lsn {
             self.wal_uncheckpointed_since = None;
         }

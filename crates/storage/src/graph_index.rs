@@ -69,11 +69,15 @@ impl PropertyNameInterner {
             // or `intern` can observe an entry without already holding a clone.
             // Any entry with strong_count == 1 is referenced solely by this set.
             state.names.retain(|entry| Arc::strong_count(entry) > 1);
-            state.next_gc_threshold = state
+            let target = state
                 .names
                 .len()
                 .saturating_mul(2)
                 .max(PROPERTY_NAME_INTERNER_GC_MIN_ENTRIES);
+            if state.names.capacity() > target.saturating_mul(2) {
+                state.names.shrink_to(target);
+            }
+            state.next_gc_threshold = target;
         }
         let interned: Arc<str> = Arc::from(name);
         state.names.insert(Arc::clone(&interned));

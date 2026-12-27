@@ -216,6 +216,11 @@ impl DurableStore {
         self.wal_sync_group.is_some()
     }
 
+    pub(in crate::store) fn set_synced_wal_bytes(&mut self, bytes: u64) {
+        self.wal_bytes = bytes;
+        self.synced_wal_bytes = bytes;
+    }
+
     pub(in crate::store) fn has_wal_sync_telemetry(&self) -> bool {
         self.telemetry.is_some() || self.wal_sync_metrics.is_some()
     }

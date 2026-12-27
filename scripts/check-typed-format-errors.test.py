@@ -74,6 +74,21 @@ class TypedFormatErrorsTest(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertIn("crates/vector-projection/src/reader.rs:2:", violations[0])
 
+    def test_block_bodied_closure_without_unsupported_format_is_refused(self):
+        self.write(
+            "crates/vector-projection/src/reader.rs",
+            "fn decode(manifest: &Manifest) -> Result<(), Err> {\n"
+            "    manifest.validate().map_err(|error| match error {\n"
+            "        ProjectionError::Io(e) => Err::InvalidArtifact(e.to_string()),\n"
+            "        other => Err::InvalidArtifact(other.to_string()),\n"
+            "    })?;\n"
+            "    Ok(())\n"
+            "}\n",
+        )
+        violations = CHECK.scan(self.root)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("crates/vector-projection/src/reader.rs:2:", violations[0])
+
     def test_preserving_unsupported_format_passes(self):
         self.write(
             "crates/vector-projection/src/reader.rs",

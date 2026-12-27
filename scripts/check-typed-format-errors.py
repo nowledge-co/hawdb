@@ -50,12 +50,12 @@ SOURCE_ROOTS = _SCAN.SOURCE_ROOTS
 
 CFG_ALL_TEST = re.compile(r"#\[cfg\(all\(\s*test\s*,[^\]\n]*\)\]")
 
-# Matches `.validate()` or `verify_projection_payload(...)` followed by `.map_err(...)`
-# whose body directly constructs `InvalidArtifact` or `CorruptArtifact` without
-# mentioning `UnsupportedFormat`.
-FORMAT_VALIDATOR_MAP_ERR = re.compile(
+# Matches `.validate()` or `verify_projection_payload(...)` followed by `.map_err(`.
+# The argument body is then extracted with balanced parenthesis scanning so
+# closures containing `{ ... }` / `match` blocks are inspected accurately.
+FORMAT_VALIDATOR_MAP_ERR_HEAD = re.compile(
     r"(?:\.\s*validate\s*\(\s*\)|verify_projection_payload\s*\([^;{}]*\))"
-    r"\s*\.\s*map_err\s*\((?P<closure>[^;{}]*)\)",
+    r"\s*\.\s*map_err\s*\(",
     re.DOTALL,
 )
 CORRUPT_CONSTRUCTOR = re.compile(r"\b(?:InvalidArtifact|CorruptArtifact)\s*\(")
@@ -69,14 +69,30 @@ def production_text(source):
     return _SCAN.production_text(CFG_ALL_TEST.sub("#[cfg(test)]", source))
 
 
+def _extract_balanced_parens(text, open_paren_index):
+    """Return the slice inside `(...)` starting at `open_paren_index`, or None."""
+    depth = 0
+    for idx in range(open_paren_index, len(text)):
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_index + 1 : idx]
+    return None
+
+
 def violations_in(source):
     """Yield (line_number, stripped_line) for each flattened format-validator map_err."""
     text = production_text(source)
     structure = _SCAN.mask(text)
     lines = text.split("\n")
     found = []
-    for match in FORMAT_VALIDATOR_MAP_ERR.finditer(structure):
-        closure = match.group("closure")
+    for match in FORMAT_VALIDATOR_MAP_ERR_HEAD.finditer(structure):
+        closure = _extract_balanced_parens(structure, match.end() - 1)
+        if closure is None:
+            continue
         if not CORRUPT_CONSTRUCTOR.search(closure):
             continue
         if "UnsupportedFormat" in closure:

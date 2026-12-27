@@ -389,6 +389,13 @@ impl<'a> VectorBlockReader<'a> {
             .read_block(reference)
             .map_err(|error| map_port_error(Some(reference), &[], error))?;
         let actual_bytes = bytes.len() as u64;
+        if actual_bytes > self.limits.max_block_bytes {
+            return Err(VectorBlockReadError::LimitExceeded {
+                requested_bytes: actual_bytes,
+                limit_bytes: self.limits.max_block_bytes,
+                scope: "block",
+            });
+        }
         if actual_bytes > self.limits.max_total_bytes {
             return Err(VectorBlockReadError::LimitExceeded {
                 requested_bytes: actual_bytes,
@@ -812,12 +819,17 @@ mod tests {
             ProjectionError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound
         ));
 
-        // Post-flight max_total_bytes check catches dishonest oversized payloads on read_block
-        // even when max_total_bytes < max_block_bytes.
-        let oversized_reader = VectorBlockReader::new(&store, VectorBlockReadLimits::new(64, 20));
+        // Post-flight checks preserve block-before-total ordering (matching pre-flight
+        // and read_blocks) while still catching max_total_bytes < max_block_bytes.
         store.blocks.lock().unwrap().insert(ref_b, vec![b'z'; 32]);
+        let block_first_reader = VectorBlockReader::new(&store, VectorBlockReadLimits::new(20, 64));
         assert!(matches!(
-            oversized_reader.read_block(ref_b).unwrap_err(),
+            block_first_reader.read_block(ref_b).unwrap_err(),
+            VectorBlockReadError::LimitExceeded { scope: "block", .. }
+        ));
+        let total_tight_reader = VectorBlockReader::new(&store, VectorBlockReadLimits::new(64, 20));
+        assert!(matches!(
+            total_tight_reader.read_block(ref_b).unwrap_err(),
             VectorBlockReadError::LimitExceeded { scope: "total", .. }
         ));
         store.blocks.lock().unwrap().insert(ref_b, meta_b);
