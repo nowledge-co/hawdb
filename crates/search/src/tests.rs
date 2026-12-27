@@ -8135,3 +8135,65 @@ fn search_summary_builders_preserve_present_absent_and_typed_synopsis() {
     assert!(entry.typed_synopsis.contains_key("importance"));
     assert!(entry.typed_synopsis.contains_key("optional_flag"));
 }
+
+#[test]
+fn metadata_filter_normalization_and_field_visitor_preserve_semantics_and_borrow() {
+    use std::borrow::Cow;
+    for raw in [
+        "",
+        "   ",
+        "b3",
+        "  b3  ",
+        "B3",
+        "  Café  ",
+        "ß",
+        "中文",
+        "a-b_1",
+    ] {
+        let cow = normalize_metadata_filter_value_cow(raw);
+        let expected = raw.trim().to_lowercase();
+        assert_eq!(cow.as_ref(), expected.as_str(), "raw={raw:?}");
+        let should_borrow = {
+            let t = raw.trim();
+            t.is_ascii() && !t.bytes().any(|b| b.is_ascii_uppercase())
+        };
+        assert_eq!(
+            matches!(cow, Cow::Borrowed(_)),
+            should_borrow,
+            "borrow mismatch raw={raw:?}"
+        );
+    }
+    assert!(matches!(
+        search_segment_summary_value_cow("kind", "memory"),
+        Cow::Borrowed("memory")
+    ));
+    assert_eq!(
+        search_segment_summary_value_cow("bucket", "  Topic-A "),
+        "topic-a"
+    );
+    assert!(matches!(
+        search_segment_summary_value_cow("bucket", "b3"),
+        Cow::Borrowed("b3")
+    ));
+
+    let doc = SearchDocument {
+        id: "d1".into(),
+        title: "t".into(),
+        content: "c".into(),
+        embedding: None,
+        metadata: BTreeMap::from([
+            ("bucket".into(), "b3".into()),
+            ("labels".into(), "  [\"Alpha\", \" \", \"Beta\"] ".into()),
+            ("metadata.tags".into(), "one, , two ,three".into()),
+        ]),
+    };
+    let collect = |field: &str| {
+        let mut out = Vec::new();
+        visit_document_field_values(&doc, field, |v| out.push(v.to_string()));
+        out
+    };
+    assert_eq!(collect("bucket"), vec!["b3"]);
+    assert_eq!(collect("labels"), vec!["Alpha", "Beta"]);
+    assert_eq!(collect("metadata.tags"), vec!["one", "two", "three"]);
+    assert!(collect("missing").is_empty());
+}
