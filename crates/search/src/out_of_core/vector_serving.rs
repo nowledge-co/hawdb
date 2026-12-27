@@ -280,6 +280,103 @@ impl BoundedLayeredProjectionHits {
         Ok(())
     }
 
+    fn push_borrowed_id(
+        &mut self,
+        layer: usize,
+        ordinal: u64,
+        score: f64,
+        logical_id: &str,
+        query: Option<QueryContext<'_>>,
+    ) -> RabitqResult<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        if self.heap.len() == self.limit {
+            let mut worst = self
+                .heap
+                .peek_mut()
+                .expect("a full nonempty heap has a root");
+            let order = score
+                .total_cmp(&worst.0.score)
+                .then_with(|| worst.0.logical_id.as_deref().cmp(&Some(logical_id)))
+                .then_with(|| worst.0.layer.cmp(&layer))
+                .then_with(|| worst.0.ordinal.cmp(&ordinal));
+            if order.is_le() {
+                return Ok(());
+            }
+            if let Some(mut reused) = worst.0.logical_id.take() {
+                let evicted_bytes = reused.capacity();
+                if logical_id.len() <= evicted_bytes {
+                    reused.clear();
+                    reused.push_str(logical_id);
+                    debug_assert_eq!(reused.capacity(), evicted_bytes);
+                    worst.0 = LayeredProjectionHit {
+                        layer,
+                        ordinal,
+                        score,
+                        logical_id: Some(reused),
+                    };
+                    return Ok(());
+                }
+                let required = self
+                    .logical_id_bytes
+                    .checked_sub(evicted_bytes)
+                    .and_then(|bytes| bytes.checked_add(logical_id.len()))
+                    .ok_or_else(|| {
+                        HawDBError::Storage(
+                            "search RaBitQ logical candidate ID size overflow".into(),
+                        )
+                    })?;
+                if required > self.max_logical_id_bytes {
+                    worst.0.logical_id = Some(reused);
+                    return Err(RabitqScanError::budget(
+                        required as u64,
+                        self.max_logical_id_bytes as u64,
+                        "search RaBitQ logical candidate IDs exceed the working budget".into(),
+                    ));
+                }
+                let _copy_memory = match query.map(|query| query.memory.reserve(logical_id.len())) {
+                    Some(Ok(lease)) => Some(lease),
+                    Some(Err(error)) => {
+                        worst.0.logical_id = Some(reused);
+                        return Err(error.into());
+                    }
+                    None => None,
+                };
+                if let Some(memory) = &mut self.id_memory
+                    && let Err(error) = memory.grow(logical_id.len())
+                {
+                    worst.0.logical_id = Some(reused);
+                    return Err(error.into());
+                }
+                drop(reused);
+                if let Some(memory) = &mut self.id_memory {
+                    memory.shrink(evicted_bytes);
+                }
+                let owned = logical_id.to_owned();
+                debug_assert_eq!(owned.capacity(), logical_id.len());
+                worst.0 = LayeredProjectionHit {
+                    layer,
+                    ordinal,
+                    score,
+                    logical_id: Some(owned),
+                };
+                self.logical_id_bytes = required;
+                return Ok(());
+            }
+            drop(worst);
+        }
+        let _copy_memory = query
+            .map(|query| query.memory.reserve(logical_id.len()))
+            .transpose()?;
+        self.push(LayeredProjectionHit {
+            layer,
+            ordinal,
+            score,
+            logical_id: Some(logical_id.to_owned()),
+        })
+    }
+
     fn finish(self) -> (Vec<LayeredProjectionHit>, Option<QueryMemoryLease>) {
         let mut hits = self
             .heap
@@ -1800,16 +1897,8 @@ impl SearchOutOfCoreReader {
                 if !selected.would_admit(layer, ordinal, candidate.score, id) {
                     return Ok(());
                 }
-                let _copy_memory = query
-                    .map(|query| query.memory.reserve(id.len()))
-                    .transpose()?;
                 selected
-                    .push(LayeredProjectionHit {
-                        layer,
-                        ordinal,
-                        score: candidate.score,
-                        logical_id: Some(id.to_owned()),
-                    })
+                    .push_borrowed_id(layer, ordinal, candidate.score, id, query)
                     .map_err(RabitqScanError::into_error)?;
                 Ok(())
             };
@@ -2147,5 +2236,74 @@ mod tests {
         assert!(hits.would_admit(9, 9, 1.0, "a"));
         assert!(hits.would_admit(0, 9, 1.0, "m"));
         assert!(hits.would_admit(1, 4, 1.0, "m"));
+    }
+
+    #[test]
+    fn push_borrowed_id_reuses_evicted_buffer_and_enforces_growth_budget() {
+        let mut hits = BoundedLayeredProjectionHits::new(1, 4);
+        hits.push_borrowed_id(0, 1, 1.0, "abcd", None).unwrap();
+        let ptr_before = hits
+            .heap
+            .peek()
+            .unwrap()
+            .0
+            .logical_id
+            .as_ref()
+            .unwrap()
+            .as_ptr();
+        // Better score with same-or-shorter ID reuses the exact heap buffer.
+        hits.push_borrowed_id(0, 2, 2.0, "xy", None).unwrap();
+        let ptr_after = hits
+            .heap
+            .peek()
+            .unwrap()
+            .0
+            .logical_id
+            .as_ref()
+            .unwrap()
+            .as_ptr();
+        assert_eq!(ptr_before, ptr_after);
+        assert_eq!(hits.logical_id_bytes, 4);
+        // Oversized replacement fails closed without losing the existing entry.
+        assert!(hits.push_borrowed_id(0, 3, 3.0, "toolong", None).is_err());
+        assert_eq!(
+            hits.heap.peek().unwrap().0.logical_id.as_deref(),
+            Some("xy")
+        );
+        assert_eq!(hits.logical_id_bytes, 4);
+
+        // Multi-entry heap re-sifts cleanly on PeekMut drop and tracks growth
+        // identically across `logical_id_bytes` and `id_memory`.
+        let ledger =
+            hawdb_executor::QueryMemoryLedger::new(std::num::NonZeroUsize::new(64).unwrap());
+        let account = ledger.account(
+            hawdb_executor::QueryMemoryClass::ExternalRead,
+            "test-id-reuse",
+            std::num::NonZeroUsize::new(64).unwrap(),
+        );
+        let mut multi = BoundedLayeredProjectionHits::new(2, 16);
+        multi.id_memory = Some(account.reserve(0).unwrap());
+        multi.push_borrowed_id(0, 1, 1.0, "aa", None).unwrap();
+        multi.push_borrowed_id(0, 2, 2.0, "bb", None).unwrap();
+        assert_eq!(multi.logical_id_bytes, 4);
+        assert_eq!(ledger.snapshot().used_bytes, 4);
+        // Replace worst (1.0, "aa") with a higher score (3.0) and longer ID ("cccccc").
+        multi.push_borrowed_id(0, 3, 3.0, "cccccc", None).unwrap();
+        assert_eq!(multi.logical_id_bytes, 8);
+        assert_eq!(ledger.snapshot().used_bytes, 8);
+        // Replace worst (2.0, "bb") with higher score (4.0) and same-length ID ("dd").
+        multi.push_borrowed_id(0, 4, 4.0, "dd", None).unwrap();
+        assert_eq!(multi.logical_id_bytes, 8);
+        assert_eq!(ledger.snapshot().used_bytes, 8);
+        let (ordered, lease) = multi.finish();
+        drop(lease);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|hit| (hit.score, hit.logical_id.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(4.0, Some("dd")), (3.0, Some("cccccc"))]
+        );
     }
 }
