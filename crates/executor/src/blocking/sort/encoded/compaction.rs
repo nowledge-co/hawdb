@@ -25,7 +25,7 @@ pub(super) fn compact(
     let workers = spill::default_compaction_worker_limit();
     let elastic = account.is_elastic();
     while runs.len() > 2 {
-        if direct_output && elastic && runs.len() <= MAX_DIRECT_RUNS {
+        if direct_output && runs.len() <= MAX_DIRECT_RUNS {
             runtime_checkpoint(merge.task)?;
             if let Some(replay) = merge.try_replay(runs.iter(), budget.get())? {
                 return Ok((runs, Some(replay)));
@@ -51,15 +51,19 @@ pub(super) fn compact(
             // Completed outputs and untouched inputs share the same ordinal
             // space. Stop rewriting the tail when all remaining heads fit.
             // Keep both inventories intact until replay admission succeeds.
+            let replay_budget = if elastic {
+                merge
+                    .task
+                    .map(|task| projected_workspace(task, account, budget))
+            } else {
+                Some(budget.get())
+            };
             if direct_output
-                && elastic
                 && !merged.is_empty()
                 && merged.len() + pending.len() <= MAX_DIRECT_RUNS
-                && let Some(task) = merge.task
-                && let Some(replay) = merge.try_replay(
-                    merged.iter().chain(pending.as_slice()),
-                    projected_workspace(task, account, budget),
-                )?
+                && let Some(replay_budget) = replay_budget
+                && let Some(replay) =
+                    merge.try_replay(merged.iter().chain(pending.as_slice()), replay_budget)?
             {
                 merged.extend(pending);
                 pass.complete();
@@ -83,8 +87,8 @@ pub(super) fn compact(
                     3 | 5 if elastic && (offset != 0 || !merged.is_empty()) => remaining,
                     _ => 0,
                 };
-                // Prefer fan-ins that retain at least 4 KiB per I/O stream
-                // before falling back to sub-4 KiB buffers on tiny budgets.
+                // Prefer fan-ins that retain at least 512 B per I/O stream
+                // before falling back to sub-512 B buffers on tiny budgets.
                 'fan_in: for prefer_io in [true, false] {
                     for count in [8, tail, 4, 2] {
                         if count == 0 || remaining < count {

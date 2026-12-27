@@ -2071,3 +2071,208 @@ fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
         assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
     }
 }
+
+#[test]
+fn non_elastic_encoded_sort_replays_multiple_runs_without_extra_compaction() {
+    for (count, descriptors, expected_runs, expect_replay, expect_compaction) in [
+        (3_i64, 3, 3_usize, true, false),
+        (4, 4, 4, true, false),
+        (8, 8, 8, true, false),
+        // Stops intermediate compaction as soon as the remaining 3 runs fit.
+        (8, 3, 3, true, true),
+    ] {
+        let directory = Directory::new();
+        let files = crate::spill::pool::test_descriptors::TestSpillDescriptors::new(
+            &directory.0,
+            descriptors,
+        )
+        .unwrap();
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            spill_directory: directory.0.join("spill"),
+            ..ExecutionMemoryConfig::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes)
+            .with_file_descriptors(Some(files.io_context()));
+        let account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "non-elastic replay",
+            memory.blocking_operator_bytes,
+        );
+        assert!(!account.is_elastic());
+        let mut spill = SpillBudgetTracker::with_ledger("non-elastic replay", &memory, &ledger);
+        let items = [SortItem {
+            key: SortKey::Column("key".into()),
+            direction: SortDirection::Asc,
+        }];
+        let row = |ordinal| {
+            Binding::values(BTreeMap::from([
+                ("key".into(), Value::Int(0)),
+                ("id".into(), Value::Int(ordinal)),
+            ]))
+        };
+        let mut runs = Vec::new();
+        for ordinal in (0..count).rev() {
+            runs.push(
+                spill_sort_run(
+                    &mut vec![SortRunRow {
+                        ordinal: ordinal as u64,
+                        sort_values: vec![(Value::Int(0), SortDirection::Asc)],
+                        binding: row(ordinal),
+                    }],
+                    &mut spill,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        let before = spill.used_bytes();
+        let merge = encoded::Merge::new(&items, &spill, None);
+        let (runs, replay) = merge
+            .prepare_output(runs, memory.blocking_operator_bytes, &account)
+            .unwrap();
+        assert_eq!(
+            replay.is_some(),
+            expect_replay,
+            "count={count} descriptors={descriptors}"
+        );
+        assert_eq!(
+            runs.len(),
+            expected_runs,
+            "count={count} descriptors={descriptors}"
+        );
+        if expect_compaction {
+            assert!(
+                spill.used_bytes() > before,
+                "count={count} descriptors={descriptors}"
+            );
+        } else {
+            assert_eq!(
+                spill.used_bytes(),
+                before,
+                "must not write extra compaction bytes for count={count} descriptors={descriptors}"
+            );
+        }
+        let mut rows = Vec::new();
+        merge
+            .emit(
+                &runs,
+                OperatorMemoryTracker::with_blocking_account(
+                    memory.blocking_operator_bytes,
+                    account,
+                ),
+                AccountedBindingBatch::with_ledger(
+                    "non-elastic replay",
+                    2,
+                    memory.batch_payload_bytes,
+                    &ledger,
+                ),
+                (1, (count - 1) as usize),
+                replay,
+                &mut |batch| {
+                    rows.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(rows, (1..count).map(row).collect::<Vec<_>>());
+        assert!(files.metrics().high_water <= descriptors);
+        drop(runs);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+    }
+
+    // Cancellation before replay admission stops cleanly and releases all state.
+    let directory = Directory::new();
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        spill_directory: directory.0.join("spill"),
+        ..ExecutionMemoryConfig::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "cancelled replay",
+        memory.blocking_operator_bytes,
+    );
+    let mut spill = SpillBudgetTracker::with_ledger("cancelled replay", &memory, &ledger);
+    let items = [SortItem {
+        key: SortKey::Column("key".into()),
+        direction: SortDirection::Asc,
+    }];
+    let mut runs = Vec::new();
+    for ordinal in 0..3 {
+        runs.push(
+            spill_sort_run(
+                &mut vec![SortRunRow {
+                    ordinal,
+                    sort_values: vec![(Value::Int(ordinal as i64), SortDirection::Asc)],
+                    binding: Binding::scalar("key", Value::Int(ordinal as i64)),
+                }],
+                &mut spill,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let cancelled = RuntimeTaskContext::default();
+    cancelled.cancellation().cancel();
+    let merge = encoded::Merge::new(&items, &spill, Some(&cancelled));
+    let error = merge
+        .prepare_output(runs, memory.blocking_operator_bytes, &account)
+        .err()
+        .expect("cancelled context must abort before direct replay");
+    assert!(
+        matches!(error, HawDBError::RuntimeTaskStopped(_)),
+        "{error:?}"
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+
+    // Pair compaction needs 3 descriptors (2 readers + 1 writer); 2 fails closed.
+    let directory = Directory::new();
+    let files =
+        crate::spill::pool::test_descriptors::TestSpillDescriptors::new(&directory.0, 2).unwrap();
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        spill_directory: directory.0.join("spill"),
+        ..ExecutionMemoryConfig::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes)
+        .with_file_descriptors(Some(files.io_context()));
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "tiny fd replay",
+        memory.blocking_operator_bytes,
+    );
+    let mut spill = SpillBudgetTracker::with_ledger("tiny fd replay", &memory, &ledger);
+    let mut runs = Vec::new();
+    for ordinal in 0..4 {
+        runs.push(
+            spill_sort_run(
+                &mut vec![SortRunRow {
+                    ordinal,
+                    sort_values: vec![(Value::Int(ordinal as i64), SortDirection::Asc)],
+                    binding: Binding::scalar("key", Value::Int(ordinal as i64)),
+                }],
+                &mut spill,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let merge = encoded::Merge::new(&items, &spill, None);
+    let error = merge
+        .prepare_output(runs, memory.blocking_operator_bytes, &account)
+        .err()
+        .expect("2 descriptors cannot compact or directly replay 4 runs");
+    assert!(matches!(error, HawDBError::FileDescriptors(_)), "{error:?}");
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+}
