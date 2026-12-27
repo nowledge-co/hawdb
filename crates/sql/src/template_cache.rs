@@ -543,4 +543,44 @@ mod tests {
             .get_or_init_mutation_query_identity("DELETE FROM uncached", || String::from("x"))
             .is_none());
     }
+
+    #[test]
+    fn decimal_literal_mutation_templates_hit_cache_and_stay_budgeted() {
+        let cache = RelationalPlanTemplateCache::new(Some(4));
+        let select = "SELECT ol_amount FROM order_line WHERE ol_o_id = $1";
+        let insert = "INSERT INTO order_line VALUES ($1, $2, $3, $4, $5, 1, 1, 10.5)";
+        let query = cache.prepare(select).unwrap();
+        let first = cache.prepare(insert).unwrap();
+        let reused = cache.prepare(insert).unwrap();
+        assert!(Arc::ptr_eq(&first.template, &reused.template));
+        assert_eq!(reused.parse_nanos, 0);
+        assert_eq!(first.template.parameters.len(), 5);
+        let entries = cache.entries();
+        let mutations = entries.mutations.stats();
+        assert_eq!(mutations.entries, 1);
+        assert_eq!(mutations.hits, 1);
+        assert_eq!(mutations.rejected_admissions, 0);
+        assert!(mutations.charged_bytes.unwrap() <= MAX_MUTATION_TEMPLATE_BYTES);
+        drop(entries);
+
+        let mut init_calls = 0usize;
+        let id1 = cache
+            .get_or_init_mutation_query_identity(insert, || {
+                init_calls += 1;
+                String::from("order-line-insert")
+            })
+            .unwrap();
+        let id2 = cache
+            .get_or_init_mutation_query_identity(insert, || {
+                init_calls += 1;
+                String::from("other")
+            })
+            .unwrap();
+        assert_eq!(init_calls, 1);
+        assert!(Arc::ptr_eq(&id1, &id2));
+        assert!(Arc::ptr_eq(
+            &query.template,
+            &cache.prepare(select).unwrap().template
+        ));
+    }
 }
