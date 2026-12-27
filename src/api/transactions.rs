@@ -457,7 +457,6 @@ pub(super) fn execute_graph_transaction_plan(
                         transaction.catalog(),
                         &read_store,
                         mutation_limits,
-                        &runtime.config.execution_memory,
                         task_context,
                     )?;
                     let (mutations, _charge) = staged.into_parts();
