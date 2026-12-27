@@ -6,8 +6,8 @@
 use super::*;
 use hawdb_storage::file_io::File;
 use hawdb_vector_projection::diskann::{
-    search_diskann, DiskAnnArtifactIdentity, DiskAnnRaBitQView, DiskAnnRead, DiskAnnScalarType,
-    DiskAnnSearchOptions, FileDiskAnn,
+    search_diskann, DiskAnnArtifactIdentity, DiskAnnDistanceScratch, DiskAnnRaBitQView,
+    DiskAnnRead, DiskAnnScalarType, DiskAnnSearchOptions, FileDiskAnn,
 };
 use hawdb_vector_projection::{
     ProjectionError, ProjectionHit, ProjectionIdentity, ProjectionSearchReport,
@@ -169,27 +169,68 @@ impl<R> GraphProjection<R> {
             if top_k > 0 && doc_count > 0 && eligible > 0 && eligible <= top_k {
                 #[cfg(test)]
                 F16_DIRECT_PREAD_CALLS.with(|count| count.set(count.get() + 1));
+                let prepared = hawdb_core::vector::PreparedVectorQuery::new(query)
+                    .map_err(|error| ProjectionError::InvalidVector(error.to_string()))?;
+                let mut scratch = DiskAnnDistanceScratch::default();
                 let mut hits = Vec::with_capacity(eligible);
-                if let Some(candidates) = options.candidates {
-                    for &id in candidates.ids {
-                        if (id as usize) < doc_count {
-                            let dist =
-                                self.graph
-                                    .distance(query, id as u32, options.task_context)?;
+                let mut pending = [0u32; 4];
+                let mut pending_len = 0usize;
+                let flush = |pending: &mut [u32; 4],
+                             pending_len: &mut usize,
+                             scratch: &mut DiskAnnDistanceScratch,
+                             hits: &mut Vec<ProjectionHit>|
+                 -> hawdb_vector_projection::Result<()> {
+                    if *pending_len == 4 {
+                        let distances = self.graph.distances_prepared_with_scratch(
+                            &prepared,
+                            *pending,
+                            scratch,
+                            options.task_context,
+                        )?;
+                        for (&ord, dist) in pending.iter().zip(distances) {
                             hits.push(ProjectionHit {
-                                id,
+                                id: u64::from(ord),
+                                score: projection_score(self.metric(), dist),
+                            });
+                        }
+                    } else {
+                        for &ord in &pending[..*pending_len] {
+                            let dist = self.graph.distance_prepared_with_scratch(
+                                &prepared,
+                                ord,
+                                scratch,
+                                options.task_context,
+                            )?;
+                            hits.push(ProjectionHit {
+                                id: u64::from(ord),
                                 score: projection_score(self.metric(), dist),
                             });
                         }
                     }
+                    *pending_len = 0;
+                    Ok(())
+                };
+                if let Some(candidates) = options.candidates {
+                    for &id in candidates.ids {
+                        if (id as usize) < doc_count {
+                            pending[pending_len] = id as u32;
+                            pending_len += 1;
+                            if pending_len == 4 {
+                                flush(&mut pending, &mut pending_len, &mut scratch, &mut hits)?;
+                            }
+                        }
+                    }
                 } else {
                     for ordinal in 0..doc_count as u32 {
-                        let dist = self.graph.distance(query, ordinal, options.task_context)?;
-                        hits.push(ProjectionHit {
-                            id: u64::from(ordinal),
-                            score: projection_score(self.metric(), dist),
-                        });
+                        pending[pending_len] = ordinal;
+                        pending_len += 1;
+                        if pending_len == 4 {
+                            flush(&mut pending, &mut pending_len, &mut scratch, &mut hits)?;
+                        }
                     }
+                }
+                if pending_len != 0 {
+                    flush(&mut pending, &mut pending_len, &mut scratch, &mut hits)?;
                 }
                 hits.sort_by(|left, right| {
                     right

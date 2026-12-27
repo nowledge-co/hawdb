@@ -6,7 +6,7 @@
 
 use hawdb_core::VectorDistance;
 use hawdb_vector_projection::diskann::{
-    search_diskann, DiskAnnArtifactIdentity, DiskAnnBuildConfig, DiskAnnIndex,
+    search_diskann, DiskAnnArtifactIdentity, DiskAnnBuildConfig, DiskAnnIndex, DiskAnnRead,
     DiskAnnSearchOptions, FileDiskAnn,
 };
 use hawdb_vector_projection::{
@@ -201,27 +201,60 @@ fn f16_diskann_search_reuses_single_decode_scratch_per_query() {
     let (f16_unfilt, f16_unfilt_allocs, f16_unfilt_bytes) =
         measure(|| search_diskann(&f16_graph, &query, 10, None, opts).unwrap());
     assert_eq!(
-        f16_unfilt_allocs, 5,
-        "f16 unfiltered must allocate only Seen + beam + hits + bytes scratch + 4-row float scratch"
+        f16_unfilt_allocs, 4,
+        "f16 unfiltered must allocate only Seen + beam + hits + 4-row float scratch (f16 bytes use stack)"
     );
     assert!(
         f16_unfilt.report.distance_comparisons >= 16,
         "walk must decode many f16 vectors while reusing scratch"
     );
-    let expected_scratch_bytes = dim * 2 + dim * 4 * std::mem::size_of::<f32>();
+    let expected_scratch_bytes = dim * 4 * std::mem::size_of::<f32>();
     assert_eq!(
         f16_unfilt_bytes,
         mem_unfilt_bytes + expected_scratch_bytes,
-        "f16 unfiltered bytes must exceed in-memory only by the reused scratch buffers"
+        "f16 unfiltered bytes must exceed in-memory only by the reused 4-row float scratch"
     );
 
     let (f16_filt, f16_filt_allocs, _) =
         measure(|| search_diskann(&f16_graph, &query, 10, Some(allow), opts).unwrap());
     assert!(
-        f16_filt_allocs <= 6,
+        f16_filt_allocs <= 5,
         "f16 filtered allocs={f16_filt_allocs}"
     );
     assert!(f16_filt.report.distance_comparisons >= 16);
+
+    // Direct Float16 distance, 4-way batch, and embedding reads with d <= 256
+    // must avoid heap allocations when the output buffer is already sized.
+    let prepared = hawdb_core::vector::PreparedVectorQuery::new(&query).unwrap();
+    let (single_dist, single_allocs, single_bytes) =
+        measure(|| f16_graph.distance(&query, 0, None).unwrap());
+    assert_eq!((single_allocs, single_bytes), (0, 0));
+    let (batch_dists, batch_allocs, batch_bytes) = measure(|| {
+        f16_graph
+            .distances_prepared(&prepared, [0, 1, 2, 3], None)
+            .unwrap()
+    });
+    assert_eq!((batch_allocs, batch_bytes), (0, 0));
+    assert_eq!(batch_dists[0].to_bits(), single_dist.to_bits());
+    for (slot, ord) in [1u32, 2, 3].into_iter().enumerate() {
+        let expected = f16_graph.distance(&query, ord, None).unwrap();
+        assert_eq!(batch_dists[slot + 1].to_bits(), expected.to_bits());
+    }
+    let mut empty_byte_scratch = Vec::new();
+    let mut embedding_out = Vec::with_capacity(dim);
+    let (_, read_allocs, read_bytes) = measure(|| {
+        f16_graph
+            .read_embedding_by_ordinal_with_scratch(
+                0,
+                &mut empty_byte_scratch,
+                &mut embedding_out,
+                None,
+            )
+            .unwrap();
+    });
+    assert_eq!((read_allocs, read_bytes), (0, 0));
+    assert_eq!(embedding_out.len(), dim);
+    assert_eq!(empty_byte_scratch.capacity(), 0);
 
     drop(f16_graph);
     std::fs::remove_dir_all(&dir).unwrap();
