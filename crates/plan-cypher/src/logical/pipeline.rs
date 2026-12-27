@@ -2056,13 +2056,19 @@ fn bind_projection(
     }
     let needed = imports::for_returns(&mut planned, scope)?;
     input = imports::restore(input, scope, &needed);
+    let distinct_folded = projection.distinct
+        && !slots.is_empty()
+        && matches!(planned, PlannedReturns::Projections(_));
+    let materialize_slots = !with_clause && !slots.is_empty();
     let mut output = if slots.is_empty() {
         planned.into_logical(input)
     } else {
         graph_slots::into_logical(planned, &slots, input)
     };
-    // A slotted `WITH DISTINCT` is already the grouping that selects it.
-    if projection.distinct && slots.is_empty() {
+    // A non-aggregating slotted `DISTINCT` is already deduplicated by its
+    // `DistinctSlots` grouping; aggregating `DISTINCT` still runs `Distinct`,
+    // which keys graph slots by entity identity.
+    if projection.distinct && !distinct_folded {
         output = LogicalPlan::Distinct {
             input: Box::new(output),
         };
@@ -2139,18 +2145,33 @@ fn bind_projection(
             input: Box::new(output),
         };
     }
-    if hidden_order_keys {
+    if hidden_order_keys || materialize_slots {
         output = LogicalPlan::Project {
             items: names
                 .into_iter()
-                .filter(|name| !slots.contains_key(name))
-                .map(|name| Projection {
-                    expression: ProjectionExpression::Column(name.clone()),
-                    name,
+                .filter_map(|name| {
+                    let expression = if slots.contains_key(&name) {
+                        if !materialize_slots {
+                            return None;
+                        }
+                        ProjectionExpression::Variable {
+                            variable: name.clone(),
+                        }
+                    } else {
+                        ProjectionExpression::Column(name.clone())
+                    };
+                    Some(Projection { expression, name })
                 })
                 .collect(),
             input: Box::new(output),
         };
+        if materialize_slots {
+            for name in slots.keys() {
+                if let Some(BindingType::Graph { column, .. }) = output_scope.0.get_mut(name) {
+                    *column = Some(name.clone());
+                }
+            }
+        }
     }
     Ok((output, output_scope))
 }
