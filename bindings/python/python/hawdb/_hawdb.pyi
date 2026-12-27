@@ -153,8 +153,197 @@ class Database:
         """Blocks until a checkpoint of the committed state is durable."""
     def settle_pending_schema_checkpoints(self) -> bool:
         """Publishes a pending schema checkpoint now; False when none is pending."""
+    def create_vector_index(
+        self,
+        name: str,
+        directory: Union[str, "os.PathLike[str]"],
+        *,
+        table: str,
+        column: Optional[str] = None,
+        property: Optional[str] = None,
+        distance: str = "cosine",
+        backend: str = "diskann",
+        max_idle_commits: int = 100,
+        memory_bytes: Optional[int] = None,
+        max_documents: Optional[int] = None,
+        max_degree: int = 32,
+        build_beam: int = 128,
+        alpha_milli: int = 1200,
+        bit_width: int = 4,
+        segment_rows: int = 1024,
+        transform_seed: int = 0,
+    ) -> "VectorIndex": ...
+    def open_vector_index(
+        self, name: str, directory: Union[str, "os.PathLike[str]"]
+    ) -> "VectorIndex": ...
+    def vector_index_status(self, name: str) -> Dict[str, Any]: ...
+    def unregister_vector_index(self, name: str) -> None: ...
+    def catch_up_vector_index(
+        self,
+        index: "VectorIndex",
+        *,
+        distance: Optional[str] = None,
+        backend: Optional[str] = None,
+        memory_bytes: Optional[int] = None,
+        max_documents: Optional[int] = None,
+        max_degree: Optional[int] = None,
+        build_beam: Optional[int] = None,
+        alpha_milli: Optional[int] = None,
+        bit_width: Optional[int] = None,
+        segment_rows: Optional[int] = None,
+        transform_seed: Optional[int] = None,
+    ) -> Dict[str, Any]: ...
+    def rebuild_vector_index(
+        self,
+        index: "VectorIndex",
+        *,
+        distance: Optional[str] = None,
+        backend: Optional[str] = None,
+        memory_bytes: Optional[int] = None,
+        max_documents: Optional[int] = None,
+        max_degree: Optional[int] = None,
+        build_beam: Optional[int] = None,
+        alpha_milli: Optional[int] = None,
+        bit_width: Optional[int] = None,
+        segment_rows: Optional[int] = None,
+        transform_seed: Optional[int] = None,
+    ) -> None: ...
+    def vector_search(
+        self,
+        index: "VectorIndex",
+        embedding: Sequence[float],
+        *,
+        top_k: int = 10,
+        candidates: int = 64,
+        permit_memory_bytes: int = 67_108_864,
+        permit_result_bytes: int = 1_048_576,
+    ) -> List[Dict[str, Any]]: ...
+    def query_vector_index(
+        self,
+        index: "VectorIndex",
+        cypher: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        permit_memory_bytes: int = 67_108_864,
+        permit_result_bytes: int = 1_048_576,
+        index_working_bytes: int = 16_777_216,
+        index_result_bytes: int = 262_144,
+    ) -> List[Dict[str, Any]]: ...
+    def query_vector_index_sql(
+        self,
+        index: "VectorIndex",
+        sql: str,
+        params: Optional[List[Any]] = None,
+        *,
+        permit_memory_bytes: int = 67_108_864,
+        permit_result_bytes: int = 1_048_576,
+        index_working_bytes: int = 16_777_216,
+        index_result_bytes: int = 262_144,
+    ) -> List[Dict[str, Any]]: ...
+    def build_search_projection(
+        self, *, max_rows: Optional[int] = None
+    ) -> "SearchProjection": ...
+    def rebuild_search_projection(
+        self, projection: "SearchProjection", *, max_rows: Optional[int] = None
+    ) -> Dict[str, Any]: ...
+    def fulltext_search(
+        self,
+        query_text: str,
+        *,
+        limit: int = 10,
+        offset: int = 0,
+        metadata_filters: Optional[Dict[str, str]] = None,
+    ) -> List[Dict[str, Any]]: ...
+    def hybrid_search(
+        self,
+        query_text: str = "",
+        query_embedding: Optional[Sequence[float]] = None,
+        *,
+        mode: str = "hybrid",
+        limit: int = 10,
+        offset: int = 0,
+        rank_window: Optional[int] = None,
+        vector_weight: float = 1.0,
+        text_weight: float = 1.0,
+        metadata_filters: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]: ...
+    def retrieve_knowledge(
+        self,
+        query_text: str = "",
+        query_embedding: Optional[Sequence[float]] = None,
+        *,
+        limit: int = 10,
+        offset: int = 0,
+        rank_window: Optional[int] = None,
+        vector_weight: float = 1.0,
+        text_weight: float = 1.0,
+        metadata_filters: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]: ...
     def close(self) -> None: ...
     def __enter__(self) -> "Database": ...
+    def __exit__(self, *args: object) -> bool: ...
+
+class VectorIndex:
+    """An open persistent vector index handle backed by a registered consumer."""
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def directory(self) -> str: ...
+    @property
+    def is_open(self) -> bool: ...
+    @property
+    def document_count(self) -> int: ...
+    @property
+    def source_epoch(self) -> Optional[int]: ...
+    @property
+    def dimension(self) -> Optional[int]: ...
+    @property
+    def distance(self) -> Optional[str]: ...
+    @property
+    def backend(self) -> Optional[str]: ...
+    @property
+    def target_kind(self) -> Optional[str]: ...
+    @property
+    def target_table(self) -> Optional[str]: ...
+    @property
+    def target_field(self) -> Optional[str]: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "VectorIndex": ...
+    def __exit__(self, *args: object) -> bool: ...
+
+class SearchProjection:
+    """An in-memory search projection over canonical graph nodes."""
+
+    def __init__(self) -> None: ...
+    @property
+    def is_open(self) -> bool: ...
+    @property
+    def document_count(self) -> int: ...
+    def upsert_document(
+        self,
+        id: str,
+        title: str,
+        content: str,
+        *,
+        embedding: Optional[Sequence[float]] = None,
+        metadata: Optional[Dict[str, str]] = None,
+    ) -> None: ...
+    def search(
+        self,
+        query_text: str = "",
+        query_embedding: Optional[Sequence[float]] = None,
+        *,
+        mode: str = "hybrid",
+        limit: int = 10,
+        offset: int = 0,
+        rank_window: Optional[int] = None,
+        vector_weight: float = 1.0,
+        text_weight: float = 1.0,
+        metadata_filters: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "SearchProjection": ...
     def __exit__(self, *args: object) -> bool: ...
 
 class Transaction:
