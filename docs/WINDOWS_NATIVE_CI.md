@@ -44,16 +44,24 @@ commands preserve their status and partial evidence. Test results are never
 reused. The two-hour Rust/job ceiling and ten-minute Go ceiling are retained;
 these ceilings are not run durations.
 
-The retained FFI and retained-node selections use libtest `--quiet` with
-default capture and concurrency. This reduces output through the Windows
-launcher after incomplete logs (job 151526231840). Failures still include
-captured output. The original log must contain a complete passing summary.
-Direct diagnostics retain `--nocapture` for detailed evidence.
+Every Windows `rust_case` selection except `consumers-recovery-*` uses libtest
+`--quiet` with default capture (preserving explicit `--test-threads` settings
+and default concurrency for bindings). This reduces output through the Windows
+launcher after repeated incomplete logs (#2060, #2406, #2496, #2545). Only
+`consumers-recovery-*` retains `--nocapture` because
+`scripts/vector_recovery_cases.py --validate-log` validates structured stdout
+lines. Failures still include captured output, and the original `test.log` must
+contain a complete passing summary. Direct diagnostics retain `--nocapture` for
+detailed evidence.
 
-If retained FFI or retained-node output lacks a complete Rust summary, the
-bindings shard remains failed and captures bounded direct-process diagnostics
-for the same selector in parallel and serial modes. These records expose exit
-status and output; a successful diagnostic does not turn the shard green.
+If any `rust_case` selection (positive or exact-count, including
+`retained-ffi`, `retained-node`, `retained-arrow`, and
+`consumer-publication-refusal`) exits 0 without a libtest `running N tests`
+block or terminal `test result:` summary, the shard remains failed and runs
+`scripts/diagnose-retained-ffi.py` against the built binary with the same
+selector and filter flags in parallel and serial modes. These records expose
+native exit status and output; a successful diagnostic never turns the shard
+green.
 
 `windows_native_features.bzl` maps Cargo selections onto the same shared Bazel
 libraries. It changes feature cfgs, never optimization or assertion settings.

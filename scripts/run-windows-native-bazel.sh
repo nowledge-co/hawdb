@@ -58,19 +58,29 @@ copy_selection_outputs() {
   done
 }
 
+diagnostic_binary_for_target() {
+  local target="$1" relative
+  relative="${target#//}"
+  relative="${relative/:/\/}"
+  relative="${relative#/}"
+  printf '%s.exe\n' "$relative"
+}
+
 rust_case() {
   local name="$1" target="$2" profile="$3" expected="$4" threads="$5"
   shift 5
+  local test_args=("$@")
   local command=("$BAZEL" test --nocache_test_results --test_output=all --test_timeout=7200
     "--build_event_json_file=$(native_path "$results/$name.bep.json")")
   command+=("--//:windows_native_profile=$profile")
   if [[ "$profile" != bindings ]]; then command+=(--//:compression_test_support=true); fi
-  for argument in "$@"; do command+=("--test_arg=$argument"); done
+  for argument in "${test_args[@]}"; do command+=("--test_arg=$argument"); done
   # Keep caught panic output and long passing names off the Windows launcher
-  # stream. Libtest still reports failures and the full count summary.
+  # stream. Only consumers-recovery-* validates stdout lines via --validate-log;
+  # libtest still reports failures and the full count summary (#2060).
   case "$name" in
-    retained-ffi|retained-node) command+=(--test_arg=--quiet) ;;
-    *) command+=(--test_arg=--nocapture) ;;
+    recovery-*) command+=(--test_arg=--nocapture) ;;
+    *) command+=(--test_arg=--quiet) ;;
   esac
   if [[ "$threads" != default ]]; then command+=("--test_arg=--test-threads=$threads"); fi
   command+=("$target")
@@ -91,25 +101,27 @@ rust_case() {
     "$(native_path "$log")" 2>&1 | tee "$results/$name.summary-check.txt"; then
     if [[ "$expected" == positive ]]; then
       echo "ERROR: $name: Bazel returned success without a complete positive Rust test summary" >&2
-      # Preserve the failed gate even if a direct replay succeeds. Capture the
-      # native child status outside Bazel's Windows test launcher.
-      if [[ "$name" == retained-ffi || "$name" == retained-node ]]; then
-        local binary_root diagnostic_binary selector
-        if [[ "$name" == retained-ffi ]]; then
-          diagnostic_binary="bindings/ffi/hawdb_ffi_tests.exe"
-          selector="retained::"
-        else
-          diagnostic_binary="hawdb_unit_test_binary.exe"
-          selector="api::retained_query::node::tests"
-        fi
-        if binary_root="$("$BAZEL" info "--//:windows_native_profile=$profile" bazel-bin 2>>"$results/testlogs-location-error.txt")"; then
-          python3 "$(native_path "$script_dir/diagnose-retained-ffi.py")" \
-            "$(native_path "$binary_root/$diagnostic_binary")" \
-            "$(native_path "$results/$name-diagnostic")" --selector "$selector" || true
-        fi
-      fi
     else
       echo "ERROR: $name: Bazel returned success without a complete Rust test summary of exactly $expected passed tests" >&2
+    fi
+    # Preserve the failed gate even if a direct replay succeeds. Capture the
+    # native child status outside Bazel's Windows test launcher whenever the
+    # log is missing its libtest block or terminal summary (#2060, #1404).
+    if [[ "${#test_args[@]}" -gt 0 ]] && grep -Eq "no 'test result:' summary|no 'running N tests' line" "$results/$name.summary-check.txt"; then
+      local binary_root diagnostic_binary
+      diagnostic_binary="$(diagnostic_binary_for_target "$target")"
+      if binary_root="$("$BAZEL" info "--//:windows_native_profile=$profile" bazel-bin 2>>"$results/testlogs-location-error.txt")"; then
+        local diag_cmd=(
+          python3 "$(native_path "$script_dir/diagnose-retained-ffi.py")"
+          "$(native_path "$binary_root/$diagnostic_binary")"
+          "$(native_path "$results/$name-diagnostic")"
+          --selector "${test_args[0]}"
+        )
+        if [[ "${#test_args[@]}" -gt 1 ]]; then
+          diag_cmd+=(-- "${test_args[@]:1}")
+        fi
+        "${diag_cmd[@]}" || true
+      fi
     fi
     return 1
   fi

@@ -54,6 +54,8 @@ trap 'cat "$log.body" >>"$log"; cat "$log.body" >&3; rm -f "$log.body"' EXIT
 if [[ "$name" == go ]]; then echo '--- PASS: TestNative (0.00s)'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == incomplete ]]; then echo 'running 19 tests'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == incomplete-node && "$name" == retained-node ]]; then printf 'running 26 tests\n....'; exit 0; fi
+if [[ "${FAKE_NATIVE_MODE:-}" == incomplete-arrow && "$name" == retained-arrow ]]; then printf 'running 32 tests\n....'; exit 0; fi
+if [[ "${FAKE_NATIVE_MODE:-}" == incomplete-publication-refusal && "$name" == consumer-publication-refusal ]]; then printf 'running 1 test\n'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == truncated ]]; then
   printf 'running 26 tests\ntest a ... ok\ntest b ... '
   exit 0
@@ -101,7 +103,7 @@ for shard in transactions storage search consumers identities snapshots bindings
   export WINDOWS_NATIVE_RESULTS="$fixture/$shard"
   bash "$root/scripts/run-windows-native-bazel.sh" "$shard" >"$fixture/$shard.log" 2>&1
 done
-for selection in retained-ffi retained-node; do
+for selection in retained-ffi retained-node retained-arrow; do
   command_file="$fixture/bindings/$selection.command.txt"
   grep -q -- '--test_arg=--quiet' "$command_file"
   if grep -Eq -- '--test_arg=--(nocapture|test-threads)' "$command_file"; then
@@ -111,7 +113,17 @@ for selection in retained-ffi retained-node; do
 done
 grep -q -- '--test_arg=api::retained_query::node::tests ' "$fixture/bindings/retained-node.command.txt"
 grep -q -- '--test_arg=retained:: ' "$fixture/bindings/retained-ffi.command.txt"
-grep -q -- '--test_arg=--nocapture' "$fixture/bindings/retained-arrow.command.txt"
+grep -q -- '--test_arg=api::retained_query::tests::arrow ' "$fixture/bindings/retained-arrow.command.txt"
+grep -q -- '--test_arg=--quiet' "$fixture/search/consumer-publication-refusal.command.txt"
+if grep -q -- '--test_arg=--nocapture' "$fixture/search/consumer-publication-refusal.command.txt"; then
+  echo "consumer-publication-refusal must use --quiet" >&2
+  exit 1
+fi
+# Every non-recovery Rust selection uses --quiet; only consumers-recovery-*
+# retains --nocapture so vector_recovery_cases.py --validate-log can inspect stdout.
+[[ "$(grep -c -- '--test_arg=--quiet' "$fixture/commands.txt")" == 35 ]]
+[[ "$(grep -c -- '--test_arg=--nocapture' "$fixture/commands.txt")" == 7 ]]
+[[ "$(grep -c -- '--test_arg=api::tests::power_loss::consumer_vector_incremental::faults::recovery::vector_index_.*--test_arg=--nocapture' "$fixture/commands.txt")" == 7 ]]
 # Repeated filtered invocations must retain their own XML before overwrite.
 grep -qx instance-identity-default-views "$fixture/snapshots/testlogs/instance-identity-default-views/test.xml"
 grep -qx instance-identity-minimal-views "$fixture/snapshots/testlogs/instance-identity-minimal-views/test.xml"
@@ -125,7 +137,7 @@ grep -q -- '--test_arg=api::tests::storage_recovery::wal_tail::' "$fixture/comma
 grep -q -- '--test_arg=out_of_core::migration::tests::read_only_legacy_windows_reader_holds_the_publication_lock_until_close' "$fixture/commands.txt"
 grep -q -- '--test_arg=resident_diskann::tests::' "$fixture/commands.txt"
 grep -q -- '--test_arg=vector_index_incremental --test_arg=vector_index_canonical_completion' "$fixture/commands.txt"
-grep -q -- '--test_arg=--skip --test_arg=api::tests::power_loss::consumer_vector_incremental::faults:: --test_arg=--nocapture' "$fixture/commands.txt"
+grep -q -- '--test_arg=--skip --test_arg=api::tests::power_loss::consumer_vector_incremental::faults:: --test_arg=--quiet' "$fixture/commands.txt"
 [[ "$(grep -c -- '--test_arg=api::tests::power_loss::consumer_vector_incremental::faults::recovery::vector_index_' "$fixture/commands.txt")" == 7 ]]
 [[ "$(grep -c -- '--test_arg=api::tests::power_loss::consumer_vector_incremental::faults::vector_index_' "$fixture/commands.txt")" == 3 ]]
 grep -q -- '--//:windows_native_profile=facade_all' "$fixture/commands.txt"
@@ -177,6 +189,38 @@ if ! grep -q 'retained-node: Bazel returned success without a complete positive 
    [[ ! -s "$WINDOWS_NATIVE_RESULTS/retained-node-diagnostic/serial.json" ]]; then
   cat "$fixture/refuse-incomplete-node.log" >&2
   echo 'retained-node diagnostic did not produce the expected evidence' >&2
+  exit 1
+fi
+export WINDOWS_NATIVE_RESULTS="$fixture/refuse-incomplete-arrow"
+if FAKE_NATIVE_MODE=incomplete-arrow bash "$root/scripts/run-windows-native-bazel.sh" bindings >"$fixture/refuse-incomplete-arrow.log" 2>&1; then
+  echo 'native runner accepted incomplete retained-arrow output' >&2; exit 1
+fi
+if ! grep -q 'retained-arrow: Bazel returned success without a complete positive Rust test summary' "$fixture/refuse-incomplete-arrow.log" ||
+   [[ ! -s "$WINDOWS_NATIVE_RESULTS/retained-arrow-diagnostic/parallel.json" ]] ||
+   [[ ! -s "$WINDOWS_NATIVE_RESULTS/retained-arrow-diagnostic/serial.json" ]] ||
+   ! grep -q 'api::retained_query::tests::arrow' "$WINDOWS_NATIVE_RESULTS/retained-arrow-diagnostic/parallel.json"; then
+  cat "$fixture/refuse-incomplete-arrow.log" >&2
+  echo 'retained-arrow diagnostic did not produce the expected evidence' >&2
+  exit 1
+fi
+export WINDOWS_NATIVE_RESULTS="$fixture/refuse-incomplete-publication-refusal"
+if FAKE_NATIVE_MODE=incomplete-publication-refusal bash "$root/scripts/run-windows-native-bazel.sh" search >"$fixture/refuse-incomplete-publication-refusal.log" 2>&1; then
+  echo 'native runner accepted incomplete consumer-publication-refusal output' >&2; exit 1
+fi
+if ! grep -q 'consumer-publication-refusal: Bazel returned success without a complete Rust test summary of exactly 1 passed tests' "$fixture/refuse-incomplete-publication-refusal.log" ||
+   [[ ! -s "$WINDOWS_NATIVE_RESULTS/consumer-publication-refusal-diagnostic/parallel.json" ]] ||
+   [[ ! -s "$WINDOWS_NATIVE_RESULTS/consumer-publication-refusal-diagnostic/serial.json" ]] ||
+   ! grep -q 'consumer::tests::windows_publication_refusal_preserves_receipt_and_native_lease' "$WINDOWS_NATIVE_RESULTS/consumer-publication-refusal-diagnostic/parallel.json" ||
+   ! grep -q '"--exact"' "$WINDOWS_NATIVE_RESULTS/consumer-publication-refusal-diagnostic/parallel.json"; then
+  cat "$fixture/refuse-incomplete-publication-refusal.log" >&2
+  echo 'consumer-publication-refusal diagnostic did not produce the expected evidence' >&2
+  exit 1
+fi
+# Truncated generic exact/positive selections capture diagnostics too, while
+# complete wrong-count summaries do not run unnecessary replays.
+if [[ ! -s "$fixture/refuse-truncated/serializable-transactions-diagnostic/parallel.json" ]] ||
+   [[ -e "$fixture/refuse-count/instance-identity-default-in_memory_portable-diagnostic" ]]; then
+  echo 'unexpected diagnostic trigger behavior on truncated vs wrong-count modes' >&2
   exit 1
 fi
 diagnostic_test="$root/scripts/diagnose-retained-ffi.test.py"
