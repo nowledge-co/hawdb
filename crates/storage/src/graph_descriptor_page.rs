@@ -134,7 +134,57 @@ pub struct GraphDescriptorPageRef {
     pub upper_bound: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GraphDescriptorPageRefView<'a> {
+    pub artifact_id: u64,
+    pub physical_generation: u64,
+    pub page_id: GraphDescriptorPageId,
+    pub offset: u64,
+    pub length: NonZeroU64,
+    pub content_crc32c: Crc32c,
+    pub content_sha256: Sha256Digest,
+    pub lower_bound: &'a [u8],
+    pub upper_bound: &'a [u8],
+}
+
+impl GraphDescriptorPageRefView<'_> {
+    pub(crate) fn to_owned_ref(self) -> GraphDescriptorPageRef {
+        GraphDescriptorPageRef {
+            artifact_id: self.artifact_id,
+            physical_generation: self.physical_generation,
+            page_id: self.page_id,
+            offset: self.offset,
+            length: self.length,
+            content_crc32c: self.content_crc32c,
+            content_sha256: self.content_sha256,
+            lower_bound: self.lower_bound.to_vec(),
+            upper_bound: self.upper_bound.to_vec(),
+        }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        limits: GraphDescriptorPageLimits,
+    ) -> Result<(), GraphDescriptorPageError> {
+        validate_page_ref_view(self, limits, ErrorClass::Admission)
+    }
+}
+
 impl GraphDescriptorPageRef {
+    pub(crate) fn as_view(&self) -> GraphDescriptorPageRefView<'_> {
+        GraphDescriptorPageRefView {
+            artifact_id: self.artifact_id,
+            physical_generation: self.physical_generation,
+            page_id: self.page_id,
+            offset: self.offset,
+            length: self.length,
+            content_crc32c: self.content_crc32c,
+            content_sha256: self.content_sha256,
+            lower_bound: &self.lower_bound,
+            upper_bound: &self.upper_bound,
+        }
+    }
+
     pub fn validate(
         &self,
         limits: GraphDescriptorPageLimits,
@@ -578,6 +628,14 @@ fn validate_page_ref(
     limits: GraphDescriptorPageLimits,
     error_class: ErrorClass,
 ) -> Result<(), GraphDescriptorPageError> {
+    validate_page_ref_view(&reference.as_view(), limits, error_class)
+}
+
+fn validate_page_ref_view(
+    reference: &GraphDescriptorPageRefView<'_>,
+    limits: GraphDescriptorPageLimits,
+    error_class: ErrorClass,
+) -> Result<(), GraphDescriptorPageError> {
     if reference.artifact_id == 0 {
         return Err(invalid(
             error_class,
@@ -619,13 +677,13 @@ fn validate_page_ref(
         .checked_add(reference.length.get())
         .ok_or_else(|| invalid(error_class, "referenced page range overflows u64"))?;
     validate_key(
-        &reference.lower_bound,
+        reference.lower_bound,
         limits,
         error_class,
         "reference lower bound",
     )?;
     validate_key(
-        &reference.upper_bound,
+        reference.upper_bound,
         limits,
         error_class,
         "reference upper bound",
@@ -764,6 +822,13 @@ pub(crate) fn decode_page_ref(
     encoded: &[u8],
     limits: GraphDescriptorPageLimits,
 ) -> Result<GraphDescriptorPageRef, GraphDescriptorPageError> {
+    decode_page_ref_view(encoded, limits).map(GraphDescriptorPageRefView::to_owned_ref)
+}
+
+pub(crate) fn decode_page_ref_view(
+    encoded: &[u8],
+    limits: GraphDescriptorPageLimits,
+) -> Result<GraphDescriptorPageRefView<'_>, GraphDescriptorPageError> {
     const FIXED_BYTES: usize = 76;
     if encoded.len() < FIXED_BYTES {
         return Err(GraphDescriptorPageError::Corrupt(
@@ -800,7 +865,7 @@ pub(crate) fn decode_page_ref(
             "page reference contains trailing bytes".to_string(),
         ));
     }
-    let reference = GraphDescriptorPageRef {
+    let reference = GraphDescriptorPageRefView {
         artifact_id,
         physical_generation,
         page_id,
@@ -808,10 +873,10 @@ pub(crate) fn decode_page_ref(
         length,
         content_crc32c,
         content_sha256,
-        lower_bound: lower_bound.to_vec(),
-        upper_bound: upper_bound.to_vec(),
+        lower_bound,
+        upper_bound,
     };
-    validate_page_ref(&reference, limits, ErrorClass::Corrupt)?;
+    validate_page_ref_view(&reference, limits, ErrorClass::Corrupt)?;
     Ok(reference)
 }
 

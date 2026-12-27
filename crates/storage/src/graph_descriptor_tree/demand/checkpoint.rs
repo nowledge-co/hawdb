@@ -165,7 +165,8 @@ impl CheckpointTraversal<'_> {
         reference: &GraphDescriptorPageRef,
     ) -> Result<CheckpointDescriptorPage, GraphDescriptorTreeError> {
         let unit = self.work.start_unit()?;
-        self.reader.validate_selected_reference(reference)?;
+        self.reader
+            .validate_selected_reference(&reference.as_view())?;
         let pages = self
             .report
             .pages_visited
