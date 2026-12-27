@@ -1595,7 +1595,13 @@ decode parity, indexed MIN/MAX schema copying, and reservation release through
 `cargo test --locked -p hawdb-storage --lib controlled_materialized_view_recovery`.
 Storage's `relational::materialized_view::tests` checks the 250,000-row default,
 the unchanged 64 MiB payload ceiling and exact refusal boundaries through counter
-charges, without allocating large backfills. The existing storage unit target
+charges, without allocating large backfills. Its `live_memory_tests` submodule
+verifies foreground live-memory reservations through a real `hawdb-qos`
+`RuntimeGovernor`: distinguishing simultaneously live bytes from cumulative
+logical work across superseded `MIN`/`MAX` extrema, atomic over-budget refusal
+before publication, exact release on rollback and cancellation, shared
+retained-snapshot ownership without double charging, and recovery independence
+from tight foreground quotas. Replay: `cargo test --locked -p hawdb-storage --lib relational::materialized_view::tests`. The existing storage unit target
 checks that explicit maintenance limits also set hydration row, compressed-byte,
 decompressed-byte and working-memory bounds. Its decoder matrix checks that WAL
 row admission covers default mutations and checkpoint decoding covers WAL row,
