@@ -965,7 +965,8 @@ mod tests {
             std::fs::write(path.join(name), b"delta payload").unwrap();
         }
         let empty_pins = PhysicalGenerationPins::default();
-        let mut cursor = GenerationReclamationCursor::new(durable, current, 0, &empty_pins).unwrap();
+        let mut cursor =
+            GenerationReclamationCursor::new(durable, current, 0, &empty_pins).unwrap();
         let work = crate::background::CheckpointWorkContext::default();
         while let crate::branch_reclamation::ReclamationStep::Yield =
             cursor.advance(durable, &work).unwrap()

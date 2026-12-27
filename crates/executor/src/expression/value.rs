@@ -268,7 +268,10 @@ pub fn binding_identity_key(binding: &Binding, variable: &str) -> Option<(u8, u6
 /// Resolves a graph variable binding to its identity key (`Some(Some((kind, id)))`),
 /// `NULL` (`Some(None)`), or missing (`None`, leaving the caller to raise the
 /// standard missing-variable error).
-pub(super) fn graph_variable_identity(binding: &Binding, variable: &str) -> Option<Option<(u8, u64)>> {
+pub(super) fn graph_variable_identity(
+    binding: &Binding,
+    variable: &str,
+) -> Option<Option<(u8, u64)>> {
     if let Some(key) = binding_identity_key(binding, variable) {
         return Some(Some(key));
     }
@@ -868,11 +871,26 @@ mod arithmetic_tests {
         };
 
         // Equality / inequality compare identity even when projected property sets differ.
-        assert_eq!(compare_graph_variables(&binding, "a", "a_proj"), Some(Some(true)));
-        assert_eq!(compare_graph_variables(&binding, "a", "b"), Some(Some(false)));
-        assert_eq!(compare_graph_variables(&binding, "r1", "r2"), Some(Some(true)));
-        assert_eq!(compare_graph_variables(&binding, "a", "r1"), Some(Some(false)));
-        assert_eq!(compare_graph_variables(&binding, "a", "missing_opt"), Some(None));
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "a_proj"),
+            Some(Some(true))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "b"),
+            Some(Some(false))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "r1", "r2"),
+            Some(Some(true))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "r1"),
+            Some(Some(false))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "missing_opt"),
+            Some(None)
+        );
         assert_eq!(compare_graph_variables(&binding, "a", "absent"), None);
 
         assert_eq!(

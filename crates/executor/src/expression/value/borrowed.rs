@@ -337,9 +337,7 @@ fn evaluate_scoped<'a>(
                     ScalarBinaryOp::Eq | ScalarBinaryOp::NotEq,
                     ProjectionExpression::Variable { variable: right },
                 ) => {
-                    if let Some(equal) =
-                        super::compare_graph_variables(binding, left, right)
-                    {
+                    if let Some(equal) = super::compare_graph_variables(binding, left, right) {
                         return Ok(ProjectedValue::scalar(match equal {
                             Some(equal) => Value::Bool(if *op == ScalarBinaryOp::Eq {
                                 equal

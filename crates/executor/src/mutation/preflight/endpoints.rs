@@ -29,7 +29,10 @@ pub(in crate::mutation) enum MatchedEndpointKind {
 impl MatchedEndpointKind {
     fn matches(self, mutation: &GraphMutation) -> bool {
         match self {
-            Self::Create => matches!(mutation, GraphMutation::CreateRelationshipsBetweenMatches(_)),
+            Self::Create => matches!(
+                mutation,
+                GraphMutation::CreateRelationshipsBetweenMatches(_)
+            ),
             Self::Merge => matches!(mutation, GraphMutation::MergeRelationshipsBetweenMatches(_)),
         }
     }
@@ -287,7 +290,8 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
             if !patterns.contains_key(&key) {
                 index_charge.grow(
                     size_of::<(PatternKey, Matches)>() * 3
-                        + key.1
+                        + key
+                            .1
                             .iter()
                             .map(|name| size_of::<String>() + name.len())
                             .sum::<usize>(),
@@ -485,30 +489,28 @@ pub(in crate::mutation) fn resolve_matched_relationship_endpoints(
         let Some(endpoints) = MatchedEndpointsMut::from_mutation(mutation, only) else {
             continue;
         };
-        let (resolved, creates_nothing) = match rewrite_iter
-            .next()
-            .expect("checked every target mutation")
-        {
-            RowRewrite::Skip => continue,
-            RowRewrite::EmptyMerge => ([Some(&[][..]), Some(&[][..])], true),
-            RowRewrite::Live { creates_nothing } => (
-                [
-                    lookup_ids(
-                        &patterns,
-                        catalog,
-                        endpoints.source_label,
-                        endpoints.source_filter,
-                    ),
-                    lookup_ids(
-                        &patterns,
-                        catalog,
-                        endpoints.target_label,
-                        endpoints.target_filter,
-                    ),
-                ],
-                creates_nothing,
-            ),
-        };
+        let (resolved, creates_nothing) =
+            match rewrite_iter.next().expect("checked every target mutation") {
+                RowRewrite::Skip => continue,
+                RowRewrite::EmptyMerge => ([Some(&[][..]), Some(&[][..])], true),
+                RowRewrite::Live { creates_nothing } => (
+                    [
+                        lookup_ids(
+                            &patterns,
+                            catalog,
+                            endpoints.source_label,
+                            endpoints.source_filter,
+                        ),
+                        lookup_ids(
+                            &patterns,
+                            catalog,
+                            endpoints.target_label,
+                            endpoints.target_filter,
+                        ),
+                    ],
+                    creates_nothing,
+                ),
+            };
         for (ids, filter) in resolved
             .into_iter()
             .zip([endpoints.source_filter, endpoints.target_filter])

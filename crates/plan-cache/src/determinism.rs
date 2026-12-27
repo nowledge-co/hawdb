@@ -34,23 +34,25 @@ pub fn statement_has_clock_reading_parameter(
 ) -> bool {
     let mode = Mode::ClockParameters(parameters);
     match statement {
-        cypher::Statement::Pipeline(query) => query.clauses.iter().any(|clause| match &clause.kind {
-            cypher::ClauseKind::Match {
-                patterns,
-                predicate,
-                ..
-            } => !match_is_deterministic_with(patterns, predicate.as_ref(), mode),
-            cypher::ClauseKind::With(projection) | cypher::ClauseKind::Return(projection) => {
-                !projection_is_deterministic_with(projection, mode)
-            }
-            cypher::ClauseKind::Call { procedure, .. } => match &procedure.kind {
-                cypher::ProcedureCallKind::GraphAlgorithm { options, .. } => {
-                    !graph_options_are_deterministic_with(options, mode)
+        cypher::Statement::Pipeline(query) => {
+            query.clauses.iter().any(|clause| match &clause.kind {
+                cypher::ClauseKind::Match {
+                    patterns,
+                    predicate,
+                    ..
+                } => !match_is_deterministic_with(patterns, predicate.as_ref(), mode),
+                cypher::ClauseKind::With(projection) | cypher::ClauseKind::Return(projection) => {
+                    !projection_is_deterministic_with(projection, mode)
                 }
+                cypher::ClauseKind::Call { procedure, .. } => match &procedure.kind {
+                    cypher::ProcedureCallKind::GraphAlgorithm { options, .. } => {
+                        !graph_options_are_deterministic_with(options, mode)
+                    }
+                    _ => false,
+                },
                 _ => false,
-            },
-            _ => false,
-        }),
+            })
+        }
         cypher::Statement::GraphAlgorithm(query) => {
             !graph_options_are_deterministic_with(&query.options, mode)
         }
@@ -86,7 +88,9 @@ fn match_is_deterministic_with(
                         .relationship
                         .predicate
                         .as_ref()
-                        .is_none_or(|predicate| predicate_is_deterministic_with(&predicate.kind, mode))
+                        .is_none_or(|predicate| {
+                            predicate_is_deterministic_with(&predicate.kind, mode)
+                        })
             })
     }) && predicate.is_none_or(|predicate| predicate_is_deterministic_with(&predicate.kind, mode))
 }
@@ -95,10 +99,7 @@ pub fn projection_is_deterministic(projection: &cypher::ProjectionClause) -> boo
     projection_is_deterministic_with(projection, Mode::Static)
 }
 
-fn projection_is_deterministic_with(
-    projection: &cypher::ProjectionClause,
-    mode: Mode<'_>,
-) -> bool {
+fn projection_is_deterministic_with(projection: &cypher::ProjectionClause, mode: Mode<'_>) -> bool {
     projection
         .items
         .iter()
@@ -275,7 +276,10 @@ fn scalar_is_deterministic_with(expression: &cypher::ScalarExpression, mode: Mod
         | Scalar::MapLiteral(_) => true,
         Scalar::ListQuantifier {
             list, predicate, ..
-        } => scalar_is_deterministic_with(list, mode) && scalar_is_deterministic_with(predicate, mode),
+        } => {
+            scalar_is_deterministic_with(list, mode)
+                && scalar_is_deterministic_with(predicate, mode)
+        }
         // A clock read (`date()`) differs between executions; a map
         // argument with no keys other than `"timezone"` reads the clock at run time.
         Scalar::TemporalFunction {
@@ -463,8 +467,8 @@ mod tests {
             &empty_tz,
         ));
         // Exact case-sensitive matching for literal map arguments too.
-        let pipeline = cypher::parse_pipeline("RETURN datetime({TIMEZONE: '+01:00'}) AS dt")
-            .unwrap();
+        let pipeline =
+            cypher::parse_pipeline("RETURN datetime({TIMEZONE: '+01:00'}) AS dt").unwrap();
         let cypher::ClauseKind::Return(projection) = &pipeline.clauses.last().unwrap().kind else {
             panic!("expected RETURN");
         };
