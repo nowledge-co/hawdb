@@ -1591,11 +1591,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
             max_read_result_payload_bytes,
         )?;
     }
-    let returning = staged
-        .mutation_outcomes
-        .iter()
-        .map(|_| compiled.returning.clone())
-        .collect::<Vec<_>>();
+    let returning = std::iter::repeat_n(compiled.returning, staged.mutation_outcomes.len());
     publish_staged_relational_sql_transaction(state, staged, transaction, returning)?;
     let rows = mutation
         .as_ref()
