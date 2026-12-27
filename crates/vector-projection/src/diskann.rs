@@ -1300,7 +1300,12 @@ fn walk(
         // conditions remain reachable within this vertex's degree bound;
         // otherwise score in 4-way batches with bit-identical decisions.
         let batch = if feedback.as_ref().is_some_and(|feedback| {
-            feedback.can_fire_within_degree(&report, graph.max_degree(), options.max_visited)
+            feedback.can_fire_within_degree(
+                &report,
+                graph.max_degree(),
+                options.max_visited,
+                options.task,
+            )
         }) {
             1
         } else {
@@ -1325,10 +1330,9 @@ fn walk(
                     &mut policy,
                 )?;
             }
-            if feedback
-                .as_ref()
-                .is_some_and(|feedback| feedback.should_scan(&report, options.max_visited))
-            {
+            if feedback.as_ref().is_some_and(|feedback| {
+                feedback.should_scan(&report, options.max_visited, options.task)
+            }) {
                 report.adaptive_exact_scan = true;
                 return Ok(report);
             }
