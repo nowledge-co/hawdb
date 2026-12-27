@@ -10,6 +10,11 @@
 
 use unicode_normalization::char::decompose_canonical;
 
+mod cjk;
+pub use cjk::{
+    cjk_static_table_bytes, normalize_chinese_char, MAX_KOREAN_WORD_SYLLABLES,
+    MIN_KATAKANA_PROLONGED_STEM_LEN,
+};
 mod compound;
 pub use compound::{
     compound_static_table_bytes, split_compound_word, supports_compound_splitting,
