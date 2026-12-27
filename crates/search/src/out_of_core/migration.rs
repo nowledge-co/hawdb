@@ -712,6 +712,13 @@ fn preflight_storage_migration(
             "configured compound_splitting ({requested_compound}) disagrees with active projection's compound_splitting ({source_compound})"
         )));
     }
+    if target_compound
+        && !target_language.is_some_and(hawdb_core::text_analysis::supports_compound_splitting)
+    {
+        return Err(HawDBError::Semantic(format!(
+            "compound_splitting is not supported for analyzer_language {target_language:?}; rebuild into a new directory without compound_splitting"
+        )));
+    }
     let target_analyzer_lexicon = analyzer_lexicon
         .with_lexical_analyzer_mode(target_analyzer)
         .with_optional_analyzer_language(target_language)
@@ -746,7 +753,7 @@ fn preflight_storage_migration(
         .max(target_analyzer.min_reader_version().unwrap_or(0))
         .max(
             target_language
-                .map(|_| manifest_version::LANGUAGE_ANALYZER_VERSION)
+                .map(manifest_version::analyzer_language_min_version)
                 .unwrap_or(0),
         )
         .max(if target_compound {
@@ -908,7 +915,8 @@ impl SearchOutOfCoreReader {
         // `MetadataBlocks`, `v6` for `CompactDeduplicated`, `v7` for
         // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`, `v9` for
         // `UnicodeFold`, `v10` for V5 typed metadata synopses, `v12` for
-        // `analyzer_language`, `v13` for `compound_splitting`). For `Compatible`
+        // `analyzer_language` (European), `v13` for `compound_splitting`,
+        // `v14` for CJK `analyzer_language`). For `Compatible`
         // (`<= v4`, `Float32`), `min_reader_version` follows `#1763`/`#1746`.
         let floor_version = target
             .min_reader_version()
@@ -926,7 +934,7 @@ impl SearchOutOfCoreReader {
             })
             .max(
                 target_language
-                    .map(|_| manifest_version::LANGUAGE_ANALYZER_VERSION)
+                    .map(manifest_version::analyzer_language_min_version)
                     .unwrap_or(0),
             )
             .max(if self.compound_splitting() {

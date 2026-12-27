@@ -82,9 +82,23 @@ pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 12;
 /// for deterministic opt-in German/Dutch/Swedish compound splitting (#2532).
 pub(crate) const COMPOUND_SPLITTING_VERSION: u16 = 13;
 
+/// Version 14 gates opt-in CJK language analyzers (`"chinese"`, `"japanese"`,
+/// `"korean"`) on the selector manifest (#2532). European language analyzers
+/// stay at version 12 and compound-splitting analyzers stay at version 13.
+pub(crate) const CJK_LANGUAGE_ANALYZER_VERSION: u16 = 14;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = COMPOUND_SPLITTING_VERSION;
+pub(super) const READER_VERSION: u16 = CJK_LANGUAGE_ANALYZER_VERSION;
+
+/// Returns the minimum selector version required for `language`.
+pub(crate) const fn analyzer_language_min_version(language: crate::SearchLanguage) -> u16 {
+    if language.is_cjk() {
+        CJK_LANGUAGE_ANALYZER_VERSION
+    } else {
+        LANGUAGE_ANALYZER_VERSION
+    }
+}
 
 pub(super) const fn base_version() -> u16 {
     BASE_VERSION

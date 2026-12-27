@@ -2580,3 +2580,79 @@ fn startup_v3_to_v12_german_language_migration_and_side_by_side_rebuild() {
     .unwrap();
     drop(reopened);
 }
+
+#[test]
+fn startup_v3_to_v14_cjk_language_migration_and_reopen() {
+    use hawdb_search::{SearchAnalyzerLexicon, SearchLanguage};
+
+    let fixture = StartupFixture::new("startup-v3-to-v14-cjk");
+    let docs = vec![
+        SearchDocument {
+            id: "memory:ja".into(),
+            title: "ｻｰﾊﾞｰ か\u{3099}っこう".into(),
+            content: "検索".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "ja".into()),
+            ]),
+        },
+        SearchDocument {
+            id: "memory:ko".into(),
+            title: "한국어를".into(),
+            content: "집에서".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "ko".into()),
+            ]),
+        },
+        SearchDocument {
+            id: "memory:zh".into(),
+            title: "資料庫 廣東話".into(),
+            content: "講嘢".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "zh".into()),
+            ]),
+        },
+    ];
+    seed_bound_fixture(&fixture, &docs);
+
+    let auth_zh =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::Chinese);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(auth_zh.clone()),
+    )
+    .unwrap();
+    #[cfg(feature = "full-text-search")]
+    {
+        let hits = handle
+            .search_candidates(&crate::SearchCandidateRequest::text("资料库", 10))
+            .unwrap()
+            .into_bounded();
+        assert!(
+            hits.result.hits.iter().any(|hit| hit.id == "memory:zh"),
+            "hits={:?}",
+            hits.result.hits
+        );
+    }
+    drop(handle);
+
+    let mut zh_maintenance = IncrementalSearchMaintenanceOptions::default();
+    zh_maintenance.build_options.analyzer_lexicon =
+        SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::Chinese);
+    let (reopened, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(&fixture, zh_maintenance, None)
+            .with_search_storage_format_migration(auth_zh),
+    )
+    .unwrap();
+    drop(reopened);
+}
