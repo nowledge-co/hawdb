@@ -20,6 +20,7 @@ pub(crate) enum PlanCardinalityEstimateScope {
     BoundPlan,
 }
 
+#[cfg_attr(not(feature = "nowledge-integration"), allow(dead_code))]
 pub(crate) struct QueryExecutionTrace {
     pub(crate) statement: cypher::Statement,
     pub(crate) optimizer_cardinality_estimate_scope: Option<PlanCardinalityEstimateScope>,

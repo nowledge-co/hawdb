@@ -57,6 +57,7 @@ impl<S: crate::executor::ExecutionStore> BudgetedReadSnapshot<S> {
         self.transaction.commit_epoch()
     }
     /// The host read configuration this scope was opened under.
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn config(&self) -> &crate::DatabaseConfig {
         &self.transaction.config
     }

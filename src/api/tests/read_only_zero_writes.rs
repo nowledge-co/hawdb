@@ -287,6 +287,7 @@ fn read_only_open_serves_reads_from_a_write_protected_copy() {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn shadow_read_only_embedded_graph_does_not_mutate_the_root() {
     let path = unique_test_dir("read_only_embedded_graph");
@@ -426,6 +427,7 @@ fn prepare_search_projection(path: &Path) {
     index.checkpoint().unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn shadow_read_only_search_and_vector_reads_do_not_mutate_the_root() {
     for mode in [
@@ -506,7 +508,7 @@ fn shadow_read_only_search_and_vector_reads_do_not_mutate_the_root() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "nowledge-integration"))]
 #[test]
 fn shadow_read_only_search_reads_work_on_a_write_protected_copy() {
     if running_as_root() {

@@ -89,6 +89,7 @@ pub mod background_maintenance_evidence {
 }
 
 /// Compatibility re-exports for the bounded-read evidence CLI adapter.
+#[cfg(feature = "nowledge-integration")]
 pub mod bounded_read_evidence {
     pub use hawdb_readiness::bounded_read_evidence_cli::*;
 
@@ -112,6 +113,7 @@ pub mod cypher {
 }
 
 /// Compatibility re-exports for readiness-owned graph route CLI adapters.
+#[cfg(feature = "nowledge-integration")]
 pub mod graph_route_readiness {
     pub use hawdb_readiness::graph_route_cli::*;
 
@@ -132,6 +134,7 @@ pub mod graph_route_readiness {
 }
 
 /// Compatibility re-exports for readiness-owned integration bundle CLI adapters.
+#[cfg(feature = "nowledge-integration")]
 pub mod mem_integration_bundle {
     pub use hawdb_readiness::integration_bundle_cli::*;
 
@@ -183,6 +186,7 @@ pub mod mem_integration_bundle {
 }
 
 /// Compatibility re-exports for readiness-owned integration cutover evaluation.
+#[cfg(feature = "nowledge-integration")]
 pub mod mem_integration_readiness {
     pub use hawdb_readiness::integration_readiness::*;
 
@@ -213,6 +217,7 @@ pub mod planner {
 }
 
 /// Compatibility re-exports for the readiness-owned previous-wrapper preflight.
+#[cfg(feature = "nowledge-integration")]
 pub mod previous_wrapper_preflight {
     pub use hawdb_readiness::previous_wrapper_preflight::*;
 
@@ -270,6 +275,7 @@ pub mod query_family_evidence {
 }
 
 /// Compatibility facade for graph route ownership and readiness contracts.
+#[cfg(feature = "nowledge-integration")]
 pub mod route_ownership {
     pub use hawdb_route_ownership::graph::{
         route_ownership_all_hawdb, route_ownership_all_legacy, route_ownership_for_engine,

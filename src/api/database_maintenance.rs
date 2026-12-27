@@ -666,6 +666,7 @@ impl Database {
 
     /// Refuses explicit maintenance on a read-only handle before any
     /// admission is made (#2070).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn ensure_explicit_maintenance_writable(&self) -> Result<()> {
         self.ensure_writable()
     }
@@ -892,6 +893,7 @@ impl Database {
     /// epoch, and immutable COW checkpoint source under a brief exclusive
     /// database borrow so callers can run `source.prepare_with(...)` off-lock
     /// (#2203).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn begin_off_lock_checkpoint(
         &mut self,
     ) -> Result<(
@@ -913,10 +915,12 @@ impl Database {
         Ok((source, durable, commit_epoch, descriptor_operation))
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn current_commit_epoch(&self) -> Result<u64> {
         Ok(self.runtime.get()?.store.commit_epoch())
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn finish_noop_checkpoint(
         &mut self,
         reclamation_work: &hawdb_storage::background::CheckpointWorkContext,
@@ -931,6 +935,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn record_checkpoint_telemetry(
         &self,
         started: hawdb_core::time::Instant,
@@ -1176,6 +1181,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn prepare_hawdb_lightning_bootstrap_export(
         &mut self,
     ) -> Result<HawDBLightningBootstrapExport> {
@@ -1195,6 +1201,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_readiness(
         &self,
         manifest: &HawDBLightningBootstrapManifest,
@@ -1209,6 +1216,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_cutover_catch_up_report(
         &self,
         session: &HawDBLightningInitialImportSessionReport,
@@ -1223,6 +1231,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_session_bundle_readiness(
         &self,
         source_bundle: &HawDBLightningInitialImportSourceBundleReadiness,
@@ -1232,6 +1241,7 @@ impl Database {
         hawdb_lightning_initial_import_session_bundle_readiness(source_bundle, session, catch_up)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_decode_durable_state(
         &self,
         manifest: &HawDBLightningBootstrapManifest,
@@ -1240,6 +1250,7 @@ impl Database {
         hawdb_lightning_initial_import_decode_durable_state(manifest, raw)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_startup_readiness(
         &self,
         inputs: HawDBLightningInitialImportReadinessInputs<'_>,
@@ -1254,6 +1265,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_recovery_readiness(
         &self,
         inputs: HawDBLightningInitialImportReadinessInputs<'_>,
@@ -1268,6 +1280,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_plan(
         &self,
         encoded_graph_stream: &str,
@@ -1288,6 +1301,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_plan_with_document_identities(
         &self,
         encoded_graph_stream: &str,
@@ -1310,6 +1324,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_apply(
         &mut self,
         encoded_graph_stream: &str,
@@ -1328,6 +1343,7 @@ impl Database {
         )
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_apply_with_document_identities(
         &mut self,
         encoded_graph_stream: &str,
@@ -1347,6 +1363,7 @@ impl Database {
         )
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn hawdb_lightning_initial_import_apply_internal(
         &mut self,
         encoded_graph_stream: &str,
@@ -1560,6 +1577,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_bootstrap_export_background_work_plan(
         &self,
         hint: BackgroundWorkHint,
@@ -1578,6 +1596,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn prepare_background_hawdb_lightning_bootstrap_export(
         &mut self,
         policy: &LocalQosPolicy,
@@ -1593,6 +1612,7 @@ impl Database {
         self.prepare_hawdb_lightning_bootstrap_export()
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn prepare_scheduled_background_hawdb_lightning_bootstrap_export(
         &mut self,
     ) -> Result<HawDBLightningBootstrapExport> {
@@ -1612,6 +1632,7 @@ impl Database {
         result
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn hawdb_lightning_bootstrap_export_estimated_operations(&self) -> Result<usize> {
         Ok({
             let runtime = self.runtime.get()?;
@@ -2557,6 +2578,7 @@ impl Database {
         }
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn background_maintenance_candidates(
         &self,
         search_index: Option<&SearchIndex>,
@@ -2566,6 +2588,7 @@ impl Database {
         self.background_maintenance_candidates_for(search_index, &policy, options)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     fn background_maintenance_candidates_for(
         &self,
         search_index: Option<&SearchIndex>,
@@ -2736,6 +2759,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn rank_background_maintenance(
         &self,
         search_index: Option<&SearchIndex>,
@@ -2769,6 +2793,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn background_maintenance_summary(
         &self,
         search_index: Option<&SearchIndex>,

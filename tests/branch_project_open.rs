@@ -77,6 +77,7 @@ fn values(database: &mut Database) -> Vec<BTreeMap<String, Value>> {
         .into_rows()
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn namespace_durability_anchor_round_trips_the_embedded_graph_sql_and_search_stores() {
     let project = Project::new();
@@ -142,6 +143,7 @@ fn namespace_durability_anchor_round_trips_the_embedded_graph_sql_and_search_sto
         .unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn namespace_durability_anchor_does_not_create_an_absent_incremental_projection() {
     let project = Project::new();

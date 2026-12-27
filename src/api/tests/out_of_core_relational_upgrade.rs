@@ -497,6 +497,7 @@ fn unowned_headroom_shortfall_sync_drains_and_commits_without_live_overlay_error
     let _ = std::fs::remove_dir_all(path);
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn embedded_store_shadow_read_only_never_writes_and_writable_upgrades_losslessly() {
     let path = unique_test_dir("p0b_embedded_store_upgrade");

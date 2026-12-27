@@ -42,6 +42,27 @@ fn unavailable<T: Debug>(result: Result<T>, mode: SearchMode) {
 }
 
 #[test]
+fn search_index_capability_unavailable_fails_closed() {
+    let index = disabled_index();
+    let embedding = [1.0, 0.0];
+    let options = SearchQueryOptions {
+        limit: 5,
+        offset: 0,
+        rank_window: None,
+        fusion_weights: SearchFusionWeights::default(),
+        metadata_filters: Default::default(),
+        policy_epoch: None,
+    };
+    for mode in [SearchMode::Text, SearchMode::Vector, SearchMode::Hybrid] {
+        unavailable(
+            index.try_search_with_options("graph", Some(&embedding), mode, options.clone()),
+            mode,
+        );
+    }
+}
+
+#[cfg(feature = "nowledge-integration")]
+#[test]
 fn projection_candidate_readiness_and_shadow_methods_fail_closed() {
     let projection = SearchProjection::from_index(disabled_index());
     let readiness = SearchCandidateReadinessOptions::lancedb_replacement_candidate_read();
@@ -66,6 +87,7 @@ fn projection_candidate_readiness_and_shadow_methods_fail_closed() {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn embedded_store_and_handle_propagate_errors_and_release_admission() {
     let graph = EmbeddedGraph::from_database(Database::new(), GraphMode::WritableCutover);
@@ -107,7 +129,7 @@ fn embedded_store_and_handle_propagate_errors_and_release_admission() {
     assert_eq!(resources.admitted_memory_bytes, 0);
 }
 
-#[cfg(feature = "full-text-search")]
+#[cfg(all(feature = "full-text-search", feature = "nowledge-integration"))]
 fn fixture(config: DatabaseConfig) -> (Database, SearchIndex) {
     let mut db = Database::new_with_config(config);
     db.query("CREATE (:Memory {id: 'first', title: 'Graph', content: 'graph evidence', embedding: [1.0, 0.0]})").unwrap();
@@ -117,7 +139,7 @@ fn fixture(config: DatabaseConfig) -> (Database, SearchIndex) {
     (db, index)
 }
 
-#[cfg(feature = "full-text-search")]
+#[cfg(all(feature = "full-text-search", feature = "nowledge-integration"))]
 #[test]
 fn enabled_facades_preserve_complete_results_and_reports() {
     let (_, index) = fixture(DatabaseConfig::default());
@@ -164,7 +186,7 @@ fn enabled_facades_preserve_complete_results_and_reports() {
     );
 }
 
-#[cfg(feature = "full-text-search")]
+#[cfg(all(feature = "full-text-search", feature = "nowledge-integration"))]
 #[test]
 fn checked_candidate_consumption_is_available_through_the_public_facade() {
     let (_, index) = fixture(DatabaseConfig::default());

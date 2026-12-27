@@ -144,6 +144,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             .output)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn query_prepared_with_params_profiled_context(
         &mut self,
         prepared: PreparedRuntimeQuery,
@@ -1500,10 +1501,12 @@ where
 }
 
 impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
+    #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot(&self) -> CanonicalGraphSnapshotExport {
         export_canonical_graph_snapshot_for(&self.catalog, &self.store)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn try_export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
         canonical_snapshot::try_export_canonical_graph_snapshot_for(&self.catalog, &self.store)
     }
@@ -1569,6 +1572,7 @@ impl DatabaseReadTransaction {
     /// Rows use the same mapping as graph deltas, including business labels.
     /// Nothing is retained between nodes; visit order is the store's node
     /// order, not document-ID order. Returns the number of scanned nodes.
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn visit_search_projection_rows(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -1605,6 +1609,7 @@ impl DatabaseReadTransaction {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 fn rebuild_scan_checkpoint(task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
     task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
 }

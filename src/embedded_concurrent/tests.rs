@@ -57,6 +57,7 @@ fn new_read_transactions_get_distinct_clocks_but_transaction_forks_keep_the_pin(
     assert!(Arc::ptr_eq(&publication, &engine.owner.view().unwrap()));
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn replacements_share_the_owner_governor_for_ordinary_and_retained_work() {
     use crate::{RetainedQueryError, RetainedQueryOptions};

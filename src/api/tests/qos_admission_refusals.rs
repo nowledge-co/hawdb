@@ -324,6 +324,7 @@ fn schema_and_index_maintenance_entry_points_defer_typed_and_retry() {
     }));
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn bootstrap_export_entry_points_defer_typed_and_retry() {
     for scheduled_path in [false, true] {
@@ -453,6 +454,7 @@ fn storage_checkpoint_entry_points_defer_typed_and_retry() {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn background_checkpoint_above_per_task_cap_is_clamped_and_preserves_stricter_limits() {
     let path = unique_test_dir("background_checkpoint_qos_clamp_2034");

@@ -259,7 +259,9 @@ _HAWDB_SRCS = glob(
         "src/bin/**",
         "src/main.rs",
     ],
-) + [
+)
+
+_HAWDB_NOWLEDGE_SRCS = [
     "//crates/compat:test_support",
 ]
 
@@ -284,14 +286,12 @@ _HAWDB_COMMON_BASE_DEPS = [
     "@crate_index//:unicode-width",
     "//crates/analytics:hawdb_analytics",
     "//crates/artifact:hawdb_artifact",
-    "//crates/compat:hawdb_compat",
     "//crates/core:hawdb_core",
     "//crates/cypher:hawdb_cypher",
     "//crates/ddl:hawdb_ddl",
     "//crates/evidence:hawdb_evidence",
     "//crates/explain:hawdb_explain",
     "//crates/executor:hawdb_executor",
-    "//crates/fuzz-contracts:hawdb_fuzz_contracts",
     "//crates/integrity:hawdb_integrity",
     "//crates/optimizer:hawdb_optimizer",
     "//crates/optimizer-relational:hawdb_optimizer_relational",
@@ -301,7 +301,6 @@ _HAWDB_COMMON_BASE_DEPS = [
     "//crates/query:hawdb_query",
     "//crates/relational:hawdb_relational",
     "//crates/resource-profile:hawdb_resource_profile",
-    "//crates/route-ownership:hawdb_route_ownership",
     "//crates/scheduler:hawdb_scheduler",
     "//crates/sql:hawdb_sql",
     "//crates/storage:hawdb_storage",
@@ -309,21 +308,23 @@ _HAWDB_COMMON_BASE_DEPS = [
     "//crates/telemetry:hawdb_telemetry",
 ]
 
-_HAWDB_FULL_DEPS = _HAWDB_COMMON_BASE_DEPS + [
+_HAWDB_NOWLEDGE_DEPS = [
+    "//crates/compat:hawdb_compat",
+    "//crates/fuzz-contracts:hawdb_fuzz_contracts",
+    "//crates/route-ownership:hawdb_route_ownership",
+]
+
+_HAWDB_FULL_DEPS = _HAWDB_COMMON_BASE_DEPS + _HAWDB_NOWLEDGE_DEPS + [
     "//crates/bootstrap:hawdb_bootstrap",
     "//crates/readiness:hawdb_readiness",
     "//crates/search:hawdb_search",
 ]
 
 _HAWDB_MINIMAL_DEPS = _HAWDB_COMMON_BASE_DEPS + [
-    "//crates/bootstrap:hawdb_bootstrap_minimal",
-    "//crates/readiness:hawdb_readiness_minimal",
     "//crates/search:hawdb_search_minimal",
 ]
 
 _HAWDB_GRAPH_TEXT_DEPS = _HAWDB_COMMON_BASE_DEPS + [
-    "//crates/bootstrap:hawdb_bootstrap_graph_text",
-    "//crates/readiness:hawdb_readiness_graph_text",
     "//crates/search:hawdb_search_graph_text",
 ]
 
@@ -339,6 +340,7 @@ _HAWDB_DEFAULT_FEATURES = windows_native_features(
         "background-maintenance",
         "full-text-search",
         "graph-analytics",
+        "nowledge-integration",
         "tokio-runtime",
         "vector-search",
     ],
@@ -350,7 +352,7 @@ rust_library(
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = _HAWDB_DEFAULT_FEATURES,
-    srcs = _HAWDB_SRCS,
+    srcs = _HAWDB_SRCS + _HAWDB_NOWLEDGE_SRCS,
     compile_data = _HAWDB_COMPILE_DATA,
     edition = "2024",
     aliases = aliases(),
@@ -472,7 +474,7 @@ _HAWDB_STORAGE_CRASH_MATRIX_TEST = "api::tests::storage_recovery::subprocess_cra
 
 genquery(
     name = "hawdb_graph_text_incompatible_variants",
-    expression = 'filter("//crates/(search|bootstrap|readiness):hawdb_(search|bootstrap|readiness)(_minimal|_acl)?$", deps(//:hawdb_graph_text))',
+    expression = 'filter("//crates/search:hawdb_search(_minimal|_acl)?$|//crates/(bootstrap|compat|fuzz-contracts|readiness|route-ownership):hawdb_(bootstrap|compat|fuzz_contracts|readiness|route_ownership)(_minimal|_graph_text|_acl)?$", deps(//:hawdb_graph_text))',
     scope = [":hawdb_graph_text"],
 )
 
@@ -1326,13 +1328,14 @@ rust_test(
     size = "large",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
-    srcs = _HAWDB_SRCS,
+    srcs = _HAWDB_SRCS + _HAWDB_NOWLEDGE_SRCS,
     compile_data = _HAWDB_COMPILE_DATA,
     crate_features = [
         "acl",
         "background-maintenance",
         "full-text-search",
         "graph-analytics",
+        "nowledge-integration",
         "vector-search",
     ],
     edition = "2024",
@@ -1344,7 +1347,7 @@ rust_test(
         proc_macro_dev = True,
     ),
     # Unlike `crate = ":hawdb"`, this selects the ACL-enabled dependency graph.
-    deps = _HAWDB_COMMON_BASE_DEPS + _HAWDB_VECTOR_DEPS + all_crate_deps(normal_dev = True) + [
+    deps = _HAWDB_COMMON_BASE_DEPS + _HAWDB_NOWLEDGE_DEPS + _HAWDB_VECTOR_DEPS + all_crate_deps(normal_dev = True) + [
         "//crates/bootstrap:hawdb_bootstrap_acl",
         "//crates/readiness:hawdb_readiness_acl",
         "//crates/search:hawdb_search_acl",

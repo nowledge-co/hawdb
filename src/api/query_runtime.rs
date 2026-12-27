@@ -885,6 +885,7 @@ impl Database {
         .map(|(output, _)| output)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn query_prepared_request_with_trace_and_external(
         &mut self,
         prepared: PreparedRuntimeQuery,

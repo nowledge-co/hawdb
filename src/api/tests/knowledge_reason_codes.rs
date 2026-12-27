@@ -14,6 +14,7 @@
 
 use super::*;
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn knowledge_fanout_reason_codes_have_stable_string_encodings() {
     let cases = [

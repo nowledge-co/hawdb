@@ -32,30 +32,37 @@ use crate::schema::{
     CompositeIndexDescriptor, ConstraintDescriptor, IndexDescriptor, PropertyDescriptor,
     TableDescriptor,
 };
+#[cfg(feature = "nowledge-integration")]
+use crate::search::SearchProjectionFreshness;
 use crate::search::{
     projection_row_from_node_with_graph_metadata, CompressedVectorSearchMode,
     MetadataRepairOptions, MetadataRepairSummary, SearchDerivedArtifactReport, SearchIndex,
-    SearchProjectionDelta, SearchProjectionDeltaReport, SearchProjectionFreshness,
-    SearchProjectionKind, SearchRebuildOptions, SearchRebuildSummary,
+    SearchProjectionDelta, SearchProjectionDeltaReport, SearchProjectionKind, SearchRebuildOptions,
+    SearchRebuildSummary,
 };
 use crate::store::{
     probe_storage, restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
     AdjacencyConsolidationReport, AdjacencyDirection, AppendSegmentReadOutput, AppendTableSchema,
     AppendTransaction, BasicStatisticsConsistencyReport, DegreeStatisticsConsistencyReport,
     DistinctValueStatisticsConsistencyReport, DurabilityPolicy, GraphMutationLockFootprint,
-    GraphMutationSavepoint, GraphMutationTransaction, GraphSnapshotNodeImport,
-    GraphSnapshotRelationshipImport, GraphStore, HawDBSnapshotRowsImport, KernelWriteBatch,
+    GraphMutationSavepoint, GraphMutationTransaction, GraphStore, KernelWriteBatch,
     MutationSummary, NodeId, OptimizerStatisticsRefreshWork, PreparedCheckpoint,
     PropertyIndexConsistencyReport, PropertyIndexProjectionRebuildAction, PublishedReadView,
     RecoveryMode, RelId, SchemaMaintenanceAction, SegmentCacheSnapshot, StorageBackupReport,
     StoragePressureSnapshot, StorageProbe, StorageReclamationWatermark, StorageRecoveryReport,
-    StorageRestoreReport, StorageScrubReport, StoreStableIdMapping, WalReplayConfig,
+    StorageRestoreReport, StorageScrubReport, WalReplayConfig,
+};
+#[cfg(feature = "nowledge-integration")]
+use crate::store::{
+    GraphSnapshotNodeImport, GraphSnapshotRelationshipImport, HawDBSnapshotRowsImport,
+    StoreStableIdMapping,
 };
 use crate::telemetry::{
     operations_telemetry_readiness, qos_telemetry_sink, runtime_telemetry_sink, KernelTelemetry,
     KernelTelemetryOperation, OperationsTelemetryReadiness, TelemetrySink,
 };
 use crate::value::Value;
+#[cfg(feature = "nowledge-integration")]
 use canonical_snapshot::export_canonical_graph_snapshot_for;
 use explain::{empty_read_execution_profile, explain_analyze_output_row, explain_output_row};
 use plan_cache::{
@@ -128,24 +135,28 @@ pub use automatic_checkpoint::{
     AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
 };
+pub(crate) use database_maintenance::CheckpointAdmission;
 pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;
+#[cfg(feature = "nowledge-integration")]
 pub(crate) use database_maintenance::{
-    admit_explicit_checkpoint, explicit_checkpoint_capacity_required_bytes, CheckpointAdmission,
-    ExplicitAdmissionRef, ExplicitCheckpointWork,
+    admit_explicit_checkpoint, explicit_checkpoint_capacity_required_bytes, ExplicitAdmissionRef,
+    ExplicitCheckpointWork,
 };
 pub use hawdb_storage::background::CheckpointOversizedRecord;
 #[cfg(test)]
 mod branch_changes_tests;
 mod branch_lifecycle;
+#[cfg(feature = "nowledge-integration")]
 mod canonical_snapshot;
 mod concurrent;
 #[cfg(test)]
 pub(crate) use concurrent::set_commit_boundary_hook;
 #[cfg(test)]
 pub(crate) use concurrent::AutocommitMutationPhase;
+#[cfg(feature = "nowledge-integration")]
+pub(crate) use concurrent::ExclusiveDatabaseLease;
 pub(crate) use concurrent::{
-    sql_statement_uses_snapshot, ExclusiveDatabaseLease, PublishedConcurrentRead,
-    SharedDatabaseGuard, SharedDatabaseOwner,
+    sql_statement_uses_snapshot, PublishedConcurrentRead, SharedDatabaseGuard, SharedDatabaseOwner,
 };
 mod vector_index;
 pub use vector_index::{
@@ -271,6 +282,7 @@ pub use artifact_jobs::{
     ExternalContentArtifactJobCompletion, ExternalContentArtifactJobSummary,
     ExternalContentArtifactRuntimeManifest,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use canonical_snapshot::{
     hawdb_lightning_initial_import_advance_checkpoint,
     hawdb_lightning_initial_import_advance_durable_state_streaming,
@@ -348,17 +360,20 @@ pub use search_projection_catch_up::{
     ScheduledSearchProjectionCatchUpReport, SearchProjectionCatchUpReport,
     SearchProjectionCatchUpStopReason,
 };
+pub(crate) use system_schema::validate_system_schema_registries;
 #[cfg(any(test, feature = "test-support", debug_assertions))]
 #[doc(hidden)]
 pub use system_schema::FailSystemSchemaCheckpoint;
+#[cfg(feature = "nowledge-integration")]
+pub(crate) use system_schema::PostSchemaCheckpoint;
 pub use system_schema::{
     engine_system_schema_expected_version, SchemaMigration, SchemaMigrationApplyReport,
     SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus, SystemSchemaMigration,
     SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
-pub(crate) use system_schema::{validate_system_schema_registries, PostSchemaCheckpoint};
 pub use system_variables::QuerySystemVariables;
 
+#[cfg(feature = "nowledge-integration")]
 fn hawdb_lightning_initial_import_source_fingerprint_key(
     manifest: &HawDBLightningBootstrapManifest,
 ) -> String {
@@ -1255,6 +1270,7 @@ pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 fn single_import_label(node: &CanonicalSnapshotNode) -> Result<String> {
     match node.labels.as_slice() {
         [label] => Ok(label.clone()),
@@ -1267,6 +1283,7 @@ fn single_import_label(node: &CanonicalSnapshotNode) -> Result<String> {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 fn relational_state_counts(state: &hawdb_storage::relational::RelationalState) -> (usize, usize) {
     let table_count = state.table_schemas().count();
     let row_count = state

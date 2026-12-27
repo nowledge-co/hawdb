@@ -516,9 +516,12 @@ fn automatic_repair_preserves_quarantine_and_acknowledged_commits() {
         .evidence_directory
         .join(&repair.repair_record_file)
         .exists());
-    let readiness = crate::EmbeddedStorageRecoveryReport::from_storage_report(&report);
-    assert_eq!(readiness.wal_repair, report.wal_repair);
-    assert!(readiness.json()["wal_repair"]["evidence_directory"].is_string());
+    #[cfg(feature = "nowledge-integration")]
+    {
+        let readiness = crate::EmbeddedStorageRecoveryReport::from_storage_report(&report);
+        assert_eq!(readiness.wal_repair, report.wal_repair);
+        assert!(readiness.json()["wal_repair"]["evidence_directory"].is_string());
+    }
     assert!(!report.torn_tail_ignored);
     assert_eq!(report.discarded_wal_tail_bytes, 7);
     assert!(report.torn_tail_reason.is_some());

@@ -61,7 +61,7 @@ fi
 count=1
 case "$name" in
   *branch_project_open) count=2 ;;
-  *-views) count=3 ;;
+  instance-identity-default-views) count=3 ;;
   abandonment) count=8 ;;
 esac
 case "${FAKE_NATIVE_MODE:-}" in

@@ -42,6 +42,7 @@ impl Database {
             })
     }
 
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(crate) fn search_projection_changefeed_status(
         &self,
     ) -> Result<hawdb_storage::projection::SearchProjectionChangefeedStatus> {

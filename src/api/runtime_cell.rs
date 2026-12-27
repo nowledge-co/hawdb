@@ -565,6 +565,7 @@ impl BranchRuntimeCell {
 
     /// Suspends automatic checkpointing before branch admission can arm the
     /// background worker, and waits idle if a worker is already active.
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(super) fn suspend_automatic_checkpoint_for_startup(&self) -> Result<Suspension> {
         let suspension = self.publication.suspend()?;
         suspension.wait_idle()?;

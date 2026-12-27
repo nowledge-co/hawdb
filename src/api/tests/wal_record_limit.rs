@@ -8,10 +8,9 @@
 //! accepting writes, and a reopen shows exactly the earlier commits.
 
 use super::*;
-use crate::{
-    ConcurrentDatabase, ConcurrentTransactionOptions, EmbeddedStoreHandle,
-    EmbeddedStoreOpenOptions, GraphMode, WalRecordLimit,
-};
+use crate::{ConcurrentDatabase, ConcurrentTransactionOptions, WalRecordLimit};
+#[cfg(feature = "nowledge-integration")]
+use crate::{EmbeddedStoreHandle, EmbeddedStoreOpenOptions, GraphMode};
 
 const LIMIT: usize = 4096;
 
@@ -194,6 +193,7 @@ fn concurrent_autocommit_and_transactions_refuse_typed_and_stay_usable() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn embedded_handle_with_transaction_refuses_typed_and_stays_usable() {
     let path = unique_test_dir("wal_record_limit_embedded");
