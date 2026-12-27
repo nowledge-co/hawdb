@@ -451,12 +451,12 @@ pub fn comparable_ordering(left: &Value, right: &Value) -> Option<Ordering> {
     }
 }
 
-/// Whether `value`, as the argument of a temporal constructor, reads the
-/// statement clock: a map without keys other than `timezone`
-/// (`datetime({timezone: '+01:00'})`).
+/// Whether `value`, when passed directly as the argument of a temporal
+/// constructor, reads the statement clock: a map without keys other than
+/// exact `"timezone"` (`datetime({})`, `datetime({timezone: '+01:00'})`).
+/// Matches `construct.rs`'s case-sensitive key comparison.
 pub fn is_clock_reading_map(value: &Value) -> bool {
-    matches!(value, Value::Map(map)
-        if map.keys().all(|key| key.eq_ignore_ascii_case("timezone")))
+    matches!(value, Value::Map(map) if map.keys().all(|key| key == "timezone"))
 }
 
 /// Whether `<`, `<=`, `>` and `>=` are undefined (`NULL`) for this pair:

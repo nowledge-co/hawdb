@@ -285,6 +285,25 @@ fn constructors_accept_strings_maps_conversions_and_the_clock() {
 }
 
 #[test]
+fn clock_reading_map_matches_constructor_exact_timezone_key() {
+    assert!(is_clock_reading_map(&map(&[])));
+    assert!(is_clock_reading_map(&map(&[(
+        "timezone",
+        Value::String("+01:00".into()),
+    )])));
+    assert!(!is_clock_reading_map(&map(&[(
+        "TIMEZONE",
+        Value::String("+01:00".into()),
+    )])));
+    assert!(!is_clock_reading_map(&map(&[
+        ("timezone", Value::String("+01:00".into())),
+        ("year", Value::Int(2026)),
+    ])));
+    assert!(!is_clock_reading_map(&map(&[("year", Value::Int(2026))])));
+    assert!(!is_clock_reading_map(&Value::Null));
+}
+
+#[test]
 fn duration_maps_cascade_fractions_like_opencypher() {
     let from_map = |entries: &[(&str, Value)]| call(TemporalFunction::Duration, &[map(entries)]);
     assert_eq!(
