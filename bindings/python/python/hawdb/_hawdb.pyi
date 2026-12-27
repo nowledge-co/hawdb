@@ -288,3 +288,94 @@ def restore_upgrade_backup(
     destination: Union[str, "os.PathLike[str]"],
 ) -> Dict[str, Any]:
     """Restore a verified pre-upgrade backup and run a read-only scrub pass."""
+
+class ConcurrentDatabase:
+    """A thread-safe HawDB handle supporting concurrent transactions from multiple threads."""
+
+    def __init__(
+        self,
+        path: Optional[Union[str, "os.PathLike[str]"]] = None,
+        read_only: bool = False,
+        *,
+        max_read_result_rows: Optional[int] = None,
+        max_read_result_payload_bytes: Optional[int] = None,
+        namespace_durability_anchor: Optional[Union[str, "os.PathLike[str]"]] = None,
+        release_mapped_pages_after_search: bool = False,
+        storage_upgrade_policy: Optional[str] = None,
+        upgrade_backup_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
+    ) -> None: ...
+    @property
+    def path(self) -> Optional[str]: ...
+    @property
+    def is_open(self) -> bool: ...
+    def commit_epoch(self) -> int: ...
+    def execute(
+        self, cypher: str, params: Optional[Mapping[str, Any]] = None
+    ) -> QueryResult: ...
+    def execute_sql(
+        self, sql: str, params: Optional[List[Any]] = None
+    ) -> QueryResult: ...
+    def transaction(
+        self,
+        *,
+        mode: str = "pessimistic",
+        lock_timeout_ms: Optional[int] = None,
+        isolation: Optional[str] = None,
+    ) -> "ConcurrentTransaction": ...
+    def read_transaction(self) -> "ConcurrentReadTransaction": ...
+    def checkpoint(self) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "ConcurrentDatabase": ...
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool: ...
+
+class ConcurrentTransaction:
+    """A per-thread multi-statement transaction on a ``ConcurrentDatabase``."""
+
+    @property
+    def transaction_id(self) -> int: ...
+    @property
+    def base_commit_epoch(self) -> int: ...
+    @property
+    def mode(self) -> str: ...
+    def execute(
+        self, cypher: str, params: Optional[Mapping[str, Any]] = None
+    ) -> QueryResult: ...
+    def execute_sql(
+        self, sql: str, params: Optional[List[Any]] = None
+    ) -> QueryResult: ...
+    def executemany(
+        self, cypher: str, rows: Sequence[Mapping[str, Any]]
+    ) -> None: ...
+    def executemany_sql(
+        self, sql: str, rows: Sequence[Sequence[Any]]
+    ) -> None: ...
+    def commit(self) -> QueryResult: ...
+    def rollback(self) -> None: ...
+    def __enter__(self) -> "ConcurrentTransaction": ...
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool: ...
+
+class ConcurrentReadTransaction:
+    """A per-thread snapshot-pinned read-only transaction on a ``ConcurrentDatabase``."""
+
+    def execute(
+        self, cypher: str, params: Optional[Mapping[str, Any]] = None
+    ) -> QueryResult: ...
+    def execute_sql(
+        self, sql: str, params: Optional[List[Any]] = None
+    ) -> QueryResult: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "ConcurrentReadTransaction": ...
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool: ...
+
+def open_concurrent(
+    path: Optional[Union[str, "os.PathLike[str]"]] = None,
+    read_only: bool = False,
+    *,
+    max_read_result_rows: Optional[int] = None,
+    max_read_result_payload_bytes: Optional[int] = None,
+    namespace_durability_anchor: Optional[Union[str, "os.PathLike[str]"]] = None,
+    release_mapped_pages_after_search: bool = False,
+    storage_upgrade_policy: Optional[str] = None,
+    upgrade_backup_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
+) -> ConcurrentDatabase:
+    """Open a thread-safe ``ConcurrentDatabase`` supporting concurrent transactions."""

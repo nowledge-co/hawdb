@@ -15,6 +15,9 @@
 """HawDB Python bindings: embed the database directly from Python."""
 
 from hawdb._hawdb import (
+    ConcurrentDatabase,
+    ConcurrentReadTransaction,
+    ConcurrentTransaction,
     Database,
     QueryCounters,
     QueryResult,
@@ -29,6 +32,7 @@ from hawdb._hawdb import (
     __version__,
     capabilities,
     open,
+    open_concurrent,
     probe_storage,
     restore_upgrade_backup,
     upgrade_status,
@@ -57,6 +61,9 @@ def __dir__():
 
 
 __all__ = [
+    "ConcurrentDatabase",
+    "ConcurrentReadTransaction",
+    "ConcurrentTransaction",
     "Database",
     "QueryCounters",
     "QueryResult",
@@ -72,6 +79,7 @@ __all__ = [
     "connect",
     "exceptions",
     "open",
+    "open_concurrent",
     "probe_storage",
     "restore_upgrade_backup",
     "upgrade_status",

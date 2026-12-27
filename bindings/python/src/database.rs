@@ -63,13 +63,13 @@ pub struct Database {
     path: Option<PathBuf>,
 }
 
-const DATABASE_CLOSED: &str = "database is closed";
+pub(crate) const DATABASE_CLOSED: &str = "database is closed";
 const DATABASE_BUSY: &str = "database is already in use";
-const TRANSACTION_CLOSED: &str = "transaction is closed";
-const READ_TRANSACTION_CLOSED: &str = "read transaction is closed";
-const READ_TRANSACTION_BUSY: &str = "read transaction is already in use";
+pub(crate) const TRANSACTION_CLOSED: &str = "transaction is closed";
+pub(crate) const READ_TRANSACTION_CLOSED: &str = "read transaction is closed";
+pub(crate) const READ_TRANSACTION_BUSY: &str = "read transaction is already in use";
 
-fn check_thread_owner(owner: ThreadId, kind: &str) -> PyResult<()> {
+pub(crate) fn check_thread_owner(owner: ThreadId, kind: &str) -> PyResult<()> {
     if thread::current().id() == owner {
         Ok(())
     } else {
@@ -79,7 +79,7 @@ fn check_thread_owner(owner: ThreadId, kind: &str) -> PyResult<()> {
     }
 }
 
-fn lock_slot<T>(slot: &Mutex<Option<T>>) -> MutexGuard<'_, Option<T>> {
+pub(crate) fn lock_slot<T>(slot: &Mutex<Option<T>>) -> MutexGuard<'_, Option<T>> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -94,7 +94,7 @@ fn try_lock_slot<'a, T>(
     }
 }
 
-fn take_open_slot<T>(
+pub(crate) fn take_open_slot<T>(
     open: &AtomicBool,
     slot: &Mutex<Option<T>>,
     closed_message: &'static str,
@@ -109,7 +109,7 @@ fn take_open_slot<T>(
         .ok_or_else(|| PyRuntimeError::new_err(busy_message))
 }
 
-fn with_open_slot_detached<T: Send, R: Send>(
+pub(crate) fn with_open_slot_detached<T: Send, R: Send>(
     py: Python<'_>,
     open: &AtomicBool,
     slot: &Mutex<Option<T>>,
@@ -130,7 +130,7 @@ fn with_open_slot_detached<T: Send, R: Send>(
     }
 }
 
-fn close_slot<T: Send>(
+pub(crate) fn close_slot<T: Send>(
     py: Python<'_>,
     open: &AtomicBool,
     slot: &Mutex<Option<T>>,
@@ -296,7 +296,7 @@ impl Database {
     }
 }
 
-fn prepare_database_path(path: &Path, read_only: bool) -> PyResult<PathBuf> {
+pub(crate) fn prepare_database_path(path: &Path, read_only: bool) -> PyResult<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(PyValueError::new_err(
             "database path is empty; pass no path for an in-memory database",
@@ -379,7 +379,7 @@ fn runtime_governor_config(config: &DatabaseConfig) -> RuntimeGovernorConfig {
     governor
 }
 
-fn parse_storage_upgrade_policy(
+pub(crate) fn parse_storage_upgrade_policy(
     policy: Option<&str>,
     backup_dir: Option<PathBuf>,
 ) -> PyResult<StorageUpgradePolicy> {
@@ -829,7 +829,7 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
-    fn from_output(output: QueryOutput) -> Self {
+    pub(crate) fn from_output(output: QueryOutput) -> Self {
         Self {
             rows: output.rows,
             cursor: 0,
@@ -840,7 +840,7 @@ impl QueryResult {
     }
 
     /// Converts a SQL statement result, keeping its RowPage mutation count.
-    fn from_sql_result(result: SqlStatementResult) -> Self {
+    pub(crate) fn from_sql_result(result: SqlStatementResult) -> Self {
         Self {
             affected_rows: result.mutation.map(|mutation| mutation.affected_rows),
             ..Self::from_output(result.output)
@@ -927,7 +927,7 @@ impl QueryResult {
 
     /// Number of rows in the result, fetched or not.
     #[getter]
-    fn row_count(&self) -> usize {
+    pub(crate) fn row_count(&self) -> usize {
         self.rows.len()
     }
 
@@ -994,7 +994,7 @@ impl QueryResult {
     }
 
     /// Returns every remaining row from the cursor, as new dicts.
-    fn fetchall<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    pub(crate) fn fetchall<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.fetchmany(py, usize::MAX)
     }
 
