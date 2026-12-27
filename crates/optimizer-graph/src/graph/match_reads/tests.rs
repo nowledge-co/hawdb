@@ -173,7 +173,8 @@ fn whole_node_uses_read_every_property() {
         vec![expected(&[("a", &["id"]), ("c", &[])])]
     );
 
-    // `b = c` and `b IN [a, c]` compare whole node values.
+    // Identity-only comparisons (`b = c`, `b <> c`, `b IN [a, null, c]`,
+    // `b IS NULL`) project down to identity without loading properties (#1484).
     let equal = project(
         vec![],
         chain(Some(Predicate::ExpressionEq {
@@ -181,19 +182,73 @@ fn whole_node_uses_read_every_property() {
             value: variable("c"),
         })),
     );
-    assert_eq!(analyzed(equal), vec![expected(&[("a", &["id"])])]);
+    assert_eq!(
+        analyzed(equal),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+    let not_equal = project(
+        vec![],
+        chain(Some(Predicate::ExpressionNotEq {
+            expression: variable("b"),
+            value: variable("c"),
+        })),
+    );
+    assert_eq!(
+        analyzed(not_equal),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
     let listed = project(
         vec![ProjectionExpression::Binary {
             left: Box::new(variable("b")),
             op: ScalarBinaryOp::In,
             right: Box::new(ProjectionExpression::List(vec![
                 variable("a"),
+                ProjectionExpression::Literal(Value::Null),
                 variable("c"),
             ])),
         }],
         chain(None),
     );
-    assert_eq!(analyzed(listed), vec![BTreeMap::new()]);
+    assert_eq!(
+        analyzed(listed),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+    let is_null = project(
+        vec![ProjectionExpression::IsNull {
+            expression: Box::new(variable("b")),
+            negated: true,
+        }],
+        chain(None),
+    );
+    assert_eq!(
+        analyzed(is_null),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+
+    // Comparing against a non-variable map or column still reads full properties.
+    let eq_map = project(
+        vec![],
+        chain(Some(Predicate::ExpressionEq {
+            expression: variable("b"),
+            value: ProjectionExpression::Column("other".into()),
+        })),
+    );
+    assert_eq!(
+        analyzed(eq_map),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+    let in_mixed = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("b")),
+            op: ScalarBinaryOp::In,
+            right: Box::new(ProjectionExpression::List(vec![
+                variable("a"),
+                ProjectionExpression::Column("other".into()),
+            ])),
+        }],
+        chain(None),
+    );
+    assert_eq!(analyzed(in_mixed), vec![expected(&[("c", &[])])]);
 
     // A column of the same name may carry the whole node.
     let column = project(

@@ -331,6 +331,38 @@ fn evaluate_scoped<'a>(
                 .map(|value| value.unwrap_or_else(|| ProjectedValue::scalar(Value::Null)))
         }
         ProjectionExpression::Binary { left, op, right } => {
+            match (left.as_ref(), *op, right.as_ref()) {
+                (
+                    ProjectionExpression::Variable { variable: left },
+                    ScalarBinaryOp::Eq | ScalarBinaryOp::NotEq,
+                    ProjectionExpression::Variable { variable: right },
+                ) => {
+                    if let Some(equal) =
+                        super::compare_graph_variables(binding, left, right)
+                    {
+                        return Ok(ProjectedValue::scalar(match equal {
+                            Some(equal) => Value::Bool(if *op == ScalarBinaryOp::Eq {
+                                equal
+                            } else {
+                                !equal
+                            }),
+                            None => Value::Null,
+                        }));
+                    }
+                }
+                (
+                    ProjectionExpression::Variable { variable },
+                    ScalarBinaryOp::In,
+                    ProjectionExpression::List(items),
+                ) => {
+                    if let Some(result) =
+                        super::graph_variable_in_list(binding, variable, items, work)?
+                    {
+                        return Ok(ProjectedValue::scalar(result));
+                    }
+                }
+                _ => {}
+            }
             binary(left, *op, right, evaluate, account, work)
         }
         ProjectionExpression::List(elements) => {
@@ -605,9 +637,18 @@ fn evaluate_scoped<'a>(
         ProjectionExpression::IsNull {
             expression,
             negated,
-        } => Ok(ProjectedValue::scalar(Value::Bool(
-            (evaluate(expression)?.as_ref() == &Value::Null) != *negated,
-        ))),
+        } => {
+            if let ProjectionExpression::Variable { variable } = expression.as_ref()
+                && let Some(identity) = super::graph_variable_identity(binding, variable)
+            {
+                return Ok(ProjectedValue::scalar(Value::Bool(
+                    identity.is_none() != *negated,
+                )));
+            }
+            Ok(ProjectedValue::scalar(Value::Bool(
+                (evaluate(expression)?.as_ref() == &Value::Null) != *negated,
+            )))
+        }
         ProjectionExpression::Variable { variable } => {
             let entry_bytes = std::mem::size_of::<(String, Value)>() * 3;
             if let Some(node) = binding.nodes.get(variable) {

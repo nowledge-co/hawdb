@@ -26,9 +26,10 @@
 //! values are read in full.
 //!
 //! The analysis is conservative:
-//! - A variable used as a whole value (`RETURN n`, `collect(n)`, `n = m`,
-//!   `n IN list`, `WITH n`, a path) or through a column of the same name is
-//!   read in full.
+//! - A variable used as a whole value (`RETURN n`, `collect(n)`, `WITH n`,
+//!   comparisons against non-variable values, or a path) or through a column
+//!   of the same name is read in full. Identity-only uses (`n = m`, `n <> m`,
+//!   `n IN [a, null, b]`, `n IS NULL`) read only identity.
 //! - The walk descends only through operators whose expressions it knows
 //!   (projection, aggregation, filter, sort, limit, distinct, `UNWIND` of a
 //!   row expression and `GraphMatchExec`) from a root that returns values.
@@ -42,9 +43,10 @@
 //! - The properties a program's own pattern and predicate test are always
 //!   included, so every occurrence of a variable sees the same record.
 
+use hawdb_core::Value;
 use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, GraphEntityKind, GraphMatchNode, GraphMatchProgram,
-    GraphMatchStep, PathFunction, PhysicalPlan, Predicate, ProjectionExpression,
+    GraphMatchStep, PathFunction, PhysicalPlan, Predicate, ProjectionExpression, ScalarBinaryOp,
     ShortestPathProjectionMode, SortItem, SortKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -660,8 +662,20 @@ fn predicate(predicate: &Predicate, demand: &mut Demand) {
             variable, property, ..
         } => demand.property(variable, property),
         Predicate::ExpressionEq { expression, value }
-        | Predicate::ExpressionNotEq { expression, value }
-        | Predicate::ExpressionCompare {
+        | Predicate::ExpressionNotEq { expression, value } => {
+            if let (
+                ProjectionExpression::Variable { variable: left },
+                ProjectionExpression::Variable { variable: right },
+            ) = (expression, value)
+            {
+                demand.identity(left);
+                demand.identity(right);
+            } else {
+                self::expression(expression, demand);
+                self::expression(value, demand);
+            }
+        }
+        Predicate::ExpressionCompare {
             expression, value, ..
         }
         | Predicate::ExpressionContains { expression, value } => {
@@ -696,11 +710,44 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         },
         ProjectionExpression::IsNull {
             expression: inner, ..
-        } => {
-            if let ProjectionExpression::Column(column) = inner.as_ref() {
-                demand.path_length(column);
-            } else {
-                self::expression(inner, demand);
+        } => match inner.as_ref() {
+            ProjectionExpression::Column(column) => demand.path_length(column),
+            ProjectionExpression::Variable { variable } => demand.identity(variable),
+            other => self::expression(other, demand),
+        },
+        ProjectionExpression::Binary {
+            left,
+            op: ScalarBinaryOp::Eq | ScalarBinaryOp::NotEq,
+            right,
+        } if let (
+            ProjectionExpression::Variable { variable: left },
+            ProjectionExpression::Variable { variable: right },
+        ) = (left.as_ref(), right.as_ref()) =>
+        {
+            demand.identity(left);
+            demand.identity(right);
+        }
+        ProjectionExpression::Binary {
+            left,
+            op: ScalarBinaryOp::In,
+            right,
+        } if let (
+            ProjectionExpression::Variable { variable },
+            ProjectionExpression::List(items),
+        ) = (left.as_ref(), right.as_ref())
+            && items.iter().all(|item| {
+                matches!(
+                    item,
+                    ProjectionExpression::Variable { .. }
+                        | ProjectionExpression::Literal(Value::Null)
+                )
+            }) =>
+        {
+            demand.identity(variable);
+            for item in items {
+                if let ProjectionExpression::Variable { variable } = item {
+                    demand.identity(variable);
+                }
             }
         }
         ProjectionExpression::CaseColumnSearchRank(rank) => demand.whole(&rank.column),

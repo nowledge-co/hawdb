@@ -1544,8 +1544,20 @@ fn predicate_demand(predicate: &Predicate, demand: &mut Demand) {
             variable, property, ..
         } => demand.property(variable, property),
         Predicate::ExpressionEq { expression, value }
-        | Predicate::ExpressionNotEq { expression, value }
-        | Predicate::ExpressionCompare {
+        | Predicate::ExpressionNotEq { expression, value } => {
+            if let (
+                ProjectionExpression::Variable { variable: left },
+                ProjectionExpression::Variable { variable: right },
+            ) = (expression, value)
+            {
+                demand.identity(left);
+                demand.identity(right);
+            } else {
+                expression_demand(expression, demand);
+                expression_demand(value, demand);
+            }
+        }
+        Predicate::ExpressionCompare {
             expression, value, ..
         }
         | Predicate::ExpressionContains { expression, value } => {
@@ -1625,6 +1637,47 @@ fn expression_demand(expression: &ProjectionExpression, demand: &mut Demand) {
                 expression_demand(argument, demand);
             }
         }
+        ProjectionExpression::IsNull {
+            expression: inner, ..
+        } => match inner.as_ref() {
+            ProjectionExpression::Variable { variable } => demand.identity(variable),
+            other => expression_demand(other, demand),
+        },
+        ProjectionExpression::Binary {
+            left,
+            op: hawdb_plan_cypher::ScalarBinaryOp::Eq | hawdb_plan_cypher::ScalarBinaryOp::NotEq,
+            right,
+        } if let (
+            ProjectionExpression::Variable { variable: left },
+            ProjectionExpression::Variable { variable: right },
+        ) = (left.as_ref(), right.as_ref()) =>
+        {
+            demand.identity(left);
+            demand.identity(right);
+        }
+        ProjectionExpression::Binary {
+            left,
+            op: hawdb_plan_cypher::ScalarBinaryOp::In,
+            right,
+        } if let (
+            ProjectionExpression::Variable { variable },
+            ProjectionExpression::List(items),
+        ) = (left.as_ref(), right.as_ref())
+            && items.iter().all(|item| {
+                matches!(
+                    item,
+                    ProjectionExpression::Variable { .. }
+                        | ProjectionExpression::Literal(hawdb_core::Value::Null)
+                )
+            }) =>
+        {
+            demand.identity(variable);
+            for item in items {
+                if let ProjectionExpression::Variable { variable } = item {
+                    demand.identity(variable);
+                }
+            }
+        }
         ProjectionExpression::Coalesce(_)
         | ProjectionExpression::VectorDistance { .. }
         | ProjectionExpression::JsonValue { .. }
@@ -1634,7 +1687,6 @@ fn expression_demand(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::Case { .. }
         | ProjectionExpression::Binary { .. }
         | ProjectionExpression::Not(_)
-        | ProjectionExpression::IsNull { .. }
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
