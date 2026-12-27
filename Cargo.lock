@@ -674,6 +674,7 @@ dependencies = [
  "hawdb-core",
  "hawdb-integrity",
  "hawdb-qos",
+ "hawdb-storage-codec",
  "hawdb-storage-contracts",
  "hawdb-telemetry",
  "libc",
@@ -683,6 +684,15 @@ dependencies = [
  "serde",
  "serde_json",
  "zstd",
+]
+
+[[package]]
+name = "hawdb-storage-codec"
+version = "0.57.0"
+dependencies = [
+ "hawdb-core",
+ "hawdb-integrity",
+ "hawdb-storage-contracts",
 ]
 
 [[package]]

@@ -154,8 +154,6 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/storage/src/canonical_adjacency.rs` | `const MANIFEST_FORMAT_VERSION: u16 = 2;` |
 | `crates/storage/src/canonical_adjacency.rs` | `const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKADDS02";` |
 | `crates/storage/src/canonical_adjacency.rs` | `const DESCRIPTOR_VALUE_VERSION: u16 = 2;` |
-| `crates/storage/src/checkpoint_block.rs` | `pub const BLOCK_MAGIC: &[u8; 8] = b"SKNBLK01";` |
-| `crates/storage/src/checkpoint_block.rs` | `pub const BLOCK_FORMAT_VERSION: u16 = 2;` |
 | `crates/storage/src/checkpoint_block_descriptor.rs` | `pub const BLOCK_DESCRIPTOR_MAGIC: &[u8; 8] = b"SKNBDS01";` |
 | `crates/storage/src/checkpoint_block_descriptor.rs` | `pub const BLOCK_DESCRIPTOR_FORMAT_VERSION: u16 = 1;` |
 | `crates/storage/src/checkpoint_block_manifest.rs` | `pub const BLOCK_MANIFEST_MAGIC: &[u8; 8] = b"SKNBMF01";` |
@@ -257,6 +255,13 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/storage/src/wal/frame.rs` | `pub const WAL_BINARY_MAGIC: &[u8; 8] = b"SKWALB01";` |
 | `crates/storage/src/wal/frame.rs` | `pub const WAL_BINARY_FORMAT_VERSION: u16 = 1;` |
 | `crates/storage/src/wal/frame.rs` | `const WAL_BINARY_MAGIC_PREFIX: &[u8; 6] = b"SKWALB";` |
+
+## `crates/storage-codec`
+
+| Source file | Constant declaration |
+| --- | --- |
+| `crates/storage-codec/src/checkpoint_block.rs` | `pub const BLOCK_MAGIC: &[u8; 8] = b"SKNBLK01";` |
+| `crates/storage-codec/src/checkpoint_block.rs` | `pub const BLOCK_FORMAT_VERSION: u16 = 2;` |
 
 ## `crates/vector-projection`
 

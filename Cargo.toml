@@ -143,6 +143,7 @@ members = [
   "crates/sql",
   "crates/sql-syntax",
   "crates/storage",
+  "crates/storage-codec",
   "crates/storage-contracts",
   "crates/system-sql",
   "crates/telemetry",
