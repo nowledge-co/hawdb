@@ -128,6 +128,7 @@ impl MatchRuntime<'_> {
                     let ids = values
                         .iter()
                         .filter_map(|value| match value {
+                            Value::Int(id) => Some(*id),
                             Value::Map(entries) => match entries.get("_id") {
                                 Some(Value::Int(id)) => Some(*id),
                                 _ => None,
