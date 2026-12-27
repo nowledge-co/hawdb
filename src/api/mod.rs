@@ -98,10 +98,17 @@ mod graph_adapter;
 mod graph_fold;
 mod logical_dump_access;
 mod read;
+mod retention;
 mod search_index;
 pub use graph_fold::{
     GraphReadFoldAdmittedOutput, GraphReadFoldLimits, GraphReadFoldMemoryLease,
     GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
+pub use retention::{
+    RegisteredRetentionRule, RetentionCandidateRow, RetentionDecision, RetentionDecisionOutcome,
+    RetentionDependencyCheck, RetentionReasonCode, RetentionRuleDescriptor, RetentionRuleEvaluator,
+    RetentionRunBudgets, RetentionRunMode, RetentionRunReport, RetentionRunRequest,
+    RetentionTableIdentity, TableRetentionRegistry,
 };
 pub use search_index::{
     SearchIndexBackfillOptions, SearchIndexBackfillProgress,

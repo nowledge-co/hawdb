@@ -309,6 +309,12 @@ pub use api::{
     OPTIMIZER_QUALIFICATION_CANDIDATE_LIMIT,
 };
 pub use api::{
+    RegisteredRetentionRule, RetentionCandidateRow, RetentionDecision, RetentionDecisionOutcome,
+    RetentionDependencyCheck, RetentionReasonCode, RetentionRuleDescriptor, RetentionRuleEvaluator,
+    RetentionRunBudgets, RetentionRunMode, RetentionRunReport, RetentionRunRequest,
+    RetentionTableIdentity, TableRetentionRegistry,
+};
+pub use api::{
     VectorIndexBuildError, VectorIndexBuildOptions, VectorIndexField, VectorIndexLanguageBudget,
     VectorIndexLanguageReport, VectorIndexReadError, VectorIndexReadTransaction,
     VectorIndexSqlReport, VectorIndexSqlRequest, VectorIndexUpdateReport,
