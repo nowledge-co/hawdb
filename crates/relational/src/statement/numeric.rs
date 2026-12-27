@@ -132,22 +132,89 @@ pub(super) fn compile_comparison(
             op => op,
         };
     }
-    if let (N::Column(column), N::Value(value)) = (&left, &right) {
-        let kind = schema.columns[schema
-            .column_position(column)
-            .expect("validated numeric column")]
-        .scalar_type;
-        let value = crate::query_value::value_to_relational_as(
-            crate::query_value::relational_to_value(value)?,
-            kind,
-        )?;
-        if value == RelationalValue::Null || kind.same_value_domain(value.scalar_type()) {
-            return Ok(RelationalPredicate::Compare {
-                column: column.clone(),
+    match (left, right) {
+        (N::Column(column), N::Value(raw_value)) => {
+            let kind = schema.columns[schema
+                .column_position(&column)
+                .expect("validated numeric column")]
+            .scalar_type;
+            let value = crate::query_value::value_to_relational_as(
+                crate::query_value::relational_to_value(&raw_value)?,
+                kind,
+            )?;
+            if value == RelationalValue::Null || kind.same_value_domain(value.scalar_type()) {
+                return Ok(RelationalPredicate::Compare { column, op, value });
+            }
+            Ok(RelationalPredicate::NumericCompare {
+                left: N::Column(column),
                 op,
-                value,
-            });
+                right: N::Value(raw_value),
+            })
         }
+        (left, right) => Ok(RelationalPredicate::NumericCompare { left, op, right }),
     }
-    Ok(RelationalPredicate::NumericCompare { left, op, right })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hawdb_sql::{SqlColumnRef, SqlValue};
+    use hawdb_storage::relational::{RelationalMutationLimits, RelationalOverflowConfig};
+
+    #[test]
+    fn compile_comparison_moves_column_and_preserves_cross_domain_raw_value() {
+        let state = RelationalState::default();
+        let ddl = "CREATE TABLE t (id BIGINT NOT NULL, PRIMARY KEY (id))";
+        let tx = compile_relational_statement_sql(ddl, &[], &state).unwrap();
+        let state = state
+            .stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+        let schema = state.table_schema("t").unwrap();
+        let col = Expr::column(SqlColumnRef {
+            qualifier: None,
+            name: "id".to_string(),
+        });
+
+        let same = compile_comparison(
+            &col,
+            SqlComparisonOp::Eq,
+            &Expr::value(SqlValue::Parameter(1)),
+            &[Value::Int(42)],
+            schema,
+            None,
+            "t",
+        )
+        .unwrap();
+        assert!(matches!(
+            same,
+            RelationalPredicate::Compare {
+                column,
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(42),
+            } if column == "id"
+        ));
+
+        let cross = compile_comparison(
+            &col,
+            SqlComparisonOp::Eq,
+            &Expr::value(SqlValue::Parameter(1)),
+            &[Value::Float(1.5)],
+            schema,
+            None,
+            "t",
+        )
+        .unwrap();
+        assert!(matches!(
+            cross,
+            RelationalPredicate::NumericCompare {
+                left: RelationalNumericExpression::Column(column),
+                op: RelationalComparisonOp::Eq,
+                right: RelationalNumericExpression::Value(RelationalValue::DoublePrecision(v)),
+            } if column == "id" && (v - 1.5).abs() == 0.0
+        ));
+    }
 }

@@ -102,12 +102,23 @@ impl Default for RelationalHydrationBudget {
     }
 }
 
+fn has_overflow_candidate(row: &RelationalRow, threshold_bytes: usize) -> bool {
+    row.values().iter().any(|value| match value {
+        RelationalValue::Text(text) => text.len() >= threshold_bytes,
+        RelationalValue::Bytea(bytes) => bytes.len() >= threshold_bytes,
+        _ => false,
+    })
+}
+
 pub(super) fn externalize_row(
     state: &mut RelationalState,
     schema: &RelationalTableSchema,
     row: &mut RelationalRow,
     config: RelationalOverflowConfig,
 ) -> Result<(), RelationalError> {
+    if !has_overflow_candidate(row, config.threshold_bytes) {
+        return Ok(());
+    }
     let protected = protected_column_positions(schema)?;
     let values = Arc::make_mut(&mut row.values);
     for (position, value) in values.iter_mut().enumerate() {
@@ -144,6 +155,9 @@ pub(super) fn externalize_row_with_allocations(
     let Some(context) = allocations else {
         return externalize_row(state, schema, row, config);
     };
+    if !has_overflow_candidate(row, config.threshold_bytes) {
+        return Ok(());
+    }
     let protection_context = crate::background::CheckpointDecodeContext {
         work: context.work.clone(),
         memory: Default::default(),
@@ -839,4 +853,45 @@ fn protected_column_positions(
         }
     }
     Ok(positions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn externalize_row_is_zero_alloc_without_overflow_candidates() {
+        let schema = RelationalTableSchema {
+            name: "t".to_string(),
+            columns: vec![],
+            primary_key: vec![],
+            unique_constraints: vec![],
+            foreign_keys: vec![],
+            indexes: vec![],
+            materialized_view: None,
+        };
+        let config = RelationalOverflowConfig {
+            threshold_bytes: 64,
+            ..RelationalOverflowConfig::default()
+        };
+        let mut state = RelationalState::default();
+        let mut row = RelationalRow::new(vec![
+            RelationalValue::BigInt(1),
+            RelationalValue::Text("a".repeat(63)),
+            RelationalValue::Bytea(vec![0u8; 63]),
+        ]);
+        let shared = row.clone();
+        assert_eq!(Arc::strong_count(&row.values), 2);
+        assert!(!has_overflow_candidate(&row, config.threshold_bytes));
+
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        externalize_row(&mut state, &schema, &mut row, config).unwrap();
+        assert_eq!(obs.finish(), 0);
+        assert_eq!(Arc::strong_count(&shared.values), 2);
+
+        let text_hit = RelationalRow::new(vec![RelationalValue::Text("a".repeat(64))]);
+        assert!(has_overflow_candidate(&text_hit, config.threshold_bytes));
+        let bytea_hit = RelationalRow::new(vec![RelationalValue::Bytea(vec![0u8; 64])]);
+        assert!(has_overflow_candidate(&bytea_hit, config.threshold_bytes));
+    }
 }
