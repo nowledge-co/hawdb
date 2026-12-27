@@ -791,11 +791,37 @@ fn rows_bit_identical(left: &RelationalRow, right: &RelationalRow) -> bool {
         return false;
     }
     lv.iter().zip(rv.iter()).all(|(a, b)| match (a, b) {
+        (RelationalValue::Null, RelationalValue::Null) => true,
+        (RelationalValue::Boolean(x), RelationalValue::Boolean(y)) => x == y,
+        (RelationalValue::BigInt(x), RelationalValue::BigInt(y)) => x == y,
         (RelationalValue::DoublePrecision(x), RelationalValue::DoublePrecision(y)) => {
             x.to_bits() == y.to_bits()
         }
+        (RelationalValue::Decimal(x), RelationalValue::Decimal(y)) => {
+            x.coefficient() == y.coefficient() && x.scale() == y.scale()
+        }
+        (RelationalValue::Text(x), RelationalValue::Text(y)) => x == y,
+        (RelationalValue::Bytea(x), RelationalValue::Bytea(y)) => x == y,
         (RelationalValue::Vector(x), RelationalValue::Vector(y)) => x.encoded() == y.encoded(),
-        _ => a == b,
+        (RelationalValue::Uuid(x), RelationalValue::Uuid(y)) => x == y,
+        (RelationalValue::Timestamp(x), RelationalValue::Timestamp(y)) => x == y,
+        (RelationalValue::TimestampTz(x), RelationalValue::TimestampTz(y)) => x == y,
+        (RelationalValue::Overflow(x), RelationalValue::Overflow(y)) => x == y,
+        (
+            RelationalValue::Null
+            | RelationalValue::Boolean(_)
+            | RelationalValue::BigInt(_)
+            | RelationalValue::DoublePrecision(_)
+            | RelationalValue::Decimal(_)
+            | RelationalValue::Text(_)
+            | RelationalValue::Bytea(_)
+            | RelationalValue::Vector(_)
+            | RelationalValue::Uuid(_)
+            | RelationalValue::Timestamp(_)
+            | RelationalValue::TimestampTz(_)
+            | RelationalValue::Overflow(_),
+            _,
+        ) => false,
     })
 }
 
@@ -943,5 +969,39 @@ mod tests {
         }
         assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
         assert_eq!(snapshot.entry_bytes(), snapshot.recomputed_entry_bytes());
+
+        // Decimal scale difference (1.0 vs 1.00) must NOT be treated as a no-op
+        // even though normalized Decimal PartialEq treats them as equal.
+        let d_1_0 = hawdb_core::Decimal::new(10, 1).unwrap();
+        let d_1_00 = hawdb_core::Decimal::new(100, 2).unwrap();
+        assert_eq!(d_1_0, d_1_00);
+        pages.insert(
+            key(7),
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(7),
+                RelationalValue::Decimal(d_1_0),
+                RelationalValue::Text("dec".to_string()),
+            ]),
+        );
+        let dec_snap = pages.clone();
+        let dec_pages = pages.page_count();
+        pages.insert(
+            key(7),
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(7),
+                RelationalValue::Decimal(d_1_00),
+                RelationalValue::Text("dec".to_string()),
+            ]),
+        );
+        assert_eq!(pages.shared_page_count(&dec_snap), dec_pages - 1);
+        match &pages.get(&key(7)).unwrap().values()[1] {
+            RelationalValue::Decimal(v) => {
+                assert_eq!(v.coefficient(), 100);
+                assert_eq!(v.scale(), 2);
+            }
+            other => panic!("unexpected value {other:?}"),
+        }
+        assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
+        assert_eq!(dec_snap.entry_bytes(), dec_snap.recomputed_entry_bytes());
     }
 }

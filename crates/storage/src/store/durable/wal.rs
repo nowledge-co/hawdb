@@ -546,7 +546,8 @@ impl DurableStore {
                     }
                     Ok(()) => {
                         process_crash_failpoint("after_wal_append");
-                        let sync_result = self.finish_wal_append(file.as_ref(), created);
+                        let sync_result =
+                            self.finish_wal_append(file.as_ref(), created, record_bytes);
                         if sync_result.is_ok() && !sync_deferred {
                             process_crash_failpoint("after_wal_sync");
                         }
@@ -647,13 +648,13 @@ impl DurableStore {
                 "projection source WAL length changed outside the committed boundary".into(),
             ));
         }
+        self.protect_wal_sync(self.wal_bytes, self.next_lsn)?;
         let has_telemetry = self.telemetry.is_some();
         let started = has_telemetry.then(std::time::Instant::now);
         let mut sync_data_micros = 0u64;
         let mut namespace_sync_micros = 0u64;
         let wal_bytes = self.wal_bytes;
         let synchronization: Result<()> = (|| {
-            self.protect_wal_sync(self.wal_bytes, self.next_lsn)?;
             #[cfg(test)]
             crate::store::read_dependencies::source_sync_failpoint(
                 crate::store::read_dependencies::SourceSyncFailure::Wal,
@@ -1186,7 +1187,12 @@ impl DurableStore {
         Ok((Arc::new(WalAppendFile::new(file)), created))
     }
 
-    fn finish_wal_append(&mut self, file: &WalAppendFile, created: bool) -> Result<u64> {
+    fn finish_wal_append(
+        &mut self,
+        file: &WalAppendFile,
+        created: bool,
+        record_bytes: u64,
+    ) -> Result<u64> {
         #[cfg(any(test, feature = "test-support"))]
         if crate::store::WAL_APPEND_FAILURE.take() == Some(crate::store::WalAppendFailure::Sync) {
             return Err(std::io::Error::other("injected WAL sync failure").into());
@@ -1206,7 +1212,7 @@ impl DurableStore {
             let has_telemetry = self.telemetry.is_some();
             let mut sync_data_micros = 0u64;
             let mut namespace_sync_micros = 0u64;
-            let wal_bytes = self.wal_bytes;
+            let wal_bytes = self.wal_bytes.saturating_add(record_bytes);
             let sync_result: Result<()> = (|| {
                 // A relaxed interval publishes a fence; synchronous-only stores
                 // normally have none. Avoid an fstat per commit when there is no
@@ -1992,6 +1998,10 @@ mod tests {
             assert_eq!(syncs.len(), 1);
             assert_eq!(syncs[0].kind, WalSyncKind::Append);
             assert!(syncs[0].success);
+            assert_eq!(
+                syncs[0].wal_bytes,
+                store.durable.as_ref().unwrap().wal_bytes
+            );
             assert!(syncs[0].wal_bytes > 0);
             assert!(
                 syncs[0].total_micros
