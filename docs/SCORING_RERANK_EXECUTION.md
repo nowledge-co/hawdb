@@ -437,7 +437,7 @@ unchanged test budgets are:
 | Guard family | Existing Bazel owner | Existing lane / local boundary | Target timeout |
 | --- | --- | --- | --- |
 | Typed program shape, missing/finite policy and scalar parity | `//crates/core:hawdb_core_tests` | `ci/skein-bazel-test-crates` | default medium, 300 s |
-| Ranking, resident/spill, caps, cancellation and dispatch | `//crates/executor:hawdb_executor_tests` (unit member `hawdb_executor_unit_tests`) | `ci/skein-bazel-test-crates` | unit default medium, 300 s |
+| Ranking, resident/spill, caps, cancellation and dispatch | `//crates/executor:hawdb_executor_tests` (unit member `hawdb_executor_unit_tests`) | `ci/skein-bazel-test-crates` | unit long, 900 s (updated for #1466) |
 | Vector producer lineage, reserved-expression policy and scope admission | `//crates/plan-cypher:hawdb_plan_cypher_tests` | `ci/skein-bazel-test-crates` | default medium, 300 s |
 | Template and parameter binding | `//crates/plan-cache:hawdb_plan_cache_tests` | `ci/skein-bazel-test-crates` | default medium, 300 s |
 | Ordinary request, EXPLAIN, cache and default-capability behavior | `//:hawdb_unit_fast_tests` | `ci/skein-bazel-test-root` | existing large, eternal (3600 s), inherited from main |

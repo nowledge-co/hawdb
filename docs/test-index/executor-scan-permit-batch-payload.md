@@ -1,7 +1,7 @@
 # Streaming full-node scan permits share the scan's batch payload
 
 Owner: `batch::tests::scan_permits` (hawdb-executor)
-Lane: `//crates/executor:hawdb_executor_unit_tests` (existing executor unit lane)
+Lane: `//crates/executor:hawdb_executor_soak_cartesian_tests` (member of `//crates/executor:hawdb_executor_tests`, split from `hawdb_executor_unit_tests` for #1466)
 Replay: `cargo test --locked -p hawdb-executor --lib -- batch::tests::scan_permits`
 
 Runtime admission grants a query its planner estimate as the whole memory
