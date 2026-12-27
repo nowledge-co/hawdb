@@ -66,8 +66,10 @@ fn neo4j_admin_import_reopen_and_query_all_types() {
          p1,p2,KNOWS,2020,0.75\n",
     );
     let target = root.join("db");
-    let mut options = BulkImportOptions::default();
-    options.post_import_cypher = vec!["CREATE INDEX ON :Person(name)".to_string()];
+    let options = BulkImportOptions {
+        post_import_cypher: vec!["CREATE INDEX ON :Person(name)".to_string()],
+        ..BulkImportOptions::default()
+    };
 
     let report = bulk_import_neo4j_admin(
         &target,
@@ -162,8 +164,10 @@ fn ldbc_snb_interactive_v1_preset_with_shards_lists_and_type_inference() {
     );
 
     let target = root.join("db");
-    let mut options = BulkImportOptions::default();
-    options.batch_size = NonZeroUsize::new(1).unwrap();
+    let options = BulkImportOptions {
+        batch_size: NonZeroUsize::new(1).unwrap(),
+        ..BulkImportOptions::default()
+    };
     let report =
         bulk_import_ldbc_snb_interactive_v1(&data, &target, options).expect("ldbc snb v1 import");
     assert_eq!(report.nodes_imported, 4);
@@ -225,8 +229,10 @@ fn plain_foreign_key_expansion_into_empty_existing_directory() {
         drop_property: true,
     });
 
-    let mut options = BulkImportOptions::default();
-    options.delimiter = b'|';
+    let options = BulkImportOptions {
+        delimiter: b'|',
+        ..BulkImportOptions::default()
+    };
     let report = bulk_import(
         &target,
         &BulkImportPlan {
