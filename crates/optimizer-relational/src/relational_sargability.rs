@@ -267,16 +267,16 @@ fn match_row_keyset<'a>(
         .collect()
 }
 
-/// Appends column/value equalities reachable only through conjunctions.
+/// Visits column/value equalities reachable only through conjunctions.
 /// Preserves traversal order and duplicates for the caller's conflict checks.
-pub fn collect_conjunctive_equalities<'a>(
+pub fn visit_conjunctive_equalities<'a>(
     predicate: &'a SqlPredicate,
-    output: &mut Vec<(&'a SqlColumnRef, &'a SqlValue)>,
+    visit: &mut impl FnMut(&'a SqlColumnRef, &'a SqlValue),
 ) {
     match &predicate.kind {
         ExprKind::And(left, right) => {
-            collect_conjunctive_equalities(left, output);
-            collect_conjunctive_equalities(right, output);
+            visit_conjunctive_equalities(left, visit);
+            visit_conjunctive_equalities(right, visit);
         }
         ExprKind::Compare {
             left,
@@ -284,11 +284,20 @@ pub fn collect_conjunctive_equalities<'a>(
             right,
         } => {
             if let (Some(left), Some(right)) = (left.as_column(), right.as_value()) {
-                output.push((left, right));
+                visit(left, right);
             }
         }
         _ => {}
     }
+}
+
+/// Appends column/value equalities reachable only through conjunctions.
+/// Preserves traversal order and duplicates for the caller's conflict checks.
+pub fn collect_conjunctive_equalities<'a>(
+    predicate: &'a SqlPredicate,
+    output: &mut Vec<(&'a SqlColumnRef, &'a SqlValue)>,
+) {
+    visit_conjunctive_equalities(predicate, &mut |column, value| output.push((column, value)));
 }
 
 /// Appends positive column `IN (...)` value lists reachable only through conjunctions.

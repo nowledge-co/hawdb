@@ -74,6 +74,7 @@ pub(super) fn execute_select_timed<'state>(
             join_planning: Cow::Borrowed(&prepared.join_planning),
             execution: &prepared.execution,
             cached_field_plan: None,
+            cached_streaming_projection: None,
         },
         parameters,
         execution,
@@ -99,6 +100,7 @@ pub(super) fn execute_select_owned_timed<'state>(
         prepared.access_plan,
         prepared.join_planning,
         &prepared.execution,
+        None,
         None,
         parameters,
         execution,
@@ -131,6 +133,7 @@ pub(super) fn execute_borrowed_select_timed<'state>(
         prepared.join_planning,
         &prepared.execution,
         cached_field_plan,
+        prepared.bound.streaming_projection.as_ref(),
         parameters,
         execution,
         None,
@@ -148,6 +151,7 @@ fn execute_owned_select_parts<'state>(
     join_planning: hawdb_optimizer::RelationalJoinPlanningOutcome,
     exec_descriptor: &crate::physical_plan::PreparedRelationalExecutionDescriptor,
     cached_field_plan: Option<&crate::field_plan::RelationalFieldPlan>,
+    cached_streaming_projection: Option<&crate::streaming_projection::BoundStreamingProjection>,
     parameters: &[Value],
     execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
     subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
@@ -161,6 +165,7 @@ fn execute_owned_select_parts<'state>(
             join_planning: Cow::Owned(join_planning),
             execution: exec_descriptor,
             cached_field_plan,
+            cached_streaming_projection,
         },
         parameters,
         execution,
@@ -191,6 +196,7 @@ pub(super) fn execute_select<'state>(
             join_planning: Cow::Borrowed(&prepared.join_planning),
             execution: &prepared.execution,
             cached_field_plan: None,
+            cached_streaming_projection: None,
         },
         parameters,
         execution,
@@ -206,6 +212,8 @@ struct PreparedSelectParts<'state> {
     join_planning: Cow<'state, hawdb_optimizer::RelationalJoinPlanningOutcome>,
     execution: &'state crate::physical_plan::PreparedRelationalExecutionDescriptor,
     cached_field_plan: Option<&'state crate::field_plan::RelationalFieldPlan>,
+    cached_streaming_projection:
+        Option<&'state crate::streaming_projection::BoundStreamingProjection>,
 }
 
 fn execute_select_parts_with_filter<'state>(
@@ -372,7 +380,13 @@ fn execute_select_parts_with_filter<'state>(
         memory_ledger: &memory_ledger,
     };
     if prepared.execution.mode == PreparedRelationalExecutionMode::OrderedIndexProjection {
-        let output = execute_ordered_index_projection(output_schema, scan, &mut pipeline, env)?;
+        let output = execute_ordered_index_projection(
+            output_schema,
+            prepared.cached_streaming_projection,
+            scan,
+            &mut pipeline,
+            env,
+        )?;
         pipeline.finish()?;
         return Ok(RelationalQueryOutput {
             rows: output.rows,
@@ -392,6 +406,7 @@ fn execute_select_parts_with_filter<'state>(
     if prepared.execution.mode == PreparedRelationalExecutionMode::StreamingProjection {
         let mut output = execute_streaming_projection(
             output_schema,
+            prepared.cached_streaming_projection,
             scan,
             &mut pipeline,
             limits,

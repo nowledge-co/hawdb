@@ -17,10 +17,65 @@ mod range;
 pub(super) use crate::physical_plan::predicate_is_covered_by_access;
 pub(super) use hawdb_optimizer::relational_sargability::collect_conjunctive_join_equalities;
 use hawdb_optimizer::relational_sargability::{
-    canonical_keyset_values_with_range, collect_conjunctive_equalities,
-    collect_conjunctive_in_lists, predicate_is_covered_by_equalities,
-    predicate_is_covered_by_range,
+    canonical_keyset_values_with_range, collect_conjunctive_in_lists,
+    predicate_is_covered_by_equalities, predicate_is_covered_by_range,
+    visit_conjunctive_equalities,
 };
+
+const INLINE_EQUALITIES: usize = 4;
+
+enum InlineConjunctiveEqualities<'a> {
+    Empty,
+    Inline {
+        items: [(&'a SqlColumnRef, &'a hawdb_sql::SqlValue); INLINE_EQUALITIES],
+        len: usize,
+    },
+    Heap(Vec<(&'a SqlColumnRef, &'a hawdb_sql::SqlValue)>),
+}
+
+impl<'a> InlineConjunctiveEqualities<'a> {
+    const fn new() -> Self {
+        Self::Empty
+    }
+
+    fn push(&mut self, column: &'a SqlColumnRef, value: &'a hawdb_sql::SqlValue) {
+        match self {
+            Self::Empty => {
+                *self = Self::Inline {
+                    items: [(column, value); INLINE_EQUALITIES],
+                    len: 1,
+                };
+            }
+            Self::Inline { items, len } if *len < INLINE_EQUALITIES => {
+                items[*len] = (column, value);
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut heap = Vec::with_capacity(INLINE_EQUALITIES * 2);
+                heap.extend_from_slice(&items[..*len]);
+                heap.push((column, value));
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push((column, value)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline { len, .. } => *len,
+            Self::Heap(heap) => heap.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[(&'a SqlColumnRef, &'a hawdb_sql::SqlValue)] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(heap) => heap.as_slice(),
+        }
+    }
+}
 
 use super::{
     bind_sql_value, relational_unique_index_name, resolve_column,
@@ -104,10 +159,12 @@ pub(super) fn choose_base_access(
         projection,
         ..
     } = planning;
-    let mut equalities = Vec::new();
+    let mut equalities = InlineConjunctiveEqualities::new();
     let mut raw_in_lists = Vec::new();
     if let Some(predicate) = predicate {
-        collect_conjunctive_equalities(predicate, &mut equalities);
+        visit_conjunctive_equalities(predicate, &mut |column, value| {
+            equalities.push(column, value);
+        });
         collect_conjunctive_in_lists(predicate, &mut raw_in_lists);
     }
     if !projection.force_full_scan
@@ -119,15 +176,20 @@ pub(super) fn choose_base_access(
         && (!prefer_ordered_access || order_by.is_empty())
         && equalities.len() >= schema.primary_key.len()
         && schema.primary_key.len() <= 4
-        && let Some(key) =
-            try_bind_primary_key_equalities(&equalities, parameters, schema, table, qualifier)?
+        && let Some(key) = try_bind_primary_key_equalities(
+            equalities.as_slice(),
+            parameters,
+            schema,
+            table,
+            qualifier,
+        )?
     {
         let mut candidate = single_primary_key_candidate(schema, key);
         fields.apply_access_coverage(&mut candidate.descriptor, table, schema)?;
         return Ok(candidate);
     }
     let mut bound = BTreeMap::<&str, RelationalValue>::new();
-    for (column, value) in equalities {
+    for &(column, value) in equalities.as_slice() {
         if column
             .qualifier
             .as_deref()
@@ -1751,5 +1813,37 @@ mod partial_index_tests {
         assert_eq!(candidates[idx], owned);
         assert_eq!(idx, 2);
         assert_eq!(candidates[idx].range, range_desc.range);
+    }
+
+    #[test]
+    fn inline_conjunctive_equalities_preserves_order_and_promotes_past_four() {
+        let cols: Vec<SqlColumnRef> = (0..6)
+            .map(|i| SqlColumnRef {
+                qualifier: None,
+                name: format!("c{i}"),
+            })
+            .collect();
+        let vals: Vec<hawdb_sql::SqlValue> = (0..6).map(hawdb_sql::SqlValue::Parameter).collect();
+        let mut eqs = InlineConjunctiveEqualities::new();
+        assert_eq!(eqs.len(), 0);
+        assert!(eqs.as_slice().is_empty());
+        assert!(matches!(eqs, InlineConjunctiveEqualities::Empty));
+
+        for i in 0..INLINE_EQUALITIES {
+            eqs.push(&cols[i], &vals[i]);
+            assert_eq!(eqs.len(), i + 1);
+            assert!(matches!(eqs, InlineConjunctiveEqualities::Inline { .. }));
+        }
+        eqs.push(&cols[4], &vals[4]);
+        assert_eq!(eqs.len(), 5);
+        assert!(matches!(eqs, InlineConjunctiveEqualities::Heap(_)));
+        eqs.push(&cols[5], &vals[5]);
+        assert_eq!(eqs.len(), 6);
+        let names: Vec<&str> = eqs
+            .as_slice()
+            .iter()
+            .map(|(c, _)| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["c0", "c1", "c2", "c3", "c4", "c5"]);
     }
 }

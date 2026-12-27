@@ -24,8 +24,11 @@ use super::{
     Value, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
+use std::borrow::Cow;
+
 pub(super) fn execute_ordered_index_projection<'a>(
     output_schema: &QuerySchema,
+    cached_streaming_projection: Option<&BoundStreamingProjection>,
     scan: super::RelationalQueryScanContext<
         'a,
         '_,
@@ -74,17 +77,22 @@ pub(super) fn execute_ordered_index_projection<'a>(
     // Pre-bind single-table streaming projection once so ordered index scans
     // write directly into QueryRowsBuilder without per-row BoundRow/BTreeMap
     // allocations (#2207).
-    let bound_projection = (!projection_uses_non_aggregate_scalar_function(&select.projection))
-        .then(|| {
-            BoundStreamingProjection::bind(
-                &select.projection,
-                base_schema,
-                &select.from_table().name,
-                base_qualifier,
-            )
-            .ok()
-        })
-        .flatten();
+    let bound_projection = if let Some(cached) = cached_streaming_projection {
+        Some(Cow::Borrowed(cached))
+    } else {
+        (!projection_uses_non_aggregate_scalar_function(&select.projection))
+            .then(|| {
+                BoundStreamingProjection::bind(
+                    &select.projection,
+                    base_schema,
+                    &select.from_table().name,
+                    base_qualifier,
+                )
+                .ok()
+                .map(Cow::Owned)
+            })
+            .flatten()
+    };
     let initial_capacity = requested
         .min(limits.max_output_rows)
         .min(pipeline.batch_rows);
@@ -243,6 +251,7 @@ pub(super) fn execute_ordered_index_projection<'a>(
 
 pub(super) fn execute_streaming_projection<'a>(
     output_schema: &QuerySchema,
+    cached_streaming_projection: Option<&BoundStreamingProjection>,
     scan: super::RelationalQueryScanContext<
         'a,
         '_,
@@ -276,6 +285,7 @@ pub(super) fn execute_streaming_projection<'a>(
             select,
             parameters,
             base_schema,
+            cached_streaming_projection,
             pipeline,
             row_runtime,
             limits,
@@ -320,6 +330,7 @@ pub(super) fn execute_streaming_projection<'a>(
                 base_qualifier,
                 joins,
                 tree_execution,
+                cached_streaming_projection,
             )
         })
         .flatten();
@@ -410,10 +421,12 @@ pub(super) fn execute_streaming_projection<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_borrowed_streaming_full_scan(
     select: &SelectStatement,
     parameters: &[Value],
     schema: &RelationalTableSchema,
+    cached_streaming_projection: Option<&BoundStreamingProjection>,
     pipeline: &mut RelationalPipelineState<'_>,
     row_runtime: &RelationalRowRuntime<'_>,
     limits: RelationalQueryLimits,
@@ -442,12 +455,15 @@ pub(super) fn execute_borrowed_streaming_full_scan(
             )
         })
         .transpose()?;
-    let projection = BoundStreamingProjection::bind(
-        &select.projection,
-        schema,
-        &select.from_table().name,
-        qualifier,
-    )?;
+    let projection = match cached_streaming_projection {
+        Some(cached) => Cow::Borrowed(cached),
+        None => Cow::Owned(BoundStreamingProjection::bind(
+            &select.projection,
+            schema,
+            &select.from_table().name,
+            qualifier,
+        )?),
+    };
     let mut offset = usize::try_from(bind_bound(select.offset, parameters, "OFFSET")?.unwrap_or(0))
         .map_err(|_| HawDBError::Semantic("SQL OFFSET is too large".to_string()))?;
     let requested = bind_bound(select.limit, parameters, "LIMIT")?
@@ -520,18 +536,23 @@ fn bind_streaming_projection_for_select<'a>(
     base_qualifier: &'a str,
     joins: &'a [PlannedJoin<'a>],
     tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
-) -> Option<BoundStreamingProjection> {
+    cached_streaming_projection: Option<&'a BoundStreamingProjection>,
+) -> Option<Cow<'a, BoundStreamingProjection>> {
     if joins.is_empty()
         && select.joins.is_empty()
         && tree_execution.is_none_or(|execution| execution.tree.root.relation_count() == 1)
     {
+        if let Some(cached) = cached_streaming_projection {
+            return Some(Cow::Borrowed(cached));
+        }
         return BoundStreamingProjection::bind(
             &select.projection,
             base_schema,
             &select.from_table().name,
             base_qualifier,
         )
-        .ok();
+        .ok()
+        .map(Cow::Owned);
     }
     if let Some(execution) = tree_execution {
         let bindings = &execution.tree.root.output_schema().bindings;
@@ -569,7 +590,8 @@ fn bind_streaming_projection_for_select<'a>(
             &relations,
             &wildcard_order,
         )
-        .ok();
+        .ok()
+        .map(Cow::Owned);
     }
     let mut relations = Vec::with_capacity(1 + joins.len());
     relations.push((
@@ -585,5 +607,7 @@ fn bind_streaming_projection_for_select<'a>(
         ));
     }
     let wildcard_order: Vec<usize> = (0..relations.len()).collect();
-    BoundStreamingProjection::bind_multi(&select.projection, &relations, &wildcard_order).ok()
+    BoundStreamingProjection::bind_multi(&select.projection, &relations, &wildcard_order)
+        .ok()
+        .map(Cow::Owned)
 }

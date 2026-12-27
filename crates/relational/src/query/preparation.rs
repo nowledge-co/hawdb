@@ -271,6 +271,7 @@ pub(super) struct CachedBoundSelect {
     pub(super) output_schema: QuerySchema,
     pub(super) field_plan: crate::field_plan::RelationalFieldPlan,
     pub(super) ordered_field_plan: Option<crate::field_plan::RelationalFieldPlan>,
+    pub(super) streaming_projection: Option<crate::streaming_projection::BoundStreamingProjection>,
 }
 
 pub(super) struct BorrowedPreparedSelect {
@@ -342,11 +343,28 @@ pub(super) fn prepare_cached_bound_select_with_snapshot(
         let ordered_field_plan = (!select.order_by.is_empty())
             .then(|| plan_relational_execution_field_plan(&select, state, true))
             .transpose()?;
+        let streaming_projection =
+            state
+                .table_schema(&select.from_table().name)
+                .and_then(|base_schema| {
+                    let base_qualifier = select
+                        .from_alias
+                        .as_deref()
+                        .unwrap_or(select.from_table().name.as_str());
+                    crate::streaming_projection::BoundStreamingProjection::bind(
+                        &select.projection,
+                        base_schema,
+                        &select.from_table().name,
+                        base_qualifier,
+                    )
+                    .ok()
+                });
         let cached = std::sync::Arc::new(CachedBoundSelect {
             statement: select,
             output_schema,
             field_plan,
             ordered_field_plan,
+            streaming_projection,
         });
         if let Some(shape) = param_shape {
             slot.set(
@@ -358,7 +376,8 @@ pub(super) fn prepare_cached_bound_select_with_snapshot(
         cached
     };
     let select = &bound.statement;
-    let default_task = RuntimeTaskContext::default();
+    let default_task =
+        RuntimeTaskContext::without_deadline(hawdb_core::RuntimeCancellationToken::uncancelled());
     let snapshot = RelationalQueryRowPlanningSnapshot::open(
         select,
         state,
