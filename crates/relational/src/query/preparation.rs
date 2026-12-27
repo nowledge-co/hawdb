@@ -376,8 +376,14 @@ pub(super) fn prepare_cached_bound_select_with_snapshot(
     let read_modes = read_modes
         .with_cost_contexts(&snapshot.cost_contexts)
         .with_index_runtime(&index_runtime);
-    let mut access_plan =
-        prepare_syntax_access_plan(select, parameters, state, read_modes, limits)?;
+    let mut access_plan = prepare_syntax_access_plan_with_field_plan(
+        select,
+        parameters,
+        state,
+        read_modes,
+        limits,
+        Some(&bound.field_plan),
+    )?;
     access_plan.finalize_physical_join_plan_with_cost_contexts(
         select,
         state,
@@ -457,6 +463,17 @@ pub(super) fn prepare_syntax_access_plan(
     read_modes: RelationalQueryReadModes<'_, impl RelationalQueryStoreReader>,
     limits: RelationalQueryLimits,
 ) -> Result<PreparedRelationalAccessPlan> {
+    prepare_syntax_access_plan_with_field_plan(select, parameters, state, read_modes, limits, None)
+}
+
+pub(super) fn prepare_syntax_access_plan_with_field_plan(
+    select: &SelectStatement,
+    parameters: &[Value],
+    state: &RelationalState,
+    read_modes: RelationalQueryReadModes<'_, impl RelationalQueryStoreReader>,
+    limits: RelationalQueryLimits,
+    cached_field_plan: Option<&crate::field_plan::RelationalFieldPlan>,
+) -> Result<PreparedRelationalAccessPlan> {
     let base_schema = state
         .table_schema(&select.from_table().name)
         .ok_or_else(|| {
@@ -467,19 +484,26 @@ pub(super) fn prepare_syntax_access_plan(
         })?;
     let base_qualifier = select
         .from_alias
-        .clone()
-        .unwrap_or_else(|| select.from_table().name.clone());
+        .as_deref()
+        .unwrap_or(select.from_table().name.as_str());
     let has_aggregate =
         select.having.is_some() || select.projection.iter().any(projection_contains_aggregate);
     let prefer_ordered_access =
         select.joins.is_empty() && !select.distinct && !has_aggregate && select.group_by.is_empty();
     let access_order_by = resolved_access_order_by(select)?;
-    let fields = plan_relational_field_plan(select, state)?;
+    let owned_fields;
+    let fields = match cached_field_plan {
+        Some(cached) => cached,
+        None => {
+            owned_fields = plan_relational_field_plan(select, state)?;
+            &owned_fields
+        }
+    };
     let base_access = choose_base_access(RelationalBaseAccessPlanning {
         cost_context: read_modes.cost_context(BindingId::new(0)),
         index_read_mode: read_modes.index,
         index_runtime: read_modes.index_runtime,
-        fields: &fields,
+        fields,
         predicate: select.selection.as_ref(),
         order_by: &access_order_by,
         prefer_ordered_access,
@@ -487,7 +511,7 @@ pub(super) fn prepare_syntax_access_plan(
         state,
         schema: base_schema,
         table: &select.from_table().name,
-        qualifier: &base_qualifier,
+        qualifier: base_qualifier,
         cardinality_limit: limits.max_intermediate_rows.saturating_add(1),
         projection: projection_access_planning(read_modes.row, &select.from_table().name),
     })?;
@@ -511,7 +535,7 @@ pub(super) fn prepare_syntax_access_plan(
                 qualifier: &qualifier,
                 index_read_mode: read_modes.index,
                 projection: projection_access_planning(read_modes.row, &join.table.name),
-                fields: &fields,
+                fields,
                 cost_context: read_modes.cost_context(BindingId::new(
                     u32::try_from(index.saturating_add(1)).map_err(|_| {
                         HawDBError::Execution(

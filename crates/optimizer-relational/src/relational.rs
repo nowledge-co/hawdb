@@ -102,11 +102,17 @@ impl RelationalAccessPathDescriptor {
         {
             return Err("relational range must constrain the next index column");
         }
-        let expected_access_columns = self.index_columns[..self.equality_prefix_len]
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if self.access_columns != expected_access_columns {
+        let expected_prefix = &self.index_columns[..self.equality_prefix_len];
+        let mut expected_unique = 0usize;
+        for (index, column) in expected_prefix.iter().enumerate() {
+            if !self.access_columns.contains(column) {
+                return Err("relational access columns must equal the constrained leading prefix");
+            }
+            if !expected_prefix[..index].contains(column) {
+                expected_unique += 1;
+            }
+        }
+        if self.access_columns.len() != expected_unique {
             return Err("relational access columns must equal the constrained leading prefix");
         }
         if self.unique_point
