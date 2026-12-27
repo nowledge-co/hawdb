@@ -1200,10 +1200,14 @@ impl PersistentPropertyProjectionWriter {
                     upper_prop.push('\0');
                     let first = (
                         definition.label_id,
-                        definition.property.clone(),
+                        Arc::<str>::from(definition.property.as_str()),
                         Value::Null,
                     );
-                    let last = (definition.label_id, upper_prop, Value::Null);
+                    let last = (
+                        definition.label_id,
+                        Arc::<str>::from(upper_prop),
+                        Value::Null,
+                    );
                     for ((_, _, value), posting) in indexes
                         .property_index
                         .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
@@ -1235,10 +1239,14 @@ impl PersistentPropertyProjectionWriter {
                     upper_prop.push('\0');
                     let first = (
                         definition.label_id,
-                        definition.property.clone(),
+                        Arc::<str>::from(definition.property.as_str()),
                         String::new(),
                     );
-                    let last = (definition.label_id, upper_prop, String::new());
+                    let last = (
+                        definition.label_id,
+                        Arc::<str>::from(upper_prop),
+                        String::new(),
+                    );
                     for ((_, _, token), posting) in indexes
                         .full_text_property_index
                         .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
@@ -1298,8 +1306,12 @@ impl PersistentPropertyProjectionWriter {
                     let mut upper_prop = String::with_capacity(definition.property.len() + 1);
                     upper_prop.push_str(&definition.property);
                     upper_prop.push('\0');
-                    let first = (rel_type, definition.property.clone(), Value::Null);
-                    let last = (rel_type, upper_prop, Value::Null);
+                    let first = (
+                        rel_type,
+                        Arc::<str>::from(definition.property.as_str()),
+                        Value::Null,
+                    );
+                    let last = (rel_type, Arc::<str>::from(upper_prop), Value::Null);
                     for ((_, _, value), posting) in indexes
                         .relationship_property_index
                         .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
@@ -6864,16 +6876,16 @@ mod tests {
             property_index
                 .entry_or_default((
                     LabelId(1),
-                    "space".to_string(),
+                    Arc::<str>::from("space"),
                     Value::String(space.to_string()),
                 ))
                 .insert(node_id);
             property_index
-                .entry_or_default((LabelId(1), "rank".to_string(), rank.clone()))
+                .entry_or_default((LabelId(1), Arc::<str>::from("rank"), rank.clone()))
                 .insert(node_id);
             for token in crate::statistics::full_text_index_tokens(&body) {
                 full_text_property_index
-                    .entry_or_default((LabelId(1), "body".to_string(), token))
+                    .entry_or_default((LabelId(1), Arc::<str>::from("body"), token))
                     .insert(node_id);
             }
             composite_property_index
@@ -6894,7 +6906,7 @@ mod tests {
             let rel_id = RelId(idx);
             let weight = Value::Int((idx % 5) as i64);
             relationship_property_index
-                .entry_or_default((RelTypeId(2), "weight".to_string(), weight.clone()))
+                .entry_or_default((RelTypeId(2), Arc::<str>::from("weight"), weight.clone()))
                 .insert(rel_id);
             records.push(PersistentPropertyProjectionRecord::Relationship(
                 RelRecord {

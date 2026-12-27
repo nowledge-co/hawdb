@@ -1248,7 +1248,7 @@ impl GraphStore {
             let mut relationship_definition_memory =
                 crate::projection::predicate_checkpoint::decode::MapMemory::<RelTypeId>::default();
             for (rel_type, property, _) in self.relationship_property_index.keys() {
-                let key = (*rel_type, property.as_str());
+                let key = (*rel_type, property.as_ref());
                 let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
                 let new = !relationship_property_definitions.contains(&key);
                 if new {

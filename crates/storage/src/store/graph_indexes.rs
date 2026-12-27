@@ -38,6 +38,7 @@ impl GraphStore {
         );
         remove_node_text_entries(
             &mut self.full_text_property_index,
+            &self.property_name_interner,
             catalog,
             node,
             Some(property),
@@ -61,6 +62,7 @@ impl GraphStore {
         );
         add_node_text_entries(
             &mut self.full_text_property_index,
+            &self.property_name_interner,
             catalog,
             node,
             Some(property),
@@ -1139,7 +1141,11 @@ impl GraphStore {
                 statistics_eligible = false;
             }
             self.property_index
-                .entry_or_default((label_id, property.to_string(), value.clone()))
+                .entry_or_default((
+                    label_id,
+                    self.property_name_interner.intern(property),
+                    value.clone(),
+                ))
                 .insert(node.id);
         }
         if self.canonical_base_out_of_core {
@@ -1240,7 +1246,13 @@ impl GraphStore {
         catalog: &Catalog,
         node: &NodeRecord,
     ) {
-        add_node_text_entries(&mut self.full_text_property_index, catalog, node, None);
+        add_node_text_entries(
+            &mut self.full_text_property_index,
+            &self.property_name_interner,
+            catalog,
+            node,
+            None,
+        );
     }
 
     pub(super) fn remove_node_from_full_text_property_indexes(
@@ -1248,7 +1260,13 @@ impl GraphStore {
         catalog: &Catalog,
         node: &NodeRecord,
     ) {
-        remove_node_text_entries(&mut self.full_text_property_index, catalog, node, None);
+        remove_node_text_entries(
+            &mut self.full_text_property_index,
+            &self.property_name_interner,
+            catalog,
+            node,
+            None,
+        );
     }
 
     pub(super) fn rebuild_full_text_property_index_for_descriptor(
@@ -1266,8 +1284,9 @@ impl GraphStore {
     ) -> usize {
         self.full_text_property_index
             .retain(|(candidate_label_id, candidate_property, _), _| {
-                *candidate_label_id != label_id || candidate_property != property
+                *candidate_label_id != label_id || candidate_property.as_ref() != property
             });
+        let property_key = self.property_name_interner.intern(property);
         let mut indexed_entries = 0usize;
         let nodes = self.nodes.values().cloned().collect::<Vec<_>>();
         for node in nodes {
@@ -1279,7 +1298,7 @@ impl GraphStore {
             };
             for token in full_text_index_tokens(value) {
                 self.full_text_property_index
-                    .entry_or_default((label_id, property.to_string(), token))
+                    .entry_or_default((label_id, Arc::clone(&property_key), token))
                     .insert(node.id);
                 indexed_entries = indexed_entries.saturating_add(1);
             }
@@ -1421,22 +1440,25 @@ impl GraphStore {
             // Probing the index turns per-statement validation from O(N log K) into
             // O(K log N).
             if catalog.has_scalar_property_index(label_id, &constraint.property) {
+                let property_key = self.property_name_interner.get(&constraint.property);
                 let mut first_violation: Option<(NodeId, NodeId)> = None;
-                for (value, touched_id) in touched_values {
-                    #[cfg(test)]
-                    record_unique_index_probe();
-                    let key = (label_id, constraint.property.clone(), value.clone());
-                    let Some(posting) = self.property_index.get(&key) else {
-                        continue;
-                    };
-                    for existing_id in posting.iter() {
-                        if touched.nodes.contains(existing_id) {
+                if let Some(property_key) = property_key {
+                    for (value, touched_id) in touched_values {
+                        #[cfg(test)]
+                        record_unique_index_probe();
+                        let key = (label_id, Arc::clone(&property_key), value.clone());
+                        let Some(posting) = self.property_index.get(&key) else {
                             continue;
+                        };
+                        for existing_id in posting.iter() {
+                            if touched.nodes.contains(existing_id) {
+                                continue;
+                            }
+                            if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                                first_violation = Some((*existing_id, touched_id));
+                            }
+                            break;
                         }
-                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
-                            first_violation = Some((*existing_id, touched_id));
-                        }
-                        break;
                     }
                 }
                 if let Some((existing_id, touched_id)) = first_violation {
@@ -1518,22 +1540,25 @@ impl GraphStore {
             }
             // In materialized mode, `relationship_property_index` always indexes
             // every property of every resident relationship.
+            let property_key = self.property_name_interner.get(&constraint.property);
             let mut first_violation: Option<(RelId, RelId)> = None;
-            for (value, touched_id) in touched_values {
-                #[cfg(test)]
-                record_unique_index_probe();
-                let key = (rel_type_id, constraint.property.clone(), value.clone());
-                let Some(posting) = self.relationship_property_index.get(&key) else {
-                    continue;
-                };
-                for existing_id in posting.iter() {
-                    if touched.relationships.contains(existing_id) {
+            if let Some(property_key) = property_key {
+                for (value, touched_id) in touched_values {
+                    #[cfg(test)]
+                    record_unique_index_probe();
+                    let key = (rel_type_id, Arc::clone(&property_key), value.clone());
+                    let Some(posting) = self.relationship_property_index.get(&key) else {
                         continue;
+                    };
+                    for existing_id in posting.iter() {
+                        if touched.relationships.contains(existing_id) {
+                            continue;
+                        }
+                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                            first_violation = Some((*existing_id, touched_id));
+                        }
+                        break;
                     }
-                    if first_violation.is_none_or(|(best, _)| *existing_id < best) {
-                        first_violation = Some((*existing_id, touched_id));
-                    }
-                    break;
                 }
             }
             if let Some((existing_id, touched_id)) = first_violation {
@@ -1689,14 +1714,21 @@ impl GraphStore {
     pub(super) fn add_relationship_to_property_index(&mut self, relationship: &RelRecord) {
         for (property, value) in &relationship.properties {
             self.relationship_property_index
-                .entry_or_default((relationship.rel_type, property.clone(), value.clone()))
+                .entry_or_default((
+                    relationship.rel_type,
+                    self.property_name_interner.intern(property),
+                    value.clone(),
+                ))
                 .insert(relationship.id);
         }
     }
 
     pub(super) fn remove_relationship_from_property_index(&mut self, relationship: &RelRecord) {
         for (property, value) in &relationship.properties {
-            let key = (relationship.rel_type, property.clone(), value.clone());
+            let Some(property_key) = self.property_name_interner.get(property) else {
+                continue;
+            };
+            let key = (relationship.rel_type, property_key, value.clone());
             let empty = self
                 .relationship_property_index
                 .get_mut(&key)
@@ -1774,6 +1806,7 @@ fn remove_node_composite_entries(
 
 fn add_node_text_entries(
     index: &mut FullTextPropertyIndex,
+    interner: &PropertyNameInterner,
     catalog: &Catalog,
     node: &NodeRecord,
     changed_property: Option<&str>,
@@ -1788,9 +1821,10 @@ fn add_node_text_entries(
         let Some(Value::String(value)) = node.properties.get(&descriptor.property) else {
             continue;
         };
+        let property_key = interner.intern(&descriptor.property);
         for token in full_text_index_tokens(value) {
             index
-                .entry_or_default((descriptor.label_id, descriptor.property.clone(), token))
+                .entry_or_default((descriptor.label_id, Arc::clone(&property_key), token))
                 .insert(node.id);
         }
     }
@@ -1798,6 +1832,7 @@ fn add_node_text_entries(
 
 fn remove_node_text_entries(
     index: &mut FullTextPropertyIndex,
+    interner: &PropertyNameInterner,
     catalog: &Catalog,
     node: &NodeRecord,
     changed_property: Option<&str>,
@@ -1812,8 +1847,11 @@ fn remove_node_text_entries(
         let Some(Value::String(value)) = node.properties.get(&descriptor.property) else {
             continue;
         };
+        let Some(property_key) = interner.get(&descriptor.property) else {
+            continue;
+        };
         for token in full_text_index_tokens(value) {
-            let map_key = (descriptor.label_id, descriptor.property.clone(), token);
+            let map_key = (descriptor.label_id, Arc::clone(&property_key), token);
             let empty = index.get_mut(&map_key).is_some_and(|mut ids| {
                 ids.remove(&node.id);
                 ids.is_empty()

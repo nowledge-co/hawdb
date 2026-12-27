@@ -247,7 +247,7 @@ fn property_index_mismatch_summary(
         if maintained.get(&key) != recomputed.get(&key)
             && mismatched_keys.len() < MAX_ADJACENCY_CONSISTENCY_SAMPLES
         {
-            mismatched_keys.push(key);
+            mismatched_keys.push((key.0, key.1.to_string(), key.2));
         }
     }
     (
@@ -282,7 +282,7 @@ fn relationship_property_index_mismatch_summary(
         if maintained.get(&key) != recomputed.get(&key)
             && mismatched_keys.len() < MAX_ADJACENCY_CONSISTENCY_SAMPLES
         {
-            mismatched_keys.push(key);
+            mismatched_keys.push((key.0, key.1.to_string(), key.2));
         }
     }
     (

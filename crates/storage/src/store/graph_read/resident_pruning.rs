@@ -166,9 +166,12 @@ impl GraphStore {
                         return Ok(None);
                     };
                     record_index_entry_visit();
+                    let Some(property_key) = self.property_name_interner.get(property) else {
+                        continue;
+                    };
                     let Some(posting) = self.relationship_property_index.get(&(
                         rel_type,
-                        property.clone(),
+                        property_key,
                         value.clone(),
                     )) else {
                         continue;
@@ -191,14 +194,20 @@ impl GraphStore {
                 // `property` followed by NUL is the least greater string, so the
                 // interval covers exactly this property's keys (and possibly a
                 // NULL key of that successor, which the property check skips).
-                let first = (rel_type, property.clone(), Value::Null);
-                let last = (rel_type, format!("{property}\u{0}"), Value::Null);
+                let first = (rel_type, Arc::<str>::from(property.as_str()), Value::Null);
+                let last = (
+                    rel_type,
+                    Arc::<str>::from(format!("{property}\u{0}")),
+                    Value::Null,
+                );
                 for ((candidate_type, candidate_property, value), posting) in
                     self.relationship_property_index.range(&first, &last)
                 {
                     descriptor.grow(0)?;
                     record_index_entry_visit();
-                    if *candidate_type != rel_type || candidate_property != property {
+                    if *candidate_type != rel_type
+                        || candidate_property.as_ref() != property.as_str()
+                    {
                         continue;
                     }
                     let matches = match filter {
@@ -370,11 +379,13 @@ impl GraphStore {
                     return Ok(None);
                 };
                 record_index_entry_visit();
-                if let Some(posting) = self.relationship_property_index.get(&(
-                    rel_type,
-                    property.to_string(),
-                    value.clone(),
-                )) {
+                if let Some(property_key) = self.property_name_interner.get(property)
+                    && let Some(posting) = self.relationship_property_index.get(&(
+                        rel_type,
+                        property_key,
+                        value.clone(),
+                    ))
+                {
                     len = len.saturating_add(posting.len());
                     postings.push(posting);
                 }
@@ -473,9 +484,10 @@ impl GraphStore {
             let delta = values
                 .iter()
                 .filter_map(|value| {
+                    let property_key = self.property_name_interner.get(property)?;
                     self.relationship_property_index.get(&(
                         rel_type,
-                        property.to_string(),
+                        property_key,
                         (*value).clone(),
                     ))
                 })

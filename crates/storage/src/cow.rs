@@ -361,6 +361,12 @@ impl CowPageWeight for String {
     }
 }
 
+impl CowPageWeight for Arc<str> {
+    fn cow_page_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.len())
+    }
+}
+
 impl CowPageWeight for Value {
     fn cow_page_bytes(&self) -> usize {
         usize::try_from(estimated_value_bytes(self)).unwrap_or(usize::MAX)

@@ -2083,12 +2083,12 @@ fn active_snapshot_detaches_only_the_mutated_property_posting_list() {
     let label_id = catalog.label_id("Memory").unwrap();
     let storage_key = (
         label_id,
-        "topic".to_string(),
+        std::sync::Arc::<str>::from("topic"),
         Value::String("storage".to_string()),
     );
     let retrieval_key = (
         label_id,
-        "topic".to_string(),
+        std::sync::Arc::<str>::from("topic"),
         Value::String("retrieval".to_string()),
     );
     let snapshot = store.snapshot();
@@ -2371,7 +2371,7 @@ fn high_cardinality_shared_property_bucket_uses_mini_delta_instead_of_cloning_pi
     }
     let key = (
         label_id,
-        "space_id".to_string(),
+        std::sync::Arc::<str>::from("space_id"),
         Value::String("default".to_string()),
     );
     let snapshot = store.snapshot();
