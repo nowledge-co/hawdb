@@ -565,17 +565,18 @@ fn shortest_path_binding(
                 required_prop.insert(property.clone());
                 for node_id in path {
                     runtime_checkpoint(task_context)?;
-                    let mut admit =
-                        |bytes| crate::store::admit_graph_read(account, task_context, bytes);
-                    match projected_node_with_allocation(
+                    match projected_node_scoped(
                         store,
                         *node_id,
                         None,
                         &required_prop,
-                        &mut admit,
+                        &mut |bytes| {
+                            crate::store::admit_graph_read_lease(account, task_context, bytes)
+                                .map(Some)
+                        },
                         task_context,
                     )? {
-                        Some((node, _allocation)) => {
+                        Some(node) => {
                             let value = node.properties.get(property).unwrap_or(&Value::Null);
                             tracker.try_charge(
                                 value_memory_bytes(value)
@@ -754,6 +755,44 @@ pub(crate) fn projected_node_with_allocation(
         ));
     };
     Ok(Some((node, allocation)))
+}
+
+/// Like [`projected_node_with_allocation`], holding any query-ledger lease on
+/// the stack for the duration of the read so callers that do not retain the
+/// allocation avoid boxing `QueryGraphReadAllocation` and cloning `RuntimeTaskContext`.
+pub(crate) fn projected_node_scoped(
+    store: &dyn GraphExecutionRead,
+    id: NodeId,
+    label_ids: Option<&[LabelId]>,
+    properties: &BTreeSet<String>,
+    admit: &mut dyn FnMut(usize) -> Result<Option<crate::QueryMemoryLease>>,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<Option<NodeRecord>> {
+    if let Some(task) = task_context {
+        task.charge_work(1)?;
+    }
+    let mut admitted = false;
+    let mut lease = None;
+    let Some(node) =
+        store.projected_node_owned_admitted(id, label_ids, properties, &mut |bytes| {
+            lease = admit(bytes)?;
+            admitted = true;
+            Ok(())
+        })?
+    else {
+        return Ok(None);
+    };
+    if !admitted {
+        return Err(HawDBError::Execution(
+            "projected node read returned a record without admission".into(),
+        ));
+    }
+    drop(lease);
+    Ok(Some(NodeRecord {
+        id: node.id,
+        labels: node.labels,
+        properties: node.properties,
+    }))
 }
 
 fn visit_one_hop_relationships_selected(
@@ -1358,13 +1397,17 @@ fn visit_bounded_expand_inner(
                     }
                 };
                 if let Some(properties) = self.spec.target_properties {
-                    if let Some((node, _allocation)) = projected_node_with_allocation(
+                    if let Some(node) = projected_node_scoped(
                         self.store,
                         current,
                         self.spec.target_label_ids,
                         properties,
                         &mut |bytes| {
-                            memory.admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                            memory.admit_node_lease(
+                                bytes,
+                                std::mem::size_of::<usize>(),
+                                task_context,
+                            )
                         },
                         task_context,
                     )? && emit(&mut self.output, node, depth, &self.relationships)?
@@ -1692,13 +1735,17 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                     let memory = self.memory;
                     let task_context = self.task_context;
                     if let Some(properties) = self.options.target_properties {
-                        if let Some((node, _allocation)) = projected_node_with_allocation(
+                        if let Some(node) = projected_node_scoped(
                             self.store,
                             current,
                             self.spec.target_label_ids,
                             properties,
                             &mut |bytes| {
-                                memory.admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                                memory.admit_node_lease(
+                                    bytes,
+                                    std::mem::size_of::<usize>(),
+                                    task_context,
+                                )
                             },
                             task_context,
                         )? && self.hooks.on_match(

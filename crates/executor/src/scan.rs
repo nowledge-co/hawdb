@@ -39,8 +39,7 @@ use crate::predicate::{
 };
 use crate::store::{AdjacencyReadMemory, GraphExecutionRead, ScanControl};
 use crate::traversal::{
-    projected_node_with_allocation, visit_zero_hop_expand_target, BoundedExpandSpec,
-    OneHopRelationshipSpec,
+    projected_node_scoped, visit_zero_hop_expand_target, BoundedExpandSpec, OneHopRelationshipSpec,
 };
 use crate::{ExecutionLimit, QueryMemoryAccount};
 use hawdb_core::{
@@ -1116,12 +1115,28 @@ pub fn stream_node_projection_scan_batches_filtered(
                     HawDBError::Execution("missing identity equality for node seek".into())
                 })?;
             if let Value::Int(id) = value
-                && let Some((node, _allocation)) = projected_node_with_allocation(
+                && let Some(node) = projected_node_scoped(
                     context.store,
                     NodeId(*id as u64),
                     label_ids.as_deref(),
                     &required_properties,
-                    &mut admit,
+                    &mut |bytes| {
+                        runtime_checkpoint(context.task_context)?;
+                        let owned_bytes = if bytes == 0 {
+                            0
+                        } else {
+                            bytes
+                                .saturating_add(std::mem::size_of::<crate::binding::Binding>())
+                                .saturating_add(spec.variable.len())
+                                .saturating_add(crate::binding::graph_slot_memory_bytes(1))
+                        };
+                        crate::store::admit_graph_read_lease(
+                            context.memory_account,
+                            context.task_context,
+                            owned_bytes,
+                        )
+                        .map(Some)
+                    },
                     context.task_context,
                 )?
             {
