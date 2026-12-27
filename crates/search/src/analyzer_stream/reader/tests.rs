@@ -619,7 +619,7 @@ fn reader_compound_splitting_matches_slice_across_chunk_boundaries() {
         (
             crate::SearchLanguage::Swedish,
             "arbetsplats sommartid",
-            vec!["arb", "plat", "somm", "tid"],
+            vec!["arbet", "plat", "somm", "tid"],
         ),
     ] {
         let analyzer = SearchAnalyzerLexicon::empty()

@@ -1648,11 +1648,13 @@ impl SearchAnalyzerLexicon {
     }
 
     /// Selects the lexical analyzer mode (`Legacy` v3 by default, or opt-in
-    /// `UnicodeFold` v4). Selecting `Legacy` clears any language stemmer.
+    /// `UnicodeFold` v4). Selecting `Legacy` clears any language stemmer and
+    /// compound splitting.
     pub fn with_lexical_analyzer_mode(mut self, mode: SearchLexicalAnalyzerMode) -> Self {
         self.lexical_analyzer_mode = mode;
         if mode == SearchLexicalAnalyzerMode::Legacy {
             self.analyzer_language = None;
+            self.compound_splitting = false;
         }
         self
     }
@@ -1678,9 +1680,10 @@ impl SearchAnalyzerLexicon {
         }
     }
 
-    /// Clears any configured Snowball language analyzer.
+    /// Clears any configured Snowball language analyzer and compound splitting.
     pub fn without_analyzer_language(mut self) -> Self {
         self.analyzer_language = None;
+        self.compound_splitting = false;
         self
     }
 

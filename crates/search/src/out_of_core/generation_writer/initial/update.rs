@@ -86,13 +86,16 @@ pub(super) fn prepare(
     }
     if active.lexical_analyzer_mode != prepared.manifest.lexical_analyzer_mode
         || active.analyzer_language != prepared.manifest.analyzer_language
+        || active.compound_splitting != prepared.manifest.compound_splitting
     {
         return Err(HawDBError::Semantic(format!(
-            "search generation update lexical analyzer ({:?}, {:?}) disagrees with active generation ({:?}, {:?})",
+            "search generation update lexical analyzer ({:?}, {:?}, compound={}) disagrees with active generation ({:?}, {:?}, compound={})",
             prepared.manifest.lexical_analyzer_mode,
             prepared.manifest.analyzer_language,
+            prepared.manifest.compound_splitting,
             active.lexical_analyzer_mode,
-            active.analyzer_language
+            active.analyzer_language,
+            active.compound_splitting
         )));
     }
     let manifest = &mut prepared.manifest;

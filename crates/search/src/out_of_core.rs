@@ -968,6 +968,8 @@ struct SearchOutOfCoreManifestBody<S = String> {
         with = "crate::cjk_tokenizer::serde_option_search_language"
     )]
     analyzer_language: Option<crate::SearchLanguage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compound_splitting: bool,
 }
 
 /// One immutable artifact closure selected by an out-of-core manifest.
@@ -1258,7 +1260,9 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self.analyzer_language.is_some() {
+        if self.compound_splitting {
+            manifest_version::COMPOUND_SPLITTING_VERSION
+        } else if self.analyzer_language.is_some() {
             manifest_version::LANGUAGE_ANALYZER_VERSION
         } else if self
             .segments
@@ -1530,6 +1534,20 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
         {
             return Err(HawDBError::Storage(
                 "search out-of-core manifest sets analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
+        if self.compound_splitting && self.analyzer_language.is_none() {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets compound_splitting without analyzer_language"
+                    .to_string(),
+            ));
+        }
+        if self.compound_splitting
+            && self.min_reader_version < manifest_version::COMPOUND_SPLITTING_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets compound_splitting below minimum reader version"
                     .to_string(),
             ));
         }
@@ -3004,6 +3022,10 @@ impl SearchOutOfCoreReader {
 
     pub fn analyzer_language(&self) -> Option<crate::SearchLanguage> {
         self.manifest.analyzer_language
+    }
+
+    pub fn compound_splitting(&self) -> bool {
+        self.manifest.compound_splitting
     }
 
     /// Changes admission for subsequent queries and prepared updates.
@@ -6326,15 +6348,17 @@ fn validate_closure_analyzer_mode(
     let actual = analyzer_lexicon.lexical_analyzer_mode();
     let expected_lang = manifest.analyzer_language;
     let actual_lang = analyzer_lexicon.analyzer_language();
+    let expected_compound = manifest.compound_splitting;
+    let actual_compound = analyzer_lexicon.compound_splitting();
     if expected_lang.is_some()
         && (manifest.min_reader_version == manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION)
             != analyzer_lexicon.legacy_language
     {
         return Err(HawDBError::Semantic("language projection analyzer version mismatch; run an authorized startup migration or rebuild into a new directory".into()));
     }
-    if expected != actual || expected_lang != actual_lang {
+    if expected != actual || expected_lang != actual_lang || expected_compound != actual_compound {
         return Err(HawDBError::Semantic(format!(
-            "search projection uses lexical analyzer ({expected:?}, {expected_lang:?}), but ({actual:?}, {actual_lang:?}) was requested; reopen with matching mode/language, run an authorized startup migration, or rebuild into a new directory with EmbeddedStoreHandle::rebuild_out_of_core_search_projection"
+            "search projection uses lexical analyzer ({expected:?}, {expected_lang:?}, compound={expected_compound}), but ({actual:?}, {actual_lang:?}, compound={actual_compound}) was requested; reopen with matching mode/language, run an authorized startup migration, or rebuild into a new directory with EmbeddedStoreHandle::rebuild_out_of_core_search_projection"
         )));
     }
     Ok(())
@@ -7455,6 +7479,7 @@ fn publish_out_of_core_projection(
         vector_quantization: SearchVectorQuantizationMode::default(),
         lexical_analyzer_mode: index.analyzer_lexicon.lexical_analyzer_mode(),
         analyzer_language: index.analyzer_lexicon.analyzer_language(),
+        compound_splitting: index.analyzer_lexicon.compound_splitting(),
         vector_index_binding: index
             .vector_index_descriptor
             .as_ref()

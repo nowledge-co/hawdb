@@ -140,6 +140,7 @@ pub(super) fn admitted_manifest_generation(
 
 const SINGLE_STEM_FORMAT_VERSION_PREFIX: &[u8] =
     b"hawdb-search-analyzer-v6-single-stem-sql-ngram-lang:";
+const COMPOUND_SPLITTING_DIGEST_MARKER: &[u8] = b"\x03compound_splitting:v1\0";
 
 fn language_prefix(analyzer: &SearchAnalyzerLexicon) -> &'static [u8] {
     if analyzer.legacy_language {
@@ -173,6 +174,9 @@ pub(super) fn analyzer_digest(analyzer: &SearchAnalyzerLexicon) -> u64 {
     for stopword in &analyzer.stopwords {
         digest.update(stopword.as_bytes());
         digest.update(&[0]);
+    }
+    if analyzer.compound_splitting() {
+        digest.update(COMPOUND_SPLITTING_DIGEST_MARKER);
     }
     digest.finish()
 }
@@ -213,6 +217,9 @@ pub(super) fn analyzer_digest_with_context(
     for stopword in &analyzer.stopwords {
         update(stopword.as_bytes())?;
         update(&[0])?;
+    }
+    if analyzer.compound_splitting() {
+        update(COMPOUND_SPLITTING_DIGEST_MARKER)?;
     }
     checkpoint(task)?;
     Ok(digest.finish())
