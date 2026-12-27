@@ -139,7 +139,7 @@ impl<'a> QueryOutputAccumulator<'a> {
         memory_mode: ConsumerMemoryMode,
         consumer: &'a mut dyn FnMut(Row) -> Result<()>,
     ) -> Result<Self> {
-        let result_account = memory_ledger.account_with_budget_option(
+        let result_account = memory_ledger.account_static_with_budget_option(
             QueryMemoryClass::ResultMaterialization,
             "query result",
             result_memory_budget,
@@ -178,7 +178,7 @@ impl<'a> QueryOutputAccumulator<'a> {
         memory_ledger: &QueryMemoryLedger,
         budget_option: hawdb_core::ResourceBudgetOption,
     ) -> Result<Self> {
-        let result_account = memory_ledger.account_with_budget_option(
+        let result_account = memory_ledger.account_static_with_budget_option(
             QueryMemoryClass::ResultMaterialization,
             "query result",
             result_memory_budget,
@@ -210,7 +210,7 @@ impl<'a> QueryOutputAccumulator<'a> {
         let memory_mode = delivery
             .consumer_memory_mode(limits.max_rows.is_some() || limits.max_payload_bytes.is_some());
         let deferred = matches!(memory_mode, ConsumerMemoryMode::DeferredUntilValidated);
-        let result_account = memory_ledger.account_with_budget_option(
+        let result_account = memory_ledger.account_static_with_budget_option(
             QueryMemoryClass::ResultMaterialization,
             "query result",
             result_memory_budget,

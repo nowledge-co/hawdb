@@ -124,7 +124,7 @@ impl AccountedRelationalLocatorBatch {
         let schema_bytes = std::mem::size_of::<BindingSchema>()
             .saturating_add(std::mem::size_of::<SlotDescriptor>())
             .saturating_add("row_locator".len());
-        let account = memory_ledger.account(
+        let account = memory_ledger.account_static(
             QueryMemoryClass::PipelineBatch,
             "RelationalOrderedIndexScan locator batch",
             byte_limit,
@@ -372,11 +372,10 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     qualifier: relation.qualifier.as_str(),
                 },
             ))?;
-            let predicate_account = execution.memory_ledger.account(
+            let predicate_account = execution.memory_ledger.account_static(
                 QueryMemoryClass::BlockingState,
                 "StreamingPredicate IN set",
-                std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
-                    .expect("query budget is non-zero"),
+                execution.memory_ledger.query_budget_bytes(),
             );
             let bound_pushed = if relation.pushed_predicates.is_empty() {
                 Some(Vec::new())
@@ -511,7 +510,7 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
             let mut right_tracker = materialized_right.then(|| {
                 OperatorMemoryTracker::with_account(
                     execution.memory.blocking_operator_bytes,
-                    execution.memory_ledger.account(
+                    execution.memory_ledger.account_static(
                         QueryMemoryClass::BlockingState,
                         "RelationalBushyJoinMaterialize",
                         execution.memory.blocking_operator_bytes,
@@ -556,11 +555,10 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                         },
                     ),
             )?;
-            let predicate_account = execution.memory_ledger.account(
+            let predicate_account = execution.memory_ledger.account_static(
                 QueryMemoryClass::BlockingState,
                 "StreamingPredicate IN set",
-                std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
-                    .expect("query budget is non-zero"),
+                execution.memory_ledger.query_budget_bytes(),
             );
             let bound_join_predicates = bind_multi_predicates_for_output_schema(
                 predicates,
@@ -659,11 +657,10 @@ pub(super) fn visit_relational_rows<'a>(
     pipeline.begin_operator_pipeline();
     if let Some(execution) = tree_execution {
         let profiled_base_binding = execution.tree.root.first_relation().binding;
-        let predicate_account = execution.memory_ledger.account(
+        let predicate_account = execution.memory_ledger.account_static(
             QueryMemoryClass::BlockingState,
             "StreamingPredicate IN set",
-            std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
-                .expect("query budget is non-zero"),
+            execution.memory_ledger.query_budget_bytes(),
         );
         let bound_selection = select.selection.as_ref().and_then(|selection| {
             bind_multi_predicate_for_output_schema(

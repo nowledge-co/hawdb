@@ -19,11 +19,10 @@ use super::*;
 use hawdb_sql::ExprKind;
 
 pub(super) fn copy_account(ledger: &QueryMemoryLedger) -> hawdb_executor::QueryMemoryAccount {
-    ledger.account(
+    ledger.account_static(
         QueryMemoryClass::PipelineBatch,
         "relational projection copies",
-        std::num::NonZeroUsize::new(ledger.snapshot().budget_bytes)
-            .expect("query budget is non-zero"),
+        ledger.query_budget_bytes(),
     )
 }
 

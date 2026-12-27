@@ -249,7 +249,7 @@ impl<'a> BatchExecutionContext<'a> {
         retained: QueryMemoryAccount,
     ) -> QueryMemoryAccount {
         self.memory_ledger
-            .account_with_budget_option(
+            .account_static_with_budget_option(
                 QueryMemoryClass::ExternalRead,
                 operator,
                 self.memory.query_memory_bytes,
@@ -259,7 +259,7 @@ impl<'a> BatchExecutionContext<'a> {
     }
 
     pub fn operator_account(&self, operator: &'static str) -> QueryMemoryAccount {
-        self.memory_ledger.account_with_budget_option(
+        self.memory_ledger.account_static_with_budget_option(
             QueryMemoryClass::BlockingState,
             operator,
             self.memory.blocking_operator_bytes,

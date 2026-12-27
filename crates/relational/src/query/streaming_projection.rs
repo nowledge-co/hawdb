@@ -423,11 +423,10 @@ pub(super) fn execute_borrowed_streaming_full_scan(
         .from_alias
         .as_deref()
         .unwrap_or(&select.from_table().name);
-    let predicate_account = memory_ledger.account(
+    let predicate_account = memory_ledger.account_static(
         QueryMemoryClass::BlockingState,
         "StreamingPredicate IN set",
-        std::num::NonZeroUsize::new(memory_ledger.snapshot().budget_bytes)
-            .expect("query budget is non-zero"),
+        memory_ledger.query_budget_bytes(),
     );
     let predicate = select
         .selection
