@@ -67,6 +67,7 @@ mod elastic_query;
 
 pub mod analytics;
 pub mod api;
+pub mod bulk_import;
 pub mod compat;
 mod compatibility_facades;
 mod compiled_capabilities;
