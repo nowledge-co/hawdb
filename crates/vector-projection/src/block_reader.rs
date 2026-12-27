@@ -25,9 +25,11 @@ use std::io;
 
 use hawdb_core::{parse_versioned_magic, StorageFormatError, VersionedMagic};
 use hawdb_storage::immutable_object::ObjectReference;
-use hawdb_storage::ports::{verify_object_reference, BlockReader, StoragePortError};
+use hawdb_storage::ports::{
+    block_object_key, verify_object_reference, BlockReader, StoragePortError,
+};
 
-use crate::artifact::{footer_bytes, footer_magic};
+use crate::artifact::{footer_bytes, footer_magic, verify_projection_payload};
 use crate::error::ProjectionError;
 use crate::model::{ProjectionManifest, SegmentDescriptor};
 
@@ -135,7 +137,8 @@ impl From<VectorBlockReadError> for ProjectionError {
                 required: usize::try_from(requested_bytes).unwrap_or(usize::MAX),
                 available: usize::try_from(limit_bytes).unwrap_or(usize::MAX),
             },
-            VectorBlockReadError::NotFound(_) => {
+            VectorBlockReadError::NotFound(_)
+            | VectorBlockReadError::Port(StoragePortError::NotFound { .. }) => {
                 ProjectionError::Io(io::Error::new(io::ErrorKind::NotFound, error.to_string()))
             }
             VectorBlockReadError::BatchLengthMismatch { .. } => ProjectionError::Io(
@@ -150,13 +153,21 @@ impl From<VectorBlockReadError> for ProjectionError {
 
 fn map_port_error(
     reference: Option<ObjectReference>,
+    references: &[ObjectReference],
     error: StoragePortError,
 ) -> VectorBlockReadError {
     match error {
-        StoragePortError::NotFound { .. } => match reference {
-            Some(reference) => VectorBlockReadError::NotFound(reference),
-            None => VectorBlockReadError::Unavailable("vector block not found".to_owned()),
-        },
+        StoragePortError::NotFound { key } => {
+            if let Some(reference) = reference {
+                VectorBlockReadError::NotFound(reference)
+            } else if let Some(&matched) = references.iter().find(|candidate| {
+                block_object_key(**candidate) == key || candidate.path_component() == key
+            }) {
+                VectorBlockReadError::NotFound(matched)
+            } else {
+                VectorBlockReadError::Port(StoragePortError::NotFound { key })
+            }
+        }
         StoragePortError::DigestMismatch {
             reference,
             actual_bytes,
@@ -184,7 +195,7 @@ fn verify_bytes(
         });
     }
     verify_object_reference(reference, bytes)
-        .map_err(|error| map_port_error(Some(reference), error))
+        .map_err(|error| map_port_error(Some(reference), &[], error))
 }
 
 fn checked_segment_slice<'a>(
@@ -291,9 +302,12 @@ impl VerifiedVectorArtifact {
         }
         let manifest: ProjectionManifest = serde_json::from_slice(encoded_manifest)
             .map_err(|error| VectorBlockReadError::InvalidArtifact(error.to_string()))?;
-        manifest
-            .validate()
-            .map_err(|error| VectorBlockReadError::InvalidArtifact(error.to_string()))?;
+        manifest.validate().map_err(|error| match error {
+            ProjectionError::UnsupportedFormat(format) => {
+                VectorBlockReadError::UnsupportedFormat(format)
+            }
+            other => VectorBlockReadError::InvalidArtifact(other.to_string()),
+        })?;
         if manifest.payload_bytes != manifest_offset {
             return Err(VectorBlockReadError::InvalidArtifact(
                 "manifest offset does not match payload length".to_owned(),
@@ -330,19 +344,16 @@ impl VerifiedVectorArtifact {
         checked_segment_slice(&self.bytes[..self.payload_len], descriptor)
     }
 
-    /// Verifies every segment CRC32 and the full payload CRC32 against the
-    /// decoded manifest.
+    /// Verifies every segment CRC32, row-level payload invariants, and the full
+    /// payload CRC32 against the decoded manifest.
     pub fn verify_all_segments(&self) -> Result<(), VectorBlockReadError> {
         let payload = &self.bytes[..self.payload_len];
-        for descriptor in &self.manifest.segments {
-            checked_segment_slice(payload, descriptor)?;
-        }
-        if crc32fast::hash(payload) != self.manifest.payload_checksum {
-            return Err(VectorBlockReadError::InvalidArtifact(
-                "artifact payload checksum mismatch".to_owned(),
-            ));
-        }
-        Ok(())
+        verify_projection_payload(payload, &self.manifest).map_err(|error| match error {
+            ProjectionError::UnsupportedFormat(format) => {
+                VectorBlockReadError::UnsupportedFormat(format)
+            }
+            other => VectorBlockReadError::InvalidArtifact(other.to_string()),
+        })
     }
 }
 
@@ -376,7 +387,15 @@ impl<'a> VectorBlockReader<'a> {
         let bytes = self
             .reader
             .read_block(reference)
-            .map_err(|error| map_port_error(Some(reference), error))?;
+            .map_err(|error| map_port_error(Some(reference), &[], error))?;
+        let actual_bytes = bytes.len() as u64;
+        if actual_bytes > self.limits.max_total_bytes {
+            return Err(VectorBlockReadError::LimitExceeded {
+                requested_bytes: actual_bytes,
+                limit_bytes: self.limits.max_total_bytes,
+                scope: "total",
+            });
+        }
         verify_bytes(reference, &bytes, self.limits.max_block_bytes)?;
         Ok(bytes)
     }
@@ -418,7 +437,7 @@ impl<'a> VectorBlockReader<'a> {
         let blocks = self
             .reader
             .read_blocks(references)
-            .map_err(|error| map_port_error(None, error))?;
+            .map_err(|error| map_port_error(None, references, error))?;
         if blocks.len() != references.len() {
             return Err(VectorBlockReadError::BatchLengthMismatch {
                 expected: references.len(),
@@ -427,8 +446,21 @@ impl<'a> VectorBlockReader<'a> {
         }
         let mut verified_total: u64 = 0;
         for (&reference, bytes) in references.iter().zip(blocks.iter()) {
-            verify_bytes(reference, bytes, self.limits.max_block_bytes)?;
-            verified_total = verified_total.saturating_add(bytes.len() as u64);
+            let actual_bytes = bytes.len() as u64;
+            if actual_bytes > self.limits.max_block_bytes {
+                return Err(VectorBlockReadError::LimitExceeded {
+                    requested_bytes: actual_bytes,
+                    limit_bytes: self.limits.max_block_bytes,
+                    scope: "block",
+                });
+            }
+            verified_total = verified_total.checked_add(actual_bytes).ok_or(
+                VectorBlockReadError::LimitExceeded {
+                    requested_bytes: u64::MAX,
+                    limit_bytes: self.limits.max_total_bytes,
+                    scope: "total",
+                },
+            )?;
             if verified_total > self.limits.max_total_bytes {
                 return Err(VectorBlockReadError::LimitExceeded {
                     requested_bytes: verified_total,
@@ -436,6 +468,7 @@ impl<'a> VectorBlockReader<'a> {
                     scope: "total",
                 });
             }
+            verify_bytes(reference, bytes, self.limits.max_block_bytes)?;
         }
         Ok(blocks)
     }
@@ -714,6 +747,80 @@ mod tests {
             reader.read_artifact_verified(bad_seg_ref).unwrap_err(),
             VectorBlockReadError::InvalidArtifact(_)
         ));
+
+        // SKRQBF01 footer with newer manifest.format_version preserves UnsupportedFormat.
+        let mut newer_manifest = projection.manifest().clone();
+        newer_manifest.format_version = crate::model::PROJECTION_FORMAT_VERSION + 1;
+        let payload_len = projection.manifest().payload_bytes as usize;
+        let encoded_newer_manifest = serde_json::to_vec(&newer_manifest).unwrap();
+        let mut newer_manifest_artifact = artifact_bytes[..payload_len].to_vec();
+        newer_manifest_artifact.extend_from_slice(&encoded_newer_manifest);
+        newer_manifest_artifact
+            .extend_from_slice(&(encoded_newer_manifest.len() as u64).to_le_bytes());
+        newer_manifest_artifact
+            .extend_from_slice(&crc32fast::hash(&encoded_newer_manifest).to_le_bytes());
+        newer_manifest_artifact.extend_from_slice(footer_magic());
+        let newer_manifest_ref = make_ref(ObjectKind::CheckpointArtifact, &newer_manifest_artifact);
+        store
+            .blocks
+            .lock()
+            .unwrap()
+            .insert(newer_manifest_ref, newer_manifest_artifact);
+        let newer_err = reader.read_artifact(newer_manifest_ref).unwrap_err();
+        assert!(matches!(
+            newer_err,
+            VectorBlockReadError::UnsupportedFormat(_)
+        ));
+        assert!(matches!(
+            ProjectionError::from(newer_err),
+            ProjectionError::UnsupportedFormat(_)
+        ));
+
+        // Valid CRC32s but corrupted row-level invariant (non-monotonic IDs) must be
+        // rejected by read_artifact_verified() for parity with FileProjection::verify.
+        let mut bad_ids_payload = artifact_bytes[..payload_len].to_vec();
+        // Segment 0 starts with row 0 id=10u64, row 1 id=20u64; overwrite row 1 id -> 5u64.
+        bad_ids_payload[8..16].copy_from_slice(&5u64.to_le_bytes());
+        let mut bad_ids_manifest = projection.manifest().clone();
+        let seg0_len = bad_ids_manifest.segments[0].payload_bytes as usize;
+        bad_ids_manifest.segments[0].payload_checksum =
+            crc32fast::hash(&bad_ids_payload[..seg0_len]);
+        bad_ids_manifest.payload_checksum = crc32fast::hash(&bad_ids_payload);
+        let encoded_bad_ids_manifest = serde_json::to_vec(&bad_ids_manifest).unwrap();
+        let mut bad_ids_artifact = bad_ids_payload;
+        bad_ids_artifact.extend_from_slice(&encoded_bad_ids_manifest);
+        bad_ids_artifact.extend_from_slice(&(encoded_bad_ids_manifest.len() as u64).to_le_bytes());
+        bad_ids_artifact
+            .extend_from_slice(&crc32fast::hash(&encoded_bad_ids_manifest).to_le_bytes());
+        bad_ids_artifact.extend_from_slice(footer_magic());
+        let bad_ids_ref = make_ref(ObjectKind::CheckpointArtifact, &bad_ids_artifact);
+        store
+            .blocks
+            .lock()
+            .unwrap()
+            .insert(bad_ids_ref, bad_ids_artifact);
+        assert!(matches!(
+            reader.read_artifact_verified(bad_ids_ref).unwrap_err(),
+            VectorBlockReadError::InvalidArtifact(_)
+        ));
+
+        // Batch read_blocks resolves missing block to NotFound(missing_ref) and ErrorKind::NotFound.
+        let batch_err = reader.read_blocks(&[ref_b, missing_ref]).unwrap_err();
+        assert_eq!(batch_err, VectorBlockReadError::NotFound(missing_ref));
+        assert!(matches!(
+            ProjectionError::from(batch_err),
+            ProjectionError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound
+        ));
+
+        // Post-flight max_total_bytes check catches dishonest oversized payloads on read_block
+        // even when max_total_bytes < max_block_bytes.
+        let oversized_reader = VectorBlockReader::new(&store, VectorBlockReadLimits::new(64, 20));
+        store.blocks.lock().unwrap().insert(ref_b, vec![b'z'; 32]);
+        assert!(matches!(
+            oversized_reader.read_block(ref_b).unwrap_err(),
+            VectorBlockReadError::LimitExceeded { scope: "total", .. }
+        ));
+        store.blocks.lock().unwrap().insert(ref_b, meta_b);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -200,10 +200,10 @@ impl RelationalRowPages {
                         > RELATIONAL_ROW_PAGE_TARGET_BYTES)
         });
         context
-            .reserve(crate::cow::checkpoint_tree_node_bytes::<
-                RelationalKey,
-                RelationalRow,
-            >())
+            .reserve(
+                crate::cow::checkpoint_tree_node_bytes::<Arc<RelationalKey>, RelationalRow>()
+                    .saturating_add(RELATIONAL_KEY_ARC_INNER_BYTES),
+            )
             .map_err(admission)?;
         if self.pages.is_empty() {
             let pages = context
@@ -296,11 +296,17 @@ impl RelationalRowPages {
         } else {
             None
         };
-        let node_bytes = (self.pages[index].len() / 4 + 2)
+        let entry_count = self.pages[index].len();
+        let node_bytes = (entry_count / 4 + 2)
             .checked_mul(crate::cow::checkpoint_tree_node_bytes::<
-                RelationalKey,
+                Arc<RelationalKey>,
                 RelationalRow,
             >())
+            .and_then(|bytes| {
+                entry_count
+                    .checked_mul(RELATIONAL_KEY_ARC_INNER_BYTES)
+                    .and_then(|arc_bytes| bytes.checked_add(arc_bytes))
+            })
             .ok_or_else(|| RelationalError::Admission("row page copy capacity overflow".into()))?;
         page_allocations.reserve(node_bytes).map_err(admission)?;
         page_allocations
@@ -373,11 +379,19 @@ impl RelationalRowPages {
         let nodes = previous_len
             .checked_add(3)
             .ok_or_else(|| RelationalError::Admission("row page growth overflow".into()))?;
+        let arc_entries = previous_len
+            .checked_add(1)
+            .ok_or_else(|| RelationalError::Admission("row page growth overflow".into()))?;
         let bytes = nodes
             .checked_mul(crate::cow::checkpoint_tree_node_bytes::<
-                RelationalKey,
+                Arc<RelationalKey>,
                 RelationalRow,
             >())
+            .and_then(|bytes| {
+                arc_entries
+                    .checked_mul(RELATIONAL_KEY_ARC_INNER_BYTES)
+                    .and_then(|arc_bytes| bytes.checked_add(arc_bytes))
+            })
             .and_then(|bytes| {
                 bytes.checked_add(2 * RelationalRowPage::checkpoint_ownership_bytes())
             })
@@ -421,7 +435,7 @@ impl RelationalRowPages {
                 .expect("nonempty split page")
                 .clone_with_allocations(&split_context)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
-            let right = rows.split_off(&Arc::new(split_key));
+            let right = rows.split_off(&split_key);
             unit.finish();
             Some(right)
         } else {
@@ -606,9 +620,15 @@ impl RelationalRowPages {
             };
             let bytes = (source.len() / 4 + 2)
                 .checked_mul(crate::cow::checkpoint_tree_node_bytes::<
-                    RelationalKey,
+                    Arc<RelationalKey>,
                     RelationalRow,
                 >())
+                .and_then(|bytes| {
+                    source
+                        .len()
+                        .checked_mul(RELATIONAL_KEY_ARC_INNER_BYTES)
+                        .and_then(|arc_bytes| bytes.checked_add(arc_bytes))
+                })
                 .and_then(|bytes| {
                     bytes.checked_add(RelationalRowPage::checkpoint_ownership_bytes())
                 })
@@ -806,6 +826,9 @@ impl RelationalRowPages {
             .count()
     }
 }
+
+const RELATIONAL_KEY_ARC_INNER_BYTES: usize =
+    2 * std::mem::size_of::<usize>() + std::mem::size_of::<RelationalKey>();
 
 enum InsertPlan {
     NoOp(RelationalRow),

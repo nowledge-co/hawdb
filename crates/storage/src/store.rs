@@ -3223,20 +3223,22 @@ impl GraphStore {
                     wal_sync_metrics: Arc::clone(&self.wal_sync_metrics),
                 }) as _
             });
+            self.wal_sync_metrics
+                .set_enabled(durable.has_wal_sync_telemetry());
         }
     }
 
     pub fn set_wal_sync_telemetry_enabled(&mut self, enabled: bool) {
         if let Some(durable) = &mut self.durable {
             durable.wal_sync_metrics = enabled.then(|| Arc::clone(&self.wal_sync_metrics));
+            self.wal_sync_metrics
+                .set_enabled(durable.has_wal_sync_telemetry());
         }
     }
 
     pub fn wal_sync_metrics(&self) -> WalSyncMetricsSnapshot {
-        let enabled = self.durable.as_ref().is_some_and(|durable| {
-            durable.wal_sync_metrics.is_some() || durable.telemetry.is_some()
-        });
-        self.wal_sync_metrics.snapshot(enabled)
+        self.wal_sync_metrics
+            .snapshot(self.wal_sync_metrics.is_enabled())
     }
 
     pub fn disk_capacity_policy(&self) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {
@@ -4421,11 +4423,12 @@ fn validate_changed_node_uniqueness(
             });
         if resident_indexed && cold_indexed {
             let mut first_violation: Option<(NodeId, NodeId)> = None;
+            let property_key = store.property_name_interner.get(&constraint.property);
             for (value, changed_id) in &changed_values {
                 #[cfg(test)]
                 record_unique_index_probe();
-                if let Some(property_key) = store.property_name_interner.get(&constraint.property) {
-                    let key = (label_id, property_key, (*value).clone());
+                if let Some(property_key) = property_key.as_ref() {
+                    let key = (label_id, Arc::clone(property_key), (*value).clone());
                     if let Some(posting) = store.property_index.get(&key) {
                         for existing_id in posting.iter() {
                             if changes.contains_key(existing_id)
@@ -4566,11 +4569,12 @@ fn validate_changed_relationship_uniqueness(
             });
         if cold_indexed {
             let mut first_violation: Option<(RelId, RelId)> = None;
+            let property_key = store.property_name_interner.get(&constraint.property);
             for (value, changed_id) in &changed_values {
                 #[cfg(test)]
                 record_unique_index_probe();
-                if let Some(property_key) = store.property_name_interner.get(&constraint.property) {
-                    let key = (rel_type_id, property_key, (*value).clone());
+                if let Some(property_key) = property_key.as_ref() {
+                    let key = (rel_type_id, Arc::clone(property_key), (*value).clone());
                     if let Some(posting) = store.relationship_property_index.get(&key) {
                         for existing_id in posting.iter() {
                             if changes.contains_key(existing_id)

@@ -50,6 +50,15 @@ pass_filenames = false
 always_run = true
 priority = 3
 
+[[repos.hooks]]
+id = "typed-format-errors"
+name = "Format validation preserves typed UnsupportedFormat errors"
+entry = "python3 scripts/check-typed-format-errors.py"
+language = "system"
+pass_filenames = false
+always_run = true
+priority = 3
+
 [[repos]]
 repo = "https://github.com/fast/hawkeye"
 rev = "12072370b89c4472ff8074e9e99582de1bfb696e" # v7.2.0

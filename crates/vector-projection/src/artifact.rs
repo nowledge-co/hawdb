@@ -1015,7 +1015,10 @@ fn read_raw_quantized_by_id_checked<'a>(
     Ok(None)
 }
 
-fn verify_projection_payload(payload: &[u8], manifest: &ProjectionManifest) -> Result<()> {
+pub(crate) fn verify_projection_payload(
+    payload: &[u8],
+    manifest: &ProjectionManifest,
+) -> Result<()> {
     let mut previous_id = None;
     let mut payload_hasher = Hasher::new();
     for descriptor in &manifest.segments {

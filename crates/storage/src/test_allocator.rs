@@ -104,10 +104,13 @@ pub(crate) struct AllocationStats {
 }
 
 impl AllocationObservation {
+    /// Observes only large allocations (`> 64 KiB`). Tests asserting zero
+    /// allocations for small objects/keys must call [`Self::start_all`] instead.
     pub(crate) fn start() -> Self {
         Self::start_at(64 * 1024)
     }
 
+    /// Observes every allocation (`> 0` bytes) on the calling thread.
     pub(crate) fn start_all() -> Self {
         Self::start_at(0)
     }

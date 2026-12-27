@@ -517,9 +517,7 @@ impl RelationalRowPageLiveOverlay {
                 commit_epoch,
                 row: change.row,
             };
-            if let Some(mut existing) = table_map.get_mut(&change.primary_key) {
-                *existing = entry;
-            } else {
+            if let Err(entry) = table_map.replace_existing(&change.primary_key, entry) {
                 table_map.insert(Arc::new(change.primary_key), entry);
             }
         }
@@ -1915,6 +1913,40 @@ mod tests {
             panic!("checkpoint capture must remain materialized");
         };
         assert_eq!(changes.len(), lines);
+    }
+
+    #[test]
+    fn live_overlay_in_place_updates_split_oversized_cow_segments() {
+        let limits = RelationalRowChangeCaptureLimits::default();
+        // Seed 64 small tombstones into a single CowSegmentedMap page.
+        let seed_changes = (0..64i64).map(|id| change(id, None)).collect::<Vec<_>>();
+        let overlay = RelationalRowPageLiveOverlay::empty()
+            .append(1, capture(seed_changes), limits, (0, 0))
+            .expect("seed tombstones");
+        assert_eq!(overlay.tables["documents"].segment_count(), 1);
+
+        // Replace existing tombstones in place with large payloads totaling > 128 KiB:
+        // replace_existing must rebalance/split oversized segments just like insert().
+        let large_body = "x".repeat(4096);
+        let grow_changes = (0..64i64)
+            .map(|id| change(id, Some(&large_body)))
+            .collect::<Vec<_>>();
+        let grown = overlay
+            .append(2, capture(grow_changes), limits, (0, 0))
+            .expect("grow existing entries in place");
+        assert!(
+            grown.tables["documents"].segment_count() > 1,
+            "in-place live overlay growth past COW_MAP_TARGET_SEGMENT_BYTES must split segments"
+        );
+        for id in 0..64i64 {
+            assert_eq!(
+                grown.overlay_value("documents", &key(id)),
+                Some(RelationalRowPageRecoveredValue::Present(row(
+                    id,
+                    &large_body
+                )))
+            );
+        }
     }
 
     fn capture(changes: Vec<RelationalRowChange>) -> RelationalRowChangeCapture {

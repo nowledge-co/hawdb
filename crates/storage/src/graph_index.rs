@@ -18,13 +18,35 @@ use crate::{cow::CowSegmentedMap, NodeId, RelId};
 use hawdb_core::{LabelId, RelTypeId, Value};
 use std::collections::{btree_map, btree_set, BTreeMap, BTreeSet, HashSet};
 use std::iter::{FusedIterator, Peekable};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+const PROPERTY_NAME_INTERNER_GC_MIN_ENTRIES: usize = 256;
+
+#[derive(Debug)]
+struct PropertyNameInternerState {
+    names: HashSet<Arc<str>>,
+    next_gc_threshold: usize,
+}
+
+impl Default for PropertyNameInternerState {
+    fn default() -> Self {
+        Self {
+            names: HashSet::new(),
+            next_gc_threshold: PROPERTY_NAME_INTERNER_GC_MIN_ENTRIES,
+        }
+    }
+}
 
 /// Shared interner deduplicating heap property-name keys stored across
 /// in-memory node, full-text, and relationship property indexes (#2161).
+///
+/// Uses a `RwLock` so concurrent read snapshots never serialize on lookups, and
+/// periodically reclaims entries whose `Arc::strong_count == 1` (unreferenced
+/// by any live index map or snapshot) under the exclusive write lock so dynamic
+/// high-cardinality property names cannot leak unbounded memory.
 #[derive(Debug, Clone, Default)]
 pub struct PropertyNameInterner {
-    names: Arc<Mutex<HashSet<Arc<str>>>>,
+    state: Arc<RwLock<PropertyNameInternerState>>,
 }
 
 impl PropertyNameInterner {
@@ -32,12 +54,29 @@ impl PropertyNameInterner {
     /// distinct property name.
     #[inline]
     pub fn intern(&self, name: &str) -> Arc<str> {
-        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = names.get(name) {
+        {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = state.names.get(name) {
+                return Arc::clone(existing);
+            }
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = state.names.get(name) {
             return Arc::clone(existing);
         }
+        if state.names.len() >= state.next_gc_threshold {
+            // Holding the exclusive write lock guarantees no concurrent `get`
+            // or `intern` can observe an entry without already holding a clone.
+            // Any entry with strong_count == 1 is referenced solely by this set.
+            state.names.retain(|entry| Arc::strong_count(entry) > 1);
+            state.next_gc_threshold = state
+                .names
+                .len()
+                .saturating_mul(2)
+                .max(PROPERTY_NAME_INTERNER_GC_MIN_ENTRIES);
+        }
         let interned: Arc<str> = Arc::from(name);
-        names.insert(Arc::clone(&interned));
+        state.names.insert(Arc::clone(&interned));
         interned
     }
 
@@ -45,13 +84,17 @@ impl PropertyNameInterner {
     /// has already been interned.
     #[inline]
     pub fn get(&self, name: &str) -> Option<Arc<str>> {
-        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-        names.get(name).map(Arc::clone)
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.names.get(name).map(Arc::clone)
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.names.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .names
+            .len()
     }
 
     #[cfg(test)]
@@ -834,5 +877,30 @@ mod tests {
         assert!(posting.is_empty());
         assert_eq!(posting.iter().len(), 0);
         assert!(!posting.remove(&RelId(7)));
+    }
+
+    #[test]
+    fn property_name_interner_reclaims_unreferenced_names_and_preserves_live_ones() {
+        let interner = PropertyNameInterner::default();
+        let kept_live = interner.intern("live_key");
+        assert!(interner.get("live_key").is_some());
+
+        // Intern and immediately drop more than the initial GC threshold of distinct names.
+        for i in 0..(PROPERTY_NAME_INTERNER_GC_MIN_ENTRIES + 64) {
+            let _ephemeral = interner.intern(&format!("ephemeral_{i}"));
+        }
+
+        // Unreferenced ephemeral entries must have been reclaimed on the GC pass,
+        // while the live handle remains canonical and pointer-equal.
+        assert!(
+            interner.len() < PROPERTY_NAME_INTERNER_GC_MIN_ENTRIES,
+            "expected dead property names to be reclaimed, len={}",
+            interner.len()
+        );
+        let kept_again = interner
+            .get("live_key")
+            .expect("live key must stay interned");
+        assert!(Arc::ptr_eq(&kept_live, &kept_again));
+        assert!(interner.get("ephemeral_0").is_none());
     }
 }
