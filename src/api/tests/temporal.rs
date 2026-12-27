@@ -993,6 +993,122 @@ fn clock_reading_timezone_maps_are_not_replayed_from_the_plan_cache() {
 }
 
 #[test]
+fn empty_and_unrelated_timezone_map_parameters_still_hit_the_plan_cache() {
+    let mut db = database();
+    db.query("CREATE (:Event {id: 1, at: datetime('2026-10-30T13:00:00Z')})")
+        .unwrap();
+    let empty_props = params(&[("props", Value::Map(BTreeMap::new()))]);
+    let tz_props = params(&[(
+        "props",
+        Value::Map(BTreeMap::from([(
+            "timezone".to_string(),
+            Value::String("+01:00".into()),
+        )])),
+    )]);
+    // Non-temporal queries with `{}` or `{timezone: ...}` must hit the cache.
+    let non_temporal = "MATCH (e:Event) RETURN e.id AS id, $props AS props";
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &empty_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &empty_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Hit
+    );
+    // A different map shape (`{timezone: ...}`) misses once, then hits too.
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &tz_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &tz_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Hit
+    );
+
+    // An unrelated empty `$props` must still hit the cache even when the query
+    // also calls a temporal constructor with a non-clock-reading `$fixed` map.
+    let mixed_query = "MATCH (e:Event) RETURN $props AS props, datetime($fixed) AS dt";
+    let mixed_params = params(&[
+        ("props", Value::Map(BTreeMap::new())),
+        (
+            "fixed",
+            Value::Map(BTreeMap::from([
+                ("year".to_string(), Value::Int(2026)),
+                ("month".to_string(), Value::Int(10)),
+                ("day".to_string(), Value::Int(30)),
+            ])),
+        ),
+    ]);
+    assert_eq!(
+        db.explain_query_with_params(mixed_query, &mixed_params)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+    assert_eq!(
+        db.explain_query_with_params(mixed_query, &mixed_params)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Hit
+    );
+
+    // A clock-reading map (`{}` or `{timezone: ...}`) passed directly to a
+    // temporal constructor must still bypass the plan cache.
+    let empty_tz = params(&[("tz", Value::Map(BTreeMap::new()))]);
+    let exact_tz = params(&[(
+        "tz",
+        Value::Map(BTreeMap::from([(
+            "timezone".to_string(),
+            Value::String("+01:00".into()),
+        )])),
+    )]);
+    for query in [
+        "MATCH (e:Event) WHERE e.at < datetime($tz) RETURN e.id AS id",
+        "RETURN datetime($tz) AS dt",
+        "MATCH (e:Event) RETURN COALESCE(e.at, datetime($tz)) AS dt",
+    ] {
+        for p in [&empty_tz, &exact_tz] {
+            assert!(
+                matches!(
+                    db.explain_query_with_params(query, p)
+                        .unwrap()
+                        .plan_cache_lookup,
+                    PlanCacheLookup::Bypass(_)
+                ),
+                "expected bypass for {query} with {p:?}"
+            );
+        }
+    }
+
+    // Exact key matching: `{TIMEZONE: ...}` does not match the constructor's
+    // `key == "timezone"` check and is not treated as a clock read.
+    let upper_tz = params(&[(
+        "tz",
+        Value::Map(BTreeMap::from([(
+            "TIMEZONE".to_string(),
+            Value::String("+01:00".into()),
+        )])),
+    )]);
+    assert_eq!(
+        db.explain_query_with_params(
+            "MATCH (e:Event) WHERE e.at < datetime($tz) RETURN e.id AS id",
+            &upper_tz
+        )
+        .unwrap()
+        .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+}
+
+#[test]
 fn fuzzy_date_bounds_fold_cache_by_exact_value_and_prune_source_segments() {
     let mut db = database();
     let q1 = params(&[("q", Value::String("2024-Q1".into()))]);

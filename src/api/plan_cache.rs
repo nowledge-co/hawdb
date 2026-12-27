@@ -259,14 +259,18 @@ pub(super) fn optimized_query_plan_for<S: crate::executor::ExecutionStore>(
     context: PlanCacheContext<'_, S>,
 ) -> Result<OptimizedQueryPlan> {
     hawdb_core::temporal::with_stable_statement_clock(|| {
-        // A statement whose parameters include a map with only `timezone`
-        // may read the clock while binding (`datetime($tz)`), so its plan
-        // must not be replayed with another statement's instant.
+        // A statement that passes a clock-reading map parameter (`{}` or
+        // `{"timezone": ...}`) directly to a temporal constructor reads the
+        // clock while binding (`datetime($tz)`), so its plan must not be
+        // replayed with another statement's instant (#1412).
         let cache_mode = if cache_mode == PlanCacheMode::Use
             && parameters
                 .values()
                 .any(hawdb_core::temporal::is_clock_reading_map)
-        {
+            && determinism::statement_has_clock_reading_parameter(
+                statement_body(statement),
+                parameters,
+            ) {
             PlanCacheMode::Bypass(PlanCacheBypassReason::StatementNotCacheable)
         } else {
             cache_mode
