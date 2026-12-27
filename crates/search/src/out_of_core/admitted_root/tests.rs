@@ -1308,3 +1308,109 @@ fn captured_cleanup_verification_stays_within_single_segment_memory_across_many_
     drop(tight_pub);
     assert_eq!(tight_mem.ledger.snapshot().used_bytes, 0);
 }
+
+#[cfg(feature = "vector-search")]
+#[test]
+fn admitted_root_probe_query_uses_rabitq_on_rabitq_only_projection() {
+    use crate::out_of_core::{
+        CandidateQuery, SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
+    };
+    use crate::{SearchEmbeddingManifest, SearchMode, SearchQueryOptions};
+
+    let root = crate::test_temp_dir().join(format!(
+        "hawdb-admitted-root-rabitq-only-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let _project = ProjectFileDescriptors::acquire(
+        &root,
+        hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
+    )
+    .unwrap();
+    let opts = SearchOutOfCoreGenerationBuildOptions {
+        vector_backend: None,
+        source_graph_commit_epoch: Some(17),
+        embedding_manifest: Some(SearchEmbeddingManifest {
+            model: "test-model".to_string(),
+            version: Some("v1".to_string()),
+            dimension: 2,
+        }),
+        rabitq_bit_width: hawdb_vector_projection::RaBitQBitWidth::One,
+        ..SearchOutOfCoreGenerationBuildOptions::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, opts).unwrap();
+    for number in 0..32usize {
+        let angle = (number as f32) * 0.1;
+        writer
+            .push(SearchDocument {
+                id: format!("memory:{number:03}"),
+                title: format!("doc {number}"),
+                content: format!("graph vector {number}"),
+                embedding: Some(vec![angle.cos(), angle.sin()]),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let reader = SearchOutOfCoreReader::open_with_config(
+        &root,
+        SearchOutOfCoreConfig {
+            max_vector_candidates: NonZeroUsize::new(16).unwrap(),
+            ..SearchOutOfCoreConfig::default()
+        },
+    )
+    .unwrap();
+    let gov = governor();
+    let open_permit = gov
+        .try_admit(RuntimeWorkRequest::background_maintenance(32 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let open_task = open_permit.bind_task_context(Default::default());
+    let open_mem = BuildMemory::new(&open_task).unwrap();
+    let open_admission = ReadAdmission {
+        memory: &open_mem,
+        task: &open_task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&open_permit),
+    };
+    let opened = open(OpenContext {
+        root: &root,
+        config: reader.config.clone(),
+        analyzer_lexicon: reader.analyzer_lexicon.clone(),
+        lexical_term_policy: Default::default(),
+        lexical_source_policy: Default::default(),
+        admission: Some(&open_admission),
+        project: Some(&_project),
+        max_artifact_read_bytes: u64::MAX,
+        publication: None,
+        stationary: None,
+        expected_stationary_manifest: None,
+        allow_under_exclusive_migration: false,
+    })
+    .unwrap();
+    let query_permit = gov
+        .try_admit(RuntimeWorkRequest::foreground_query(16 << 20, 1 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let query_task = query_permit.bind_task_context(Default::default());
+    let output = opened
+        .probe_query(CandidateQuery {
+            text: "",
+            embedding: Some(&[1.0, 0.0]),
+            mode: SearchMode::Vector,
+            options: SearchQueryOptions {
+                limit: 5,
+                offset: 0,
+                rank_window: Some(16),
+                fusion_weights: Default::default(),
+                metadata_filters: BTreeMap::new(),
+                policy_epoch: None,
+            },
+            task: &query_task,
+            permit: &query_permit,
+        })
+        .unwrap();
+    assert_eq!(
+        output.result().retrievers[0].backend,
+        "hawdb_rabitq_out_of_core_candidate_projection",
+        "fallback={:?}",
+        output.result().fallback_reason_codes
+    );
+    assert!(output.metrics().rabitq_payload_bytes_read > 0);
+}
