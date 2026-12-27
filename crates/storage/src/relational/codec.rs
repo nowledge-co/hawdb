@@ -610,9 +610,8 @@ fn decode_relational_wal_payload<I: DecodeInput>(
                             })?
                             .encoded_len()
                     } else {
-                        super::ordered_key::encode_ordered_relational_key(&primary_key)
+                        super::ordered_key::encoded_ordered_relational_key_len(&primary_key)
                             .map_err(|error| RelationalError::Corruption(error.to_string()))?
-                            .len()
                     };
                     encoded_bytes = encoded_bytes
                         .checked_add(KEY_FIXED_BYTES)

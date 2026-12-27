@@ -55,6 +55,30 @@ impl Output for Vec<u8> {
     }
 }
 
+struct PlainCount {
+    length: usize,
+}
+
+impl Output for PlainCount {
+    type Error = OrderedRelationalKeyError;
+
+    fn raw(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.length = self.length.checked_add(bytes.len()).ok_or_else(|| {
+            OrderedRelationalKeyError::Corrupt("ordered key length overflows usize".into())
+        })?;
+        Ok(())
+    }
+}
+
+pub(super) fn encoded_key_len(key: &RelationalKey) -> Result<usize, OrderedRelationalKeyError> {
+    nonempty(key)?;
+    let mut count = PlainCount { length: 0 };
+    for item in &key.0 {
+        value(&mut count, item)?;
+    }
+    Ok(count.length)
+}
+
 struct Cooperative<'a> {
     bytes: Vec<u8>,
     work: &'a CheckpointWorkContext,

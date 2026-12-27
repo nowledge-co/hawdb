@@ -146,6 +146,12 @@ pub(super) fn ordered_relational_value_ref_encoded_len(value: RelationalValueRef
     encode::encoded_value_ref_len(value)
 }
 
+pub(super) fn encoded_ordered_relational_key_len(
+    key: &RelationalKey,
+) -> Result<usize, OrderedRelationalKeyError> {
+    encode::encoded_key_len(key)
+}
+
 pub(super) fn validate_ordered_relational_key(
     encoded: &[u8],
 ) -> Result<(), OrderedRelationalKeyError> {
