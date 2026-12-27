@@ -3090,6 +3090,90 @@ fn controlled_index_page_wide_copy_refusal_preserves_unmodified_postings() {
 }
 
 #[test]
+fn index_and_posting_pages_share_arc_keys_and_prefix_scan_does_not_allocate() {
+    assert_eq!(
+        std::mem::size_of::<Arc<RelationalKey>>(),
+        std::mem::size_of::<usize>()
+    );
+
+    let mut postings = RelationalKeySetPages::default();
+    for id in 0..256 {
+        postings.insert(RelationalKey(vec![RelationalValue::BigInt(id)]));
+    }
+    let posting_snapshot = postings.clone();
+    let dup = RelationalKey(vec![RelationalValue::BigInt(10)]);
+    assert!(!postings.insert(dup));
+    assert!(postings.pages.shares_storage_with(&posting_snapshot.pages));
+
+    // CoW insert across a 256 -> 257 split must share Arc<RelationalKey> for existing entries.
+    assert!(postings.insert(RelationalKey(vec![RelationalValue::BigInt(256)])));
+    let original_ptrs: Vec<_> = posting_snapshot
+        .pages
+        .iter()
+        .flat_map(|page| page.iter().map(Arc::as_ptr))
+        .collect();
+    let updated_ptrs: Vec<_> = postings
+        .pages
+        .iter()
+        .flat_map(|page| page.iter().map(Arc::as_ptr))
+        .take(256)
+        .collect();
+    assert_eq!(postings.page_count(), 2);
+    assert_eq!(original_ptrs, updated_ptrs);
+
+    // Same invariant on RelationalIndexPages for both index keys and posting keys.
+    let mut index = RelationalIndexPages::default();
+    for cid in 0..64 {
+        let index_key = RelationalKey(vec![
+            RelationalValue::BigInt(cid),
+            RelationalValue::BigInt(cid * 10),
+        ]);
+        let pk = RelationalKey(vec![RelationalValue::BigInt(cid)]);
+        assert!(index.insert_posting(index_key, pk));
+    }
+    let index_snapshot = index.clone();
+    let existing_index_key = RelationalKey(vec![
+        RelationalValue::BigInt(5),
+        RelationalValue::BigInt(50),
+    ]);
+    let existing_pk = RelationalKey(vec![RelationalValue::BigInt(5)]);
+    assert!(!index.insert_posting(existing_index_key.clone(), existing_pk));
+    assert!(index.pages.shares_storage_with(&index_snapshot.pages));
+
+    let extra_pk = RelationalKey(vec![RelationalValue::BigInt(999)]);
+    assert!(index.insert_posting(existing_index_key, extra_pk));
+    let snapshot_key_ptrs: Vec<_> = index_snapshot
+        .pages
+        .iter()
+        .flat_map(|page| page.keys().map(Arc::as_ptr))
+        .collect();
+    let updated_key_ptrs: Vec<_> = index
+        .pages
+        .iter()
+        .flat_map(|page| page.keys().map(Arc::as_ptr))
+        .collect();
+    assert_eq!(snapshot_key_ptrs, updated_key_ptrs);
+
+    // Prefix lookups must not clone the prefix key.
+    let prefix = RelationalKey(vec![RelationalValue::BigInt(5)]);
+    let mut visited_sets = 0usize;
+    let mut visited_entries = 0usize;
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    index.visit_prefix(&prefix, |_| {
+        visited_sets += 1;
+        true
+    });
+    index.visit_prefix_entries(&prefix, |_, _| {
+        visited_entries += 1;
+        true
+    });
+    let allocs = observer.finish_bytes();
+    assert_eq!(visited_sets, 1);
+    assert_eq!(visited_entries, 2);
+    assert_eq!(allocs, 0);
+}
+
+#[test]
 fn controlled_materialized_dml_matches_all_capture_combinations_and_unique_swap() {
     use crate::background::CheckpointDecodeContext;
     let limits = RelationalMutationLimits::default();

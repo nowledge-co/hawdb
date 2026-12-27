@@ -149,7 +149,7 @@ fn postings(index: &RelationalIndexPages) -> BTreeMap<RelationalKey, Vec<Relatio
         .pages
         .iter()
         .flat_map(|page| page.iter())
-        .map(|(key, values)| (key.clone(), values.iter().cloned().collect()))
+        .map(|(key, values)| (key.as_ref().clone(), values.iter().cloned().collect()))
         .collect()
 }
 
