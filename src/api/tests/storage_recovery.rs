@@ -821,6 +821,7 @@ fn production_sized_resource_profile_stays_within_admission_budgets() {
                 max_output_rows: node_count,
                 max_output_payload_bytes: 16 * 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
         )
         .unwrap();
@@ -904,6 +905,7 @@ fn typed_storage_resource_profile_gates_larger_than_cache_reads() {
                 max_output_rows: 64,
                 max_output_payload_bytes: 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
         )
         .unwrap();
@@ -998,6 +1000,7 @@ fn platform_storage_resource_profile_emits_bound_evidence() {
                 max_output_rows: 64,
                 max_output_payload_bytes: 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
             crate::ProductionEvidenceBinding {
                 identity: identity.clone(),
@@ -2214,6 +2217,7 @@ fn relational_storage_residency_tracks_checkpoint_live_and_recovery_views() {
                 max_output_rows: 1,
                 max_output_payload_bytes: 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
         )
         .unwrap();

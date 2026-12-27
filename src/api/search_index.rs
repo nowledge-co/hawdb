@@ -18,7 +18,7 @@ use super::Database;
 use crate::error::{HawDBError, Result};
 use hawdb_sql::{prepare_postgres_sql, SqlStatement};
 use hawdb_storage::relational::{
-    search_index_backfill_key, RelationalMutationLimits, RelationalTransaction, RelationalWrite,
+    search_index_backfill_key, RelationalTransaction, RelationalWrite,
 };
 
 /// Default source rows processed per chunked search index backfill transaction.
@@ -188,7 +188,7 @@ impl Database {
                 completed: true,
             });
         }
-        let max_safe_work = RelationalMutationLimits::default().max_rows.get() / 2;
+        let max_safe_work = self.config.relational_work_policy.max_mutation_rows.get() / 2;
         let max_work_units = options.chunk_work_units.min(max_safe_work).max(1);
         let transaction = RelationalTransaction {
             writes: vec![RelationalWrite::BackfillSearchIndexChunk {

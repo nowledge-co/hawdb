@@ -1612,6 +1612,8 @@ fn default_database_config(profile: EmbeddedDeploymentProfile) -> DatabaseConfig
                 max_result_rows: std::num::NonZeroUsize::new(512).unwrap(),
                 max_result_payload_bytes: std::num::NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
             },
+            relational_work_policy:
+                hawdb_storage::relational::RelationalWorkPolicy::mobile_embedded(),
             max_checkpoint_encoded_bytes: Some(64 * 1024 * 1024 * 1024),
             max_checkpoint_decoded_bytes: Some(256 * 1024 * 1024 * 1024),
             segment_cache_capacity_bytes: 32 * 1024 * 1024,

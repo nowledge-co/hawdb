@@ -73,6 +73,10 @@ pub struct DatabaseConfig {
     pub max_read_result_payload_bytes: Option<usize>,
     pub execution_memory: executor::ExecutionMemoryConfig,
     pub mutation_limits: hawdb_storage::mutation::MutationLimits,
+    /// Typed foreground relational-work policy applied to SQL staging,
+    /// foreground commit admission, and search-index backfill work (#1332).
+    /// Recovery, reclamation, and checkpoint replay ignore this policy.
+    pub relational_work_policy: hawdb_storage::relational::RelationalWorkPolicy,
     /// Directory Cypher `LOAD CSV` may read from. `None` (the default)
     /// refuses every `LOAD CSV` statement. When set, each source must resolve,
     /// after `..` components and symbolic links, to a regular file inside
@@ -331,6 +335,7 @@ impl Default for DatabaseConfig {
             max_read_result_payload_bytes: Some(DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES),
             execution_memory: executor::ExecutionMemoryConfig::default(),
             mutation_limits: hawdb_storage::mutation::MutationLimits::default(),
+            relational_work_policy: hawdb_storage::relational::RelationalWorkPolicy::default(),
             csv_import_root: None,
             csv_import_limits: executor::CsvImportLimits::default(),
             max_optimizer_groups: None,

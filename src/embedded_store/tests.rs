@@ -2100,6 +2100,7 @@ fn embedded_store_library_readiness_consumes_typed_production_resource_profile()
                 max_output_rows: 64,
                 max_output_payload_bytes: 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
             crate::ProductionEvidenceBinding {
                 identity: identity.clone(),

@@ -228,6 +228,7 @@ mod tests {
                 max_output_rows: 1,
                 max_output_payload_bytes: 1,
                 require_fully_streamed: true,
+                relational_work_policy: hawdb::RelationalWorkPolicy::default(),
             },
             evidence_binding: ProductionEvidenceBinding {
                 identity: identity.clone(),

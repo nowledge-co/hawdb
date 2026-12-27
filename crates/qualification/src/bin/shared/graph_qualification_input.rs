@@ -203,6 +203,7 @@ impl QueryLimitsInput {
                 self.max_output_payload_bytes,
             )?,
             require_fully_streamed: process.require_fully_streamed,
+            relational_work_policy: hawdb::RelationalWorkPolicy::default(),
         })
     }
 }

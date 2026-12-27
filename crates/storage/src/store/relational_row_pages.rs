@@ -222,6 +222,19 @@ impl GraphStore {
         self.legacy_relational_checkpoint_file = enabled;
     }
 
+    #[doc(hidden)]
+    pub fn set_relational_mutation_limits(
+        &mut self,
+        limits: crate::relational::RelationalMutationLimits,
+    ) {
+        self.relational_mutation_limits = limits;
+    }
+
+    #[doc(hidden)]
+    pub fn relational_mutation_limits(&self) -> crate::relational::RelationalMutationLimits {
+        self.relational_mutation_limits
+    }
+
     pub(super) fn activate_out_of_core_relational_rows(&mut self) -> crate::error::Result<()> {
         if self.residency_mode != StorageResidencyMode::OutOfCore
             || !matches!(

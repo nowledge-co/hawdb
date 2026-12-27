@@ -81,6 +81,10 @@ fn mobile_profile_uses_bounded_defaults() {
     assert_eq!(options.config.max_read_result_rows, Some(512));
     assert_eq!(options.config.mutation_limits.max_operations.get(), 25_000);
     assert_eq!(
+        options.config.relational_work_policy,
+        crate::RelationalWorkPolicy::mobile_embedded()
+    );
+    assert_eq!(
         options
             .config
             .mutation_limits
