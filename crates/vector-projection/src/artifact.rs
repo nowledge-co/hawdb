@@ -47,6 +47,16 @@ pub(crate) use admission::Unaccounted;
 
 const FOOTER_MAGIC: &[u8; 8] = b"SKRQBF01";
 const FOOTER_BYTES: u64 = 8 + 4 + FOOTER_MAGIC.len() as u64;
+
+#[cfg(feature = "storage-io")]
+pub(crate) const fn footer_magic() -> &'static [u8; 8] {
+    FOOTER_MAGIC
+}
+
+#[cfg(feature = "storage-io")]
+pub(crate) const fn footer_bytes() -> usize {
+    FOOTER_BYTES as usize
+}
 const SEGMENT_WRITE_BUFFER_BYTES: usize = 64 << 10;
 const SEGMENT_PACK_CHUNK_BYTES: usize = 8 << 10;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
