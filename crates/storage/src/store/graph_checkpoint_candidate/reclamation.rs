@@ -319,6 +319,11 @@ mod tests {
         assert_eq!(store.version_snapshot_pins.oldest_epoch(), None);
         assert!(stale.durable.wal_append_file.is_none());
         let pinned = store.checkpoint_source();
+        // Capturing a checkpoint source must not pin MVCC conflict history:
+        // foreground commits should continue staging from a constant baseline
+        // while background checkpoint preparation runs (#2163).
+        assert_eq!(store.version_snapshot_pins.oldest_epoch(), None);
+        assert_eq!(pinned.version_index.retained_history_bytes(), 0);
         let mut candidate = pinned
             .prepare_checkpoint_candidate(&catalog)
             .unwrap()
@@ -341,6 +346,118 @@ mod tests {
         drop(selected);
         drop(stale);
         drop(candidate);
+        drop(pinned);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_source_does_not_pin_mvcc_history_or_break_conflicts() {
+        let root = std::env::temp_dir().join(format!(
+            "hawdb-checkpoint-source-mvcc-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+        let first_id = store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                BTreeMap::from([("id".into(), Value::Int(0)), ("v".into(), Value::Int(0))]),
+            )
+            .unwrap();
+        let second_id = store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                BTreeMap::from([("id".into(), Value::Int(1)), ("v".into(), Value::Int(0))]),
+            )
+            .unwrap();
+        assert_eq!(store.version_snapshot_pins.oldest_epoch(), None);
+
+        let pinned = store.checkpoint_source();
+        assert_eq!(store.version_snapshot_pins.oldest_epoch(), None);
+        assert_eq!(pinned.version_index.retained_history_bytes(), 0);
+
+        // Foreground mutations while the checkpoint source is alive must stage
+        // from the constant baseline instead of accumulating prior node stamps.
+        for v in 1..=8 {
+            store
+                .commit_mutations(
+                    &mut catalog,
+                    vec![GraphMutation::SetNodeProperty {
+                        label: "Memory".into(),
+                        filter: Some(PropertyFilter::IdEq {
+                            value: Value::Int(v % 2),
+                        }),
+                        property: "v".into(),
+                        value: Value::Int(v),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(store.version_snapshot_pins.oldest_epoch(), None);
+            assert!(
+                store.version_index.len() <= 2,
+                "expected baseline staging while checkpoint_source is alive, got {} stamps",
+                store.version_index.len()
+            );
+        }
+
+        // Concurrent writable transactions must still detect MVCC conflicts
+        // while the checkpoint source remains alive.
+        let mut tx1 = store.begin_mutation_transaction(&catalog);
+        let mut tx2 = store.begin_mutation_transaction(&catalog);
+        tx1.stage_mutation_with_limits(
+            GraphMutation::SetNodeProperty {
+                label: "Memory".into(),
+                filter: Some(PropertyFilter::IdEq {
+                    value: Value::Int(0),
+                }),
+                property: "v".into(),
+                value: Value::Int(100),
+            },
+            MutationLimits::default(),
+        )
+        .unwrap();
+        tx2.stage_mutation_with_limits(
+            GraphMutation::SetNodeProperty {
+                label: "Memory".into(),
+                filter: Some(PropertyFilter::IdEq {
+                    value: Value::Int(0),
+                }),
+                property: "v".into(),
+                value: Value::Int(200),
+            },
+            MutationLimits::default(),
+        )
+        .unwrap();
+        store
+            .commit_mutation_transaction_and_relational(
+                &mut catalog,
+                tx1,
+                RelationalTransaction::default(),
+                MutationLimits::default(),
+            )
+            .unwrap();
+        let err = store
+            .commit_mutation_transaction_and_relational(
+                &mut catalog,
+                tx2,
+                RelationalTransaction::default(),
+                MutationLimits::default(),
+            )
+            .unwrap_err();
+        assert!(err.is_retryable_transaction_conflict(), "{err:?}");
+        assert_eq!(
+            store.node(first_id).unwrap().properties["v"],
+            Value::Int(100)
+        );
+        assert_eq!(
+            store.node(second_id).unwrap().properties["v"],
+            Value::Int(7)
+        );
+        assert_eq!(store.version_snapshot_pins.oldest_epoch(), None);
+
         drop(pinned);
         drop(store);
         fs::remove_dir_all(root).unwrap();
