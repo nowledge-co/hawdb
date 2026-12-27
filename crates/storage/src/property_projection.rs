@@ -755,11 +755,21 @@ impl PersistentPropertyProjectionManifest {
         property: &str,
         kind: PersistentPropertyProjectionKind,
     ) -> bool {
-        matches!(
-            kind,
-            PersistentPropertyProjectionKind::RelationshipEquality
-                | PersistentPropertyProjectionKind::RelationshipRange
-        ) && self.supports(LabelId(rel_type.0), property, kind)
+        let label_id = LabelId(rel_type.0);
+        match kind {
+            PersistentPropertyProjectionKind::RelationshipEquality => {
+                self.supports(label_id, property, kind)
+            }
+            PersistentPropertyProjectionKind::RelationshipRange => {
+                self.supports(label_id, property, kind)
+                    || self.supports(
+                        label_id,
+                        property,
+                        PersistentPropertyProjectionKind::RelationshipEquality,
+                    )
+            }
+            _ => false,
+        }
     }
 
     pub fn encode(&self) -> Result<String, PersistentPropertyProjectionError> {
@@ -3298,6 +3308,22 @@ impl PersistentPropertyProjectionReader {
         )
     }
 
+    fn resolve_relationship_range_kind(
+        &self,
+        rel_type: RelTypeId,
+        property: &str,
+    ) -> PersistentPropertyProjectionKind {
+        if self.manifest.supports(
+            LabelId(rel_type.0),
+            property,
+            PersistentPropertyProjectionKind::RelationshipRange,
+        ) {
+            PersistentPropertyProjectionKind::RelationshipRange
+        } else {
+            PersistentPropertyProjectionKind::RelationshipEquality
+        }
+    }
+
     pub fn scan_relationship_range_candidates(
         &self,
         rel_type: RelTypeId,
@@ -3312,11 +3338,12 @@ impl PersistentPropertyProjectionReader {
         (PersistentPropertyProjectionReadReport, CanonicalScanControl),
         PersistentPropertyProjectionError,
     > {
+        let kind = self.resolve_relationship_range_kind(rel_type, property);
         self.scan_candidates(
             LabelId(rel_type.0),
             property,
-            PersistentPropertyProjectionKind::RelationshipRange,
-            |value| range_bounds_match(value, lower, upper),
+            kind,
+            |value| is_range_value(value) && range_bounds_match(value, lower, upper),
             |block| range_block_match(block, lower, upper),
             &mut |id| consumer(RelId(id.0)),
         )
@@ -3345,12 +3372,10 @@ impl PersistentPropertyProjectionReader {
         upper: Option<&(Value, bool)>,
     ) -> Result<(u64, PersistentPropertyProjectionReadReport), PersistentPropertyProjectionError>
     {
-        self.estimate_matching_entries(
-            PersistentPropertyProjectionKind::RelationshipRange,
-            LabelId(rel_type.0),
-            property,
-            |block| range_block_match(block, lower, upper),
-        )
+        let kind = self.resolve_relationship_range_kind(rel_type, property);
+        self.estimate_matching_entries(kind, LabelId(rel_type.0), property, |block| {
+            range_block_match(block, lower, upper)
+        })
     }
 
     pub fn scan_full_text_token_candidates(
@@ -7678,5 +7703,375 @@ mod tests {
             )
         ));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn relationship_equality_mixed_variants_serve_range_queries_without_false_pruning() {
+        let root = checkpoint_unit_directory();
+        let path = root.join("mixed-rel-eq.hawdb");
+        let descriptor_paths = test_descriptor_paths(&root, "mixed-rel-eq");
+        let definitions = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(1),
+            property: "v".to_string(),
+            kind: PersistentPropertyProjectionKind::RelationshipEquality,
+            complete: false,
+        }];
+        let parse_temporal = |tag: &str, text: &str| {
+            hawdb_core::temporal::from_json_tag(tag, text)
+                .unwrap()
+                .unwrap()
+        };
+        let values = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int(-10),
+            Value::Int(5),
+            Value::Int(20),
+            Value::Float(-0.5),
+            Value::Float(5.0),
+            Value::Float(20.5),
+            Value::String("a".to_string()),
+            Value::String("m".to_string()),
+            Value::String("z".to_string()),
+            Value::Binary(vec![1, 2, 3]),
+            Value::List(vec![Value::Int(1), Value::Int(2)]),
+            Value::Map(BTreeMap::from([("k".to_string(), Value::Int(1))])),
+            parse_temporal("$date", "2024-01-10"),
+            parse_temporal("$date", "2024-06-15"),
+            parse_temporal("$localtime", "08:30:00"),
+            parse_temporal("$localdatetime", "2024-06-15T08:30:00"),
+            parse_temporal("$datetime", "2024-01-10T00:00:00Z"),
+            parse_temporal("$datetime", "2024-06-15T12:00:00Z"),
+            parse_temporal("$duration", "P1DT2H"),
+            Value::Decimal("-100.50".parse().unwrap()),
+            Value::Decimal("5.00".parse().unwrap()),
+            Value::Decimal("9007199254740993.01".parse().unwrap()),
+        ];
+        let records = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let mut rel = relationship(index as u64 + 1, 0);
+                rel.properties.insert("v".to_string(), value.clone());
+                PersistentPropertyProjectionRecord::Relationship(rel)
+            })
+            .collect::<Vec<_>>();
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(256).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions,
+                records.into_iter().map(Ok),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    descriptor_paths.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+        assert!(
+            output.manifest.block_count >= 3,
+            "expected mixed variants to span multiple blocks, got {}",
+            output.manifest.block_count
+        );
+        assert!(output
+            .manifest
+            .definitions
+            .iter()
+            .all(|d| d.kind == PersistentPropertyProjectionKind::RelationshipEquality));
+        assert!(output.manifest.supports_relationship(
+            RelTypeId(1),
+            "v",
+            PersistentPropertyProjectionKind::RelationshipEquality,
+        ));
+        assert!(output.manifest.supports_relationship(
+            RelTypeId(1),
+            "v",
+            PersistentPropertyProjectionKind::RelationshipRange,
+        ));
+
+        let reader = PersistentPropertyProjectionReader::open(
+            &path,
+            output.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                descriptor_paths,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(91),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        let queries = [
+            // Cross-numeric ranges (Int / Float / Decimal)
+            (Some((Value::Int(5), true)), Some((Value::Int(20), true))),
+            (
+                Some((Value::Int(5), false)),
+                Some((Value::Float(20.5), true)),
+            ),
+            (
+                Some((Value::Decimal("-100.50".parse().unwrap()), true)),
+                Some((Value::Float(5.0), true)),
+            ),
+            (Some((Value::Int(100), false)), None),
+            (None, Some((Value::Float(-0.5), false))),
+            // String ranges (including below-min / above-max pruning)
+            (
+                Some((Value::String("b".to_string()), true)),
+                Some((Value::String("y".to_string()), true)),
+            ),
+            (None, Some((Value::String("0".to_string()), true))),
+            (Some((Value::String("zz".to_string()), true)), None),
+            // Temporal ranges
+            (
+                Some((parse_temporal("$date", "2024-01-10"), false)),
+                Some((parse_temporal("$date", "2024-12-31"), true)),
+            ),
+            (
+                Some((parse_temporal("$datetime", "2024-01-01T00:00:00Z"), true)),
+                Some((parse_temporal("$datetime", "2024-06-15T12:00:00Z"), false)),
+            ),
+            // Non-range bounds must return empty without leaking non-range variants
+            (
+                Some((Value::Bool(false), true)),
+                Some((Value::Bool(true), true)),
+            ),
+            (
+                Some((parse_temporal("$duration", "PT1S"), true)),
+                Some((parse_temporal("$duration", "P10D"), true)),
+            ),
+        ];
+        let mut saw_pruned_block = false;
+        for (lower, upper) in queries {
+            let mut expected = values
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| {
+                    is_range_value(value)
+                        && range_bounds_match(value, lower.as_ref(), upper.as_ref())
+                })
+                .map(|(index, _)| index as u64 + 1)
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+
+            let mut actual = Vec::new();
+            let (report, _) = reader
+                .scan_relationship_range_candidates(
+                    RelTypeId(1),
+                    "v",
+                    lower.as_ref(),
+                    upper.as_ref(),
+                    |id| {
+                        actual.push(id.0);
+                        Ok(CanonicalScanControl::Continue)
+                    },
+                )
+                .unwrap();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "range {lower:?}..{upper:?}");
+            assert_eq!(report.candidates_returned, expected.len() as u64);
+            if report.blocks_pruned > 0 {
+                saw_pruned_block = true;
+            }
+
+            let (estimate, estimate_report) = reader
+                .estimate_relationship_range_entries(
+                    RelTypeId(1),
+                    "v",
+                    lower.as_ref(),
+                    upper.as_ref(),
+                )
+                .unwrap();
+            assert!(
+                estimate >= expected.len() as u64,
+                "estimate {estimate} < exact {} for {lower:?}..{upper:?}",
+                expected.len()
+            );
+            assert!(estimate <= values.len() as u64);
+            assert_eq!(estimate_report.blocks_pruned, report.blocks_pruned);
+        }
+        assert!(
+            saw_pruned_block,
+            "expected at least one out-of-range query to prune blocks in kind 5"
+        );
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relationship_range_prefers_legacy_kind_6_and_reads_legacy_only_artifacts() {
+        let root = checkpoint_unit_directory();
+        // Part A: Artifact with legacy kind=6 only (no kind=5).
+        let legacy_path = root.join("legacy-only.hawdb");
+        let legacy_desc = test_descriptor_paths(&root, "legacy-only");
+        let legacy_defs = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(2),
+            property: "w".to_string(),
+            kind: PersistentPropertyProjectionKind::RelationshipRange,
+            complete: false,
+        }];
+        let legacy_records = (1..=3u64)
+            .map(|id| {
+                let mut rel = relationship(id + 200, 0);
+                rel.rel_type = RelTypeId(2);
+                rel.properties
+                    .insert("w".to_string(), Value::Int((id * 10) as i64));
+                PersistentPropertyProjectionRecord::Relationship(rel)
+            })
+            .collect::<Vec<_>>();
+        let legacy_out =
+            PersistentPropertyProjectionWriter::new(PersistentPropertyProjectionConfig::default())
+                .write_fallible(
+                    &legacy_path,
+                    ManifestGeneration(1),
+                    1,
+                    legacy_defs,
+                    legacy_records.into_iter().map(Ok),
+                    PersistentPropertyProjectionDescriptorTree::new(
+                        legacy_desc.clone(),
+                        GraphDescriptorTreeBuildConfig::default(),
+                    ),
+                )
+                .unwrap();
+        assert!(legacy_out.manifest.supports_relationship(
+            RelTypeId(2),
+            "w",
+            PersistentPropertyProjectionKind::RelationshipRange,
+        ));
+        assert!(!legacy_out.manifest.supports_relationship(
+            RelTypeId(2),
+            "w",
+            PersistentPropertyProjectionKind::RelationshipEquality,
+        ));
+        let legacy_reader = PersistentPropertyProjectionReader::open(
+            &legacy_path,
+            legacy_out.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                legacy_desc,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(92),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        let mut legacy_hits = Vec::new();
+        legacy_reader
+            .scan_relationship_range_candidates(
+                RelTypeId(2),
+                "w",
+                Some(&(Value::Int(15), true)),
+                Some(&(Value::Int(30), true)),
+                |id| {
+                    legacy_hits.push(id.0);
+                    Ok(CanonicalScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(legacy_hits, vec![202, 203]);
+        let (legacy_estimate, _) = legacy_reader
+            .estimate_relationship_range_entries(
+                RelTypeId(2),
+                "w",
+                Some(&(Value::Int(15), true)),
+                Some(&(Value::Int(30), true)),
+            )
+            .unwrap();
+        assert_eq!(legacy_estimate, 3);
+        drop(legacy_reader);
+
+        // Part B: Artifact with both kind=5 and kind=6 where kind=6 has a distinct
+        // block count / entry set (via a non-range value excluded from kind=6).
+        // Verify range scans & estimates select kind=6 over kind=5.
+        let both_path = root.join("both-kinds.hawdb");
+        let both_desc = test_descriptor_paths(&root, "both-kinds");
+        let both_defs = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(3),
+                property: "w".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipEquality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(3),
+                property: "w".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipRange,
+                complete: false,
+            },
+        ];
+        let mut both_records = Vec::new();
+        for (id, value) in [
+            (301, Value::Null),
+            (302, Value::Bool(true)),
+            (303, Value::Int(10)),
+            (304, Value::Int(20)),
+        ] {
+            let mut rel = relationship(id, 0);
+            rel.rel_type = RelTypeId(3);
+            rel.properties.insert("w".to_string(), value);
+            both_records.push(PersistentPropertyProjectionRecord::Relationship(rel));
+        }
+        let both_out =
+            PersistentPropertyProjectionWriter::new(PersistentPropertyProjectionConfig::default())
+                .write_fallible(
+                    &both_path,
+                    ManifestGeneration(2),
+                    2,
+                    both_defs,
+                    both_records.into_iter().map(Ok),
+                    PersistentPropertyProjectionDescriptorTree::new(
+                        both_desc.clone(),
+                        GraphDescriptorTreeBuildConfig::default(),
+                    ),
+                )
+                .unwrap();
+        let both_reader = PersistentPropertyProjectionReader::open(
+            &both_path,
+            both_out.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                both_desc,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(93),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            both_reader.resolve_relationship_range_kind(RelTypeId(3), "w"),
+            PersistentPropertyProjectionKind::RelationshipRange
+        );
+        let (both_estimate, _) = both_reader
+            .estimate_relationship_range_entries(
+                RelTypeId(3),
+                "w",
+                Some(&(Value::Int(10), true)),
+                Some(&(Value::Int(20), true)),
+            )
+            .unwrap();
+        // kind=6 excludes Null and Bool(true), so it holds only the 2 Int entries.
+        assert_eq!(both_estimate, 2);
+        let mut both_hits = Vec::new();
+        both_reader
+            .scan_relationship_range_candidates(
+                RelTypeId(3),
+                "w",
+                Some(&(Value::Int(10), true)),
+                Some(&(Value::Int(20), true)),
+                |id| {
+                    both_hits.push(id.0);
+                    Ok(CanonicalScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(both_hits, vec![303, 304]);
+        drop(both_reader);
+        fs::remove_dir_all(root).unwrap();
     }
 }

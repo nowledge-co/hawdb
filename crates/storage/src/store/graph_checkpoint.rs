@@ -343,23 +343,21 @@ fn push_relationship_property_projection_definitions(
     property: &str,
     work: &crate::background::CheckpointDecodeContext,
 ) -> Result<()> {
-    for kind in [
-        PersistentPropertyProjectionKind::RelationshipEquality,
-        PersistentPropertyProjectionKind::RelationshipRange,
-    ] {
-        push_property_projection_definition(
-            definitions,
-            admission,
-            PersistentPropertyProjectionDefinition {
-                label_id: LabelId(rel_type.0),
-                property: work.string(property)?,
-                kind,
-                complete: false,
-            },
-            work,
-        )?;
-    }
-    Ok(())
+    // Emit only `RelationshipEquality` (kind 5): it stores every value in the
+    // same sorted block layout as `RelationshipRange` (kind 6), so range
+    // reads fall back to kind 5 with `is_range_value` filtering while cutting
+    // relationship property projection disk usage in half.
+    push_property_projection_definition(
+        definitions,
+        admission,
+        PersistentPropertyProjectionDefinition {
+            label_id: LabelId(rel_type.0),
+            property: work.string(property)?,
+            kind: PersistentPropertyProjectionKind::RelationshipEquality,
+            complete: false,
+        },
+        work,
+    )
 }
 
 impl GraphStore {
