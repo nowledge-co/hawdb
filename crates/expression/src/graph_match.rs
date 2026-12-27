@@ -91,11 +91,12 @@ pub struct GraphMatchHashJoin {
     pub probe_conjuncts: usize,
 }
 
-/// `variable IN column` evaluated as a WHERE conjunct, where `variable` is
-/// a graph variable and `column` a row column, such as `friend IN friends`
-/// after `collect(friend) AS friends`. A node's value carries its `_id`, so
-/// only list elements with the node's id can equal it: an executor may
-/// reject a candidate whose id no element has before reading its record.
+/// `variable IN column` or `id(variable) IN column` evaluated as a WHERE
+/// conjunct, where `variable` is a graph variable and `column` a row column,
+/// such as `friend IN friends` after `collect(friend) AS friends` (or its
+/// identity-rewritten form `id(friend) IN friends` after `collect(id(friend))`).
+/// An executor may reject a candidate whose id no element has before reading
+/// its record.
 pub fn membership_conjunct(predicate: &Predicate) -> Option<(&str, &str)> {
     let Predicate::ExpressionEq {
         expression:
@@ -111,7 +112,8 @@ pub fn membership_conjunct(predicate: &Predicate) -> Option<(&str, &str)> {
     };
     match (left.as_ref(), right.as_ref()) {
         (
-            crate::ProjectionExpression::Variable { variable },
+            crate::ProjectionExpression::Variable { variable }
+            | crate::ProjectionExpression::Id { variable },
             crate::ProjectionExpression::Column(column),
         ) => Some((variable, column)),
         _ => None,

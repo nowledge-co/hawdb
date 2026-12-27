@@ -51,6 +51,7 @@ use hawdb_plan_cypher::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod collect_identity;
 #[cfg(test)]
 mod tests;
 
@@ -167,12 +168,13 @@ impl Demand {
 /// Fills `projected_nodes` for every `GraphMatchExec` the analysis reaches,
 /// and records one decision naming them.
 pub(super) fn project_graph_match_reads(
-    plan: PhysicalPlan,
+    mut plan: PhysicalPlan,
     decisions: &mut Vec<String>,
 ) -> PhysicalPlan {
     if !returns_values(&plan) {
         return plan;
     }
+    collect_identity::rewrite_identity_only_collects(&mut plan, decisions);
     let mut walk = Walk::default();
     let plan = project(plan, Demand::default(), false, &mut walk);
     if !walk.projected.is_empty() {

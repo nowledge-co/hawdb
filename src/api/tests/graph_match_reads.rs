@@ -483,6 +483,82 @@ fn with_distinct_and_group_keys_avoid_full_node_reads_for_identity_and_projected
     assert_eq!(reads.full_nodes, 0, "{reads:?}");
 }
 
+#[test]
+fn comparison_only_collect_avoids_full_node_reads_and_preserves_semantics() {
+    // `WITH collect(f) AS fs ... WHERE y IN fs` rewrites to identity-only `collect(id(f))`
+    // and `id(y) IN fs`, reading zero full nodes on both resident and out-of-core stores.
+    let query = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f) WITH collect(f) AS fs \
+         MATCH (x:Person)-[:KNOWS]->(y) WHERE y IN fs \
+         RETURN x.id AS x, y.id AS y"
+    );
+    let plan = explain_plan(&query);
+    assert!(plan.contains(r#""f": {}"#), "{plan}");
+    let reads = check(
+        &query,
+        &[
+            "x=Int(1), y=Int(2)",
+            "x=Int(1), y=Int(3)",
+            "x=Int(3), y=Int(3)",
+        ],
+        false,
+    );
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // `collect(DISTINCT f)` used only inside `RETURN y IN fs AS hit` also avoids full reads.
+    let distinct_in = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f) WITH collect(DISTINCT f) AS fs \
+         MATCH (x:Person {{id: 2}})-[:KNOWS]->(y) RETURN y.id AS y, y IN fs AS hit"
+    );
+    let reads = check(&distinct_in, &["y=Int(4), hit=Bool(false)"], false);
+    assert_eq!(reads.full_nodes, 0, "{reads:?}");
+
+    // Returning `fs` (or accessing properties via list comprehension) keeps full node records.
+    let mut db = Database::new();
+    populate(&mut db);
+    let returned = format!("{START}MATCH (s)-[:KNOWS]->(f) RETURN collect(f) AS fs");
+    let (rows, reads) = run(&mut db, &returned, &BTreeMap::new());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].matches("\"bio\"").count(), 2, "{}", rows[0]);
+    assert!(reads.full_nodes >= 2, "{reads:?}");
+
+    let names = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f) WITH collect(f) AS fs \
+         RETURN [z IN fs | z.name] AS names"
+    );
+    let (rows, reads) = run(&mut db, &names, &BTreeMap::new());
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].contains("p2") && rows[0].contains("p3"),
+        "{}",
+        rows[0]
+    );
+    assert!(reads.full_nodes >= 2, "{reads:?}");
+
+    // Cross-kind comparison (`Relationship` vs collected `Node`s) must stay false.
+    let cross_kind = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f) WITH collect(f) AS fs \
+         MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r IN fs RETURN count(*) AS c"
+    );
+    let (rows, _) = run(&mut db, &cross_kind, &BTreeMap::new());
+    assert_eq!(rows, vec!["c=Int(0)"]);
+
+    // 3VL with `OPTIONAL MATCH` NULLs: `NULL IN []` is false, `NULL IN [node]` is NULL.
+    let null_in_empty = format!(
+        "{START}MATCH (s)-[:MISSING]->(f) WITH collect(f) AS fs \
+         OPTIONAL MATCH (s)-[:MISSING]->(y) RETURN y IN fs AS hit"
+    );
+    let (rows, _) = run(&mut db, &null_in_empty, &BTreeMap::new());
+    assert_eq!(rows, vec!["hit=Bool(false)"]);
+
+    let null_in_nonempty = format!(
+        "{START}MATCH (s)-[:KNOWS]->(f) WITH collect(f) AS fs \
+         OPTIONAL MATCH (s)-[:MISSING]->(y) RETURN y IN fs AS hit"
+    );
+    let (rows, _) = run(&mut db, &null_in_nonempty, &BTreeMap::new());
+    assert_eq!(rows, vec!["hit=Null"]);
+}
+
 fn explain_plan(query: &str) -> String {
     let mut db = Database::new();
     populate(&mut db);
