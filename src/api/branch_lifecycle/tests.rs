@@ -2616,3 +2616,32 @@ fn use_branch_preserves_wal_sync_telemetry_enabled() {
     database.use_branch(BranchSelector::Id(main.id)).unwrap();
     assert!(!database.wal_sync_metrics().unwrap().enabled);
 }
+
+#[test]
+fn branch_catalog_path_is_cached_as_shared_arc_across_transactions() {
+    let (_path, database, _main) = initialized_database();
+    let expected = database.branch_catalog_path().unwrap();
+    let runtime = database.runtime.get().unwrap();
+    let first = database.branch_catalog_path_from_runtime(&runtime).unwrap();
+    let second = database.branch_catalog_path_from_runtime(&runtime).unwrap();
+    assert_eq!(first.as_ref(), expected.as_path());
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(database
+        .branch_catalog_path
+        .as_ref()
+        .is_some_and(|cached| Arc::ptr_eq(cached, &first)));
+    let root = database.project_root_path.as_deref().unwrap();
+    assert_eq!(
+        join_branch_catalog_path(root).as_ref(),
+        root.join(BRANCH_DIRECTORY)
+            .join(BRANCH_CATALOG_FILE)
+            .as_path()
+    );
+    let in_memory = Database::new();
+    assert!(in_memory.branch_catalog_path.is_none());
+    let mem_runtime = in_memory.runtime.get().unwrap();
+    assert!(matches!(
+        in_memory.branch_catalog_path_from_runtime(&mem_runtime),
+        Err(BranchLifecycleError::InMemoryDatabase)
+    ));
+}

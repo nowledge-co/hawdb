@@ -422,6 +422,7 @@ impl Eq for DatabaseInstanceIdentity {}
 pub struct Database {
     runtime: runtime_cell::BranchRuntimeCell,
     project_root_path: Option<PathBuf>,
+    branch_catalog_path: Option<Arc<Path>>,
     branch_create_recovery: Option<BranchCreateRecoveryReport>,
     durability: DurabilityPolicy,
     slow_query_log: Arc<SharedState<system_sql::SlowQueryLog>>,
@@ -680,7 +681,7 @@ pub(super) struct DatabaseTransactionRuntime {
     optimizer_planning_cache: SharedState<OptimizerPlanningCache>,
     config: DatabaseConfig,
     system_variables: QuerySystemVariables,
-    branch_catalog_path: Option<PathBuf>,
+    branch_catalog_path: Option<Arc<Path>>,
     current_branch: Option<branch_lifecycle::CurrentBranch>,
 }
 
@@ -765,7 +766,7 @@ pub struct DatabaseReadTransaction<S: crate::executor::ExecutionStore = GraphSto
     slow_query_snapshot: Vec<system_sql::SlowQueryRecord>,
     statement_summary_snapshot: Vec<system_sql::StatementSummaryRecord>,
     config: DatabaseConfig,
-    branch_catalog_path: Option<PathBuf>,
+    branch_catalog_path: Option<Arc<Path>>,
     current_branch: Option<branch_lifecycle::CurrentBranch>,
     projection_relational: Option<ProjectionRelationalReadSnapshot>,
     task_context: Option<hawdb_core::RuntimeTaskContext>,
@@ -928,6 +929,7 @@ impl Default for Database {
                 },
             ),
             project_root_path: None,
+            branch_catalog_path: None,
 
             durability: DurabilityPolicy::default(),
 

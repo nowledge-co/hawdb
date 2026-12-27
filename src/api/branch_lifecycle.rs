@@ -19,7 +19,8 @@ use hawdb_storage::branch_head;
 pub use hawdb_storage::branch_reclamation::{BranchReclamationLimits, BranchReclamationReport};
 use hawdb_storage::ownership::DatabaseDirectoryLease;
 use std::fmt::{self, Display, Formatter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const BRANCH_DIRECTORY: &str = "branches";
 const BRANCH_CATALOG_FILE: &str = "catalog.hawdb";
@@ -276,6 +277,20 @@ fn request_fingerprint(request: &BranchCreateRequest) -> [u8; 32] {
     *hawdb_integrity::sha256(&encoded).as_bytes()
 }
 
+pub(super) fn join_branch_catalog_path(root: &Path) -> Arc<Path> {
+    let capacity = root
+        .as_os_str()
+        .len()
+        .saturating_add(BRANCH_DIRECTORY.len())
+        .saturating_add(BRANCH_CATALOG_FILE.len())
+        .saturating_add(2);
+    let mut path = PathBuf::with_capacity(capacity);
+    path.push(root);
+    path.push(BRANCH_DIRECTORY);
+    path.push(BRANCH_CATALOG_FILE);
+    Arc::from(path)
+}
+
 impl Database {
     fn project_metadata_for_mutation(
         &self,
@@ -442,13 +457,16 @@ impl Database {
     pub(super) fn branch_catalog_path_from_runtime(
         &self,
         runtime: &super::runtime_cell::AdmittedBranchRuntime,
-    ) -> Result<PathBuf, BranchLifecycleError> {
+    ) -> Result<Arc<Path>, BranchLifecycleError> {
+        if let Some(path) = self.branch_catalog_path.as_ref() {
+            return Ok(Arc::clone(path));
+        }
         let root = self
             .project_root_path
             .as_deref()
             .or_else(|| runtime.store.durable_root_path())
             .ok_or(BranchLifecycleError::InMemoryDatabase)?;
-        Ok(root.join(BRANCH_DIRECTORY).join(BRANCH_CATALOG_FILE))
+        Ok(join_branch_catalog_path(root))
     }
 
     fn admit_branch_record(
@@ -565,6 +583,7 @@ impl Database {
             super::configure_relational_fast_paths(&mut runtime.store, &self.config);
         }
         candidate.project_root_path = self.project_root_path.clone();
+        candidate.branch_catalog_path = self.branch_catalog_path.clone();
         candidate.durability = self.durability;
         candidate.local_qos_scheduler = self.local_qos_scheduler.clone();
         if let Some(governor) = &self.runtime_governor {

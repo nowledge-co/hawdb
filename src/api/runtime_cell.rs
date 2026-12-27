@@ -726,6 +726,7 @@ fn recover_default_branch(
         runtime.branch_selection = Some(BranchSelection { record });
     }
     candidate.project_root_path = Some(root.to_path_buf());
+    candidate.branch_catalog_path = Some(super::branch_lifecycle::join_branch_catalog_path(root));
     candidate.durability = pending.durability;
     candidate.local_qos_scheduler = pending.scheduler.clone();
     if let Some(governor) = &pending.governor {
