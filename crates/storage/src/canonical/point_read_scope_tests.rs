@@ -713,3 +713,107 @@ fn single_walk_projection_equals_the_two_walk_reference() {
     );
     assert_eq!(located, (selections.len() - 2) * RECORDS);
 }
+
+#[test]
+fn validated_projection_early_exit_matches_full_walk_and_allocates_zero_bytes() {
+    let mut properties = BTreeMap::new();
+    for i in 0..64 {
+        properties.insert(format!("p{i:02}"), Value::String("v".repeat(32)));
+    }
+    let node = NodeRecord {
+        id: NodeId(7),
+        labels: BTreeSet::from([LabelId(1), LabelId(2)]),
+        properties,
+    };
+    let mut dict = PropertyKeyDictionary::default();
+    let payload_dict = encode_node_with_property_spills(&node, None, Some(&mut dict)).unwrap();
+    let keys = dict.into_keys();
+    let payload_raw = encode_node_with_property_spills(&node, None, None).unwrap();
+
+    let empty = BTreeSet::new();
+    let first = BTreeSet::from(["p00".to_string()]);
+    let ten: BTreeSet<String> = (0..10).map(|i| format!("p{i:02}")).collect();
+    let missing = BTreeSet::from(["p00".to_string(), "zzz_missing".to_string()]);
+
+    for (payload, property_keys) in [
+        (payload_dict.as_slice(), Some(keys.values.as_slice())),
+        (payload_raw.as_slice(), None),
+    ] {
+        for required in [&empty, &first, &ten, &missing] {
+            let full_bytes =
+                node_payload_allocation_bytes(payload, property_keys, None, Some(required), false)
+                    .unwrap();
+            let fast_bytes =
+                node_payload_allocation_bytes(payload, property_keys, None, Some(required), true)
+                    .unwrap();
+            assert_eq!(fast_bytes, full_bytes);
+
+            let full = decode_projected_node_with_property_spills(
+                7,
+                payload,
+                None,
+                property_keys,
+                required,
+                false,
+            )
+            .unwrap();
+            let fast = decode_projected_node_with_property_spills(
+                7,
+                payload,
+                None,
+                property_keys,
+                required,
+                true,
+            )
+            .unwrap();
+            assert_eq!(fast, full);
+
+            if required.len() <= LOCATED_SELECTION_CAPACITY {
+                let located = SelectedNodeValues::locate(payload, property_keys, None, required)
+                    .unwrap()
+                    .expect("within capacity");
+                assert_eq!(located.allocation_bytes, full_bytes);
+                assert_eq!(located.decode(NodeId(7), payload, None).unwrap(), full);
+            } else {
+                assert!(
+                    SelectedNodeValues::locate(payload, property_keys, None, required)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+
+        // Exact 0-byte allocation check on validated locate & allocation preflight.
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        let _ = SelectedNodeValues::locate(payload, property_keys, None, &empty).unwrap();
+        let _ = SelectedNodeValues::locate(payload, property_keys, None, &first).unwrap();
+        let _ = node_payload_allocation_bytes(payload, property_keys, None, Some(&empty), true)
+            .unwrap();
+        let _ = node_payload_allocation_bytes(payload, property_keys, None, Some(&first), true)
+            .unwrap();
+        let _ =
+            node_payload_allocation_bytes(payload, property_keys, None, Some(&ten), true).unwrap();
+        assert_eq!(obs.finish_bytes(), 0);
+    }
+
+    // Unvalidated decode/preflight still reject trailing garbage even when `required` hits early.
+    let mut corrupt = payload_dict.clone();
+    corrupt.push(0xAA);
+    assert!(node_payload_allocation_bytes(
+        &corrupt,
+        Some(keys.values.as_slice()),
+        None,
+        Some(&first),
+        false,
+    )
+    .is_err());
+    assert!(decode_projected_node_with_property_spills(
+        7,
+        &corrupt,
+        None,
+        Some(keys.values.as_slice()),
+        &first,
+        false,
+    )
+    .is_err());
+}

@@ -4590,47 +4590,49 @@ impl<'k> SelectedNodeValues<'k> {
         let mut values = [("", 0); LOCATED_SELECTION_CAPACITY];
         let mut selected = 0usize;
         let mut bytes = 0usize;
-        for _ in 0..cursor.read_varint_u32()? {
-            let key = match property_keys {
-                Some(keys) => keys
-                    .get(cursor.read_varint_u32()? as usize)
-                    .ok_or_else(|| {
-                        CanonicalSegmentError::Corrupt(
-                            "unknown property key in allocation preflight".into(),
-                        )
-                    })?
-                    .as_str(),
-                None => {
-                    let length = cursor.read_varint_u32()? as usize;
-                    std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
-                        CanonicalSegmentError::Corrupt(
-                            "invalid UTF-8 property key in allocation preflight".into(),
-                        )
-                    })?
-                }
-            };
-            if required.contains(key) {
-                let Some(slot) = values.get_mut(selected) else {
-                    return Ok(None);
+        if !required.is_empty() {
+            let mut stopped_early = false;
+            for _ in 0..cursor.read_varint_u32()? {
+                let key = match property_keys {
+                    Some(keys) => keys
+                        .get(cursor.read_varint_u32()? as usize)
+                        .ok_or_else(|| {
+                            CanonicalSegmentError::Corrupt(
+                                "unknown property key in allocation preflight".into(),
+                            )
+                        })?
+                        .as_str(),
+                    None => {
+                        let length = cursor.read_varint_u32()? as usize;
+                        std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
+                            CanonicalSegmentError::Corrupt(
+                                "invalid UTF-8 property key in allocation preflight".into(),
+                            )
+                        })?
+                    }
                 };
-                *slot = (key, cursor.offset);
-                selected += 1;
-                bytes =
-                    bytes
-                        .saturating_add(key.len())
-                        .saturating_add(encoded_value_allocation_bytes(
-                            &mut cursor,
-                            1,
-                            property_spills,
-                        )?);
-            } else {
-                skip_validated_value(&mut cursor, 1)?;
+                if required.contains(key) {
+                    let Some(slot) = values.get_mut(selected) else {
+                        return Ok(None);
+                    };
+                    *slot = (key, cursor.offset);
+                    selected += 1;
+                    bytes = bytes.saturating_add(key.len()).saturating_add(
+                        encoded_value_allocation_bytes(&mut cursor, 1, property_spills)?,
+                    );
+                    if selected == required.len() {
+                        stopped_early = true;
+                        break;
+                    }
+                } else {
+                    skip_validated_value(&mut cursor, 1)?;
+                }
             }
-        }
-        if !cursor.is_empty() {
-            return Err(CanonicalSegmentError::Corrupt(
-                "record allocation preflight has trailing bytes".into(),
-            ));
+            if !stopped_early && !cursor.is_empty() {
+                return Err(CanonicalSegmentError::Corrupt(
+                    "record allocation preflight has trailing bytes".into(),
+                ));
+            }
         }
         let allocation_bytes = std::mem::size_of::<ProjectedNodeRecord>()
             .saturating_add(label_count.saturating_mul(128))
@@ -4773,6 +4775,10 @@ fn record_properties_allocation_bytes(
 ) -> Result<usize, CanonicalSegmentError> {
     let mut bytes = 0usize;
     let mut selected = 0usize;
+    if values_validated && required_properties.is_some_and(BTreeSet::is_empty) {
+        return Ok(hawdb_core::ids::property_container_allocation_bytes(0));
+    }
+    let mut stopped_early = false;
     for _ in 0..cursor.read_varint_u32()? {
         let key = if let Some(keys) = property_keys {
             keys.get(cursor.read_varint_u32()? as usize)
@@ -4795,6 +4801,10 @@ fn record_properties_allocation_bytes(
             bytes = bytes
                 .saturating_add(key.len())
                 .saturating_add(encoded_value_allocation_bytes(cursor, 1, property_spills)?);
+            if values_validated && required_properties.is_some_and(|req| selected == req.len()) {
+                stopped_early = true;
+                break;
+            }
         } else if values_validated {
             skip_validated_value(cursor, 1)?;
         } else {
@@ -4805,7 +4815,7 @@ fn record_properties_allocation_bytes(
             )?;
         }
     }
-    if !cursor.is_empty() {
+    if !stopped_early && !cursor.is_empty() {
         return Err(CanonicalSegmentError::Corrupt(
             "record allocation preflight has trailing bytes".into(),
         ));
@@ -4831,14 +4841,14 @@ fn decode_projected_node_with_property_spills(
     for _ in 0..label_count {
         labels.insert(LabelId(cursor.read_varint_u32()?));
     }
-    let properties = decode_projected_record_properties(
+    let (properties, stopped_early) = decode_projected_record_properties_inner(
         &mut cursor,
         property_spills,
         property_keys,
         required_properties,
         values_validated,
     )?;
-    if !cursor.is_empty() {
+    if !stopped_early && !cursor.is_empty() {
         return Err(CanonicalSegmentError::Corrupt(
             "projected node record has trailing bytes".to_string(),
         ));
@@ -5043,9 +5053,30 @@ fn decode_projected_record_properties(
     required_properties: &BTreeSet<String>,
     values_validated: bool,
 ) -> Result<BTreeMap<String, Value>, CanonicalSegmentError> {
+    decode_projected_record_properties_inner(
+        cursor,
+        property_spills,
+        property_keys,
+        required_properties,
+        values_validated,
+    )
+    .map(|(properties, _)| properties)
+}
+
+fn decode_projected_record_properties_inner(
+    cursor: &mut SliceCursor<'_>,
+    property_spills: Option<&PropertySpillReader>,
+    property_keys: Option<&[String]>,
+    required_properties: &BTreeSet<String>,
+    values_validated: bool,
+) -> Result<(BTreeMap<String, Value>, bool), CanonicalSegmentError> {
+    if values_validated && required_properties.is_empty() {
+        return Ok((BTreeMap::new(), true));
+    }
     let count = cursor.read_varint_u32()? as usize;
     let spill_count = property_spills.map(|reader| reader.manifest().value_count);
     let mut properties = BTreeMap::new();
+    let mut stopped_early = false;
     if let Some(keys) = property_keys {
         let mut seen = BTreeSet::new();
         for _ in 0..count {
@@ -5066,10 +5097,35 @@ fn decode_projected_record_properties(
                     key.clone(),
                     decode_value_with_property_spills(cursor, 1, property_spills)?,
                 );
+                if values_validated && properties.len() == required_properties.len() {
+                    stopped_early = true;
+                    break;
+                }
             } else if values_validated {
                 skip_validated_value(cursor, 1)?;
             } else {
                 validate_encoded_value(cursor, 1, spill_count)?;
+            }
+        }
+    } else if values_validated {
+        for _ in 0..count {
+            let length = cursor.read_varint_u32()? as usize;
+            let key = std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
+                CanonicalSegmentError::Corrupt(
+                    "invalid UTF-8 property key in projected record".to_string(),
+                )
+            })?;
+            if required_properties.contains(key) {
+                properties.insert(
+                    key.to_owned(),
+                    decode_value_with_property_spills(cursor, 1, property_spills)?,
+                );
+                if properties.len() == required_properties.len() {
+                    stopped_early = true;
+                    break;
+                }
+            } else {
+                skip_validated_value(cursor, 1)?;
             }
         }
     } else {
@@ -5091,7 +5147,7 @@ fn decode_projected_record_properties(
             }
         }
     }
-    Ok(properties)
+    Ok((properties, stopped_early))
 }
 
 fn encode_value(
