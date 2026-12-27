@@ -42,8 +42,9 @@ use hawdb_storage_contracts::read_view::AdmittedNodeRead;
 use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection, mutation::PropertyFilter, NodeId, NodeRecord, RelId, RelRecord,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
+use std::sync::{Arc, Weak};
 
 mod shortest_path;
 pub(crate) mod shortest_path_bfs;
@@ -1076,6 +1077,58 @@ pub fn visit_bounded_expand_targets(
     visit_bounded_expand_targets_projected(store, spec, None, memory, task_context, consumer)
 }
 
+const TARGET_NODE_CACHE_LIMIT: usize = 1024;
+
+/// Bounded per-operator cache of live expanded target records. Holding only
+/// `Weak<NodeRecord>` retains zero dead payloads and adds no ledger debt while
+/// avoiding repeated `NodeRecord` deep clones when multiple edges hit the same
+/// still-live target node within a single immutable snapshot.
+#[derive(Default)]
+pub(crate) struct TargetNodeCache {
+    entries: Option<HashMap<NodeId, Weak<NodeRecord>>>,
+}
+
+impl TargetNodeCache {
+    pub(crate) fn get(&mut self, id: NodeId) -> Option<Arc<NodeRecord>> {
+        let map = self.entries.as_mut()?;
+        match map.get(&id).and_then(Weak::upgrade) {
+            Some(node) => Some(node),
+            None => {
+                map.remove(&id);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, node: &Arc<NodeRecord>) {
+        let map = self.entries.get_or_insert_with(HashMap::new);
+        if map.len() >= TARGET_NODE_CACHE_LIMIT && !map.contains_key(&node.id) {
+            return;
+        }
+        map.insert(node.id, Arc::downgrade(node));
+    }
+}
+
+pub(crate) fn visit_bounded_expand_target_arcs_projected(
+    store: &dyn GraphExecutionRead,
+    spec: BoundedExpandSpec<'_>,
+    target_properties: Option<&BTreeSet<String>>,
+    target_cache: &mut TargetNodeCache,
+    memory: AdjacencyReadMemory<'_>,
+    task_context: Option<&RuntimeTaskContext>,
+    consumer: &mut dyn FnMut(Arc<NodeRecord>, usize) -> Result<ScanControl>,
+) -> Result<ScanControl> {
+    let mut resolved = ResolvedBoundedExpandSpec::typed(spec, None);
+    resolved.target_properties = target_properties;
+    visit_bounded_expand_inner(
+        store,
+        resolved,
+        memory,
+        task_context,
+        TargetOutput::Shared(target_cache, consumer),
+    )
+}
+
 pub(crate) fn visit_bounded_expand_targets_projected(
     store: &dyn GraphExecutionRead,
     spec: BoundedExpandSpec<'_>,
@@ -1091,7 +1144,7 @@ pub(crate) fn visit_bounded_expand_targets_projected(
         resolved,
         memory,
         task_context,
-        &mut |node, hop, _| consumer(node, hop),
+        TargetOutput::Owned(&mut |node, hop, _| consumer(node, hop)),
     )
 }
 
@@ -1136,7 +1189,7 @@ pub(crate) fn visit_bounded_expand_trails(
         },
         memory,
         task_context,
-        consumer,
+        TargetOutput::Owned(consumer),
     )
 }
 
@@ -1208,8 +1261,16 @@ pub(crate) fn visit_zero_hop_expand_target(
         },
         memory,
         task_context,
-        &mut |node, hop, _| consumer(node, hop),
+        TargetOutput::Owned(&mut |node, hop, _| consumer(node, hop)),
     )
+}
+
+enum TargetOutput<'a, 'b> {
+    Owned(&'a mut TrailConsumer<'b>),
+    Shared(
+        &'a mut TargetNodeCache,
+        &'a mut dyn FnMut(Arc<NodeRecord>, usize) -> Result<ScanControl>,
+    ),
 }
 
 fn visit_bounded_expand_inner(
@@ -1217,7 +1278,7 @@ fn visit_bounded_expand_inner(
     spec: ResolvedBoundedExpandSpec<'_>,
     memory: AdjacencyReadMemory<'_>,
     task_context: Option<&RuntimeTaskContext>,
-    consumer: &mut TrailConsumer<'_>,
+    output: TargetOutput<'_, '_>,
 ) -> Result<ScanControl> {
     let unbounded = spec.max_hops == UNBOUNDED_EXPAND_MAX_HOPS;
     if !unbounded && spec.max_hops > MAX_STREAMING_EXPAND_RECURSION_DEPTH {
@@ -1243,25 +1304,59 @@ fn visit_bounded_expand_inner(
         )));
     }
 
-    struct Trail<'a, 'b> {
+    struct Trail<'a, 'b, 'c> {
         store: &'a dyn GraphExecutionRead,
         spec: ResolvedBoundedExpandSpec<'a>,
         memory: AdjacencyReadMemory<'a>,
         task_context: Option<&'a RuntimeTaskContext>,
-        consumer: &'b mut TrailConsumer<'b>,
+        output: TargetOutput<'b, 'c>,
         relationships: Vec<RelId>,
         /// Set for an unbounded pattern: extending a trail of this many hops
         /// is refused, never skipped.
         unbounded_depth_limit: Option<usize>,
     }
 
-    impl Trail<'_, '_> {
+    impl Trail<'_, '_, '_> {
         fn visit_depth(&mut self, current: NodeId) -> Result<ScanControl> {
             runtime_checkpoint(self.task_context)?;
             let depth = self.relationships.len();
             if depth >= self.spec.min_hops {
                 let memory = self.memory;
                 let task_context = self.task_context;
+                if let TargetOutput::Shared(cache, consumer) = &mut self.output
+                    && let Some(cached) = cache.get(current)
+                {
+                    if let Some(task) = task_context {
+                        task.charge_work(1)?;
+                    }
+                    if consumer(cached, depth)? == ScanControl::Stop {
+                        return Ok(ScanControl::Stop);
+                    }
+                    if depth == self.spec.max_hops {
+                        return Ok(ScanControl::Continue);
+                    }
+                    let rel_type_ids = self.spec.rel_type_ids;
+                    for &rel_type_id in rel_type_ids.as_slice() {
+                        if self.visit_type(current, rel_type_id)? == ScanControl::Stop {
+                            return Ok(ScanControl::Stop);
+                        }
+                    }
+                    return Ok(ScanControl::Continue);
+                }
+                let emit = |output: &mut TargetOutput<'_, '_>,
+                            node: NodeRecord,
+                            depth: usize,
+                            rels: &[RelId]|
+                 -> Result<ScanControl> {
+                    match output {
+                        TargetOutput::Owned(consumer) => consumer(node, depth, rels),
+                        TargetOutput::Shared(cache, consumer) => {
+                            let arc = Arc::new(node);
+                            cache.insert(&arc);
+                            consumer(arc, depth)
+                        }
+                    }
+                };
                 if let Some(properties) = self.spec.target_properties {
                     if let Some((node, _allocation)) = projected_node_with_allocation(
                         self.store,
@@ -1272,7 +1367,8 @@ fn visit_bounded_expand_inner(
                             memory.admit_node(bytes, std::mem::size_of::<usize>(), task_context)
                         },
                         task_context,
-                    )? && (self.consumer)(node, depth, &self.relationships)? == ScanControl::Stop
+                    )? && emit(&mut self.output, node, depth, &self.relationships)?
+                        == ScanControl::Stop
                     {
                         return Ok(ScanControl::Stop);
                     }
@@ -1292,7 +1388,7 @@ fn visit_bounded_expand_inner(
                     )? {
                         AdmittedNodeRead::Node(node) => {
                             let (node, _allocation) = node.into_parts();
-                            if (self.consumer)(node, depth, &self.relationships)?
+                            if emit(&mut self.output, node, depth, &self.relationships)?
                                 == ScanControl::Stop
                             {
                                 return Ok(ScanControl::Stop);
@@ -1399,7 +1495,7 @@ fn visit_bounded_expand_inner(
         spec,
         memory,
         task_context,
-        consumer,
+        output,
         relationships: Vec::with_capacity(depth_limit),
         unbounded_depth_limit: unbounded.then_some(depth_limit),
     }
@@ -2591,4 +2687,45 @@ pub(crate) fn stream_thread_repair_stats_batches(
     }
     tracker.release(identity_bytes);
     output.emit(emit)
+}
+
+#[cfg(test)]
+mod target_node_cache_tests {
+    use super::*;
+
+    fn sample_node(id: u64) -> NodeRecord {
+        NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn target_node_cache_upgrades_live_records_evicts_dropped_and_respects_cap() {
+        let mut cache = TargetNodeCache::default();
+        assert!(cache.get(NodeId(1)).is_none());
+        let node = Arc::new(sample_node(1));
+        cache.insert(&node);
+        let hit = cache.get(NodeId(1)).expect("live node must hit");
+        assert!(Arc::ptr_eq(&hit, &node));
+        drop((hit, node));
+        assert!(cache.get(NodeId(1)).is_none());
+        assert!(cache
+            .entries
+            .as_ref()
+            .is_some_and(|map| !map.contains_key(&NodeId(1))));
+
+        let mut kept = Vec::with_capacity(TARGET_NODE_CACHE_LIMIT + 1);
+        for id in 0..(TARGET_NODE_CACHE_LIMIT as u64 + 1) {
+            let arc = Arc::new(sample_node(id));
+            cache.insert(&arc);
+            kept.push(arc);
+        }
+        assert_eq!(
+            cache.entries.as_ref().map(HashMap::len),
+            Some(TARGET_NODE_CACHE_LIMIT)
+        );
+        assert!(cache.get(NodeId(TARGET_NODE_CACHE_LIMIT as u64)).is_none());
+    }
 }
