@@ -1067,20 +1067,13 @@ pub fn stream_node_projection_scan_batches_filtered(
             let input_bytes =
                 projected_node_binding_memory_bytes(spec.variable, node, &required_properties);
             let _input_memory = context.memory_account.reserve(input_bytes)?;
-            let properties = required_properties
-                .iter()
-                .filter_map(|property| {
-                    node.properties
-                        .get(property)
-                        .cloned()
-                        .map(|value| (property.clone(), value))
-                })
-                .collect();
-            control = visit(ProjectedNodeRecord {
-                id: node.id,
-                labels: node.labels.clone(),
-                properties,
-            })?;
+            // Reuse `project_node_record_ref` to insert directly into the map
+            // and avoid `BTreeMap::from_iter`'s staging `Vec<(String, Value)>`
+            // allocation per resident row (#2341).
+            control = visit(hawdb_core::ids::project_node_record_ref(
+                node,
+                &required_properties,
+            ))?;
             if control == ScanControl::Stop {
                 break;
             }
@@ -2809,5 +2802,113 @@ mod tests {
             ),
             (50, 50)
         );
+    }
+
+    #[test]
+    fn resident_projection_scan_projects_selected_properties_and_refunds() {
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let extra = catalog.get_or_create_label("Extra");
+        let store = crate::batch::tests::store::ReadFixture {
+            nodes: vec![
+                NodeRecord {
+                    id: NodeId(1),
+                    labels: BTreeSet::from([person, extra]),
+                    properties: BTreeMap::from([
+                        ("id".to_string(), Value::Int(1)),
+                        ("tag".to_string(), Value::String("alpha".to_string())),
+                        ("bio".to_string(), Value::String("omitted".to_string())),
+                    ]),
+                },
+                NodeRecord {
+                    id: NodeId(2),
+                    labels: BTreeSet::from([person]),
+                    properties: BTreeMap::from([
+                        ("id".to_string(), Value::Int(2)),
+                        ("bio".to_string(), Value::String("omitted".to_string())),
+                    ]),
+                },
+                NodeRecord {
+                    id: NodeId(3),
+                    labels: BTreeSet::from([extra]),
+                    properties: BTreeMap::from([("id".to_string(), Value::Int(3))]),
+                },
+            ],
+            ..Default::default()
+        };
+        let predicate = Predicate::PropertyCompare {
+            variable: "p".to_string(),
+            property: "id".to_string(),
+            op: ComparisonOp::Gte,
+            value: Value::Int(1),
+        };
+        for (req, pred, expected_ids) in [
+            (vec!["id".to_string()], None, vec![1, 2]),
+            (
+                vec!["id".to_string(), "tag".to_string()],
+                Some(&predicate),
+                vec![1, 2],
+            ),
+        ] {
+            let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+            let ledger = crate::QueryMemoryLedger::new(budget);
+            let memory_account =
+                ledger.account(crate::QueryMemoryClass::ExternalRead, "scan", budget);
+            let batch_account =
+                ledger.account(crate::QueryMemoryClass::PipelineBatch, "scan out", budget);
+            let mut collected = Vec::new();
+            let access = NodeProjectionAccess::LabelScan;
+            let control = stream_node_projection_scan_batches_filtered(
+                NodeProjectionScanSpec {
+                    variable: "p",
+                    label: "Person",
+                    access: &access,
+                    required_properties: &req,
+                    predicate: pred,
+                    items: &[],
+                },
+                NodeScanContext {
+                    catalog: &catalog,
+                    store: &store,
+                    execution_limit: ExecutionLimit::unlimited(),
+                    memory_budget: budget,
+                    memory_account: &memory_account,
+                    batch_memory_budget: budget,
+                    batch_memory_account: &batch_account,
+                    batch_rows: 16,
+                    task_context: None,
+                },
+                &NoopExecutionObserver,
+                None,
+                &mut |batch| {
+                    collected.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .expect("resident projection scan");
+            assert_eq!(control, BatchControl::Continue);
+            assert_eq!(collected.len(), expected_ids.len());
+            for (binding, expected_id) in collected.iter().zip(expected_ids) {
+                let node = binding.nodes.get("p").expect("projected node slot");
+                assert_eq!(node.id, NodeId(expected_id));
+                assert!(node.labels.contains(&person));
+                assert!(!node.properties.contains_key("bio"));
+                assert_eq!(
+                    node.properties.get("id"),
+                    Some(&Value::Int(expected_id as i64))
+                );
+                if expected_id == 1 && req.len() == 2 {
+                    assert_eq!(node.labels, BTreeSet::from([person, extra]));
+                    assert_eq!(
+                        node.properties.get("tag"),
+                        Some(&Value::String("alpha".to_string()))
+                    );
+                } else if expected_id == 2 {
+                    assert!(!node.properties.contains_key("tag"));
+                }
+            }
+            drop(collected);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
     }
 }
