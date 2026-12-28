@@ -1260,7 +1260,12 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self.compound_splitting {
+        if self
+            .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_cjk)
+        {
+            manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
+        } else if self.compound_splitting {
             manifest_version::COMPOUND_SPLITTING_VERSION
         } else if self.analyzer_language.is_some() {
             manifest_version::LANGUAGE_ANALYZER_VERSION
@@ -1537,9 +1542,29 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
                     .to_string(),
             ));
         }
+        if self
+            .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_cjk)
+            && self.min_reader_version < manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets CJK analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
         if self.compound_splitting && self.analyzer_language.is_none() {
             return Err(HawDBError::Storage(
                 "search out-of-core manifest sets compound_splitting without analyzer_language"
+                    .to_string(),
+            ));
+        }
+        if self.compound_splitting
+            && !self
+                .analyzer_language
+                .is_some_and(hawdb_core::text_analysis::supports_compound_splitting)
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets compound_splitting for a language that does not support compound splitting"
                     .to_string(),
             ));
         }

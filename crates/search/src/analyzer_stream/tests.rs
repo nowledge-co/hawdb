@@ -911,3 +911,62 @@ fn shared_language_cjk_alias_dedup_is_local_to_each_emission() {
     assert_eq!(streamed, expected);
     assert_eq!(collect_token_list(pair, &analyzer), expected);
 }
+
+#[test]
+fn cjk_language_analyzers_match_sql_tokens_and_release_memory() {
+    let budget = std::num::NonZeroUsize::new(1 << 20).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "cjk tokens",
+        budget,
+    );
+    for (lang, sql, texts) in [
+        (
+            crate::SearchLanguage::Chinese,
+            hawdb_storage::relational::SearchIndexAnalyzer::Chinese,
+            vec!["資料庫 廣東話 講嘢", "资料库 pinyin café"],
+        ),
+        (
+            crate::SearchLanguage::Japanese,
+            hawdb_storage::relational::SearchIndexAnalyzer::Japanese,
+            vec!["ｻｰﾊﾞｰ か\u{3099}っこう", "サーバー 学校"],
+        ),
+        (
+            crate::SearchLanguage::Korean,
+            hawdb_storage::relational::SearchIndexAnalyzer::Korean,
+            vec!["한국어를 집에서 中가나다", "한국어 집"],
+        ),
+    ] {
+        let analyzer = SearchAnalyzerLexicon::empty().with_analyzer_language(lang);
+        for text in texts {
+            let expected = sql.index_tokens(text);
+            assert_eq!(
+                collect_token_list(text, &analyzer),
+                expected,
+                "{lang:?} {text:?}"
+            );
+            let mut admitted = Vec::new();
+            visit_admitted_token_list(
+                text,
+                &analyzer,
+                Control {
+                    memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+                    ..Default::default()
+                },
+                |term, _| {
+                    admitted.push(term.as_str().to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(admitted, expected, "{lang:?} admitted {text:?}");
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert_eq!(
+                crate::tokenize(text, &analyzer),
+                sql.query_terms(text).into_iter().collect(),
+                "{lang:?} query {text:?}"
+            );
+        }
+    }
+}

@@ -660,3 +660,59 @@ fn reader_compound_splitting_matches_slice_across_chunk_boundaries() {
         }
     }
 }
+
+#[test]
+fn reader_cjk_language_analyzers_match_slice_across_chunk_boundaries() {
+    for (lang, text, required_terms) in [
+        (
+            crate::SearchLanguage::Chinese,
+            "資料庫 廣東話 講嘢",
+            vec!["资料", "料库", "广东", "东话"],
+        ),
+        (
+            crate::SearchLanguage::Japanese,
+            "ｻｰﾊﾞｰ か\u{3099}っこう 検索",
+            vec!["サー", "ーバ", "がっ", "っこ", "検索"],
+        ),
+        (
+            crate::SearchLanguage::Korean,
+            "한국어를 집에서 中가나다",
+            vec!["한국", "국어", "집", "中", "가나", "나다"],
+        ),
+    ] {
+        let analyzer = SearchAnalyzerLexicon::empty().with_analyzer_language(lang);
+        let mut expected = Vec::new();
+        visit_admitted_token_list(text, &analyzer, Control::default(), |term, occ| {
+            expected.push((term.into_untracked()?, occ));
+            Ok(())
+        })
+        .unwrap();
+        for required in required_terms {
+            assert!(
+                expected.iter().any(|(term, _)| term == required),
+                "{lang:?}: missing {required} in {expected:?}"
+            );
+        }
+        for split in 1..=text.len() {
+            let mut input = ShortReads {
+                remaining: text.as_bytes(),
+                first: split,
+                width: 2,
+            };
+            let mut actual = Vec::new();
+            visit_reader(
+                &mut input,
+                &analyzer,
+                Control::default(),
+                text.len() as u64,
+                1024,
+                |term, occ| {
+                    actual.push((term.into_untracked()?, occ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "lang={lang:?} split={split}");
+        }
+    }
+}

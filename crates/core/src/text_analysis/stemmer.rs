@@ -32,7 +32,8 @@ pub const MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE: usize = 1;
 /// shrinkage is bounded independently by `FoldSource::folded_len_up_to`.
 pub const MAX_STEM_SHRINK_BYTES: usize = 32;
 
-/// Deterministic per-language Snowball analyzer profile.
+/// Deterministic per-language text analyzer profile (European Snowball
+/// stemmers plus dictionary-free CJK analyzers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchLanguage {
     English,
@@ -43,10 +44,13 @@ pub enum SearchLanguage {
     Portuguese,
     Dutch,
     Swedish,
+    Chinese,
+    Japanese,
+    Korean,
 }
 
 impl SearchLanguage {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::English,
         Self::German,
         Self::French,
@@ -55,6 +59,9 @@ impl SearchLanguage {
         Self::Portuguese,
         Self::Dutch,
         Self::Swedish,
+        Self::Chinese,
+        Self::Japanese,
+        Self::Korean,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -67,7 +74,16 @@ impl SearchLanguage {
             Self::Portuguese => "portuguese",
             Self::Dutch => "dutch",
             Self::Swedish => "swedish",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+            Self::Korean => "korean",
         }
+    }
+
+    /// Whether this profile selects a dictionary-free CJK analyzer
+    /// (`chinese`, `japanese`, or `korean`).
+    pub const fn is_cjk(self) -> bool {
+        matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
     }
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -87,6 +103,12 @@ impl SearchLanguage {
             Some(Self::Dutch)
         } else if name.eq_ignore_ascii_case("swedish") {
             Some(Self::Swedish)
+        } else if name.eq_ignore_ascii_case("chinese") {
+            Some(Self::Chinese)
+        } else if name.eq_ignore_ascii_case("japanese") {
+            Some(Self::Japanese)
+        } else if name.eq_ignore_ascii_case("korean") {
+            Some(Self::Korean)
         } else {
             None
         }
@@ -102,6 +124,9 @@ impl SearchLanguage {
             "portuguese" => Some(Self::Portuguese),
             "dutch" => Some(Self::Dutch),
             "swedish" => Some(Self::Swedish),
+            "chinese" => Some(Self::Chinese),
+            "japanese" => Some(Self::Japanese),
+            "korean" => Some(Self::Korean),
             _ => None,
         }
     }
@@ -136,6 +161,7 @@ fn stem_buf(language: SearchLanguage, buf: &mut SnowballBuf) {
         SearchLanguage::Portuguese => portuguese::stem(buf),
         SearchLanguage::Dutch => dutch::stem(buf),
         SearchLanguage::Swedish => swedish::stem(buf),
+        SearchLanguage::Chinese | SearchLanguage::Japanese | SearchLanguage::Korean => {}
     }
 }
 
@@ -486,7 +512,7 @@ mod tests {
 
     #[test]
     fn language_parsing_and_names() {
-        assert_eq!(SearchLanguage::all().len(), 8);
+        assert_eq!(SearchLanguage::all().len(), 11);
         for &lang in SearchLanguage::all() {
             let name = lang.as_str();
             assert_eq!(SearchLanguage::parse(name), Some(lang));
@@ -500,8 +526,12 @@ mod tests {
                 None
             );
         }
+        assert!(SearchLanguage::Chinese.is_cjk());
+        assert!(SearchLanguage::Japanese.is_cjk());
+        assert!(SearchLanguage::Korean.is_cjk());
+        assert!(!SearchLanguage::German.is_cjk());
         assert_eq!(SearchLanguage::parse("porter"), None);
-        assert_eq!(SearchLanguage::parse("chinese"), None);
+        assert_eq!(SearchLanguage::parse("unknown"), None);
     }
 
     #[test]

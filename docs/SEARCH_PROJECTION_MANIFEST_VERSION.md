@@ -44,6 +44,7 @@ Both are omitted when `min_reader_version` is 1, and an absent field reads as
 | 11 | `analyzer_language` (#2532): opts into a per-language Snowball analyzer (`"english"`, `"german"`, `"french"`, `"spanish"`, `"italian"`, `"portuguese"`, `"dutch"`, `"swedish"`) with v5 digest prefix; requires `lexical_analyzer_mode: "unicode_fold"`. Absent preserves v3/v4 digests and selectors (and keeps typed-only V5 synopsis selectors at v10). |
 | 12 | Language projections use the shared SQL scanner and v6 digest. The index emits one stem per word and CJK unigrams and bigrams. Queries use bigrams for multi-character runs. |
 | 13 | Optional `compound_splitting: true` on the selector manifest for deterministic opt-in German/Dutch/Swedish compound splitting (#2532). Requires `analyzer_language` and stamps `compound_splitting` into the analyzer digest. |
+| 14 | Opt-in CJK language analyzers (`analyzer_language`: `"chinese"`, `"japanese"`, `"korean"`) (#2532). Uses the shared SQL scanner and v6 digest. European language analyzers stay at version 12 and compound-splitting analyzers stay at version 13. `compound_splitting: true` is refused for CJK languages. |
 
 Version 11 language projections retain expanded terms. Normal opens refuse a
 v11 language projection before serving queries. Keep the old generation for
@@ -54,14 +55,15 @@ publishing v12. A failed pre-publication attempt leaves the old selector
 intact and can be retried. Older binaries cannot open v12 language indexes.
 SQL catalog tags and postings are unchanged.
 
-This reader supports version 13. New out-of-core content artifacts use
+This reader supports version 14. New out-of-core content artifacts use
 `blocks1`, `HDMBLK01`, and `CompactDeduplicated` (`Float32` precision at
 minimum reader version 6 unless upgraded to v7/v8 via explicit quantization
 mode, v9 via opt-in `unicode_fold` lexical analyzer mode/migration, v10 via
-opt-in `with_typed_metadata_synopsis(true)`, v12 via opt-in
-`analyzer_language`, or v13 via opt-in `compound_splitting`).
+opt-in `with_typed_metadata_synopsis(true)`, v12 via opt-in European
+`analyzer_language`, v13 via opt-in `compound_splitting`, or v14 via opt-in CJK
+`analyzer_language`).
 Selectors with only legacy artifacts retain minimum reader version 1..5. The
-writer stamps `format_version: 13` on every selector above the base version;
+writer stamps `format_version: 14` on every selector above the base version;
 the minimum reader version controls compatibility.
 
 ## Reading

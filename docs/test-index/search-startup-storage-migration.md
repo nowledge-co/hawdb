@@ -26,3 +26,5 @@ Unix readers retain a shared lock on the captured directory even when mounted re
 The same lane covers v11 expanded postings, direct open refusal, explicit
 authorization, pre-publication failure, retry, preserved hits and idempotence.
 Replay `cargo test --locked -p hawdb-search --lib analyzer_language_v11_requires_authorized_reindex`.
+
+Opt-in CJK language analyzers (`"chinese"`, `"japanese"`, `"korean"`, selector v14) are covered by `out_of_core::manifest_version::tests::cjk_language_selector_pins_v14_and_refuses_older_readers`, `out_of_core::migration::tests::cjk_language_v14_migration_and_guards`, and `embedded_store::tests::startup_search_migration_tests::startup_v3_to_v14_cjk_language_migration_and_reopen` (`v3 -> v14`, `v12 German -> v14 Japanese` authorization, lateral `v14 Chinese -> v14 Korean`, `v13` compound-splitting refusal with CJK, and simulated `v13` reader refusal).

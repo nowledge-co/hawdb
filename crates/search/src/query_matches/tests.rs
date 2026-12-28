@@ -246,3 +246,63 @@ fn shared_language_german_spans_preserve_original_utf8() {
         })
     );
 }
+
+#[test]
+fn query_matches_cjk_language_analyzers_keep_exact_utf8_spans() {
+    let zh = SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Chinese);
+    let zh_text = "資料庫";
+    let zh_terms = crate::tokenize("资料库", &zh);
+    let (_, zh_spans) =
+        crate::query_matches_bounded(&zh_terms, &document(zh_text, ""), &zh, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        zh_spans,
+        [(0, 6, "资料"), (3, 9, "料库")].map(|(start, end, term)| crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: start,
+            end_byte: end,
+            text: zh_text[start..end].into(),
+            term: term.into(),
+        })
+    );
+
+    let ja = SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Japanese);
+    let ja_text = "か\u{3099}っこう 検索";
+    let ja_terms = crate::tokenize("がっこう 検索", &ja);
+    let (_, ja_spans) =
+        crate::query_matches_bounded(&ja_terms, &document(ja_text, ""), &ja, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        ja_spans,
+        [
+            (0, 9, "がっ"),
+            (6, 12, "っこ"),
+            (9, 15, "こう"),
+            (16, ja_text.len(), "検索"),
+        ]
+        .map(|(start, end, term)| crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: start,
+            end_byte: end,
+            text: ja_text[start..end].into(),
+            term: term.into(),
+        })
+    );
+
+    let ko = SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Korean);
+    let ko_text = "한국어를";
+    let ko_terms = crate::tokenize("한국어", &ko);
+    let (_, ko_spans) =
+        crate::query_matches_bounded(&ko_terms, &document(ko_text, ""), &ko, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        ko_spans,
+        [(0, 18, "한국"), (9, 24, "국어")].map(|(start, end, term)| crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: start,
+            end_byte: end,
+            text: ko_text[start..end].into(),
+            term: term.into(),
+        })
+    );
+}

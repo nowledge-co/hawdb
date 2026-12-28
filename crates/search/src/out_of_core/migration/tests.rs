@@ -5963,3 +5963,219 @@ fn analyzer_language_v11_requires_authorized_reindex() {
     drop(reader);
     assert!(!open_migrated(&dir.0, &options).unwrap().1.migrated);
 }
+
+#[test]
+fn cjk_language_v14_migration_and_guards() {
+    use crate::{SearchAnalyzerLexicon, SearchLanguage, SearchLexicalAnalyzerMode};
+
+    let dir = TempDir::new("v3-to-v14-cjk");
+    let docs = vec![
+        SearchDocument {
+            id: "doc:ja".into(),
+            title: "ｻｰﾊﾞｰ か\u{3099}っこう".into(),
+            content: "検索".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+        SearchDocument {
+            id: "doc:ko".into(),
+            title: "한국어를".into(),
+            content: "집에서".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+        SearchDocument {
+            id: "doc:zh".into(),
+            title: "資料庫 廣東話".into(),
+            content: "講嘢".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+    ];
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    {
+        let base = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &base,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:zh2".into(),
+                title: "繁體資料".into(),
+                content: "Added in v3 mutation".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.finish().unwrap();
+    }
+
+    let v3_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // 1. Unauthorized v3 -> v14 Chinese migration fails closed.
+    let unauth_zh =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_analyzer_language(SearchLanguage::Chinese);
+    assert!(open_migrated(&dir.0, &unauth_zh)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // 2. Pre-publish failure leaves v3 intact; retry succeeds and stamps v14.
+    let auth_zh =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_analyzer_language(SearchLanguage::Chinese);
+    inject_fail_before_publish(true);
+    assert!(open_migrated(&dir.0, &auth_zh)
+        .unwrap_err()
+        .to_string()
+        .contains("injected migration"));
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    let (zh_reader, zh_report) = open_migrated(&dir.0, &auth_zh).unwrap();
+    assert!(zh_report.migrated);
+    assert_eq!(
+        zh_report.new_min_reader_version,
+        manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(
+        zh_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(zh_reader.analyzer_language(), Some(SearchLanguage::Chinese));
+    let v14_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    assert_eq!(
+        SearchOutOfCoreManifestBody::decode_for_reader_version(
+            &v14_selector,
+            None,
+            manifest_version::COMPOUND_SPLITTING_VERSION,
+        )
+        .unwrap_err(),
+        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+            format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+            found: manifest_version::CJK_LANGUAGE_ANALYZER_VERSION,
+            supported: manifest_version::COMPOUND_SPLITTING_VERSION,
+        })
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        let hits = zh_reader
+            .search_hits(
+                "资料库",
+                None,
+                SearchMode::Text,
+                query_options(10, BTreeMap::new()),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+        assert_eq!(hits.result.hits[0].id, "doc:zh");
+    }
+    drop(zh_reader);
+
+    // 3. Lateral v14 Chinese -> v14 Korean switch succeeds without one-way flag.
+    let switch_ko =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_analyzer_language(SearchLanguage::Korean);
+    let (ko_reader, ko_report) = open_migrated(&dir.0, &switch_ko).unwrap();
+    assert!(ko_report.migrated);
+    assert_eq!(
+        ko_report.new_min_reader_version,
+        manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(ko_reader.analyzer_language(), Some(SearchLanguage::Korean));
+    #[cfg(feature = "full-text-search")]
+    {
+        let hits = ko_reader
+            .search_hits(
+                "한국어",
+                None,
+                SearchMode::Text,
+                query_options(10, BTreeMap::new()),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+        assert_eq!(hits.result.hits[0].id, "doc:ko");
+    }
+    drop(ko_reader);
+
+    // 4. Upgrading v12 German -> v14 Japanese requires authorize_one_way_upgrade.
+    let de_dir = TempDir::new("v12-de-to-v14-ja");
+    let mut de_writer = SearchOutOfCoreGenerationWriter::create(
+        &de_dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::German),
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    for doc in &docs {
+        de_writer.push(doc.clone()).unwrap();
+    }
+    de_writer.finish().unwrap();
+    let unauth_ja =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_analyzer_language(SearchLanguage::Japanese);
+    assert!(open_migrated(&de_dir.0, &unauth_ja)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    let auth_ja =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_analyzer_language(SearchLanguage::Japanese);
+    let (ja_reader, ja_report) = open_migrated(&de_dir.0, &auth_ja).unwrap();
+    assert!(ja_report.migrated);
+    assert_eq!(
+        ja_report.new_min_reader_version,
+        manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(
+        ja_reader.analyzer_language(),
+        Some(SearchLanguage::Japanese)
+    );
+    drop(ja_reader);
+
+    // 5. Migrating German+compound (v13) laterally to Chinese (v14) fails closed.
+    let dc_dir = TempDir::new("v13-compound-to-zh");
+    let mut dc_writer = SearchOutOfCoreGenerationWriter::create(
+        &dc_dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::German)
+                .with_compound_splitting(true),
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    dc_writer.push(docs[0].clone()).unwrap();
+    dc_writer.finish().unwrap();
+    let dc_to_zh =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_analyzer_language(SearchLanguage::Chinese);
+    assert!(matches!(
+        open_migrated(&dc_dir.0, &dc_to_zh),
+        Err(HawDBError::Semantic(_))
+    ));
+}

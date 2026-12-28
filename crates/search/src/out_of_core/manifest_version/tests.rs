@@ -744,3 +744,110 @@ fn compound_splitting_selector_pins_v13_and_rejects_mismatched_reopen() {
     .unwrap();
     assert!(ok.compound_splitting());
 }
+
+#[test]
+fn cjk_language_selector_pins_v14_and_refuses_older_readers() {
+    use crate::SearchAnalyzerLexicon;
+    use crate::SearchLanguage;
+
+    for (name, language, doc) in [
+        ("zh", SearchLanguage::Chinese, "資料庫 廣東話"),
+        ("ja", SearchLanguage::Japanese, "サーバー 検索"),
+        ("ko", SearchLanguage::Korean, "한국어 검색"),
+    ] {
+        let root = Dir::new(&format!("cjk-v14-{name}"));
+        let path = root.search();
+        let lexicon = SearchAnalyzerLexicon::default().with_analyzer_language(language);
+        let options = SearchOutOfCoreGenerationBuildOptions {
+            source_graph_commit_epoch: Some(9),
+            analyzer_lexicon: lexicon.clone(),
+            ..Default::default()
+        };
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&path, options).unwrap();
+        writer.push(row("c1", doc).into_document()).unwrap();
+        writer.finish().unwrap();
+
+        let bytes = selector(&path);
+        let manifest = read_as(&bytes, READER_VERSION).unwrap();
+        assert_eq!(
+            manifest.min_reader_version, CJK_LANGUAGE_ANALYZER_VERSION,
+            "language={language:?}"
+        );
+        assert_eq!(manifest.format_version, READER_VERSION);
+        assert_eq!(manifest.analyzer_language, Some(language));
+        for supported in BASE_VERSION..CJK_LANGUAGE_ANALYZER_VERSION {
+            assert_refused(
+                read_as(&bytes, supported).unwrap_err(),
+                CJK_LANGUAGE_ANALYZER_VERSION,
+                supported,
+            );
+        }
+
+        // Forged selectors lowering CJK below v14 or pairing CJK with
+        // compound_splitting must fail strict decode as Storage.
+        for low_version in [LANGUAGE_ANALYZER_VERSION, COMPOUND_SPLITTING_VERSION] {
+            let forged_low = future_selector(&bytes, |body| {
+                body.insert("min_reader_version".into(), low_version.into());
+            });
+            assert!(
+                matches!(
+                    read_as(&forged_low, READER_VERSION),
+                    Err(HawDBError::Storage(_))
+                ),
+                "language={language:?} low_version={low_version}"
+            );
+        }
+        let forged_compound = future_selector(&bytes, |body| {
+            body.insert("compound_splitting".into(), true.into());
+        });
+        assert!(
+            matches!(
+                read_as(&forged_compound, READER_VERSION),
+                Err(HawDBError::Storage(_))
+            ),
+            "language={language:?}"
+        );
+    }
+
+    // European languages stay at v12 and German compound stays at v13.
+    let de_root = Dir::new("cjk-v14-de-stays-v12");
+    let de_path = de_root.search();
+    let mut de_writer = SearchOutOfCoreGenerationWriter::create(
+        &de_path,
+        SearchOutOfCoreGenerationBuildOptions {
+            source_graph_commit_epoch: Some(9),
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::German),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    de_writer
+        .push(row("d1", "Rechnungen").into_document())
+        .unwrap();
+    de_writer.finish().unwrap();
+    let de_manifest = read_as(&selector(&de_path), READER_VERSION).unwrap();
+    assert_eq!(de_manifest.min_reader_version, LANGUAGE_ANALYZER_VERSION);
+    assert_eq!(de_manifest.format_version, READER_VERSION);
+
+    let dc_root = Dir::new("cjk-v14-de-compound-stays-v13");
+    let dc_path = dc_root.search();
+    let mut dc_writer = SearchOutOfCoreGenerationWriter::create(
+        &dc_path,
+        SearchOutOfCoreGenerationBuildOptions {
+            source_graph_commit_epoch: Some(9),
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::German)
+                .with_compound_splitting(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    dc_writer
+        .push(row("d2", "Stromrechnung").into_document())
+        .unwrap();
+    dc_writer.finish().unwrap();
+    let dc_manifest = read_as(&selector(&dc_path), READER_VERSION).unwrap();
+    assert_eq!(dc_manifest.min_reader_version, COMPOUND_SPLITTING_VERSION);
+    assert_eq!(dc_manifest.format_version, READER_VERSION);
+}

@@ -343,11 +343,11 @@ impl Options {
                 .max(crate::out_of_core::manifest_version::TYPED_METADATA_SYNOPSIS_VERSION);
             self.min_reader_version_floor = Some(floor);
         }
-        if reader.analyzer_language().is_some() {
+        if let Some(language) = reader.analyzer_language() {
             let floor = self
                 .min_reader_version_floor
                 .unwrap_or(0)
-                .max(crate::out_of_core::manifest_version::LANGUAGE_ANALYZER_VERSION);
+                .max(crate::out_of_core::manifest_version::analyzer_language_min_version(language));
             self.min_reader_version_floor = Some(floor);
         }
         if reader.compound_splitting() {

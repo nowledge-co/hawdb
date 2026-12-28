@@ -117,6 +117,18 @@ pub enum SearchIndexAnalyzer {
     DutchCompound,
     /// Swedish Snowball stemming with opt-in deterministic compound splitting.
     SwedishCompound,
+    /// Deterministic Chinese analyzer (Mandarin + Cantonese): CJK compatibility
+    /// canonicalization, Traditional-to-Simplified Han folding, unigrams and
+    /// overlapping bigrams, and universal Unicode folding for Latin/pinyin.
+    Chinese,
+    /// Deterministic Japanese analyzer: half-width Katakana normalization,
+    /// NFD Kana dakuten/handakuten composition, script-run segmentation,
+    /// Katakana prolonged-sound (`ー`) stemming, and unigrams/bigrams.
+    Japanese,
+    /// Deterministic Korean analyzer: Unicode Hangul Jamo NFC composition,
+    /// batchim-aware trailing nominal particle stripping, Hangul
+    /// unigrams/bigrams, and separate Hanja runs.
+    Korean,
 }
 
 impl SearchIndexAnalyzer {
@@ -132,6 +144,9 @@ impl SearchIndexAnalyzer {
             SearchLanguage::Portuguese => Self::Portuguese,
             SearchLanguage::Dutch => Self::Dutch,
             SearchLanguage::Swedish => Self::Swedish,
+            SearchLanguage::Chinese => Self::Chinese,
+            SearchLanguage::Japanese => Self::Japanese,
+            SearchLanguage::Korean => Self::Korean,
         }
     }
 
@@ -146,6 +161,9 @@ impl SearchIndexAnalyzer {
             Self::Portuguese => Some(SearchLanguage::Portuguese),
             Self::Dutch | Self::DutchCompound => Some(SearchLanguage::Dutch),
             Self::Swedish | Self::SwedishCompound => Some(SearchLanguage::Swedish),
+            Self::Chinese => Some(SearchLanguage::Chinese),
+            Self::Japanese => Some(SearchLanguage::Japanese),
+            Self::Korean => Some(SearchLanguage::Korean),
         }
     }
 
@@ -198,6 +216,9 @@ impl SearchIndexAnalyzer {
             Self::GermanCompound => 11,
             Self::DutchCompound => 12,
             Self::SwedishCompound => 13,
+            Self::Chinese => 14,
+            Self::Japanese => 15,
+            Self::Korean => 16,
         }
     }
 
@@ -216,6 +237,9 @@ impl SearchIndexAnalyzer {
             11 => Some(Self::GermanCompound),
             12 => Some(Self::DutchCompound),
             13 => Some(Self::SwedishCompound),
+            14 => Some(Self::Chinese),
+            15 => Some(Self::Japanese),
+            16 => Some(Self::Korean),
             _ => None,
         }
     }
@@ -1794,7 +1818,7 @@ mod tests {
         assert_eq!(german.name(), "german");
         assert_eq!(german.tag(), 4);
         assert_eq!(SearchIndexAnalyzer::from_tag(4), Some(german));
-        assert_eq!(SearchIndexAnalyzer::from_tag(14), None);
+        assert_eq!(SearchIndexAnalyzer::from_tag(17), None);
         assert_eq!(
             german.index_tokens("Rechnung Rechnungen"),
             ["rechnung", "rechnung"]
@@ -1905,5 +1929,41 @@ mod tests {
         let frozen_german = SearchIndexAnalyzer::from_tag(4).unwrap();
         assert!(!frozen_german.compound_splitting());
         assert_eq!(frozen_german.index_tokens("Stromrechnung"), ["stromrechn"]);
+    }
+
+    #[test]
+    fn cjk_analyzers_round_trip_tags_and_normalize() {
+        for (tag, name, doc, query, expected) in [
+            (14u8, "chinese", "資料庫 廣東話 講嘢", "资料库", "资料"),
+            (
+                15u8,
+                "japanese",
+                "ｻｰﾊﾞｰ か\u{3099}っこう",
+                "サーバー",
+                "サー",
+            ),
+            (16u8, "korean", "한국어를 집에서", "한국어", "한국"),
+        ] {
+            let analyzer = SearchIndexAnalyzer::parse(name).expect(name);
+            assert_eq!(analyzer.name(), name);
+            assert_eq!(analyzer.tag(), tag);
+            assert_eq!(SearchIndexAnalyzer::from_tag(tag), Some(analyzer));
+            assert!(!analyzer.compound_splitting());
+            let tokens = analyzer.index_tokens(doc);
+            assert!(
+                tokens.iter().any(|t| t == expected),
+                "{name}: expected {expected} in {tokens:?}"
+            );
+            let qterms = analyzer.query_terms(query);
+            assert!(
+                qterms.iter().any(|t| t == expected),
+                "{name}: expected {expected} in {qterms:?}"
+            );
+        }
+        assert_eq!(SearchIndexAnalyzer::from_tag(17), None);
+        // Frozen `cjk_ngram` (tag 1) must NOT fold Traditional -> Simplified.
+        let frozen_cjk = SearchIndexAnalyzer::from_tag(1).unwrap();
+        assert!(frozen_cjk.index_tokens("資料庫").contains(&"資料".into()));
+        assert!(!frozen_cjk.index_tokens("資料庫").contains(&"资料".into()));
     }
 }
