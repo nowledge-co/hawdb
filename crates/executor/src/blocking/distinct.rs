@@ -208,9 +208,13 @@ fn ordered_distinct_values_bytes(values: &BTreeMap<String, Value>) -> usize {
 fn ordered_distinct_entity_ids_bytes(binding: &Binding) -> usize {
     binding
         .nodes
-        .len()
-        .saturating_add(binding.relationships.len())
-        .saturating_mul(std::mem::size_of::<(Arc<str>, u64)>())
+        .keys()
+        .chain(binding.relationships.keys())
+        .fold(0usize, |total, name| {
+            total
+                .saturating_add(std::mem::size_of::<(Arc<str>, u64)>())
+                .saturating_add(name.len())
+        })
 }
 
 fn ordered_distinct_entities_match(

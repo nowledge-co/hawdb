@@ -873,7 +873,28 @@ struct BufferedGroupEntry {
 
 type BufferedGroups = HashGroups<GroupKey, BufferedGroupEntry>;
 
-fn buffered_key_bytes(key: &[GroupKeyValue]) -> usize {
+/// Heap payload beyond `GroupEntry<GroupKey, BufferedGroupEntry>` (which
+/// already accounts for the inline `GroupKey::Single` slot inside
+/// `HashGroups::array_bytes`).
+fn buffered_key_bytes(key: &GroupKey) -> usize {
+    match key {
+        GroupKey::Empty => 0,
+        GroupKey::Single(value) => match value {
+            GroupKeyValue::Value(value) => {
+                value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>())
+            }
+            GroupKeyValue::Node(_) | GroupKeyValue::Relationship(_) => {
+                group_key_memory_bytes(std::slice::from_ref(value))
+                    .saturating_sub(std::mem::size_of::<GroupKeyValue>())
+            }
+        },
+        GroupKey::Many(values) => group_key_memory_bytes(values),
+    }
+}
+
+/// Materialized `Vec<GroupKeyValue>` key footprint used when checking
+/// spill-run admission (`GroupRunRow`).
+fn spill_key_bytes(key: &GroupKey) -> usize {
     group_key_memory_bytes(key)
 }
 
@@ -1443,11 +1464,11 @@ pub fn stream_grouped_aggregate_batches(
                 }
             }
             let row = BufferedGroupRow { ordinal, inputs };
-            let key_bytes = buffered_key_bytes(&key.key);
-            let bytes = std::mem::size_of::<GroupRunRow>()
-                .saturating_add(key_bytes)
+            let spill_bytes = std::mem::size_of::<GroupRunRow>()
+                .saturating_add(spill_key_bytes(&key.key))
                 .saturating_add(row.spill_payload_bytes());
-            ensure_operator_item_fits("AggregateExec", bytes, &tracker)?;
+            ensure_operator_item_fits("AggregateExec", spill_bytes, &tracker)?;
+            let key_bytes = buffered_key_bytes(&key.key);
             let new_group_payload = key_bytes
                 .saturating_add(std::mem::size_of::<BufferedGroupRow>())
                 .saturating_add(row.payload_bytes());
@@ -2265,6 +2286,37 @@ mod tests {
         assert_eq!(many_row.payload_bytes(), many_row.spill_payload_bytes());
         assert_eq!(many_row.inputs.into_iter().count(), 2);
         let single_key = GroupKey::Single(GroupKeyValue::Value(Value::Int(42)));
+        assert_eq!(buffered_key_bytes(&GroupKey::Empty), 0);
+        assert_eq!(buffered_key_bytes(&single_key), 0);
+        assert_eq!(spill_key_bytes(&single_key), std::mem::size_of::<Value>());
+        let single_string_key =
+            GroupKey::Single(GroupKeyValue::Value(Value::String("hello".to_string())));
+        assert_eq!(
+            buffered_key_bytes(&single_string_key),
+            value_memory_bytes(&Value::String("hello".to_string()))
+                .saturating_sub(std::mem::size_of::<Value>())
+        );
+        assert_eq!(
+            spill_key_bytes(&single_string_key),
+            value_memory_bytes(&Value::String("hello".to_string()))
+        );
+        let single_node_key = GroupKey::Single(GroupKeyValue::Node(std::sync::Arc::new(
+            hawdb_storage_contracts::NodeRecord {
+                id: hawdb_storage_contracts::NodeId(7),
+                labels: std::collections::BTreeSet::new(),
+                properties: BTreeMap::new(),
+            },
+        )));
+        assert_eq!(
+            buffered_key_bytes(&single_node_key)
+                .saturating_add(std::mem::size_of::<GroupKeyValue>()),
+            spill_key_bytes(&single_node_key)
+        );
+        let many_key = GroupKey::Many(vec![
+            GroupKeyValue::Value(Value::Int(1)),
+            GroupKeyValue::Value(Value::String("ab".to_string())),
+        ]);
+        assert_eq!(buffered_key_bytes(&many_key), spill_key_bytes(&many_key));
         let mut groups = BufferedGroups::default();
         let tracker_account = QueryMemoryLedger::new(NonZeroUsize::new(64 * 1024).unwrap())
             .account(
