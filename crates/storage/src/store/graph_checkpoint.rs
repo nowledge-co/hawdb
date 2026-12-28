@@ -396,7 +396,7 @@ impl GraphStore {
             self.append_state = AppendState::default();
             return Ok(());
         };
-        let reader = AppendGenerationReader::open_bound(
+        let (reader, watermarks) = AppendGenerationReader::open_with_watermarks(
             durable.root_path(),
             binding,
             self.append_publication_config,
@@ -404,7 +404,7 @@ impl GraphStore {
         .map_err(HawDBError::from_storage_error)?;
         self.append_state = AppendState::from_checkpoint_with_generated_order_watermarks(
             reader.manifest().schemas.clone(),
-            reader.watermarks(),
+            watermarks,
             reader.generated_order_watermarks().clone(),
         )
         .map_err(HawDBError::from_storage_error)?;
