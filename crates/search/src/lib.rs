@@ -4599,13 +4599,15 @@ impl SearchIndex {
         let limit = options.limit;
         let document_count = self.documents.len();
         let metadata_filters = match access_control {
-            Some(access_control) => access_control.effective_query_filters(&options)?,
-            None => options.metadata_filters.clone(),
+            Some(access_control) => {
+                std::borrow::Cow::Owned(access_control.effective_query_filters(&options)?)
+            }
+            None => std::borrow::Cow::Borrowed(&options.metadata_filters),
         };
         let policy_epoch = access_control
             .map(|access_control| access_control.policy_epoch)
             .or(options.policy_epoch);
-        let mut predicate_pushdown = search_metadata_predicate_pushdown(&metadata_filters);
+        let mut predicate_pushdown = search_metadata_predicate_pushdown(metadata_filters.as_ref());
         let mut typed_report = TypedSearchPredicateReport::for_predicates(typed_predicates);
         let range_read = if matches!(payload_access, SearchPayloadAccess::PrunedRanges) {
             self.read_pruned_search_segments_typed(
@@ -4911,7 +4913,7 @@ impl SearchIndex {
         } else {
             None
         };
-        let vector_scores = vector_execution
+        let mut vector_raw_scores = vector_execution
             .as_mut()
             .map(|execution| std::mem::take(&mut execution.scores))
             .unwrap_or_default();
@@ -4971,13 +4973,22 @@ impl SearchIndex {
         let mut fallback_reasons = vector_fallback_reasons.clone();
         fallback_reasons.extend(text_fallback_reasons.iter().cloned());
 
+        let vector_score_count = vector_raw_scores.len();
         let bounded_vector_top = if mode == SearchMode::Vector && text_scores.is_empty() {
-            options
-                .offset
-                .checked_add(limit)
-                .and_then(|page_end| bounded_positive_vector_top(&vector_scores, page_end))
+            options.offset.checked_add(limit).and_then(|page_end| {
+                bounded_positive_vector_top_indices(&vector_raw_scores, page_end)
+            })
         } else {
             None
+        };
+        // Materialize a BTreeMap only on Hybrid or non-bounded paths.
+        let vector_scores: BTreeMap<String, f64> = if bounded_vector_top.is_some() {
+            BTreeMap::new()
+        } else {
+            std::mem::take(&mut vector_raw_scores)
+                .into_iter()
+                .map(|score| (score.id, score.score))
+                .collect()
         };
         let (
             vector_ranks,
@@ -4989,21 +5000,24 @@ impl SearchIndex {
             text_top_hit_ids,
             text_top_candidates,
         ) = if let Some(vector_top) = bounded_vector_top.as_deref() {
-            let vector_window_len = options.rank_window.map_or(vector_scores.len(), |window| {
-                window.min(vector_scores.len())
-            });
+            let vector_window_len = options
+                .rank_window
+                .map_or(vector_score_count, |window| window.min(vector_score_count));
             let retriever_top_len = limit.min(vector_window_len).min(vector_top.len());
             let top_hit_ids = vector_top[..retriever_top_len]
                 .iter()
-                .map(|&(id, _score)| id.to_owned())
+                .map(|&score_index| vector_raw_scores[score_index].id.clone())
                 .collect();
             let top_candidates = vector_top[..retriever_top_len]
                 .iter()
                 .enumerate()
-                .map(|(index, &(id, score))| SearchRetrieverCandidate {
-                    id: id.to_owned(),
-                    rank: index + 1,
-                    score,
+                .map(|(index, &score_index)| {
+                    let score = &vector_raw_scores[score_index];
+                    SearchRetrieverCandidate {
+                        id: score.id.clone(),
+                        rank: index + 1,
+                        score: score.score,
+                    }
                 })
                 .collect();
             (
@@ -5161,7 +5175,7 @@ impl SearchIndex {
                 index_candidate_document_count: vector_index_candidate_document_count,
                 index_coverage_complete: vector_index_covered_document_count
                     == vector_index_candidate_document_count,
-                candidate_count: vector_scores.len(),
+                candidate_count: vector_score_count,
                 candidate_set: retriever_candidate_set_report(
                     vector_window_len,
                     self.source_graph_commit_epoch,
@@ -5373,24 +5387,25 @@ impl SearchIndex {
         let page_end = options.offset.saturating_add(limit);
         let (total_hits, truncated, hits) = if let Some(vector_top) = bounded_vector_top.as_deref()
         {
-            let total_hits = vector_scores.len();
+            let total_hits = vector_score_count;
             let truncated = total_hits > page_end;
             let mut hits = Vec::with_capacity(limit.min(vector_top.len()));
-            for (index, &(id, vector_score)) in vector_top
+            for (index, &score_index) in vector_top
                 .iter()
                 .enumerate()
                 .skip(options.offset)
                 .take(limit)
             {
+                let score = &vector_raw_scores[score_index];
                 let vector_rank = Some(index + 1);
                 let vector_rrf_score = rrf_child_score(vector_rank);
                 let rrf_score = weighted_rrf_score(vector_rrf_score, 0.0, options.fusion_weights);
                 push_hit(
                     &mut hits,
                     BorrowedScoredCandidate {
-                        id,
-                        score: vector_score,
-                        vector_score,
+                        id: score.id.as_str(),
+                        score: score.score,
+                        vector_score: score.score,
                         text_score: 0.0,
                         rrf_score,
                         vector_rrf_score,
@@ -6945,6 +6960,53 @@ fn ranked_scores(scores: &BTreeMap<String, f64>) -> BTreeMap<&str, usize> {
         .collect()
 }
 
+/// Returns indexes into `scores` ordered by descending score then ascending
+/// `id`, bounded to `cap`. Callers pass deduplicated scores from
+/// `execute_vector_plan`; falls back to `None` when `cap` exceeds the bound or
+/// any score is non-finite or non-positive.
+fn bounded_positive_vector_top_indices(
+    scores: &[hawdb_executor::VectorRawScore],
+    cap: usize,
+) -> Option<Vec<usize>> {
+    if cap > TOP_RANKED_BOUNDED_LIMIT {
+        return None;
+    }
+    let cmp = |left: &(&str, f64), right: &(&str, f64)| {
+        right.1.total_cmp(&left.1).then_with(|| left.0.cmp(right.0))
+    };
+    let capacity = cap.min(scores.len());
+    let mut top: Vec<usize> = Vec::with_capacity(capacity);
+    for (index, item) in scores.iter().enumerate() {
+        if !item.score.is_finite() || item.score <= 0.0 {
+            return None;
+        }
+        if capacity == 0 {
+            continue;
+        }
+        let entry = (item.id.as_str(), item.score);
+        if top.len() == capacity {
+            let last = &scores[top[capacity - 1]];
+            if cmp(&entry, &(last.id.as_str(), last.score)).is_ge() {
+                continue;
+            }
+            let pos = top.partition_point(|&i| {
+                let current = &scores[i];
+                cmp(&(current.id.as_str(), current.score), &entry).is_lt()
+            });
+            top.pop();
+            top.insert(pos, index);
+        } else {
+            let pos = top.partition_point(|&i| {
+                let current = &scores[i];
+                cmp(&(current.id.as_str(), current.score), &entry).is_lt()
+            });
+            top.insert(pos, index);
+        }
+    }
+    Some(top)
+}
+
+#[cfg(test)]
 fn bounded_positive_vector_top(
     scores: &BTreeMap<String, f64>,
     cap: usize,
@@ -11471,6 +11533,113 @@ mod borrowed_ranking_tests {
                     .map(|(index, &(id, score))| (id, index + 1, score))
                     .collect();
                 assert_eq!(got_page, expected_page);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_positive_vector_top_indices_matches_btreemap_and_handles_edges() {
+        let mut map = BTreeMap::new();
+        let mut raw = Vec::new();
+        // Insert in reverse/mixed order with deliberate score ties.
+        for i in (0..140usize).rev() {
+            let id = format!("doc_{i:03}");
+            let score = ((i * 29) % 17 + 1) as f64 * 0.25;
+            map.insert(id.clone(), score);
+            raw.push(hawdb_executor::VectorRawScore { id, score });
+        }
+        for cap in [0, 1, 10, 32, 64] {
+            let expected = bounded_positive_vector_top(&map, cap).expect("bounded map");
+            let got: Vec<(&str, f64)> = bounded_positive_vector_top_indices(&raw, cap)
+                .expect("bounded slice")
+                .into_iter()
+                .map(|index| (raw[index].id.as_str(), raw[index].score))
+                .collect();
+            assert_eq!(got, expected, "mismatch at cap={cap}");
+        }
+        assert!(bounded_positive_vector_top_indices(&raw, 65).is_none());
+        assert_eq!(
+            bounded_positive_vector_top_indices(&[], 10),
+            Some(Vec::new())
+        );
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut with_bad = raw.clone();
+            with_bad.push(hawdb_executor::VectorRawScore {
+                id: "zzz".to_string(),
+                score: bad,
+            });
+            assert!(
+                bounded_positive_vector_top_indices(&with_bad, 10).is_none(),
+                "expected fallback for score={bad}"
+            );
+            assert!(
+                bounded_positive_vector_top_indices(&with_bad, 0).is_none(),
+                "expected fallback at cap=0 for score={bad}"
+            );
+        }
+        // Filtered Vector and Hybrid search exercise Cow::Borrowed metadata_filters
+        // and lazy BTreeMap conversion from Vec<VectorRawScore>.
+        #[cfg(feature = "vector-search")]
+        {
+            let mut index = SearchIndex::in_memory();
+            for (id, team, text, emb) in [
+                ("doc_b", "alpha", "rust vector search", vec![1.0, 0.0]),
+                ("doc_a", "alpha", "vector index rust", vec![1.0, 0.0]),
+                ("doc_c", "beta", "rust vector search", vec![1.0, 0.0]),
+            ] {
+                index
+                    .upsert(SearchDocument {
+                        id: id.to_string(),
+                        title: String::new(),
+                        content: text.to_string(),
+                        embedding: Some(emb),
+                        metadata: BTreeMap::from([("team".to_string(), team.to_string())]),
+                    })
+                    .expect("upsert doc");
+            }
+            let filters = BTreeMap::from([("team".to_string(), "alpha".to_string())]);
+            let opts = SearchQueryOptions {
+                limit: 10,
+                offset: 0,
+                rank_window: None,
+                fusion_weights: SearchFusionWeights {
+                    vector_weight: 0.7,
+                    text_weight: 0.3,
+                },
+                metadata_filters: filters.clone(),
+                policy_epoch: None,
+            };
+            let vector_res = index
+                .search_with_options("", Some(&[1.0, 0.0]), SearchMode::Vector, opts.clone())
+                .expect("filtered vector search");
+            assert_eq!(
+                vector_res
+                    .hits
+                    .iter()
+                    .map(|hit| hit.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["doc_a", "doc_b"],
+                "tied scores must break by ascending doc id"
+            );
+            assert_eq!(
+                vector_res.retrievers[0]
+                    .input_candidate_set
+                    .metadata_filters,
+                filters
+            );
+            #[cfg(feature = "full-text-search")]
+            {
+                let hybrid_res = index
+                    .search_with_options("vector", Some(&[1.0, 0.0]), SearchMode::Hybrid, opts)
+                    .expect("filtered hybrid search");
+                assert_eq!(
+                    hybrid_res
+                        .hits
+                        .iter()
+                        .map(|hit| hit.id.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["doc_a", "doc_b"]
+                );
             }
         }
     }
