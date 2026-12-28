@@ -5272,24 +5272,32 @@ impl SearchIndex {
             text_window_ranks: text_window_ranks.as_ref(),
         };
         let mut scored_candidates = if text_scores.is_empty() {
-            vector_scores
-                .keys()
-                .filter_map(|id| scoring.score(id.as_str()))
-                .collect::<Vec<_>>()
+            let mut candidates =
+                Vec::with_capacity(vector_scores.len().min(filtered_documents.len()));
+            candidates.extend(
+                vector_scores
+                    .keys()
+                    .filter_map(|id| scoring.score(id.as_str())),
+            );
+            candidates
         } else if vector_scores.is_empty() {
-            text_scores
-                .keys()
-                .filter_map(|id| scoring.score(id.as_str()))
-                .collect::<Vec<_>>()
+            let mut candidates =
+                Vec::with_capacity(text_scores.len().min(filtered_documents.len()));
+            candidates.extend(
+                text_scores
+                    .keys()
+                    .filter_map(|id| scoring.score(id.as_str())),
+            );
+            candidates
         } else {
-            vector_scores
+            let ids: BTreeSet<&str> = vector_scores
                 .keys()
                 .chain(text_scores.keys())
                 .map(String::as_str)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter_map(|id| scoring.score(id))
-                .collect::<Vec<_>>()
+                .collect();
+            let mut candidates = Vec::with_capacity(ids.len().min(filtered_documents.len()));
+            candidates.extend(ids.into_iter().filter_map(|id| scoring.score(id)));
+            candidates
         };
         scored_candidates.sort_by(|left, right| {
             right
@@ -6913,19 +6921,45 @@ fn window_ranks<'a>(
     )
 }
 
+const TOP_RANKED_BOUNDED_LIMIT: usize = 64;
+
 fn top_ranked_ids<K: AsRef<str> + Ord>(ranks: &BTreeMap<K, usize>, limit: usize) -> Vec<String> {
-    let mut ranked = ranks
-        .iter()
-        .map(|(id, &rank)| (id.as_ref(), rank))
-        .collect::<Vec<_>>();
-    ranked.sort_by(|(left_id, left_rank), (right_id, right_rank)| {
-        left_rank
-            .cmp(right_rank)
-            .then_with(|| left_id.cmp(right_id))
-    });
+    if limit == 0 || ranks.is_empty() {
+        return Vec::new();
+    }
+    let cmp = |left: &(&str, usize), right: &(&str, usize)| {
+        left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0))
+    };
+    let cap = limit.min(ranks.len());
+    let ranked = if cap <= TOP_RANKED_BOUNDED_LIMIT {
+        let mut top = Vec::with_capacity(cap);
+        for (id, &rank) in ranks {
+            let entry = (id.as_ref(), rank);
+            if top.len() == cap {
+                if cmp(&entry, &top[cap - 1]).is_ge() {
+                    continue;
+                }
+                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+                top.pop();
+                top.insert(pos, entry);
+            } else {
+                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+                top.insert(pos, entry);
+            }
+        }
+        top
+    } else {
+        let mut ranked = Vec::with_capacity(ranks.len());
+        ranked.extend(ranks.iter().map(|(id, &rank)| (id.as_ref(), rank)));
+        if limit < ranked.len() {
+            ranked.select_nth_unstable_by(limit, cmp);
+            ranked.truncate(limit);
+        }
+        ranked.sort_by(cmp);
+        ranked
+    };
     ranked
         .into_iter()
-        .take(limit)
         .map(|(id, _rank)| id.to_owned())
         .collect()
 }
@@ -6935,18 +6969,51 @@ fn top_ranked_candidates<K: AsRef<str> + Ord>(
     scores: &BTreeMap<String, f64>,
     limit: usize,
 ) -> Vec<SearchRetrieverCandidate> {
-    let mut ranked = ranks
-        .iter()
-        .filter_map(|(id, &rank)| {
+    if limit == 0 || ranks.is_empty() || scores.is_empty() {
+        return Vec::new();
+    }
+    let cmp = |left: &(&str, usize, f64), right: &(&str, usize, f64)| {
+        left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0))
+    };
+    let upper = ranks.len().min(scores.len());
+    let cap = limit.min(upper);
+    let ranked = if cap <= TOP_RANKED_BOUNDED_LIMIT {
+        let mut top = Vec::with_capacity(cap);
+        for (id, &rank) in ranks {
+            let id = id.as_ref();
+            let Some(&score) = scores.get(id) else {
+                continue;
+            };
+            let entry = (id, rank, score);
+            if top.len() == cap {
+                if cmp(&entry, &top[cap - 1]).is_ge() {
+                    continue;
+                }
+                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+                top.pop();
+                top.insert(pos, entry);
+            } else {
+                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+                top.insert(pos, entry);
+            }
+        }
+        top
+    } else {
+        let mut ranked = Vec::with_capacity(upper);
+        ranked.extend(ranks.iter().filter_map(|(id, &rank)| {
             scores
                 .get(id.as_ref())
                 .map(|&score| (id.as_ref(), rank, score))
-        })
-        .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0)));
+        }));
+        if limit < ranked.len() {
+            ranked.select_nth_unstable_by(limit, cmp);
+            ranked.truncate(limit);
+        }
+        ranked.sort_by(cmp);
+        ranked
+    };
     ranked
         .into_iter()
-        .take(limit)
         .map(|(id, rank, score)| SearchRetrieverCandidate {
             id: id.to_owned(),
             rank,
@@ -11122,6 +11189,60 @@ mod borrowed_ranking_tests {
 
         let tied = BTreeMap::from([("b", 1usize), ("a", 1usize), ("c", 2usize)]);
         assert_eq!(top_ranked_ids(&tied, 2), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn top_ranked_bounded_and_select_nth_match_full_sort_with_ties_and_missing_scores() {
+        let mut ranks = BTreeMap::new();
+        let mut scores = BTreeMap::new();
+        for i in 0..180usize {
+            let id = format!("doc_{i:03}");
+            // Deliberately create rank ties across non-monotonic IDs.
+            let rank = (i * 37) % 19 + 1;
+            ranks.insert(id.clone(), rank);
+            if i % 7 != 0 {
+                scores.insert(id, (rank as f64) * 0.5);
+            }
+        }
+        let mut expected_ids: Vec<(String, usize)> =
+            ranks.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        expected_ids.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut expected_cands: Vec<(String, usize, f64)> = ranks
+            .iter()
+            .filter_map(|(k, &r)| scores.get(k).map(|&s| (k.clone(), r, s)))
+            .collect();
+        expected_cands.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        for limit in [0, 1, 10, 64, 65, 80, 180, 250] {
+            let got_ids = top_ranked_ids(&ranks, limit);
+            let want_ids: Vec<String> = expected_ids
+                .iter()
+                .take(limit)
+                .map(|(id, _)| id.clone())
+                .collect();
+            assert_eq!(
+                got_ids, want_ids,
+                "top_ranked_ids mismatch at limit={limit}"
+            );
+
+            let got_cands = top_ranked_candidates(&ranks, &scores, limit);
+            let want_cands: Vec<SearchRetrieverCandidate> = expected_cands
+                .iter()
+                .take(limit)
+                .map(|(id, rank, score)| SearchRetrieverCandidate {
+                    id: id.clone(),
+                    rank: *rank,
+                    score: *score,
+                })
+                .collect();
+            assert_eq!(
+                got_cands, want_cands,
+                "top_ranked_candidates mismatch at limit={limit}"
+            );
+        }
+        assert!(top_ranked_ids(&BTreeMap::<&str, usize>::new(), 10).is_empty());
+        assert!(top_ranked_candidates(&ranks, &BTreeMap::new(), 10).is_empty());
     }
 }
 
