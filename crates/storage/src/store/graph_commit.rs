@@ -706,27 +706,75 @@ impl GraphStore {
                     .is_ok(),
                 None => true,
             };
-        let staged_source = with_read_summaries.as_ref().unwrap_or(&version_writes);
-        let mut staged_versions = fine_summaries_fit
-            .then(|| {
-                self.stage_version_index(staged_source, next_commit_epoch, false)
-                    .ok()
-            })
-            .flatten();
-        if staged_versions.is_none() {
-            self.reclaim_version_history();
-            if fine_summaries_fit {
-                staged_versions = self
-                    .stage_version_index(staged_source, next_commit_epoch, false)
-                    .ok();
+        let (staged_versions, collapsed_read_summaries) = if fine_summaries_fit {
+            match with_read_summaries {
+                Some(summaries) => {
+                    let staged =
+                        match self.stage_version_index_owned(summaries, next_commit_epoch, false) {
+                            StageVersionOutcome::Staged(versions) => Some(versions),
+                            StageVersionOutcome::Refused(_, summaries) => {
+                                self.reclaim_version_history();
+                                match self.stage_version_index_owned(
+                                    summaries,
+                                    next_commit_epoch,
+                                    false,
+                                ) {
+                                    StageVersionOutcome::Staged(versions) => Some(versions),
+                                    StageVersionOutcome::Refused(_, _) => None,
+                                }
+                            }
+                        };
+                    match staged {
+                        Some(versions) => (versions, false),
+                        None => (
+                            match self.stage_version_index_owned(
+                                version_writes,
+                                next_commit_epoch,
+                                true,
+                            ) {
+                                StageVersionOutcome::Staged(versions) => versions,
+                                StageVersionOutcome::Refused(err, _) => return Err(err),
+                            },
+                            true,
+                        ),
+                    }
+                }
+                None => {
+                    match self.stage_version_index_owned(version_writes, next_commit_epoch, false) {
+                        StageVersionOutcome::Staged(versions) => (versions, false),
+                        StageVersionOutcome::Refused(_, version_writes) => {
+                            self.reclaim_version_history();
+                            match self.stage_version_index_owned(
+                                version_writes,
+                                next_commit_epoch,
+                                false,
+                            ) {
+                                StageVersionOutcome::Staged(versions) => (versions, false),
+                                StageVersionOutcome::Refused(_, version_writes) => (
+                                    match self.stage_version_index_owned(
+                                        version_writes,
+                                        next_commit_epoch,
+                                        true,
+                                    ) {
+                                        StageVersionOutcome::Staged(versions) => versions,
+                                        StageVersionOutcome::Refused(err, _) => return Err(err),
+                                    },
+                                    true,
+                                ),
+                            }
+                        }
+                    }
+                }
             }
-        }
-        let (staged_versions, collapsed_read_summaries) = match staged_versions {
-            Some(versions) => (versions, false),
-            None => (
-                self.stage_version_index(&version_writes, next_commit_epoch, true)?,
+        } else {
+            self.reclaim_version_history();
+            (
+                match self.stage_version_index_owned(version_writes, next_commit_epoch, true) {
+                    StageVersionOutcome::Staged(versions) => versions,
+                    StageVersionOutcome::Refused(err, _) => return Err(err),
+                },
                 true,
-            ),
+            )
         };
         let staged_projection_change = self.prepare_search_projection_changes_for_ops(
             catalog,
@@ -801,12 +849,12 @@ impl GraphStore {
     // When every usable snapshot is at the current epoch, earlier stamps
     // cannot affect validation. Prepare from a constant baseline instead of
     // copying obsolete pages; publish it only after the WAL accepts the commit.
-    fn stage_version_index(
+    fn stage_version_index_owned(
         &self,
-        writes: &VersionWriteSet,
+        writes: VersionWriteSet,
         epoch: u64,
         read_barrier: bool,
-    ) -> Result<VersionIndex> {
+    ) -> StageVersionOutcome {
         // The commit's exclusive store borrow excludes fresh canonical captures.
         // Writable sources retain their inherited protection while registering
         // descendants. Late upgrades from unregistered read sources are fenced
@@ -818,23 +866,32 @@ impl GraphStore {
             .then(|| self.version_index.read_baseline(self.commit_epoch));
         let versions = baseline.as_ref().unwrap_or(&self.version_index);
         let admitted = if read_barrier {
-            versions.admits_after_read_summary_collapse(writes)
+            versions.admits_after_read_summary_collapse(&writes)
         } else {
-            versions.admits(writes)
+            versions.admits(&writes)
         };
         if !admitted {
-            return Err(HawDBError::Storage(
-                "MVCC version index estimated payload budget exhausted; release old snapshots and checkpoint before retrying".into(),
-            ));
+            return StageVersionOutcome::Refused(
+                HawDBError::Storage(
+                    "MVCC version index estimated payload budget exhausted; release old snapshots and checkpoint before retrying".into(),
+                ),
+                writes,
+            );
         }
         let staged = if read_barrier {
-            versions.stage_with_read_barrier(writes, epoch)
+            versions.stage_with_read_barrier_owned(writes, epoch)
         } else {
-            versions.stage(writes, epoch)
+            versions.stage_owned(writes, epoch)
         };
-        staged.ok_or_else(|| HawDBError::Storage(
-            "MVCC retained version history budget exhausted; release old snapshots before retrying".into(),
-        ))
+        match staged {
+            Ok(versions) => StageVersionOutcome::Staged(versions),
+            Err(writes) => StageVersionOutcome::Refused(
+                HawDBError::Storage(
+                    "MVCC retained version history budget exhausted; release old snapshots before retrying".into(),
+                ),
+                writes,
+            ),
+        }
     }
 
     fn validate_version_writes(&self, writes: &VersionWriteSet, read_epoch: u64) -> Result<()> {
@@ -4197,9 +4254,75 @@ fn collect_version_writes(
 // MVCC write intent. Pure inserts may claim unique values without mutating
 // another row. Complete primary-key predicates bound row-local replay; other
 // predicates and destructive constrained writes stay broad.
+enum StageVersionOutcome {
+    Staged(VersionIndex),
+    Refused(HawDBError, VersionWriteSet),
+}
+
+const SMALL_PK_POSITIONS: usize = 4;
+
+enum SmallPkPositions {
+    Inline {
+        positions: [usize; SMALL_PK_POSITIONS],
+        len: usize,
+    },
+    Heap(Vec<usize>),
+}
+
+impl SmallPkPositions {
+    fn from_schema(schema: &hawdb_storage::relational::RelationalTableSchema) -> Option<Self> {
+        if schema.primary_key.len() <= SMALL_PK_POSITIONS {
+            let mut positions = [0usize; SMALL_PK_POSITIONS];
+            for (slot, column) in positions.iter_mut().zip(&schema.primary_key) {
+                *slot = schema.column_position(column)?;
+            }
+            Some(Self::Inline {
+                positions,
+                len: schema.primary_key.len(),
+            })
+        } else {
+            schema
+                .primary_key
+                .iter()
+                .map(|column| schema.column_position(column))
+                .collect::<Option<Vec<_>>>()
+                .map(Self::Heap)
+        }
+    }
+
+    #[cfg(test)]
+    fn from_slice(slice: &[usize]) -> Self {
+        if slice.len() <= SMALL_PK_POSITIONS {
+            let mut positions = [0usize; SMALL_PK_POSITIONS];
+            positions[..slice.len()].copy_from_slice(slice);
+            Self::Inline {
+                positions,
+                len: slice.len(),
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { positions, len } => &positions[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, usize> {
+        self.as_slice().iter()
+    }
+}
+
 struct RelationalVersionTable<'a> {
     columns: usize,
-    primary_positions: Vec<usize>,
+    primary_positions: SmallPkPositions,
     unique_indexes: Vec<(
         std::borrow::Cow<'a, str>,
         Vec<usize>,
@@ -4563,12 +4686,7 @@ fn collect_relational_version_writes(
             {
                 return record_live_version(writes, VersionKey::Database);
             }
-            let Some(positions) = schema
-                .primary_key
-                .iter()
-                .map(|column| schema.column_position(column))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(positions) = SmallPkPositions::from_schema(schema) else {
                 return record_live_version(writes, VersionKey::Database);
             };
             let mut unique_indexes = Vec::new();
@@ -5613,7 +5731,7 @@ mod tests {
                 name,
                 RelationalVersionTable {
                     columns: i + 1,
-                    primary_positions: vec![0],
+                    primary_positions: SmallPkPositions::from_slice(&[0]),
                     unique_indexes: Vec::new(),
                     cross_row_constraints: false,
                     preserves_constraint_keys: true,
@@ -5626,5 +5744,12 @@ mod tests {
         }
         tables.get_mut("t0").unwrap().preserves_constraint_keys = false;
         assert!(!tables.get("t0").unwrap().preserves_constraint_keys);
+
+        let small_pk = SmallPkPositions::from_schema(&make_schema(4)).unwrap();
+        assert!(matches!(small_pk, SmallPkPositions::Inline { len: 4, .. }));
+        assert_eq!(small_pk.as_slice(), &[0, 1, 2, 3]);
+        let wide_pk = SmallPkPositions::from_schema(&make_schema(6)).unwrap();
+        assert!(matches!(wide_pk, SmallPkPositions::Heap(_)));
+        assert_eq!(wide_pk.as_slice(), &[0, 1, 2, 3, 4, 5]);
     }
 }
