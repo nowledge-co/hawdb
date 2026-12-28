@@ -545,7 +545,36 @@ impl VersionIndex {
 
     /// Reserve only new physical pages before COW allocation or WAL. Unchanged
     /// pages retain one credit shared by every root that can still reach them.
+    #[cfg(test)]
     pub(crate) fn stage(&self, writes: &VersionWriteSet, epoch: u64) -> Option<Self> {
+        let mut reservation = self.prepare_stage_reservation(writes)?;
+        let mut staged = self.clone();
+        staged.apply_prepared(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        Some(staged)
+    }
+
+    /// Consumes `writes` by value on success to move `VersionKey`s directly
+    /// into the staged map without cloning; returns `Err(writes)` unchanged if
+    /// admission or history-budget reservation refuses the update (#2163).
+    pub(crate) fn stage_owned(
+        &self,
+        writes: VersionWriteSet,
+        epoch: u64,
+    ) -> std::result::Result<Self, VersionWriteSet> {
+        let Some(mut reservation) = self.prepare_stage_reservation(&writes) else {
+            return Err(writes);
+        };
+        let mut staged = self.clone();
+        staged.apply_prepared_owned(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        Ok(staged)
+    }
+
+    fn prepare_stage_reservation(
+        &self,
+        writes: &VersionWriteSet,
+    ) -> Option<Option<Arc<history_budget::HistoryLease>>> {
         if !self.admits(writes) {
             return None;
         }
@@ -577,20 +606,55 @@ impl VersionIndex {
         // Adopt unmanaged recovery/construction roots too: a page credit must
         // survive even when an older, previously unmanaged snapshot owns it.
         self.stamps.charge_version_pages(&mut reservation);
-        let mut staged = self.clone();
-        staged.apply_prepared(writes, epoch);
-        staged.stamps.charge_version_pages(&mut reservation);
-        Some(staged)
+        Some(reservation)
     }
 
     /// A failed fine-grained read-summary admission must not reject an
     /// otherwise admissible writer. This fixed-size stamp invalidates all
     /// older captured read summaries without broadening writer conflicts.
+    #[cfg(test)]
     pub(crate) fn stage_with_read_barrier(
         &self,
         writes: &VersionWriteSet,
         epoch: u64,
     ) -> Option<Self> {
+        let (mut reservation, mut staged) = self.prepare_read_barrier_stage(writes)?;
+        staged.apply_prepared(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        staged.insert_stamp(
+            VersionKey::ReadBarrier,
+            VersionStamp {
+                commit_epoch: epoch,
+                disposition: VersionDisposition::Live,
+            },
+        );
+        Some(staged)
+    }
+
+    pub(crate) fn stage_with_read_barrier_owned(
+        &self,
+        writes: VersionWriteSet,
+        epoch: u64,
+    ) -> std::result::Result<Self, VersionWriteSet> {
+        let Some((mut reservation, mut staged)) = self.prepare_read_barrier_stage(&writes) else {
+            return Err(writes);
+        };
+        staged.apply_prepared_owned(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        staged.insert_stamp(
+            VersionKey::ReadBarrier,
+            VersionStamp {
+                commit_epoch: epoch,
+                disposition: VersionDisposition::Live,
+            },
+        );
+        Ok(staged)
+    }
+
+    fn prepare_read_barrier_stage(
+        &self,
+        writes: &VersionWriteSet,
+    ) -> Option<(Option<Arc<history_budget::HistoryLease>>, Self)> {
         debug_assert!(writes.iter().all(|(key, _)| !is_read_summary_key(key)));
         // A full index can be full *because of old read summaries*. Replacing
         // only the current commit's summaries would leave that pressure in
@@ -615,7 +679,7 @@ impl VersionIndex {
             .filter(|(key, _)| !is_read_summary_key(key))
             .map(|(key, stamp)| (key.clone(), *stamp))
             .collect::<BTreeMap<_, _>>();
-        let mut staged = Self {
+        let staged = Self {
             history_floor: self.history_floor,
             database_barrier: self.database_barrier,
             read_barrier: self.read_barrier,
@@ -624,16 +688,7 @@ impl VersionIndex {
             max_estimated_bytes: self.max_estimated_bytes,
             history_budget: self.history_budget.clone(),
         };
-        staged.apply_prepared(writes, epoch);
-        staged.stamps.charge_version_pages(&mut reservation);
-        staged.insert_stamp(
-            VersionKey::ReadBarrier,
-            VersionStamp {
-                commit_epoch: epoch,
-                disposition: VersionDisposition::Live,
-            },
-        );
-        Some(staged)
+        Some((reservation, staged))
     }
 
     pub(crate) fn admits_after_read_summary_collapse(&self, writes: &VersionWriteSet) -> bool {
@@ -789,6 +844,19 @@ impl VersionIndex {
         for (key, write) in writes.iter() {
             self.insert_stamp(
                 key.clone(),
+                VersionStamp {
+                    commit_epoch,
+                    disposition: write.disposition,
+                },
+            );
+        }
+    }
+
+    fn apply_prepared_owned(&mut self, writes: VersionWriteSet, commit_epoch: u64) {
+        debug_assert_ne!(commit_epoch, 0, "committed version stamps require an epoch");
+        for (key, write) in writes.writes {
+            self.insert_stamp(
+                key,
                 VersionStamp {
                     commit_epoch,
                     disposition: write.disposition,
@@ -1522,5 +1590,64 @@ mod tests {
         assert_eq!(pins.oldest_epoch(), Some(42));
         drop(pin);
         assert_eq!(pins.oldest_epoch(), None);
+    }
+
+    #[test]
+    fn stage_owned_moves_keys_matches_borrowed_and_returns_writes_on_refusal() {
+        let mut base = VersionIndex::default();
+        let mut seed = VersionWriteSet::default();
+        seed.record_live(VersionKey::RelationalRow {
+            table: "stock".into(),
+            primary_key: hawdb_storage_contracts::relational::RelationalKey(vec![
+                hawdb_storage_contracts::relational::RelationalValue::BigInt(1),
+            ]),
+        })
+        .unwrap();
+        base = base.stage(&seed, 1).expect("seed stage");
+
+        let mut writes = VersionWriteSet::default();
+        writes
+            .record_live(VersionKey::RelationalRow {
+                table: "stock".into(),
+                primary_key: hawdb_storage_contracts::relational::RelationalKey(vec![
+                    hawdb_storage_contracts::relational::RelationalValue::BigInt(1),
+                ]),
+            })
+            .unwrap();
+        writes
+            .record_live(VersionKey::RelationalRow {
+                table: "orders".into(),
+                primary_key: hawdb_storage_contracts::relational::RelationalKey(vec![
+                    hawdb_storage_contracts::relational::RelationalValue::BigInt(2),
+                ]),
+            })
+            .unwrap();
+
+        let expected = base.stage(&writes, 2).expect("borrowed stage");
+        let got = base.stage_owned(writes.clone(), 2).expect("owned stage");
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got.estimated_bytes, expected.estimated_bytes);
+        assert_eq!(
+            got.stamps.iter().collect::<Vec<_>>(),
+            expected.stamps.iter().collect::<Vec<_>>()
+        );
+
+        let expected_rb = base
+            .stage_with_read_barrier(&writes, 3)
+            .expect("borrowed read barrier");
+        let got_rb = base
+            .stage_with_read_barrier_owned(writes.clone(), 3)
+            .expect("owned read barrier");
+        assert_eq!(got_rb.len(), expected_rb.len());
+        assert_eq!(got_rb.estimated_bytes, expected_rb.estimated_bytes);
+        assert_eq!(got_rb.read_barrier, expected_rb.read_barrier);
+
+        let tight = VersionIndex::with_byte_limit(super::inline_barrier_bytes());
+        let returned = tight.stage_owned(writes.clone(), 4).unwrap_err();
+        assert_eq!(returned.len(), writes.len());
+        let returned_rb = tight
+            .stage_with_read_barrier_owned(writes.clone(), 4)
+            .unwrap_err();
+        assert_eq!(returned_rb.len(), writes.len());
     }
 }
