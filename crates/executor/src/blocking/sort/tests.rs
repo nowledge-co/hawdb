@@ -2388,3 +2388,68 @@ fn top_n_precompare_preserves_null_nan_direction_and_tie_order_without_layout_gr
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
+
+#[test]
+fn top_n_precompare_preserves_oversized_item_error_for_wide_losing_key() {
+    let dir = Directory::new();
+    let memory = ExecutionMemoryConfig {
+        batch_rows: NonZeroUsize::new(4).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(8 * 1024).unwrap(),
+        query_memory_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+        spill_directory: dir.0.clone(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        ..ExecutionMemoryConfig::default()
+    };
+    let catalog = Catalog::default();
+    let input = PhysicalPlan::SeqNodeScan {
+        variable: "n".to_string(),
+        label: String::new(),
+    };
+    let items = vec![SortItem {
+        key: SortKey::Column("k".into()),
+        direction: SortDirection::Asc,
+    }];
+    let winning = Binding::values(BTreeMap::from([(
+        "k".to_string(),
+        Value::String("a".into()),
+    )]));
+    let losing = Binding::values(BTreeMap::from([(
+        "k".to_string(),
+        Value::String("z".repeat(6 * 1024)),
+    )]));
+    // Binding alone fits under 8 KiB, while binding + materialized sort key
+    // (~12 KiB) exceeds the 8 KiB blocking_operator_bytes cap.
+    assert!(crate::binding::binding_memory_bytes(&losing) < memory.blocking_operator_bytes.get());
+    assert!(
+        crate::binding::binding_memory_bytes(&losing)
+            + crate::expression::KeyMemory::borrowed_sort_values_memory_bytes(&items, &losing)
+            > memory.blocking_operator_bytes.get()
+    );
+
+    let ledger = QueryMemoryLedger::for_query(&memory, None).unwrap();
+    let mut source = Rows(vec![winning, losing]);
+    let err = stream_top_n_batches(
+        &input,
+        &items,
+        0,
+        1,
+        &mut source,
+        BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &NoopExecutionObserver,
+            graph: None,
+        },
+        ExecutionLimit::unlimited(),
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .expect_err("wide losing key whose binding + key footprint exceeds blocking_operator_bytes must still fail closed");
+    assert!(
+        err.to_string().contains("TopNExec") && err.to_string().contains("blocking_operator_bytes"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}

@@ -574,11 +574,16 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
                 &worst.sort_values,
                 self.task_context,
             )?
-            && binding_memory_bytes(&binding).saturating_sub(inline_bytes)
-                <= self.tracker.budget_bytes
         {
-            self.input_rows = self.input_rows.saturating_add(1);
-            return Ok(());
+            let equivalent_bytes = binding_memory_bytes(&binding)
+                .saturating_add(KeyMemory::borrowed_sort_values_memory_bytes(
+                    self.items, &binding,
+                ))
+                .saturating_sub(inline_bytes);
+            if equivalent_bytes <= self.tracker.budget_bytes {
+                self.input_rows = self.input_rows.saturating_add(1);
+                return Ok(());
+            }
         }
         let PreparedKey {
             mut allocation,

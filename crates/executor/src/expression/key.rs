@@ -586,6 +586,45 @@ impl KeyMemory {
         runtime_checkpoint(task_context)?;
         Ok(false)
     }
+
+    /// Computes the exact `sort_values_memory_bytes` footprint that
+    /// [`Self::sort`] would produce for infallible keys (`Property`, `Id`,
+    /// `Column`) without allocating `Vec<(Value, SortDirection)>` or cloning
+    /// key payloads.
+    pub(crate) fn borrowed_sort_values_memory_bytes(
+        items: &[SortItem],
+        binding: &Binding,
+    ) -> usize {
+        let layout = std::mem::size_of::<Vec<(Value, SortDirection)>>().saturating_add(
+            items
+                .len()
+                .saturating_mul(std::mem::size_of::<(Value, SortDirection)>()),
+        );
+        items.iter().fold(layout, |total, item| {
+            let extra = match &item.key {
+                SortKey::Property { variable, property } => {
+                    let value =
+                        binding_property(binding, variable, property).unwrap_or(&Value::Null);
+                    value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>())
+                }
+                SortKey::Id { variable } => {
+                    let id_value = binding_id(binding, variable);
+                    value_memory_bytes(id_value.as_ref().unwrap_or(&Value::Null))
+                        .saturating_sub(std::mem::size_of::<Value>())
+                }
+                SortKey::Column(name) => {
+                    let value = binding.values.get(name).unwrap_or(&Value::Null);
+                    value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>())
+                }
+                SortKey::Expression(_) => {
+                    unreachable!(
+                        "caller gates borrowed_sort_values_memory_bytes on !has_expression_key"
+                    )
+                }
+            };
+            total.saturating_add(extra)
+        })
+    }
 }
 
 #[cfg(test)]

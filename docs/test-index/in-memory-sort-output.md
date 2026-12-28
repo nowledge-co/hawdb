@@ -24,7 +24,7 @@ resources, and the resident fixture asserts no spill-staging allocation.
 Existing scalar, NULL-ordering, pressure, spill, early-exit and parent-limit
 coverage remains registered without weakened assertions or changed fixtures.
 
-The 24-row fixture belongs in the ordinary unit lane. `top_n_precompare_preserves_null_nan_direction_and_tie_order_without_layout_growth` additionally verifies that full-heap `TopNOperator::push` borrowed pre-comparison preserves ASC/DESC, NULL, NaN, and stable ordinal tie-breaking (with offset/limit and wide string keys) without enlarging `TopNBinding` or leaking ledger bytes. Performance comparisons
+The 24-row fixture belongs in the ordinary unit lane. `top_n_precompare_preserves_null_nan_direction_and_tie_order_without_layout_growth` and `top_n_precompare_preserves_oversized_item_error_for_wide_losing_key` additionally verify that full-heap `TopNOperator::push` borrowed pre-comparison preserves ASC/DESC, NULL, NaN, stable ordinal tie-breaking, and exact `blocking_operator_bytes` oversized-item admission errors (accounting for borrowed sort-key payload bytes without cloning) without enlarging `TopNBinding` or leaking ledger bytes. Performance comparisons
 use the manual [elastic-memory probe](../benchmarks/elastic-query-memory/README.md),
 not timing assertions in CI. Retained output, ledger bytes, allocator heap and
 RSS remain distinct contracts.
