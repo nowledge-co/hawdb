@@ -792,6 +792,41 @@ pub(super) struct MetadataBlock {
     _memory: Option<hawdb_executor::QueryMemoryLease>,
 }
 
+/// Reusable decompression context and scratch buffers scoped to a single read
+/// traversal or query hydration call.
+#[derive(Default)]
+pub(super) struct MetadataBlockScratch {
+    decoder: Option<hawdb_storage::compression::DecompressionContext>,
+    payload: Vec<u8>,
+    payload_memory: Option<hawdb_executor::QueryMemoryLease>,
+    decoded: Vec<u8>,
+    decoded_memory: Option<hawdb_executor::QueryMemoryLease>,
+}
+
+fn prepare_buffer<'a>(
+    buffer: &'a mut Vec<u8>,
+    lease: &mut Option<hawdb_executor::QueryMemoryLease>,
+    length: usize,
+    memory: Option<&QueryMemoryAccount>,
+) -> Result<&'a mut [u8]> {
+    if length > buffer.capacity() {
+        let next_lease = memory.map(|account| account.reserve(length)).transpose()?;
+        let mut next = Vec::with_capacity(length);
+        if memory.is_some() && next.capacity() != length {
+            return Err(HawDBError::Execution(
+                "metadata block buffer exceeded admission".into(),
+            ));
+        }
+        next.resize(length, 0);
+        // Drop the old Vec before releasing its lease.
+        *buffer = next;
+        *lease = next_lease;
+    } else if length > buffer.len() {
+        buffer.resize(length, 0);
+    }
+    Ok(&mut buffer[..length])
+}
+
 /// Reads, CRC-verifies, and decodes one metadata block.
 pub(super) fn read_block(
     artifact: &SearchOutOfCoreSegmentReader,
@@ -802,8 +837,8 @@ pub(super) fn read_block(
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
 ) -> Result<MetadataBlock> {
-    let mut decoder = None;
-    read_block_with_decoder(
+    let mut scratch = MetadataBlockScratch::default();
+    let _ = read_block_into(
         artifact,
         range,
         entry,
@@ -811,8 +846,24 @@ pub(super) fn read_block(
         metrics,
         memory,
         context,
-        &mut decoder,
-    )
+        &mut scratch,
+    )?;
+    let (mut bytes, lease) = match entry.codec {
+        CODEC_RAW => (
+            std::mem::take(&mut scratch.payload),
+            scratch.payload_memory.take(),
+        ),
+        CODEC_ZSTD => (
+            std::mem::take(&mut scratch.decoded),
+            scratch.decoded_memory.take(),
+        ),
+        _ => unreachable!("read_block_into validated codec"),
+    };
+    bytes.truncate(entry.uncompressed_len as usize);
+    Ok(MetadataBlock {
+        bytes,
+        _memory: lease,
+    })
 }
 
 fn decode_zstd_block(
@@ -871,7 +922,7 @@ fn decode_zstd_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_block_with_decoder(
+fn read_block_into<'s>(
     artifact: &SearchOutOfCoreSegmentReader,
     range: SearchOutOfCoreRange,
     entry: &BlockEntry,
@@ -879,23 +930,20 @@ fn read_block_with_decoder(
     metrics: &mut SearchOutOfCoreMetrics,
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
-    decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
-) -> Result<MetadataBlock> {
+    scratch: &'s mut MetadataBlockScratch,
+) -> Result<&'s [u8]> {
     if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
         return Err(invalid("block exceeds max uncompressed metadata limit"));
     }
     let compressed_len = entry.compressed_len as usize;
     let uncompressed_len = entry.uncompressed_len as usize;
-    let reserve_bytes = if entry.codec == CODEC_RAW {
-        compressed_len
-    } else {
-        add(compressed_len, uncompressed_len)?
-    };
-    let mut lease = memory
-        .map(|account| account.reserve(reserve_bytes))
-        .transpose()?;
-    let mut payload = vec![0; compressed_len];
-    read_range_into(artifact, range.offset + entry.offset, &mut payload, context)?;
+    let payload = prepare_buffer(
+        &mut scratch.payload,
+        &mut scratch.payload_memory,
+        compressed_len,
+        memory,
+    )?;
+    read_range_into(artifact, range.offset + entry.offset, payload, context)?;
     metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
     metrics.segment_bytes_read = metrics
         .segment_bytes_read
@@ -903,10 +951,10 @@ fn read_block_with_decoder(
     metrics.metadata_segment_bytes_read = metrics
         .metadata_segment_bytes_read
         .saturating_add(compressed_len as u64);
-    if crc32c(&payload) != entry.compressed_crc {
+    if crc32c(payload) != entry.compressed_crc {
         return Err(invalid("block compressed checksum mismatch"));
     }
-    let decoded = match entry.codec {
+    let decoded: &[u8] = match entry.codec {
         CODEC_RAW => {
             if payload.len() != uncompressed_len {
                 return Err(invalid("raw block length mismatch"));
@@ -914,12 +962,13 @@ fn read_block_with_decoder(
             payload
         }
         CODEC_ZSTD => {
-            let mut decoded = vec![0; uncompressed_len];
-            decode_zstd_block(&payload, &mut decoded, decoder)?;
-            drop(payload);
-            if let Some(lease) = &mut lease {
-                lease.shrink(compressed_len);
-            }
+            let decoded = prepare_buffer(
+                &mut scratch.decoded,
+                &mut scratch.decoded_memory,
+                uncompressed_len,
+                memory,
+            )?;
+            decode_zstd_block(payload, decoded, &mut scratch.decoder)?;
             decoded
         }
         other => {
@@ -932,16 +981,13 @@ fn read_block_with_decoder(
             ));
         }
     };
-    if crc32c(&decoded) != entry.uncompressed_crc {
+    if crc32c(decoded) != entry.uncompressed_crc {
         return Err(invalid("block uncompressed checksum mismatch"));
     }
     metrics.peak_metadata_segment_bytes = metrics
         .peak_metadata_segment_bytes
         .max(decoded.len() as u64);
-    Ok(MetadataBlock {
-        bytes: decoded,
-        _memory: lease,
-    })
+    Ok(decoded)
 }
 
 enum RecordMemory<'a> {
@@ -1113,7 +1159,7 @@ pub(super) fn visit_segment(
         Some(context),
     )?;
     let _ = index.header;
-    let mut decoder = None;
+    let mut scratch = MetadataBlockScratch::default();
     if let Some(selected) = plan.selected_indexes() {
         let mut cursor = 0usize;
         let mut local = Vec::new();
@@ -1131,7 +1177,7 @@ pub(super) fn visit_segment(
                 local.push(selected[cursor] - block_start);
                 cursor += 1;
             }
-            let block = read_block_with_decoder(
+            let block = read_block_into(
                 artifact,
                 range,
                 entry,
@@ -1139,10 +1185,10 @@ pub(super) fn visit_segment(
                 metrics,
                 Some(context.memory),
                 Some(context),
-                &mut decoder,
+                &mut scratch,
             )?;
             parse_block_records(
-                &block.bytes,
+                block,
                 entry,
                 plan.keys(),
                 Some(&local),
@@ -1157,7 +1203,7 @@ pub(super) fn visit_segment(
     let mut vector_count = 0usize;
     for entry in &index.entries {
         context.checkpoint()?;
-        let block = read_block_with_decoder(
+        let block = read_block_into(
             artifact,
             range,
             entry,
@@ -1165,10 +1211,10 @@ pub(super) fn visit_segment(
             metrics,
             Some(context.memory),
             Some(context),
-            &mut decoder,
+            &mut scratch,
         )?;
         parse_block_records(
-            &block.bytes,
+            block,
             entry,
             plan.keys(),
             None,
@@ -1203,28 +1249,28 @@ pub(super) fn read_documents_by_ids(
     context: Option<QueryContext<'_>>,
     mut visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
 ) -> Result<()> {
-    let mut decoder = None;
+    let mut scratch = MetadataBlockScratch::default();
     read_owned_documents_by_ids(
         target,
         ids,
         metrics,
         memory,
         context,
-        &mut decoder,
+        &mut scratch,
         |document| visit(&document),
     )
 }
 
 /// Reads only the specific documents in `ids` from an `HDMBLK01` segment,
 /// yielding owned `SearchMetadataDocument` values so callers can move IDs and
-/// metadata maps without cloning while reusing `decoder` across blocks.
+/// metadata maps without cloning while reusing `scratch` across blocks.
 pub(super) fn read_owned_documents_by_ids(
     target: SegmentRef<'_>,
     ids: &BTreeSet<&str>,
     metrics: &mut SearchOutOfCoreMetrics,
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
-    decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
+    scratch: &mut MetadataBlockScratch,
     mut visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
 ) -> Result<()> {
     let SegmentRef {
@@ -1250,7 +1296,7 @@ pub(super) fn read_owned_documents_by_ids(
             context.checkpoint()?;
         }
         let entry = &index.entries[block_idx];
-        let block = read_block_with_decoder(
+        let block = read_block_into(
             artifact,
             range,
             entry,
@@ -1258,11 +1304,11 @@ pub(super) fn read_owned_documents_by_ids(
             metrics,
             memory,
             context,
-            decoder,
+            scratch,
         )?;
         let mut matched = 0usize;
         parse_block_records(
-            &block.bytes,
+            block,
             entry,
             None,
             None,
@@ -1362,12 +1408,12 @@ pub(super) fn read_all_documents(
     let index = read_index(artifact, segment, range, metrics, memory, None)?;
     let mut documents = Vec::with_capacity(index.header.document_count as usize);
     let mut vector_count = 0usize;
-    let mut decoder = None;
+    let mut scratch = MetadataBlockScratch::default();
     for entry in &index.entries {
         if let Some(task) = task {
             crate::query_control::checkpoint(task)?;
         }
-        let block = read_block_with_decoder(
+        let block = read_block_into(
             artifact,
             range,
             entry,
@@ -1375,10 +1421,10 @@ pub(super) fn read_all_documents(
             metrics,
             memory,
             None,
-            &mut decoder,
+            &mut scratch,
         )?;
         parse_block_records(
-            &block.bytes,
+            block,
             entry,
             keys,
             None,
@@ -1476,5 +1522,76 @@ mod decoder_tests {
         decode_zstd_block(&compressed, &mut full, &mut decoder).unwrap();
         assert_eq!(&full, &samples[0]);
         assert!(std::ptr::eq(decoder.as_ref().unwrap(), ctx_ptr));
+    }
+
+    #[test]
+    fn prepare_buffer_reuses_allocation_and_keeps_oom_safety() {
+        use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+        let budget = NonZeroUsize::new(1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "metadata scratch", budget);
+        let mut scratch = MetadataBlockScratch::default();
+
+        let first_ptr = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            128,
+            Some(&account),
+        )
+        .unwrap()
+        .as_ptr();
+        assert_eq!(scratch.decoded.capacity(), 128);
+        assert_eq!(ledger.snapshot().used_bytes, 128);
+
+        // Smaller and equal-capacity requests reuse the exact backing buffer.
+        let shrunk_ptr = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            64,
+            Some(&account),
+        )
+        .unwrap()
+        .as_ptr();
+        assert_eq!(shrunk_ptr, first_ptr);
+        let regrown_ptr = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            96,
+            Some(&account),
+        )
+        .unwrap()
+        .as_ptr();
+        assert_eq!(regrown_ptr, first_ptr);
+        assert_eq!(ledger.snapshot().used_bytes, 128);
+
+        // OOM on growth leaves existing buffer and ledger untouched.
+        let blocked = account.reserve(account.available_bytes()).unwrap();
+        assert!(matches!(
+            prepare_buffer(
+                &mut scratch.decoded,
+                &mut scratch.decoded_memory,
+                256,
+                Some(&account),
+            ),
+            Err(HawDBError::ResourceBudgetExceeded(_))
+        ));
+        assert_eq!(scratch.decoded.as_ptr(), first_ptr);
+        assert_eq!(scratch.decoded.capacity(), 128);
+        drop(blocked);
+        assert_eq!(ledger.snapshot().used_bytes, 128);
+
+        // Growth replaces old lease cleanly and drop returns ledger to zero.
+        let grown = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            256,
+            Some(&account),
+        )
+        .unwrap();
+        assert_eq!(grown.len(), 256);
+        assert_eq!(scratch.decoded.capacity(), 256);
+        assert_eq!(ledger.snapshot().used_bytes, 256);
+        drop(scratch);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
