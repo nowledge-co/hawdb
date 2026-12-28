@@ -31,6 +31,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub(super) mod checkpoint;
+mod verification;
 
 const SEGMENT_MAGIC_PREFIX: &[u8; 7] = b"SKAPSEG";
 const SEGMENT_MAGIC: &[u8; 8] = b"SKAPSEG1";
@@ -603,20 +604,8 @@ impl AppendSegmentReader {
             .map_err(|error| AppendTableError::from_io("read append segment header", error))?;
         let header = decode_segment_header(&header_bytes, encoded_len, config)?;
 
-        let mut artifact_hasher = IntegrityHasher::new();
-        artifact_hasher.update(&header_bytes);
-        let mut body_hasher = IntegrityHasher::new();
-        let mut remaining = encoded_len - SEGMENT_HEADER_BYTES;
-        let mut buffer = vec![0; remaining.min(64 * 1024)];
-        while remaining > 0 {
-            let chunk_len = remaining.min(buffer.len());
-            file.read_exact(&mut buffer[..chunk_len])
-                .map_err(|error| AppendTableError::from_io("stream append segment", error))?;
-            artifact_hasher.update(&buffer[..chunk_len]);
-            body_hasher.update(&buffer[..chunk_len]);
-            remaining -= chunk_len;
-        }
-        let artifact_digest = artifact_hasher.finish();
+        let (artifact_digest, body_digest) =
+            verification::stream(&mut file, &header_bytes, encoded_len - SEGMENT_HEADER_BYTES)?;
         if artifact_digest.crc32c.get() != expected.encoded_crc32c
             || artifact_digest.sha256 != expected.encoded_sha256
         {
@@ -624,7 +613,6 @@ impl AppendSegmentReader {
                 "append segment does not match its canonical binding".to_string(),
             ));
         }
-        let body_digest = body_hasher.finish();
         if body_digest.crc32c.get() != read_u32(&header_bytes, 52)
             || body_digest.sha256.as_bytes()
                 != <&[u8; SHA256_BYTES]>::try_from(&header_bytes[56..88]).expect("fixed SHA-256")
