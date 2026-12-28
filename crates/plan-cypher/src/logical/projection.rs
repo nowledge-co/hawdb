@@ -3,6 +3,73 @@
 
 use super::*;
 
+/// Name-membership view used by projection and expression planning so callers
+/// backed by a [`super::pipeline::Scope`] can check visibility without cloning
+/// variable names into temporary `BTreeSet<String>` sets.
+pub(super) trait NameLookup {
+    fn contains_name(&self, name: &str) -> bool;
+
+    /// Materializes this view into `out` for rare downstream planners (such as
+    /// pattern expressions) that still require an owned [`BTreeSet<String>`].
+    fn insert_names_into(&self, out: &mut BTreeSet<String>);
+
+    fn to_name_set(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.insert_names_into(&mut out);
+        out
+    }
+}
+
+impl NameLookup for BTreeSet<String> {
+    fn contains_name(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(self.iter().cloned());
+    }
+}
+
+/// Stack-only [`NameLookup`] overlay adding one or two local names without
+/// cloning the base set.
+pub(super) struct WithExtra<'a, T: NameLookup + ?Sized> {
+    base: &'a T,
+    first: &'a str,
+    second: Option<&'a str>,
+}
+
+impl<'a, T: NameLookup + ?Sized> WithExtra<'a, T> {
+    pub(super) fn one(base: &'a T, first: &'a str) -> Self {
+        Self {
+            base,
+            first,
+            second: None,
+        }
+    }
+
+    pub(super) fn two(base: &'a T, first: &'a str, second: &'a str) -> Self {
+        Self {
+            base,
+            first,
+            second: Some(second),
+        }
+    }
+}
+
+impl<T: NameLookup + ?Sized> NameLookup for WithExtra<'_, T> {
+    fn contains_name(&self, name: &str) -> bool {
+        name == self.first || self.second == Some(name) || self.base.contains_name(name)
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        self.base.insert_names_into(out);
+        out.insert(self.first.to_string());
+        if let Some(second) = self.second {
+            out.insert(second.to_string());
+        }
+    }
+}
+
 pub(super) fn plan_comparison_op(op: CypherComparisonOp) -> ComparisonOp {
     match op {
         CypherComparisonOp::Lt => ComparisonOp::Lt,
@@ -13,8 +80,8 @@ pub(super) fn plan_comparison_op(op: CypherComparisonOp) -> ComparisonOp {
 }
 
 pub(super) fn plan_sort_items(
-    scope: &BTreeSet<String>,
-    projection_names: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    projection_names: &dyn NameLookup,
     items: &[OrderItem],
     parameters: &BTreeMap<String, Value>,
 ) -> Result<Vec<SortItem>> {
@@ -24,7 +91,7 @@ pub(super) fn plan_sort_items(
             let key = match &item.expression {
                 OrderExpression::Property { variable, property } => {
                     let projected_property = format!("{variable}.{property}");
-                    if projection_names.contains(&projected_property) {
+                    if projection_names.contains_name(&projected_property) {
                         return Ok(SortItem {
                             key: SortKey::Column(projected_property),
                             direction: match item.direction {
@@ -33,7 +100,7 @@ pub(super) fn plan_sort_items(
                             },
                         });
                     }
-                    if projection_names.contains(variable) {
+                    if projection_names.contains_name(variable) {
                         return Ok(SortItem {
                             key: SortKey::Expression(ProjectionExpression::ColumnProperty {
                                 column: variable.clone(),
@@ -45,7 +112,7 @@ pub(super) fn plan_sort_items(
                             },
                         });
                     }
-                    if !scope.contains(variable) {
+                    if !scope.contains_name(variable) {
                         return Err(HawDBError::Semantic(format!(
                             "unknown variable '{variable}' in order item"
                         )));
@@ -56,7 +123,7 @@ pub(super) fn plan_sort_items(
                     }
                 }
                 OrderExpression::Id { variable } => {
-                    if !scope.contains(variable) {
+                    if !scope.contains_name(variable) {
                         return Err(HawDBError::Semantic(format!(
                             "unknown variable '{variable}' in order item"
                         )));
@@ -85,7 +152,7 @@ pub(super) fn plan_sort_items(
                     )?)
                 }
                 OrderExpression::Column(name) => {
-                    if !projection_names.contains(name) {
+                    if !projection_names.contains_name(name) {
                         return Err(HawDBError::Semantic(format!(
                             "unknown column '{name}' in order item"
                         )));
@@ -108,9 +175,9 @@ pub(super) fn plan_sort_items(
 /// an aggregate of its own and never collides on shared default names such as
 /// `"case"`.
 pub(super) fn plan_aggregate_sort_item(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
-    projection: (&[ReturnItem], &[String], &BTreeSet<String>),
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
+    projection: (&[ReturnItem], &[String], &dyn NameLookup),
     item: &OrderItem,
     expression: &ReturnExpression,
     parameters: &BTreeMap<String, Value>,
@@ -120,7 +187,7 @@ pub(super) fn plan_aggregate_sort_item(
         .iter()
         .position(|projected| &projected.expression == expression)
         && let Some(name) = output_names.get(index)
-        && projection_names.contains(name)
+        && projection_names.contains_name(name)
     {
         return Ok(SortItem {
             key: SortKey::Column(name.clone()),
@@ -148,8 +215,8 @@ pub(super) fn plan_aggregate_sort_item(
 }
 
 pub(super) fn plan_order_value_expression(
-    scope: &BTreeSet<String>,
-    projection_names: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    projection_names: &dyn NameLookup,
     expression: &ScalarExpression,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<ProjectionExpression> {
@@ -166,7 +233,7 @@ pub(super) fn plan_order_value_expression(
     } = expression
     {
         let projected_property = format!("{variable}.{property}");
-        if projection_names.contains(&projected_property) {
+        if projection_names.contains_name(&projected_property) {
             return Ok(ProjectionExpression::ColumnValueCasePropertyNotNullOrEq {
                 column: projected_property,
                 empty: bind_value(empty, parameters)?,
@@ -186,7 +253,7 @@ pub(super) fn plan_order_value_expression(
     } = expression
     {
         let projected_property = format!("{variable}.{property}");
-        if projection_names.contains(&projected_property) {
+        if projection_names.contains_name(&projected_property) {
             return Ok(ProjectionExpression::ColumnValueDefaultIfNull {
                 column: projected_property,
                 default: bind_value(default, parameters)?,
@@ -431,8 +498,8 @@ pub(super) fn plan_set_node_properties_return_mode(
 }
 
 pub(super) fn plan_return_items_with_columns(
-    scope: &BTreeSet<String>,
-    column_scope: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    column_scope: &dyn NameLookup,
     items: &[ReturnItem],
     parameters: &BTreeMap<String, Value>,
 ) -> Result<PlannedReturns> {
@@ -501,8 +568,8 @@ pub(super) fn plan_projection(
 }
 
 pub(super) fn plan_projection_with_columns(
-    scope: &BTreeSet<String>,
-    column_scope: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    column_scope: &dyn NameLookup,
     item: &ReturnItem,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<Projection> {
@@ -524,13 +591,13 @@ pub(super) fn plan_projection_with_columns(
     let (expression, default_name) = match &value.kind {
         ScalarExpressionKind::Path(path) => plan_path_function(column_scope, path)?,
         ScalarExpressionKind::Variable(variable) => {
-            if column_scope.contains(variable) {
+            if column_scope.contains_name(variable) {
                 return Ok(Projection {
                     expression: ProjectionExpression::Column(variable.clone()),
                     name: item.alias.clone().unwrap_or_else(|| variable.clone()),
                 });
             }
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -543,7 +610,7 @@ pub(super) fn plan_projection_with_columns(
             )
         }
         ScalarExpressionKind::Property { variable, property } => {
-            if column_scope.contains(variable) {
+            if column_scope.contains_name(variable) {
                 return Ok(Projection {
                     expression: ProjectionExpression::ColumnProperty {
                         column: variable.clone(),
@@ -555,7 +622,7 @@ pub(super) fn plan_projection_with_columns(
                         .unwrap_or_else(|| format!("{variable}.{property}")),
                 });
             }
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -569,7 +636,7 @@ pub(super) fn plan_projection_with_columns(
             )
         }
         ScalarExpressionKind::Id(variable) => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -582,7 +649,7 @@ pub(super) fn plan_projection_with_columns(
             )
         }
         ScalarExpressionKind::RelationshipType(variable) => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -716,7 +783,7 @@ pub(super) fn plan_projection_with_columns(
             variable,
             property,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -736,7 +803,7 @@ pub(super) fn plan_projection_with_columns(
             empty,
             default,
         } => {
-            if column_scope.contains(variable) {
+            if column_scope.contains_name(variable) {
                 return Ok(Projection {
                     expression: ProjectionExpression::ColumnDefaultIfNullOrEq {
                         column: variable.clone(),
@@ -747,7 +814,7 @@ pub(super) fn plan_projection_with_columns(
                     name: item.alias.clone().unwrap_or_else(|| property.clone()),
                 });
             }
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -767,7 +834,7 @@ pub(super) fn plan_projection_with_columns(
             property,
             default,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -788,7 +855,7 @@ pub(super) fn plan_projection_with_columns(
             non_empty,
             null_or_empty,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -810,7 +877,7 @@ pub(super) fn plan_projection_with_columns(
             branches,
             default,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -830,7 +897,7 @@ pub(super) fn plan_projection_with_columns(
             property,
             default,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -845,7 +912,7 @@ pub(super) fn plan_projection_with_columns(
             )
         }
         ScalarExpressionKind::CaseCoalesceDifferenceFloorZero { variable, terms } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1108,8 +1175,8 @@ pub(super) fn plan_set_value(
 }
 
 pub(super) fn plan_aggregation_with_columns(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
     item: &ReturnItem,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<Aggregation> {
@@ -1129,7 +1196,7 @@ pub(super) fn plan_aggregation_with_columns(
     }
     let direct = match aggregate {
         AggregateExpression::MaxVariable { variable } => {
-            if !columns.contains(variable) {
+            if !columns.contains_name(variable) {
                 return Err(HawDBError::Semantic(
                     "MAX without a property requires a scalar column".into(),
                 ));
@@ -1144,7 +1211,7 @@ pub(super) fn plan_aggregation_with_columns(
             score,
             limit,
         } => {
-            if !columns.contains(document_id) || !columns.contains(score) {
+            if !columns.contains_name(document_id) || !columns.contains_name(score) {
                 return Err(HawDBError::Semantic(
                     "collect_top requires document ID and score scalar columns".into(),
                 ));
@@ -1193,11 +1260,10 @@ pub(super) fn plan_aggregation_with_columns(
         | AggregateExpression::MaxProperty { variable, .. }
         | AggregateExpression::AvgProperty { variable, .. } => variable,
     };
-    if !columns.contains(variable) {
+    if !columns.contains_name(variable) {
         return plan_aggregation(scope, item);
     }
-    let mut scope = scope.clone();
-    scope.insert(variable.clone());
+    let scope = WithExtra::one(scope, variable);
     let mut result = plan_aggregation(&scope, item)?;
     result.target = match result.target {
         AggregateTarget::Variable(column) => AggregateTarget::Column(column),
@@ -1214,8 +1280,8 @@ pub(super) fn plan_aggregation_with_columns(
 /// property arguments reuse the direct targets; any other aggregate-free
 /// argument is evaluated per input row by the aggregate operator itself.
 fn plan_expression_aggregation(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
     item: &ReturnItem,
     function: AggregateFunctionName,
     distinct: bool,
@@ -1265,7 +1331,7 @@ fn plan_expression_aggregation(
     })
 }
 
-pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> Result<Aggregation> {
+pub(super) fn plan_aggregation(scope: &dyn NameLookup, item: &ReturnItem) -> Result<Aggregation> {
     let AstNode {
         kind: ReturnExpressionKind::Aggregate(value),
         ..
@@ -1285,7 +1351,7 @@ pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> R
         }
         AggregateExpression::CountAll => (AggregateFunction::Count, AggregateTarget::All, false),
         AggregateExpression::CountVariable { variable, distinct } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1301,7 +1367,7 @@ pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> R
             property,
             distinct,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1320,7 +1386,7 @@ pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> R
             property,
             distinct,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1335,7 +1401,7 @@ pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> R
             )
         }
         AggregateExpression::CollectVariable { variable, distinct } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1347,7 +1413,7 @@ pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> R
             )
         }
         AggregateExpression::MinProperty { variable, property } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1362,7 +1428,7 @@ pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> R
             )
         }
         AggregateExpression::MaxProperty { variable, property } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1377,7 +1443,7 @@ pub(super) fn plan_aggregation(scope: &BTreeSet<String>, item: &ReturnItem) -> R
             )
         }
         AggregateExpression::AvgProperty { variable, property } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1414,17 +1480,17 @@ pub(super) fn plan_scalar_expression(
 
 #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn plan_scalar_expression_with_columns(
-    scope: &BTreeSet<String>,
-    column_scope: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    column_scope: &dyn NameLookup,
     expression: &ScalarExpression,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<ProjectionExpression> {
     match &expression.kind {
         ScalarExpressionKind::Variable(variable) => {
-            if column_scope.contains(variable) {
+            if column_scope.contains_name(variable) {
                 return Ok(ProjectionExpression::Column(variable.clone()));
             }
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1434,13 +1500,13 @@ pub(super) fn plan_scalar_expression_with_columns(
             })
         }
         ScalarExpressionKind::Property { variable, property } => {
-            if column_scope.contains(variable) {
+            if column_scope.contains_name(variable) {
                 return Ok(ProjectionExpression::ColumnProperty {
                     column: variable.clone(),
                     property: property.clone(),
                 });
             }
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1451,7 +1517,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             })
         }
         ScalarExpressionKind::Id(variable) => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1461,7 +1527,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             })
         }
         ScalarExpressionKind::RelationshipType(variable) => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1569,7 +1635,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             variable,
             property,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in expression"
                 )));
@@ -1586,7 +1652,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             empty,
             default,
         } => {
-            if column_scope.contains(variable) {
+            if column_scope.contains_name(variable) {
                 return Ok(ProjectionExpression::ColumnDefaultIfNullOrEq {
                     column: variable.clone(),
                     property: property.clone(),
@@ -1594,7 +1660,7 @@ pub(super) fn plan_scalar_expression_with_columns(
                     default: bind_value(default, parameters)?,
                 });
             }
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in expression"
                 )));
@@ -1611,7 +1677,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             property,
             default,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in expression"
                 )));
@@ -1629,7 +1695,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             non_empty,
             null_or_empty,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in expression"
                 )));
@@ -1648,7 +1714,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             branches,
             default,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in expression"
                 )));
@@ -1665,7 +1731,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             property,
             default,
         } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in expression"
                 )));
@@ -1677,7 +1743,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             })
         }
         ScalarExpressionKind::CaseCoalesceDifferenceFloorZero { variable, terms } => {
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in expression"
                 )));
@@ -1796,7 +1862,7 @@ pub(super) fn plan_scalar_expression_with_columns(
             parameters,
         ),
         ScalarExpressionKind::RelationshipEndpoint { endpoint, variable } => {
-            if column_scope.contains(variable) {
+            if column_scope.contains_name(variable) {
                 // A relationship value, such as an element of
                 // `relationships(p)`, records the ids of its endpoints.
                 return Ok(ProjectionExpression::RelationshipValueEndpoint {
@@ -1805,7 +1871,7 @@ pub(super) fn plan_scalar_expression_with_columns(
                     visibility: None,
                 });
             }
-            if !scope.contains(variable) {
+            if !scope.contains_name(variable) {
                 return Err(HawDBError::Semantic(format!(
                     "unknown variable '{variable}' in return item"
                 )));
@@ -1895,8 +1961,8 @@ pub(super) fn plan_scalar_expression_with_columns(
         }
         ScalarExpressionKind::PatternPredicate(pattern) => {
             super::pattern_expression::plan_pattern_expression(
-                scope,
-                column_scope,
+                &scope.to_name_set(),
+                &column_scope.to_name_set(),
                 super::pattern_expression::PatternParts {
                     pattern,
                     predicate: None,
@@ -1910,8 +1976,8 @@ pub(super) fn plan_scalar_expression_with_columns(
             predicate,
             projection,
         } => super::pattern_expression::plan_pattern_expression(
-            scope,
-            column_scope,
+            &scope.to_name_set(),
+            &column_scope.to_name_set(),
             super::pattern_expression::PatternParts {
                 pattern,
                 predicate: predicate.as_deref(),
@@ -1969,11 +2035,11 @@ struct ListComprehensionParts<'a> {
 /// `label(x)` or `labels(n)` over a graph variable in scope. Whether `x` is a
 /// node or a relationship is decided by the bound record at execution time.
 fn plan_label(
-    scope: &BTreeSet<String>,
+    scope: &dyn NameLookup,
     function: hawdb_core::LabelFunction,
     variable: &str,
 ) -> Result<ProjectionExpression> {
-    if !scope.contains(variable) {
+    if !scope.contains_name(variable) {
         return Err(HawDBError::Semantic(format!(
             "unknown variable '{variable}' in return item"
         )));
@@ -1992,20 +2058,19 @@ fn plan_label(
 /// column and then rebound to [`ProjectionExpression::LocalVariable`], so no
 /// row-column analysis ever sees it.
 fn plan_list_comprehension(
-    scope: &BTreeSet<String>,
-    column_scope: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    column_scope: &dyn NameLookup,
     parts: ListComprehensionParts<'_>,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<ProjectionExpression> {
     let variable = parts.variable;
-    if scope.contains(variable) || column_scope.contains(variable) {
+    if scope.contains_name(variable) || column_scope.contains_name(variable) {
         return Err(HawDBError::Semantic(format!(
             "list comprehension variable '{variable}' shadows a variable that is already in scope; use a different name"
         )));
     }
     let list = plan_scalar_expression_with_columns(scope, column_scope, parts.list, parameters)?;
-    let mut body_columns = column_scope.clone();
-    body_columns.insert(variable.to_string());
+    let body_columns = WithExtra::one(column_scope, variable);
     let bind_body = |expression: &ScalarExpression| {
         let mut planned =
             plan_scalar_expression_with_columns(scope, &body_columns, expression, parameters)?;
@@ -2023,23 +2088,22 @@ fn plan_list_comprehension(
 }
 
 fn plan_list_quantifier(
-    scope: &BTreeSet<String>,
-    column_scope: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    column_scope: &dyn NameLookup,
     quantifier: hawdb_core::ListQuantifier,
     variable: &str,
     list: &ScalarExpression,
     predicate: &ScalarExpression,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<ProjectionExpression> {
-    if scope.contains(variable) || column_scope.contains(variable) {
+    if scope.contains_name(variable) || column_scope.contains_name(variable) {
         return Err(HawDBError::Semantic(format!(
             "{}() variable '{variable}' shadows a variable that is already in scope; use a different name",
             quantifier.function_name()
         )));
     }
     let list = plan_scalar_expression_with_columns(scope, column_scope, list, parameters)?;
-    let mut body_columns = column_scope.clone();
-    body_columns.insert(variable.to_string());
+    let body_columns = WithExtra::one(column_scope, variable);
     let mut planned_predicate =
         plan_scalar_expression_with_columns(scope, &body_columns, predicate, parameters)?;
     bind_list_local(&mut planned_predicate, variable)?;
@@ -2068,8 +2132,8 @@ struct ReduceParts<'a> {
 /// column, and the two names must differ; inside `expression` both are
 /// planned as columns and rebound to [`ProjectionExpression::LocalVariable`].
 fn plan_reduce(
-    scope: &BTreeSet<String>,
-    column_scope: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    column_scope: &dyn NameLookup,
     parts: ReduceParts<'_>,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<ProjectionExpression> {
@@ -2079,7 +2143,7 @@ fn plan_reduce(
         ..
     } = parts;
     for name in [accumulator, variable] {
-        if scope.contains(name) || column_scope.contains(name) {
+        if scope.contains_name(name) || column_scope.contains_name(name) {
             return Err(HawDBError::Semantic(format!(
                 "reduce() variable '{name}' shadows a variable that is already in scope; use a different name"
             )));
@@ -2093,9 +2157,7 @@ fn plan_reduce(
     let initial =
         plan_scalar_expression_with_columns(scope, column_scope, parts.initial, parameters)?;
     let list = plan_scalar_expression_with_columns(scope, column_scope, parts.list, parameters)?;
-    let mut body_columns = column_scope.clone();
-    body_columns.insert(accumulator.to_string());
-    body_columns.insert(variable.to_string());
+    let body_columns = WithExtra::two(column_scope, accumulator, variable);
     let mut expression =
         plan_scalar_expression_with_columns(scope, &body_columns, parts.expression, parameters)?;
     bind_list_local(&mut expression, accumulator)?;
@@ -2148,12 +2210,12 @@ fn unsupported_list_local(variable: &str) -> HawDBError {
 /// Lowers a path function over a path column bound by a shortest-path MATCH.
 /// Other path aliases are never materialized and cannot be projected.
 pub(super) fn plan_path_function(
-    column_scope: &BTreeSet<String>,
+    column_scope: &dyn NameLookup,
     path: &hawdb_cypher::ShortestPathReturnExpression,
 ) -> Result<(ProjectionExpression, String)> {
     use hawdb_cypher::ShortestPathReturnExpression as Path;
     let column = path.path_variable();
-    if !column_scope.contains(column) {
+    if !column_scope.contains_name(column) {
         return Err(HawDBError::Semantic(format!(
             "path function requires a path value (bound by shortestPath or allShortestPaths, or carried through WITH), got unknown variable '{column}'"
         )));
@@ -2310,5 +2372,42 @@ pub(super) fn default_aggregation_name(
         ) => {
             unreachable!("columns normalized before naming")
         }
+    }
+}
+
+#[cfg(test)]
+mod name_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn with_extra_matches_btreeset_for_nesting_and_shadowing() {
+        let base = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        let one = WithExtra::one(&base, "x");
+        let two = WithExtra::two(&base, "b", "y");
+        let nested_base: &dyn NameLookup = &one;
+        let nested = WithExtra::two(nested_base, "x", "z");
+
+        let expected_one = BTreeSet::from(["a".to_string(), "b".to_string(), "x".to_string()]);
+        let expected_two = BTreeSet::from(["a".to_string(), "b".to_string(), "y".to_string()]);
+        let expected_nested = BTreeSet::from([
+            "a".to_string(),
+            "b".to_string(),
+            "x".to_string(),
+            "z".to_string(),
+        ]);
+
+        assert_eq!(one.to_name_set(), expected_one);
+        assert_eq!(two.to_name_set(), expected_two);
+        assert_eq!(nested.to_name_set(), expected_nested);
+        for probe in ["a", "b", "c", "x", "y", "z"] {
+            assert_eq!(one.contains_name(probe), expected_one.contains(probe));
+            assert_eq!(two.contains_name(probe), expected_two.contains(probe));
+            assert_eq!(nested.contains_name(probe), expected_nested.contains(probe));
+        }
+        // Base set remains unmodified after overlays are built.
+        assert_eq!(base.len(), 2);
+        assert!(!base.contains("x"));
+        assert!(!base.contains("y"));
+        assert!(!base.contains("z"));
     }
 }

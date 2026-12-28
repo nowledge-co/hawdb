@@ -1,12 +1,13 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
+use super::projection::{NameLookup, WithExtra};
 use super::*;
 use hawdb_cypher::ArithmeticOp;
 
 pub(super) fn plan_composed_returns(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
     items: &[ReturnItem],
     parameters: &BTreeMap<String, Value>,
 ) -> Result<PlannedReturns> {
@@ -45,8 +46,8 @@ pub(super) fn plan_composed_returns(
 
 /// Binds an aggregate argument as a per-row expression and its display name.
 pub(super) fn bind_aggregate_argument(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
     argument: &ReturnExpression,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<(ProjectionExpression, String)> {
@@ -69,8 +70,8 @@ pub(super) fn bind_aggregate_argument(
 
 /// Binds an aggregate-free composed expression, such as an `ORDER BY` key.
 pub(super) fn bind_composed_expression(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
     expression: &ReturnExpression,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<ProjectionExpression> {
@@ -106,8 +107,8 @@ pub(super) fn contains_aggregate(expression: &ReturnExpression) -> bool {
 }
 
 struct ComposedReturnBinder<'a> {
-    scope: &'a BTreeSet<String>,
-    columns: &'a BTreeSet<String>,
+    scope: &'a dyn NameLookup,
+    columns: &'a dyn NameLookup,
     parameters: &'a BTreeMap<String, Value>,
     aggregate: bool,
     /// Render literal operands in default names (aggregate arguments only;
@@ -394,8 +395,8 @@ impl ComposedReturnBinder<'_> {
 #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn scalar_expression_is_scoped(
     expression: &ScalarExpression,
-    scope: &BTreeSet<String>,
-    column_names: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    column_names: &dyn NameLookup,
 ) -> bool {
     match &expression.kind {
         ScalarExpressionKind::Variable(variable)
@@ -406,7 +407,7 @@ pub(super) fn scalar_expression_is_scoped(
         | ScalarExpressionKind::CasePropertyEqualsRank { variable, .. }
         | ScalarExpressionKind::CaseLowerPropertyDefault { variable, .. }
         | ScalarExpressionKind::CaseCoalesceDifferenceFloorZero { variable, .. } => {
-            column_names.contains(variable) || scope.contains(variable)
+            column_names.contains_name(variable) || scope.contains_name(variable)
         }
         ScalarExpressionKind::Case { .. }
         | ScalarExpressionKind::VectorDistance { .. }
@@ -432,9 +433,7 @@ pub(super) fn scalar_expression_is_scoped(
             list,
             expression,
         } => {
-            let mut body_columns = column_names.clone();
-            body_columns.insert(accumulator.clone());
-            body_columns.insert(variable.clone());
+            let body_columns = WithExtra::two(column_names, accumulator, variable);
             scalar_expression_is_scoped(initial, scope, column_names)
                 && scalar_expression_is_scoped(list, scope, column_names)
                 && scalar_expression_is_scoped(expression, scope, &body_columns)
@@ -445,8 +444,7 @@ pub(super) fn scalar_expression_is_scoped(
             predicate,
             projection,
         } => {
-            let mut body_columns = column_names.clone();
-            body_columns.insert(variable.clone());
+            let body_columns = WithExtra::one(column_names, variable);
             scalar_expression_is_scoped(list, scope, column_names)
                 && predicate
                     .iter()
@@ -459,8 +457,7 @@ pub(super) fn scalar_expression_is_scoped(
             predicate,
             ..
         } => {
-            let mut body_columns = column_names.clone();
-            body_columns.insert(variable.clone());
+            let body_columns = WithExtra::one(column_names, variable);
             scalar_expression_is_scoped(list, scope, column_names)
                 && scalar_expression_is_scoped(predicate, scope, &body_columns)
         }
@@ -474,7 +471,7 @@ pub(super) fn scalar_expression_is_scoped(
         | ScalarExpressionKind::JsonString { expression, .. } => {
             scalar_expression_is_scoped(expression, scope, column_names)
         }
-        ScalarExpressionKind::Path(path) => column_names.contains(path.path_variable()),
+        ScalarExpressionKind::Path(path) => column_names.contains_name(path.path_variable()),
         ScalarExpressionKind::Id(_)
         | ScalarExpressionKind::RelationshipType(_)
         | ScalarExpressionKind::Label { .. }
