@@ -7173,41 +7173,51 @@ fn top_ranked_candidates<K: AsRef<str> + Ord>(
     };
     let upper = ranks.len().min(scores.len());
     let cap = limit.min(upper);
-    let ranked = if cap <= TOP_RANKED_BOUNDED_LIMIT {
-        let mut top = Vec::with_capacity(cap);
+    if cap <= TOP_RANKED_BOUNDED_LIMIT {
+        // Keep bounded top-k on the stack because `(&str, usize, f64)` (32 B)
+        // cannot be reused in place as `SearchRetrieverCandidate` (40 B).
+        let mut top = [("", 0usize, 0.0f64); TOP_RANKED_BOUNDED_LIMIT];
+        let mut len = 0usize;
         for (id, &rank) in ranks {
             let id = id.as_ref();
             let Some(&score) = scores.get(id) else {
                 continue;
             };
             let entry = (id, rank, score);
-            if top.len() == cap {
+            if len == cap {
                 if cmp(&entry, &top[cap - 1]).is_ge() {
                     continue;
                 }
-                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
-                top.pop();
-                top.insert(pos, entry);
+                let pos = top[..cap].partition_point(|item| cmp(item, &entry).is_lt());
+                top.copy_within(pos..cap - 1, pos + 1);
+                top[pos] = entry;
             } else {
-                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
-                top.insert(pos, entry);
+                let pos = top[..len].partition_point(|item| cmp(item, &entry).is_lt());
+                top.copy_within(pos..len, pos + 1);
+                top[pos] = entry;
+                len += 1;
             }
         }
-        top
-    } else {
-        let mut ranked = Vec::with_capacity(upper);
-        ranked.extend(ranks.iter().filter_map(|(id, &rank)| {
-            scores
-                .get(id.as_ref())
-                .map(|&score| (id.as_ref(), rank, score))
-        }));
-        if limit < ranked.len() {
-            ranked.select_nth_unstable_by(limit, cmp);
-            ranked.truncate(limit);
-        }
-        ranked.sort_by(cmp);
-        ranked
-    };
+        return top[..len]
+            .iter()
+            .map(|&(id, rank, score)| SearchRetrieverCandidate {
+                id: id.to_owned(),
+                rank,
+                score,
+            })
+            .collect();
+    }
+    let mut ranked = Vec::with_capacity(upper);
+    ranked.extend(ranks.iter().filter_map(|(id, &rank)| {
+        scores
+            .get(id.as_ref())
+            .map(|&score| (id.as_ref(), rank, score))
+    }));
+    if limit < ranked.len() {
+        ranked.select_nth_unstable_by(limit, cmp);
+        ranked.truncate(limit);
+    }
+    ranked.sort_by(cmp);
     ranked
         .into_iter()
         .map(|(id, rank, score)| SearchRetrieverCandidate {
@@ -11439,6 +11449,54 @@ mod borrowed_ranking_tests {
         }
         assert!(top_ranked_ids(&BTreeMap::<&str, usize>::new(), 10).is_empty());
         assert!(top_ranked_candidates(&ranks, &BTreeMap::new(), 10).is_empty());
+    }
+
+    #[test]
+    fn top_ranked_candidates_stack_buffer_handles_cap_boundaries_and_ties() {
+        for total in [TOP_RANKED_BOUNDED_LIMIT, TOP_RANKED_BOUNDED_LIMIT + 1] {
+            let mut ranks = BTreeMap::new();
+            let mut scores = BTreeMap::new();
+            for i in 0..total {
+                let id = format!("k_{:03}", total - i);
+                // Force ties across all ranks including the boundary slot.
+                let rank = (i % 8) + 1;
+                ranks.insert(id.clone(), rank);
+                scores.insert(id, (rank as f64) * 1.5);
+            }
+            let mut expected: Vec<(String, usize, f64)> = ranks
+                .iter()
+                .map(|(k, &r)| (k.clone(), r, scores[k]))
+                .collect();
+            expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            for limit in [0, 1, TOP_RANKED_BOUNDED_LIMIT, TOP_RANKED_BOUNDED_LIMIT + 1] {
+                let got = top_ranked_candidates(&ranks, &scores, limit);
+                let want: Vec<SearchRetrieverCandidate> = expected
+                    .iter()
+                    .take(limit)
+                    .map(|(id, rank, score)| SearchRetrieverCandidate {
+                        id: id.clone(),
+                        rank: *rank,
+                        score: *score,
+                    })
+                    .collect();
+                assert_eq!(got, want, "mismatch for total={total}, limit={limit}");
+            }
+        }
+        // Disjoint ranks/scores yields an empty result without panicking when
+        // `cap` stays within the stack buffer.
+        let ranks = BTreeMap::from([("a", 1usize), ("b", 2)]);
+        let scores = BTreeMap::from([("c".to_string(), 1.0)]);
+        assert!(top_ranked_candidates(&ranks, &scores, 2).is_empty());
+        // Partial overlap stops cleanly with `len < cap`.
+        let scores = BTreeMap::from([("b".to_string(), 3.0), ("c".to_string(), 1.0)]);
+        assert_eq!(
+            top_ranked_candidates(&ranks, &scores, TOP_RANKED_BOUNDED_LIMIT),
+            vec![SearchRetrieverCandidate {
+                id: "b".to_string(),
+                rank: 2,
+                score: 3.0,
+            }]
+        );
     }
 
     #[test]
