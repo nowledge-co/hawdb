@@ -212,6 +212,74 @@ impl AdmittedProjectedNode {
     }
 }
 
+/// Selected node passed to a scoped read consumer while its admission permit
+/// remains live on the stack.
+///
+/// Resident storage yields [`Self::Borrowed`] to avoid cloning labels and
+/// properties before consumer filtering; its property map may contain keys
+/// beyond the requested projection set. Decoded canonical rows yield
+/// [`Self::Owned`] so matching consumers can move the decoded record out
+/// without an extra clone.
+pub enum ProjectedNodeRef<'a> {
+    Borrowed {
+        id: hawdb_core::ids::NodeId,
+        labels: &'a std::collections::BTreeSet<hawdb_core::LabelId>,
+        properties: &'a std::collections::BTreeMap<String, hawdb_core::Value>,
+    },
+    Owned(hawdb_core::ids::ProjectedNodeRecord),
+}
+
+impl ProjectedNodeRef<'_> {
+    pub fn id(&self) -> hawdb_core::ids::NodeId {
+        match self {
+            Self::Borrowed { id, .. } => *id,
+            Self::Owned(node) => node.id,
+        }
+    }
+
+    pub fn labels(&self) -> &std::collections::BTreeSet<hawdb_core::LabelId> {
+        match self {
+            Self::Borrowed { labels, .. } => labels,
+            Self::Owned(node) => &node.labels,
+        }
+    }
+
+    pub fn properties(&self) -> &std::collections::BTreeMap<String, hawdb_core::Value> {
+        match self {
+            Self::Borrowed { properties, .. } => properties,
+            Self::Owned(node) => &node.properties,
+        }
+    }
+
+    /// Materialize a projected record restricted to `required_properties`.
+    /// Decoded [`Self::Owned`] rows move directly without cloning.
+    pub fn into_projected(
+        self,
+        required_properties: &std::collections::BTreeSet<String>,
+    ) -> hawdb_core::ids::ProjectedNodeRecord {
+        match self {
+            Self::Owned(node) => node,
+            Self::Borrowed {
+                id,
+                labels,
+                properties,
+            } => {
+                let mut selected = std::collections::BTreeMap::new();
+                for name in required_properties {
+                    if let Some(value) = properties.get(name) {
+                        selected.insert(name.clone(), value.clone());
+                    }
+                }
+                hawdb_core::ids::ProjectedNodeRecord {
+                    id,
+                    labels: labels.clone(),
+                    properties: selected,
+                }
+            }
+        }
+    }
+}
+
 /// Full node and the reservation acquired before any owned values were copied.
 pub struct AdmittedNodeRecord {
     node: hawdb_core::ids::NodeRecord,

@@ -713,6 +713,51 @@ pub trait GraphExecutionRead {
         )
     }
 
+    /// Like [`Self::visit_projected_nodes_with_lease`], but allows resident
+    /// readers to borrow labels and properties without cloning before consumer
+    /// filtering while keeping the admission lease live across the entire
+    /// callback. Fallback readers yield [`ProjectedNodeRef::Owned`] and
+    /// preserve the boxed per-record ownership contract.
+    fn visit_projected_node_refs_with_lease(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<crate::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(
+            hawdb_storage_contracts::read_view::ProjectedNodeRef<'_>,
+        ) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        let mut box_admit = |bytes: usize| {
+            let Some(lease) = admit(bytes)? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(QueryGraphReadAllocation {
+                allocation: lease,
+                task_context: task_context.cloned(),
+                retained_state: None,
+            })
+                as Box<
+                    dyn hawdb_storage_contracts::read_view::GraphReadAllocation,
+                >))
+        };
+        let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut box_admit,
+            task_context,
+        );
+        self.visit_projected_nodes_with_allocation(
+            label_id,
+            properties,
+            &mut allocator,
+            &mut |input| {
+                let (node, _allocation) = input.into_parts();
+                consumer(hawdb_storage_contracts::read_view::ProjectedNodeRef::Owned(
+                    node,
+                ))
+            },
+        )
+    }
+
     /// Admit owned input before cloning/decoding; retain its allocation through
     /// the consumer call. An unsupported reader must refuse this contract.
     fn visit_projected_nodes_by_access_admitted(
@@ -1483,6 +1528,206 @@ mod lease_tests {
             .unwrap();
         assert_eq!(control, ScanControl::Stop);
         assert_eq!(calls, 2);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn visit_projected_node_refs_with_lease_fallback_holds_permit_through_consumer() {
+        use hawdb_storage_contracts::read_view::{AdmittedProjectedNode, ProjectedNodeRef};
+        use std::collections::BTreeMap;
+
+        struct SingleRowFallbackReader;
+
+        impl GraphExecutionRead for SingleRowFallbackReader {
+            fn is_out_of_core(&self) -> bool {
+                false
+            }
+            fn node_owned(&self, _: NodeId) -> Result<Option<NodeRecord>> {
+                unreachable!()
+            }
+            fn scan_nodes_borrowed<'a>(
+                &'a self,
+                _: Option<LabelId>,
+            ) -> Box<dyn Iterator<Item = &'a NodeRecord> + 'a> {
+                unreachable!()
+            }
+            fn node_count_for_label(&self, _: Option<LabelId>) -> usize {
+                1
+            }
+            fn relationship_count_for_type(&self, _: Option<RelTypeId>) -> usize {
+                0
+            }
+            fn visit_nodes_owned(
+                &self,
+                _: Option<LabelId>,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_projected_nodes_with_allocation(
+                &self,
+                _: Option<LabelId>,
+                _: &BTreeSet<String>,
+                allocator: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<
+                    '_,
+                >,
+                consumer: &mut dyn FnMut(AdmittedProjectedNode) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                let Some(alloc) = allocator.reserve(48)? else {
+                    return Ok(ScanControl::Stop);
+                };
+                let node = ProjectedNodeRecord {
+                    id: NodeId(7),
+                    labels: BTreeSet::new(),
+                    properties: BTreeMap::new(),
+                };
+                consumer(AdmittedProjectedNode::new(node, alloc))
+            }
+            fn visit_projected_nodes_by_access_owned(
+                &self,
+                _: LabelId,
+                _: &NodeProjectionAccess,
+                _: &BTreeSet<String>,
+                _: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_property_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: &[hawdb_core::Value],
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_composite_property_owned(
+                &self,
+                _: LabelId,
+                _: &[(String, hawdb_core::Value)],
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_composite_range_owned(
+                &self,
+                _: LabelId,
+                _: &CompositeRangeSeek,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_property_range_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: Option<&(hawdb_core::Value, bool)>,
+                _: Option<&(hawdb_core::Value, bool)>,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_full_text_property_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn projected_graph_definition(&self, _: &str) -> Option<ProjectedGraphDefinition> {
+                unreachable!()
+            }
+            fn visit_source_scan_candidates(
+                &self,
+                _: &ScanPredicate,
+                _: SourceScanReadLimits,
+                _: Option<&hawdb_core::RuntimeTaskContext>,
+                _: &mut dyn FnMut(SourceScanCandidateRow) -> Result<ScanControl>,
+            ) -> Result<SourceScanCandidateVisit> {
+                unreachable!()
+            }
+            fn visit_adjacent_relationships_owned(
+                &self,
+                _: NodeId,
+                _: Option<RelTypeId>,
+                _: AdjacencyDirection,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_adjacent_relationships_with_filter_owned(
+                &self,
+                _: NodeId,
+                _: Option<RelTypeId>,
+                _: AdjacencyDirection,
+                _: &PropertyFilter,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<(ScanControl, Option<ScanPruningReport>)> {
+                unreachable!()
+            }
+            fn visit_relationships_owned(
+                &self,
+                _: Option<RelTypeId>,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn scan_relationships_with_filter_pruning<'a>(
+                &'a self,
+                _: Option<RelTypeId>,
+                _: Option<&PropertyFilter>,
+            ) -> Result<PrunedRelationshipScan<'a>> {
+                unreachable!()
+            }
+            fn scan_nodes_with_filter_pruning<'a>(
+                &'a self,
+                _: &Catalog,
+                _: Option<LabelId>,
+                _: Option<&PropertyFilter>,
+            ) -> Result<PrunedNodeScan<'a>> {
+                unreachable!()
+            }
+        }
+
+        let budget = NonZeroUsize::new(256).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(
+            crate::QueryMemoryClass::ExternalRead,
+            "projected-node-refs-fallback",
+            budget,
+        );
+        let props = BTreeSet::new();
+        let mut seen = Vec::new();
+        let control = SingleRowFallbackReader
+            .visit_projected_node_refs_with_lease(
+                None,
+                &props,
+                None,
+                &mut |bytes| admit_graph_read_lease(&account, None, bytes).map(Some),
+                &mut |node| {
+                    assert!(matches!(node, ProjectedNodeRef::Owned(_)));
+                    assert_eq!(ledger.snapshot().used_bytes, 48);
+                    seen.push(node.into_projected(&props).id);
+                    Ok(ScanControl::Stop)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, ScanControl::Stop);
+        assert_eq!(seen, vec![NodeId(7)]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        let control = SingleRowFallbackReader
+            .visit_projected_node_refs_with_lease(
+                None,
+                &props,
+                None,
+                &mut |_| Ok(None),
+                &mut |_| panic!("consumer must not run when admit returns None"),
+            )
+            .unwrap();
+        assert_eq!(control, ScanControl::Stop);
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 
