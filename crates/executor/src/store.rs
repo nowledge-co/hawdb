@@ -381,6 +381,31 @@ pub trait GraphExecutionRead {
         ))
     }
 
+    /// Selected-column point read that streams admitted `(key, value)` pairs
+    /// directly to `consumer` without constructing a temporary
+    /// `ProjectedNodeRecord` (`labels` `BTreeSet` + intermediate `BTreeMap`).
+    /// Callers requiring labels or batch-local caching use
+    /// `projected_node_owned_admitted`. Returns `Ok(None)` when missing or
+    /// filtered out; an `admit` error returns before invoking `consumer`.
+    fn visit_projected_node_properties_admitted(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        required_properties: &BTreeSet<String>,
+        admit: &mut dyn FnMut(usize) -> Result<()>,
+        consumer: &mut dyn FnMut(String, hawdb_core::Value),
+    ) -> Result<Option<()>> {
+        let Some(projected) =
+            self.projected_node_owned_admitted(id, label_ids, required_properties, admit)?
+        else {
+            return Ok(None);
+        };
+        for (key, value) in projected.properties {
+            consumer(key, value);
+        }
+        Ok(Some(()))
+    }
+
     fn scan_nodes_borrowed<'a>(
         &'a self,
         label_id: Option<LabelId>,
