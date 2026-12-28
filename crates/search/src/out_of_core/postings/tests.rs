@@ -1048,5 +1048,30 @@ fn select_matches_on_stack_and_heap_mask_paths() {
         assert_eq!(selection.indexes(), expected.as_slice(), "count={count}");
         drop(selection);
         assert_eq!(ledger.snapshot().used_bytes, 0, "count={count}");
+        let mut visited = Vec::new();
+        assert!(
+            segment
+                .visit_selected(&query, Some(&account), &mut || Ok(()), |index| {
+                    visited.push(index);
+                    Ok(())
+                })
+                .unwrap(),
+            "visit_selected count={count}"
+        );
+        assert_eq!(visited, expected, "visit_selected count={count}");
+        assert_eq!(
+            ledger.snapshot().used_bytes,
+            0,
+            "visit_selected count={count}"
+        );
+        let stopped = segment.visit_selected(&query, Some(&account), &mut || Ok(()), |_| {
+            Err(HawDBError::Execution("stop".into()))
+        });
+        assert!(stopped.is_err(), "visit_selected error count={count}");
+        assert_eq!(
+            ledger.snapshot().used_bytes,
+            0,
+            "visit_selected error refund count={count}"
+        );
     }
 }

@@ -861,6 +861,60 @@ impl<'a> Segment<'a> {
         memory: Option<&QueryMemoryAccount>,
         checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Selection>> {
+        let selected = self.with_matching_masks(
+            query,
+            memory,
+            checkpoint,
+            |masks, matched_all, all, mask_memory| {
+                let mut selected = Vec::new();
+                if matched_all {
+                    let count = masks.iter().filter(|mask| **mask == all).count();
+                    match mask_memory {
+                        Some(lease) => reserve_capacity(&mut selected, count, lease)?,
+                        None => selected.reserve_exact(count),
+                    }
+                    selected.extend((0..self.count).filter(|index| masks[*index] == all));
+                }
+                Ok(selected)
+            },
+        )?;
+        Ok(selected.map(|(indexes, memory)| Selection {
+            indexes,
+            _memory: memory,
+        }))
+    }
+
+    /// Streams ascending indexes of documents satisfying every predicate to
+    /// `visit` without allocating an intermediate `Vec<usize>`. Returns
+    /// `Ok(false)` when a predicate's field is not indexed in this segment.
+    fn visit_selected(
+        &self,
+        query: &Query<'_>,
+        memory: Option<&QueryMemoryAccount>,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+        mut visit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<bool> {
+        let result =
+            self.with_matching_masks(query, memory, checkpoint, |masks, matched_all, all, _| {
+                if matched_all {
+                    for (index, &mask) in masks.iter().enumerate() {
+                        if mask == all {
+                            visit(index)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(result.is_some())
+    }
+
+    fn with_matching_masks<T>(
+        &self,
+        query: &Query<'_>,
+        memory: Option<&QueryMemoryAccount>,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+        use_matches: impl FnOnce(&[u64], bool, u64, &mut Option<QueryMemoryLease>) -> Result<T>,
+    ) -> Result<Option<(T, Option<QueryMemoryLease>)>> {
         if query.requires_semantic_postings && !self.semantic_fields {
             return Ok(None);
         }
@@ -1053,24 +1107,13 @@ impl<'a> Segment<'a> {
             MAX_PREDICATES => u64::MAX,
             count => (1u64 << count) - 1,
         };
-        let mut selected = Vec::new();
-        if found == all {
-            let count = masks.iter().filter(|mask| **mask == all).count();
-            match &mut mask_memory {
-                Some(lease) => reserve_capacity(&mut selected, count, lease)?,
-                None => selected.reserve_exact(count),
-            }
-            selected.extend((0..self.count).filter(|index| masks[*index] == all));
-        }
+        let out = use_matches(masks, found == all, all, &mut mask_memory)?;
         // A predicate whose field no document holds matches nothing.
         drop(heap_masks);
         if on_heap && let Some(lease) = &mut mask_memory {
             lease.shrink(mask_bytes);
         }
-        Ok(Some(Selection {
-            indexes: selected,
-            _memory: mask_memory,
-        }))
+        Ok(Some((out, mask_memory)))
     }
 }
 
@@ -1090,39 +1133,45 @@ impl SearchOutOfCoreReader {
         postings_buf: &mut Vec<u8>,
         mut visit: impl FnMut(&str, Option<u64>) -> Result<()>,
     ) -> Result<bool> {
-        let selected = self.with_postings_selection(
+        let selected = self.with_postings_segment(
             artifact,
             segment,
-            query,
             metrics,
             context,
             postings_buf,
-            |postings, layout, selection| {
-                let checkpoint = || context.map_or(Ok(()), |context| context.checkpoint());
+            |postings, layout| {
+                let mut checkpoint = || context.map_or(Ok(()), |context| context.checkpoint());
                 let mut vectors = 0u64;
                 let mut flag = 0usize;
-                for (visited, index) in selection.indexes.into_iter().enumerate() {
-                    if visited.is_multiple_of(64) {
-                        checkpoint()?;
-                    }
-                    for cursor in flag..index {
-                        vectors += u64::from(postings.has_vector(cursor));
-                    }
-                    flag = index;
-                    let vector_ordinal =
-                        if postings.has_vector(index) {
-                            Some(layout.vector_ordinal_base.checked_add(vectors).ok_or_else(
-                                || invalid(segment.segment_id, "vector ordinal overflows"),
-                            )?)
-                        } else {
-                            None
-                        };
-                    visit(postings.id(index), vector_ordinal)?;
-                }
-                Ok(())
+                let mut visited = 0usize;
+                postings
+                    .visit_selected(
+                        query,
+                        context.map(|context| context.memory),
+                        &mut checkpoint,
+                        |index| {
+                            if visited.is_multiple_of(64) {
+                                context.map_or(Ok(()), |context| context.checkpoint())?;
+                            }
+                            visited += 1;
+                            for cursor in flag..index {
+                                vectors += u64::from(postings.has_vector(cursor));
+                            }
+                            flag = index;
+                            let vector_ordinal = if postings.has_vector(index) {
+                                Some(layout.vector_ordinal_base.checked_add(vectors).ok_or_else(
+                                    || invalid(segment.segment_id, "vector ordinal overflows"),
+                                )?)
+                            } else {
+                                None
+                            };
+                            visit(postings.id(index), vector_ordinal)
+                        },
+                    )
+                    .map(Some)
             },
         )?;
-        Ok(selected.is_some())
+        Ok(selected.unwrap_or(false))
     }
 
     /// Selects document indexes for a postings prefilter. The retained mask
@@ -1136,27 +1185,32 @@ impl SearchOutOfCoreReader {
         context: Option<QueryContext<'_>>,
         postings_buf: &mut Vec<u8>,
     ) -> Result<Option<Selection>> {
-        self.with_postings_selection(
+        self.with_postings_segment(
             artifact,
             segment,
-            query,
             metrics,
             context,
             postings_buf,
-            |_, _, selection| Ok(selection),
+            |postings, _| {
+                let mut checkpoint = || context.map_or(Ok(()), |context| context.checkpoint());
+                postings.select(
+                    query,
+                    context.map(|context| context.memory),
+                    &mut checkpoint,
+                )
+            },
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn with_postings_selection<T>(
+    fn with_postings_segment<T>(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
         segment: &SearchSegmentDescriptorEntry,
-        query: &Query<'_>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
         postings_buf: &mut Vec<u8>,
-        use_selection: impl FnOnce(&Segment<'_>, &SearchOutOfCoreSegmentLayout, Selection) -> Result<T>,
+        use_segment: impl FnOnce(&Segment<'_>, &SearchOutOfCoreSegmentLayout) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
         let Some(range) = layout.postings else {
@@ -1187,16 +1241,7 @@ impl SearchOutOfCoreReader {
             postings_buf.as_slice()
         };
         let postings = Segment::parse(bytes, segment, layout)?;
-        let mut checkpoint = || context.map_or(Ok(()), |context| context.checkpoint());
-        let Some(selection) = postings.select(
-            query,
-            context.map(|context| context.memory),
-            &mut checkpoint,
-        )?
-        else {
-            return Ok(None);
-        };
-        use_selection(&postings, layout, selection).map(Some)
+        use_segment(&postings, layout)
     }
 
     /// Largest postings range this reader loads. Postings are stored
