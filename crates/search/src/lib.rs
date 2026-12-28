@@ -4900,6 +4900,17 @@ impl SearchIndex {
         let (vector_index_covered_document_count, vector_index_candidate_document_count) =
             vector_backend.index_coverage(filtered_documents);
 
+        let materialize_limit = if mode == SearchMode::Vector
+            && !capture_candidate_ids
+            && options.rank_window.is_none()
+        {
+            options
+                .offset
+                .checked_add(limit)
+                .filter(|&page_end| page_end <= TOP_RANKED_BOUNDED_LIMIT)
+        } else {
+            None
+        };
         let mut vector_execution = if vector_available && mode != SearchMode::Text {
             Some(execute_search_vector_plan(SearchVectorExecutionRequest {
                 query_embedding: query_embedding
@@ -4911,6 +4922,7 @@ impl SearchIndex {
                 filter_fields: vector_filter_fields,
                 limit: options.offset.saturating_add(limit),
                 rank_window: options.rank_window,
+                materialize_limit,
                 capture_candidate_ids,
                 vector_execution_options,
                 fallback_reason_codes: &mut vector_fallback_reason_codes,
@@ -4975,7 +4987,9 @@ impl SearchIndex {
         let mut fallback_reasons = vector_fallback_reasons.clone();
         fallback_reasons.extend(text_fallback_reasons.iter().cloned());
 
-        let vector_score_count = vector_raw_scores.len();
+        let vector_score_count = vector_execution
+            .as_ref()
+            .map_or(vector_raw_scores.len(), |execution| execution.score_count);
         let bounded_vector_top = if mode == SearchMode::Vector && text_scores.is_empty() {
             options.offset.checked_add(limit).and_then(|page_end| {
                 bounded_positive_vector_top_indices(&vector_raw_scores, page_end)

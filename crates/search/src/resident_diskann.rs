@@ -111,6 +111,7 @@ impl Graph {
 
 pub(super) struct Output {
     pub(super) batch: VectorCandidateBatch,
+    pub(super) full_candidate_count: usize,
     pub(super) metrics: VectorCandidateScanMetrics,
     pub(super) candidate_vector_bytes: u64,
     pub(super) memory: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
@@ -407,6 +408,7 @@ impl ResidentDiskAnn {
         documents: CandidateDocuments<'_>,
         query: &[f32],
         limit: usize,
+        materialize_limit: Option<usize>,
         options: crate::VectorSearchExecutionOptions<'_>,
     ) -> Result<Output> {
         let checkpoint = || checkpoint(options.task_context);
@@ -534,7 +536,7 @@ impl ResidentDiskAnn {
         let query_scorer =
             crate::VectorRelevanceQuery::with_work(query, index.vector_metric(), checkpoint)?
                 .with_scoring(index.vector_scoring);
-        let mut candidates = Vec::with_capacity(limit);
+        let mut candidates: Vec<(&str, f64)> = Vec::with_capacity(limit);
         let mut candidate_vector_bytes = 0u64;
         for hit in &output.hits {
             checkpoint()?;
@@ -551,7 +553,7 @@ impl ResidentDiskAnn {
             candidate_vector_bytes =
                 candidate_vector_bytes.saturating_add((embedding.len() as u64).saturating_mul(4));
             if let Some(score) = query_scorer.score(embedding) {
-                retain_candidate(&mut candidates, limit, id, score);
+                retain_borrowed_candidate(&mut candidates, limit, id, score);
             }
         }
         let mut overlay_count = 0usize;
@@ -589,15 +591,27 @@ impl ResidentDiskAnn {
                 if !score.is_finite() {
                     return Err(non_finite_source());
                 }
-                retain_candidate(&mut candidates, limit, &document.id, score);
+                retain_borrowed_candidate(&mut candidates, limit, &document.id, score);
             }
         }
+        let full_candidate_count = candidates.len();
+        let keep =
+            materialize_limit.map_or(full_candidate_count, |cap| cap.min(full_candidate_count));
+        let materialized: Vec<VectorCandidate> = candidates
+            .into_iter()
+            .take(keep)
+            .map(|(id, score)| VectorCandidate {
+                id: id.to_owned(),
+                score,
+            })
+            .collect();
         let report = output.report;
         Ok(Output {
             batch: VectorCandidateBatch {
                 score_source: VectorScoreSource::AnnApproximate,
-                candidates,
+                candidates: materialized,
             },
+            full_candidate_count,
             metrics: VectorCandidateScanMetrics {
                 kernel: hawdb_core::vector::distance_kernel_name(
                     index.vector_metric(),
@@ -747,38 +761,29 @@ fn valid_embedding(document: &SearchDocument, dimension: usize, metric: VectorDi
     })
 }
 
-fn retain_candidate(candidates: &mut Vec<VectorCandidate>, limit: usize, id: &str, score: f64) {
+fn retain_borrowed_candidate<'a>(
+    candidates: &mut Vec<(&'a str, f64)>,
+    limit: usize,
+    id: &'a str,
+    score: f64,
+) {
     if limit == 0 || !score.is_finite() || score <= 0.0 {
         return;
     }
-    let position = candidates.partition_point(|candidate| {
-        candidate
-            .score
+    let position = candidates.partition_point(|&(candidate_id, candidate_score)| {
+        candidate_score
             .total_cmp(&score)
             .reverse()
-            .then_with(|| candidate.id.as_str().cmp(id))
+            .then_with(|| candidate_id.cmp(id))
             .is_lt()
     });
     if position >= limit {
         return;
     }
-    let reused_id = if candidates.len() == limit {
-        candidates.pop().map(|evicted| {
-            let mut buf = evicted.id;
-            buf.clear();
-            buf.push_str(id);
-            buf
-        })
-    } else {
-        None
-    };
-    candidates.insert(
-        position,
-        VectorCandidate {
-            id: reused_id.unwrap_or_else(|| id.to_owned()),
-            score,
-        },
-    );
+    if candidates.len() == limit {
+        candidates.pop();
+    }
+    candidates.insert(position, (id, score));
 }
 
 fn checkpoint(task: Option<&hawdb_core::RuntimeTaskContext>) -> Result<()> {
@@ -847,20 +852,26 @@ mod retain_candidate_tests {
     use super::*;
 
     #[test]
-    fn retain_candidate_reuses_evicted_buffer_and_preserves_order() {
-        let mut candidates = Vec::with_capacity(2);
-        retain_candidate(&mut candidates, 2, "doc:a", 1.0);
-        retain_candidate(&mut candidates, 2, "doc:b", 2.0);
-        let evicted_ptr = candidates[1].id.as_ptr();
-        let evicted_cap = candidates[1].id.capacity();
-        assert_eq!(candidates[1].id, "doc:a");
-        // Better score evicts "doc:a" and reuses its String allocation for "doc:c".
-        retain_candidate(&mut candidates, 2, "doc:c", 3.0);
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].id, "doc:c");
-        assert_eq!(candidates[0].id.as_ptr(), evicted_ptr);
-        assert_eq!(candidates[0].id.capacity(), evicted_cap);
-        assert_eq!(candidates[1].id, "doc:b");
+    fn retain_borrowed_candidate_preserves_order_and_tie_breaks() {
+        let mut candidates: Vec<(&str, f64)> = Vec::with_capacity(2);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:b", 2.0);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:a", 2.0);
+        // Equal score orders ascending by id.
+        assert_eq!(candidates, vec![("doc:a", 2.0), ("doc:b", 2.0)]);
+        // Non-positive and non-finite scores are ignored.
+        retain_borrowed_candidate(&mut candidates, 2, "doc:z", 0.0);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:z", f64::NAN);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:z", f64::INFINITY);
+        // Better score evicts the trailing tie-broken candidate.
+        retain_borrowed_candidate(&mut candidates, 2, "doc:c", 3.0);
+        assert_eq!(candidates, vec![("doc:c", 3.0), ("doc:a", 2.0)]);
+        // Worse score does not enter a full buffer.
+        retain_borrowed_candidate(&mut candidates, 2, "doc:0", 1.0);
+        assert_eq!(candidates, vec![("doc:c", 3.0), ("doc:a", 2.0)]);
+        // Zero limit leaves buffer untouched.
+        let mut empty = Vec::new();
+        retain_borrowed_candidate(&mut empty, 0, "doc:x", 5.0);
+        assert!(empty.is_empty());
     }
 }
 

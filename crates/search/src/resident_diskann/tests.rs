@@ -1688,3 +1688,157 @@ fn a_truncated_vector_artifact_counts_as_graphless_not_as_an_error() {
     drop(index);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn materialize_limit_preserves_counts_tie_breaks_filtered_dirty_and_full_window_modes() {
+    let mut index = SearchIndex::in_memory();
+    for i in 0..48usize {
+        let mut doc = document(i, Some(vec![1.0, (i % 6) as f32 * 0.1]));
+        doc.metadata.insert("bucket".into(), format!("b{}", i % 3));
+        index.upsert(doc).unwrap();
+    }
+    let query = [1.0, 0.25];
+    let exec_opts = VectorSearchExecutionOptions::default();
+
+    // Direct resident_diskann.search parity for clean, filtered, and dirty states.
+    let assert_direct_parity = |index: &SearchIndex, docs: CandidateDocuments<'_>, label: &str| {
+        let full = index
+            .resident_diskann
+            .search(index, docs, &query, 16, None, exec_opts)
+            .unwrap();
+        let capped = index
+            .resident_diskann
+            .search(index, docs, &query, 16, Some(5), exec_opts)
+            .unwrap();
+        assert_eq!(
+            full.full_candidate_count,
+            full.batch.candidates.len(),
+            "{label}"
+        );
+        assert_eq!(
+            capped.full_candidate_count, full.full_candidate_count,
+            "{label}"
+        );
+        assert_eq!(
+            capped.batch.candidates.len(),
+            5.min(full.batch.candidates.len()),
+            "{label}"
+        );
+        assert_eq!(
+            capped.batch.candidates,
+            full.batch.candidates[..5.min(full.batch.candidates.len())],
+            "{label}"
+        );
+        let zero = index
+            .resident_diskann
+            .search(index, docs, &query, 16, Some(0), exec_opts)
+            .unwrap();
+        assert_eq!(
+            zero.full_candidate_count, full.full_candidate_count,
+            "{label}"
+        );
+        assert!(zero.batch.candidates.is_empty(), "{label}");
+    };
+
+    // Warm resident projection.
+    let mut page_opts = options();
+    page_opts.offset = 2;
+    page_opts.limit = 3;
+    let paged = index
+        .try_search_with_options_context(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            page_opts.clone(),
+            exec_opts,
+        )
+        .unwrap();
+    let mut rank_window_opts = page_opts.clone();
+    rank_window_opts.rank_window = Some(24);
+    let windowed = index
+        .try_search_with_options_context(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            rank_window_opts,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(paged.hits.len(), 3);
+    assert!(paged.truncated);
+    assert_eq!(paged.total_hits, windowed.total_hits);
+    assert_eq!(
+        paged
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+        windowed
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+    );
+
+    // capture_candidate_ids still materializes and returns the full candidate window.
+    let capture_opts = VectorSearchExecutionOptions::default().capture_candidates_for_validation();
+    let captured = index
+        .try_search_with_options_context(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            page_opts.clone(),
+            capture_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        captured.total_hits, paged.total_hits,
+        "capture_candidate_ids must match total_hits"
+    );
+    assert_eq!(
+        captured
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+        paged
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+    );
+    let paged_vec = paged
+        .retrievers
+        .iter()
+        .find(|r| r.name == "vector")
+        .expect("vector retriever report");
+    let captured_vec = captured
+        .retrievers
+        .iter()
+        .find(|r| r.name == "vector")
+        .expect("vector retriever report");
+    assert_eq!(
+        captured_vec.generated_candidate_count,
+        paged_vec.generated_candidate_count
+    );
+    assert_eq!(
+        captured_vec.reranked_candidate_count,
+        paged_vec.reranked_candidate_count
+    );
+
+    let all_docs = CandidateDocuments::All(&index.documents);
+    assert_direct_parity(&index, all_docs, "clean");
+
+    let filtered: Vec<&SearchDocument> = index
+        .documents
+        .values()
+        .filter(|doc| doc.metadata.get("bucket").map(String::as_str) == Some("b1"))
+        .collect();
+    assert_direct_parity(&index, CandidateDocuments::Filtered(&filtered), "filtered");
+
+    // Dirty overlay path preserves identical counts and ordering.
+    let mut updated = document(1, Some(vec![1.0, 0.25]));
+    updated.metadata.insert("bucket".into(), "b1".into());
+    index.upsert(updated).unwrap();
+    assert_direct_parity(&index, CandidateDocuments::All(&index.documents), "dirty");
+}
