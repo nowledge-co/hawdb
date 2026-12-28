@@ -281,18 +281,25 @@ fn drop_table_and_drop_index_enforce_dependency_and_object_kind_guards() {
     db.query_sql("DROP TABLE parents").unwrap();
 }
 
-#[test]
-fn drop_table_and_drop_index_transaction_rollback_and_persistence() {
-    let dir = ScratchDir::new("drop_ddl");
+fn open_drop_ddl_db(path: &std::path::Path, config: Option<&DatabaseConfig>) -> Database {
+    match config {
+        Some(config) => Database::open_with_config(path, config.clone()).unwrap(),
+        None => Database::open(path).unwrap(),
+    }
+}
+
+fn run_drop_ddl_persistence_lifecycle(prefix: &str, config: Option<DatabaseConfig>) {
+    let dir = ScratchDir::new(prefix);
     let path = dir.path().join("drop_ddl.hawdb");
+    let big_len = 32 * 1024;
 
     {
-        let mut db = Database::open(&path).unwrap();
+        let mut db = open_drop_ddl_db(&path, config.as_ref());
         db.query_sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, tag TEXT NOT NULL, body TEXT)")
             .unwrap();
         db.query_sql("CREATE INDEX idx_docs_tag ON docs (tag)")
             .unwrap();
-        let big = "x".repeat(32 * 1024);
+        let big = "x".repeat(big_len);
         db.query_sql_with_params(
             "INSERT INTO docs (id, tag, body) VALUES (1, 'v1', $1)",
             &[Value::String(big)],
@@ -306,12 +313,17 @@ fn drop_table_and_drop_index_transaction_rollback_and_persistence() {
             tx.query_sql("DROP TABLE docs").unwrap();
             tx.rollback();
         }
+        let row = &db
+            .query_sql("SELECT tag, body FROM docs WHERE id = 1")
+            .unwrap()
+            .rows[0];
+        assert_eq!(row.get("tag"), Some(&Value::String("v1".into())));
         assert_eq!(
-            db.query_sql("SELECT tag FROM docs WHERE id = 1")
-                .unwrap()
-                .rows[0]
-                .get("tag"),
-            Some(&Value::String("v1".into()))
+            row.get("body").and_then(|v| match v {
+                Value::String(s) => Some(s.len()),
+                _ => None,
+            }),
+            Some(big_len)
         );
         // Recreating the same index name must still fail because rollback kept it.
         assert!(db
@@ -322,25 +334,37 @@ fn drop_table_and_drop_index_transaction_rollback_and_persistence() {
         db.query_sql("DROP INDEX idx_docs_tag").unwrap();
     }
 
-    // Reopen via WAL replay: table remains, index is gone.
+    // Reopen via WAL replay: table remains, index is gone and its name can be reused.
     {
-        let mut db = Database::open(&path).unwrap();
+        let mut db = open_drop_ddl_db(&path, config.as_ref());
+        let row = &db
+            .query_sql("SELECT tag, body FROM docs WHERE id = 1")
+            .unwrap()
+            .rows[0];
+        assert_eq!(row.get("tag"), Some(&Value::String("v1".into())));
         assert_eq!(
-            db.query_sql("SELECT tag FROM docs WHERE id = 1")
-                .unwrap()
-                .rows[0]
-                .get("tag"),
-            Some(&Value::String("v1".into()))
+            row.get("body").and_then(|v| match v {
+                Value::String(s) => Some(s.len()),
+                _ => None,
+            }),
+            Some(big_len)
         );
         db.query_sql("CREATE INDEX idx_docs_tag ON docs (tag)")
             .unwrap();
+        assert_eq!(
+            db.query_sql("SELECT id FROM docs WHERE tag = 'v1'")
+                .unwrap()
+                .rows[0]
+                .get("id"),
+            Some(&Value::Int(1))
+        );
         db.query_sql("DROP INDEX idx_docs_tag").unwrap();
         db.query_sql("DROP TABLE docs").unwrap();
     }
 
-    // Reopen via WAL replay: table is gone.
+    // Reopen via WAL replay: table is gone; test checkpoint after DROP INDEX + DROP TABLE.
     {
-        let mut db = Database::open(&path).unwrap();
+        let mut db = open_drop_ddl_db(&path, config.as_ref());
         assert!(db.query_sql("SELECT * FROM docs").is_err());
         db.query_sql("CREATE TABLE survivor (id BIGINT PRIMARY KEY, val TEXT)")
             .unwrap();
@@ -357,9 +381,10 @@ fn drop_table_and_drop_index_transaction_rollback_and_persistence() {
         db.checkpoint().unwrap();
     }
 
-    // Reopen after checkpoint: dropped index & table stay dropped, survivor stays intact.
+    // Reopen after checkpoint: dropped index & table stay dropped, survivor stays intact,
+    // and the dropped index name can be created again and persisted across another checkpoint.
     {
-        let mut db = Database::open(&path).unwrap();
+        let mut db = open_drop_ddl_db(&path, config.as_ref());
         assert!(db.query_sql("SELECT * FROM temp_drop").is_err());
         assert_eq!(
             db.query_sql("SELECT val FROM survivor WHERE id = 1")
@@ -368,10 +393,59 @@ fn drop_table_and_drop_index_transaction_rollback_and_persistence() {
                 .get("val"),
             Some(&Value::String("ok".into()))
         );
-        // Dropped index name can be created again after checkpoint reopen.
         db.query_sql("CREATE INDEX idx_survivor_val ON survivor (val)")
             .unwrap();
+        db.query_sql("INSERT INTO survivor (id, val) VALUES (2, 'reused')")
+            .unwrap();
+        db.checkpoint().unwrap();
     }
+
+    // Final reopen verifies surviving rows and recreated index across checkpoint.
+    {
+        let mut db = open_drop_ddl_db(&path, config.as_ref());
+        assert!(db.query_sql("SELECT * FROM temp_drop").is_err());
+        assert_eq!(
+            db.query_sql("SELECT id FROM survivor WHERE val = 'ok'")
+                .unwrap()
+                .rows[0]
+                .get("id"),
+            Some(&Value::Int(1))
+        );
+        assert_eq!(
+            db.query_sql("SELECT id FROM survivor WHERE val = 'reused'")
+                .unwrap()
+                .rows[0]
+                .get("id"),
+            Some(&Value::Int(2))
+        );
+    }
+}
+
+#[test]
+fn drop_table_and_drop_index_transaction_rollback_and_persistence() {
+    run_drop_ddl_persistence_lifecycle("drop_ddl", None);
+}
+
+#[test]
+fn drop_table_and_drop_index_persistence_materialized() {
+    use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
+    let config = DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Materialized,
+        storage_residency_mode: StorageResidencyMode::Auto,
+        ..DatabaseConfig::default()
+    };
+    run_drop_ddl_persistence_lifecycle("drop_ddl_materialized", Some(config));
+}
+
+#[test]
+fn drop_table_and_drop_index_persistence_out_of_core_demand_paged() {
+    use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
+    let config = DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::DemandPaged,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        ..DatabaseConfig::default()
+    };
+    run_drop_ddl_persistence_lifecycle("drop_ddl_out_of_core_demand_paged", Some(config));
 }
 
 #[test]
