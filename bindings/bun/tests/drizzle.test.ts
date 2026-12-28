@@ -27,7 +27,6 @@ import {
 class FakeDatabase implements TransactionalSqlQueryable<unknown, SqlResultLike<unknown>> {
   readonly log: { sql: string; params: unknown[] }[] = [];
   private store = new Map<number, { id: number; body: unknown }>();
-  private snapshot: Map<number, { id: number; body: unknown }> | null = null;
 
   querySQL(sql: string, parameters: unknown[] = []): SqlResultLike<unknown> {
     this.log.push({ sql, params: parameters });
@@ -58,14 +57,11 @@ class FakeDatabase implements TransactionalSqlQueryable<unknown, SqlResultLike<u
   }
 
   transaction<T>(body: (tx: SqlQueryable<unknown, SqlResultLike<unknown>>) => T): T {
-    this.snapshot = new Map(this.store);
+    const snapshot = new Map(this.store);
     try {
-      const result = body(this);
-      this.snapshot = null;
-      return result;
+      return body(this);
     } catch (error) {
-      this.store = this.snapshot;
-      this.snapshot = null;
+      this.store = snapshot;
       throw error;
     }
   }
