@@ -149,6 +149,24 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         )
     }
 
+    fn visit_projected_node_properties_admitted(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        required_properties: &BTreeSet<String>,
+        admit: &mut dyn FnMut(usize) -> Result<()>,
+        consumer: &mut dyn FnMut(String, hawdb_core::Value),
+    ) -> Result<Option<()>> {
+        GraphStore::visit_projected_node_properties_admitted(
+            &self.0,
+            id,
+            label_ids,
+            required_properties,
+            admit,
+            consumer,
+        )
+    }
+
     fn node_owned(&self, id: NodeId) -> Result<Option<NodeRecord>> {
         GraphStore::node_owned(&self.0, id)
     }
