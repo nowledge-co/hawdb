@@ -2158,7 +2158,10 @@ fn relational_replay_access_resident_bytes_parts(
 const RELATIONAL_INDEX_PAGE_MAX_KEYS: usize = 256;
 const RELATIONAL_POSTING_PAGE_MAX_KEYS: usize = 256;
 
-type RelationalPostingPage = crate::cow::CowSegment<BTreeSet<RelationalKey>>;
+const RELATIONAL_ARC_KEY_CONTROL_BYTES: usize =
+    2 * std::mem::size_of::<usize>() + std::mem::size_of::<RelationalKey>();
+
+type RelationalPostingPage = crate::cow::CowSegment<BTreeSet<Arc<RelationalKey>>>;
 type RelationalPostingDirectory = crate::cow::CowSegment<Vec<RelationalPostingPage>>;
 
 #[derive(Debug, Clone, Default)]
@@ -2198,7 +2201,7 @@ impl RelationalKeySetPages {
         }
         let index = self
             .pages
-            .partition_point(|page| page.last().is_some_and(|last_key| last_key < key));
+            .partition_point(|page| page.last().is_some_and(|last_key| last_key.as_ref() < key));
         Some(index.min(self.pages.len() - 1))
     }
 
@@ -2276,7 +2279,9 @@ impl RelationalKeySetPages {
         let node_bytes = previous_len
             .checked_add(3)
             .and_then(|count| {
-                count.checked_mul(crate::cow::checkpoint_tree_node_bytes::<RelationalKey, ()>())
+                let per_entry = crate::cow::checkpoint_tree_node_bytes::<Arc<RelationalKey>, ()>()
+                    .checked_add(RELATIONAL_ARC_KEY_CONTROL_BYTES)?;
+                count.checked_mul(per_entry)
             })
             .and_then(|bytes| {
                 bytes.checked_add(2 * RelationalPostingPage::checkpoint_ownership_bytes())
@@ -2290,7 +2295,7 @@ impl RelationalKeySetPages {
             for old in self.pages[index].iter() {
                 let owned = old.clone_with_allocations(&page_context)?;
                 let unit = work.start_unit().map_err(RelationalError::from_work)?;
-                page.insert(owned);
+                page.insert(Arc::new(owned));
                 unit.finish();
             }
         }
@@ -2301,7 +2306,7 @@ impl RelationalKeySetPages {
         };
         let unit = work.start_unit().map_err(RelationalError::from_work)?;
         if let Some(incoming) = incoming {
-            page.insert(incoming);
+            page.insert(Arc::new(incoming));
         } else {
             page.remove(key);
         }
@@ -2356,15 +2361,18 @@ impl RelationalKeySetPages {
 
     fn insert_ordinary(&mut self, key: RelationalKey) -> bool {
         if self.pages.is_empty() {
-            self.pages = vec![BTreeSet::from([key]).into()].into();
+            self.pages = vec![BTreeSet::from([Arc::new(key)]).into()].into();
             self.len = 1;
             return true;
         }
         let index = self
             .page_index(&key)
             .expect("non-empty posting pages have a target page");
+        if self.pages[index].contains(&key) {
+            return false;
+        }
         let pages = &mut *self.pages;
-        let inserted = pages[index].insert(key);
+        let inserted = pages[index].insert(Arc::new(key));
         if inserted {
             self.len = self.len.saturating_add(1);
         }
@@ -2404,7 +2412,9 @@ impl RelationalKeySetPages {
     }
 
     fn iter(&self) -> impl DoubleEndedIterator<Item = &RelationalKey> {
-        self.pages.iter().flat_map(|page| page.iter())
+        self.pages
+            .iter()
+            .flat_map(|page| page.iter().map(Arc::as_ref))
     }
 
     #[cfg(test)]
@@ -2426,7 +2436,8 @@ impl RelationalKeySetPages {
     }
 }
 
-type RelationalIndexPage = crate::cow::CowSegment<BTreeMap<RelationalKey, RelationalKeySetPages>>;
+type RelationalIndexPage =
+    crate::cow::CowSegment<BTreeMap<Arc<RelationalKey>, RelationalKeySetPages>>;
 type RelationalIndexDirectory = crate::cow::CowSegment<Vec<RelationalIndexPage>>;
 
 #[derive(Debug, Clone, Default)]
@@ -2462,7 +2473,7 @@ impl RelationalIndexPages {
         }
         let index = self.pages.partition_point(|page| {
             page.last_key_value()
-                .is_some_and(|(last_key, _)| last_key < key)
+                .is_some_and(|(last_key, _)| last_key.as_ref() < key)
         });
         Some(index.min(self.pages.len() - 1))
     }
@@ -2474,21 +2485,33 @@ impl RelationalIndexPages {
 
     fn logical_posting(&self, prefix: &RelationalKey) -> Option<RelationalIndexPosting<'_>> {
         let start = self.page_index(prefix)?;
-        let first = self.pages[start].range(prefix..).next()?.0;
+        let first = self.pages[start]
+            .range::<RelationalKey, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()?
+            .0
+            .as_ref();
         if !relational_key_has_prefix(first, prefix) {
             return None;
         }
         let pages = &self.pages[start..];
         let end = pages.partition_point(|page| {
-            page.first_key_value()
-                .is_some_and(|(key, _)| key <= prefix || relational_key_has_prefix(key, prefix))
+            page.first_key_value().is_some_and(|(key, _)| {
+                key.as_ref() <= prefix || relational_key_has_prefix(key, prefix)
+            })
         });
         let pages = &pages[..end];
         let last = pages
             .last()?
-            .range(first..)
+            .range::<RelationalKey, _>((
+                std::ops::Bound::Included(first),
+                std::ops::Bound::Unbounded,
+            ))
             .rfind(|(key, _)| relational_key_has_prefix(key, prefix))?
-            .0;
+            .0
+            .as_ref();
         Some(RelationalIndexPosting(
             RelationalIndexPostingSource::Logical { pages, first, last },
         ))
@@ -2584,10 +2607,12 @@ impl RelationalIndexPages {
         let node_bytes = previous_len
             .checked_add(3)
             .and_then(|count| {
-                count.checked_mul(crate::cow::checkpoint_tree_node_bytes::<
-                    RelationalKey,
+                let per_entry = crate::cow::checkpoint_tree_node_bytes::<
+                    Arc<RelationalKey>,
                     RelationalKeySetPages,
-                >())
+                >()
+                .checked_add(RELATIONAL_ARC_KEY_CONTROL_BYTES)?;
+                count.checked_mul(per_entry)
             })
             .and_then(|bytes| {
                 bytes.checked_add(2 * RelationalIndexPage::checkpoint_ownership_bytes())
@@ -2601,7 +2626,7 @@ impl RelationalIndexPages {
             for (key, postings) in self.pages[index].iter() {
                 let key = key.clone_with_allocations(&page_context)?;
                 let unit = work.start_unit().map_err(RelationalError::from_work)?;
-                page.insert(key, postings.clone());
+                page.insert(Arc::new(key), postings.clone());
                 unit.finish();
             }
         }
@@ -2614,7 +2639,7 @@ impl RelationalIndexPages {
             let postings = RelationalKeySetPages::checkpoint_singleton(primary_key, work)?;
             let key = index_key.clone_with_allocations(&page_context)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
-            page.insert(key, postings);
+            page.insert(Arc::new(key), postings);
             unit.finish();
         }
         let right = if page.len() > RELATIONAL_INDEX_PAGE_MAX_KEYS {
@@ -2668,15 +2693,29 @@ impl RelationalIndexPages {
         if self.pages.is_empty() {
             let mut postings = RelationalKeySetPages::default();
             postings.insert(primary_key);
-            self.pages = vec![BTreeMap::from([(index_key, postings)]).into()].into();
+            self.pages = vec![BTreeMap::from([(Arc::new(index_key), postings)]).into()].into();
             return true;
         }
         let index = self
             .page_index(&index_key)
             .expect("non-empty index pages have a target page");
+        if self.pages[index].get(&index_key).is_some_and(|postings| {
+            postings
+                .page_index(&primary_key)
+                .is_some_and(|p| postings.pages[p].contains(&primary_key))
+        }) {
+            return false;
+        }
         let pages = &mut *self.pages;
         let page = &mut *pages[index];
-        let inserted = page.entry(index_key).or_default().insert(primary_key);
+        let inserted = if let Some(postings) = page.get_mut(&index_key) {
+            postings.insert(primary_key)
+        } else {
+            let mut postings = RelationalKeySetPages::default();
+            let inserted = postings.insert(primary_key);
+            page.insert(Arc::new(index_key), postings);
+            inserted
+        };
         if page.len() > RELATIONAL_INDEX_PAGE_MAX_KEYS {
             let split_key = page
                 .keys()
@@ -2755,7 +2794,10 @@ impl RelationalIndexPages {
             return;
         };
         'pages: for page in &self.pages[start..] {
-            for (key, postings) in page.range(prefix.clone()..) {
+            for (key, postings) in page.range::<RelationalKey, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            )) {
                 if !relational_key_has_prefix(key, prefix) {
                     break 'pages;
                 }
@@ -2775,7 +2817,10 @@ impl RelationalIndexPages {
             return;
         };
         'pages: for page in &self.pages[start..] {
-            for (index_key, postings) in page.range(prefix.clone()..) {
+            for (index_key, postings) in page.range::<RelationalKey, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            )) {
                 if !relational_key_has_prefix(index_key, prefix) {
                     break 'pages;
                 }
@@ -2808,7 +2853,9 @@ impl RelationalIndexPages {
                     } else {
                         std::ops::Bound::Unbounded
                     };
-                    for (key, postings) in page.range((lower, std::ops::Bound::Unbounded)) {
+                    for (key, postings) in
+                        page.range::<RelationalKey, _>((lower, std::ops::Bound::Unbounded))
+                    {
                         if scan.before(key) {
                             continue;
                         }
@@ -2836,7 +2883,10 @@ impl RelationalIndexPages {
                     } else {
                         std::ops::Bound::Unbounded
                     };
-                    for (key, postings) in page.range((std::ops::Bound::Unbounded, upper)).rev() {
+                    for (key, postings) in page
+                        .range::<RelationalKey, _>((std::ops::Bound::Unbounded, upper))
+                        .rev()
+                    {
                         if scan.after(key) {
                             continue;
                         }
@@ -2896,12 +2946,17 @@ impl<'a> RelationalIndexPosting<'a> {
     fn posting_sets(self) -> impl DoubleEndedIterator<Item = &'a RelationalKeySetPages> {
         let (exact, pages, bounds) = match self.0 {
             RelationalIndexPostingSource::Exact(postings) => (Some(postings), &[][..], None),
-            RelationalIndexPostingSource::Logical { pages, first, last } => {
-                (None, pages, Some(first..=last))
-            }
+            RelationalIndexPostingSource::Logical { pages, first, last } => (
+                None,
+                pages,
+                Some((
+                    std::ops::Bound::Included(first),
+                    std::ops::Bound::Included(last),
+                )),
+            ),
         };
         exact.into_iter().chain(pages.iter().flat_map(move |page| {
-            page.range(bounds.clone().expect("logical posting has bounds"))
+            page.range::<RelationalKey, _>(bounds.expect("logical posting has bounds"))
                 .map(|(_, postings)| postings)
         }))
     }

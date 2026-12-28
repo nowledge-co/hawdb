@@ -245,7 +245,7 @@ fn posting_pages(
         if page.len() == RELATIONAL_POSTING_PAGE_MAX_KEYS {
             pages.push(std::mem::take(&mut page).into());
         }
-        page.insert(key);
+        page.insert(Arc::new(key));
         unit.finish();
     }
     let unit = work.start_unit().map_err(work_error)?;
@@ -273,7 +273,7 @@ fn index_pages(
         if page.len() == RELATIONAL_INDEX_PAGE_MAX_KEYS {
             pages.push(std::mem::take(&mut page).into());
         }
-        page.insert(key, postings);
+        page.insert(Arc::new(key), postings);
         unit.finish();
     }
     let unit = work.start_unit().map_err(work_error)?;
