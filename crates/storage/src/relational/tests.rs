@@ -7816,3 +7816,163 @@ fn single_row_update_in_place_preserves_cow_pages_indexes_and_accounting() {
         Some(vec![RelationalKey(vec![RelationalValue::BigInt(0)])])
     );
 }
+
+#[test]
+fn index_change_capture_tracks_float_sign_zero_and_bit_exact_covering_updates() {
+    let schema = RelationalTableSchema {
+        name: "ledger".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".into(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "tag".into(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "weight".into(),
+                scalar_type: RelationalScalarType::DoublePrecision,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "ratio".into(),
+                scalar_type: RelationalScalarType::DoublePrecision,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![
+            RelationalIndexSchema {
+                name: "idx_tag_covering_weight".into(),
+                columns: vec!["tag".into()],
+                included_columns: vec!["weight".into()],
+                unique: false,
+                predicate: None,
+            },
+            RelationalIndexSchema {
+                name: "idx_ratio".into(),
+                columns: vec!["ratio".into()],
+                included_columns: vec![],
+                unique: false,
+                predicate: None,
+            },
+        ],
+        materialized_view: None,
+    };
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+    let capture_limits = RelationalIndexChangeCaptureLimits::default();
+
+    let s0 = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(schema),
+                    RelationalWrite::Insert {
+                        table: "ledger".into(),
+                        rows: vec![RelationalRow::new(vec![
+                            RelationalValue::BigInt(1),
+                            RelationalValue::Text("a".into()),
+                            RelationalValue::DoublePrecision(0.0),
+                            RelationalValue::DoublePrecision(0.0),
+                        ])],
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("seed ledger");
+
+    let eq_id = RelationalPredicate::Compare {
+        column: "id".into(),
+        op: RelationalComparisonOp::Eq,
+        value: RelationalValue::BigInt(1),
+    };
+
+    // Updating a covering DoublePrecision column from +0.0 -> -0.0 must emit
+    // Delete + Insert in live index change capture (matching bit-exact materialized refresh).
+    let (s1, capture_covering) = s0
+        .stage_transaction_with_index_changes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "ledger".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "weight".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::DoublePrecision(-0.0)),
+                    }],
+                    predicate: eq_id.clone(),
+                }],
+            },
+            limits,
+            overflow,
+            capture_limits,
+        )
+        .expect("covering float sign-zero update");
+    let RelationalIndexChangeCapture::Captured { changes, .. } = capture_covering else {
+        panic!("expected captured index changes for covering float sign-zero update");
+    };
+    let covering_changes: Vec<_> = changes
+        .iter()
+        .filter(|change| change.index == "idx_tag_covering_weight")
+        .collect();
+    assert_eq!(covering_changes.len(), 2, "{covering_changes:?}");
+    assert_eq!(covering_changes[0].kind, RelationalIndexChangeKind::Delete);
+    assert_eq!(covering_changes[1].kind, RelationalIndexChangeKind::Insert);
+    assert!(
+        changes.iter().all(|change| change.index != "idx_ratio"),
+        "unchanged idx_ratio should not emit changes"
+    );
+
+    // Updating an indexed DoublePrecision column from +0.0 -> -0.0 must likewise
+    // emit Delete + Insert in live index change capture.
+    let (_s2, capture_float) = s1
+        .stage_transaction_with_index_changes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "ledger".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "ratio".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::DoublePrecision(-0.0)),
+                    }],
+                    predicate: eq_id,
+                }],
+            },
+            limits,
+            overflow,
+            capture_limits,
+        )
+        .expect("float sign-zero update");
+    let RelationalIndexChangeCapture::Captured { changes, .. } = capture_float else {
+        panic!("expected captured index changes for float sign-zero update");
+    };
+    let ratio_changes: Vec<_> = changes
+        .iter()
+        .filter(|change| change.index == "idx_ratio")
+        .collect();
+    assert_eq!(ratio_changes.len(), 2, "{ratio_changes:?}");
+    assert_eq!(ratio_changes[0].kind, RelationalIndexChangeKind::Delete);
+    assert_eq!(ratio_changes[1].kind, RelationalIndexChangeKind::Insert);
+    assert!(
+        changes
+            .iter()
+            .all(|change| change.index != "idx_tag_covering_weight"),
+        "unchanged covering index should not emit changes"
+    );
+
+    // Also verify bit-exact comparison distinguishes equal Decimals with different scales.
+    let d1 = RelationalValue::Decimal("1.0".parse().expect("decimal 1.0"));
+    let d2 = RelationalValue::Decimal("1.00".parse().expect("decimal 1.00"));
+    assert_eq!(d1, d2);
+    assert!(!resident_rows::values_bit_identical(&d1, &d2));
+}

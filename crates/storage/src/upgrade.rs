@@ -323,6 +323,8 @@ pub fn create_upgrade_backup(
         }
     };
 
+    // The new backup was already durably published and directory-synced above;
+    // pruning older backups and syncing the post-prune directory state is best-effort.
     prune_older_backups(&backup_dir_canonical, &final_name);
     let _ = sync_dir(&backup_dir_canonical);
     Ok(metadata)
@@ -525,11 +527,17 @@ pub fn restore_upgrade_backup(
             )
         })?;
         if let Err(error) = fs::rename(&staging, target_dir) {
-            let _ = fs::rename(&old_target, target_dir);
+            let rollback_detail = match fs::rename(&old_target, target_dir) {
+                Ok(()) => String::new(),
+                Err(rollback_error) => format!(
+                    "; rollback failed ({rollback_error}); previous directory remains at {}",
+                    old_target.display()
+                ),
+            };
             let _ = fs::remove_dir_all(&staging);
             return Err(backup_failed(
                 target_dir,
-                format!("cannot swap restored directory into place: {error}"),
+                format!("cannot swap restored directory into place: {error}{rollback_detail}"),
             ));
         }
         let _ = fs::remove_dir_all(&old_target);
@@ -542,7 +550,7 @@ pub fn restore_upgrade_backup(
             )
         })?;
     }
-    let _ = sync_dir(parent);
+    sync_dir(parent)?;
     Ok(metadata)
 }
 

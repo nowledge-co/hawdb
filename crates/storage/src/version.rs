@@ -51,7 +51,7 @@ pub(crate) struct VersionSnapshotPin {
 
 impl VersionSnapshotPins {
     pub(crate) fn pin(&self, epoch: u64) -> VersionSnapshotPin {
-        let mut pins = self.0.lock().expect("version snapshot pins lock poisoned");
+        let mut pins = self.0.lock().unwrap_or_else(|error| error.into_inner());
         *pins.entry(epoch).or_default() += 1;
         VersionSnapshotPin {
             epoch,
@@ -62,7 +62,7 @@ impl VersionSnapshotPins {
     pub(crate) fn oldest_epoch(&self) -> Option<u64> {
         self.0
             .lock()
-            .expect("version snapshot pins lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .first_key_value()
             .map(|(&epoch, _)| epoch)
     }
@@ -86,13 +86,13 @@ impl Drop for VersionSnapshotPin {
         let mut pins = registration
             .0
             .lock()
-            .expect("version snapshot pins lock poisoned");
-        let count = pins
-            .get_mut(&self.epoch)
-            .expect("registered version snapshot pin");
-        *count -= 1;
-        if *count == 0 {
-            pins.remove(&self.epoch);
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = pins.get_mut(&self.epoch) {
+            if *count <= 1 {
+                pins.remove(&self.epoch);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -1506,5 +1506,21 @@ mod tests {
     #[test]
     fn default_limit_tracks_the_wal_batch_admission_limit() {
         const { assert!(DEFAULT_MAX_VERSION_WRITE_SET_ENTRIES > 0) };
+    }
+
+    #[test]
+    fn snapshot_pin_drop_recovers_from_poisoned_lock_without_aborting() {
+        let pins = super::VersionSnapshotPins::default();
+        let pin = pins.pin(42);
+        let shared = std::sync::Arc::clone(&pins.0);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(pins.0.is_poisoned());
+        assert_eq!(pins.oldest_epoch(), Some(42));
+        drop(pin);
+        assert_eq!(pins.oldest_epoch(), None);
     }
 }
