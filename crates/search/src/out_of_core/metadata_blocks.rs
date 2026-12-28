@@ -802,6 +802,85 @@ pub(super) fn read_block(
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
 ) -> Result<MetadataBlock> {
+    let mut decoder = None;
+    read_block_with_decoder(
+        artifact,
+        range,
+        entry,
+        max_uncompressed_bytes,
+        metrics,
+        memory,
+        context,
+        &mut decoder,
+    )
+}
+
+fn decode_zstd_block(
+    payload: &[u8],
+    decoded: &mut [u8],
+    decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
+) -> Result<()> {
+    let context = match decoder {
+        Some(context) => {
+            context
+                .reset()
+                .map_err(|error| invalid(format!("block zstd decode reset failed: {error}")))?;
+            context
+        }
+        None => {
+            let created = hawdb_storage::compression::DecompressionContext::new()
+                .map_err(|error| invalid(format!("block zstd decode init failed: {error}")))?;
+            decoder.insert(created)
+        }
+    };
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    let mut extra = [0u8; 1];
+    loop {
+        let probing = out_pos == decoded.len();
+        let out = if probing {
+            &mut extra[..]
+        } else {
+            &mut decoded[out_pos..]
+        };
+        let progress = context
+            .step(&payload[in_pos..], out)
+            .map_err(|error| invalid(format!("block zstd decode failed: {error}")))?;
+        in_pos = in_pos.saturating_add(progress.consumed);
+        if probing && progress.produced != 0 {
+            return Err(invalid("decompressed block length mismatch"));
+        }
+        out_pos = out_pos.saturating_add(progress.produced);
+        if progress.remaining == 0 {
+            if in_pos == payload.len() {
+                return if out_pos == decoded.len() {
+                    Ok(())
+                } else {
+                    Err(invalid("decompressed block length mismatch"))
+                };
+            }
+            if progress.consumed == 0 && progress.produced == 0 {
+                return Err(invalid("block zstd decode failed: stalled frame"));
+            }
+            continue;
+        }
+        if progress.consumed == 0 && progress.produced == 0 {
+            return Err(invalid("block zstd decode failed: incomplete frame"));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_block_with_decoder(
+    artifact: &SearchOutOfCoreSegmentReader,
+    range: SearchOutOfCoreRange,
+    entry: &BlockEntry,
+    max_uncompressed_bytes: u64,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    context: Option<QueryContext<'_>>,
+    decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
+) -> Result<MetadataBlock> {
     if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
         return Err(invalid("block exceeds max uncompressed metadata limit"));
     }
@@ -836,19 +915,7 @@ pub(super) fn read_block(
         }
         CODEC_ZSTD => {
             let mut decoded = vec![0; uncompressed_len];
-            let mut decoder = hawdb_storage::compression::Decoder::new(payload.as_slice())
-                .map_err(|error| invalid(format!("block zstd decode init failed: {error}")))?;
-            decoder
-                .read_exact(&mut decoded)
-                .map_err(|error| invalid(format!("block zstd decode failed: {error}")))?;
-            if decoder
-                .read(&mut [0])
-                .map_err(|error| invalid(format!("block zstd decode failed: {error}")))?
-                != 0
-            {
-                return Err(invalid("decompressed block length mismatch"));
-            }
-            drop(decoder);
+            decode_zstd_block(&payload, &mut decoded, decoder)?;
             drop(payload);
             if let Some(lease) = &mut lease {
                 lease.shrink(compressed_len);
@@ -1046,6 +1113,7 @@ pub(super) fn visit_segment(
         Some(context),
     )?;
     let _ = index.header;
+    let mut decoder = None;
     if let Some(selected) = plan.selected_indexes() {
         let mut cursor = 0usize;
         let mut local = Vec::new();
@@ -1063,7 +1131,7 @@ pub(super) fn visit_segment(
                 local.push(selected[cursor] - block_start);
                 cursor += 1;
             }
-            let block = read_block(
+            let block = read_block_with_decoder(
                 artifact,
                 range,
                 entry,
@@ -1071,6 +1139,7 @@ pub(super) fn visit_segment(
                 metrics,
                 Some(context.memory),
                 Some(context),
+                &mut decoder,
             )?;
             parse_block_records(
                 &block.bytes,
@@ -1088,7 +1157,7 @@ pub(super) fn visit_segment(
     let mut vector_count = 0usize;
     for entry in &index.entries {
         context.checkpoint()?;
-        let block = read_block(
+        let block = read_block_with_decoder(
             artifact,
             range,
             entry,
@@ -1096,6 +1165,7 @@ pub(super) fn visit_segment(
             metrics,
             Some(context.memory),
             Some(context),
+            &mut decoder,
         )?;
         parse_block_records(
             &block.bytes,
@@ -1124,6 +1194,7 @@ pub(super) fn visit_segment(
 
 /// Reads only the specific documents in `ids` from an `HDMBLK01` segment,
 /// decompressing only the blocks that cover those IDs.
+#[cfg(test)]
 pub(super) fn read_documents_by_ids(
     target: SegmentRef<'_>,
     ids: &BTreeSet<&str>,
@@ -1131,6 +1202,30 @@ pub(super) fn read_documents_by_ids(
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
     mut visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+) -> Result<()> {
+    let mut decoder = None;
+    read_owned_documents_by_ids(
+        target,
+        ids,
+        metrics,
+        memory,
+        context,
+        &mut decoder,
+        |document| visit(&document),
+    )
+}
+
+/// Reads only the specific documents in `ids` from an `HDMBLK01` segment,
+/// yielding owned `SearchMetadataDocument` values so callers can move IDs and
+/// metadata maps without cloning while reusing `decoder` across blocks.
+pub(super) fn read_owned_documents_by_ids(
+    target: SegmentRef<'_>,
+    ids: &BTreeSet<&str>,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    context: Option<QueryContext<'_>>,
+    decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
+    mut visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
 ) -> Result<()> {
     let SegmentRef {
         artifact,
@@ -1155,7 +1250,7 @@ pub(super) fn read_documents_by_ids(
             context.checkpoint()?;
         }
         let entry = &index.entries[block_idx];
-        let block = read_block(
+        let block = read_block_with_decoder(
             artifact,
             range,
             entry,
@@ -1163,6 +1258,7 @@ pub(super) fn read_documents_by_ids(
             metrics,
             memory,
             context,
+            decoder,
         )?;
         let mut matched = 0usize;
         parse_block_records(
@@ -1174,7 +1270,7 @@ pub(super) fn read_documents_by_ids(
             RecordMemory::Temporary(memory),
             |document| {
                 matched += 1;
-                visit(&document)?;
+                visit(document)?;
                 Ok(())
             },
         )?;
@@ -1266,11 +1362,12 @@ pub(super) fn read_all_documents(
     let index = read_index(artifact, segment, range, metrics, memory, None)?;
     let mut documents = Vec::with_capacity(index.header.document_count as usize);
     let mut vector_count = 0usize;
+    let mut decoder = None;
     for entry in &index.entries {
         if let Some(task) = task {
             crate::query_control::checkpoint(task)?;
         }
-        let block = read_block(
+        let block = read_block_with_decoder(
             artifact,
             range,
             entry,
@@ -1278,6 +1375,7 @@ pub(super) fn read_all_documents(
             metrics,
             memory,
             None,
+            &mut decoder,
         )?;
         parse_block_records(
             &block.bytes,
@@ -1303,4 +1401,80 @@ pub(super) fn read_all_documents(
         return Err(invalid("vector count differs from layout"));
     }
     Ok(documents)
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+
+    fn compress(bytes: &[u8]) -> Vec<u8> {
+        hawdb_storage::compression::encode_all(bytes, SEARCH_COMPRESSION_LEVEL).unwrap()
+    }
+
+    #[test]
+    fn decode_zstd_block_reuses_context_and_validates_bounds() {
+        let mut decoder = None;
+        let samples = [
+            b"first metadata block payload ".repeat(64),
+            b"second metadata block with different bytes ".repeat(48),
+            b"third block".to_vec(),
+        ];
+        for sample in &samples {
+            let compressed = compress(sample);
+            let mut decoded = vec![0u8; sample.len()];
+            decode_zstd_block(&compressed, &mut decoded, &mut decoder).unwrap();
+            assert_eq!(&decoded, sample);
+        }
+        let ctx_ptr = decoder.as_ref().expect("decoder should be initialized") as *const _;
+
+        // Empty block payload with a valid empty zstd frame.
+        let empty_compressed = compress(&[]);
+        let mut empty_out = [];
+        decode_zstd_block(&empty_compressed, &mut empty_out, &mut decoder).unwrap();
+
+        // Empty input stream (no frame at all) is rejected, matching Decoder::new.
+        assert!(decode_zstd_block(&[], &mut empty_out, &mut decoder).is_err());
+        let mut small = [0u8; 4];
+        assert!(decode_zstd_block(&[], &mut small, &mut decoder).is_err());
+
+        // Concatenated valid frames succeed when total decoded length matches
+        // and fail when the combined output overflows `decoded`.
+        let part_a = b"alpha-".repeat(8);
+        let part_b = b"beta-".repeat(8);
+        let mut multi = compress(&part_a);
+        multi.extend_from_slice(&compress(&part_b));
+        let mut expected_multi = part_a.clone();
+        expected_multi.extend_from_slice(&part_b);
+        let mut multi_out = vec![0u8; expected_multi.len()];
+        decode_zstd_block(&multi, &mut multi_out, &mut decoder).unwrap();
+        assert_eq!(multi_out, expected_multi);
+        let mut multi_short = vec![0u8; expected_multi.len() - 1];
+        assert!(decode_zstd_block(&multi, &mut multi_short, &mut decoder).is_err());
+
+        // Oversized output frame (buffer too short) is rejected.
+        let compressed = compress(&samples[0]);
+        let mut short = vec![0u8; samples[0].len() - 1];
+        assert!(decode_zstd_block(&compressed, &mut short, &mut decoder).is_err());
+
+        // Undersized output frame (buffer too long) is rejected.
+        let mut long = vec![0u8; samples[0].len() + 1];
+        assert!(decode_zstd_block(&compressed, &mut long, &mut decoder).is_err());
+
+        // Truncated frame is rejected.
+        let mut full = vec![0u8; samples[0].len()];
+        assert!(
+            decode_zstd_block(&compressed[..compressed.len() - 2], &mut full, &mut decoder)
+                .is_err()
+        );
+
+        // Trailing garbage after a valid frame is rejected.
+        let mut with_garbage = compressed.clone();
+        with_garbage.extend_from_slice(b"junk");
+        assert!(decode_zstd_block(&with_garbage, &mut full, &mut decoder).is_err());
+
+        // Errors reset cleanly and the same DecompressionContext slot is reused.
+        decode_zstd_block(&compressed, &mut full, &mut decoder).unwrap();
+        assert_eq!(&full, &samples[0]);
+        assert!(std::ptr::eq(decoder.as_ref().unwrap(), ctx_ptr));
+    }
 }

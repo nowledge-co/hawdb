@@ -59,6 +59,7 @@ pub(in crate::out_of_core) fn load(
     )?;
     let mut values = BTreeMap::<String, SearchDocument>::new();
     let mut used = 0u64;
+    let mut decoder = None;
     for ((layer, segment_id), ids) in &routes {
         checkpoint()?;
         let artifact = reader
@@ -72,16 +73,16 @@ pub(in crate::out_of_core) fn load(
             .ok_or_else(|| invalid("unknown hydration segment"))?;
         let mut ordinals = BTreeSet::new();
         let mut found = 0usize;
-        let mut admit = |document: &SearchMetadataDocument| -> Result<()> {
+        let mut admit_owned = |document: SearchMetadataDocument| -> Result<()> {
             if !ids.contains(document.id.as_str()) {
                 return Ok(());
             }
             let hydrated = SearchDocument {
-                id: document.id.clone(),
+                id: document.id,
                 title: String::new(),
                 content: String::new(),
                 embedding: None,
-                metadata: document.metadata.clone(),
+                metadata: document.metadata,
             };
             let bytes = search_document_bytes(&hydrated);
             charge(reader, &mut used, bytes)?;
@@ -89,7 +90,7 @@ pub(in crate::out_of_core) fn load(
                 &mut memory,
                 usize::try_from(bytes.saturating_mul(2)).unwrap_or(usize::MAX),
             )?;
-            if embedding_ids.contains(document.id.as_str())
+            if embedding_ids.contains(hydrated.id.as_str())
                 && !artifact.vector_quantization.drops_raw_vectors()
                 && let Some(ordinal) = document.vector_ordinal
             {
@@ -102,7 +103,7 @@ pub(in crate::out_of_core) fn load(
         if artifact.metadata_encoding == super::super::metadata_blocks::MetadataEncoding::Blocks1 {
             let layout =
                 SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)?;
-            super::super::metadata_blocks::read_documents_by_ids(
+            super::super::metadata_blocks::read_owned_documents_by_ids(
                 super::super::metadata_blocks::SegmentRef {
                     artifact,
                     segment,
@@ -113,9 +114,20 @@ pub(in crate::out_of_core) fn load(
                 metrics,
                 query.map(|query| query.memory),
                 query,
-                admit,
+                &mut decoder,
+                admit_owned,
             )?;
         } else {
+            let mut admit = |document: &SearchMetadataDocument| -> Result<()> {
+                if !ids.contains(document.id.as_str()) {
+                    return Ok(());
+                }
+                admit_owned(SearchMetadataDocument {
+                    id: document.id.clone(),
+                    vector_ordinal: document.vector_ordinal,
+                    metadata: document.metadata.clone(),
+                })
+            };
             match query {
                 Some(query) => reader.visit_query_metadata_segment(
                     artifact,
