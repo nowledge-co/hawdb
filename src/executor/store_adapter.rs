@@ -184,6 +184,32 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         GraphStore::node_with_allocation(&self.0, id, label_ids, admit)
     }
 
+    fn node_with_lease(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::store::ScopedNodeLease>>,
+    ) -> Result<hawdb_executor::store::ScopedNodeRead> {
+        let mut found = None;
+        let continued = GraphStore::node_with_lease(
+            &self.0,
+            id,
+            label_ids,
+            task_context,
+            admit,
+            &mut |node, lease| found = Some((node, lease)),
+        )?;
+        if !continued {
+            Ok(hawdb_executor::store::ScopedNodeRead::Stopped)
+        } else {
+            Ok(found.map_or(
+                hawdb_executor::store::ScopedNodeRead::Missing,
+                |(node, lease)| hawdb_executor::store::ScopedNodeRead::Node(node, lease),
+            ))
+        }
+    }
+
     fn relationship_property_endpoint_candidates(
         &self,
         rel_type: RelTypeId,
@@ -976,5 +1002,225 @@ impl<S: std::ops::DerefMut<Target = GraphStore>> GraphExecutionWrite
         project: &mut hawdb_executor::store::MutationOutputProjector<'_>,
     ) -> Result<(Vec<hawdb_executor::Row>, hawdb_core::QueryCounters)> {
         self.commit_mutations_with_output(catalog, vec![mutation], limits, project)
+    }
+}
+
+#[cfg(test)]
+mod node_lease_tests {
+    use super::GraphStoreExecutionAdapter;
+    use hawdb_core::schema::Catalog;
+    use hawdb_core::{RelationshipDirection, Value};
+    use hawdb_executor::observer::NoopExecutionObserver;
+    use hawdb_executor::store::{
+        AdjacencyReadMemory, GraphExecutionRead, ScanControl, ScopedNodeRead,
+    };
+    use hawdb_executor::traversal::{
+        visit_one_hop_relationships_with_budget, OneHopRelationshipSpec,
+    };
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+    use hawdb_storage::store::GraphStore;
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn storage_adapter_node_with_lease_holds_ledger_charge_through_consumer() {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let source = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([("name".to_string(), Value::String("alice".into()))]),
+            )
+            .unwrap();
+        let target = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([("name".to_string(), Value::String("bob".into()))]),
+            )
+            .unwrap();
+        store
+            .create_relationship(&mut catalog, source, target, "KNOWS", BTreeMap::new())
+            .unwrap();
+        let person_label = catalog.label_id("Person").unwrap();
+        let knows_type = catalog.rel_type_id("KNOWS").unwrap();
+        let adapter = GraphStoreExecutionAdapter(&store);
+
+        // Measure the exact full-node charge for target.
+        let probe_budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let probe_ledger = QueryMemoryLedger::new(probe_budget);
+        let probe_account =
+            probe_ledger.account(QueryMemoryClass::ExternalRead, "probe", probe_budget);
+        let probe_mem = AdjacencyReadMemory {
+            budget_bytes: probe_budget.get(),
+            account: Some(&probe_account),
+        };
+        let mut target_bytes = 0usize;
+        match adapter
+            .node_with_lease(target, Some(&[person_label]), None, &mut |bytes| {
+                target_bytes = bytes;
+                probe_mem.admit_scoped_node_lease(bytes, 0, None).map(Some)
+            })
+            .unwrap()
+        {
+            ScopedNodeRead::Node(node, _lease) => {
+                assert_eq!(node.id, target);
+                assert_eq!(probe_ledger.snapshot().used_bytes, target_bytes);
+            }
+            other => panic!("expected target node, got {other:?}"),
+        }
+        assert!(target_bytes > 0);
+        assert_eq!(probe_ledger.snapshot().used_bytes, 0);
+
+        // Direct storage adapter read: tight budget leaves 16 bytes free while node is live,
+        // so a nested 32-byte allocation fails closed inside the consumer on all outcomes.
+        let direct_budget = NonZeroUsize::new(target_bytes + 16).unwrap();
+        let ledger = QueryMemoryLedger::new(direct_budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "direct", direct_budget);
+        let mem = AdjacencyReadMemory {
+            budget_bytes: direct_budget.get(),
+            account: Some(&account),
+        };
+        let consume_direct = |consumer: &mut dyn FnMut(
+            hawdb_storage::NodeRecord,
+        )
+            -> hawdb_core::Result<ScanControl>| {
+            match adapter.node_with_lease(target, Some(&[person_label]), None, &mut |bytes| {
+                mem.admit_scoped_node_lease(bytes, 0, None).map(Some)
+            })? {
+                ScopedNodeRead::Node(node, _lease) => consumer(node),
+                ScopedNodeRead::Missing => Ok(ScanControl::Continue),
+                ScopedNodeRead::Stopped => Ok(ScanControl::Stop),
+            }
+        };
+
+        // 1. Success
+        assert_eq!(
+            consume_direct(&mut |node| {
+                assert_eq!(node.id, target);
+                assert_eq!(ledger.snapshot().used_bytes, target_bytes);
+                assert!(account.reserve(32).is_err());
+                let nested = account.reserve(16).unwrap();
+                assert_eq!(ledger.snapshot().used_bytes, direct_budget.get());
+                drop(nested);
+                Ok(ScanControl::Continue)
+            })
+            .unwrap(),
+            ScanControl::Continue,
+        );
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Early stop
+        assert_eq!(
+            consume_direct(&mut |_| {
+                assert_eq!(ledger.snapshot().used_bytes, target_bytes);
+                assert!(account.reserve(32).is_err());
+                Ok(ScanControl::Stop)
+            })
+            .unwrap(),
+            ScanControl::Stop,
+        );
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 3. Consumer error
+        assert!(consume_direct(&mut |_| {
+            assert_eq!(ledger.snapshot().used_bytes, target_bytes);
+            assert!(account.reserve(32).is_err());
+            Err(hawdb_core::HawDBError::Execution("consumer failed".into()))
+        })
+        .is_err());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // End-to-end one-hop traversal on the storage reader (visit_one_hop_relationships_selected):
+        // verify both the full-node charge and relationship charge stay live inside the consumer
+        // and release cleanly to 0 after success, early stop, and consumer error.
+        let mut live_in_traversal = 0usize;
+        let empty_rel_props = BTreeMap::new();
+        let spec = OneHopRelationshipSpec {
+            source,
+            rel_type_id: Some(knows_type),
+            direction: RelationshipDirection::Outgoing,
+            rel_properties: &empty_rel_props,
+            relationship_scan_filter: None,
+            target_label_ids: Some(&[person_label]),
+        };
+        visit_one_hop_relationships_with_budget(
+            &adapter,
+            spec,
+            probe_mem,
+            &NoopExecutionObserver,
+            &mut |_rel, node| {
+                assert_eq!(node.id, target);
+                live_in_traversal = probe_ledger.snapshot().used_bytes;
+                assert!(live_in_traversal >= target_bytes);
+                Ok(ScanControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(probe_ledger.snapshot().used_bytes, 0);
+
+        let trav_budget = NonZeroUsize::new(live_in_traversal + 16).unwrap();
+        let trav_ledger = QueryMemoryLedger::new(trav_budget);
+        let trav_account =
+            trav_ledger.account(QueryMemoryClass::ExternalRead, "traversal", trav_budget);
+        let trav_mem = AdjacencyReadMemory {
+            budget_bytes: probe_budget.get(),
+            account: Some(&trav_account),
+        };
+
+        // 1. Traversal success
+        assert_eq!(
+            visit_one_hop_relationships_with_budget(
+                &adapter,
+                spec,
+                trav_mem,
+                &NoopExecutionObserver,
+                &mut |_rel, node| {
+                    assert_eq!(node.id, target);
+                    assert_eq!(trav_ledger.snapshot().used_bytes, live_in_traversal);
+                    assert!(trav_account.reserve(32).is_err());
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap(),
+            ScanControl::Continue,
+        );
+        assert_eq!(trav_ledger.snapshot().used_bytes, 0);
+
+        // 2. Traversal early stop
+        assert_eq!(
+            visit_one_hop_relationships_with_budget(
+                &adapter,
+                spec,
+                trav_mem,
+                &NoopExecutionObserver,
+                &mut |_rel, _| {
+                    assert_eq!(trav_ledger.snapshot().used_bytes, live_in_traversal);
+                    assert!(trav_account.reserve(32).is_err());
+                    Ok(ScanControl::Stop)
+                },
+            )
+            .unwrap(),
+            ScanControl::Stop,
+        );
+        assert_eq!(trav_ledger.snapshot().used_bytes, 0);
+
+        // 3. Traversal consumer error
+        assert!(visit_one_hop_relationships_with_budget(
+            &adapter,
+            spec,
+            trav_mem,
+            &NoopExecutionObserver,
+            &mut |_rel, _| {
+                assert_eq!(trav_ledger.snapshot().used_bytes, live_in_traversal);
+                assert!(trav_account.reserve(32).is_err());
+                Err(hawdb_core::HawDBError::Execution(
+                    "traversal consumer failed".into(),
+                ))
+            },
+        )
+        .is_err());
+        assert_eq!(trav_ledger.snapshot().used_bytes, 0);
     }
 }
