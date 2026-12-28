@@ -5162,14 +5162,9 @@ impl SearchOutOfCoreReader {
                 && candidate.vector_score == 0.0
         };
         let needs_any_embedding = candidates.iter().any(candidate_needs_embedding);
-        let disk_candidates: Vec<SearchScoredCandidate> = if let Some(overlay) = context.overlay {
-            candidates
-                .iter()
-                .filter(|candidate| !overlay.is_superseded(&candidate.id))
-                .cloned()
-                .collect()
-        } else {
-            candidates.to_vec()
+        let disk_candidates = match context.overlay {
+            Some(overlay) => select_disk_candidates(candidates, |id| overlay.is_superseded(id)),
+            None => std::borrow::Cow::Borrowed(candidates),
         };
         let mut hydrated = if disk_candidates.is_empty() {
             HydratedHits::Empty
@@ -8415,6 +8410,25 @@ fn validate_out_of_core_range(
     Ok(())
 }
 
+fn select_disk_candidates<'a>(
+    candidates: &'a [SearchScoredCandidate],
+    mut is_superseded: impl FnMut(&str) -> bool,
+) -> std::borrow::Cow<'a, [SearchScoredCandidate]> {
+    if !candidates
+        .iter()
+        .any(|candidate| is_superseded(&candidate.id))
+    {
+        return std::borrow::Cow::Borrowed(candidates);
+    }
+    std::borrow::Cow::Owned(
+        candidates
+            .iter()
+            .filter(|candidate| !is_superseded(&candidate.id))
+            .cloned()
+            .collect(),
+    )
+}
+
 fn read_out_of_core_payload_range(
     file: &File,
     range: SearchOutOfCoreRange,
@@ -8422,17 +8436,35 @@ fn read_out_of_core_payload_range(
     kind: &str,
     metrics: &mut SearchOutOfCoreMetrics,
 ) -> Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    read_out_of_core_payload_range_into(file, range, segment_id, kind, metrics, &mut payload)?;
+    Ok(payload)
+}
+
+fn read_out_of_core_payload_range_into(
+    file: &File,
+    range: SearchOutOfCoreRange,
+    segment_id: u64,
+    kind: &str,
+    metrics: &mut SearchOutOfCoreMetrics,
+    payload: &mut Vec<u8>,
+) -> Result<()> {
+    payload.clear();
     let length = usize::try_from(range.length).map_err(|_| {
         HawDBError::Storage(format!(
             "search segment {segment_id} {kind} payload length exceeds the platform address space"
         ))
     })?;
-    let mut payload = vec![0u8; length];
-    read_search_range(file, range.offset, &mut payload)?;
+    payload.resize(length, 0);
+    if let Err(error) = read_search_range(file, range.offset, payload) {
+        payload.clear();
+        return Err(error);
+    }
     metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
     metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(range.length);
-    let actual_checksum = checksum_bytes(&payload);
+    let actual_checksum = checksum_bytes(payload);
     if actual_checksum != range.checksum {
+        payload.clear();
         return Err(HawDBError::SearchProjectionIntegrity {
             detail: format!(
                 "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
@@ -8444,7 +8476,7 @@ fn read_out_of_core_payload_range(
             }),
         });
     }
-    Ok(payload)
+    Ok(())
 }
 
 fn decode_metadata_segment(
@@ -8757,3 +8789,154 @@ mod tests;
 #[cfg(test)]
 #[path = "out_of_core/recovery_tests.rs"]
 mod recovery_tests;
+
+#[cfg(test)]
+mod slice17_buffer_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn payload_range_into_reuses_buffer_long_to_short_and_clears_on_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "hawdb_s17_payload_range_{}_{}.bin",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let long_bytes = vec![0xA5u8; 4096];
+        let short_bytes = b"tiny".to_vec();
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&long_bytes).unwrap();
+            file.write_all(&short_bytes).unwrap();
+            file.sync_all().unwrap();
+        }
+        let file = File::open(&path).unwrap();
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let mut buf = Vec::new();
+
+        let long_range = SearchOutOfCoreRange {
+            offset: 0,
+            length: long_bytes.len() as u64,
+            checksum: checksum_bytes(&long_bytes),
+            entry_count: 1,
+        };
+        read_out_of_core_payload_range_into(
+            &file,
+            long_range,
+            1,
+            "postings",
+            &mut metrics,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf, long_bytes);
+        let orig_ptr = buf.as_ptr();
+        let orig_cap = buf.capacity();
+
+        // Short read reuses the exact allocation with no trailing bytes from the long read.
+        let short_range = SearchOutOfCoreRange {
+            offset: long_bytes.len() as u64,
+            length: short_bytes.len() as u64,
+            checksum: checksum_bytes(&short_bytes),
+            entry_count: 1,
+        };
+        read_out_of_core_payload_range_into(
+            &file,
+            short_range,
+            2,
+            "postings",
+            &mut metrics,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf.as_ptr(), orig_ptr);
+        assert_eq!(buf.capacity(), orig_cap);
+        assert_eq!(buf, short_bytes);
+
+        // Checksum mismatch clears buffer so stale bytes never remain.
+        let bad_checksum = SearchOutOfCoreRange {
+            checksum: short_range.checksum.wrapping_add(1),
+            ..short_range
+        };
+        let err = read_out_of_core_payload_range_into(
+            &file,
+            bad_checksum,
+            3,
+            "postings",
+            &mut metrics,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HawDBError::SearchProjectionIntegrity { .. }));
+        assert!(buf.is_empty());
+
+        // Populate again, then verify short/EOF read error also clears buffer.
+        read_out_of_core_payload_range_into(
+            &file,
+            short_range,
+            4,
+            "postings",
+            &mut metrics,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf, short_bytes);
+        let past_eof = SearchOutOfCoreRange {
+            offset: (long_bytes.len() + short_bytes.len()) as u64,
+            length: 16,
+            checksum: 0,
+            entry_count: 1,
+        };
+        assert!(read_out_of_core_payload_range_into(
+            &file,
+            past_eof,
+            5,
+            "postings",
+            &mut metrics,
+            &mut buf,
+        )
+        .is_err());
+        assert!(buf.is_empty());
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn select_disk_candidates_borrows_unless_overlay_supersedes() {
+        let candidate = |id: &str| SearchScoredCandidate {
+            id: id.to_string(),
+            score: 1.0,
+            vector_score: 1.0,
+            text_score: 0.0,
+            rrf_score: 0.0,
+            vector_rrf_score: 0.0,
+            text_rrf_score: 0.0,
+            vector_rank: Some(0),
+            text_rank: None,
+        };
+        let candidates = vec![candidate("d1"), candidate("d2"), candidate("d3")];
+
+        // No superseded candidates: borrows the input slice without cloning.
+        let borrowed = select_disk_candidates(&candidates, |_| false);
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(borrowed.as_ref(), candidates.as_slice()));
+
+        // Partial supersede: allocates only the surviving subset.
+        let partial = select_disk_candidates(&candidates, |id| id == "d2");
+        assert!(matches!(partial, std::borrow::Cow::Owned(_)));
+        assert_eq!(
+            partial.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["d1", "d3"]
+        );
+
+        // Full supersede: yields an empty owned vec.
+        let empty = select_disk_candidates(&candidates, |_| true);
+        assert!(matches!(empty, std::borrow::Cow::Owned(_)));
+        assert!(empty.is_empty());
+    }
+}
