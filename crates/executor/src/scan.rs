@@ -915,6 +915,7 @@ pub fn stream_node_projection_scan_batches_filtered(
             Some(context.memory_account),
         )
     });
+    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(spec.variable);
     let mut visit = |node: ProjectedNodeRecord| {
         runtime_checkpoint(context.task_context)?;
         visited = visited.saturating_add(1);
@@ -926,7 +927,7 @@ pub fn stream_node_projection_scan_batches_filtered(
         if exact_label.is_none() && !node_matches_label_pattern(&node, label_ids.as_deref()) {
             return Ok(ScanControl::Continue);
         }
-        let binding = node_binding(spec.variable, node);
+        let binding = node_binding_shared(&variable_key, node);
         if let Some(predicate) = prepared_spec_predicate.as_ref()
             && !predicate.evaluate_with_context(
                 context.catalog,
@@ -2247,6 +2248,14 @@ fn node_binding(variable: &str, node: NodeRecord) -> Binding {
     Binding {
         values: BTreeMap::new(),
         nodes: GraphSlots::singleton(variable, node),
+        relationships: GraphSlots::new(),
+    }
+}
+
+fn node_binding_shared(variable: &std::sync::Arc<str>, node: NodeRecord) -> Binding {
+    Binding {
+        values: BTreeMap::new(),
+        nodes: GraphSlots::singleton_shared(std::sync::Arc::clone(variable), node),
         relationships: GraphSlots::new(),
     }
 }
