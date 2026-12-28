@@ -1770,7 +1770,10 @@ pub(crate) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
         | SqlStatement::DropTable(_)
         | SqlStatement::CreateIndex(_)
         | SqlStatement::DropIndex(_)
-        | SqlStatement::AlterTableAddColumn(_) => false,
+        | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_) => false,
         // Branch catalog inspection uses the immutable read view. Lifecycle
         // mutations use the exclusive sequencer; USE BRANCH is rejected before
         // routing because a shared runtime cannot change its branch context.
@@ -1984,6 +1987,22 @@ fn sql_lock_requests(
         {
             Some(LockMode::Exclusive)
         }
+        SqlStatement::AlterTableRenameTable(alter)
+            if append_state.schema(&alter.table.name).is_some()
+                || append_state.schema(&alter.new_name).is_some() =>
+        {
+            Some(LockMode::Exclusive)
+        }
+        SqlStatement::AlterTableRenameColumn(alter)
+            if append_state.schema(&alter.table.name).is_some() =>
+        {
+            Some(LockMode::Exclusive)
+        }
+        SqlStatement::AlterTableDropColumn(alter)
+            if append_state.schema(&alter.table.name).is_some() =>
+        {
+            Some(LockMode::Exclusive)
+        }
         SqlStatement::CreateTable(create)
             if matches!(
                 create.storage,
@@ -2063,7 +2082,10 @@ fn sql_lock_requests(
         | SqlStatement::DropSearchIndex(_)
         | SqlStatement::CreateIndex(_)
         | SqlStatement::DropIndex(_)
-        | SqlStatement::AlterTableAddColumn(_) => {
+        | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_) => {
             Ok(vec![LockRequest::database(LockMode::Exclusive)])
         }
         SqlStatement::Branch(statement) if statement.changes_context_or_catalog() => {

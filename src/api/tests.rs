@@ -45,6 +45,7 @@ use std::io::{Cursor, Write};
 use std::num::NonZeroUsize;
 
 mod aggregates;
+mod alter_ddl;
 #[cfg(feature = "test-support")]
 mod anchored_match;
 mod augmentation_jobs_interrupt;

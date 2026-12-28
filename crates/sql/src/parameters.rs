@@ -45,6 +45,9 @@ pub fn prepare_postgres_sql(input: &str) -> Result<PreparedPostgresStatement> {
                 | SqlStatement::CreateIndex(_)
                 | SqlStatement::DropIndex(_)
                 | SqlStatement::AlterTableAddColumn(_)
+                | SqlStatement::AlterTableRenameTable(_)
+                | SqlStatement::AlterTableRenameColumn(_)
+                | SqlStatement::AlterTableDropColumn(_)
         )
     {
         return Err(HawDBError::Semantic(
@@ -81,7 +84,10 @@ fn collect_statement_parameters(statement: &SqlStatement, positions: &mut BTreeS
         | SqlStatement::DropIndex(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
-        | SqlStatement::DropSearchIndex(_) => {}
+        | SqlStatement::DropSearchIndex(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_) => {}
         SqlStatement::Insert(insert) => collect_insert_parameters(insert, positions),
         SqlStatement::Update(update) => collect_update_parameters(update, positions),
         SqlStatement::Delete(delete) => collect_delete_parameters(delete, positions),

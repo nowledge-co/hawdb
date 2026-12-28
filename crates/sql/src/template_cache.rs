@@ -344,6 +344,9 @@ fn is_cacheable_query(statement: &SqlStatement) -> bool {
         | SqlStatement::CreateIndex(_)
         | SqlStatement::DropIndex(_)
         | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_)
         | SqlStatement::Branch(_) => false,
     }
 }

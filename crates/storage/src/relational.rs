@@ -4817,6 +4817,9 @@ impl RelationalState {
                 | RelationalWrite::DeleteWhere { table, .. }
                 | RelationalWrite::UpdateWhere { table, .. }
                 | RelationalWrite::AddColumn { table, .. }
+                | RelationalWrite::RenameTable { table, .. }
+                | RelationalWrite::RenameColumn { table, .. }
+                | RelationalWrite::DropColumn { table, .. }
                 | RelationalWrite::DropTable { table }
                 | RelationalWrite::DropIndex { table, .. }
                 | RelationalWrite::DropMaterializedView { table }
@@ -4945,6 +4948,9 @@ impl RelationalState {
                 | RelationalWrite::DropIndex { .. }
                 | RelationalWrite::DropMaterializedView { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. } => {
                     unreachable!("schema-changing transactions were rejected above")
                 }
@@ -7079,6 +7085,19 @@ pub enum RelationalWrite {
         table: String,
         column: RelationalColumnSchema,
     },
+    RenameTable {
+        table: String,
+        new_name: String,
+    },
+    RenameColumn {
+        table: String,
+        old_name: String,
+        new_name: String,
+    },
+    DropColumn {
+        table: String,
+        column: String,
+    },
     CreateIndex {
         table: String,
         index: RelationalIndexSchema,
@@ -7139,6 +7158,9 @@ impl RelationalTransaction {
                     | RelationalWrite::DropTable { .. }
                     | RelationalWrite::DropIndex { .. }
                     | RelationalWrite::AddColumn { .. }
+                    | RelationalWrite::RenameTable { .. }
+                    | RelationalWrite::RenameColumn { .. }
+                    | RelationalWrite::DropColumn { .. }
                     | RelationalWrite::CreateIndex { .. }
             )
         })
@@ -7159,6 +7181,9 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
@@ -7190,6 +7215,9 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
@@ -7911,6 +7939,320 @@ fn add_column_with_allocations(
     let fill = fill_row.values().last().expect("added column fill");
     let mut rows = state.segments[table].rows.clone();
     rows.append_value_to_all_with_allocations(fill, allocations)?;
+    let segment_context = crate::background::CheckpointDecodeContext {
+        work: work.clone(),
+        memory: Default::default(),
+    };
+    segment_context
+        .reserve(std::mem::size_of::<RelationalTableSegment>() + 2 * std::mem::size_of::<usize>())
+        .map_err(RelationalError::from_admission)?;
+    let unit = work.start_unit().map_err(RelationalError::from_work)?;
+    let replacement = Arc::new(RelationalTableSegment {
+        last_row_id: state.segments[table].last_row_id,
+        rows,
+        indexes: BTreeMap::new(),
+        _memory: segment_context.memory.into_inner(),
+    });
+    unit.finish();
+    work.checkpoint().map_err(RelationalError::from_work)?;
+    *state
+        .segments
+        .get_mut(table)
+        .expect("validated alteration table") = replacement;
+    *state
+        .schemas
+        .get_mut(table)
+        .expect("validated alteration schema") = schema;
+    Ok(row_count)
+}
+
+fn numeric_expression_references_column(expr: &RelationalNumericExpression, column: &str) -> bool {
+    match expr {
+        RelationalNumericExpression::Value(_) => false,
+        RelationalNumericExpression::Column(name) => name == column,
+        RelationalNumericExpression::Binary { left, right, .. } => {
+            numeric_expression_references_column(left, column)
+                || numeric_expression_references_column(right, column)
+        }
+        RelationalNumericExpression::Negate(inner)
+        | RelationalNumericExpression::Cast {
+            expression: inner, ..
+        } => numeric_expression_references_column(inner, column),
+    }
+}
+
+fn predicate_references_column(predicate: &RelationalPredicate, column: &str) -> bool {
+    match predicate {
+        RelationalPredicate::NumericCompare { left, right, .. } => {
+            numeric_expression_references_column(left, column)
+                || numeric_expression_references_column(right, column)
+        }
+        RelationalPredicate::NumericIsNull { expression, .. } => {
+            numeric_expression_references_column(expression, column)
+        }
+        RelationalPredicate::RowCompare { fields, .. } => fields.iter().any(|field| {
+            predicate_references_column(&field.equality, column)
+                || field
+                    .ordering
+                    .as_ref()
+                    .is_some_and(|ord| predicate_references_column(ord, column))
+        }),
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            predicate_references_column(left, column) || predicate_references_column(right, column)
+        }
+        RelationalPredicate::Not(inner) => predicate_references_column(inner, column),
+        RelationalPredicate::Compare { column: name, .. }
+        | RelationalPredicate::IsNull { column: name, .. } => name == column,
+    }
+}
+
+fn rename_numeric_expression_column(
+    expr: &mut RelationalNumericExpression,
+    old_name: &str,
+    new_name: &str,
+) {
+    match expr {
+        RelationalNumericExpression::Value(_) => {}
+        RelationalNumericExpression::Column(name) => {
+            if name == old_name {
+                *name = new_name.to_owned();
+            }
+        }
+        RelationalNumericExpression::Binary { left, right, .. } => {
+            rename_numeric_expression_column(left, old_name, new_name);
+            rename_numeric_expression_column(right, old_name, new_name);
+        }
+        RelationalNumericExpression::Negate(inner)
+        | RelationalNumericExpression::Cast {
+            expression: inner, ..
+        } => rename_numeric_expression_column(inner, old_name, new_name),
+    }
+}
+
+fn rename_predicate_column(predicate: &mut RelationalPredicate, old_name: &str, new_name: &str) {
+    match predicate {
+        RelationalPredicate::NumericCompare { left, right, .. } => {
+            rename_numeric_expression_column(left, old_name, new_name);
+            rename_numeric_expression_column(right, old_name, new_name);
+        }
+        RelationalPredicate::NumericIsNull { expression, .. } => {
+            rename_numeric_expression_column(expression, old_name, new_name);
+        }
+        RelationalPredicate::RowCompare { fields, .. } => {
+            for field in fields {
+                rename_predicate_column(&mut field.equality, old_name, new_name);
+                if let Some(ordering) = &mut field.ordering {
+                    rename_predicate_column(ordering, old_name, new_name);
+                }
+            }
+        }
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            rename_predicate_column(left, old_name, new_name);
+            rename_predicate_column(right, old_name, new_name);
+        }
+        RelationalPredicate::Not(inner) => rename_predicate_column(inner, old_name, new_name),
+        RelationalPredicate::Compare { column, .. }
+        | RelationalPredicate::IsNull { column, .. } => {
+            if column == old_name {
+                *column = new_name.to_owned();
+            }
+        }
+    }
+}
+
+fn ensure_no_dependent_views_or_search_indexes(
+    state: &RelationalState,
+    table: &str,
+    action: &str,
+) -> Result<(), RelationalError> {
+    for (other_name, other_schema) in state.schemas.iter() {
+        if other_name == table {
+            continue;
+        }
+        if let Some(view) = &other_schema.materialized_view
+            && view.source == table
+        {
+            let kind = if view.search.is_some() {
+                "search index"
+            } else {
+                "materialized view"
+            };
+            return Err(RelationalError::Schema(format!(
+                "cannot {action} table {table} because {kind} {other_name} depends on it"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn rename_column_in_schema(
+    schema: &mut RelationalTableSchema,
+    table: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), RelationalError> {
+    let pos = schema.column_position(old_name).ok_or_else(|| {
+        RelationalError::Schema(format!("unknown column {old_name} on table {table}"))
+    })?;
+    schema.columns[pos].name = new_name.to_owned();
+    for pk in &mut schema.primary_key {
+        if pk == old_name {
+            *pk = new_name.to_owned();
+        }
+    }
+    for unique in &mut schema.unique_constraints {
+        for col in unique {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+    }
+    for index in &mut schema.indexes {
+        for col in &mut index.columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        for col in &mut index.included_columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        if let Some(predicate) = &mut index.predicate {
+            rename_predicate_column(predicate, old_name, new_name);
+        }
+    }
+    for fk in &mut schema.foreign_keys {
+        for col in &mut fk.columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        if fk.referenced_table == table {
+            for col in &mut fk.referenced_columns {
+                if col == old_name {
+                    *col = new_name.to_owned();
+                }
+            }
+        }
+    }
+    validate_table_schema(schema)
+}
+
+fn validate_drop_column(
+    state: &RelationalState,
+    table: &str,
+    column: &str,
+) -> Result<usize, RelationalError> {
+    let Some(schema) = state.table_schema(table) else {
+        return Err(RelationalError::Schema(format!("unknown table {table}")));
+    };
+    if schema.search_index().is_some() {
+        return Err(RelationalError::Schema(format!(
+            "{table} is a search index; cannot drop column"
+        )));
+    }
+    if schema.materialized_view.is_some() {
+        return Err(RelationalError::Schema(format!(
+            "{table} is a materialized view; cannot drop column"
+        )));
+    }
+    let col_pos = schema.column_position(column).ok_or_else(|| {
+        RelationalError::Schema(format!("unknown column {column} on table {table}"))
+    })?;
+    if schema.primary_key.iter().any(|pk| pk == column) {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop primary key column {column} on table {table}"
+        )));
+    }
+    if schema
+        .unique_constraints
+        .iter()
+        .any(|cols| cols.iter().any(|c| c == column))
+    {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop column {column} on table {table} because a unique constraint depends on it"
+        )));
+    }
+    for index in &schema.indexes {
+        if index.columns.iter().any(|c| c == column)
+            || index.included_columns.iter().any(|c| c == column)
+            || index
+                .predicate
+                .as_ref()
+                .is_some_and(|pred| predicate_references_column(pred, column))
+        {
+            return Err(RelationalError::Constraint(format!(
+                "cannot drop column {column} on table {table} because index {} depends on it",
+                index.name
+            )));
+        }
+    }
+    if schema
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.columns.iter().any(|c| c == column))
+    {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop column {column} on table {table} because a foreign key depends on it"
+        )));
+    }
+    for (other_name, other_schema) in state.schemas.iter() {
+        if other_schema.foreign_keys.iter().any(|fk| {
+            fk.referenced_table == table && fk.referenced_columns.iter().any(|c| c == column)
+        }) {
+            return Err(RelationalError::Constraint(format!(
+                "cannot drop column {column} on table {table} because a foreign key on table {other_name} references it"
+            )));
+        }
+    }
+    ensure_no_dependent_views_or_search_indexes(state, table, "alter")?;
+    Ok(col_pos)
+}
+
+fn drop_column_with_allocations(
+    state: &mut RelationalState,
+    table: &str,
+    column: &str,
+    limits: RelationalMutationLimits,
+    allocations: &crate::background::CheckpointDecodeContext,
+) -> Result<usize, RelationalError> {
+    let work = &allocations.work;
+    let col_pos = validate_drop_column(state, table, column)?;
+    let source_schema = state
+        .schemas
+        .get(table)
+        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+    let segment = state.segments.get(table).ok_or_else(|| {
+        RelationalError::Schema(format!(
+            "table {table} is missing its relational row segment"
+        ))
+    })?;
+    let row_count = segment.rows.len();
+    if row_count > limits.max_rows.get() {
+        return Err(RelationalError::Admission(format!(
+            "ALTER TABLE {table} rewrites {row_count} rows, exceeding max_rows {}",
+            limits.max_rows
+        )));
+    }
+    let mut rewrite_bytes = 0usize;
+    for (key, row) in segment.rows.iter() {
+        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+        rewrite_bytes = rewrite_bytes.saturating_add(relational_row_entry_bytes(key, row));
+        unit.finish();
+    }
+    if rewrite_bytes > limits.max_payload_bytes.get() {
+        return Err(RelationalError::Admission(format!(
+            "ALTER TABLE {table} rewrites {rewrite_bytes} resident bytes, exceeding max_payload_bytes {}",
+            limits.max_payload_bytes
+        )));
+    }
+    let schema = source_schema.checkpoint_edit(work, |schema, _context| {
+        schema.columns.remove(col_pos);
+        validate_table_schema(schema)
+    })?;
+    let mut rows = state.segments[table].rows.clone();
+    rows.remove_column_from_all_with_allocations(col_pos, allocations)?;
     let segment_context = crate::background::CheckpointDecodeContext {
         work: work.clone(),
         memory: Default::default(),
@@ -8773,6 +9115,319 @@ fn apply_transaction_inner_source(
                     .get_mut(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 Arc::make_mut(segment).rows.append_value_to_all(&fill);
+                next.schemas.insert(table.clone(), Arc::new(schema.into()));
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                if row_count != 0 {
+                    insert_table_name_with_allocations(
+                        &mut projection_rebuild_tables,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                }
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::RenameTable { table, new_name } => {
+                let Some(schema) = next.table_schema(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                if schema.search_index().is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a search index; cannot rename with ALTER TABLE"
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a materialized view; cannot rename with ALTER TABLE"
+                    )));
+                }
+                if new_name.is_empty() {
+                    return Err(RelationalError::Schema(
+                        "new table name must not be empty".to_string(),
+                    ));
+                }
+                if next.schemas.contains_key(&new_name) {
+                    return Err(RelationalError::Schema(format!(
+                        "table {new_name} already exists"
+                    )));
+                }
+                ensure_no_dependent_views_or_search_indexes(&next, &table, "rename")?;
+                let referencing_tables = next
+                    .schemas
+                    .iter()
+                    .filter(|(other_name, other_schema)| {
+                        *other_name != &table
+                            && other_schema
+                                .foreign_keys
+                                .iter()
+                                .any(|fk| fk.referenced_table == table)
+                    })
+                    .map(|(other_name, _)| other_name.clone())
+                    .collect::<Vec<_>>();
+                let old_schema = next.schemas.remove(&table).expect("validated table schema");
+                let renamed_schema = match checkpoint_allocations {
+                    Some(context) => old_schema.checkpoint_edit(&context.work, |schema, _| {
+                        schema.name = new_name.clone();
+                        for fk in &mut schema.foreign_keys {
+                            if fk.referenced_table == table {
+                                fk.referenced_table = new_name.clone();
+                            }
+                        }
+                        validate_table_schema(schema)
+                    })?,
+                    None => {
+                        let mut updated = old_schema.schema.clone();
+                        updated.name = new_name.clone();
+                        for fk in &mut updated.foreign_keys {
+                            if fk.referenced_table == table {
+                                fk.referenced_table = new_name.clone();
+                            }
+                        }
+                        validate_table_schema(&updated)?;
+                        Arc::new(updated.into())
+                    }
+                };
+                let segment = next.segments.remove(table.as_str()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "table {table} is missing its relational row segment"
+                    ))
+                })?;
+                next.schemas.insert(new_name.clone(), renamed_schema);
+                next.segments.insert(Arc::from(new_name.as_str()), segment);
+                for referencing_table in referencing_tables {
+                    let ref_schema = next
+                        .schemas
+                        .get_mut(&referencing_table)
+                        .expect("validated referencing table");
+                    match checkpoint_allocations {
+                        Some(context) => {
+                            *ref_schema =
+                                ref_schema.checkpoint_edit(&context.work, |schema, _| {
+                                    for fk in &mut schema.foreign_keys {
+                                        if fk.referenced_table == table {
+                                            fk.referenced_table = new_name.clone();
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                        None => {
+                            for fk in &mut Arc::make_mut(ref_schema).foreign_keys {
+                                if fk.referenced_table == table {
+                                    fk.referenced_table = new_name.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                changed_keys.remove(table.as_str());
+                touched.remove(table.as_str());
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut projection_rebuild_tables,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut projection_rebuild_tables,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::RenameColumn {
+                table,
+                old_name,
+                new_name,
+            } => {
+                let Some(schema) = next.table_schema(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                if schema.search_index().is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a search index; cannot rename column"
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a materialized view; cannot rename column"
+                    )));
+                }
+                if schema.column_position(&old_name).is_none() {
+                    return Err(RelationalError::Schema(format!(
+                        "unknown column {old_name} on table {table}"
+                    )));
+                }
+                if new_name.is_empty() {
+                    return Err(RelationalError::Schema(
+                        "new column name must not be empty".to_string(),
+                    ));
+                }
+                if schema.column_position(&new_name).is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "column {new_name} of relation {table} already exists"
+                    )));
+                }
+                ensure_no_dependent_views_or_search_indexes(&next, &table, "alter")?;
+                let referencing_tables = next
+                    .schemas
+                    .iter()
+                    .filter(|(other_name, other_schema)| {
+                        *other_name != &table
+                            && other_schema.foreign_keys.iter().any(|fk| {
+                                fk.referenced_table == table
+                                    && fk.referenced_columns.iter().any(|c| c == &old_name)
+                            })
+                    })
+                    .map(|(other_name, _)| other_name.clone())
+                    .collect::<Vec<_>>();
+                let target_schema = next
+                    .schemas
+                    .get_mut(&table)
+                    .expect("validated table schema");
+                match checkpoint_allocations {
+                    Some(context) => {
+                        *target_schema =
+                            target_schema.checkpoint_edit(&context.work, |schema, _| {
+                                rename_column_in_schema(schema, &table, &old_name, &new_name)
+                            })?;
+                    }
+                    None => {
+                        let mut updated = target_schema.schema.clone();
+                        rename_column_in_schema(&mut updated, &table, &old_name, &new_name)?;
+                        *target_schema = Arc::new(updated.into());
+                    }
+                }
+                for referencing_table in referencing_tables {
+                    let ref_schema = next
+                        .schemas
+                        .get_mut(&referencing_table)
+                        .expect("validated referencing table");
+                    match checkpoint_allocations {
+                        Some(context) => {
+                            *ref_schema =
+                                ref_schema.checkpoint_edit(&context.work, |schema, _| {
+                                    for fk in &mut schema.foreign_keys {
+                                        if fk.referenced_table == table {
+                                            for col in &mut fk.referenced_columns {
+                                                if col == &old_name {
+                                                    *col = new_name.clone();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                        None => {
+                            for fk in &mut Arc::make_mut(ref_schema).foreign_keys {
+                                if fk.referenced_table == table {
+                                    for col in &mut fk.referenced_columns {
+                                        if col == &old_name {
+                                            *col = new_name.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::DropColumn { table, column } => {
+                if let Some(context) = checkpoint_allocations {
+                    let row_count =
+                        drop_column_with_allocations(&mut next, &table, &column, limits, context)?;
+                    next.bump_schema_epoch();
+                    insert_table_name_with_allocations(
+                        &mut full_index_rebuild,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                    if row_count != 0 {
+                        insert_table_name_with_allocations(
+                            &mut projection_rebuild_tables,
+                            &table,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    insert_touched_table_with_allocations(
+                        &mut touched,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                    continue;
+                }
+                let col_pos = validate_drop_column(&next, &table, &column)?;
+                let mut schema = next
+                    .schemas
+                    .get(&table)
+                    .map(|schema| schema.schema.clone())
+                    .expect("validated table schema");
+                let segment = next.segments.get(table.as_str()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "table {table} is missing its relational row segment"
+                    ))
+                })?;
+                let row_count = segment.rows.len();
+                if row_count > limits.max_rows.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "ALTER TABLE {table} rewrites {row_count} rows, exceeding max_rows {}",
+                        limits.max_rows
+                    )));
+                }
+                let rewrite_bytes = segment
+                    .rows
+                    .iter()
+                    .map(|(key, row)| relational_row_entry_bytes(key, row))
+                    .fold(0usize, usize::saturating_add);
+                if rewrite_bytes > limits.max_payload_bytes.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "ALTER TABLE {table} rewrites {rewrite_bytes} resident bytes, exceeding max_payload_bytes {}",
+                        limits.max_payload_bytes
+                    )));
+                }
+                schema.columns.remove(col_pos);
+                validate_table_schema(&schema)?;
+                let segment = next
+                    .segments
+                    .get_mut(table.as_str())
+                    .expect("validated table segment");
+                Arc::make_mut(segment)
+                    .rows
+                    .remove_column_from_all(col_pos)?;
                 next.schemas.insert(table.clone(), Arc::new(schema.into()));
                 next.bump_schema_epoch();
                 insert_table_name_with_allocations(

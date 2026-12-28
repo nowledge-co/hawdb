@@ -119,8 +119,30 @@ fn controlled_materialized_view_recovery_matches_wal_and_releases_admission() {
         RelationalWrite::DropMaterializedView {
             table: "stats".into(),
         },
-        RelationalWrite::DropTable {
+        RelationalWrite::AddColumn {
             table: "documents".into(),
+            column: RelationalColumnSchema {
+                name: "extra".into(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: true,
+                default: None,
+            },
+        },
+        RelationalWrite::RenameColumn {
+            table: "documents".into(),
+            old_name: "extra".into(),
+            new_name: "note".into(),
+        },
+        RelationalWrite::DropColumn {
+            table: "documents".into(),
+            column: "note".into(),
+        },
+        RelationalWrite::RenameTable {
+            table: "documents".into(),
+            new_name: "docs_v2".into(),
+        },
+        RelationalWrite::DropTable {
+            table: "docs_v2".into(),
         },
     ] {
         let transaction = RelationalTransaction {
@@ -361,8 +383,21 @@ fn owned_relational_wal_decode_preserves_all_write_variants_and_access_captures(
             table: "messages".into(),
             index: "by_id".into(),
         },
-        RelationalWrite::DropTable {
+        RelationalWrite::RenameColumn {
             table: "messages".into(),
+            old_name: "extra".into(),
+            new_name: "note".into(),
+        },
+        RelationalWrite::DropColumn {
+            table: "messages".into(),
+            column: "note".into(),
+        },
+        RelationalWrite::RenameTable {
+            table: "messages".into(),
+            new_name: "messages_v2".into(),
+        },
+        RelationalWrite::DropTable {
+            table: "messages_v2".into(),
         },
     ]);
     let access = RelationalReplayAccessSet::from_decoded_entries(vec![RelationalReplayAccess {

@@ -4630,6 +4630,9 @@ fn collect_relational_version_writes(
             | RelationalWrite::DropTable { .. }
             | RelationalWrite::DropIndex { .. }
             | RelationalWrite::AddColumn { .. }
+            | RelationalWrite::RenameTable { .. }
+            | RelationalWrite::RenameColumn { .. }
+            | RelationalWrite::DropColumn { .. }
             | RelationalWrite::CreateIndex { .. }
             | RelationalWrite::Upsert { .. } => {
                 return record_live_version(writes, VersionKey::Database);
