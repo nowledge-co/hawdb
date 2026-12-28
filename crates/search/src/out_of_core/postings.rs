@@ -867,11 +867,24 @@ impl<'a> Segment<'a> {
         let segment_id = self.segment_id;
         let truncated = || invalid(segment_id, "are truncated");
         let bytes = self.bytes;
-        let mask_bytes = mul(self.count, size_of::<u64>())?;
+        const STACK_MASK_LEN: usize = 256;
+        let on_heap = self.count > STACK_MASK_LEN;
+        let mask_bytes = if on_heap {
+            mul(self.count, size_of::<u64>())?
+        } else {
+            0
+        };
         let mut mask_memory = memory
             .map(|memory| memory.reserve(mask_bytes))
             .transpose()?;
-        let mut masks = vec![0u64; self.count];
+        let mut stack_masks = [0u64; STACK_MASK_LEN];
+        let mut heap_masks = Vec::new();
+        let masks: &mut [u64] = if on_heap {
+            heap_masks.resize(self.count, 0);
+            &mut heap_masks
+        } else {
+            &mut stack_masks[..self.count]
+        };
         let mut found = 0u64;
         let mut capped = false;
         let mut offset = self.fields_at;
@@ -1050,8 +1063,8 @@ impl<'a> Segment<'a> {
             selected.extend((0..self.count).filter(|index| masks[*index] == all));
         }
         // A predicate whose field no document holds matches nothing.
-        drop(masks);
-        if let Some(lease) = &mut mask_memory {
+        drop(heap_masks);
+        if on_heap && let Some(lease) = &mut mask_memory {
             lease.shrink(mask_bytes);
         }
         Ok(Some(Selection {
