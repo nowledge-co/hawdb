@@ -666,16 +666,17 @@ impl GraphStore {
     }
 
     /// Scoped full point read holding caller-provided permit `P` on the stack
-    /// only while cloning or decoding. Drops `P` before invoking `on_node`,
-    /// returns `Ok(true)` when missing/filtered or handled, and `Ok(false)`
-    /// when admission requested stop.
+    /// through cloning or decoding and passing `(node, permit)` to `on_node` so
+    /// the caller keeps the admission charge live through consumption or
+    /// transfer. Returns `Ok(true)` when missing/filtered or handled, and
+    /// `Ok(false)` when admission requested stop.
     pub fn node_with_lease<P: GraphReadAllocation>(
         &self,
         id: NodeId,
         label_ids: Option<&[LabelId]>,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
         admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
-        on_node: &mut dyn FnMut(NodeRecord),
+        on_node: &mut dyn FnMut(NodeRecord, P),
     ) -> Result<bool> {
         #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.full_nodes += 1);
@@ -695,8 +696,7 @@ impl GraphStore {
                 return Ok(false);
             };
             let cloned = node.clone();
-            drop(allocation);
-            on_node(cloned);
+            on_node(cloned, allocation);
             return Ok(true);
         }
         let Some(reader) = self.canonical_base.as_ref() else {
@@ -742,12 +742,14 @@ impl GraphStore {
             return Ok(false);
         }
         if let Some((node, allocation)) = result.map_err(canonical_segment_error)?.flatten() {
-            drop(allocation);
-            on_node(NodeRecord {
-                id: node.id,
-                labels: node.labels,
-                properties: node.properties,
-            });
+            on_node(
+                NodeRecord {
+                    id: node.id,
+                    labels: node.labels,
+                    properties: node.properties,
+                },
+                allocation,
+            );
         }
         Ok(true)
     }
@@ -6296,7 +6298,7 @@ mod visit_projected_properties_tests {
     }
 
     #[test]
-    fn node_with_lease_drops_permit_before_callback_and_enforces_filters() {
+    fn node_with_lease_keeps_permit_live_through_callback_and_enforces_filters() {
         use std::cell::Cell;
 
         struct ProbePermit {
@@ -6344,14 +6346,40 @@ mod visit_projected_properties_tests {
                         live: std::rc::Rc::clone(&live),
                     }))
                 },
-                &mut |node| {
-                    assert!(!live.get(), "permit must be dropped before on_node");
+                &mut |node, permit| {
+                    assert!(live.get(), "permit must stay live through on_node");
+                    assert!(permit.bytes() > 0);
                     seen = Some(node);
                 },
             )
             .unwrap();
         assert!(ok);
         assert_eq!(seen.as_ref().map(|n| n.id), Some(id));
+        assert!(!live.get(), "permit must drop when on_node finishes");
+
+        // Moving the permit out of on_node keeps it live until the caller drops it.
+        let mut transferred = None;
+        let ok = store
+            .node_with_lease(
+                id,
+                Some(&[label]),
+                None,
+                &mut |bytes| {
+                    live.set(true);
+                    Ok(Some(ProbePermit {
+                        bytes,
+                        live: std::rc::Rc::clone(&live),
+                    }))
+                },
+                &mut |node, permit| {
+                    assert!(live.get());
+                    transferred = Some((node, permit));
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert!(live.get(), "transferred permit must stay live after return");
+        drop(transferred);
         assert!(!live.get());
 
         // Label mismatch skips admit and callback.
@@ -6365,7 +6393,7 @@ mod visit_projected_properties_tests {
                     called.set(true);
                     Ok(None::<ProbePermit>)
                 },
-                &mut |_| called.set(true),
+                &mut |_, _| called.set(true),
             )
             .unwrap();
         assert!(ok);
@@ -6378,7 +6406,7 @@ mod visit_projected_properties_tests {
                 None,
                 None,
                 &mut |_| Ok(None::<ProbePermit>),
-                &mut |_| called.set(true),
+                &mut |_, _| called.set(true),
             )
             .unwrap();
         assert!(!ok);
@@ -6390,7 +6418,7 @@ mod visit_projected_properties_tests {
             None,
             None,
             &mut |_| Err::<Option<ProbePermit>, _>(HawDBError::Execution("denied".into())),
-            &mut |_| called.set(true),
+            &mut |_, _| called.set(true),
         );
         assert!(err.is_err());
         assert!(!called.get());
@@ -6409,7 +6437,7 @@ mod visit_projected_properties_tests {
                     called.set(true);
                     Ok(None::<ProbePermit>)
                 },
-                &mut |_| called.set(true),
+                &mut |_, _| called.set(true),
             )
             .unwrap();
         assert!(ok);

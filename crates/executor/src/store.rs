@@ -182,56 +182,69 @@ impl hawdb_storage_contracts::read_view::GraphReadAllocation for LocalGraphReadA
     }
 }
 
-/// Result of a scoped full node point read whose admission permit is dropped
-/// before returning the owned node record.
+/// Result of a scoped full node point read carrying the admission permit
+/// alongside the owned node record so the full-node charge stays live through
+/// consumption or transfer to retained accounting.
 #[derive(Debug)]
 pub enum ScopedNodeRead {
     Missing,
     Stopped,
-    Node(NodeRecord),
+    Node(NodeRecord, ScopedNodeLease),
+}
+
+enum ScopedNodeLeaseKind {
+    Query(crate::QueryMemoryLease),
+    Boxed(Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>),
 }
 
 /// Stack-owned node-read permit that avoids boxing `QueryGraphReadAllocation`
 /// and cloning `RuntimeTaskContext` when a query account is attached, while
-/// keeping local budget checks for standalone traversal.
+/// keeping local budget checks for standalone traversal and preserving boxed
+/// fallback permits through consumption.
 #[doc(hidden)]
 pub struct ScopedNodeLease {
-    lease: Option<crate::QueryMemoryLease>,
-    bytes: usize,
-    limit: usize,
-    task_context: Option<hawdb_core::RuntimeTaskContext>,
+    inner: ScopedNodeLeaseKind,
+}
+
+impl std::fmt::Debug for ScopedNodeLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use hawdb_storage_contracts::read_view::GraphReadAllocation;
+        f.debug_struct("ScopedNodeLease")
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+
+impl ScopedNodeLease {
+    fn from_boxed(
+        allocation: Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
+    ) -> Self {
+        Self {
+            inner: ScopedNodeLeaseKind::Boxed(allocation),
+        }
+    }
 }
 
 impl hawdb_storage_contracts::read_view::GraphReadAllocation for ScopedNodeLease {
     fn bytes(&self) -> usize {
-        self.lease
-            .as_ref()
-            .map_or(self.bytes, |lease| lease.bytes())
+        match &self.inner {
+            ScopedNodeLeaseKind::Query(lease) => lease.bytes(),
+            ScopedNodeLeaseKind::Boxed(allocation) => allocation.bytes(),
+        }
     }
 
     fn grow(&mut self, bytes: usize) -> Result<()> {
-        if let Some(lease) = &mut self.lease {
-            return lease.grow(bytes);
+        match &mut self.inner {
+            ScopedNodeLeaseKind::Query(lease) => lease.grow(bytes),
+            ScopedNodeLeaseKind::Boxed(allocation) => allocation.grow(bytes),
         }
-        crate::pipeline::runtime_checkpoint(self.task_context.as_ref())?;
-        let next = self
-            .bytes
-            .checked_add(bytes)
-            .filter(|&next| next <= self.limit)
-            .ok_or_else(|| {
-                hawdb_core::HawDBError::Execution(
-                    "graph read exceeds blocking_operator_bytes".into(),
-                )
-            })?;
-        self.bytes = next;
-        Ok(())
     }
 }
 
 impl AdjacencyReadMemory<'_> {
     /// Like [`Self::admit_node_lease`], returning a stack [`ScopedNodeLease`]
-    /// so standalone reads keep local budget checks and callers can distinguish
-    /// an admitted standalone read from Stop without boxing.
+    /// so query-backed reads avoid boxing while standalone reads keep local
+    /// budget checks and distinguish admission from Stop.
     #[doc(hidden)]
     pub fn admit_scoped_node_lease(
         self,
@@ -255,20 +268,15 @@ impl AdjacencyReadMemory<'_> {
                 self.budget_bytes,
             )));
         }
-        let lease = self
-            .account
-            .map(|account| account.reserve(bytes))
-            .transpose()?;
-        Ok(ScopedNodeLease {
-            lease,
-            bytes,
-            limit,
-            task_context: if self.account.is_none() {
-                task_context.cloned()
-            } else {
-                None
-            },
-        })
+        let inner = match self.account {
+            Some(account) => ScopedNodeLeaseKind::Query(account.reserve(bytes)?),
+            None => ScopedNodeLeaseKind::Boxed(Box::new(LocalGraphReadAllocation {
+                bytes,
+                limit,
+                task_context: task_context.cloned(),
+            })),
+        };
+        Ok(ScopedNodeLease { inner })
     }
 
     /// Standalone traversal keeps its explicit local bound even without a
@@ -403,9 +411,10 @@ pub trait GraphExecutionRead {
         ))
     }
 
-    /// Scoped full node point read whose admission permit is dropped before
-    /// returning the owned node record. Default fallback wraps each call's
-    /// lease directly with no shared `Rc<RefCell<_>>` slot.
+    /// Scoped full node point read carrying its admission permit alongside the
+    /// owned node record so callers keep the full-node charge live through
+    /// consumption or transfer. Default fallback preserves the boxed permit in
+    /// [`ScopedNodeLease`] with no shared `Rc<RefCell<_>>` slot.
     fn node_with_lease(
         &self,
         id: NodeId,
@@ -430,8 +439,11 @@ pub trait GraphExecutionRead {
             ),
         )? {
             hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(node) => {
-                let (node, _allocation) = node.into_parts();
-                Ok(ScopedNodeRead::Node(node))
+                let (node, allocation) = node.into_parts();
+                Ok(ScopedNodeRead::Node(
+                    node,
+                    ScopedNodeLease::from_boxed(allocation),
+                ))
             }
             hawdb_storage_contracts::read_view::AdmittedNodeRead::Missing => {
                 Ok(ScopedNodeRead::Missing)
@@ -1475,7 +1487,7 @@ mod lease_tests {
     }
 
     #[test]
-    fn admit_scoped_node_lease_and_default_fallback_release_before_return() {
+    fn admit_scoped_node_lease_and_default_fallback_hold_charge_through_consumer() {
         use hawdb_storage_contracts::read_view::{
             AdmittedNodeRead, AdmittedNodeRecord, GraphReadAllocation,
         };
@@ -1512,7 +1524,7 @@ mod lease_tests {
         assert!(local.grow(1).is_err());
         assert!(standalone.admit_scoped_node_lease(57, 8, None).is_err());
 
-        // Reuse BufferedFallbackReader by implementing node_with_allocation on a local wrapper
+        // Fallback reader charging 48 bytes against a 64-byte ledger budget.
         struct FallbackNodeReader(Option<NodeId>);
         impl GraphExecutionRead for FallbackNodeReader {
             fn is_out_of_core(&self) -> bool {
@@ -1655,7 +1667,7 @@ mod lease_tests {
                 if self.0 != Some(id) {
                     return Ok(AdmittedNodeRead::Missing);
                 }
-                let Some(allocation) = admit.reserve(32)? else {
+                let Some(allocation) = admit.reserve(48)? else {
                     return Ok(AdmittedNodeRead::Stopped);
                 };
                 Ok(AdmittedNodeRead::Node(AdmittedNodeRecord::new(
@@ -1670,12 +1682,51 @@ mod lease_tests {
         }
 
         let reader = FallbackNodeReader(Some(NodeId(7)));
-        let found = reader
-            .node_with_lease(NodeId(7), None, None, &mut |bytes| {
-                mem.admit_scoped_node_lease(bytes, 0, None).map(Some)
-            })
-            .unwrap();
-        assert!(matches!(found, ScopedNodeRead::Node(ref node) if node.id == NodeId(7)));
+        let consume_node =
+            |consumer: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>| match reader
+                .node_with_lease(NodeId(7), None, None, &mut |bytes| {
+                    mem.admit_scoped_node_lease(bytes, 0, None).map(Some)
+                })? {
+                ScopedNodeRead::Node(node, _lease) => consumer(node),
+                ScopedNodeRead::Missing => Ok(ScanControl::Continue),
+                ScopedNodeRead::Stopped => Ok(ScanControl::Stop),
+            };
+
+        // 1. Success: 48 bytes stay charged inside consumer (32-byte nested allocation
+        // fails closed against the 64-byte budget) and release to 0 on return.
+        let control = consume_node(&mut |node| {
+            assert_eq!(node.id, NodeId(7));
+            assert_eq!(ledger.snapshot().used_bytes, 48);
+            assert!(account.reserve(32).is_err());
+            let nested = account.reserve(16).unwrap();
+            assert_eq!(ledger.snapshot().used_bytes, 64);
+            drop(nested);
+            assert_eq!(ledger.snapshot().used_bytes, 48);
+            Ok(ScanControl::Continue)
+        })
+        .unwrap();
+        assert_eq!(control, ScanControl::Continue);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Early stop: 48 bytes stay charged inside consumer and release to 0 on Stop.
+        let control = consume_node(&mut |node| {
+            assert_eq!(node.id, NodeId(7));
+            assert_eq!(ledger.snapshot().used_bytes, 48);
+            assert!(account.reserve(32).is_err());
+            Ok(ScanControl::Stop)
+        })
+        .unwrap();
+        assert_eq!(control, ScanControl::Stop);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 3. Consumer error: 48 bytes stay charged inside consumer and release to 0 on Err.
+        let err = consume_node(&mut |node| {
+            assert_eq!(node.id, NodeId(7));
+            assert_eq!(ledger.snapshot().used_bytes, 48);
+            assert!(account.reserve(32).is_err());
+            Err(hawdb_core::HawDBError::Execution("consumer failed".into()))
+        });
+        assert!(err.is_err());
         assert_eq!(ledger.snapshot().used_bytes, 0);
 
         let missing = reader

@@ -874,7 +874,7 @@ fn visit_one_hop_relationships_selected(
             task_context,
             &mut admit_node,
         )? {
-            crate::store::ScopedNodeRead::Node(target) => consumer(relationship, target),
+            crate::store::ScopedNodeRead::Node(target, _lease) => consumer(relationship, target),
             crate::store::ScopedNodeRead::Missing => Ok(ScanControl::Continue),
             crate::store::ScopedNodeRead::Stopped => Ok(ScanControl::Stop),
         }
@@ -1515,7 +1515,7 @@ fn visit_bounded_expand_inner(
                         task_context,
                         &mut admit_node,
                     )? {
-                        crate::store::ScopedNodeRead::Node(node) => {
+                        crate::store::ScopedNodeRead::Node(node, _lease) => {
                             if emit(&mut self.output, node, depth, self.relationships.as_slice())?
                                 == ScanControl::Stop
                             {
@@ -1748,7 +1748,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                         task_context,
                         &mut admit_node,
                     )? {
-                        crate::store::ScopedNodeRead::Node(node) => {
+                        crate::store::ScopedNodeRead::Node(node, _lease) => {
                             let lease = match memory.account {
                                 Some(account) => Some(account.reserve(node_memory_bytes(&node))?),
                                 None => None,
@@ -1785,7 +1785,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                         task_context,
                         &mut admit_node,
                     )? {
-                        crate::store::ScopedNodeRead::Node(node) => {
+                        crate::store::ScopedNodeRead::Node(node, _lease) => {
                             if let Some(account) = memory.account {
                                 self.path_node_leases
                                     .push(account.reserve(node_memory_bytes(&node))?);
@@ -1861,7 +1861,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                             task_context,
                             &mut admit_node,
                         )? {
-                            crate::store::ScopedNodeRead::Node(node) => {
+                            crate::store::ScopedNodeRead::Node(node, _lease) => {
                                 if self.hooks.on_match(
                                     Some(node),
                                     depth,
