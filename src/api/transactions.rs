@@ -196,7 +196,7 @@ impl DatabaseTransactionState {
 
     pub(super) fn stage_sparse_authoritative_relational_statement(
         &self,
-        transaction: hawdb_storage::relational::RelationalTransaction,
+        transaction: &hawdb_storage::relational::RelationalTransaction,
         capture_mutation_rows: bool,
     ) -> Result<Option<SparseRelationalStatementStage>> {
         let rows = match &self.relational_rows {
@@ -227,7 +227,7 @@ impl DatabaseTransactionState {
             .expect("database transaction must own a graph workspace")
             .store();
         let (next, index_capture, row_capture, mutation_outcomes) = store
-            .stage_sparse_relational_transaction_statement(
+            .stage_sparse_relational_transaction_statement_ref(
                 &self.relational_state,
                 rows,
                 transaction,
@@ -1039,7 +1039,7 @@ struct StagedRelationalSqlTransaction {
 fn stage_relational_sql_transaction(
     runtime: &DatabaseTransactionRuntime,
     state: &mut DatabaseTransactionState,
-    transaction: hawdb_storage::relational::RelationalTransaction,
+    transaction: &hawdb_storage::relational::RelationalTransaction,
     capture_mutation_rows: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<StagedRelationalSqlTransaction> {
@@ -1080,7 +1080,7 @@ fn stage_relational_sql_transaction(
             };
             let (next, capture, outcomes) = state
                 .relational_state
-                .stage_transaction_with_authoritative_index_outcomes_and_row_capture(
+                .stage_transaction_with_authoritative_index_outcomes_and_row_capture_ref(
                     transaction,
                     runtime.config.relational_work_policy.mutation_limits(),
                     hawdb_storage::relational::RelationalOverflowConfig::default(),
@@ -1095,7 +1095,7 @@ fn stage_relational_sql_transaction(
     } else {
         state
             .relational_state
-            .stage_transaction_with_outcomes_row_capture_and_context(
+            .stage_transaction_with_outcomes_row_capture_and_context_ref(
                 transaction,
                 runtime.config.relational_work_policy.mutation_limits(),
                 hawdb_storage::relational::RelationalOverflowConfig::default(),
@@ -1418,7 +1418,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
         let staged = stage_relational_sql_transaction(
             runtime,
             state,
-            transaction.clone(),
+            &transaction,
             true,
             options.task_context,
         )?;
@@ -1560,7 +1560,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
     let staged = stage_relational_sql_transaction(
         runtime,
         state,
-        transaction.clone(),
+        &transaction,
         compiled.returning.is_some(),
         options.task_context,
     )?;

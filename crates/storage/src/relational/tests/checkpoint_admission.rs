@@ -4353,3 +4353,118 @@ fn controlled_conflict_probe_admits_selected_unique_definition_before_wide_copy(
         assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     }
 }
+
+#[test]
+fn relational_state_clone_shares_metadata_maps_and_ref_staging_matches_owned() {
+    let base = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                    name: "docs".into(),
+                    columns: vec![
+                        RelationalColumnSchema {
+                            name: "id".into(),
+                            scalar_type: RelationalScalarType::BigInt,
+                            nullable: false,
+                            default: None,
+                        },
+                        RelationalColumnSchema {
+                            name: "body".into(),
+                            scalar_type: RelationalScalarType::Text,
+                            nullable: false,
+                            default: None,
+                        },
+                    ],
+                    primary_key: vec!["id".into()],
+                    unique_constraints: Vec::new(),
+                    indexes: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    materialized_view: None,
+                })],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+
+    // Cloning RelationalState shares both schemas and segments CowSegments with 0 allocations.
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    let cloned = base.clone();
+    let bytes = observer.finish_bytes();
+    assert_eq!(bytes, 0, "RelationalState::clone should not allocate");
+    assert_eq!(base.schemas.len(), cloned.schemas.len());
+    assert_eq!(base.segments.len(), cloned.segments.len());
+
+    // Borrowed staging matches owned staging across Insert, UpdateWhere, DeleteWhere, DeleteByPrimaryKey.
+    let tx = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::Insert {
+                table: "docs".into(),
+                rows: vec![
+                    RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::Text("a".into()),
+                    ]),
+                    RelationalRow::new(vec![
+                        RelationalValue::BigInt(2),
+                        RelationalValue::Text("b".into()),
+                    ]),
+                ],
+                mode: RelationalInsertMode::Error,
+            },
+            RelationalWrite::UpdateWhere {
+                table: "docs".into(),
+                assignments: vec![RelationalUpdateAssignment {
+                    column: "body".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::Text("b2".into())),
+                }],
+                predicate: RelationalPredicate::Compare {
+                    column: "id".into(),
+                    op: RelationalComparisonOp::Eq,
+                    value: RelationalValue::BigInt(2),
+                },
+            },
+            RelationalWrite::DeleteByPrimaryKey {
+                table: "docs".into(),
+                keys: vec![RelationalKey(vec![RelationalValue::BigInt(1)])],
+            },
+            RelationalWrite::DeleteWhere {
+                table: "docs".into(),
+                predicate: RelationalPredicate::Compare {
+                    column: "id".into(),
+                    op: RelationalComparisonOp::Eq,
+                    value: RelationalValue::BigInt(999),
+                },
+            },
+        ],
+    };
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+    let pk_limits = RelationalPrimaryKeyChangeCaptureLimits::default();
+    let owned = base
+        .stage_transaction_with_primary_key_changes_and_row_capture(
+            tx.clone(),
+            limits,
+            overflow,
+            None,
+            None,
+            pk_limits,
+            None,
+            true,
+        )
+        .unwrap();
+    let borrowed = base
+        .stage_transaction_with_primary_key_changes_and_row_capture_ref(
+            &tx, limits, overflow, None, None, pk_limits, None, true,
+        )
+        .unwrap();
+    assert_eq!(owned.mutation_outcomes, borrowed.mutation_outcomes);
+    assert_eq!(owned.primary_key_changes, borrowed.primary_key_changes);
+    assert_eq!(
+        owned.state.rows("docs").collect::<Vec<_>>(),
+        borrowed.state.rows("docs").collect::<Vec<_>>()
+    );
+    // Original snapshot stays isolated after mutations.
+    assert_eq!(base.row_count("docs"), 0);
+    assert_eq!(borrowed.state.row_count("docs"), 1);
+}

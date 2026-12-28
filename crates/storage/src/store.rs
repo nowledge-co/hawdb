@@ -315,8 +315,7 @@ use hawdb_storage::{
         RelationalDecodeLimits, RelationalMutationLimits, RelationalOverflowConfig,
         RelationalOverflowPublicationConfig, RelationalOverflowPublisher,
         RelationalRecoverySourceBuilder, RelationalRowPageGenerationRequest,
-        RelationalRowPagePublisher, RelationalSparseLiveStage, RelationalState,
-        RelationalTransaction,
+        RelationalRowPagePublisher, RelationalState, RelationalTransaction,
     },
 };
 pub use hawdb_storage::{

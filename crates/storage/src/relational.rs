@@ -2969,9 +2969,9 @@ fn next_relational_schema_epoch() -> u64 {
 
 #[derive(Debug)]
 pub struct RelationalState {
-    schemas: BTreeMap<String, Arc<RelationalSchemaData>>,
+    schemas: crate::cow::CowSegment<BTreeMap<String, Arc<RelationalSchemaData>>>,
     schema_epoch: u64,
-    segments: BTreeMap<String, Arc<RelationalTableSegment>>,
+    segments: crate::cow::CowSegment<BTreeMap<String, Arc<RelationalTableSegment>>>,
     overflow_segments: BTreeMap<Sha256Digest, RelationalOverflowSegment>,
     materialized_index_postings_resident: bool,
     materialized_rows_resident: bool,
@@ -3003,9 +3003,9 @@ impl Clone for RelationalState {
 impl Default for RelationalState {
     fn default() -> Self {
         Self {
-            schemas: BTreeMap::new(),
+            schemas: BTreeMap::new().into(),
             schema_epoch: next_relational_schema_epoch(),
-            segments: BTreeMap::new(),
+            segments: BTreeMap::new().into(),
             overflow_segments: BTreeMap::new(),
             materialized_index_postings_resident: true,
             materialized_rows_resident: true,
@@ -3194,8 +3194,29 @@ impl RelationalState {
                 .map_err(RelationalError::from_admission)?;
             Ok(())
         }
-        reserve_tree::<String, Arc<RelationalSchemaData>>(self.schemas.len(), &allocations)?;
-        reserve_tree::<String, Arc<RelationalTableSegment>>(self.segments.len(), &allocations)?;
+        let schema_allocations = crate::background::CheckpointDecodeContext {
+            work: work.clone(),
+            memory: Default::default(),
+        };
+        reserve_tree::<String, Arc<RelationalSchemaData>>(self.schemas.len(), &schema_allocations)?;
+        schema_allocations
+            .reserve(crate::cow::CowSegment::<
+                BTreeMap<String, Arc<RelationalSchemaData>>,
+            >::checkpoint_ownership_bytes())
+            .map_err(admission)?;
+        let segment_allocations = crate::background::CheckpointDecodeContext {
+            work: work.clone(),
+            memory: Default::default(),
+        };
+        reserve_tree::<String, Arc<RelationalTableSegment>>(
+            self.segments.len(),
+            &segment_allocations,
+        )?;
+        segment_allocations
+            .reserve(crate::cow::CowSegment::<
+                BTreeMap<String, Arc<RelationalTableSegment>>,
+            >::checkpoint_ownership_bytes())
+            .map_err(admission)?;
         reserve_tree::<Sha256Digest, RelationalOverflowSegment>(
             self.overflow_segments.len(),
             &allocations,
@@ -3224,18 +3245,26 @@ impl RelationalState {
         let mut schemas = BTreeMap::new();
         let mut segments = BTreeMap::new();
         let mut overflow_segments = BTreeMap::new();
-        for (name, schema) in &self.schemas {
-            let name = allocations.string(name).map_err(admission)?;
+        for (name, schema) in self.schemas.iter() {
+            let name = schema_allocations.string(name).map_err(admission)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
             schemas.insert(name, schema.clone());
             unit.finish();
         }
-        for (name, segment) in &self.segments {
-            let name = allocations.string(name).map_err(admission)?;
+        let schemas = crate::cow::CowSegment::from_checkpoint_value(
+            schemas,
+            schema_allocations.memory.into_inner(),
+        );
+        for (name, segment) in self.segments.iter() {
+            let name = segment_allocations.string(name).map_err(admission)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
             segments.insert(name, segment.clone());
             unit.finish();
         }
+        let segments = crate::cow::CowSegment::from_checkpoint_value(
+            segments,
+            segment_allocations.memory.into_inner(),
+        );
         for (digest, segment) in &self.overflow_segments {
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
             overflow_segments.insert(*digest, segment.clone());
@@ -3432,9 +3461,9 @@ impl RelationalState {
             row_counts.insert(table.table.clone(), row_count);
         }
         Ok(Self {
-            schemas,
+            schemas: schemas.into(),
             schema_epoch: next_relational_schema_epoch(),
-            segments,
+            segments: segments.into(),
             overflow_segments: BTreeMap::new(),
             materialized_index_postings_resident: false,
             materialized_rows_resident: false,
@@ -3613,9 +3642,9 @@ impl RelationalState {
             primary_key_changes,
             mutation_outcomes,
             ..
-        } = apply_transaction_inner(
+        } = apply_transaction_inner_source(
             self,
-            transaction,
+            RelationalWriteSource::Owned(transaction),
             limits,
             overflow_config,
             TransactionApplyOptions {
@@ -3677,6 +3706,103 @@ impl RelationalState {
     /// Stages a relational transaction with foreground runtime-task context
     /// wired into synchronous materialized-view maintenance live-memory
     /// reservations and cancellation checks.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_transaction_with_primary_key_changes_and_row_capture_ref(
+        &self,
+        transaction: &RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        index_capture_limits: Option<RelationalIndexChangeCaptureLimits>,
+        row_capture_limits: Option<RelationalRowChangeCaptureLimits>,
+        primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
+        constraint_index: Option<&dyn RelationalConstraintIndex>,
+        capture_mutation_rows: bool,
+    ) -> Result<RelationalTransactionStageResult, RelationalError> {
+        self.require_materialized_rows("relational transaction")?;
+        admit_transaction(transaction, limits)?;
+        let index_mode = if constraint_index.is_some() {
+            if index_capture_limits.is_none() {
+                return Err(RelationalError::Corruption(
+                    "authoritative relational constraints require index change capture".to_string(),
+                ));
+            }
+            if transaction.changes_index_schema() {
+                return Err(RelationalError::Admission(
+                    "authoritative relational indexes reject schema-changing transactions until new canonical row and index generations are published"
+                        .to_string(),
+                ));
+            }
+            TransactionIndexMode::Authoritative
+        } else {
+            TransactionIndexMode::Materialized
+        };
+        let TransactionApplyResult {
+            state,
+            index_capture,
+            row_capture,
+            replay_access,
+            primary_key_changes,
+            mutation_outcomes,
+            ..
+        } = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Borrowed(transaction),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                index_capture_limits,
+                row_capture_limits,
+                replay_access_limits: row_capture_limits,
+                primary_key_capture_limits: Some(primary_key_capture_limits),
+                constraint_index,
+                index_mode,
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok(RelationalTransactionStageResult {
+            state,
+            index_capture,
+            row_capture,
+            replay_access,
+            primary_key_changes: primary_key_changes
+                .expect("primary key change capture was requested for this transaction"),
+            mutation_outcomes,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn stage_transaction_with_outcomes_row_capture_and_context_ref(
+        &self,
+        transaction: &RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        capture_mutation_rows: bool,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<(Self, Vec<RelationalMutationOutcome>), RelationalError> {
+        self.require_materialized_rows("relational transaction")?;
+        admit_transaction(transaction, limits)?;
+        let result = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Borrowed(transaction),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                task_context,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok((result.state, result.mutation_outcomes))
+    }
+
     #[doc(hidden)]
     pub fn stage_transaction_with_outcomes_row_capture_and_context(
         &self,
@@ -4083,6 +4209,59 @@ impl RelationalState {
     }
 
     #[doc(hidden)]
+    pub fn stage_transaction_with_authoritative_index_outcomes_and_row_capture_ref(
+        &self,
+        transaction: &RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        capture_limits: RelationalIndexChangeCaptureLimits,
+        constraint_index: &dyn RelationalConstraintIndex,
+        capture_mutation_rows: bool,
+    ) -> Result<
+        (
+            Self,
+            RelationalIndexChangeCapture,
+            Vec<RelationalMutationOutcome>,
+        ),
+        RelationalError,
+    > {
+        self.require_materialized_rows("relational transaction")?;
+        admit_transaction(transaction, limits)?;
+        if transaction.changes_index_schema() {
+            return Err(RelationalError::Admission(
+                "authoritative relational indexes reject schema-changing transactions until a new canonical index generation is published"
+                    .to_string(),
+            ));
+        }
+        let TransactionApplyResult {
+            state,
+            index_capture,
+            mutation_outcomes,
+            ..
+        } = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Borrowed(transaction),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                index_capture_limits: Some(capture_limits),
+                constraint_index: Some(constraint_index),
+                index_mode: TransactionIndexMode::Authoritative,
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok((
+            state,
+            index_capture.expect("index change capture was requested for this transaction"),
+            mutation_outcomes,
+        ))
+    }
+
+    #[doc(hidden)]
     pub fn stage_transaction_with_authoritative_index_outcomes_and_row_capture(
         &self,
         transaction: RelationalTransaction,
@@ -4283,6 +4462,69 @@ impl RelationalState {
     }
 
     #[doc(hidden)]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_transaction_with_authoritative_replay_access_outcomes_and_row_capture_ref(
+        &self,
+        transaction: &RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        index_capture_limits: RelationalIndexChangeCaptureLimits,
+        row_capture_limits: RelationalRowChangeCaptureLimits,
+        constraint_index: &dyn RelationalConstraintIndex,
+        capture_mutation_rows: bool,
+    ) -> Result<
+        (
+            Self,
+            RelationalIndexChangeCapture,
+            RelationalRowChangeCapture,
+            RelationalReplayAccessSet,
+            Vec<RelationalMutationOutcome>,
+        ),
+        RelationalError,
+    > {
+        self.require_materialized_rows("relational transaction")?;
+        admit_transaction(transaction, limits)?;
+        if transaction.changes_index_schema() {
+            return Err(RelationalError::Admission(
+                "authoritative relational replay access rejects schema-changing transactions until new canonical row and index generations are published"
+                    .to_string(),
+            ));
+        }
+        let TransactionApplyResult {
+            state,
+            index_capture,
+            row_capture,
+            replay_access,
+            mutation_outcomes,
+            ..
+        } = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Borrowed(transaction),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                index_capture_limits: Some(index_capture_limits),
+                row_capture_limits: Some(row_capture_limits),
+                replay_access_limits: Some(row_capture_limits),
+                constraint_index: Some(constraint_index),
+                index_mode: TransactionIndexMode::Authoritative,
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok((
+            state,
+            index_capture.expect("index change capture was requested for this transaction"),
+            row_capture.expect("row change capture was requested for this transaction"),
+            replay_access.expect("replay access capture was requested for this transaction"),
+            mutation_outcomes,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn stage_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
         &self,
@@ -4905,6 +5147,64 @@ impl RelationalState {
     }
 
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_sparse_transaction_with_authoritative_replay_access_outcomes_and_row_capture_ref(
+        &self,
+        transaction: &RelationalTransaction,
+        hydrated_workspace: Vec<RelationalSparseRecoveryRow>,
+        mutation_limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        index_capture_limits: RelationalIndexChangeCaptureLimits,
+        row_capture_limits: RelationalRowChangeCaptureLimits,
+        constraint_index: &dyn RelationalConstraintIndex,
+        capture_mutation_rows: bool,
+    ) -> Result<
+        (
+            Self,
+            RelationalIndexChangeCapture,
+            RelationalRowChangeCapture,
+            RelationalReplayAccessSet,
+            Vec<RelationalMutationOutcome>,
+        ),
+        RelationalError,
+    > {
+        self.require_sparse_workspace_source("sparse relational live staging")?;
+        let (workspace, supplied_access) = self.sparse_workspace(
+            hydrated_workspace,
+            row_capture_limits,
+            "sparse relational live staging",
+        )?;
+        let (staged, index_capture, row_capture, replay_access, mutation_outcomes) = workspace
+            .stage_transaction_with_authoritative_replay_access_outcomes_and_row_capture_ref(
+                transaction,
+                mutation_limits,
+                overflow_config,
+                index_capture_limits,
+                row_capture_limits,
+                constraint_index,
+                capture_mutation_rows,
+            )?;
+        if let Some(missing) = replay_access
+            .entries
+            .iter()
+            .find(|entry| supplied_access.binary_search(entry).is_err())
+        {
+            return Err(RelationalError::Corruption(format!(
+                "sparse relational live staging did not hydrate replay access {:?} in table {}",
+                missing.primary_key, missing.table
+            )));
+        }
+        let metadata = self.merge_sparse_recovery_workspace(&workspace, &staged)?;
+        Ok((
+            metadata,
+            index_capture,
+            row_capture,
+            replay_access,
+            mutation_outcomes,
+        ))
+    }
+
+    #[doc(hidden)]
     pub fn stage_sparse_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
         &self,
         stage: RelationalSparseLiveStage<'_>,
@@ -4974,6 +5274,66 @@ impl RelationalState {
             primary_key_capture_limits,
             true,
         )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_sparse_transaction_with_primary_key_changes_and_row_capture_ref(
+        &self,
+        transaction: &RelationalTransaction,
+        hydrated_workspace: Vec<RelationalSparseRecoveryRow>,
+        mutation_limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        index_capture_limits: RelationalIndexChangeCaptureLimits,
+        row_capture_limits: RelationalRowChangeCaptureLimits,
+        constraint_index: &dyn RelationalConstraintIndex,
+        primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
+        capture_mutation_rows: bool,
+    ) -> Result<RelationalTransactionStageResult, RelationalError> {
+        self.require_sparse_workspace_source("sparse relational live staging")?;
+        let (workspace, supplied_access) = self.sparse_workspace(
+            hydrated_workspace,
+            row_capture_limits,
+            "sparse relational live staging",
+        )?;
+        let RelationalTransactionStageResult {
+            state: staged,
+            index_capture,
+            row_capture,
+            replay_access,
+            primary_key_changes,
+            mutation_outcomes,
+        } = workspace.stage_transaction_with_primary_key_changes_and_row_capture_ref(
+            transaction,
+            mutation_limits,
+            overflow_config,
+            Some(index_capture_limits),
+            Some(row_capture_limits),
+            primary_key_capture_limits,
+            Some(constraint_index),
+            capture_mutation_rows,
+        )?;
+        let replay_access = replay_access
+            .expect("replay access capture was requested for sparse relational staging");
+        if let Some(missing) = replay_access
+            .entries
+            .iter()
+            .find(|entry| supplied_access.binary_search(entry).is_err())
+        {
+            return Err(RelationalError::Corruption(format!(
+                "sparse relational live staging did not hydrate replay access {:?} in table {}",
+                missing.primary_key, missing.table
+            )));
+        }
+        let metadata = self.merge_sparse_recovery_workspace(&workspace, &staged)?;
+        Ok(RelationalTransactionStageResult {
+            state: metadata,
+            index_capture,
+            row_capture,
+            replay_access: Some(replay_access),
+            primary_key_changes,
+            mutation_outcomes,
+        })
     }
 
     #[doc(hidden)]
@@ -5124,12 +5484,22 @@ impl RelationalState {
                     })?;
             context.reserve(node_bytes).map_err(admission)?;
             context
+                .reserve(crate::cow::CowSegment::<
+                    BTreeMap<String, Arc<RelationalSchemaData>>,
+                >::checkpoint_ownership_bytes())
+                .map_err(admission)?;
+            context
+                .reserve(crate::cow::CowSegment::<
+                    BTreeMap<String, Arc<RelationalTableSegment>>,
+                >::checkpoint_ownership_bytes())
+                .map_err(admission)?;
+            context
                 .reserve(
                     crate::cow::CowSegment::<BTreeMap<String, usize>>::checkpoint_ownership_bytes(),
                 )
                 .map_err(admission)?;
         }
-        for (table, schema) in &self.schemas {
+        for (table, schema) in self.schemas.iter() {
             let (schema_name, segment_name) = match &workspace_allocations {
                 Some(context) => {
                     context
@@ -5274,9 +5644,9 @@ impl RelationalState {
 
         Ok((
             Self {
-                schemas,
+                schemas: schemas.into(),
                 schema_epoch: next_relational_schema_epoch(),
-                segments,
+                segments: segments.into(),
                 overflow_segments: BTreeMap::new(),
                 materialized_index_postings_resident: false,
                 materialized_rows_resident: true,
@@ -7223,7 +7593,7 @@ fn apply_delete_cascades(
                 memory: Default::default(),
             });
         let mut inbound = Vec::new();
-        for (child_table, child_schema) in &state.schemas {
+        for (child_table, child_schema) in state.schemas.iter() {
             for (ordinal, foreign_key) in child_schema.foreign_keys.iter().enumerate() {
                 let unit = inbound_context
                     .as_ref()
@@ -7499,6 +7869,43 @@ fn add_column_with_allocations(
     Ok(row_count)
 }
 
+enum RelationalWriteSource<'a> {
+    Owned(RelationalTransaction),
+    Borrowed(&'a RelationalTransaction),
+}
+
+impl<'a> RelationalWriteSource<'a> {
+    fn as_ref(&self) -> &RelationalTransaction {
+        match self {
+            Self::Owned(transaction) => transaction,
+            Self::Borrowed(transaction) => transaction,
+        }
+    }
+
+    fn into_iter(self) -> RelationalWriteIter<'a> {
+        match self {
+            Self::Owned(transaction) => RelationalWriteIter::Owned(transaction.writes.into_iter()),
+            Self::Borrowed(transaction) => RelationalWriteIter::Borrowed(transaction.writes.iter()),
+        }
+    }
+}
+
+enum RelationalWriteIter<'a> {
+    Owned(std::vec::IntoIter<RelationalWrite>),
+    Borrowed(std::slice::Iter<'a, RelationalWrite>),
+}
+
+impl<'a> Iterator for RelationalWriteIter<'a> {
+    type Item = std::borrow::Cow<'a, RelationalWrite>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned(iter) => iter.next().map(std::borrow::Cow::Owned),
+            Self::Borrowed(iter) => iter.next().map(std::borrow::Cow::Borrowed),
+        }
+    }
+}
+
 fn apply_transaction_inner(
     state: &RelationalState,
     transaction: RelationalTransaction,
@@ -7506,6 +7913,23 @@ fn apply_transaction_inner(
     overflow_config: RelationalOverflowConfig,
     options: TransactionApplyOptions<'_>,
 ) -> Result<TransactionApplyResult, RelationalError> {
+    apply_transaction_inner_source(
+        state,
+        RelationalWriteSource::Owned(transaction),
+        limits,
+        overflow_config,
+        options,
+    )
+}
+
+fn apply_transaction_inner_source(
+    state: &RelationalState,
+    transaction_source: RelationalWriteSource<'_>,
+    limits: RelationalMutationLimits,
+    overflow_config: RelationalOverflowConfig,
+    options: TransactionApplyOptions<'_>,
+) -> Result<TransactionApplyResult, RelationalError> {
+    let transaction = transaction_source.as_ref();
     let TransactionApplyOptions {
         index_capture_limits,
         row_capture_limits,
@@ -7522,7 +7946,7 @@ fn apply_transaction_inner(
     debug_assert!(!capture_mutation_rows || capture_mutation_outcomes);
     let primary_key_lookup = transaction_uses_primary_key_predicate_lookup(
         state,
-        &transaction,
+        transaction,
         index_mode,
         checkpoint_access,
     );
@@ -7606,9 +8030,213 @@ fn apply_transaction_inner(
         max_memory_bytes: limits.max_payload_bytes.get(),
         ..RelationalHydrationBudget::default()
     };
-    for write in transaction.writes {
-        materialized_view::reject_write(&next, &write)?;
-        match write {
+    for write_cow in transaction_source.into_iter() {
+        materialized_view::reject_write(&next, &write_cow)?;
+        match write_cow.as_ref() {
+            RelationalWrite::UpdateWhere {
+                table,
+                assignments,
+                predicate,
+            } => {
+                let (affected_rows, rows) = apply_update(
+                    &mut next,
+                    table,
+                    assignments,
+                    predicate,
+                    UpdateApplyContext {
+                        limits,
+                        overflow_config,
+                        changed_keys: changed_table_keys_with_allocations(
+                            &mut changed_keys,
+                            table,
+                            checkpoint_allocations,
+                        )?,
+                        replay_access_tracker: replay_access_tracker.as_mut(),
+                        primary_key_lookup,
+                        capture_mutation_outcome: capture_mutation_rows,
+                        outcome_hydration: &mut outcome_hydration,
+                        checkpoint_allocations,
+                    },
+                )?;
+                if capture_mutation_outcomes {
+                    mutation_outcomes.push(RelationalMutationOutcome {
+                        table: table.clone(),
+                        affected_rows,
+                        conflict_rows: 0,
+                        rows,
+                    });
+                }
+                insert_table_name_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                continue;
+            }
+            RelationalWrite::DeleteByPrimaryKey { table, keys } => {
+                let segment = next
+                    .segments
+                    .get_mut(table)
+                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                for key in keys {
+                    let changed = changed_table_keys_with_allocations(
+                        &mut changed_keys,
+                        table,
+                        checkpoint_allocations,
+                    )?;
+                    insert_changed_key_with_allocations(changed, key, checkpoint_allocations)?;
+                    if let Some(context) = checkpoint_allocations {
+                        segment
+                            .rows
+                            .prepare_checkpoint_copy_for_key(key, &context.work)?;
+                    }
+                    if let Some(row) = segment.rows.remove(key) {
+                        push_cascade_delete_with_allocations(
+                            &mut deleted_rows,
+                            table,
+                            row,
+                            deletion_context.as_ref(),
+                        )?;
+                    }
+                }
+                insert_table_name_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                continue;
+            }
+            RelationalWrite::DeleteWhere { table, predicate } => {
+                let schema = next
+                    .schemas
+                    .get(table)
+                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                validate_predicate(schema, predicate)?;
+                let segment = next
+                    .segments
+                    .get(table)
+                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                let match_context = checkpoint_allocations.map(|context| {
+                    crate::background::CheckpointDecodeContext {
+                        work: context.work.clone(),
+                        memory: Default::default(),
+                    }
+                });
+                let mut keys = Vec::new();
+                let mut returned_rows = Vec::new();
+                for (key, row) in mutation_candidate_rows(
+                    &segment.rows,
+                    schema,
+                    predicate,
+                    primary_key_lookup,
+                    match_context.as_ref(),
+                )? {
+                    if let Some(tracker) = replay_access_tracker.as_mut() {
+                        tracker.record(table, key)?;
+                    }
+                    if predicate_truth(schema, row, predicate)? == Some(true) {
+                        push_cloned_key_with_allocations(&mut keys, key, match_context.as_ref())?;
+                        if capture_mutation_rows {
+                            let logical =
+                                overflow::hydrate_row(&next, row, &mut outcome_hydration, None)?;
+                            match &match_context {
+                                Some(context) => context
+                                    .push(&mut returned_rows, logical)
+                                    .map_err(RelationalError::from_admission)?,
+                                None => returned_rows.push(logical),
+                            }
+                        }
+                        if keys.len() > limits.max_rows.get() {
+                            break;
+                        }
+                    }
+                }
+                if keys.len() > limits.max_rows.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "relational DELETE affects more than max_rows {}",
+                        limits.max_rows
+                    )));
+                }
+                unbounded_delete_rows =
+                    unbounded_delete_rows
+                        .checked_add(keys.len())
+                        .ok_or_else(|| {
+                            RelationalError::Admission(
+                                "relational DELETE row count overflow".to_string(),
+                            )
+                        })?;
+                if admitted_rows
+                    .checked_add(unbounded_delete_rows)
+                    .is_none_or(|rows| rows > limits.max_rows.get())
+                {
+                    return Err(RelationalError::Admission(format!(
+                        "relational mutation affects more than max_rows {}",
+                        limits.max_rows
+                    )));
+                }
+                let delete_payload_bytes = keys.iter().try_fold(0usize, |bytes, key| {
+                    bytes
+                        .checked_add(relational_key_payload_bytes(key).ok_or_else(|| {
+                            RelationalError::Admission(
+                                "relational DELETE payload byte count overflow".to_string(),
+                            )
+                        })?)
+                        .ok_or_else(|| {
+                            RelationalError::Admission(
+                                "relational DELETE payload byte count overflow".to_string(),
+                            )
+                        })
+                })?;
+                unbounded_delete_payload_bytes = unbounded_delete_payload_bytes
+                    .checked_add(delete_payload_bytes)
+                    .ok_or_else(|| {
+                        RelationalError::Admission(
+                            "relational DELETE payload byte count overflow".to_string(),
+                        )
+                    })?;
+                if admitted_payload_bytes
+                    .checked_add(unbounded_delete_payload_bytes)
+                    .is_none_or(|bytes| bytes > limits.max_payload_bytes.get())
+                {
+                    return Err(RelationalError::Admission(format!(
+                        "relational DELETE contains more than max_payload_bytes {}",
+                        limits.max_payload_bytes
+                    )));
+                }
+                let affected_rows = keys.len();
+                let segment = next
+                    .segments
+                    .get_mut(table)
+                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                for key in keys {
+                    let changed = changed_table_keys_with_allocations(
+                        &mut changed_keys,
+                        table,
+                        checkpoint_allocations,
+                    )?;
+                    insert_changed_key_with_allocations(changed, &key, checkpoint_allocations)?;
+                    if let Some(context) = checkpoint_allocations {
+                        segment
+                            .rows
+                            .prepare_checkpoint_copy_for_key(&key, &context.work)?;
+                    }
+                    if let Some(row) = segment.rows.remove(&key) {
+                        push_cascade_delete_with_allocations(
+                            &mut deleted_rows,
+                            table,
+                            row,
+                            deletion_context.as_ref(),
+                        )?;
+                    }
+                }
+                if capture_mutation_outcomes {
+                    mutation_outcomes.push(RelationalMutationOutcome {
+                        table: table.clone(),
+                        affected_rows,
+                        conflict_rows: 0,
+                        rows: returned_rows,
+                    });
+                }
+                insert_table_name_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                continue;
+            }
+            _ => {}
+        }
+        match write_cow.into_owned() {
             RelationalWrite::CreateTable(schema) => {
                 if schema
                     .search_index()
@@ -8086,203 +8714,10 @@ fn apply_transaction_inner(
                     mutation_outcomes.push(outcome);
                 }
             }
-            RelationalWrite::DeleteByPrimaryKey { table, keys } => {
-                let segment = next
-                    .segments
-                    .get_mut(&table)
-                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
-                let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-                for key in keys {
-                    let changed = changed_table_keys_with_allocations(
-                        &mut changed_keys,
-                        &table,
-                        checkpoint_allocations,
-                    )?;
-                    insert_changed_key_with_allocations(changed, &key, checkpoint_allocations)?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(&key) {
-                        push_cascade_delete_with_allocations(
-                            &mut deleted_rows,
-                            &table,
-                            row,
-                            deletion_context.as_ref(),
-                        )?;
-                    }
-                }
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
-            }
-            RelationalWrite::DeleteWhere { table, predicate } => {
-                let schema = next
-                    .schemas
-                    .get(&table)
-                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
-                validate_predicate(schema, &predicate)?;
-                let segment = next
-                    .segments
-                    .get(&table)
-                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
-                let match_context = checkpoint_allocations.map(|context| {
-                    crate::background::CheckpointDecodeContext {
-                        work: context.work.clone(),
-                        memory: Default::default(),
-                    }
-                });
-                let mut keys = Vec::new();
-                let mut returned_rows = Vec::new();
-                for (key, row) in mutation_candidate_rows(
-                    &segment.rows,
-                    schema,
-                    &predicate,
-                    primary_key_lookup,
-                    match_context.as_ref(),
-                )? {
-                    if let Some(tracker) = replay_access_tracker.as_mut() {
-                        tracker.record(&table, key)?;
-                    }
-                    if predicate_truth(schema, row, &predicate)? == Some(true) {
-                        push_cloned_key_with_allocations(&mut keys, key, match_context.as_ref())?;
-                        if capture_mutation_rows {
-                            let logical =
-                                overflow::hydrate_row(&next, row, &mut outcome_hydration, None)?;
-                            match &match_context {
-                                Some(context) => context
-                                    .push(&mut returned_rows, logical)
-                                    .map_err(RelationalError::from_admission)?,
-                                None => returned_rows.push(logical),
-                            }
-                        }
-                        if keys.len() > limits.max_rows.get() {
-                            break;
-                        }
-                    }
-                }
-                if keys.len() > limits.max_rows.get() {
-                    return Err(RelationalError::Admission(format!(
-                        "relational DELETE affects more than max_rows {}",
-                        limits.max_rows
-                    )));
-                }
-                unbounded_delete_rows =
-                    unbounded_delete_rows
-                        .checked_add(keys.len())
-                        .ok_or_else(|| {
-                            RelationalError::Admission(
-                                "relational DELETE row count overflow".to_string(),
-                            )
-                        })?;
-                if admitted_rows
-                    .checked_add(unbounded_delete_rows)
-                    .is_none_or(|rows| rows > limits.max_rows.get())
-                {
-                    return Err(RelationalError::Admission(format!(
-                        "relational mutation affects more than max_rows {}",
-                        limits.max_rows
-                    )));
-                }
-                let delete_payload_bytes = keys.iter().try_fold(0usize, |bytes, key| {
-                    bytes
-                        .checked_add(relational_key_payload_bytes(key).ok_or_else(|| {
-                            RelationalError::Admission(
-                                "relational DELETE payload byte count overflow".to_string(),
-                            )
-                        })?)
-                        .ok_or_else(|| {
-                            RelationalError::Admission(
-                                "relational DELETE payload byte count overflow".to_string(),
-                            )
-                        })
-                })?;
-                unbounded_delete_payload_bytes = unbounded_delete_payload_bytes
-                    .checked_add(delete_payload_bytes)
-                    .ok_or_else(|| {
-                        RelationalError::Admission(
-                            "relational DELETE payload byte count overflow".to_string(),
-                        )
-                    })?;
-                if admitted_payload_bytes
-                    .checked_add(unbounded_delete_payload_bytes)
-                    .is_none_or(|bytes| bytes > limits.max_payload_bytes.get())
-                {
-                    return Err(RelationalError::Admission(format!(
-                        "relational DELETE contains more than max_payload_bytes {}",
-                        limits.max_payload_bytes
-                    )));
-                }
-                let affected_rows = keys.len();
-                let segment = next
-                    .segments
-                    .get_mut(&table)
-                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
-                let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-                for key in keys {
-                    let changed = changed_table_keys_with_allocations(
-                        &mut changed_keys,
-                        &table,
-                        checkpoint_allocations,
-                    )?;
-                    insert_changed_key_with_allocations(changed, &key, checkpoint_allocations)?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(&key) {
-                        push_cascade_delete_with_allocations(
-                            &mut deleted_rows,
-                            &table,
-                            row,
-                            deletion_context.as_ref(),
-                        )?;
-                    }
-                }
-                if capture_mutation_outcomes {
-                    mutation_outcomes.push(RelationalMutationOutcome {
-                        table: table.clone(),
-                        affected_rows,
-                        conflict_rows: 0,
-                        rows: returned_rows,
-                    });
-                }
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
-            }
-            RelationalWrite::UpdateWhere {
-                table,
-                assignments,
-                predicate,
-            } => {
-                let (affected_rows, rows) = apply_update(
-                    &mut next,
-                    &table,
-                    &assignments,
-                    &predicate,
-                    UpdateApplyContext {
-                        limits,
-                        overflow_config,
-                        changed_keys: changed_table_keys_with_allocations(
-                            &mut changed_keys,
-                            &table,
-                            checkpoint_allocations,
-                        )?,
-                        replay_access_tracker: replay_access_tracker.as_mut(),
-                        primary_key_lookup,
-                        capture_mutation_outcome: capture_mutation_rows,
-                        outcome_hydration: &mut outcome_hydration,
-                        checkpoint_allocations,
-                    },
-                )?;
-                if capture_mutation_outcomes {
-                    mutation_outcomes.push(RelationalMutationOutcome {
-                        table: table.clone(),
-                        affected_rows,
-                        conflict_rows: 0,
-                        rows,
-                    });
-                }
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
+            RelationalWrite::DeleteByPrimaryKey { .. }
+            | RelationalWrite::DeleteWhere { .. }
+            | RelationalWrite::UpdateWhere { .. } => {
+                unreachable!("borrowed write arms are handled before owned conversion")
             }
         }
     }
@@ -11228,7 +11663,7 @@ fn estimated_relational_values_encoding_bytes<'a>(
 }
 
 fn validate_foreign_keys(state: &RelationalState) -> Result<(), RelationalError> {
-    for (table, schema) in &state.schemas {
+    for (table, schema) in state.schemas.iter() {
         let Some(segment) = state.segments.get(table) else {
             continue;
         };
@@ -11306,7 +11741,7 @@ fn validate_foreign_keys_incremental(
     full_validation_tables: &BTreeSet<String>,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<(), RelationalError> {
-    for (table, schema) in &next.schemas {
+    for (table, schema) in next.schemas.iter() {
         let Some(segment) = next.segments.get(table) else {
             continue;
         };
