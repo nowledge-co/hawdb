@@ -140,6 +140,10 @@ pub(crate) struct PlanMemoryAnnotations {
     /// `TopNExec` / finite `LimitExec` when non-sort-key wide graph items are
     /// deferred to post-TopN/Limit hydration.
     project_early_items: HashMap<usize, Vec<Projection>>,
+    /// `ProjectExec` nodes whose pass-through `Variable { variable }` item is
+    /// already carried by `Binding.nodes` and consumed solely by an enclosing
+    /// `GraphMatchExec` that drops that import column (#2341/#1615).
+    project_skip_slot_values: HashMap<usize, BTreeSet<String>>,
     /// Required node properties for scan / lookup / expand target variables.
     node_property_projections: HashMap<usize, BTreeSet<String>>,
     /// Required relationship properties for `AdjacencyExpandExec`.
@@ -192,6 +196,7 @@ impl PlanMemoryAnnotations {
                 &mut annotations,
             );
             clear_drop_import_under_distinct(root, false, &mut annotations);
+            mark_skip_dropped_import_node_values(root, &mut annotations);
         }
         analyze_ordering(root, catalog, store, &mut annotations);
         annotations
@@ -209,6 +214,13 @@ impl PlanMemoryAnnotations {
         self.project_early_items
             .get(&plan_ptr(plan))
             .map(Vec::as_slice)
+    }
+
+    pub(crate) fn project_skip_slot_values(
+        &self,
+        plan: &PhysicalPlan,
+    ) -> Option<&BTreeSet<String>> {
+        self.project_skip_slot_values.get(&plan_ptr(plan))
     }
 
     pub(crate) fn node_property_projection(
@@ -322,6 +334,10 @@ pub(crate) fn with_active_annotations<R>(f: impl FnOnce(Option<&PlanMemoryAnnota
 
 pub(crate) fn active_project_live_slots(plan: &PhysicalPlan) -> Option<BTreeSet<String>> {
     with_active_annotations(|a| a.and_then(|a| a.project_live_slots(plan).cloned()))
+}
+
+pub(crate) fn active_project_skip_slot_values(plan: &PhysicalPlan) -> Option<BTreeSet<String>> {
+    with_active_annotations(|a| a.and_then(|a| a.project_skip_slot_values(plan).cloned()))
 }
 
 pub(crate) fn active_project_early_items(plan: &PhysicalPlan) -> Option<Vec<Projection>> {
@@ -1947,6 +1963,58 @@ fn clear_drop_import_under_distinct(
                 clear_drop_import_under_distinct(right, under_opaque_values, annotations);
             }
         },
+    }
+}
+
+/// Marks `ProjectExec` nodes directly feeding a `GraphMatchExec` in
+/// `graph_match_drop_import_columns` so same-name pass-through
+/// `Variable { variable }` items skip materializing `node_value` into
+/// `Binding.values` when `Binding.nodes` already carries the node slot and no
+/// value column shadows it (#2341/#1615).
+fn mark_skip_dropped_import_node_values(
+    plan: &PhysicalPlan,
+    annotations: &mut PlanMemoryAnnotations,
+) {
+    if let PhysicalPlan::GraphMatchExec {
+        program,
+        input: Some(input),
+    } = plan
+        && annotations.graph_match_drop_import_column(plan)
+        && let [import] = program.imports.as_slice()
+        && import.kind == GraphEntityKind::Node
+        && import.variable == import.column
+        && let PhysicalPlan::ProjectExec { items, .. } = input.as_ref()
+    {
+        let unique_names = !items.iter().enumerate().any(|(index, item)| {
+            items[..index]
+                .iter()
+                .any(|previous| previous.name == item.name)
+        });
+        let passes_import = items.iter().any(|item| {
+            item.name == import.column
+                && matches!(
+                    &item.expression,
+                    ProjectionExpression::Variable { variable } if variable == &import.column
+                )
+        });
+        let retains_slot = annotations
+            .project_live_slots(input)
+            .is_none_or(|live| live.contains(&import.column));
+        if unique_names && passes_import && retains_slot {
+            annotations
+                .project_skip_slot_values
+                .entry(plan_ptr(input))
+                .or_default()
+                .insert(import.column.clone());
+        }
+    }
+    match plan.children() {
+        PlanChildren::None => {}
+        PlanChildren::Unary(input) => mark_skip_dropped_import_node_values(input, annotations),
+        PlanChildren::Binary(left, right) => {
+            mark_skip_dropped_import_node_values(left, annotations);
+            mark_skip_dropped_import_node_values(right, annotations);
+        }
     }
 }
 
