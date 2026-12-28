@@ -19,20 +19,21 @@ use crate::{
 };
 use hawdb_core::{HawDBError, Result, Value};
 use hawdb_sql::{
-    AlterTableAddColumnStatement, CreateIndexStatement, CreateTableStatement, Expr, ExprKind,
-    PreparedPostgresStatement, SqlArithmeticOperand, SqlAssignmentValue, SqlCommonTableExpression,
-    SqlCommonTableExpressionBody, SqlComparisonOp, SqlConflictAction, SqlPredicate,
-    SqlQueryStatement, SqlReferentialAction, SqlStatement, SqlTableConstraint, SqlTableStorage,
-    SqlValue,
+    AlterTableAddColumnStatement, CreateIndexStatement, CreateTableStatement, DropIndexStatement,
+    DropTableStatement, Expr, ExprKind, PreparedPostgresStatement, SqlArithmeticOperand,
+    SqlAssignmentValue, SqlCommonTableExpression, SqlCommonTableExpressionBody, SqlComparisonOp,
+    SqlConflictAction, SqlPredicate, SqlQueryStatement, SqlReferentialAction, SqlStatement,
+    SqlTableConstraint, SqlTableStorage, SqlValue,
 };
 use hawdb_storage::relational::{
-    RelationalBigIntArithmeticOperator, RelationalBigIntOperand, RelationalColumnDefault,
-    RelationalColumnSchema, RelationalComparisonOp, RelationalConflictAction,
-    RelationalForeignKeySchema, RelationalIndexSchema, RelationalInsertMode,
-    RelationalMutationOutcome, RelationalPredicate, RelationalReferentialAction, RelationalRow,
-    RelationalScalarType, RelationalState, RelationalTableSchema, RelationalTransaction,
-    RelationalUpdateAssignment, RelationalUpdateValue, RelationalUpsertAssignment,
-    RelationalUpsertValue, RelationalValue, RelationalWrite,
+    is_reserved_relational_index_name, RelationalBigIntArithmeticOperator, RelationalBigIntOperand,
+    RelationalColumnDefault, RelationalColumnSchema, RelationalComparisonOp,
+    RelationalConflictAction, RelationalForeignKeySchema, RelationalIndexSchema,
+    RelationalInsertMode, RelationalMutationOutcome, RelationalPredicate,
+    RelationalReferentialAction, RelationalRow, RelationalScalarType, RelationalState,
+    RelationalTableSchema, RelationalTransaction, RelationalUpdateAssignment,
+    RelationalUpdateValue, RelationalUpsertAssignment, RelationalUpsertValue, RelationalValue,
+    RelationalWrite,
 };
 use std::collections::BTreeSet;
 
@@ -346,7 +347,9 @@ pub fn compile_prepared_relational_statement_with_result(
             returning: None,
         }),
         statement @ (SqlStatement::CreateTable(_)
+        | SqlStatement::DropTable(_)
         | SqlStatement::CreateIndex(_)
+        | SqlStatement::DropIndex(_)
         | SqlStatement::AlterTableAddColumn(_)) => Ok(CompiledRelationalStatement {
             transaction: RelationalTransaction {
                 writes: compile_schema_statement(statement, state)?,
@@ -645,7 +648,9 @@ fn compile_relational_mutation(
         | SqlStatement::DropSearchIndex(_)
         | SqlStatement::Explain(_)
         | SqlStatement::CreateTable(_)
+        | SqlStatement::DropTable(_)
         | SqlStatement::CreateIndex(_)
+        | SqlStatement::DropIndex(_)
         | SqlStatement::AlterTableAddColumn(_)
         | SqlStatement::Branch(_) => {
             return Err(HawDBError::Semantic(
@@ -917,7 +922,9 @@ fn compile_schema_statement(
             bind_foreign_keys(&mut schema, &fk_names, state)?;
             Ok(vec![RelationalWrite::CreateTable(schema)])
         }
+        SqlStatement::DropTable(drop) => compile_drop_table(drop, state),
         SqlStatement::CreateIndex(create) => Ok(vec![compile_create_index(create, state)?]),
+        SqlStatement::DropIndex(drop) => compile_drop_index(drop, state),
         SqlStatement::AlterTableAddColumn(alter) => compile_add_column(alter),
         _ => Err(HawDBError::Semantic(
             "content-store schema corpus contains a non-schema statement".to_string(),
@@ -1274,6 +1281,100 @@ fn validate_compiled_index_predicate(
             Ok(())
         }
         RelationalPredicate::IsNull { .. } => Ok(()),
+    }
+}
+
+fn compile_drop_table(
+    drop: &DropTableStatement,
+    state: &RelationalState,
+) -> Result<Vec<RelationalWrite>> {
+    reject_non_public_schema(drop.name.schema.as_deref())?;
+    match state.table_schema(&drop.name.name) {
+        None if drop.if_exists => Ok(Vec::new()),
+        None => Err(HawDBError::Semantic(format!(
+            "unknown relational table {}",
+            drop.name.name
+        ))),
+        Some(schema) if schema.search_index().is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a search index; use DROP SEARCH INDEX",
+            drop.name.name
+        ))),
+        Some(schema) if schema.materialized_view.is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a materialized view; use DROP MATERIALIZED VIEW",
+            drop.name.name
+        ))),
+        Some(_) => Ok(vec![RelationalWrite::DropTable {
+            table: drop.name.name.clone(),
+        }]),
+    }
+}
+
+fn compile_drop_index(
+    drop: &DropIndexStatement,
+    state: &RelationalState,
+) -> Result<Vec<RelationalWrite>> {
+    reject_non_public_schema(drop.name.schema.as_deref())?;
+    if drop.name.name.is_empty() || is_reserved_relational_index_name(&drop.name.name) {
+        return Err(HawDBError::Semantic(format!(
+            "cannot drop reserved or invalid index {}",
+            drop.name.name
+        )));
+    }
+    let matches = state
+        .table_schemas()
+        .filter(|schema| schema.search_index().is_none())
+        .filter(|schema| {
+            schema
+                .indexes
+                .iter()
+                .any(|index| index.name == drop.name.name)
+        })
+        .map(|schema| schema.name.as_str())
+        .collect::<Vec<_>>();
+    if matches.contains(&crate::system_schema::ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE) {
+        return Err(HawDBError::Semantic(format!(
+            "cannot drop index {} on internal system schema registry table",
+            drop.name.name
+        )));
+    }
+    match matches.as_slice() {
+        [table] => Ok(vec![RelationalWrite::DropIndex {
+            table: (*table).to_owned(),
+            index: drop.name.name.clone(),
+        }]),
+        [] => {
+            if let Some(schema) = state.table_schema(&drop.name.name) {
+                if schema.search_index().is_some() {
+                    return Err(HawDBError::Semantic(format!(
+                        "{} is a search index; use DROP SEARCH INDEX",
+                        drop.name.name
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(HawDBError::Semantic(format!(
+                        "{} is a materialized view; use DROP MATERIALIZED VIEW",
+                        drop.name.name
+                    )));
+                }
+                return Err(HawDBError::Semantic(format!(
+                    "{} is a table; use DROP TABLE",
+                    drop.name.name
+                )));
+            }
+            if drop.if_exists {
+                Ok(Vec::new())
+            } else {
+                Err(HawDBError::Semantic(format!(
+                    "unknown relational index {}",
+                    drop.name.name
+                )))
+            }
+        }
+        tables => Err(HawDBError::Semantic(format!(
+            "index {} is ambiguous across multiple tables ({})",
+            drop.name.name,
+            tables.join(", ")
+        ))),
     }
 }
 

@@ -78,6 +78,7 @@ mod default_pipeline;
 mod delete_mutations;
 mod descriptor_capacity;
 mod disjunctive_seed_union;
+mod drop_ddl;
 #[cfg(feature = "test-support")]
 mod early_match_predicates;
 #[cfg(feature = "test-support")]

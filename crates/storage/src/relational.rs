@@ -4817,6 +4817,8 @@ impl RelationalState {
                 | RelationalWrite::DeleteWhere { table, .. }
                 | RelationalWrite::UpdateWhere { table, .. }
                 | RelationalWrite::AddColumn { table, .. }
+                | RelationalWrite::DropTable { table }
+                | RelationalWrite::DropIndex { table, .. }
                 | RelationalWrite::DropMaterializedView { table }
                 | RelationalWrite::BackfillSearchIndexChunk { table, .. }
                 | RelationalWrite::CreateIndex { table, .. } => (table.as_str(), false),
@@ -4939,6 +4941,8 @@ impl RelationalState {
                 RelationalWrite::CreateTable(_)
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
+                | RelationalWrite::DropTable { .. }
+                | RelationalWrite::DropIndex { .. }
                 | RelationalWrite::DropMaterializedView { .. }
                 | RelationalWrite::AddColumn { .. }
                 | RelationalWrite::CreateIndex { .. } => {
@@ -7030,6 +7034,13 @@ pub enum RelationalWrite {
     DropMaterializedView {
         table: String,
     },
+    DropTable {
+        table: String,
+    },
+    DropIndex {
+        table: String,
+        index: String,
+    },
     AddColumn {
         table: String,
         column: RelationalColumnSchema,
@@ -7091,6 +7102,8 @@ impl RelationalTransaction {
                     | RelationalWrite::CreateSearchIndexDeferred(_)
                     | RelationalWrite::BackfillSearchIndexChunk { .. }
                     | RelationalWrite::DropMaterializedView { .. }
+                    | RelationalWrite::DropTable { .. }
+                    | RelationalWrite::DropIndex { .. }
                     | RelationalWrite::AddColumn { .. }
                     | RelationalWrite::CreateIndex { .. }
             )
@@ -7115,6 +7128,8 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
+                | RelationalWrite::DropTable { .. }
+                | RelationalWrite::DropIndex { .. }
                 | RelationalWrite::UpdateWhere { .. } => 0,
             })
             .sum()
@@ -7144,6 +7159,8 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
+                | RelationalWrite::DropTable { .. }
+                | RelationalWrite::DropIndex { .. }
                 | RelationalWrite::UpdateWhere { .. } => 0,
             })
             .sum()
@@ -8456,6 +8473,8 @@ fn apply_transaction_inner_source(
                 }
                 next.schemas.remove(&table);
                 next.segments.remove(table.as_str());
+                changed_keys.remove(table.as_str());
+                touched.remove(table.as_str());
                 next.bump_schema_epoch();
                 insert_table_name_with_allocations(
                     &mut full_index_rebuild,
@@ -8464,6 +8483,144 @@ fn apply_transaction_inner_source(
                 )?;
                 insert_table_name_with_allocations(
                     &mut projection_rebuild_tables,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::DropTable { table } => {
+                let Some(schema) = next.table_schema(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                if schema.search_index().is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a search index; use DROP SEARCH INDEX"
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a materialized view; use DROP MATERIALIZED VIEW"
+                    )));
+                }
+                for (other_name, other_schema) in next.schemas.iter() {
+                    if other_name == &table {
+                        continue;
+                    }
+                    if let Some(view) = &other_schema.materialized_view
+                        && view.source == table
+                    {
+                        let kind = if view.search.is_some() {
+                            "search index"
+                        } else {
+                            "materialized view"
+                        };
+                        return Err(RelationalError::Schema(format!(
+                            "cannot drop table {table} because {kind} {other_name} depends on it"
+                        )));
+                    }
+                    if other_schema
+                        .foreign_keys
+                        .iter()
+                        .any(|fk| fk.referenced_table == table)
+                    {
+                        return Err(RelationalError::Constraint(format!(
+                            "cannot drop table {table} because foreign key on table {other_name} references it"
+                        )));
+                    }
+                }
+                next.schemas.remove(&table);
+                next.segments.remove(table.as_str());
+                changed_keys.remove(table.as_str());
+                touched.remove(table.as_str());
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut projection_rebuild_tables,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::DropIndex { table, index } => {
+                if index.is_empty() || is_reserved_relational_index_name(&index) {
+                    return Err(RelationalError::Schema(format!(
+                        "cannot drop reserved or invalid index {index}"
+                    )));
+                }
+                let index_position = {
+                    let schema = next
+                        .schemas
+                        .get(&table)
+                        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                    if schema.search_index().is_some() {
+                        return Err(RelationalError::Schema(format!(
+                            "{table} is a search index; use DROP SEARCH INDEX"
+                        )));
+                    }
+                    let index_position = schema
+                        .indexes
+                        .iter()
+                        .position(|item| item.name == index)
+                        .ok_or_else(|| {
+                            RelationalError::Schema(format!(
+                                "unknown index {index} on table {table}"
+                            ))
+                        })?;
+                    let dropped = &schema.indexes[index_position];
+                    if dropped.unique && dropped.predicate.is_none() {
+                        let has_replacement = |columns: &[String]| {
+                            (!columns.is_empty() && columns == schema.primary_key)
+                                || schema
+                                    .unique_constraints
+                                    .iter()
+                                    .any(|candidate| candidate.as_slice() == columns)
+                                || schema.indexes.iter().enumerate().any(|(pos, candidate)| {
+                                    pos != index_position
+                                        && candidate.unique
+                                        && candidate.predicate.is_none()
+                                        && candidate.columns == columns
+                                })
+                        };
+                        for (dependent_table, dependent_schema) in next.schemas.iter() {
+                            if dependent_schema.foreign_keys.iter().any(|fk| {
+                                fk.referenced_table == table
+                                    && fk.referenced_columns == dropped.columns
+                                    && !has_replacement(&fk.referenced_columns)
+                            }) {
+                                return Err(RelationalError::Constraint(format!(
+                                    "cannot drop index {index} on table {table} because a foreign key on table {dependent_table} depends on it"
+                                )));
+                            }
+                        }
+                    }
+                    index_position
+                };
+                let schema = next
+                    .schemas
+                    .get_mut(&table)
+                    .expect("validated table schema");
+                match checkpoint_allocations {
+                    Some(context) => {
+                        *schema =
+                            schema.checkpoint_edit(&context.work, |schema, _allocations| {
+                                schema.indexes.remove(index_position);
+                                Ok(())
+                            })?;
+                    }
+                    None => {
+                        Arc::make_mut(schema).indexes.remove(index_position);
+                    }
+                }
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
                     &table,
                     checkpoint_allocations,
                 )?;
@@ -10084,6 +10241,28 @@ impl ChangedKeysMap {
         }
     }
 
+    fn remove(&mut self, table: &str) {
+        match self {
+            Self::Empty => {}
+            Self::One(name, _) => {
+                if name == table {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(entries) => {
+                if let Ok(pos) = entries.binary_search_by(|(name, _)| name.as_str().cmp(table)) {
+                    entries.remove(pos);
+                }
+                if entries.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Map(map) => {
+                map.remove(table);
+            }
+        }
+    }
+
     fn promote_to_map(&mut self) -> &mut BTreeMap<String, BTreeSet<RelationalKey>> {
         if !matches!(self, Self::Map(_)) {
             let mut map = BTreeMap::new();
@@ -10156,6 +10335,28 @@ impl TouchedTables {
             Self::One(name) => TouchedTablesIter::Single(Some(name.as_str()).into_iter()),
             Self::Small(entries) => TouchedTablesIter::Slice(entries.iter()),
             Self::Set(set) => TouchedTablesIter::Set(set.iter()),
+        }
+    }
+
+    fn remove(&mut self, table: &str) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if existing == table {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(entries) => {
+                if let Ok(pos) = entries.binary_search_by(|name| name.as_str().cmp(table)) {
+                    entries.remove(pos);
+                }
+                if entries.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Set(set) => {
+                set.remove(table);
+            }
         }
     }
 
@@ -11157,7 +11358,7 @@ fn validate_included_column_list(
     Ok(())
 }
 
-fn is_reserved_relational_index_name(name: &str) -> bool {
+pub fn is_reserved_relational_index_name(name: &str) -> bool {
     name == RELATIONAL_PRIMARY_INDEX_NAME
         || name.starts_with(RELATIONAL_UNIQUE_INDEX_PREFIX)
         || name.starts_with(RELATIONAL_FOREIGN_KEY_INDEX_PREFIX)

@@ -956,3 +956,22 @@ fn search_index_pending_backfill_checkpoint_uses_pending_layout_until_completion
     assert!(!reopened_filtered.backfill_pending);
     assert_eq!(reopened_filtered.filter_columns, vec!["stream"]);
 }
+
+#[test]
+fn drop_table_and_drop_index_wal_tags_roundtrip_without_format_bump() {
+    let transaction = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::DropIndex {
+                table: "documents".into(),
+                index: "idx_documents_owner".into(),
+            },
+            RelationalWrite::DropTable {
+                table: "documents".into(),
+            },
+        ],
+    };
+    let encoded = encode_relational_wal_batch(7, &transaction).unwrap();
+    let decoded = decode_relational_wal_batch(&encoded, RelationalDecodeLimits::wal()).unwrap();
+    assert_eq!(decoded.epoch, 7);
+    assert_eq!(decoded.transaction, transaction);
+}

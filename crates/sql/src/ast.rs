@@ -30,7 +30,9 @@ pub enum SqlStatement {
     Update(UpdateStatement),
     Delete(DeleteStatement),
     CreateTable(CreateTableStatement),
+    DropTable(DropTableStatement),
     CreateIndex(CreateIndexStatement),
+    DropIndex(DropIndexStatement),
     CreateMaterializedView(CreateMaterializedViewStatement),
     DropMaterializedView(DropMaterializedViewStatement),
     CreateSearchIndex(CreateSearchIndexStatement),
@@ -238,6 +240,18 @@ pub struct CreateMaterializedViewStatement {
     pub name: SqlTableName,
     pub if_not_exists: bool,
     pub query: Box<SelectStatement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropTableStatement {
+    pub name: SqlTableName,
+    pub if_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropIndexStatement {
+    pub name: SqlTableName,
+    pub if_exists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

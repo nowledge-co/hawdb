@@ -112,8 +112,15 @@ fn controlled_materialized_view_recovery_matches_wal_and_releases_admission() {
             table: "documents".into(),
             keys: vec![RelationalKey(vec![RelationalValue::Text("id-2".into())])],
         },
+        RelationalWrite::DropIndex {
+            table: "stats".into(),
+            index: "stats_payload".into(),
+        },
         RelationalWrite::DropMaterializedView {
             table: "stats".into(),
+        },
+        RelationalWrite::DropTable {
+            table: "documents".into(),
         },
     ] {
         let transaction = RelationalTransaction {
@@ -349,6 +356,13 @@ fn owned_relational_wal_decode_preserves_all_write_variants_and_access_captures(
                 nullable: true,
                 default: None,
             },
+        },
+        RelationalWrite::DropIndex {
+            table: "messages".into(),
+            index: "by_id".into(),
+        },
+        RelationalWrite::DropTable {
+            table: "messages".into(),
         },
     ]);
     let access = RelationalReplayAccessSet::from_decoded_entries(vec![RelationalReplayAccess {

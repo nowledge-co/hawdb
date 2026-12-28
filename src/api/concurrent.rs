@@ -1767,7 +1767,9 @@ pub(crate) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
         | SqlStatement::Update(_)
         | SqlStatement::Delete(_)
         | SqlStatement::CreateTable(_)
+        | SqlStatement::DropTable(_)
         | SqlStatement::CreateIndex(_)
+        | SqlStatement::DropIndex(_)
         | SqlStatement::AlterTableAddColumn(_) => false,
         // Branch catalog inspection uses the immutable read view. Lifecycle
         // mutations use the exclusive sequencer; USE BRANCH is rejected before
@@ -1971,6 +1973,12 @@ fn sql_lock_requests(
         SqlStatement::CreateIndex(create) if append_state.schema(&create.table.name).is_some() => {
             Some(LockMode::Exclusive)
         }
+        SqlStatement::DropTable(drop) if append_state.schema(&drop.name.name).is_some() => {
+            Some(LockMode::Exclusive)
+        }
+        SqlStatement::DropIndex(drop) if append_state.schema(&drop.name.name).is_some() => {
+            Some(LockMode::Exclusive)
+        }
         SqlStatement::AlterTableAddColumn(alter)
             if append_state.schema(&alter.table.name).is_some() =>
         {
@@ -2048,11 +2056,13 @@ fn sql_lock_requests(
             Ok(delete_lock_requests(delete, parameters, state))
         }
         SqlStatement::CreateTable(_)
+        | SqlStatement::DropTable(_)
         | SqlStatement::CreateMaterializedView(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
         | SqlStatement::DropSearchIndex(_)
         | SqlStatement::CreateIndex(_)
+        | SqlStatement::DropIndex(_)
         | SqlStatement::AlterTableAddColumn(_) => {
             Ok(vec![LockRequest::database(LockMode::Exclusive)])
         }

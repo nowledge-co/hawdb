@@ -1533,6 +1533,15 @@ impl Encoder {
                 self.u8(9);
                 self.string(table)?;
             }
+            RelationalWrite::DropTable { table } => {
+                self.u8(12);
+                self.string(table)?;
+            }
+            RelationalWrite::DropIndex { table, index } => {
+                self.u8(13);
+                self.string(table)?;
+                self.string(index)?;
+            }
             RelationalWrite::CreateTable(schema) => {
                 self.u8(1);
                 self.table_schema(schema)?;
@@ -2644,6 +2653,13 @@ impl<I: DecodeInput> Decoder<I> {
         match self.u8()? {
             9 => Ok(RelationalWrite::DropMaterializedView {
                 table: self.string()?,
+            }),
+            12 => Ok(RelationalWrite::DropTable {
+                table: self.string()?,
+            }),
+            13 => Ok(RelationalWrite::DropIndex {
+                table: self.string()?,
+                index: self.string()?,
             }),
             10 => Ok(RelationalWrite::CreateSearchIndexDeferred(
                 self.table_schema()?,

@@ -4502,6 +4502,8 @@ fn collect_relational_version_writes(
             | RelationalWrite::CreateSearchIndexDeferred(_)
             | RelationalWrite::BackfillSearchIndexChunk { .. }
             | RelationalWrite::DropMaterializedView { .. }
+            | RelationalWrite::DropTable { .. }
+            | RelationalWrite::DropIndex { .. }
             | RelationalWrite::AddColumn { .. }
             | RelationalWrite::CreateIndex { .. }
             | RelationalWrite::Upsert { .. } => {
