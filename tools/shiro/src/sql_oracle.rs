@@ -26,7 +26,6 @@ use std::collections::BTreeMap;
 
 #[cfg(test)]
 pub(crate) mod compound_fuzz;
-#[cfg(test)]
 pub(crate) mod dml_and_index_fuzz;
 mod extended;
 mod generator;
