@@ -535,7 +535,7 @@ impl IndexRows<'_, '_> {
             let rows = &self
                 .next
                 .segments
-                .get(&self.schema.name)
+                .get(self.schema.name.as_str())
                 .ok_or_else(|| corruption("relation is absent"))?
                 .rows;
             let mut keys = rows.range(Some(range)).map(|(key, _)| key);
@@ -932,7 +932,7 @@ pub(super) fn backfill_chunk(
         let rows = &maintenance
             .next
             .segments
-            .get(&source_name)
+            .get(source_name.as_str())
             .ok_or_else(|| corruption("source table is absent"))?
             .rows;
         let range = match &cursor.last_key {

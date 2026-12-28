@@ -321,7 +321,7 @@ fn validate_authoritative_foreign_keys(
     constraint_index: &dyn RelationalConstraintIndex,
 ) -> Result<(), RelationalError> {
     for schema in next.table_schemas() {
-        let Some(segment) = next.segments.get(&schema.name) else {
+        let Some(segment) = next.segments.get(schema.name.as_str()) else {
             continue;
         };
         for (ordinal, foreign_key) in schema.foreign_keys.iter().enumerate() {

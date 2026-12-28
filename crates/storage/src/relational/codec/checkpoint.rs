@@ -490,7 +490,7 @@ pub(crate) fn encode_relational_checkpoint_with_work_context<W: Write + Seek>(
     unit.finish();
     payload.write_all(&tables.finish())?;
     for (name, schema) in state.schemas.iter() {
-        let segment = state.segments.get(name).ok_or_else(|| {
+        let segment = state.segments.get(name.as_str()).ok_or_else(|| {
             RelationalError::Corruption(format!("table {name} is missing its row segment"))
         })?;
         let mut table = Encoder::default();

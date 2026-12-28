@@ -2971,7 +2971,7 @@ fn next_relational_schema_epoch() -> u64 {
 pub struct RelationalState {
     schemas: crate::cow::CowSegment<BTreeMap<String, Arc<RelationalSchemaData>>>,
     schema_epoch: u64,
-    segments: crate::cow::CowSegment<BTreeMap<String, Arc<RelationalTableSegment>>>,
+    segments: crate::cow::CowSegment<BTreeMap<Arc<str>, Arc<RelationalTableSegment>>>,
     overflow_segments: BTreeMap<Sha256Digest, RelationalOverflowSegment>,
     materialized_index_postings_resident: bool,
     materialized_rows_resident: bool,
@@ -3143,7 +3143,7 @@ impl RelationalState {
         self.schemas.insert(name.clone(), Arc::new(schema.into()));
         self.bump_schema_epoch();
         self.segments.insert(
-            name.clone(),
+            Arc::from(name.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id,
                 rows: RelationalRowPages::from_map(keyed),
@@ -3208,13 +3208,13 @@ impl RelationalState {
             work: work.clone(),
             memory: Default::default(),
         };
-        reserve_tree::<String, Arc<RelationalTableSegment>>(
+        reserve_tree::<Arc<str>, Arc<RelationalTableSegment>>(
             self.segments.len(),
             &segment_allocations,
         )?;
         segment_allocations
             .reserve(crate::cow::CowSegment::<
-                BTreeMap<String, Arc<RelationalTableSegment>>,
+                BTreeMap<Arc<str>, Arc<RelationalTableSegment>>,
             >::checkpoint_ownership_bytes())
             .map_err(admission)?;
         reserve_tree::<Sha256Digest, RelationalOverflowSegment>(
@@ -3256,9 +3256,8 @@ impl RelationalState {
             schema_allocations.memory.into_inner(),
         );
         for (name, segment) in self.segments.iter() {
-            let name = segment_allocations.string(name).map_err(admission)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
-            segments.insert(name, segment.clone());
+            segments.insert(Arc::clone(name), segment.clone());
             unit.finish();
         }
         let segments = crate::cow::CowSegment::from_checkpoint_value(
@@ -3361,7 +3360,7 @@ impl RelationalState {
         let counts = self
             .segments
             .iter()
-            .map(|(table, segment)| (table.clone(), segment.rows.len()))
+            .map(|(table, segment)| (table.as_ref().to_owned(), segment.rows.len()))
             .collect::<BTreeMap<_, _>>();
         self.detached_total_row_count = counts.values().copied().sum();
         self.detached_row_bytes = self.estimated_materialized_row_bytes();
@@ -3452,7 +3451,7 @@ impl RelationalState {
                 )));
             }
             segments.insert(
-                table.table.clone(),
+                Arc::from(table.table.as_str()),
                 Arc::new(RelationalTableSegment {
                     last_row_id: table.last_row_id,
                     ..Default::default()
@@ -3529,8 +3528,12 @@ impl RelationalState {
             ));
         }
         for (table, last_row_id) in allocators {
-            Arc::make_mut(self.segments.get_mut(&table).expect("validated table")).last_row_id =
-                last_row_id;
+            Arc::make_mut(
+                self.segments
+                    .get_mut(table.as_str())
+                    .expect("validated table"),
+            )
+            .last_row_id = last_row_id;
         }
         self.detached_total_row_count = total;
         self.detached_row_counts = counts.into();
@@ -5475,7 +5478,7 @@ impl RelationalState {
             let node_bytes =
                 crate::cow::checkpoint_tree_node_bytes::<String, Arc<RelationalSchemaData>>()
                     .checked_add(crate::cow::checkpoint_tree_node_bytes::<
-                        String,
+                        Arc<str>,
                         Arc<RelationalTableSegment>,
                     >())
                     .and_then(|bytes| bytes.checked_mul(nodes))
@@ -5490,7 +5493,7 @@ impl RelationalState {
                 .map_err(admission)?;
             context
                 .reserve(crate::cow::CowSegment::<
-                    BTreeMap<String, Arc<RelationalTableSegment>>,
+                    BTreeMap<Arc<str>, Arc<RelationalTableSegment>>,
                 >::checkpoint_ownership_bytes())
                 .map_err(admission)?;
             context
@@ -5511,16 +5514,16 @@ impl RelationalState {
                         .map_err(admission)?;
                     (
                         context.string(table).map_err(admission)?,
-                        context.string(table).map_err(admission)?,
+                        clone_arc_str_with_allocations(table, Some(context))?,
                     )
                 }
-                None => (table.clone(), table.clone()),
+                None => (table.clone(), Arc::from(table.as_str())),
             };
             schemas.insert(schema_name, schema.clone());
             segments.insert(
                 segment_name,
                 Arc::new(RelationalTableSegment {
-                    last_row_id: self.segments[table].last_row_id,
+                    last_row_id: self.segments[table.as_str()].last_row_id,
                     ..Default::default()
                 }),
             );
@@ -5604,7 +5607,7 @@ impl RelationalState {
             if schema.primary_key.is_empty() {
                 validate_hidden_row_handle(
                     &hydrated.primary_key,
-                    self.segments[&hydrated.table].last_row_id,
+                    self.segments[hydrated.table.as_str()].last_row_id,
                 )?;
             }
             if !schema.primary_key.is_empty()
@@ -5620,7 +5623,7 @@ impl RelationalState {
             }
             let segment = Arc::make_mut(
                 segments
-                    .get_mut(&hydrated.table)
+                    .get_mut(hydrated.table.as_str())
                     .expect("known sparse recovery table has a workspace segment"),
             );
             let replaced = if let Some(context) = &workspace_allocations {
@@ -5936,8 +5939,11 @@ impl RelationalState {
         };
         let counts = &mut *metadata.detached_row_counts;
         for table in self.schemas.keys() {
-            let segment = metadata.segments.get_mut(table).expect("known table");
-            let last_row_id = after.segments[table].last_row_id;
+            let segment = metadata
+                .segments
+                .get_mut(table.as_str())
+                .expect("known table");
+            let last_row_id = after.segments[table.as_str()].last_row_id;
             if segment.last_row_id != last_row_id {
                 if let Some(work) = work {
                     *segment = segment.checkpoint_clone(work)?;
@@ -5946,13 +5952,13 @@ impl RelationalState {
             }
             let before_count = before
                 .segments
-                .get(table)
+                .get(table.as_str())
                 .expect("sparse recovery workspace covers every table")
                 .rows
                 .len();
             let after_count = after
                 .segments
-                .get(table)
+                .get(table.as_str())
                 .expect("staged sparse recovery workspace covers every table")
                 .rows
                 .len();
@@ -6942,7 +6948,9 @@ fn transaction_uses_primary_key_predicate_lookup(
             state.segments.iter().any(|(table, segment)| {
                 transaction.writes.iter().any(|write| match write {
                     RelationalWrite::UpdateWhere { table: target, .. }
-                    | RelationalWrite::DeleteWhere { table: target, .. } => target == table,
+                    | RelationalWrite::DeleteWhere { table: target, .. } => {
+                        target.as_str() == table.as_ref()
+                    }
                     _ => false,
                 }) && segment.rows.iter().any(|(key, _)| {
                     access
@@ -6950,7 +6958,8 @@ fn transaction_uses_primary_key_predicate_lookup(
                         .binary_search_by(|entry| {
                             entry
                                 .table
-                                .cmp(table)
+                                .as_str()
+                                .cmp(table.as_ref())
                                 .then_with(|| entry.primary_key.cmp(key))
                         })
                         .is_err()
@@ -7644,7 +7653,7 @@ fn apply_delete_cascades(
                 &foreign_key.columns,
                 child_context.as_ref(),
             )?;
-            let child_segment = state.segments.get(&child_table).ok_or_else(|| {
+            let child_segment = state.segments.get(child_table.as_str()).ok_or_else(|| {
                 RelationalError::Schema(format!(
                     "missing row segment for child table {child_table} during delete cascade"
                 ))
@@ -7729,7 +7738,7 @@ fn apply_delete_cascades(
                     &child_table,
                     checkpoint_allocations,
                 )?;
-                let segment = mutable_segment_with_allocations(state.segments.get_mut(&child_table).ok_or_else(|| {
+                let segment = mutable_segment_with_allocations(state.segments.get_mut(child_table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for child table {child_table} during delete cascade"))
                 })?, checkpoint_allocations)?;
                 if let Some(context) = checkpoint_allocations {
@@ -7995,7 +8004,7 @@ fn apply_transaction_inner_source(
     }
     if let (Some(context), Some(access)) = (checkpoint_allocations, checkpoint_access) {
         for entry in access.entries() {
-            let Some(segment) = next.segments.get_mut(&entry.table) else {
+            let Some(segment) = next.segments.get_mut(entry.table.as_str()) else {
                 continue;
             };
             if Arc::strong_count(segment) > 1 {
@@ -8080,7 +8089,7 @@ fn apply_transaction_inner_source(
             RelationalWrite::DeleteByPrimaryKey { table, keys } => {
                 let segment = next
                     .segments
-                    .get_mut(table)
+                    .get_mut(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for key in keys {
@@ -8119,7 +8128,7 @@ fn apply_transaction_inner_source(
                 validate_predicate(schema, predicate)?;
                 let segment = next
                     .segments
-                    .get(table)
+                    .get(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let match_context = checkpoint_allocations.map(|context| {
                     crate::background::CheckpointDecodeContext {
@@ -8211,7 +8220,7 @@ fn apply_transaction_inner_source(
                 let affected_rows = keys.len();
                 let segment = next
                     .segments
-                    .get_mut(table)
+                    .get_mut(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for key in keys {
@@ -8305,14 +8314,14 @@ fn apply_transaction_inner_source(
                             .map_err(RelationalError::from_admission)?;
                         map_context
                             .reserve(crate::cow::checkpoint_tree_node_bytes::<
-                                String,
+                                Arc<str>,
                                 Arc<RelationalTableSegment>,
                             >())
                             .map_err(RelationalError::from_admission)?;
                         let schema_name =
                             clone_string_with_allocations(&schema.name, Some(&map_context))?;
                         let segment_name =
-                            clone_string_with_allocations(&schema.name, Some(&map_context))?;
+                            clone_arc_str_with_allocations(&schema.name, Some(&map_context))?;
                         let mut memory = map_context.memory.into_inner();
                         next._metadata_memory
                             .append_retained(&mut memory, &context.work)
@@ -8325,7 +8334,7 @@ fn apply_transaction_inner_source(
                     }
                     None => {
                         next.segments.insert(
-                            schema.name.clone(),
+                            Arc::from(schema.name.as_str()),
                             Arc::new(RelationalTableSegment::default()),
                         );
                         next.schemas
@@ -8386,14 +8395,14 @@ fn apply_transaction_inner_source(
                             .map_err(RelationalError::from_admission)?;
                         map_context
                             .reserve(crate::cow::checkpoint_tree_node_bytes::<
-                                String,
+                                Arc<str>,
                                 Arc<RelationalTableSegment>,
                             >())
                             .map_err(RelationalError::from_admission)?;
                         let schema_name =
                             clone_string_with_allocations(&schema.name, Some(&map_context))?;
                         let segment_name =
-                            clone_string_with_allocations(&schema.name, Some(&map_context))?;
+                            clone_arc_str_with_allocations(&schema.name, Some(&map_context))?;
                         let mut memory = map_context.memory.into_inner();
                         next._metadata_memory
                             .append_retained(&mut memory, &context.work)
@@ -8406,7 +8415,7 @@ fn apply_transaction_inner_source(
                     }
                     None => {
                         next.segments.insert(
-                            schema.name.clone(),
+                            Arc::from(schema.name.as_str()),
                             Arc::new(RelationalTableSegment::default()),
                         );
                         next.schemas
@@ -8445,7 +8454,7 @@ fn apply_transaction_inner_source(
                     )));
                 }
                 next.schemas.remove(&table);
-                next.segments.remove(&table);
+                next.segments.remove(table.as_str());
                 next.bump_schema_epoch();
                 insert_table_name_with_allocations(
                     &mut full_index_rebuild,
@@ -8500,7 +8509,7 @@ fn apply_transaction_inner_source(
                         column.name
                     )));
                 }
-                let segment = next.segments.get(&table).ok_or_else(|| {
+                let segment = next.segments.get(table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!(
                         "table {table} is missing its relational row segment"
                     ))
@@ -8565,7 +8574,7 @@ fn apply_transaction_inner_source(
                     .expect("validated relational schema contains the added column");
                 let segment = next
                     .segments
-                    .get_mut(&table)
+                    .get_mut(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 Arc::make_mut(segment).rows.append_value_to_all(&fill);
                 next.schemas.insert(table.clone(), Arc::new(schema.into()));
@@ -8675,7 +8684,7 @@ fn apply_transaction_inner_source(
                         unit.finish();
                     }
                 }
-                let segment = next.segments.get_mut(&table).ok_or_else(|| {
+                let segment = next.segments.get_mut(table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for table {table}"))
                 })?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
@@ -11335,6 +11344,25 @@ fn rebuild_indexes_with_allocations(
     Ok(())
 }
 
+fn clone_arc_str_with_allocations(
+    value: &str,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<Arc<str>, RelationalError> {
+    if let Some(context) = allocations {
+        // Reserve the Arc inner allocation (strong + weak counters + UTF-8 bytes).
+        let bytes = value
+            .len()
+            .checked_add(2 * std::mem::size_of::<usize>())
+            .ok_or_else(|| {
+                RelationalError::Admission("relational table name size overflow".into())
+            })?;
+        context
+            .reserve(bytes)
+            .map_err(RelationalError::from_admission)?;
+    }
+    Ok(Arc::from(value))
+}
+
 fn rebuild_indexes(state: &mut RelationalState, table: &str) -> Result<(), RelationalError> {
     let schema = state
         .schemas
@@ -12675,7 +12703,7 @@ fn estimated_relational_values_encoding_bytes<'a>(
 
 fn validate_foreign_keys(state: &RelationalState) -> Result<(), RelationalError> {
     for (table, schema) in state.schemas.iter() {
-        let Some(segment) = state.segments.get(table) else {
+        let Some(segment) = state.segments.get(table.as_str()) else {
             continue;
         };
         for foreign_key in &schema.foreign_keys {
@@ -12712,7 +12740,7 @@ fn validate_foreign_keys(state: &RelationalState) -> Result<(), RelationalError>
             }
             let referenced_rows = state
                 .segments
-                .get(&foreign_key.referenced_table)
+                .get(foreign_key.referenced_table.as_str())
                 .ok_or_else(|| {
                     RelationalError::Schema(format!(
                         "missing row segment for table {}",
@@ -12770,7 +12798,7 @@ fn validate_foreign_keys_incremental_small(
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<(), RelationalError> {
     for (table, schema) in next.schemas.iter() {
-        let Some(segment) = next.segments.get(table) else {
+        let Some(segment) = next.segments.get(table.as_str()) else {
             continue;
         };
         for foreign_key in &schema.foreign_keys {
@@ -12836,7 +12864,7 @@ fn validate_foreign_keys_incremental_small(
             let Some(referenced_changes) = changed_keys.get(&foreign_key.referenced_table) else {
                 continue;
             };
-            let previous_referenced = previous.segments.get(&foreign_key.referenced_table);
+            let previous_referenced = previous.segments.get(foreign_key.referenced_table.as_str());
             for changed_key in referenced_changes {
                 let Some(previous_row) =
                     previous_referenced.and_then(|segment| segment.rows.get(changed_key))
@@ -13244,6 +13272,73 @@ fn row_key(row: &RelationalRow, positions: &[usize]) -> RelationalKey {
             .map(|position| row.values[*position].clone())
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod segments_arc_key_tests {
+    use super::*;
+
+    #[test]
+    fn segments_cow_clone_and_metadata_clone_share_arc_str_keys() {
+        let mut state = RelationalState::default();
+        for name in ["orders", "stock"] {
+            let key: Arc<str> = Arc::from(name);
+            state.schemas.insert(
+                name.to_string(),
+                Arc::new(
+                    RelationalTableSchema {
+                        name: name.to_string(),
+                        columns: vec![],
+                        primary_key: vec![],
+                        unique_constraints: vec![],
+                        foreign_keys: vec![],
+                        indexes: vec![],
+                        materialized_view: None,
+                    }
+                    .into(),
+                ),
+            );
+            state
+                .segments
+                .insert(key, Arc::new(RelationalTableSegment::default()));
+        }
+        let orders_key = state.segments.get_key_value("orders").unwrap().0.clone();
+        let stock_key = state.segments.get_key_value("stock").unwrap().0.clone();
+
+        // CoW detach via get_mut clones the map node but reuses every Arc<str> key.
+        let mut detached = state.clone();
+        let _ = detached.segments.get_mut("orders").unwrap();
+        assert!(Arc::ptr_eq(
+            detached.segments.get_key_value("orders").unwrap().0,
+            &orders_key
+        ));
+        assert!(Arc::ptr_eq(
+            detached.segments.get_key_value("stock").unwrap().0,
+            &stock_key
+        ));
+
+        // Controlled metadata clone shares the immutable Arc<str> keys as well.
+        let work = crate::background::CheckpointWorkContext::new(
+            hawdb_core::RuntimeTaskContext::default(),
+        );
+        let cloned = state.clone_metadata_with_work_context(&work).unwrap();
+        assert!(Arc::ptr_eq(
+            cloned.segments.get_key_value("orders").unwrap().0,
+            &orders_key
+        ));
+        assert!(Arc::ptr_eq(
+            cloned.segments.get_key_value("stock").unwrap().0,
+            &stock_key
+        ));
+
+        // clone_arc_str_with_allocations reserves exact Arc<str> inner bytes.
+        let ctx = crate::background::CheckpointDecodeContext {
+            work,
+            memory: Default::default(),
+        };
+        let allocated = clone_arc_str_with_allocations("orders", Some(&ctx)).unwrap();
+        assert_eq!(allocated.as_ref(), "orders");
+    }
 }
 
 #[cfg(test)]
