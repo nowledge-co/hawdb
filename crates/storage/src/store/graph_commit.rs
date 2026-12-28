@@ -4259,28 +4259,77 @@ fn relational_predicate_references_column(
 // An equality under only AND ancestors is necessary for a row to match.
 // Never extract through OR/NOT: that would turn a possible key into a bound.
 // Use schema primary-key order and the stager's exact scalar types.
-fn relational_predicate_primary_key(
+fn collect_relational_predicate_primary_key_values<'a>(
     schema: &hawdb_storage::relational::RelationalTableSchema,
-    predicate: &hawdb_storage::relational::RelationalPredicate,
-) -> Option<RelationalKey> {
+    predicate: &'a hawdb_storage::relational::RelationalPredicate,
+    out: &mut [Option<&'a hawdb_storage::relational::RelationalValue>],
+) -> bool {
     use hawdb_storage::relational::{RelationalComparisonOp, RelationalPredicate};
 
     if schema.primary_key.is_empty() {
-        return None;
+        return false;
     }
-    let mut values = vec![None; schema.primary_key.len()];
-    let mut pending = vec![predicate];
-    while let Some(part) = pending.pop() {
+    const INLINE_PENDING: usize = 8;
+    let mut inline_pending = [predicate; INLINE_PENDING];
+    let mut inline_len = 1usize;
+    let mut spill_pending: Option<Vec<&RelationalPredicate>> = None;
+    let pop = |inline_pending: &[&'a RelationalPredicate; INLINE_PENDING],
+               inline_len: &mut usize,
+               spill_pending: &mut Option<Vec<&'a RelationalPredicate>>| {
+        if let Some(spill) = spill_pending.as_mut() {
+            spill.pop()
+        } else if *inline_len > 0 {
+            *inline_len -= 1;
+            Some(inline_pending[*inline_len])
+        } else {
+            None
+        }
+    };
+    let push = |inline_pending: &mut [&'a RelationalPredicate; INLINE_PENDING],
+                inline_len: &mut usize,
+                spill_pending: &mut Option<Vec<&'a RelationalPredicate>>,
+                node: &'a RelationalPredicate| {
+        if let Some(spill) = spill_pending.as_mut() {
+            spill.push(node);
+        } else if *inline_len < INLINE_PENDING {
+            inline_pending[*inline_len] = node;
+            *inline_len += 1;
+        } else {
+            let mut spill = Vec::with_capacity(INLINE_PENDING * 2);
+            spill.extend_from_slice(&inline_pending[..*inline_len]);
+            spill.push(node);
+            *inline_len = 0;
+            *spill_pending = Some(spill);
+        }
+    };
+    while let Some(part) = pop(&inline_pending, &mut inline_len, &mut spill_pending) {
         match part {
             RelationalPredicate::And(left, right) => {
-                pending.push(right);
-                pending.push(left);
+                push(
+                    &mut inline_pending,
+                    &mut inline_len,
+                    &mut spill_pending,
+                    right,
+                );
+                push(
+                    &mut inline_pending,
+                    &mut inline_len,
+                    &mut spill_pending,
+                    left,
+                );
             }
             RelationalPredicate::RowCompare {
                 fields,
                 op: RelationalComparisonOp::Eq,
             } => {
-                pending.extend(fields.iter().rev().map(|field| &field.equality));
+                for field in fields.iter().rev() {
+                    push(
+                        &mut inline_pending,
+                        &mut inline_len,
+                        &mut spill_pending,
+                        &field.equality,
+                    );
+                }
             }
             RelationalPredicate::Compare {
                 column,
@@ -4288,24 +4337,150 @@ fn relational_predicate_primary_key(
                 value,
             } => {
                 if let Some(position) = schema.primary_key.iter().position(|key| key == column) {
-                    let column = &schema.columns[schema.column_position(column)?];
+                    let Some(column_pos) = schema.column_position(column) else {
+                        return false;
+                    };
+                    let column = &schema.columns[column_pos];
                     if !column.scalar_type.value_type_matches(value.scalar_type()) {
-                        return None;
+                        return false;
                     }
-                    if values[position].is_some_and(|previous| previous != value) {
-                        return None;
+                    if out[position].is_some_and(|previous| previous != value) {
+                        return false;
                     }
-                    values[position] = Some(value);
+                    out[position] = Some(value);
                 }
             }
             _ => {}
         }
     }
-    values
-        .into_iter()
-        .map(|value| value.cloned())
-        .collect::<Option<Vec<_>>>()
-        .map(RelationalKey)
+    out.iter().all(Option::is_some)
+}
+
+fn relational_predicate_has_primary_key(
+    schema: &hawdb_storage::relational::RelationalTableSchema,
+    predicate: &hawdb_storage::relational::RelationalPredicate,
+) -> bool {
+    const INLINE_PK: usize = 4;
+    let len = schema.primary_key.len();
+    if len == 0 {
+        return false;
+    }
+    if len <= INLINE_PK {
+        let mut inline = [None; INLINE_PK];
+        collect_relational_predicate_primary_key_values(schema, predicate, &mut inline[..len])
+    } else {
+        let mut spill = vec![None; len];
+        collect_relational_predicate_primary_key_values(schema, predicate, &mut spill)
+    }
+}
+
+fn relational_predicate_primary_key(
+    schema: &hawdb_storage::relational::RelationalTableSchema,
+    predicate: &hawdb_storage::relational::RelationalPredicate,
+) -> Option<RelationalKey> {
+    const INLINE_PK: usize = 4;
+    let len = schema.primary_key.len();
+    if len == 0 {
+        return None;
+    }
+    if len <= INLINE_PK {
+        let mut inline = [None; INLINE_PK];
+        let slice = &mut inline[..len];
+        if !collect_relational_predicate_primary_key_values(schema, predicate, slice) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len);
+        for value in slice.iter() {
+            out.push((*value)?.clone());
+        }
+        Some(RelationalKey(out))
+    } else {
+        let mut spill = vec![None; len];
+        if !collect_relational_predicate_primary_key_values(schema, predicate, &mut spill) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len);
+        for value in spill {
+            out.push(value?.clone());
+        }
+        Some(RelationalKey(out))
+    }
+}
+
+// Intentional: keeping up to 6 table entries inline avoids heap allocation on OLTP commits.
+#[allow(clippy::large_enum_variant)]
+enum VersionTables<'a> {
+    Inline {
+        entries: [Option<(&'a str, RelationalVersionTable)>; 6],
+        len: usize,
+    },
+    Map(BTreeMap<&'a str, RelationalVersionTable>),
+}
+
+impl<'a> VersionTables<'a> {
+    fn new() -> Self {
+        Self::Inline {
+            entries: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    fn get(&self, table: &str) -> Option<&RelationalVersionTable> {
+        match self {
+            Self::Inline { entries, len } => entries[..*len]
+                .iter()
+                .filter_map(Option::as_ref)
+                .find(|(name, _)| *name == table)
+                .map(|(_, meta)| meta),
+            Self::Map(map) => map.get(table),
+        }
+    }
+
+    fn get_mut(&mut self, table: &str) -> Option<&mut RelationalVersionTable> {
+        match self {
+            Self::Inline { entries, len } => entries[..*len]
+                .iter_mut()
+                .filter_map(Option::as_mut)
+                .find(|(name, _)| *name == table)
+                .map(|(_, meta)| meta),
+            Self::Map(map) => map.get_mut(table),
+        }
+    }
+
+    fn contains_key(&self, table: &str) -> bool {
+        self.get(table).is_some()
+    }
+
+    fn insert(&mut self, table: &'a str, metadata: RelationalVersionTable) {
+        match self {
+            Self::Inline { entries, len } => {
+                if let Some((_, existing)) = entries[..*len]
+                    .iter_mut()
+                    .filter_map(Option::as_mut)
+                    .find(|(name, _)| *name == table)
+                {
+                    *existing = metadata;
+                    return;
+                }
+                if *len < entries.len() {
+                    entries[*len] = Some((table, metadata));
+                    *len += 1;
+                    return;
+                }
+                let mut map = BTreeMap::new();
+                for slot in &mut entries[..*len] {
+                    if let Some((k, v)) = slot.take() {
+                        map.insert(k, v);
+                    }
+                }
+                map.insert(table, metadata);
+                *self = Self::Map(map);
+            }
+            Self::Map(map) => {
+                map.insert(table, metadata);
+            }
+        }
+    }
 }
 
 fn collect_relational_version_writes(
@@ -4315,7 +4490,7 @@ fn collect_relational_version_writes(
 ) -> Result<()> {
     use hawdb_storage::relational::{relational_unique_index_name, RelationalInsertMode};
 
-    let mut tables = BTreeMap::new();
+    let mut tables = VersionTables::new();
     for write in &transaction.writes {
         let table = match write {
             RelationalWrite::Insert { table, .. }
@@ -4376,7 +4551,7 @@ fn collect_relational_version_writes(
             }
             _ => false,
         };
-        if let std::collections::btree_map::Entry::Vacant(entry) = tables.entry(table.as_str()) {
+        if !tables.contains_key(table.as_str()) {
             let cross_row_constraints = !schema.unique_constraints.is_empty()
                 || !schema.foreign_keys.is_empty()
                 || schema.indexes.iter().any(|index| index.unique);
@@ -4418,13 +4593,16 @@ fn collect_relational_version_writes(
                 };
                 unique_indexes.push((name, positions, predicate.cloned()));
             }
-            entry.insert(RelationalVersionTable {
-                columns: schema.columns.len(),
-                primary_positions: positions,
-                unique_indexes,
-                cross_row_constraints,
-                preserves_constraint_keys,
-            });
+            tables.insert(
+                table.as_str(),
+                RelationalVersionTable {
+                    columns: schema.columns.len(),
+                    primary_positions: positions,
+                    unique_indexes,
+                    cross_row_constraints,
+                    preserves_constraint_keys,
+                },
+            );
         }
         // Leave malformed row/key diagnostics with the existing stager. Do not
         // index unvalidated input, even for this private footprint calculation.
@@ -4449,7 +4627,7 @@ fn collect_relational_version_writes(
                         .all(|assignment| !schema.primary_key.contains(&assignment.column)),
                     _ => true,
                 };
-                preserves_primary && relational_predicate_primary_key(schema, predicate).is_some()
+                preserves_primary && relational_predicate_has_primary_key(schema, predicate)
             }
             _ => unreachable!("explicit operation was selected above"),
         };
@@ -4476,7 +4654,7 @@ fn collect_relational_version_writes(
     for write in &transaction.writes {
         match write {
             RelationalWrite::Insert { table, rows, .. } => {
-                let metadata = &tables[table.as_str()];
+                let metadata = tables.get(table.as_str()).expect("classified table");
                 for row in rows {
                     record_live_version(
                         writes,
@@ -5337,5 +5515,103 @@ mod tests {
                     && budget.resource == hawdb_core::ResourceBudgetKind::WorkUnits
                     && budget.message == "append admission failed: transaction contains 5 rows, exceeding max_rows 4"
         ));
+    }
+
+    #[test]
+    fn relational_predicate_pk_and_version_tables_handle_inline_and_spill() {
+        use hawdb_storage::relational::{
+            RelationalColumnSchema, RelationalComparisonOp, RelationalPredicate,
+            RelationalScalarType, RelationalTableSchema, RelationalValue,
+        };
+        let make_schema = |pk_count: usize| RelationalTableSchema {
+            name: "t".into(),
+            columns: (0..pk_count)
+                .map(|i| RelationalColumnSchema {
+                    name: format!("c{i}"),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                })
+                .collect(),
+            primary_key: (0..pk_count).map(|i| format!("c{i}")).collect(),
+            unique_constraints: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            materialized_view: None,
+        };
+        let eq_pred = |i: usize| RelationalPredicate::Compare {
+            column: format!("c{i}"),
+            op: RelationalComparisonOp::Eq,
+            value: RelationalValue::BigInt(i as i64),
+        };
+        let and_chain = |n: usize| {
+            let mut pred = eq_pred(0);
+            for i in 1..n {
+                pred = RelationalPredicate::And(Box::new(pred), Box::new(eq_pred(i)));
+            }
+            pred
+        };
+
+        // Inline PK (<= 4) and deep AND chain (> 8) spilling pending stack.
+        let schema_small = make_schema(2);
+        let pred_small = and_chain(2);
+        assert!(relational_predicate_has_primary_key(
+            &schema_small,
+            &pred_small
+        ));
+        assert_eq!(
+            relational_predicate_primary_key(&schema_small, &pred_small),
+            Some(RelationalKey(vec![
+                RelationalValue::BigInt(0),
+                RelationalValue::BigInt(1),
+            ]))
+        );
+
+        // OR never yields a bound key.
+        let or_pred = RelationalPredicate::Or(Box::new(eq_pred(0)), Box::new(eq_pred(1)));
+        assert!(!relational_predicate_has_primary_key(
+            &schema_small,
+            &or_pred
+        ));
+        assert_eq!(
+            relational_predicate_primary_key(&schema_small, &or_pred),
+            None
+        );
+
+        // Spill PK (> 4) and pending stack (> 8).
+        let schema_wide = make_schema(10);
+        let pred_wide = and_chain(10);
+        assert!(relational_predicate_has_primary_key(
+            &schema_wide,
+            &pred_wide
+        ));
+        assert_eq!(
+            relational_predicate_primary_key(&schema_wide, &pred_wide),
+            Some(RelationalKey(
+                (0..10).map(|i| RelationalValue::BigInt(i as i64)).collect()
+            ))
+        );
+
+        // VersionTables inline -> BTreeMap spill past 6 tables.
+        let mut tables = VersionTables::new();
+        let names = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+        for (i, name) in names.iter().enumerate() {
+            tables.insert(
+                name,
+                RelationalVersionTable {
+                    columns: i + 1,
+                    primary_positions: vec![0],
+                    unique_indexes: Vec::new(),
+                    cross_row_constraints: false,
+                    preserves_constraint_keys: true,
+                },
+            );
+        }
+        assert!(matches!(tables, VersionTables::Map(_)));
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(tables.get(name).unwrap().columns, i + 1);
+        }
+        tables.get_mut("t0").unwrap().preserves_constraint_keys = false;
+        assert!(!tables.get("t0").unwrap().preserves_constraint_keys);
     }
 }
