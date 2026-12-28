@@ -100,6 +100,26 @@ impl RelationalReadRow {
         Self { row: Arc::new(row) }
     }
 
+    pub(crate) fn into_relational_row(self, expected_columns: usize) -> Result<RelationalRow> {
+        let projected = Arc::unwrap_or_clone(self.row);
+        if projected.fields.len() != expected_columns {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "relational row projection expected {expected_columns} fields, found {}",
+                projected.fields.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(expected_columns);
+        for (expected_ordinal, field) in projected.fields.into_iter().enumerate() {
+            if field.ordinal != expected_ordinal {
+                return Err(HawDBError::StorageIntegrity(format!(
+                    "relational row projection omitted required field {expected_ordinal}"
+                )));
+            }
+            values.push(field.value);
+        }
+        Ok(RelationalRow::new(values))
+    }
+
     pub fn as_ref(&self) -> RelationalReadRowRef<'_> {
         RelationalReadRowRef {
             row: RelationalProjectedRowView::Owned(&self.row),

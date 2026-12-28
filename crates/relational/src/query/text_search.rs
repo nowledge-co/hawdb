@@ -20,8 +20,11 @@ mod scan;
 
 use super::projection::add_relational_order_keys;
 use super::vector_index::{
-    execute_ranked_select, validate_candidate_select, CandidateIdentity, CandidateScore,
-    CandidateSource, VectorIndexSqlExecution,
+    candidate_table_schema, execute_composed_ranked_select, execute_ranked_select,
+    is_composed_candidate_select, merge_row_execution_evidence, partition_candidate_selection,
+    partition_candidate_selection_refs, unique_ephemeral_candidate_table_name,
+    validate_candidate_select, CandidateIdentity, CandidateScore, CandidateSource,
+    VectorIndexSqlExecution,
 };
 use super::*;
 use hawdb_executor::bm25::Bm25Hit;
@@ -354,18 +357,33 @@ fn extract_pushed_filters<'a>(
     parameters: &'a [Value],
     spec: &'a SearchIndexSpec,
     source: &'a RelationalTableSchema,
+    state: &RelationalState,
 ) -> PushedFilterPlan<'a> {
-    let Some(selection) = select.selection.as_ref() else {
+    if select.selection.is_none() {
         return PushedFilterPlan {
             pushed_specs: Vec::new(),
             pushed_columns: Vec::new(),
             unsatisfiable: false,
             residual_predicates: Vec::new(),
         };
-    };
+    }
     let qualifier = select.from_alias.as_deref().unwrap_or("text_search");
-    let mut conjuncts = Vec::new();
-    flatten_conjuncts(selection, &mut conjuncts);
+    let source_schema_with_score = candidate_table_schema(
+        source,
+        &source.name,
+        TEXT_SEARCH_SCORE_COLUMN,
+        "text_search",
+    )
+    .ok();
+    let (conjuncts, _) = if let Some(schema) = source_schema_with_score.as_ref() {
+        partition_candidate_selection_refs(select, schema, qualifier, state)
+    } else {
+        let mut all = Vec::new();
+        if let Some(selection) = select.selection.as_ref() {
+            flatten_conjuncts(selection, &mut all);
+        }
+        (all, Vec::new())
+    };
     if spec.filter_columns.is_empty() {
         return PushedFilterPlan {
             pushed_specs: Vec::new(),
@@ -428,6 +446,9 @@ struct Bm25IndexScanPlan<'a> {
 /// Whether the statement's output order is the scan's rank order (score
 /// descending, ties by encoded primary key), so LIMIT can bound the scan.
 fn output_is_rank_order(select: &SelectStatement) -> bool {
+    if is_composed_candidate_select(select) {
+        return false;
+    }
     let aliases_score = select.projection.iter().any(|item| {
         matches!(item, SelectProjection::Expression { alias: Some(alias), expression }
             if alias == TEXT_SEARCH_SCORE_COLUMN
@@ -488,7 +509,7 @@ fn plan<'a>(
         let window = usize::try_from(limit.saturating_add(offset)).unwrap_or(usize::MAX);
         needed = needed.min(window);
     }
-    let filters = extract_pushed_filters(select, parameters, spec, source);
+    let filters = extract_pushed_filters(select, parameters, spec, source, state);
     Ok(Bm25IndexScanPlan {
         index: bound.index,
         table: &definition.source,
@@ -878,26 +899,62 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
         hits_bytes: 0,
         exhausted: filter_empty,
     };
+    let composed = is_composed_candidate_select(select);
+    let score = CandidateScore {
+        function: "text_search",
+        context: "text_search",
+        column: TEXT_SEARCH_SCORE_COLUMN,
+        valid: |score| score.is_finite() && score > 0.0,
+        invalid: "invalid text_search BM25 score",
+        absent: "text_search candidate is absent from the bound SQL snapshot",
+        max_accepted: Some(plan.needed),
+    };
+    let execution = VectorIndexSqlExecution {
+        state,
+        read_modes,
+        resources,
+        memory_ledger: &ledger,
+    };
+    if composed {
+        let mut output = execute_composed_ranked_select(
+            select,
+            parameters,
+            plan.table,
+            &mut rounds,
+            execution,
+            score,
+            stage_timings,
+        )?;
+        drop(rounds);
+        let index_evidence = index_runtime.evidence();
+        merge_row_execution_evidence(&mut output.row_execution_evidence, &index_evidence);
+        let evidence = context.evidence.into_inner();
+        let saturate = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+        output.row_execution_evidence.postings_visited = output
+            .row_execution_evidence
+            .postings_visited
+            .saturating_add(saturate(evidence.postings_visited));
+        output.row_execution_evidence.posting_blocks_read = output
+            .row_execution_evidence
+            .posting_blocks_read
+            .saturating_add(saturate(evidence.blocks_read));
+        output.row_execution_evidence.posting_blocks_skipped = output
+            .row_execution_evidence
+            .posting_blocks_skipped
+            .saturating_add(saturate(evidence.blocks_skipped));
+        output.intermediate_rows = output
+            .intermediate_rows
+            .saturating_add(evidence.candidates_hydrated);
+        output.search_index_scan = Some(evidence);
+        return Ok(output);
+    }
     let rows = execute_ranked_select(
         select,
         parameters,
         plan.table,
         &mut rounds,
-        VectorIndexSqlExecution {
-            state,
-            row_mode: read_modes.row,
-            resources,
-            memory_ledger: &ledger,
-        },
-        CandidateScore {
-            function: "text_search",
-            context: "text_search",
-            column: TEXT_SEARCH_SCORE_COLUMN,
-            valid: |score| score.is_finite() && score > 0.0,
-            invalid: "invalid text_search BM25 score",
-            absent: "text_search candidate is absent from the bound SQL snapshot",
-            max_accepted: Some(plan.needed),
-        },
+        execution,
+        score,
     )?;
     drop(rounds);
     let (rows, mut row_execution) = rows.into_parts();
@@ -934,6 +991,39 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
         blocking_operator_memory_reports: Vec::new(),
         search_index_scan: Some(evidence),
     })
+}
+
+/// Builds a cloned `RelationalState` with an empty ephemeral table matching the
+/// `text_search` output schema and a rewritten `SelectStatement` referencing it.
+/// Used for schema/type inference (e.g. CTEs, subqueries, and `EXPLAIN`).
+pub(super) fn prepare_text_search_outer_select(
+    select: &SelectStatement,
+    parameters: &[Value],
+    state: &RelationalState,
+) -> Result<(RelationalState, SelectStatement, BTreeSet<String>)> {
+    let plan = plan(select, parameters, state)?;
+    let ephemeral_name = unique_ephemeral_candidate_table_name(state, "text_search");
+    let ephemeral_schema = candidate_table_schema(
+        plan.source,
+        &ephemeral_name,
+        TEXT_SEARCH_SCORE_COLUMN,
+        "text_search",
+    )?;
+    let qualifier = select.from_alias.as_deref().unwrap_or("text_search");
+    let mut overlay_state = state.clone();
+    overlay_state
+        .attach_ephemeral_query_table(ephemeral_schema, Vec::new())
+        .map_err(HawDBError::from_execution_error)?;
+    let mut ephemeral_tables = BTreeSet::new();
+    ephemeral_tables.insert(ephemeral_name.clone());
+    let mut outer_select = select.clone();
+    outer_select.table_function = None;
+    outer_select.from = Some(hawdb_sql::SqlTableName {
+        schema: None,
+        name: ephemeral_name,
+    });
+    outer_select.from_alias = Some(qualifier.to_owned());
+    Ok((overlay_state, outer_select, ephemeral_tables))
 }
 
 /// `EXPLAIN [ANALYZE]` of a `text_search` query: the plan as operator rows,
@@ -1007,6 +1097,7 @@ pub(super) fn explain_text_search_select<R: RelationalQueryStoreReader>(
     analyze: bool,
 ) -> Result<RelationalQueryOutput> {
     let plan = plan(select, parameters, state)?;
+    let composed = is_composed_candidate_select(select);
     let terms = plan.analyzer.query_terms(plan.query);
     let mut output = if analyze {
         execute_text_search_select(
@@ -1017,6 +1108,33 @@ pub(super) fn explain_text_search_select<R: RelationalQueryStoreReader>(
             resources,
             stage_timings,
         )?
+    } else if composed {
+        let (overlay_state, outer_select, ephemeral_tables) =
+            prepare_text_search_outer_select(select, parameters, state)?;
+        let overlay_read_modes = read_modes.with_memory_overlay(&ephemeral_tables);
+        let (prepared, _) = prepare_relational_select_with_snapshot(
+            outer_select,
+            parameters,
+            &overlay_state,
+            overlay_read_modes,
+            resources,
+            stage_timings,
+        )?;
+        let (_, join_access_paths) = prepared_access_descriptors(&prepared.access_plan);
+        RelationalQueryOutput {
+            rows: QueryRows::try_from_named_rows(prepared.output_schema, Vec::new())?,
+            stage_timings,
+            join_planning: prepared.join_planning,
+            operator_cardinality_profiles: Vec::new(),
+            intermediate_rows: 0,
+            hydration: resources.limits.hydration,
+            access_path: access_path(&plan),
+            join_access_paths,
+            index_execution_evidence: Vec::new(),
+            row_execution_evidence: RelationalRowExecutionEvidence::default(),
+            blocking_operator_memory_reports: Vec::new(),
+            search_index_scan: None,
+        }
     } else {
         validate_output_bindings(select, parameters, plan.source)?;
         RelationalQueryOutput {
@@ -1065,8 +1183,98 @@ pub(super) fn explain_text_search_select<R: RelationalQueryStoreReader>(
             actual_rows: None,
             access_object: String::new(),
             operator_info: format!(
-                "order_by={}, offset={offset}, input=rank_order",
-                crate::explain::explain_order_by(&select.order_by)
+                "order_by={}, offset={offset}, input={}",
+                crate::explain::explain_order_by(&select.order_by),
+                if composed {
+                    "relational_pipeline"
+                } else {
+                    "rank_order"
+                }
+            ),
+            execution_info: None,
+        });
+    }
+    if select.distinct {
+        nodes.push(crate::explain::ExplainRow {
+            operator: "DistinctExec",
+            id: "blocking_distinct".into(),
+            estimated_rows: Some(plan.needed),
+            actual_rows: None,
+            access_object: String::new(),
+            operator_info: "implementation=blocking".into(),
+            execution_info: None,
+        });
+    }
+    if !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.projection.iter().any(projection_contains_aggregate)
+    {
+        nodes.push(crate::explain::ExplainRow {
+            operator: "AggregateExec",
+            id: "logical_aggregate".into(),
+            estimated_rows: Some(plan.needed),
+            actual_rows: None,
+            access_object: String::new(),
+            operator_info: format!(
+                "group_by_keys={}, having={}",
+                select.group_by.len(),
+                select.having.is_some()
+            ),
+            execution_info: None,
+        });
+    }
+    if !select.joins.is_empty() {
+        let joined_tables = select
+            .joins
+            .iter()
+            .map(|join| format!("table:{}", join.table.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let join_kinds = select
+            .joins
+            .iter()
+            .map(|join| match join.kind {
+                SqlJoinKind::Inner => "inner",
+                SqlJoinKind::Left => "left",
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        nodes.push(crate::explain::ExplainRow {
+            operator: "JoinExec",
+            id: "relational_join".into(),
+            estimated_rows: Some(plan.needed),
+            actual_rows: None,
+            access_object: joined_tables,
+            operator_info: format!(
+                "joins={}, kinds=[{join_kinds}], input=ephemeral_search_table",
+                select.joins.len()
+            ),
+            execution_info: None,
+        });
+    }
+    let post_join_selection = if composed && !select.joins.is_empty() {
+        let qualifier = select.from_alias.as_deref().unwrap_or("text_search");
+        candidate_table_schema(
+            plan.source,
+            &plan.source.name,
+            TEXT_SEARCH_SCORE_COLUMN,
+            "text_search",
+        )
+        .ok()
+        .and_then(|schema| partition_candidate_selection(select, &schema, qualifier, state).1)
+    } else {
+        None
+    };
+    if let Some(post_predicate) = post_join_selection.as_ref() {
+        nodes.push(crate::explain::ExplainRow {
+            operator: "SelectionExec",
+            id: "post_join_selection".into(),
+            estimated_rows: Some(plan.needed),
+            actual_rows: None,
+            access_object: String::new(),
+            operator_info: format!(
+                "implementation=post_join, predicate={}",
+                crate::explain::explain_predicate(post_predicate)
             ),
             execution_info: None,
         });
@@ -1078,7 +1286,12 @@ pub(super) fn explain_text_search_select<R: RelationalQueryStoreReader>(
         actual_rows: None,
         access_object: String::new(),
         operator_info: format!(
-            "implementation=fused, columns={}, virtual_columns=[{TEXT_SEARCH_SCORE_COLUMN}]",
+            "implementation={}, columns={}, virtual_columns=[{TEXT_SEARCH_SCORE_COLUMN}]",
+            if composed {
+                "relational_pipeline"
+            } else {
+                "fused"
+            },
             select.projection.len()
         ),
         execution_info: None,

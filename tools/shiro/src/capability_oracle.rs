@@ -12,6 +12,7 @@ mod cypher_paths_and_optional;
 mod functions;
 mod json_fuzz;
 mod relational;
+mod search_compose_fuzz;
 mod simd_and_plan_cache;
 
 mod dqe;
