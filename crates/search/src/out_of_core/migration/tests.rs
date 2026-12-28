@@ -3174,8 +3174,9 @@ fn metadata_read_documents_by_ids_skips_unmatched_records_and_budgets() {
     let index_bytes = index.entries.len() * size_of::<metadata_blocks::BlockEntry>()
         + index
             .entries
+            .as_slice()
             .iter()
-            .map(|e| e.first_id.len() + e.last_id.len())
+            .map(|e| index.first_id(e).len() + index.last_id(e).len())
             .sum::<usize>();
     let matched_bytes = doc_bytes(&all[0]);
     let all_block_bytes: usize = all.iter().map(doc_bytes).sum();
@@ -3222,6 +3223,169 @@ fn metadata_read_documents_by_ids_skips_unmatched_records_and_budgets() {
         |_| Ok(()),
     )
     .is_err());
+}
+
+#[test]
+fn metadata_index_heap_fallback_and_read_by_ids_parity() {
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+
+    // Part 1: Single-block segment (2 docs in cfg(test)) uses inline entries + inline ID arena.
+    let small_dir = TempDir::new("metadata-index-inline");
+    let mut small_docs = sample_documents(2, 4);
+    for (i, doc) in small_docs.iter_mut().enumerate() {
+        doc.id = format!("doc_{:02}", i * 2); // doc_00, doc_02
+    }
+    build_projection(
+        &small_dir.0,
+        &small_docs,
+        SearchOutOfCoreStorageFormat::MetadataBlocks,
+        None,
+    );
+    let small_reader = SearchOutOfCoreReader::open(&small_dir.0).unwrap();
+    let small_artifact = &small_reader.segments[0];
+    let small_segment = &small_artifact.descriptor.segments[0];
+    assert_eq!(small_segment.document_count, 2);
+    let small_layout =
+        SearchOutOfCoreReader::artifact_layout_range(small_artifact, small_segment.segment_id)
+            .unwrap();
+    let small_target = metadata_blocks::SegmentRef {
+        artifact: small_artifact,
+        segment: small_segment,
+        layout: small_layout,
+        max_uncompressed_bytes: u64::MAX,
+    };
+    let mut small_metrics = SearchOutOfCoreMetrics::default();
+    let small_index = metadata_blocks::read_index(
+        small_artifact,
+        small_segment,
+        small_layout.metadata,
+        &mut small_metrics,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(small_index.is_single_entry());
+    assert!(!small_index.uses_heap_id_arena());
+    assert_eq!(small_metrics.segment_range_reads, 1);
+
+    let mut scratch = metadata_blocks::MetadataBlockScratch::default();
+    let mut read_ids = |target: metadata_blocks::SegmentRef<'_>, wanted: &[&str]| {
+        let set: BTreeSet<&str> = wanted.iter().copied().collect();
+        let mut out = Vec::new();
+        metadata_blocks::read_owned_documents_by_ids(
+            target,
+            &set,
+            &mut SearchOutOfCoreMetrics::default(),
+            None,
+            None,
+            &mut scratch,
+            |doc| {
+                out.push(doc.id);
+                Ok(())
+            },
+        )
+        .map(|()| out)
+    };
+    // Single-block fast path: hit, multi-hit with duplicate, out-of-range miss, in-range miss.
+    assert_eq!(
+        read_ids(small_target, &["doc_00"]).unwrap(),
+        vec!["doc_00".to_string()]
+    );
+    assert_eq!(
+        read_ids(small_target, &["doc_02", "doc_00", "doc_02"]).unwrap(),
+        vec!["doc_00".to_string(), "doc_02".to_string()]
+    );
+    let oob_err = read_ids(small_target, &["doc_99"]).unwrap_err().to_string();
+    assert!(oob_err.contains("metadata index"), "{oob_err}");
+    let gap_err = read_ids(small_target, &["doc_01"]).unwrap_err().to_string();
+    assert!(gap_err.contains("metadata block"), "{gap_err}");
+
+    // Part 2: 2-doc multi-block segment with 2,100 B IDs exceeds both the 256 B inline ID arena
+    // and the 4,160 B stack index prefetch buffer, exercising heap fallback + OOM safety.
+    let big_dir = TempDir::new("metadata-index-heap");
+    let mut big_docs = sample_documents(2, 4);
+    for (i, doc) in big_docs.iter_mut().enumerate() {
+        doc.id = format!("long-{:02}-{}", i * 2, "a".repeat(2100));
+        doc.metadata
+            .insert("pad".to_string(), format!("{i:04}{}", "x".repeat(17_000)));
+    }
+    build_projection(
+        &big_dir.0,
+        &big_docs,
+        SearchOutOfCoreStorageFormat::MetadataBlocks,
+        None,
+    );
+    let big_reader = SearchOutOfCoreReader::open(&big_dir.0).unwrap();
+    let big_artifact = &big_reader.segments[0];
+    let big_segment = &big_artifact.descriptor.segments[0];
+    let big_layout =
+        SearchOutOfCoreReader::artifact_layout_range(big_artifact, big_segment.segment_id).unwrap();
+    let big_target = metadata_blocks::SegmentRef {
+        artifact: big_artifact,
+        segment: big_segment,
+        layout: big_layout,
+        max_uncompressed_bytes: u64::MAX,
+    };
+    let big_limit = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+    let big_ledger = QueryMemoryLedger::new(big_limit);
+    let big_account = big_ledger.account(QueryMemoryClass::ExternalRead, "big index", big_limit);
+    let mut big_metrics = SearchOutOfCoreMetrics::default();
+    let big_index = metadata_blocks::read_index(
+        big_artifact,
+        big_segment,
+        big_layout.metadata,
+        &mut big_metrics,
+        Some(&big_account),
+        None,
+    )
+    .unwrap();
+    assert!(!big_index.is_single_entry());
+    assert!(big_index.uses_heap_id_arena());
+    assert!(
+        big_metrics.segment_range_reads >= 2,
+        "expected heap tail read beyond 4,160 B stack buffer, got {}",
+        big_metrics.segment_range_reads
+    );
+    drop(big_index);
+    assert_eq!(big_ledger.snapshot().used_bytes, 0);
+
+    // Tight ledger budget fails closed with ResourceBudgetExceeded on heap fallback.
+    let tiny_limit = std::num::NonZeroUsize::new(4096).unwrap();
+    let tiny_ledger = QueryMemoryLedger::new(tiny_limit);
+    let tiny_account =
+        tiny_ledger.account(QueryMemoryClass::ExternalRead, "tiny index", tiny_limit);
+    assert!(matches!(
+        metadata_blocks::read_index(
+            big_artifact,
+            big_segment,
+            big_layout.metadata,
+            &mut SearchOutOfCoreMetrics::default(),
+            Some(&tiny_account),
+            None,
+        ),
+        Err(HawDBError::ResourceBudgetExceeded(_))
+    ));
+    assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+
+    // Multi-block read_owned_documents_by_ids: single-ID fast path, multi-ID across blocks,
+    // duplicates, out-of-range miss, and in-range missing ID.
+    let first_id = big_docs[0].id.as_str();
+    let last_id = big_docs[big_docs.len() - 1].id.as_str();
+    assert_eq!(
+        read_ids(big_target, &[last_id]).unwrap(),
+        vec![last_id.to_string()]
+    );
+    assert_eq!(
+        read_ids(big_target, &[last_id, first_id, last_id]).unwrap(),
+        vec![first_id.to_string(), last_id.to_string()]
+    );
+    let gap_id = format!("long-01-{}", "a".repeat(2100));
+    let oob_id = format!("long-99-{}", "a".repeat(2100));
+    assert!(read_ids(big_target, &[oob_id.as_str()])
+        .unwrap_err()
+        .to_string()
+        .contains("metadata index"));
+    assert!(read_ids(big_target, &[gap_id.as_str()]).is_err());
 }
 
 #[cfg(unix)]

@@ -62,6 +62,8 @@ const BLOCK_TARGET_BYTES: usize = 16 * 1024;
 /// Require a worthwhile compression win before paying zstd decode cost on reads.
 const MIN_ZSTD_SAVINGS_BYTES: usize = 64;
 const INDEX_PREFETCH_BYTES: usize = 4 * 1024;
+const INDEX_STACK_BYTES: usize = HEADER_BYTES + INDEX_PREFETCH_BYTES;
+const INLINE_ID_ARENA_BYTES: usize = 256;
 
 /// How a metadata sidecar artifact frames its descriptor segments and postings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +205,39 @@ impl Header {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IdSpan {
+    start: u32,
+    len: u32,
+}
+
+impl IdSpan {
+    fn slice(self, arena: &[u8]) -> &str {
+        let start = self.start as usize;
+        let end = start + self.len as usize;
+        std::str::from_utf8(&arena[start..end]).expect("validated UTF-8 index ID")
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+enum IdArena {
+    Inline {
+        bytes: [u8; INLINE_ID_ARENA_BYTES],
+        len: usize,
+    },
+    Heap(Box<[u8]>),
+}
+
+impl IdArena {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..*len],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct BlockEntry {
     pub(super) offset: u64,
@@ -213,32 +248,88 @@ pub(super) struct BlockEntry {
     pub(super) document_count: u32,
     pub(super) first_doc_index: u32,
     pub(super) codec: u8,
-    pub(super) first_id: String,
-    pub(super) last_id: String,
+    first_id: IdSpan,
+    last_id: IdSpan,
+}
+
+#[derive(Debug)]
+pub(super) enum IndexEntries {
+    One(BlockEntry),
+    Many(Vec<BlockEntry>),
+}
+
+impl IndexEntries {
+    pub(super) fn as_slice(&self) -> &[BlockEntry] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl std::ops::Index<usize> for IndexEntries {
+    type Output = BlockEntry;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.as_slice()[index]
+    }
+}
+
+impl<'a> IntoIterator for &'a IndexEntries {
+    type Item = &'a BlockEntry;
+    type IntoIter = std::slice::Iter<'a, BlockEntry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
 }
 
 #[derive(Debug)]
 pub(super) struct MetadataIndex {
     header: Header,
-    pub(super) entries: Vec<BlockEntry>,
+    pub(super) entries: IndexEntries,
+    id_arena: IdArena,
     _memory: Option<hawdb_executor::QueryMemoryLease>,
 }
 
 impl MetadataIndex {
+    #[cfg(test)]
+    pub(super) fn uses_heap_id_arena(&self) -> bool {
+        matches!(self.id_arena, IdArena::Heap(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_single_entry(&self) -> bool {
+        matches!(self.entries, IndexEntries::One(_))
+    }
+
+    pub(super) fn first_id(&self, entry: &BlockEntry) -> &str {
+        entry.first_id.slice(self.id_arena.as_bytes())
+    }
+
+    pub(super) fn last_id(&self, entry: &BlockEntry) -> &str {
+        entry.last_id.slice(self.id_arena.as_bytes())
+    }
+
     pub(super) fn find_block_by_id(&self, id: &str) -> Option<usize> {
-        let pos = self
-            .entries
-            .partition_point(|entry| entry.last_id.as_str() < id);
-        let entry = self.entries.get(pos)?;
-        (entry.first_id.as_str() <= id && id <= entry.last_id.as_str()).then_some(pos)
+        let entries = self.entries.as_slice();
+        let arena = self.id_arena.as_bytes();
+        let pos = entries.partition_point(|entry| entry.last_id.slice(arena) < id);
+        let entry = entries.get(pos)?;
+        (entry.first_id.slice(arena) <= id && id <= entry.last_id.slice(arena)).then_some(pos)
     }
 
     fn find_block_by_doc_index(&self, doc_index: usize) -> Option<usize> {
         let doc_index = u32::try_from(doc_index).ok()?;
-        let pos = self
-            .entries
+        let entries = self.entries.as_slice();
+        let pos = entries
             .partition_point(|entry| entry.first_doc_index + entry.document_count <= doc_index);
-        let entry = self.entries.get(pos)?;
+        let entry = entries.get(pos)?;
         (entry.first_doc_index <= doc_index
             && doc_index < entry.first_doc_index + entry.document_count)
             .then_some(pos)
@@ -617,52 +708,59 @@ pub(super) fn read_index(
     if range.length < HEADER_BYTES as u64 {
         return Err(invalid("segment is shorter than its header"));
     }
-    let initial_len = usize::try_from(
-        range
-            .length
-            .min((HEADER_BYTES + INDEX_PREFETCH_BYTES) as u64),
-    )
-    .map_err(|_| invalid("index prefetch overflow"))?;
-    let mut frame_memory = memory
-        .map(|account| account.reserve(initial_len))
-        .transpose()?;
-    let mut head_bytes = vec![0; initial_len];
-    read_range_into(artifact, range.offset, &mut head_bytes, context)?;
-    let declared_index_len = Header::declared_index_len(&head_bytes)?;
+    let initial_len = usize::try_from(range.length.min(INDEX_STACK_BYTES as u64))
+        .map_err(|_| invalid("index prefetch overflow"))?;
+    let mut stack_head = [0u8; INDEX_STACK_BYTES];
+    read_range_into(
+        artifact,
+        range.offset,
+        &mut stack_head[..initial_len],
+        context,
+    )?;
+    let declared_index_len = Header::declared_index_len(&stack_head[..initial_len])?;
     let frame_len = HEADER_BYTES
         .checked_add(declared_index_len)
         .ok_or_else(|| invalid("header + index length overflow"))?;
     if frame_len as u64 > range.length {
         return Err(invalid("index extends beyond segment range"));
     }
-    if frame_len > initial_len {
-        // Growing the prefetch buffer can briefly retain both allocations.
-        if let Some(charge) = &mut frame_memory {
-            charge.grow(frame_len)?;
-        }
-        head_bytes
-            .try_reserve_exact(frame_len - initial_len)
+    let mut heap_frame: Vec<u8> = Vec::new();
+    let _frame_memory = if frame_len > initial_len {
+        let charge = memory
+            .map(|account| account.reserve(frame_len))
+            .transpose()?;
+        heap_frame
+            .try_reserve_exact(frame_len)
             .map_err(|error| invalid(format!("cannot allocate index frame: {error}")))?;
-        if let Some(charge) = &mut frame_memory {
-            charge.shrink(initial_len);
-        }
-        head_bytes.resize(frame_len, 0);
+        heap_frame.extend_from_slice(&stack_head[..initial_len]);
+        heap_frame.resize(frame_len, 0);
         read_range_into(
             artifact,
             range.offset + initial_len as u64,
-            &mut head_bytes[initial_len..],
+            &mut heap_frame[initial_len..],
             context,
         )?;
         metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
-    }
+        charge
+    } else {
+        None
+    };
     metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
-    let bytes_read = head_bytes.len() as u64;
+    let bytes_read = if heap_frame.is_empty() {
+        initial_len as u64
+    } else {
+        heap_frame.len() as u64
+    };
     metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(bytes_read);
     metrics.metadata_segment_bytes_read = metrics
         .metadata_segment_bytes_read
         .saturating_add(bytes_read);
 
-    let frame = &head_bytes[..frame_len];
+    let frame = if heap_frame.is_empty() {
+        &stack_head[..frame_len]
+    } else {
+        &heap_frame[..frame_len]
+    };
     if crc32c_u64(frame) != range.checksum {
         return Err(invalid("header/index checksum mismatch"));
     }
@@ -687,10 +785,22 @@ pub(super) fn read_index(
     let retained_memory = memory
         .map(|account| account.reserve(retained_bytes))
         .transpose()?;
-    let mut entries: Vec<BlockEntry> = Vec::new();
-    entries
-        .try_reserve_exact(block_count)
-        .map_err(|error| invalid(format!("cannot allocate index entries: {error}")))?;
+    let mut inline_ids = [0u8; INLINE_ID_ARENA_BYTES];
+    let mut heap_ids: Vec<u8> = Vec::new();
+    let use_heap_ids = id_bytes > INLINE_ID_ARENA_BYTES;
+    if use_heap_ids {
+        heap_ids
+            .try_reserve_exact(id_bytes)
+            .map_err(|error| invalid(format!("cannot allocate index id arena: {error}")))?;
+    }
+    let mut arena_len = 0usize;
+    let mut single_entry: Option<BlockEntry> = None;
+    let mut many_entries: Vec<BlockEntry> = Vec::new();
+    if block_count > 1 {
+        many_entries
+            .try_reserve_exact(block_count)
+            .map_err(|error| invalid(format!("cannot allocate index entries: {error}")))?;
+    }
     let mut at = HEADER_BYTES;
     let mut block_offset = frame_len as u64;
     let mut doc_total = 0u32;
@@ -735,27 +845,53 @@ pub(super) fn read_index(
             return Err(invalid("index entry IDs are truncated"));
         }
         let first_id = std::str::from_utf8(&frame[at..at + first_id_len])
-            .map_err(|_| invalid("index first_id is not UTF-8"))?
-            .to_owned();
+            .map_err(|_| invalid("index first_id is not UTF-8"))?;
         at += first_id_len;
         let last_id = std::str::from_utf8(&frame[at..at + last_id_len])
-            .map_err(|_| invalid("index last_id is not UTF-8"))?
-            .to_owned();
+            .map_err(|_| invalid("index last_id is not UTF-8"))?;
         at += last_id_len;
+        let prev_last = many_entries.last().map(|prev| {
+            let arena = if use_heap_ids {
+                heap_ids.as_slice()
+            } else {
+                &inline_ids[..arena_len]
+            };
+            prev.last_id.slice(arena)
+        });
         if document_count == 0
             || first_doc_index != doc_total
             || first_id > last_id
-            || entries.last().is_some_and(|prev| prev.last_id >= first_id)
+            || prev_last.is_some_and(|prev| prev >= first_id)
         {
             return Err(invalid("index block bounds or ordering are invalid"));
         }
+        let first_span = IdSpan {
+            start: u32::try_from(arena_len).map_err(|_| invalid("index id arena overflow"))?,
+            len: u32::try_from(first_id_len).map_err(|_| invalid("index id length overflow"))?,
+        };
+        if use_heap_ids {
+            heap_ids.extend_from_slice(first_id.as_bytes());
+        } else {
+            inline_ids[arena_len..arena_len + first_id_len].copy_from_slice(first_id.as_bytes());
+        }
+        arena_len += first_id_len;
+        let last_span = IdSpan {
+            start: u32::try_from(arena_len).map_err(|_| invalid("index id arena overflow"))?,
+            len: u32::try_from(last_id_len).map_err(|_| invalid("index id length overflow"))?,
+        };
+        if use_heap_ids {
+            heap_ids.extend_from_slice(last_id.as_bytes());
+        } else {
+            inline_ids[arena_len..arena_len + last_id_len].copy_from_slice(last_id.as_bytes());
+        }
+        arena_len += last_id_len;
         doc_total = doc_total
             .checked_add(document_count)
             .ok_or_else(|| invalid("index document count overflow"))?;
         uncompressed_total = uncompressed_total
             .checked_add(u64::from(uncompressed_len))
             .ok_or_else(|| invalid("index uncompressed length overflow"))?;
-        entries.push(BlockEntry {
+        let entry = BlockEntry {
             offset: block_offset,
             compressed_len,
             uncompressed_len,
@@ -764,27 +900,48 @@ pub(super) fn read_index(
             document_count,
             first_doc_index,
             codec,
-            first_id,
-            last_id,
-        });
+            first_id: first_span,
+            last_id: last_span,
+        };
+        if block_count == 1 {
+            single_entry = Some(entry);
+        } else {
+            many_entries.push(entry);
+        }
         block_offset = block_offset
             .checked_add(u64::from(compressed_len))
             .ok_or_else(|| invalid("block offset overflow"))?;
     }
+    let entries = if block_count == 1 {
+        IndexEntries::One(single_entry.expect("block_count == 1"))
+    } else {
+        IndexEntries::Many(many_entries)
+    };
+    let id_arena = if use_heap_ids {
+        IdArena::Heap(heap_ids.into_boxed_slice())
+    } else {
+        IdArena::Inline {
+            bytes: inline_ids,
+            len: arena_len,
+        }
+    };
+    let index = MetadataIndex {
+        header,
+        entries,
+        id_arena,
+        _memory: retained_memory,
+    };
+    let slice = index.entries.as_slice();
     if at != frame_len
         || block_offset != range.length
         || doc_total != header.document_count
         || uncompressed_total != header.uncompressed_len
-        || entries.first().map(|e| e.first_id.as_str()) != Some(segment.first_document_id.as_str())
-        || entries.last().map(|e| e.last_id.as_str()) != Some(segment.last_document_id.as_str())
+        || slice.first().map(|e| index.first_id(e)) != Some(segment.first_document_id.as_str())
+        || slice.last().map(|e| index.last_id(e)) != Some(segment.last_document_id.as_str())
     {
         return Err(invalid("index does not tile its segment bounds"));
     }
-    Ok(MetadataIndex {
-        header,
-        entries,
-        _memory: retained_memory,
-    })
+    Ok(index)
 }
 
 pub(super) struct MetadataBlock {
@@ -995,9 +1152,12 @@ enum RecordMemory<'a> {
     Cached(&'a mut hawdb_executor::QueryMemoryLease),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_block_records(
     block: &[u8],
     entry: &BlockEntry,
+    first_id: &str,
+    last_id: &str,
     keys: Option<&crate::MetadataKeys>,
     selected_local: Option<&[usize]>,
     wanted_ids: Option<&BTreeSet<&str>>,
@@ -1029,7 +1189,7 @@ fn parse_block_records(
         let id = std::str::from_utf8(&block[at..at + id_len])
             .map_err(|_| invalid("record id is not UTF-8"))?;
         at += id_len;
-        if (count == 0 && id != entry.first_id) || previous_id.is_some_and(|prev| prev >= id) {
+        if (count == 0 && id != first_id) || previous_id.is_some_and(|prev| prev >= id) {
             return Err(invalid("record bounds or ordering mismatch"));
         }
         previous_id = Some(id);
@@ -1116,7 +1276,7 @@ fn parse_block_records(
             .ok_or_else(|| invalid("block document count overflow"))?;
     }
     if count != entry.document_count
-        || previous_id != Some(entry.last_id.as_str())
+        || previous_id != Some(last_id)
         || selected_local.is_some_and(|selected| selected_pos != selected.len())
     {
         return Err(invalid("block record count or bounds mismatch"));
@@ -1190,6 +1350,8 @@ pub(super) fn visit_segment(
             parse_block_records(
                 block,
                 entry,
+                index.first_id(entry),
+                index.last_id(entry),
                 plan.keys(),
                 Some(&local),
                 None,
@@ -1216,6 +1378,8 @@ pub(super) fn visit_segment(
         parse_block_records(
             block,
             entry,
+            index.first_id(entry),
+            index.last_id(entry),
             plan.keys(),
             None,
             None,
@@ -1284,18 +1448,19 @@ pub(super) fn read_owned_documents_by_ids(
     }
     let range = layout.metadata;
     let index = read_index(artifact, segment, range, metrics, memory, context)?;
-    let mut by_block: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
-    for &id in ids {
-        let block_idx = index
-            .find_block_by_id(id)
-            .ok_or_else(|| invalid("requested document id is missing from metadata index"))?;
-        by_block.entry(block_idx).or_default().insert(id);
-    }
-    for (block_idx, wanted) in by_block {
+    let entries = index.entries.as_slice();
+    if entries.len() == 1 {
+        let entry = &entries[0];
+        let first_id = index.first_id(entry);
+        let last_id = index.last_id(entry);
+        if ids.iter().any(|&id| id < first_id || id > last_id) {
+            return Err(invalid(
+                "requested document id is missing from metadata index",
+            ));
+        }
         if let Some(context) = context {
             context.checkpoint()?;
         }
-        let entry = &index.entries[block_idx];
         let block = read_block_into(
             artifact,
             range,
@@ -1310,6 +1475,95 @@ pub(super) fn read_owned_documents_by_ids(
         parse_block_records(
             block,
             entry,
+            first_id,
+            last_id,
+            None,
+            None,
+            Some(ids),
+            RecordMemory::Temporary(memory),
+            |document| {
+                matched += 1;
+                visit(document)?;
+                Ok(())
+            },
+        )?;
+        if matched != ids.len() {
+            return Err(invalid(
+                "requested document id is missing from metadata block",
+            ));
+        }
+        return Ok(());
+    }
+    if ids.len() == 1 {
+        let &only_id = ids.iter().next().expect("len checked to be 1");
+        let block_idx = index
+            .find_block_by_id(only_id)
+            .ok_or_else(|| invalid("requested document id is missing from metadata index"))?;
+        let entry = &entries[block_idx];
+        if let Some(context) = context {
+            context.checkpoint()?;
+        }
+        let block = read_block_into(
+            artifact,
+            range,
+            entry,
+            max_uncompressed_bytes,
+            metrics,
+            memory,
+            context,
+            scratch,
+        )?;
+        let mut matched = 0usize;
+        parse_block_records(
+            block,
+            entry,
+            index.first_id(entry),
+            index.last_id(entry),
+            None,
+            None,
+            Some(ids),
+            RecordMemory::Temporary(memory),
+            |document| {
+                matched += 1;
+                visit(document)?;
+                Ok(())
+            },
+        )?;
+        if matched != 1 {
+            return Err(invalid(
+                "requested document id is missing from metadata block",
+            ));
+        }
+        return Ok(());
+    }
+    let mut by_block: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+    for &id in ids {
+        let block_idx = index
+            .find_block_by_id(id)
+            .ok_or_else(|| invalid("requested document id is missing from metadata index"))?;
+        by_block.entry(block_idx).or_default().insert(id);
+    }
+    for (block_idx, wanted) in by_block {
+        if let Some(context) = context {
+            context.checkpoint()?;
+        }
+        let entry = &entries[block_idx];
+        let block = read_block_into(
+            artifact,
+            range,
+            entry,
+            max_uncompressed_bytes,
+            metrics,
+            memory,
+            context,
+            scratch,
+        )?;
+        let mut matched = 0usize;
+        parse_block_records(
+            block,
+            entry,
+            index.first_id(entry),
+            index.last_id(entry),
             None,
             None,
             Some(&wanted),
@@ -1377,6 +1631,8 @@ pub(super) fn read_block_for_id(
     parse_block_records(
         &block.bytes,
         entry,
+        index.first_id(entry),
+        index.last_id(entry),
         None,
         None,
         None,
@@ -1426,6 +1682,8 @@ pub(super) fn read_all_documents(
         parse_block_records(
             block,
             entry,
+            index.first_id(entry),
+            index.last_id(entry),
             keys,
             None,
             None,
