@@ -442,41 +442,39 @@ fn compile_relational_mutation(
             let write = if let Some(conflict) = &insert.on_conflict {
                 let action = match &conflict.action {
                     SqlConflictAction::DoNothing => RelationalConflictAction::DoNothing,
-                    SqlConflictAction::DoUpdate(assignments) => RelationalConflictAction::Update(
-                        assignments
-                            .iter()
-                            .map(|assignment| {
-                                let value = match &assignment.value {
-                                    SqlAssignmentValue::Column(column)
-                                        if column.qualifier.as_deref() == Some("excluded") =>
-                                    {
-                                        RelationalUpsertValue::ExcludedColumn(column.name.clone())
-                                    }
-                                    SqlAssignmentValue::Column(_) => {
-                                        return Err(HawDBError::Semantic(
-                                            "ON CONFLICT assignments only support EXCLUDED columns"
-                                                .to_string(),
-                                        ));
-                                    }
-                                    SqlAssignmentValue::Value(value) => {
-                                        RelationalUpsertValue::Value(bind_relational_value(
-                                            value.clone(), parameters,
-                                        )?)
-                                    }
-                                    SqlAssignmentValue::Expression(_) | SqlAssignmentValue::Arithmetic { .. } => {
-                                        return Err(HawDBError::Semantic(
-                                            "ON CONFLICT assignments do not support arithmetic expressions"
-                                                .to_string(),
-                                        ));
-                                    }
-                                };
-                                Ok(RelationalUpsertAssignment {
-                                    column: assignment.column.clone(),
-                                    value,
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    ),
+                    SqlConflictAction::DoUpdate(assignments) => {
+                        let mut compiled = Vec::with_capacity(assignments.len());
+                        for assignment in assignments {
+                            let value = match &assignment.value {
+                                SqlAssignmentValue::Column(column)
+                                    if column.qualifier.as_deref() == Some("excluded") =>
+                                {
+                                    RelationalUpsertValue::ExcludedColumn(column.name.clone())
+                                }
+                                SqlAssignmentValue::Column(_) => {
+                                    return Err(HawDBError::Semantic(
+                                        "ON CONFLICT assignments only support EXCLUDED columns"
+                                            .to_string(),
+                                    ));
+                                }
+                                SqlAssignmentValue::Value(value) => RelationalUpsertValue::Value(
+                                    bind_relational_value(value.clone(), parameters)?,
+                                ),
+                                SqlAssignmentValue::Expression(_)
+                                | SqlAssignmentValue::Arithmetic { .. } => {
+                                    return Err(HawDBError::Semantic(
+                                        "ON CONFLICT assignments do not support arithmetic expressions"
+                                            .to_string(),
+                                    ));
+                                }
+                            };
+                            compiled.push(RelationalUpsertAssignment {
+                                column: assignment.column.clone(),
+                                value,
+                            });
+                        }
+                        RelationalConflictAction::Update(compiled)
+                    }
                 };
                 RelationalWrite::Upsert {
                     table: insert.table.name.clone(),
@@ -543,90 +541,87 @@ fn compile_relational_mutation(
                 schema,
                 "UPDATE",
             )?;
-            let assignments = update
-                .assignments
-                .iter()
-                .map(|assignment| {
-                    let position = schema.column_position(&assignment.column).ok_or_else(|| {
-                        HawDBError::Semantic(format!(
-                            "table {} has no column {}",
-                            schema.name, assignment.column
-                        ))
-                    })?;
-                    let target_type = schema.columns[position].scalar_type;
-                    let value = match &assignment.value {
-                        SqlAssignmentValue::Expression(expression) => {
-                            RelationalUpdateValue::Numeric(numeric::compile_numeric(
-                                expression,
+            let mut assignments = Vec::with_capacity(update.assignments.len());
+            for assignment in &update.assignments {
+                let position = schema.column_position(&assignment.column).ok_or_else(|| {
+                    HawDBError::Semantic(format!(
+                        "table {} has no column {}",
+                        schema.name, assignment.column
+                    ))
+                })?;
+                let target_type = schema.columns[position].scalar_type;
+                let value = match &assignment.value {
+                    SqlAssignmentValue::Expression(expression) => {
+                        RelationalUpdateValue::Numeric(numeric::compile_numeric(
+                            expression,
+                            parameters,
+                            schema,
+                            update.alias.as_deref(),
+                            &update.table.name,
+                        )?)
+                    }
+                    SqlAssignmentValue::Column(column) => {
+                        validate_mutation_column(
+                            column,
+                            schema,
+                            update.alias.as_deref(),
+                            &update.table.name,
+                        )?;
+                        if target_type.logical_type().is_numeric() {
+                            RelationalUpdateValue::Numeric(
+                                hawdb_storage::relational::RelationalNumericExpression::Column(
+                                    column.name.clone(),
+                                ),
+                            )
+                        } else {
+                            RelationalUpdateValue::Column(column.name.clone())
+                        }
+                    }
+                    SqlAssignmentValue::Value(value) => RelationalUpdateValue::Value(
+                        bind_relational_value_as(value, parameters, target_type)?,
+                    ),
+                    SqlAssignmentValue::Arithmetic {
+                        left,
+                        operator,
+                        right,
+                    } => {
+                        if target_type != RelationalScalarType::BigInt {
+                            return Err(HawDBError::Semantic(format!(
+                                "UPDATE arithmetic assignment target {} must be BIGINT",
+                                assignment.column
+                            )));
+                        }
+                        RelationalUpdateValue::BigIntArithmetic {
+                            left: compile_bigint_arithmetic_operand(
+                                left,
                                 parameters,
                                 schema,
                                 update.alias.as_deref(),
                                 &update.table.name,
-                            )?)
-                        }
-                        SqlAssignmentValue::Column(column) => {
-                            validate_mutation_column(
-                                column,
+                            )?,
+                            operator: match operator {
+                                hawdb_sql::SqlArithmeticOperator::Add => {
+                                    RelationalBigIntArithmeticOperator::Add
+                                }
+                                hawdb_sql::SqlArithmeticOperator::Subtract => {
+                                    RelationalBigIntArithmeticOperator::Subtract
+                                }
+                            },
+                            right: compile_bigint_arithmetic_operand(
+                                right,
+                                parameters,
                                 schema,
                                 update.alias.as_deref(),
                                 &update.table.name,
-                            )?;
-                            if target_type.logical_type().is_numeric() {
-                                RelationalUpdateValue::Numeric(
-                                    hawdb_storage::relational::RelationalNumericExpression::Column(
-                                        column.name.clone(),
-                                    ),
-                                )
-                            } else {
-                                RelationalUpdateValue::Column(column.name.clone())
-                            }
+                            )?,
                         }
-                        SqlAssignmentValue::Value(value) => RelationalUpdateValue::Value(
-                            bind_relational_value_as(value, parameters, target_type)?,
-                        ),
-                        SqlAssignmentValue::Arithmetic {
-                            left,
-                            operator,
-                            right,
-                        } => {
-                            if target_type != RelationalScalarType::BigInt {
-                                return Err(HawDBError::Semantic(format!(
-                                    "UPDATE arithmetic assignment target {} must be BIGINT",
-                                    assignment.column
-                                )));
-                            }
-                            RelationalUpdateValue::BigIntArithmetic {
-                                left: compile_bigint_arithmetic_operand(
-                                    left,
-                                    parameters,
-                                    schema,
-                                    update.alias.as_deref(),
-                                    &update.table.name,
-                                )?,
-                                operator: match operator {
-                                    hawdb_sql::SqlArithmeticOperator::Add => {
-                                        RelationalBigIntArithmeticOperator::Add
-                                    }
-                                    hawdb_sql::SqlArithmeticOperator::Subtract => {
-                                        RelationalBigIntArithmeticOperator::Subtract
-                                    }
-                                },
-                                right: compile_bigint_arithmetic_operand(
-                                    right,
-                                    parameters,
-                                    schema,
-                                    update.alias.as_deref(),
-                                    &update.table.name,
-                                )?,
-                            }
-                        }
-                    };
-                    Ok(RelationalUpdateAssignment {
-                        column: assignment.column.clone(),
-                        value,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    }
+                };
+                assignments.push(RelationalUpdateAssignment {
+                    column: assignment.column.clone(),
+                    value,
+                });
+            }
             (
                 RelationalWrite::UpdateWhere {
                     table: update.table.name.clone(),
@@ -767,35 +762,41 @@ pub(super) fn compile_mutation_predicate(
             values,
             negated,
         } => {
-            let mut predicates = values
-                .iter()
-                .map(|right| {
-                    numeric::compile_comparison(
-                        left,
-                        if *negated {
-                            SqlComparisonOp::NotEq
-                        } else {
-                            SqlComparisonOp::Eq
-                        },
-                        right,
-                        parameters,
-                        schema,
-                        alias,
-                        table,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter();
-            let first = predicates.next().ok_or_else(|| {
+            let comparison_op = if *negated {
+                SqlComparisonOp::NotEq
+            } else {
+                SqlComparisonOp::Eq
+            };
+            let mut values = values.iter();
+            let first_value = values.next().ok_or_else(|| {
                 HawDBError::Semantic("mutation IN list must not be empty".to_string())
             })?;
-            predicates.fold(first, |left, right| {
-                if *negated {
-                    RelationalPredicate::And(Box::new(left), Box::new(right))
+            let mut acc = numeric::compile_comparison(
+                left,
+                comparison_op,
+                first_value,
+                parameters,
+                schema,
+                alias,
+                table,
+            )?;
+            for right in values {
+                let predicate = numeric::compile_comparison(
+                    left,
+                    comparison_op,
+                    right,
+                    parameters,
+                    schema,
+                    alias,
+                    table,
+                )?;
+                acc = if *negated {
+                    RelationalPredicate::And(Box::new(acc), Box::new(predicate))
                 } else {
-                    RelationalPredicate::Or(Box::new(left), Box::new(right))
-                }
-            })
+                    RelationalPredicate::Or(Box::new(acc), Box::new(predicate))
+                };
+            }
+            acc
         }
         ExprKind::IsNull {
             expression,
@@ -1294,6 +1295,97 @@ fn compile_add_column(alter: &AlterTableAddColumnStatement) -> Result<Vec<Relati
         table: alter.table.name.clone(),
         column: compile_column(alter.column.clone())?,
     }])
+}
+
+#[cfg(test)]
+mod slice11_tests {
+    use super::*;
+
+    fn state_with_table(ddl: &str) -> RelationalState {
+        let state = RelationalState::default();
+        let tx = compile_relational_statement_sql(ddl, &[], &state).unwrap();
+        state
+            .stage_transaction(
+                tx,
+                hawdb_storage::relational::RelationalMutationLimits::default(),
+                hawdb_storage::relational::RelationalOverflowConfig::default(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn update_and_do_update_presize_assignments_and_in_list_boundaries() {
+        let state = state_with_table(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, c BIGINT)",
+        );
+
+        let upd1 =
+            compile_relational_statement_sql("UPDATE t SET a = a + 1 WHERE id = 1", &[], &state)
+                .unwrap();
+        match &upd1.writes[0] {
+            RelationalWrite::UpdateWhere { assignments, .. } => {
+                assert_eq!(assignments.len(), 1);
+                assert_eq!(assignments.capacity(), 1);
+            }
+            other => panic!("expected UpdateWhere, got {other:?}"),
+        }
+
+        let upd2 = compile_relational_statement_sql(
+            "UPDATE t SET a = a + 1, b = b - 2 WHERE id IN (1, 2, 3)",
+            &[],
+            &state,
+        )
+        .unwrap();
+        match &upd2.writes[0] {
+            RelationalWrite::UpdateWhere {
+                assignments,
+                predicate,
+                ..
+            } => {
+                assert_eq!(assignments.len(), 2);
+                assert_eq!(assignments.capacity(), 2);
+                assert!(matches!(predicate, RelationalPredicate::Or(_, _)));
+            }
+            other => panic!("expected UpdateWhere, got {other:?}"),
+        }
+
+        let not_in =
+            compile_relational_statement_sql("DELETE FROM t WHERE id NOT IN (10, 20)", &[], &state)
+                .unwrap();
+        match &not_in.writes[0] {
+            RelationalWrite::DeleteWhere { predicate, .. } => {
+                assert!(matches!(predicate, RelationalPredicate::And(_, _)));
+            }
+            other => panic!("expected DeleteWhere, got {other:?}"),
+        }
+
+        let single_in =
+            compile_relational_statement_sql("DELETE FROM t WHERE id IN (7)", &[], &state).unwrap();
+        match &single_in.writes[0] {
+            RelationalWrite::DeleteWhere { predicate, .. } => {
+                assert!(matches!(predicate, RelationalPredicate::Compare { .. }));
+            }
+            other => panic!("expected DeleteWhere, got {other:?}"),
+        }
+
+        let upsert = compile_relational_statement_sql(
+            "INSERT INTO t (id, a, b, c) VALUES (1, 2, 3, 4) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, b = EXCLUDED.b",
+            &[],
+            &state,
+        )
+        .unwrap();
+        match &upsert.writes[0] {
+            RelationalWrite::Upsert {
+                action: RelationalConflictAction::Update(assignments),
+                ..
+            } => {
+                assert_eq!(assignments.len(), 2);
+                assert_eq!(assignments.capacity(), 2);
+            }
+            other => panic!("expected Upsert Update, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
