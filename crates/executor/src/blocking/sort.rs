@@ -561,6 +561,25 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
     }
 
     fn push(&mut self, binding: Binding) -> Result<()> {
+        let inline_bytes = inline_row_bytes(self.resident_slot_bytes);
+        // When the heap is already full and all keys are infallible lookups,
+        // compare borrowed keys against the current cutoff before allocating
+        // `Vec<(Value, SortDirection)>` or cloning wide key payloads (#2341).
+        if self.heap.len() >= self.retained
+            && !has_expression_key(self.items)
+            && let Some(worst) = self.heap.peek()
+            && !self.key_memory.sort_beats_worst(
+                self.items,
+                &binding,
+                &worst.sort_values,
+                self.task_context,
+            )?
+            && binding_memory_bytes(&binding).saturating_sub(inline_bytes)
+                <= self.tracker.budget_bytes
+        {
+            self.input_rows = self.input_rows.saturating_add(1);
+            return Ok(());
+        }
         let PreparedKey {
             mut allocation,
             values: sort_values,
@@ -573,7 +592,6 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             binding,
         };
         self.input_rows = self.input_rows.saturating_add(1);
-        let inline_bytes = inline_row_bytes(self.resident_slot_bytes);
         let bytes = candidate.memory_bytes() - inline_bytes;
         ensure_operator_item_fits("TopNExec", bytes, &self.tracker)?;
         // TopN already bounds its state by retained. Soft-pressure spills would
