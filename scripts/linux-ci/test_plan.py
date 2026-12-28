@@ -22,14 +22,17 @@ class LinuxCI(unittest.TestCase):
         for path, extra in [
             ("README.md", set()),
             ("crates/storage/src/lib.rs", {"crash"}),
+            ("docs/tla/HawDBBranchLifecycle.tla", {"tla"}),
+            ("scripts/check-storage-tla.sh", {"tla"}),
+            ("third_party/rules_tla/defs.bzl", {"crash", "tla"}),
             ("bindings/python/Cargo.lock", {"crash", "supply"}),
             ("deny.toml", {"supply"}),
-            ("scripts/linux-ci/run.sh", {"crash", "supply"}),
+            ("scripts/linux-ci/run.sh", {"crash", "supply", "tla"}),
         ]:
             self.assertCountEqual(select("pull_request", [path]), BASE | extra)
         self.assertCountEqual(select("push", ["README.md"]), BASE | {"tla"})
         self.assertCountEqual(select("push", None), BASE | {"tla", "lint", "crash", "supply"})
-        self.assertCountEqual(select("merge_group", None), BASE | {"crash", "supply"})
+        self.assertCountEqual(select("merge_group", None), BASE | {"crash", "supply", "tla"})
 
     def test_schedule(self):
         workflow = (ROOT / ".github/workflows/linux-ci.yml").read_text()

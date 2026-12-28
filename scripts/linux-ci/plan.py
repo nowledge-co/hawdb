@@ -22,6 +22,7 @@ SCHEDULE = {
 SUPPLY = r"(^|/)(Cargo\.(toml|lock)|deny\.toml)$|^(rust-toolchain\.toml$|\.cargo/|\.github/workflows/scheduled-quality\.yml$)"
 CRASH = r"(^|/)(BUILD(\.bazel)?|Cargo\.(toml|lock)|[^/]+\.(rs|bzl))$|^(MODULE\.bazel(\.lock)?|rust-toolchain\.toml|\.bazelrc|\.bazelversion|\.cargo/)"
 LINT = r"(^|/)(Cargo\.(toml|lock)|[^/]+\.rs)$|^(rust-toolchain\.toml|rustfmt\.toml|clippy\.toml|\.clippy\.toml)$|^\.cargo/|^scripts/(nowledge-previous-wrapper-preflight|check-storage-tla)\.sh$"
+TLA = r"^(docs/tla/|third_party/rules_tla/|scripts/check-storage-tla(\.test)?\.sh$|MODULE\.bazel(\.lock)?$)"
 
 
 def select(event, paths, schedule="", manual="all"):
@@ -46,10 +47,10 @@ def select(event, paths, schedule="", manual="all"):
         jobs.append("supply")
     if changed(CRASH):
         jobs.append("crash")
-    if event in ("push", "workflow_dispatch"):
+    if event in ("push", "workflow_dispatch") or changed(TLA):
         jobs.append("tla")
-        if changed(LINT):
-            jobs.append("lint")
+    if event in ("push", "workflow_dispatch") and changed(LINT):
+        jobs.append("lint")
     return jobs
 
 
