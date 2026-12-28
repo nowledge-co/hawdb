@@ -175,6 +175,12 @@ pub(crate) fn stream_projection_batches_with_liveness(
     let has_column_transfers = items
         .iter()
         .any(|item| matches!(item.expression, ProjectionExpression::Column(_)));
+    let can_reuse_input_values = unique_names
+        && has_column_transfers
+        && items.iter().all(|item| match &item.expression {
+            ProjectionExpression::Column(col_name) => col_name == &item.name,
+            _ => true,
+        });
     let emitted = Cell::new(0usize);
     source.execute(input, execution_limit, &mut |batch| {
         let mut projected = TransformBatchBuilder::with_account(
@@ -264,7 +270,17 @@ pub(crate) fn stream_projection_batches_with_liveness(
                     return Ok(BatchControl::Stop);
                 }
                 runtime_checkpoint(context.task_context)?;
-                let owned = if has_column_transfers {
+                let owned = if can_reuse_input_values && !binding.values.is_empty() {
+                    let (kept_count, planned_sources) =
+                        plan_inplace_projection_values(items, values, &binding.values);
+                    drop(layout);
+                    finish_inplace_projection_values(
+                        items,
+                        kept_count,
+                        planned_sources,
+                        &mut binding.values,
+                    )
+                } else if has_column_transfers {
                     let planned_sources =
                         plan_unique_projection_values(items, values, &binding.values);
                     drop(layout);
@@ -489,13 +505,138 @@ impl<'a> Iterator for InlineProjectedValuesIntoIter<'a> {
     }
 }
 
+type PlannedSource<'a> = (&'a str, Option<Value>, Option<&'a str>);
+
+#[allow(clippy::large_enum_variant)]
+enum InlinePlannedSources<'a> {
+    Inline {
+        slots: [Option<PlannedSource<'a>>; INLINE_PROJECTED_VALUES],
+        len: usize,
+    },
+    Heap(Vec<PlannedSource<'a>>),
+}
+
+impl<'a> InlinePlannedSources<'a> {
+    fn with_capacity(capacity: usize) -> Self {
+        if capacity <= INLINE_PROJECTED_VALUES {
+            Self::Inline {
+                slots: [None, None, None, None],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(capacity))
+        }
+    }
+
+    fn push(&mut self, item: PlannedSource<'a>) {
+        match self {
+            Self::Inline { slots, len } => {
+                slots[*len] = Some(item);
+                *len += 1;
+            }
+            Self::Heap(heap) => heap.push(item),
+        }
+    }
+}
+
+impl<'a> IntoIterator for InlinePlannedSources<'a> {
+    type Item = PlannedSource<'a>;
+    type IntoIter = InlinePlannedSourcesIntoIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Inline { slots, len } => InlinePlannedSourcesIntoIter::Inline {
+                slots,
+                index: 0,
+                len,
+            },
+            Self::Heap(heap) => InlinePlannedSourcesIntoIter::Heap(heap.into_iter()),
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum InlinePlannedSourcesIntoIter<'a> {
+    Inline {
+        slots: [Option<PlannedSource<'a>>; INLINE_PROJECTED_VALUES],
+        index: usize,
+        len: usize,
+    },
+    Heap(std::vec::IntoIter<PlannedSource<'a>>),
+}
+
+impl<'a> Iterator for InlinePlannedSourcesIntoIter<'a> {
+    type Item = PlannedSource<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { slots, index, len } if *index < *len => {
+                let item = slots[*index].take();
+                *index += 1;
+                item
+            }
+            Self::Inline { .. } => None,
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+}
+
+/// Plans an in-place update of `input` when `unique_names` holds and every
+/// `Column(col)` item passes through under its own name. Returns the count of
+/// existing entries in `input` retained verbatim (no removal, key clone, or
+/// `BTreeMap` reallocation) and only the newly materialized entries.
+fn plan_inplace_projection_values<'a>(
+    items: &'a [Projection],
+    values: InlineProjectedValues<'_>,
+    input: &BTreeMap<String, Value>,
+) -> (usize, InlinePlannedSources<'a>) {
+    let mut kept_count = 0usize;
+    let mut owned_sources = InlinePlannedSources::with_capacity(values.len());
+    for (item, value) in items.iter().zip(values) {
+        if let ProjectionExpression::Column(col_name) = &item.expression
+            && col_name == &item.name
+            && value
+                .lent()
+                .zip(input.get(col_name))
+                .is_some_and(|(a, b)| std::ptr::eq(a, b))
+        {
+            kept_count += 1;
+            continue;
+        }
+        owned_sources.push((item.name.as_str(), Some(value.into_owned()), None));
+    }
+    (kept_count, owned_sources)
+}
+
+fn finish_inplace_projection_values(
+    items: &[Projection],
+    kept_count: usize,
+    owned_sources: InlinePlannedSources<'_>,
+    input: &mut BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    if input.len() != kept_count {
+        input.retain(|key, _| {
+            items.iter().any(|item| {
+                matches!(&item.expression, ProjectionExpression::Column(col_name) if col_name == &item.name && col_name == key)
+            })
+        });
+    }
+    for (name, direct, _) in owned_sources {
+        let value = direct.expect("in-place planned entry holds owned value");
+        input.insert(name.to_owned(), value);
+    }
+    std::mem::take(input)
+}
+
 fn plan_unique_projection_values<'a>(
     items: &'a [Projection],
     values: InlineProjectedValues<'_>,
     input: &BTreeMap<String, Value>,
-) -> Vec<(&'a str, Option<Value>, Option<&'a str>)> {
-    let mut claimed_cols: Vec<&'a str> = Vec::new();
-    let mut owned_sources = Vec::with_capacity(values.len());
+) -> InlinePlannedSources<'a> {
+    let mut claimed_cols: [&'a str; INLINE_PROJECTED_VALUES] = [""; INLINE_PROJECTED_VALUES];
+    let mut claimed_inline = 0usize;
+    let mut claimed_heap: Vec<&'a str> = Vec::new();
+    let mut owned_sources = InlinePlannedSources::with_capacity(values.len());
     for (item, value) in items.iter().zip(values) {
         let movable = value.lent().is_some_and(|borrowed| {
             !matches!(
@@ -514,13 +655,19 @@ fn plan_unique_projection_values<'a>(
         });
         if movable
             && let ProjectionExpression::Column(col_name) = &item.expression
-            && !claimed_cols.contains(&col_name.as_str())
+            && !claimed_inline_contains(&claimed_cols[..claimed_inline], col_name.as_str())
+            && !claimed_heap.contains(&col_name.as_str())
             && value
                 .lent()
                 .zip(input.get(col_name))
                 .is_some_and(|(a, b)| std::ptr::eq(a, b))
         {
-            claimed_cols.push(col_name.as_str());
+            if claimed_inline < INLINE_PROJECTED_VALUES {
+                claimed_cols[claimed_inline] = col_name.as_str();
+                claimed_inline += 1;
+            } else {
+                claimed_heap.push(col_name.as_str());
+            }
             owned_sources.push((item.name.as_str(), None, Some(col_name.as_str())));
         } else {
             owned_sources.push((item.name.as_str(), Some(value.into_owned()), None));
@@ -529,8 +676,13 @@ fn plan_unique_projection_values<'a>(
     owned_sources
 }
 
+#[inline]
+fn claimed_inline_contains(claimed: &[&str], name: &str) -> bool {
+    claimed.contains(&name)
+}
+
 fn finish_unique_projection_values(
-    owned_sources: Vec<(&str, Option<Value>, Option<&str>)>,
+    owned_sources: InlinePlannedSources<'_>,
     input: &mut BTreeMap<String, Value>,
 ) -> BTreeMap<String, Value> {
     let mut output = BTreeMap::new();
@@ -846,5 +998,61 @@ mod inline_projected_values_tests {
             })
             .collect();
         assert_eq!(owned, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn inplace_projection_reuses_input_map_and_drops_stale_keys() {
+        let items = vec![
+            Projection {
+                expression: ProjectionExpression::Column("c".to_string()),
+                name: "c".to_string(),
+            },
+            Projection {
+                expression: ProjectionExpression::Variable {
+                    variable: "f".to_string(),
+                },
+                name: "f".to_string(),
+            },
+        ];
+        // Case 1: exact passthrough key "c" stays untouched in place while "f" is inserted.
+        let mut input = BTreeMap::from([("c".to_string(), Value::String("kept".to_string()))]);
+        let key_ptr = input.get_key_value("c").unwrap().0.as_ptr();
+        let val_ptr = match input.get("c").unwrap() {
+            Value::String(s) => s.as_ptr(),
+            other => panic!("expected String, got {other:?}"),
+        };
+        let mut values = InlineProjectedValues::with_capacity(2);
+        values.push(ProjectedValue::borrowed(input.get("c").unwrap()));
+        values.push(ProjectedValue::scalar(Value::Int(7)));
+        let (kept_count, sources) = plan_inplace_projection_values(&items, values, &input);
+        assert_eq!(kept_count, 1);
+        let output = finish_inplace_projection_values(&items, kept_count, sources, &mut input);
+        assert!(input.is_empty());
+        assert_eq!(output.get_key_value("c").unwrap().0.as_ptr(), key_ptr);
+        match output.get("c").unwrap() {
+            Value::String(s) => assert_eq!(s.as_ptr(), val_ptr),
+            other => panic!("expected String, got {other:?}"),
+        }
+        assert_eq!(output.get("f"), Some(&Value::Int(7)));
+
+        // Case 2: stale keys (including a NULL slot shadowed by "f") are dropped before insert.
+        let mut input2 = BTreeMap::from([
+            ("c".to_string(), Value::Int(4)),
+            ("f".to_string(), Value::Null),
+            ("extra".to_string(), Value::Bool(true)),
+        ]);
+        let mut values2 = InlineProjectedValues::with_capacity(2);
+        values2.push(ProjectedValue::borrowed(input2.get("c").unwrap()));
+        values2.push(ProjectedValue::scalar(Value::Int(9)));
+        let (kept_count2, sources2) = plan_inplace_projection_values(&items, values2, &input2);
+        assert_eq!(kept_count2, 1);
+        let output2 = finish_inplace_projection_values(&items, kept_count2, sources2, &mut input2);
+        assert_eq!(
+            output2,
+            BTreeMap::from([
+                ("c".to_string(), Value::Int(4)),
+                ("f".to_string(), Value::Int(9)),
+            ])
+        );
     }
 }
