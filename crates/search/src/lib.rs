@@ -4971,10 +4971,77 @@ impl SearchIndex {
         let mut fallback_reasons = vector_fallback_reasons.clone();
         fallback_reasons.extend(text_fallback_reasons.iter().cloned());
 
-        let vector_ranks = ranked_scores(&vector_scores);
-        let text_ranks = ranked_scores(&text_scores);
-        let vector_window_ranks = window_ranks(&vector_ranks, options.rank_window);
-        let text_window_ranks = window_ranks(&text_ranks, options.rank_window);
+        let bounded_vector_top = if mode == SearchMode::Vector && text_scores.is_empty() {
+            options
+                .offset
+                .checked_add(limit)
+                .and_then(|page_end| bounded_positive_vector_top(&vector_scores, page_end))
+        } else {
+            None
+        };
+        let (
+            vector_ranks,
+            text_ranks,
+            vector_window_len,
+            text_window_len,
+            vector_top_hit_ids,
+            vector_top_candidates,
+            text_top_hit_ids,
+            text_top_candidates,
+        ) = if let Some(vector_top) = bounded_vector_top.as_deref() {
+            let vector_window_len = options.rank_window.map_or(vector_scores.len(), |window| {
+                window.min(vector_scores.len())
+            });
+            let retriever_top_len = limit.min(vector_window_len).min(vector_top.len());
+            let top_hit_ids = vector_top[..retriever_top_len]
+                .iter()
+                .map(|&(id, _score)| id.to_owned())
+                .collect();
+            let top_candidates = vector_top[..retriever_top_len]
+                .iter()
+                .enumerate()
+                .map(|(index, &(id, score))| SearchRetrieverCandidate {
+                    id: id.to_owned(),
+                    rank: index + 1,
+                    score,
+                })
+                .collect();
+            (
+                BTreeMap::new(),
+                BTreeMap::new(),
+                vector_window_len,
+                0,
+                top_hit_ids,
+                top_candidates,
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let vector_ranks = ranked_scores(&vector_scores);
+            let text_ranks = ranked_scores(&text_scores);
+            let vector_window_ranks = window_ranks(&vector_ranks, options.rank_window);
+            let text_window_ranks = window_ranks(&text_ranks, options.rank_window);
+            let vector_window_len = vector_window_ranks.len();
+            let text_window_len = text_window_ranks.len();
+            let vector_top_hit_ids = top_ranked_ids(vector_window_ranks.as_ref(), limit);
+            let vector_top_candidates =
+                top_ranked_candidates(vector_window_ranks.as_ref(), &vector_scores, limit);
+            let text_top_hit_ids = top_ranked_ids(text_window_ranks.as_ref(), limit);
+            let text_top_candidates =
+                top_ranked_candidates(text_window_ranks.as_ref(), &text_scores, limit);
+            drop(vector_window_ranks);
+            drop(text_window_ranks);
+            (
+                vector_ranks,
+                text_ranks,
+                vector_window_len,
+                text_window_len,
+                vector_top_hit_ids,
+                vector_top_candidates,
+                text_top_hit_ids,
+                text_top_candidates,
+            )
+        };
         let mut retrievers = vec![
             SearchRetrieverReport {
                 name: "vector".to_string(),
@@ -5096,7 +5163,7 @@ impl SearchIndex {
                     == vector_index_candidate_document_count,
                 candidate_count: vector_scores.len(),
                 candidate_set: retriever_candidate_set_report(
-                    vector_window_ranks.len(),
+                    vector_window_len,
                     self.source_graph_commit_epoch,
                     options.policy_epoch,
                     vector_execution.as_ref().is_some_and(|execution| {
@@ -5110,12 +5177,8 @@ impl SearchIndex {
                     .as_mut()
                     .map(|execution| std::mem::take(&mut execution.candidate_ids))
                     .unwrap_or_default(),
-                top_hit_ids: top_ranked_ids(vector_window_ranks.as_ref(), limit),
-                top_candidates: top_ranked_candidates(
-                    vector_window_ranks.as_ref(),
-                    &vector_scores,
-                    limit,
-                ),
+                top_hit_ids: vector_top_hit_ids,
+                top_candidates: vector_top_candidates,
             },
             SearchRetrieverReport {
                 name: "text".to_string(),
@@ -5183,7 +5246,7 @@ impl SearchIndex {
                 index_coverage_complete: true,
                 candidate_count: text_candidate_count,
                 candidate_set: retriever_candidate_set_report(
-                    text_window_ranks.len(),
+                    text_window_len,
                     self.source_graph_commit_epoch,
                     options.policy_epoch,
                     true,
@@ -5191,12 +5254,8 @@ impl SearchIndex {
                 fallback_reason_codes: text_fallback_reason_codes,
                 fallback_reasons: text_fallback_reasons,
                 candidate_top_ids: Vec::new(),
-                top_hit_ids: top_ranked_ids(text_window_ranks.as_ref(), limit),
-                top_candidates: top_ranked_candidates(
-                    text_window_ranks.as_ref(),
-                    &text_scores,
-                    limit,
-                ),
+                top_hit_ids: text_top_hit_ids,
+                top_candidates: text_top_candidates,
             },
         ];
         for retriever in &mut retrievers {
@@ -5261,111 +5320,151 @@ impl SearchIndex {
                 })
             }
         }
-        let scoring = CandidateScoringContext {
-            mode,
-            fusion_weights: options.fusion_weights,
-            vector_scores: &vector_scores,
-            text_scores: &text_scores,
-            vector_ranks: &vector_ranks,
-            text_ranks: &text_ranks,
-            vector_window_ranks: vector_window_ranks.as_ref(),
-            text_window_ranks: text_window_ranks.as_ref(),
-        };
-        let mut scored_candidates = if text_scores.is_empty() {
-            let mut candidates =
-                Vec::with_capacity(vector_scores.len().min(filtered_documents.len()));
-            candidates.extend(
-                vector_scores
-                    .keys()
-                    .filter_map(|id| scoring.score(id.as_str())),
-            );
-            candidates
-        } else if vector_scores.is_empty() {
-            let mut candidates =
-                Vec::with_capacity(text_scores.len().min(filtered_documents.len()));
-            candidates.extend(
-                text_scores
-                    .keys()
-                    .filter_map(|id| scoring.score(id.as_str())),
-            );
-            candidates
-        } else {
-            let ids: BTreeSet<&str> = vector_scores
-                .keys()
-                .chain(text_scores.keys())
-                .map(String::as_str)
-                .collect();
-            let mut candidates = Vec::with_capacity(ids.len().min(filtered_documents.len()));
-            candidates.extend(ids.into_iter().filter_map(|id| scoring.score(id)));
-            candidates
-        };
-        scored_candidates.sort_by(|left, right| {
-            right
-                .score
-                .partial_cmp(&left.score)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| left.id.cmp(right.id))
-        });
-        let total_hits = if mode == SearchMode::Text && segmented_lexical_projection_used {
-            lexical_matching_document_count
-        } else {
-            scored_candidates.len()
-        };
+        let push_hit =
+            |hits: &mut Vec<SearchHit>, candidate: BorrowedScoredCandidate<'_>| -> Result<()> {
+                let document = filtered_documents
+                    .binary_search_by(|document| document.id.as_str().cmp(candidate.id))
+                    .ok()
+                    .and_then(|index| filtered_documents.get(index).copied())
+                    .ok_or_else(|| {
+                        HawDBError::Storage(format!(
+                            "search candidate {} is missing from the filtered document set",
+                            candidate.id
+                        ))
+                    })?;
+                let (matched_terms, matched_spans) = query_matches_bounded_with_control(
+                    &query_terms,
+                    document,
+                    &self.analyzer_lexicon,
+                    usize::MAX,
+                    u64::MAX,
+                    0,
+                    analyzer_stream::Control {
+                        skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
+                        ..analyzer_stream::Control::default()
+                    },
+                )
+                .expect("unbounded matched-span collection cannot exhaust its admission limit");
+                hits.push(SearchHit {
+                    id: candidate.id.to_owned(),
+                    score: if mode == SearchMode::Vector {
+                        self.vector_scoring.exposed(candidate.score)
+                    } else {
+                        candidate.score
+                    },
+                    vector_score: self.vector_scoring.exposed(candidate.vector_score),
+                    text_score: candidate.text_score,
+                    rrf_score: candidate.rrf_score,
+                    vector_rrf_score: candidate.vector_rrf_score,
+                    text_rrf_score: candidate.text_rrf_score,
+                    vector_rank: candidate.vector_rank,
+                    text_rank: candidate.text_rank,
+                    kind: document.metadata.get("kind").cloned(),
+                    external_id: document.metadata.get("external_id").cloned(),
+                    source_id: document.metadata.get("source_id").cloned(),
+                    matched_terms,
+                    matched_spans,
+                    fallback_reason_codes: fallback_reason_codes.clone(),
+                    fallback_reasons: fallback_reasons.clone(),
+                    projection_freshness: projection_freshness.clone(),
+                });
+                Ok(())
+            };
         let page_end = options.offset.saturating_add(limit);
-        let truncated = total_hits > page_end;
-        let mut hits = Vec::with_capacity(limit.min(scored_candidates.len()));
-        for candidate in scored_candidates
-            .into_iter()
-            .skip(options.offset)
-            .take(limit)
+        let (total_hits, truncated, hits) = if let Some(vector_top) = bounded_vector_top.as_deref()
         {
-            let document = filtered_documents
-                .binary_search_by(|document| document.id.as_str().cmp(candidate.id))
-                .ok()
-                .and_then(|index| filtered_documents.get(index).copied())
-                .ok_or_else(|| {
-                    HawDBError::Storage(format!(
-                        "search candidate {} is missing from the filtered document set",
-                        candidate.id
-                    ))
-                })?;
-            let (matched_terms, matched_spans) = query_matches_bounded_with_control(
-                &query_terms,
-                document,
-                &self.analyzer_lexicon,
-                usize::MAX,
-                u64::MAX,
-                0,
-                analyzer_stream::Control {
-                    skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
-                    ..analyzer_stream::Control::default()
-                },
-            )
-            .expect("unbounded matched-span collection cannot exhaust its admission limit");
-            hits.push(SearchHit {
-                id: candidate.id.to_owned(),
-                score: if mode == SearchMode::Vector {
-                    self.vector_scoring.exposed(candidate.score)
-                } else {
-                    candidate.score
-                },
-                vector_score: self.vector_scoring.exposed(candidate.vector_score),
-                text_score: candidate.text_score,
-                rrf_score: candidate.rrf_score,
-                vector_rrf_score: candidate.vector_rrf_score,
-                text_rrf_score: candidate.text_rrf_score,
-                vector_rank: candidate.vector_rank,
-                text_rank: candidate.text_rank,
-                kind: document.metadata.get("kind").cloned(),
-                external_id: document.metadata.get("external_id").cloned(),
-                source_id: document.metadata.get("source_id").cloned(),
-                matched_terms,
-                matched_spans,
-                fallback_reason_codes: fallback_reason_codes.clone(),
-                fallback_reasons: fallback_reasons.clone(),
-                projection_freshness: projection_freshness.clone(),
+            let total_hits = vector_scores.len();
+            let truncated = total_hits > page_end;
+            let mut hits = Vec::with_capacity(limit.min(vector_top.len()));
+            for (index, &(id, vector_score)) in vector_top
+                .iter()
+                .enumerate()
+                .skip(options.offset)
+                .take(limit)
+            {
+                let vector_rank = Some(index + 1);
+                let vector_rrf_score = rrf_child_score(vector_rank);
+                let rrf_score = weighted_rrf_score(vector_rrf_score, 0.0, options.fusion_weights);
+                push_hit(
+                    &mut hits,
+                    BorrowedScoredCandidate {
+                        id,
+                        score: vector_score,
+                        vector_score,
+                        text_score: 0.0,
+                        rrf_score,
+                        vector_rrf_score,
+                        text_rrf_score: 0.0,
+                        vector_rank,
+                        text_rank: None,
+                    },
+                )?;
+            }
+            (total_hits, truncated, hits)
+        } else {
+            let vector_window_ranks = window_ranks(&vector_ranks, options.rank_window);
+            let text_window_ranks = window_ranks(&text_ranks, options.rank_window);
+            let scoring = CandidateScoringContext {
+                mode,
+                fusion_weights: options.fusion_weights,
+                vector_scores: &vector_scores,
+                text_scores: &text_scores,
+                vector_ranks: &vector_ranks,
+                text_ranks: &text_ranks,
+                vector_window_ranks: vector_window_ranks.as_ref(),
+                text_window_ranks: text_window_ranks.as_ref(),
+            };
+            let mut scored_candidates = if text_scores.is_empty() {
+                let mut candidates =
+                    Vec::with_capacity(vector_scores.len().min(filtered_documents.len()));
+                candidates.extend(
+                    vector_scores
+                        .keys()
+                        .filter_map(|id| scoring.score(id.as_str())),
+                );
+                candidates
+            } else if vector_scores.is_empty() {
+                let mut candidates =
+                    Vec::with_capacity(text_scores.len().min(filtered_documents.len()));
+                candidates.extend(
+                    text_scores
+                        .keys()
+                        .filter_map(|id| scoring.score(id.as_str())),
+                );
+                candidates
+            } else {
+                let ids: BTreeSet<&str> = vector_scores
+                    .keys()
+                    .chain(text_scores.keys())
+                    .map(String::as_str)
+                    .collect();
+                let mut candidates = Vec::with_capacity(ids.len().min(filtered_documents.len()));
+                candidates.extend(ids.into_iter().filter_map(|id| scoring.score(id)));
+                candidates
+            };
+            scored_candidates.sort_by(|left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| left.id.cmp(right.id))
             });
-        }
+            let total_hits = if mode == SearchMode::Text && segmented_lexical_projection_used {
+                lexical_matching_document_count
+            } else {
+                scored_candidates.len()
+            };
+            let truncated = total_hits > page_end;
+            let mut hits = Vec::with_capacity(limit.min(scored_candidates.len()));
+            for candidate in scored_candidates
+                .into_iter()
+                .skip(options.offset)
+                .take(limit)
+            {
+                push_hit(&mut hits, candidate)?;
+            }
+            (total_hits, truncated, hits)
+        };
         let truncation_reasons = if truncated && options.offset > 0 {
             vec![format!(
                 "offset {} limit {limit} returned from {total_hits} matching hits",
@@ -6844,6 +6943,41 @@ fn ranked_scores(scores: &BTreeMap<String, f64>) -> BTreeMap<&str, usize> {
         .enumerate()
         .map(|(index, (id, _score))| (id, index + 1))
         .collect()
+}
+
+fn bounded_positive_vector_top(
+    scores: &BTreeMap<String, f64>,
+    cap: usize,
+) -> Option<Vec<(&str, f64)>> {
+    if cap > TOP_RANKED_BOUNDED_LIMIT {
+        return None;
+    }
+    let cmp = |left: &(&str, f64), right: &(&str, f64)| {
+        right.1.total_cmp(&left.1).then_with(|| left.0.cmp(right.0))
+    };
+    let capacity = cap.min(scores.len());
+    let mut top = Vec::with_capacity(capacity);
+    for (id, &score) in scores {
+        if !score.is_finite() || score <= 0.0 {
+            return None;
+        }
+        if capacity == 0 {
+            continue;
+        }
+        let entry = (id.as_str(), score);
+        if top.len() == capacity {
+            if cmp(&entry, &top[capacity - 1]).is_ge() {
+                continue;
+            }
+            let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+            top.pop();
+            top.insert(pos, entry);
+        } else {
+            let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+            top.insert(pos, entry);
+        }
+    }
+    Some(top)
 }
 
 fn search_empty_reason_codes(
@@ -11243,6 +11377,243 @@ mod borrowed_ranking_tests {
         }
         assert!(top_ranked_ids(&BTreeMap::<&str, usize>::new(), 10).is_empty());
         assert!(top_ranked_candidates(&ranks, &BTreeMap::new(), 10).is_empty());
+    }
+
+    #[test]
+    fn bounded_positive_vector_top_matches_full_rank_and_falls_back_on_edge_cases() {
+        let mut scores = BTreeMap::new();
+        for i in 0..140usize {
+            let id = format!("doc_{i:03}");
+            let score = ((i * 29) % 17 + 1) as f64 * 0.25;
+            scores.insert(id, score);
+        }
+        let ranks = ranked_scores(&scores);
+        let mut full_order: Vec<(&str, f64, usize)> = scores
+            .iter()
+            .map(|(id, &score)| (id.as_str(), score, ranks[id.as_str()]))
+            .collect();
+        full_order.sort_by_key(|&(_, _, rank)| rank);
+
+        for cap in [0, 1, 10, 32, 64] {
+            let top = bounded_positive_vector_top(&scores, cap).expect("bounded fast path");
+            let expected: Vec<(&str, f64)> = full_order
+                .iter()
+                .take(cap)
+                .map(|&(id, score, _)| (id, score))
+                .collect();
+            assert_eq!(top, expected, "bounded top mismatch at cap={cap}");
+        }
+        assert!(bounded_positive_vector_top(&scores, 65).is_none());
+        assert_eq!(
+            bounded_positive_vector_top(&BTreeMap::new(), 10),
+            Some(Vec::new())
+        );
+
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut with_bad = scores.clone();
+            with_bad.insert("zzz".to_string(), bad);
+            assert!(
+                bounded_positive_vector_top(&with_bad, 10).is_none(),
+                "expected fallback for score={bad}"
+            );
+            assert!(
+                bounded_positive_vector_top(&with_bad, 0).is_none(),
+                "expected fallback at cap=0 for score={bad}"
+            );
+        }
+
+        for rank_window in [None, Some(0), Some(3), Some(10), Some(1000)] {
+            for (offset, limit) in [(0, 10), (2, 5), (0, 0), (5, 0), (138, 10), (200, 10)] {
+                let page_end = offset + limit;
+                let window_ranks = window_ranks(&ranks, rank_window);
+                let expected_top_ids = top_ranked_ids(window_ranks.as_ref(), limit);
+                let expected_top_cands =
+                    top_ranked_candidates(window_ranks.as_ref(), &scores, limit);
+                let expected_window_len = window_ranks.len();
+
+                let Some(top) = bounded_positive_vector_top(&scores, page_end) else {
+                    assert!(
+                        page_end > TOP_RANKED_BOUNDED_LIMIT,
+                        "unexpected fallback at page_end={page_end}"
+                    );
+                    continue;
+                };
+                let got_window_len = rank_window.map_or(scores.len(), |w| w.min(scores.len()));
+                let retriever_top_len = limit.min(got_window_len).min(top.len());
+                let got_top_ids: Vec<String> = top[..retriever_top_len]
+                    .iter()
+                    .map(|&(id, _)| id.to_owned())
+                    .collect();
+                let got_top_cands: Vec<SearchRetrieverCandidate> = top[..retriever_top_len]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(id, score))| SearchRetrieverCandidate {
+                        id: id.to_owned(),
+                        rank: index + 1,
+                        score,
+                    })
+                    .collect();
+                assert_eq!(got_window_len, expected_window_len);
+                assert_eq!(got_top_ids, expected_top_ids);
+                assert_eq!(got_top_cands, expected_top_cands);
+
+                let expected_page: Vec<(&str, usize, f64)> = full_order
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|&(id, score, rank)| (id, rank, score))
+                    .collect();
+                let got_page: Vec<(&str, usize, f64)> = top
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(index, &(id, score))| (id, index + 1, score))
+                    .collect();
+                assert_eq!(got_page, expected_page);
+            }
+        }
+    }
+
+    #[cfg(feature = "vector-search")]
+    #[test]
+    fn vector_mode_bounded_fast_path_matches_fallback_across_windows_and_offsets() {
+        let mut index = SearchIndex::in_memory();
+        for i in 0..80usize {
+            let angle = (i % 12) as f32 * 0.1;
+            index
+                .upsert(SearchDocument {
+                    id: format!("doc_{i:03}"),
+                    title: String::new(),
+                    content: String::new(),
+                    embedding: Some(vec![angle.cos(), angle.sin()]),
+                    metadata: BTreeMap::from([
+                        ("kind".to_string(), "note".to_string()),
+                        ("external_id".to_string(), format!("ext_{i:03}")),
+                        ("source_id".to_string(), format!("src_{i:03}")),
+                    ]),
+                })
+                .expect("upsert doc");
+        }
+        let query = [1.0f32, 0.0f32];
+        let fusion_weights = SearchFusionWeights {
+            vector_weight: 0.7,
+            text_weight: 0.3,
+        };
+
+        for (rank_window, offset, limit) in [
+            (None, 0, 10),
+            (Some(0), 0, 5),
+            (Some(3), 0, 10),
+            (Some(5), 2, 4),
+            (Some(20), 0, 0),
+            (None, 78, 10),
+            (None, 90, 10),
+            (Some(4), 0, 64),
+            (Some(4), 0, 65),
+        ] {
+            let options = SearchQueryOptions {
+                limit,
+                offset,
+                rank_window,
+                fusion_weights,
+                metadata_filters: BTreeMap::new(),
+                policy_epoch: None,
+            };
+            let result = index
+                .search_with_options("", Some(&query), SearchMode::Vector, options)
+                .expect("vector search");
+            assert_eq!(result.total_hits, 80);
+            assert_eq!(result.truncated, 80 > offset + limit);
+            let vec_ret = result
+                .retrievers
+                .iter()
+                .find(|r| r.name == "vector")
+                .expect("vector retriever");
+            let expected_win = rank_window.map_or(80, |w| w.min(80));
+            assert_eq!(vec_ret.candidate_set.cardinality, expected_win);
+            assert_eq!(vec_ret.top_hit_ids.len(), limit.min(expected_win));
+            assert_eq!(vec_ret.top_candidates.len(), limit.min(expected_win));
+            let expected_hit_len = 80usize.saturating_sub(offset).min(limit);
+            assert_eq!(result.hits.len(), expected_hit_len);
+            for (i, hit) in result.hits.iter().enumerate() {
+                let rank = offset + i + 1;
+                assert_eq!(hit.vector_rank, Some(rank));
+                assert_eq!(hit.text_rank, None);
+                assert_eq!(hit.text_score, 0.0);
+                let expected_vrrf = rrf_child_score(Some(rank));
+                assert!((hit.vector_rrf_score - expected_vrrf).abs() < 1e-15);
+                assert!(
+                    (hit.rrf_score - weighted_rrf_score(expected_vrrf, 0.0, fusion_weights)).abs()
+                        < 1e-15
+                );
+                if offset == 0 && i < vec_ret.top_candidates.len() {
+                    assert_eq!(hit.id, vec_ret.top_candidates[i].id);
+                    assert_eq!(vec_ret.top_candidates[i].rank, rank);
+                    assert_eq!(hit.score, vec_ret.top_candidates[i].score);
+                }
+            }
+            if offset == 0 && rank_window.is_none() && limit <= 64 {
+                assert_eq!(
+                    result
+                        .hits
+                        .iter()
+                        .map(|h| h.id.as_str())
+                        .collect::<Vec<_>>(),
+                    vec_ret
+                        .top_hit_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // Direct parity check against the limit=65 fallback path for the same rank_window.
+        let fallback_res = index
+            .search_with_options(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                SearchQueryOptions {
+                    limit: 65,
+                    offset: 0,
+                    rank_window: Some(12),
+                    fusion_weights,
+                    metadata_filters: BTreeMap::new(),
+                    policy_epoch: None,
+                },
+            )
+            .expect("fallback vector search");
+        let fast_res = index
+            .search_with_options(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                SearchQueryOptions {
+                    limit: 10,
+                    offset: 0,
+                    rank_window: Some(12),
+                    fusion_weights,
+                    metadata_filters: BTreeMap::new(),
+                    policy_epoch: None,
+                },
+            )
+            .expect("fast path vector search");
+        assert_eq!(fast_res.total_hits, fallback_res.total_hits);
+        assert_eq!(fast_res.hits, fallback_res.hits[..10]);
+        assert_eq!(
+            fast_res.retrievers[0].candidate_set.cardinality,
+            fallback_res.retrievers[0].candidate_set.cardinality
+        );
+        assert_eq!(
+            fast_res.retrievers[0].top_hit_ids,
+            fallback_res.retrievers[0].top_hit_ids[..10]
+        );
+        assert_eq!(
+            fast_res.retrievers[0].top_candidates,
+            fallback_res.retrievers[0].top_candidates[..10]
+        );
     }
 }
 
