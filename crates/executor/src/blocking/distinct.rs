@@ -22,6 +22,7 @@ struct DistinctKey {
 }
 
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Default)]
 struct IdentityHasher(u64);
@@ -205,28 +206,31 @@ fn ordered_distinct_values_bytes(values: &BTreeMap<String, Value>) -> usize {
 }
 
 fn ordered_distinct_entity_ids_bytes(binding: &Binding) -> usize {
-    let slot_bytes = |name: &str| std::mem::size_of::<(String, u64)>().saturating_add(name.len());
     binding
         .nodes
         .keys()
         .chain(binding.relationships.keys())
-        .fold(0usize, |total, name| total.saturating_add(slot_bytes(name)))
+        .fold(0usize, |total, name| {
+            total
+                .saturating_add(std::mem::size_of::<(Arc<str>, u64)>())
+                .saturating_add(name.len())
+        })
 }
 
 fn ordered_distinct_entities_match(
-    last_node_ids: &[(String, u64)],
-    last_rel_ids: &[(String, u64)],
+    last_node_ids: &[(Arc<str>, u64)],
+    last_rel_ids: &[(Arc<str>, u64)],
     binding: &Binding,
 ) -> bool {
     last_node_ids.len() == binding.nodes.len()
         && last_rel_ids.len() == binding.relationships.len()
         && last_node_ids
             .iter()
-            .map(|(name, id)| (name.as_str(), *id))
+            .map(|(name, id)| (name.as_ref(), *id))
             .eq(binding.nodes.iter().map(|(name, node)| (name, node.id.0)))
         && last_rel_ids
             .iter()
-            .map(|(name, id)| (name.as_str(), *id))
+            .map(|(name, id)| (name.as_ref(), *id))
             .eq(binding
                 .relationships
                 .iter()
@@ -262,8 +266,8 @@ pub fn stream_ordered_distinct_batches<P>(
         ),
     );
     let mut last_values: Option<BTreeMap<String, Value>> = None;
-    let mut last_node_ids: Vec<(String, u64)> = Vec::new();
-    let mut last_rel_ids: Vec<(String, u64)> = Vec::new();
+    let mut last_node_ids: Vec<(Arc<str>, u64)> = Vec::new();
+    let mut last_rel_ids: Vec<(Arc<str>, u64)> = Vec::new();
     let mut last_bytes = 0usize;
     let mut input_rows = 0usize;
     let mut emitted_rows = 0usize;
@@ -297,16 +301,16 @@ pub fn stream_ordered_distinct_batches<P>(
                 last_node_ids.extend(
                     binding
                         .nodes
-                        .iter()
-                        .map(|(name, node)| (name.to_owned(), node.id.0)),
+                        .iter_arc()
+                        .map(|(name, node)| (name, node.id.0)),
                 );
             }
             if !binding.relationships.is_empty() {
                 last_rel_ids.extend(
                     binding
                         .relationships
-                        .iter()
-                        .map(|(name, rel)| (name.to_owned(), rel.id.0)),
+                        .iter_arc()
+                        .map(|(name, rel)| (name, rel.id.0)),
                 );
             }
             last_bytes = next_bytes;

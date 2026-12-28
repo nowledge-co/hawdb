@@ -654,3 +654,102 @@ fn ordered_distinct_distinguishes_graph_slots_by_entity_identity() {
     assert_eq!(actual[3].relationships.get("r").unwrap().id, RelId(20));
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn ordered_distinct_accounts_for_retained_long_slot_names_across_output_flush() {
+    use hawdb_storage_contracts::{NodeId, NodeRecord};
+
+    let long_alias = "a".repeat(4096);
+    let make_row = |id: u64| {
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.nodes.insert(
+            long_alias.clone(),
+            NodeRecord {
+                id: NodeId(id),
+                labels: std::collections::BTreeSet::new(),
+                properties: BTreeMap::new(),
+            },
+        );
+        binding
+    };
+
+    let directory = Directory::new();
+    let catalog = Catalog::default();
+
+    // Tight blocking cap below the 4 KiB retained slot name must refuse the
+    // row even though the slot key is shared via `Arc<str>` (which becomes
+    // solely owned by `last_node_ids` once the 1-row output batch flushes).
+    let mut tight_memory = memory(&directory, false);
+    tight_memory.query_memory_bytes = NonZeroUsize::new(16 * 1024).unwrap();
+    tight_memory.batch_rows = NonZeroUsize::new(1).unwrap();
+    tight_memory.batch_payload_bytes = NonZeroUsize::new(16 * 1024).unwrap();
+    tight_memory.blocking_operator_bytes = NonZeroUsize::new(2048).unwrap();
+    let tight_ledger = QueryMemoryLedger::for_query(&tight_memory, None).unwrap();
+    let tight_reports = Reports::default();
+    let mut tight_source = Rows(vec![make_row(1), make_row(2)]);
+    let err = stream_ordered_distinct_batches(
+        &(),
+        &mut tight_source,
+        BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &tight_memory,
+            memory_ledger: &tight_ledger,
+            task_context: None,
+            observer: &tight_reports,
+            graph: None,
+        },
+        ExecutionLimit::unlimited(),
+        &mut |_batch| Ok(BatchControl::Continue),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, HawDBError::ResourceBudgetExceeded(_)),
+        "expected blocking budget refusal for 4 KiB slot alias, got: {err}"
+    );
+    assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+
+    // With budget fitting one retained 4 KiB slot name, rows stream across
+    // 1-row output flushes (dropping each emitted batch immediately), report
+    // peak tracked bytes >= 4 KiB, and release all bytes at completion.
+    let mut fit_memory = memory(&directory, false);
+    fit_memory.query_memory_bytes = NonZeroUsize::new(16 * 1024).unwrap();
+    fit_memory.batch_rows = NonZeroUsize::new(1).unwrap();
+    fit_memory.batch_payload_bytes = NonZeroUsize::new(16 * 1024).unwrap();
+    fit_memory.blocking_operator_bytes = NonZeroUsize::new(6 * 1024).unwrap();
+    let fit_ledger = QueryMemoryLedger::for_query(&fit_memory, None).unwrap();
+    let fit_reports = Reports::default();
+    let mut fit_source = Rows(vec![make_row(1), make_row(1), make_row(2)]);
+    let mut emitted_ids = Vec::new();
+    stream_ordered_distinct_batches(
+        &(),
+        &mut fit_source,
+        BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &fit_memory,
+            memory_ledger: &fit_ledger,
+            task_context: None,
+            observer: &fit_reports,
+            graph: None,
+        },
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            for row in batch {
+                emitted_ids.push(row.nodes.get(long_alias.as_str()).unwrap().id);
+            }
+            // Emitted batch drops here so `last_node_ids` retains the sole
+            // `Arc<str>` reference until the next distinct row replaces it.
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(emitted_ids, vec![NodeId(1), NodeId(2)]);
+    let reports = fit_reports.0.borrow();
+    let report = reports.last().expect("distinct report");
+    assert!(
+        report.peak_tracked_bytes >= long_alias.len(),
+        "expected peak_tracked_bytes ({}) >= slot alias length ({})",
+        report.peak_tracked_bytes,
+        long_alias.len()
+    );
+    assert_eq!(fit_ledger.snapshot().used_bytes, 0);
+}
