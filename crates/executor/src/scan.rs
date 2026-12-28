@@ -2226,6 +2226,13 @@ pub fn single_node_binding(variable: &str, node: NodeRecord) -> Binding {
     node_binding(variable, node)
 }
 
+pub(crate) fn single_node_binding_shared(
+    variable: &std::sync::Arc<str>,
+    node: NodeRecord,
+) -> Binding {
+    node_binding_shared(variable, node)
+}
+
 /// Legacy placeholder constructor retained for source compatibility.
 /// It does not encode NULL identity. Nullable graph bindings use `Value::Null`
 /// in `Binding::values` and omit the node/relationship record.

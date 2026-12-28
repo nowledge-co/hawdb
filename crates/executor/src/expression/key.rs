@@ -344,13 +344,13 @@ fn entity_group_key(expression: &ProjectionExpression, binding: &Binding) -> Opt
     }
     binding
         .nodes
-        .get_shared(variable)
-        .map(|node| GroupKeyValue::Node(Arc::clone(node)))
+        .get_shared_cloned(variable)
+        .map(GroupKeyValue::Node)
         .or_else(|| {
             binding
                 .relationships
-                .get_shared(variable)
-                .map(|relationship| GroupKeyValue::Relationship(Arc::clone(relationship)))
+                .get_shared_cloned(variable)
+                .map(GroupKeyValue::Relationship)
         })
 }
 

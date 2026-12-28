@@ -428,9 +428,14 @@ pub fn stream_visited_node_batches(
         context.memory_ledger,
     );
     let mut emitted = 0usize;
+    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(variable);
     let mut consumer = |node| {
         runtime_checkpoint(context.task_context)?;
-        if batch.push(single_node_binding(variable, node), emit)? == BatchControl::Stop {
+        if batch.push(
+            crate::scan::single_node_binding_shared(&variable_key, node),
+            emit,
+        )? == BatchControl::Stop
+        {
             return Ok(ScanControl::Stop);
         }
         emitted = emitted.saturating_add(1);
@@ -1095,6 +1100,7 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
     let mut batch_bytes = 0usize;
     let mut permits: Vec<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> =
         Vec::new();
+    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(spec.variable);
     for id in &ids {
         runtime_checkpoint(context.task_context)?;
         if execution_limit.is_reached(emitted.saturating_add(batch.len())) {
@@ -1211,7 +1217,7 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
         if let Some((node, permit)) = read {
             batch_bytes = batch_bytes.saturating_add(permit.bytes());
             permits.push(permit);
-            batch.push(crate::scan::single_node_binding(spec.variable, node));
+            batch.push(crate::scan::single_node_binding_shared(&variable_key, node));
         }
     }
     if !batch.is_empty() && emit(batch)? == BatchControl::Stop {
