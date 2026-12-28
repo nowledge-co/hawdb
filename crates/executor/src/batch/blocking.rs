@@ -40,10 +40,12 @@ pub(super) fn stream_graph_match_batches(
         cloned
     });
     let effective_program = overridden.as_ref().unwrap_or(program);
+    let drop_import_column = crate::plan_analysis::active_graph_match_drop_import_column(plan);
     let mut source = RecursiveBindingBatchSource { context };
-    crate::graph_match::stream_graph_match(
+    crate::graph_match::stream_graph_match_with_options(
         effective_program,
         input,
+        drop_import_column,
         &mut source,
         context.store,
         context.kernel_context(),

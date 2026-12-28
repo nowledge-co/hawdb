@@ -3033,3 +3033,214 @@ fn thread_repair_stats_respects_execution_limit_and_bounds_memory() {
     assert_eq!(rows3[2].values["legacy_messages"], Value::Int(1));
     assert_eq!(rows3[2].values["COUNT(m)"], Value::Int(0));
 }
+
+#[test]
+fn graph_match_hash_join_drops_unreferenced_import_column_and_releases_keys() {
+    use hawdb_plan_cypher::{
+        GraphBindingImport, GraphEntityKind, GraphMatchHashJoin, GraphMatchNode, GraphMatchProgram,
+        GraphMatchStep,
+    };
+
+    let mut catalog = Catalog::default();
+    let person = catalog.get_or_create_label("Person");
+    let store = store::ReadFixture {
+        nodes: vec![
+            NodeRecord {
+                id: NodeId(1),
+                labels: [person].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(10)),
+                    ("bio".into(), Value::String("wide-payload-1".into())),
+                ]),
+            },
+            NodeRecord {
+                id: NodeId(2),
+                labels: [person].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(20)),
+                    ("bio".into(), Value::String("wide-payload-2".into())),
+                ]),
+            },
+        ],
+        relationships: Vec::new(),
+        ..Default::default()
+    };
+    let make_program =
+        |predicate: Option<Predicate>, residual_order: Vec<usize>| GraphMatchProgram {
+            imports: vec![GraphBindingImport {
+                variable: "f".into(),
+                column: "f".into(),
+                kind: GraphEntityKind::Node,
+            }],
+            introduced: Vec::new(),
+            projected_nodes: BTreeMap::from([(
+                "f".into(),
+                std::collections::BTreeSet::from(["id".to_string()]),
+            )]),
+            projected_relationships: BTreeMap::new(),
+            steps: vec![GraphMatchStep::Node(GraphMatchNode {
+                variable: "f".into(),
+                label: "Person".into(),
+                properties: BTreeMap::new(),
+            })],
+            predicate,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            optional: false,
+            hash_join: Some(GraphMatchHashJoin {
+                key: "f".into(),
+                build_conjuncts: Vec::new(),
+                residual_order,
+                residual_placed: 0,
+                probe_conjuncts: 0,
+            }),
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        };
+    let probe_input = Box::new(PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "f".into(),
+            expression: ProjectionExpression::Variable {
+                variable: "f".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::SeqNodeScan {
+            variable: "f".into(),
+            label: "Person".into(),
+        }),
+    });
+    let prop_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "fid".into(),
+            expression: ProjectionExpression::Property {
+                variable: "f".into(),
+                property: "id".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::GraphMatchExec {
+            program: make_program(None, Vec::new()),
+            input: Some(probe_input.clone()),
+        }),
+    };
+    let col_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "out_f".into(),
+            expression: ProjectionExpression::Column("f".into()),
+        }],
+        input: Box::new(PhysicalPlan::GraphMatchExec {
+            program: make_program(None, Vec::new()),
+            input: Some(probe_input.clone()),
+        }),
+    };
+    let var_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "out_f".into(),
+            expression: ProjectionExpression::Variable {
+                variable: "f".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::GraphMatchExec {
+            program: make_program(None, Vec::new()),
+            input: Some(probe_input.clone()),
+        }),
+    };
+    let distinct_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "fid".into(),
+            expression: ProjectionExpression::Property {
+                variable: "f".into(),
+                property: "id".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::DistinctExec {
+            input: Box::new(PhysicalPlan::GraphMatchExec {
+                program: make_program(None, Vec::new()),
+                input: Some(probe_input.clone()),
+            }),
+        }),
+    };
+    let residual_col_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "fid".into(),
+            expression: ProjectionExpression::Property {
+                variable: "f".into(),
+                property: "id".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::GraphMatchExec {
+            program: make_program(
+                Some(Predicate::ExpressionNotEq {
+                    expression: ProjectionExpression::Column("f".into()),
+                    value: ProjectionExpression::Literal(Value::Null),
+                }),
+                vec![0],
+            ),
+            input: Some(probe_input),
+        }),
+    };
+
+    fn inner_gm(plan: &PhysicalPlan) -> &PhysicalPlan {
+        match plan {
+            PhysicalPlan::ProjectExec { input, .. } => match input.as_ref() {
+                PhysicalPlan::DistinctExec { input } => input.as_ref(),
+                other => other,
+            },
+            other => other,
+        }
+    }
+    let ann_prop =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&prop_plan, &catalog, &store, true);
+    assert!(ann_prop.graph_match_drop_import_column(inner_gm(&prop_plan)));
+    let ann_col =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&col_plan, &catalog, &store, true);
+    assert!(!ann_col.graph_match_drop_import_column(inner_gm(&col_plan)));
+    let ann_var =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&var_plan, &catalog, &store, true);
+    assert!(!ann_var.graph_match_drop_import_column(inner_gm(&var_plan)));
+    let ann_distinct = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &distinct_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    assert!(!ann_distinct.graph_match_drop_import_column(inner_gm(&distinct_plan)));
+    let ann_residual = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &residual_col_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    assert!(!ann_residual.graph_match_drop_import_column(inner_gm(&residual_col_plan)));
+
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&prop_plan);
+    let mut rows = Vec::new();
+    run_plan_with_observer(
+        &prop_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    let mut fids: Vec<i64> = rows
+        .into_iter()
+        .map(|row| match row.values["fid"] {
+            Value::Int(v) => v,
+            ref other => panic!("unexpected fid: {other:?}"),
+        })
+        .collect();
+    fids.sort_unstable();
+    assert_eq!(fids, vec![10, 20]);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
