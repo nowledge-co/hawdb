@@ -9721,14 +9721,14 @@ impl<T> SmallUpdateItems<T> {
     }
 }
 
-enum SmallUpdates {
+enum SmallUpdateEntries<T> {
     Empty,
-    One(UpdateEntry),
-    Many(Vec<UpdateEntry>),
+    One(T),
+    Many(Vec<T>),
 }
 
-impl SmallUpdates {
-    fn push(&mut self, entry: UpdateEntry) {
+impl<T> SmallUpdateEntries<T> {
+    fn push(&mut self, entry: T) {
         match self {
             Self::Empty => *self = Self::One(entry),
             Self::One(_) => {
@@ -9741,7 +9741,7 @@ impl SmallUpdates {
         }
     }
 
-    fn iter(&self) -> impl Iterator<Item = &UpdateEntry> {
+    fn iter(&self) -> impl Iterator<Item = &T> {
         let (one, many) = match self {
             Self::Empty => (None, None),
             Self::One(entry) => (Some(entry), None),
@@ -9750,16 +9750,7 @@ impl SmallUpdates {
         one.into_iter().chain(many.into_iter().flatten())
     }
 
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut UpdateEntry> {
-        let (one, many) = match self {
-            Self::Empty => (None, None),
-            Self::One(entry) => (Some(entry), None),
-            Self::Many(entries) => (None, Some(entries.as_mut_slice())),
-        };
-        one.into_iter().chain(many.into_iter().flatten())
-    }
-
-    fn into_entries(self) -> impl Iterator<Item = UpdateEntry> {
+    fn into_entries(self) -> impl Iterator<Item = T> {
         let (one, many) = match self {
             Self::Empty => (None, None),
             Self::One(entry) => (Some(entry), None),
@@ -9911,23 +9902,22 @@ fn apply_update_small(
             work: context.work.clone(),
             memory: Default::default(),
         });
-    let update_context =
-        checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
-            work: context.work.clone(),
-            memory: Default::default(),
-        });
-    let mut controlled_updates: Vec<UpdateEntry> = Vec::new();
-    let mut inline_updates = SmallUpdates::Empty;
+    // Borrow an independent `Arc` snapshot of the source segment so Pass 1 can
+    // enforce `max_rows` before assignment evaluation and Pass 2 can externalize
+    // each reconstructed row immediately against `&mut state` without cloning
+    // matched `RelationalRow`s or staging unbounded raw overflow payloads.
+    // Dropped before `mutable_segment_with_allocations` so refcount is restored.
+    let source_segment = Arc::clone(
+        state
+            .segments
+            .get(table)
+            .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?,
+    );
+    let mut controlled_matched: Vec<(RelationalKey, &RelationalRow)> = Vec::new();
+    let mut inline_matched = SmallUpdateEntries::Empty;
     let mut matched_count = 0usize;
-    let segment = state
-        .segments
-        .get(table)
-        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
-    // Borrow rows directly from `&segment.rows` and defer overflow
-    // externalization until after this borrow ends, eliminating the full
-    // `RelationalRow::clone()` per matched row (#2163).
     for (old_key, row) in mutation_candidate_rows(
-        &segment.rows,
+        &source_segment.rows,
         &schema,
         predicate,
         primary_key_lookup,
@@ -9946,6 +9936,39 @@ fn apply_update_small(
                 limits.max_rows
             )));
         }
+        let matched_key = match &match_context {
+            Some(context) => old_key.clone_with_allocations(context)?,
+            None => old_key.clone(),
+        };
+        if let Some(context) = &match_context {
+            context
+                .push(&mut controlled_matched, (matched_key, row))
+                .map_err(RelationalError::from_admission)?;
+        } else {
+            inline_matched.push((matched_key, row));
+        }
+    }
+    if matched_count == 0 {
+        return Ok((0, Vec::new()));
+    }
+    let matched = if match_context.is_some() {
+        SmallUpdateEntries::Many(controlled_matched)
+    } else {
+        inline_matched
+    };
+    let update_context =
+        checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
+            work: context.work.clone(),
+            memory: Default::default(),
+        });
+    let mut controlled_updates: Vec<UpdateEntry> = match &update_context {
+        Some(context) => context
+            .vector_capacity(matched_count)
+            .map_err(RelationalError::from_admission)?,
+        None => Vec::new(),
+    };
+    let mut inline_updates = SmallUpdateEntries::Empty;
+    for (old_key, row) in matched.into_entries() {
         let replacement_context =
             checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
                 work: context.work.clone(),
@@ -9988,7 +10011,7 @@ fn apply_update_small(
                 unit.finish();
             }
         }
-        let updated =
+        let mut updated =
             RelationalRow::reconstruct_with_allocations(row, checkpoint_allocations, |ordinal| {
                 let mut chosen = None;
                 for (target, value) in replacements.as_slice_iter() {
@@ -9999,20 +10022,22 @@ fn apply_update_small(
                 Ok(chosen.unwrap_or_else(|| row.values()[ordinal].as_ref()))
             })?;
         validate_row(&schema, &updated)?;
+        // Externalize each reconstructed row immediately before building the
+        // next row so multi-row updates deduplicate large overflow payloads
+        // incrementally instead of staging raw copies across all matched rows.
+        overflow::externalize_row_with_allocations(
+            state,
+            &schema,
+            &mut updated,
+            overflow_config,
+            checkpoint_allocations,
+        )?;
         let (retained_old_key, new_key) = if touches_primary_key {
             let new_key =
                 row_key_with_allocations(&updated, &primary_key_positions, checkpoint_allocations)?;
-            let retained_old_key = match &update_context {
-                Some(context) => old_key.clone_with_allocations(context)?,
-                None => old_key.clone(),
-            };
-            (Some(retained_old_key), new_key)
+            (Some(old_key), new_key)
         } else {
-            let same_key = match &update_context {
-                Some(context) => old_key.clone_with_allocations(context)?,
-                None => old_key.clone(),
-            };
-            (None, same_key)
+            (None, old_key)
         };
         let entry = UpdateEntry {
             old_key: retained_old_key,
@@ -10020,27 +10045,19 @@ fn apply_update_small(
             row: updated,
         };
         if let Some(context) = &update_context {
-            context
-                .push(&mut controlled_updates, entry)
-                .map_err(RelationalError::from_admission)?;
+            let unit = context.start_unit().map_err(RelationalError::from_work)?;
+            controlled_updates.push(entry);
+            unit.finish();
         } else {
             inline_updates.push(entry);
         }
     }
-    let mut updates = if update_context.is_some() {
-        SmallUpdates::Many(controlled_updates)
+    drop(source_segment);
+    let updates = if update_context.is_some() {
+        SmallUpdateEntries::Many(controlled_updates)
     } else {
         inline_updates
     };
-    for entry in updates.iter_mut() {
-        overflow::externalize_row_with_allocations(
-            state,
-            &schema,
-            &mut entry.row,
-            overflow_config,
-            checkpoint_allocations,
-        )?;
-    }
     let returned_rows = if capture_mutation_outcome {
         updates
             .iter()

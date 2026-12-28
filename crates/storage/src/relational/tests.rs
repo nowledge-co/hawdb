@@ -8420,3 +8420,244 @@ fn apply_update_small_wal_and_checkpoint_reopen_consistency() {
         RelationalValue::Text(large)
     );
 }
+
+#[test]
+fn apply_update_small_bounds_peak_live_memory_for_repeated_large_overflow_replacements() {
+    let row_count = 256usize;
+    let payload_len = 64 * 1024 + 1;
+    let limits = RelationalMutationLimits {
+        max_rows: NonZeroUsize::new(1024).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let overflow = RelationalOverflowConfig {
+        threshold_bytes: 256,
+        ..RelationalOverflowConfig::default()
+    };
+    let store = RelationalStore::with_overflow_config(limits, overflow);
+    let replayed = RelationalStore::with_overflow_config(limits, overflow);
+    let mut setup_records = Vec::new();
+    let create_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::CreateTable(
+            make_apply_update_small_schema(),
+        )],
+    };
+    store
+        .commit_with_wal(create_tx, |_, rec| {
+            setup_records.push(rec.to_vec());
+            Ok(())
+        })
+        .expect("create table");
+    let insert_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::Insert {
+            table: "orders".into(),
+            rows: (1..=row_count as i64)
+                .map(|id| make_apply_update_small_row(id, 10, "init"))
+                .collect(),
+            mode: RelationalInsertMode::Error,
+        }],
+    };
+    store
+        .commit_with_wal(insert_tx, |_, rec| {
+            setup_records.push(rec.to_vec());
+            Ok(())
+        })
+        .expect("insert rows");
+    for record in &setup_records {
+        replayed
+            .replay_wal_record(record, RelationalDecodeLimits::wal())
+            .expect("replay setup");
+    }
+
+    let repeated_large = "L".repeat(payload_len);
+    let update_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::UpdateWhere {
+            table: "orders".into(),
+            assignments: vec![RelationalUpdateAssignment {
+                column: "note".into(),
+                value: RelationalUpdateValue::Value(RelationalValue::Text(repeated_large.clone())),
+            }],
+            predicate: RelationalPredicate::Compare {
+                column: "grp".into(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(10),
+            },
+        }],
+    };
+
+    // 256 * 64 KiB = 16 MiB if raw strings were staged before externalization.
+    // Per-row externalization deduplicates every row into one shared overflow
+    // segment before reconstructing the next row, keeping peak live >64 KiB
+    // heap allocations well below 1 MiB for both normal commit and WAL replay.
+    let mut update_wal = Vec::new();
+    let obs = crate::test_allocator::AllocationObservation::start();
+    store
+        .commit_with_wal(update_tx, |_, rec| {
+            update_wal = rec.to_vec();
+            Ok(())
+        })
+        .expect("multi-row overflow update");
+    let commit_peak_live = obs.finish_peak_live_bytes();
+    assert!(
+        commit_peak_live < 1024 * 1024,
+        "expected per-row overflow externalization to keep commit peak live >64 KiB bytes < 1 MiB, got {commit_peak_live}"
+    );
+
+    let replay_obs = crate::test_allocator::AllocationObservation::start();
+    replayed
+        .replay_wal_record(&update_wal, RelationalDecodeLimits::wal())
+        .expect("replay multi-row overflow update");
+    let replay_peak_live = replay_obs.finish_peak_live_bytes();
+    assert!(
+        replay_peak_live < 1024 * 1024,
+        "expected per-row overflow externalization to keep replay peak live >64 KiB bytes < 1 MiB, got {replay_peak_live}"
+    );
+
+    let src_snap = store.snapshot().expect("source snapshot");
+    let wal_snap = replayed.snapshot().expect("replayed snapshot");
+    assert_eq!(src_snap.value().overflow_segment_count(), 1);
+    assert_eq!(wal_snap.value().overflow_segment_count(), 1);
+    for id in [1_i64, (row_count / 2) as i64, row_count as i64] {
+        let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+        assert_eq!(
+            src_snap
+                .value()
+                .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+                .expect("src hydrate")
+                .expect("row exists")
+                .values()[6],
+            RelationalValue::Text(repeated_large.clone())
+        );
+        assert_eq!(
+            wal_snap
+                .value()
+                .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+                .expect("wal hydrate")
+                .expect("row exists")
+                .values()[6],
+            RelationalValue::Text(repeated_large.clone())
+        );
+    }
+}
+
+#[test]
+fn apply_update_small_preserves_max_rows_error_precedence_over_assignment_overflow() {
+    let seed_limits = RelationalMutationLimits {
+        max_rows: NonZeroUsize::new(4).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let tight_limits = RelationalMutationLimits {
+        max_rows: NonZeroUsize::new(1).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let seed_store =
+        RelationalStore::with_overflow_config(seed_limits, RelationalOverflowConfig::default());
+    seed_store
+        .commit(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(make_apply_update_small_schema()),
+                    RelationalWrite::Insert {
+                        table: "orders".into(),
+                        rows: vec![
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(1),
+                                RelationalValue::BigInt(10),
+                                RelationalValue::BigInt(i64::MAX),
+                                RelationalValue::BigInt(2),
+                                RelationalValue::Text("row1".into()),
+                                RelationalValue::Boolean(false),
+                                RelationalValue::Text("n1".into()),
+                            ]),
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(2),
+                                RelationalValue::BigInt(10),
+                                RelationalValue::BigInt(5),
+                                RelationalValue::BigInt(2),
+                                RelationalValue::Text("row2".into()),
+                                RelationalValue::Boolean(false),
+                                RelationalValue::Text("n2".into()),
+                            ]),
+                        ],
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            |_, _| Ok(()),
+        )
+        .expect("seed store");
+    let checkpoint = seed_store.encode_checkpoint().expect("encode seeded state");
+    let store = RelationalStore::from_checkpoint(
+        &checkpoint,
+        RelationalDecodeLimits::checkpoint(),
+        tight_limits,
+        RelationalOverflowConfig::default(),
+    )
+    .expect("load store with max_rows=1");
+    let before = store.snapshot().expect("before snapshot");
+    let before_epoch = before.epoch();
+
+    // Two rows match `grp = 10` while `max_rows = 1`. Row 1's `c1 + 1` would
+    // overflow BIGINT if evaluated eagerly; the `max_rows` admission error must
+    // still win and leave table state and epoch untouched.
+    let err = store
+        .commit(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "orders".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "c1".into(),
+                        value: RelationalUpdateValue::BigIntArithmetic {
+                            left: RelationalBigIntOperand::Column("c1".into()),
+                            operator: RelationalBigIntArithmeticOperator::Add,
+                            right: RelationalBigIntOperand::Value(RelationalValue::BigInt(1)),
+                        },
+                    }],
+                    predicate: RelationalPredicate::Compare {
+                        column: "grp".into(),
+                        op: RelationalComparisonOp::Eq,
+                        value: RelationalValue::BigInt(10),
+                    },
+                }],
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SnapshotCommitError::Stage(RelationalError::Admission(ref msg))
+                if msg.contains("max_rows")
+        ),
+        "expected max_rows admission error before assignment overflow, got: {err:?}"
+    );
+
+    let after = store.snapshot().expect("after snapshot");
+    assert_eq!(after.epoch(), before_epoch);
+    assert_eq!(after.value().row_count("orders"), 2);
+    assert_eq!(
+        after
+            .value()
+            .hydrate_row(
+                "orders",
+                &RelationalKey(vec![RelationalValue::BigInt(1)]),
+                &mut RelationalHydrationBudget::default(),
+            )
+            .expect("row 1")
+            .expect("present")
+            .values()[2],
+        RelationalValue::BigInt(i64::MAX)
+    );
+    assert_eq!(
+        after
+            .value()
+            .hydrate_row(
+                "orders",
+                &RelationalKey(vec![RelationalValue::BigInt(2)]),
+                &mut RelationalHydrationBudget::default(),
+            )
+            .expect("row 2")
+            .expect("present")
+            .values()[2],
+        RelationalValue::BigInt(5)
+    );
+}
