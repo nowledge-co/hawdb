@@ -9659,6 +9659,182 @@ fn apply_update(
     )
 }
 
+const SMALL_UPDATE_ASSIGNMENTS: usize = 4;
+
+struct UpdateEntry {
+    /// Set only when an assignment may change a primary-key column.
+    old_key: Option<RelationalKey>,
+    new_key: RelationalKey,
+    row: RelationalRow,
+}
+
+enum SmallUpdateItems<T> {
+    Inline {
+        items: [Option<T>; SMALL_UPDATE_ASSIGNMENTS],
+        len: usize,
+    },
+    Heap(Vec<T>),
+}
+
+impl<T> SmallUpdateItems<T> {
+    fn new(expected_len: usize) -> Self {
+        if expected_len <= SMALL_UPDATE_ASSIGNMENTS {
+            Self::Inline {
+                items: [const { None }; SMALL_UPDATE_ASSIGNMENTS],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(expected_len))
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { items, len } if *len < SMALL_UPDATE_ASSIGNMENTS => {
+                items[*len] = Some(value);
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut heap = Vec::with_capacity((*len).saturating_add(1));
+                for slot in &mut items[..*len] {
+                    if let Some(item) = slot.take() {
+                        heap.push(item);
+                    }
+                }
+                heap.push(value);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push(value),
+        }
+    }
+
+    fn as_slice_iter(&self) -> impl Iterator<Item = &T> {
+        let (inline, heap) = match self {
+            Self::Inline { items, len } => (Some(&items[..*len]), None),
+            Self::Heap(heap) => (None, Some(heap.as_slice())),
+        };
+        inline
+            .into_iter()
+            .flatten()
+            .filter_map(Option::as_ref)
+            .chain(heap.into_iter().flatten())
+    }
+}
+
+enum SmallUpdates {
+    Empty,
+    One(UpdateEntry),
+    Many(Vec<UpdateEntry>),
+}
+
+impl SmallUpdates {
+    fn push(&mut self, entry: UpdateEntry) {
+        match self {
+            Self::Empty => *self = Self::One(entry),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, entry]);
+            }
+            Self::Many(entries) => entries.push(entry),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &UpdateEntry> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(entry) => (Some(entry), None),
+            Self::Many(entries) => (None, Some(entries.as_slice())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut UpdateEntry> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(entry) => (Some(entry), None),
+            Self::Many(entries) => (None, Some(entries.as_mut_slice())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    fn into_entries(self) -> impl Iterator<Item = UpdateEntry> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(entry) => (Some(entry), None),
+            Self::Many(entries) => (None, Some(entries.into_iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+}
+
+fn resolve_update_assignment<'a>(
+    schema: &RelationalTableSchema,
+    assignment: &'a RelationalUpdateAssignment,
+    assignment_context: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<(usize, ResolvedUpdateValue<'a>), RelationalError> {
+    let target = schema.column_position(&assignment.column).ok_or_else(|| {
+        RelationalError::Schema(format!(
+            "UPDATE assignment references unknown column {}",
+            assignment.column
+        ))
+    })?;
+    let value = match &assignment.value {
+        RelationalUpdateValue::Numeric(expression) => {
+            let expression = expression.compile(schema, assignment_context)?;
+            if !schema.columns[target]
+                .scalar_type
+                .logical_type()
+                .is_numeric()
+                || expression
+                    .result_type
+                    .is_some_and(|kind| !kind.is_numeric())
+            {
+                return Err(RelationalError::Schema(
+                    "numeric assignment requires numeric operands and target".into(),
+                ));
+            }
+            ResolvedUpdateValue::Numeric(expression)
+        }
+        RelationalUpdateValue::Column(column) => {
+            let source = schema.column_position(column).ok_or_else(|| {
+                RelationalError::Schema(format!(
+                    "UPDATE assignment references unknown source column {column}"
+                ))
+            })?;
+            if schema.columns[target].scalar_type != schema.columns[source].scalar_type {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE assignment from {column} has an incompatible type"
+                )));
+            }
+            ResolvedUpdateValue::Column(source)
+        }
+        RelationalUpdateValue::Value(value) => {
+            validate_value_type(&schema.columns[target], value)?;
+            ResolvedUpdateValue::Value(value)
+        }
+        RelationalUpdateValue::BigIntArithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            if schema.columns[target].scalar_type != RelationalScalarType::BigInt {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE arithmetic assignment target {} must be BIGINT",
+                    assignment.column
+                )));
+            }
+            ResolvedUpdateValue::BigIntArithmetic {
+                left: resolve_bigint_operand(schema, left)?,
+                operator: *operator,
+                right: resolve_bigint_operand(schema, right)?,
+            }
+        }
+    };
+    Ok((target, value))
+}
+
 fn apply_update_small(
     state: &mut RelationalState,
     table: &str,
@@ -9693,82 +9869,64 @@ fn apply_update_small(
             work: context.work.clone(),
             memory: Default::default(),
         });
-    let resolved = collect_results_with_allocations(
-        assignments.iter().map(|assignment| {
-            let target = schema.column_position(&assignment.column).ok_or_else(|| {
-                RelationalError::Schema(format!(
-                    "UPDATE assignment references unknown column {}",
-                    assignment.column
-                ))
-            })?;
-            let value = match &assignment.value {
-                RelationalUpdateValue::Numeric(expression) => {
-                    let expression = expression.compile(&schema, assignment_context.as_ref())?;
-                    if !schema.columns[target]
-                        .scalar_type
-                        .logical_type()
-                        .is_numeric()
-                        || expression
-                            .result_type
-                            .is_some_and(|kind| !kind.is_numeric())
-                    {
-                        return Err(RelationalError::Schema(
-                            "numeric assignment requires numeric operands and target".into(),
-                        ));
-                    }
-                    ResolvedUpdateValue::Numeric(expression)
-                }
-                RelationalUpdateValue::Column(column) => {
-                    let source = schema.column_position(column).ok_or_else(|| {
-                        RelationalError::Schema(format!(
-                            "UPDATE assignment references unknown source column {column}"
-                        ))
-                    })?;
-                    if schema.columns[target].scalar_type != schema.columns[source].scalar_type {
-                        return Err(RelationalError::Schema(format!(
-                            "UPDATE assignment from {column} has an incompatible type"
-                        )));
-                    }
-                    ResolvedUpdateValue::Column(source)
-                }
-                RelationalUpdateValue::Value(value) => {
-                    validate_value_type(&schema.columns[target], value)?;
-                    ResolvedUpdateValue::Value(value)
-                }
-                RelationalUpdateValue::BigIntArithmetic {
-                    left,
-                    operator,
-                    right,
-                } => {
-                    if schema.columns[target].scalar_type != RelationalScalarType::BigInt {
-                        return Err(RelationalError::Schema(format!(
-                            "UPDATE arithmetic assignment target {} must be BIGINT",
-                            assignment.column
-                        )));
-                    }
-                    ResolvedUpdateValue::BigIntArithmetic {
-                        left: resolve_bigint_operand(&schema, left)?,
-                        operator: *operator,
-                        right: resolve_bigint_operand(&schema, right)?,
-                    }
-                }
-            };
-            Ok((target, value))
-        }),
-        assignments.len(),
-        assignment_context.as_ref(),
-    )?;
-    let segment = state
-        .segments
-        .get(table)
-        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+    let resolved = if assignment_context.is_some() || assignments.len() > SMALL_UPDATE_ASSIGNMENTS {
+        SmallUpdateItems::Heap(collect_results_with_allocations(
+            assignments.iter().map(|assignment| {
+                resolve_update_assignment(&schema, assignment, assignment_context.as_ref())
+            }),
+            assignments.len(),
+            assignment_context.as_ref(),
+        )?)
+    } else {
+        let mut items = SmallUpdateItems::new(assignments.len());
+        for assignment in assignments {
+            items.push(resolve_update_assignment(
+                &schema,
+                assignment,
+                assignment_context.as_ref(),
+            )?);
+        }
+        items
+    };
+    let touches_primary_key = !schema.primary_key.is_empty()
+        && resolved.as_slice_iter().any(|(target, _)| {
+            let target_name = &schema.columns[*target].name;
+            schema.primary_key.iter().any(|pk| pk == target_name)
+        });
+    let primary_key_positions = if touches_primary_key {
+        column_positions_with_allocations(
+            &schema,
+            &schema.primary_key,
+            assignment_context.as_ref(),
+        )?
+    } else {
+        Vec::new()
+    };
+    let resolved_len = match &resolved {
+        SmallUpdateItems::Inline { len, .. } => *len,
+        SmallUpdateItems::Heap(heap) => heap.len(),
+    };
     let match_context =
         checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
             memory: Default::default(),
         });
-    let mut matched = Vec::new();
-    for (key, row) in mutation_candidate_rows(
+    let update_context =
+        checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
+            work: context.work.clone(),
+            memory: Default::default(),
+        });
+    let mut controlled_updates: Vec<UpdateEntry> = Vec::new();
+    let mut inline_updates = SmallUpdates::Empty;
+    let mut matched_count = 0usize;
+    let segment = state
+        .segments
+        .get(table)
+        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+    // Borrow rows directly from `&segment.rows` and defer overflow
+    // externalization until after this borrow ends, eliminating the full
+    // `RelationalRow::clone()` per matched row (#2163).
+    for (old_key, row) in mutation_candidate_rows(
         &segment.rows,
         &schema,
         predicate,
@@ -9776,58 +9934,36 @@ fn apply_update_small(
         match_context.as_ref(),
     )? {
         if let Some(tracker) = replay_access_tracker.as_deref_mut() {
-            tracker.record(table, key)?;
+            tracker.record(table, old_key)?;
         }
-        if predicate_truth(&schema, row, predicate)? == Some(true) {
-            let matched_key = match &match_context {
-                Some(context) => key.clone_with_allocations(context)?,
-                None => key.clone(),
-            };
-            match &match_context {
-                Some(context) => context
-                    .push(&mut matched, (matched_key, row.clone()))
-                    .map_err(RelationalError::from_admission)?,
-                None => matched.push((matched_key, row.clone())),
-            }
-            if matched.len() > limits.max_rows.get() {
-                return Err(RelationalError::Admission(format!(
-                    "relational UPDATE affects more than max_rows {}",
-                    limits.max_rows
-                )));
-            }
+        if predicate_truth(&schema, row, predicate)? != Some(true) {
+            continue;
         }
-    }
-    let primary_key_positions = column_positions_with_allocations(
-        &schema,
-        &schema.primary_key,
-        assignment_context.as_ref(),
-    )?;
-    let update_context =
-        checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
-            work: context.work.clone(),
-            memory: Default::default(),
-        });
-    let mut updates = match &update_context {
-        Some(context) => context
-            .vector_capacity(matched.len())
-            .map_err(RelationalError::from_admission)?,
-        None => Vec::with_capacity(matched.len()),
-    };
-    for (old_key, row) in &matched {
+        matched_count += 1;
+        if matched_count > limits.max_rows.get() {
+            return Err(RelationalError::Admission(format!(
+                "relational UPDATE affects more than max_rows {}",
+                limits.max_rows
+            )));
+        }
         let replacement_context =
             checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
                 work: context.work.clone(),
                 memory: Default::default(),
             });
-        let mut replacements = match &replacement_context {
-            Some(context) => context
-                .vector_capacity(resolved.len())
-                .map_err(RelationalError::from_admission)?,
-            None => Vec::with_capacity(resolved.len()),
-        };
+        let mut replacements: SmallUpdateItems<(usize, RelationalValueRef<'_>)> =
+            if let Some(context) = &replacement_context {
+                SmallUpdateItems::Heap(
+                    context
+                        .vector_capacity(resolved_len)
+                        .map_err(RelationalError::from_admission)?,
+                )
+            } else {
+                SmallUpdateItems::new(resolved_len)
+            };
         // Evaluate every assignment in source order, including one overwritten
         // later, so arithmetic errors keep the ordinary transaction contract.
-        for (target, value) in &resolved {
+        for (target, value) in resolved.as_slice_iter() {
             let value = match value {
                 ResolvedUpdateValue::Numeric(expression) => {
                     expression.assignment(row, schema.columns[*target].scalar_type)?
@@ -9852,45 +9988,63 @@ fn apply_update_small(
                 unit.finish();
             }
         }
-        let mut updated =
+        let updated =
             RelationalRow::reconstruct_with_allocations(row, checkpoint_allocations, |ordinal| {
-                Ok(replacements
-                    .iter()
-                    .rev()
-                    .find(|(target, _)| *target == ordinal)
-                    .map_or_else(|| row.values()[ordinal].as_ref(), |(_, value)| *value))
+                let mut chosen = None;
+                for (target, value) in replacements.as_slice_iter() {
+                    if *target == ordinal {
+                        chosen = Some(*value);
+                    }
+                }
+                Ok(chosen.unwrap_or_else(|| row.values()[ordinal].as_ref()))
             })?;
         validate_row(&schema, &updated)?;
+        let (retained_old_key, new_key) = if touches_primary_key {
+            let new_key =
+                row_key_with_allocations(&updated, &primary_key_positions, checkpoint_allocations)?;
+            let retained_old_key = match &update_context {
+                Some(context) => old_key.clone_with_allocations(context)?,
+                None => old_key.clone(),
+            };
+            (Some(retained_old_key), new_key)
+        } else {
+            let same_key = match &update_context {
+                Some(context) => old_key.clone_with_allocations(context)?,
+                None => old_key.clone(),
+            };
+            (None, same_key)
+        };
+        let entry = UpdateEntry {
+            old_key: retained_old_key,
+            new_key,
+            row: updated,
+        };
+        if let Some(context) = &update_context {
+            context
+                .push(&mut controlled_updates, entry)
+                .map_err(RelationalError::from_admission)?;
+        } else {
+            inline_updates.push(entry);
+        }
+    }
+    let mut updates = if update_context.is_some() {
+        SmallUpdates::Many(controlled_updates)
+    } else {
+        inline_updates
+    };
+    for entry in updates.iter_mut() {
         overflow::externalize_row_with_allocations(
             state,
             &schema,
-            &mut updated,
+            &mut entry.row,
             overflow_config,
             checkpoint_allocations,
         )?;
-        let new_key = if primary_key_positions.is_empty() {
-            clone_key_with_allocations(old_key, checkpoint_allocations)?
-        } else {
-            row_key_with_allocations(&updated, &primary_key_positions, checkpoint_allocations)?
-        };
-        let retained_old_key = match &update_context {
-            Some(context) => old_key.clone_with_allocations(context)?,
-            None => old_key.clone(),
-        };
-        let unit = update_context
-            .as_ref()
-            .map(|context| context.start_unit())
-            .transpose()
-            .map_err(RelationalError::from_work)?;
-        updates.push((retained_old_key, new_key, updated));
-        if let Some(unit) = unit {
-            unit.finish();
-        }
     }
     let returned_rows = if capture_mutation_outcome {
         updates
             .iter()
-            .map(|(_, _, row)| overflow::hydrate_row(state, row, outcome_hydration, None))
+            .map(|entry| overflow::hydrate_row(state, &entry.row, outcome_hydration, None))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
@@ -9900,35 +10054,41 @@ fn apply_update_small(
         .get_mut(table)
         .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
     let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-    let all_in_place = updates
-        .iter()
-        .all(|(old_key, new_key, _)| old_key == new_key);
+    let all_in_place = !touches_primary_key
+        || updates
+            .iter()
+            .all(|entry| entry.old_key.as_ref() == Some(&entry.new_key));
     if all_in_place {
         // Non-PK updates replace rows in place without a remove+insert cycle:
         // this skips one redundant CoW page clone per update and lets
         // `RelationalRowPages::insert` preserve shared pages on no-op updates (#2163).
-        for (_, new_key, row) in updates {
+        for entry in updates.into_entries() {
             insert_changed_key_small_with_allocations(
                 &mut changed_keys,
-                &new_key,
+                &entry.new_key,
                 checkpoint_allocations,
             )?;
             if let Some(context) = checkpoint_allocations {
                 segment
                     .rows
-                    .prepare_checkpoint_copy_for_key(&new_key, &context.work)?;
+                    .prepare_checkpoint_copy_for_key(&entry.new_key, &context.work)?;
             }
-            let replaced =
-                segment
-                    .rows
-                    .insert_with_allocations(new_key, row, checkpoint_allocations)?;
+            let replaced = segment.rows.insert_with_allocations(
+                entry.new_key,
+                entry.row,
+                checkpoint_allocations,
+            )?;
             debug_assert!(
                 replaced.is_some(),
                 "in-place UPDATE must replace an existing row in table {table}"
             );
         }
     } else {
-        for (old_key, _, _) in &updates {
+        for entry in updates.iter() {
+            let old_key = entry
+                .old_key
+                .as_ref()
+                .expect("PK updates retain the previous key");
             insert_changed_key_small_with_allocations(
                 &mut changed_keys,
                 old_key,
@@ -9941,15 +10101,15 @@ fn apply_update_small(
             }
             segment.rows.remove(old_key);
         }
-        for (_, new_key, row) in updates {
+        for entry in updates.into_entries() {
             insert_changed_key_small_with_allocations(
                 &mut changed_keys,
-                &new_key,
+                &entry.new_key,
                 checkpoint_allocations,
             )?;
             if segment
                 .rows
-                .insert_with_allocations(new_key, row, checkpoint_allocations)?
+                .insert_with_allocations(entry.new_key, entry.row, checkpoint_allocations)?
                 .is_some()
             {
                 return Err(RelationalError::Constraint(format!(
@@ -9958,7 +10118,7 @@ fn apply_update_small(
             }
         }
     }
-    Ok((matched.len(), returned_rows))
+    Ok((matched_count, returned_rows))
 }
 
 fn push_cloned_key_with_allocations(
