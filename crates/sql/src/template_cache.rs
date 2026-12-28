@@ -268,7 +268,10 @@ impl RelationalPlanTemplateCache {
             entries.queries.record_bypass();
             if matches!(
                 template.statement,
-                SqlStatement::Insert(_) | SqlStatement::Update(_) | SqlStatement::Delete(_)
+                SqlStatement::Insert(_)
+                    | SqlStatement::InsertOverriding { .. }
+                    | SqlStatement::Update(_)
+                    | SqlStatement::Delete(_)
             ) {
                 if let Some(charge) = mutation_retention::heap_charge(&key, &template) {
                     entries.mutations.insert_weighted(
@@ -333,6 +336,7 @@ fn is_cacheable_query(statement: &SqlStatement) -> bool {
             )
         }
         SqlStatement::Insert(_)
+        | SqlStatement::InsertOverriding { .. }
         | SqlStatement::CreateMaterializedView(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)

@@ -14,7 +14,7 @@ use std::mem::{align_of, size_of};
 
 pub(super) fn heap_charge(key: &String, template: &PreparedPostgresStatement) -> Option<usize> {
     let statement = match &template.statement {
-        SqlStatement::Insert(insert) => sum([
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => sum([
             table(&insert.table),
             vector(&insert.columns, string),
             vector(&insert.rows, |row| vector(row, value)),
@@ -146,7 +146,7 @@ fn expression(expr: &Expr) -> Option<usize> {
     match &expr.kind {
         ExprKind::Column(item) => column(item),
         ExprKind::Value(item) => value(item),
-        ExprKind::CurrentTimestamp(_) => Some(0),
+        ExprKind::CurrentTimestamp(_) | ExprKind::Default => Some(0),
         ExprKind::Arithmetic { left, right, .. }
         | ExprKind::JsonExtract { left, right, .. }
         | ExprKind::And(left, right)

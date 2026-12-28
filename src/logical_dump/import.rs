@@ -589,6 +589,7 @@ fn default_sql(column: &Column) -> Result<Option<String>> {
                 "LOCALTIMESTAMP"
             }
         )),
+        Some(ColumnDefault::Identity { .. }) => None,
         Some(ColumnDefault::Literal(literal)) => Some(match value::decode(literal)? {
             Value::Null => "NULL".to_string(),
             Value::Bool(true) => "TRUE".to_string(),
@@ -705,7 +706,18 @@ fn create_table_sql(table: &Table) -> Result<String> {
         if !column.nullable {
             part.push_str(" NOT NULL");
         }
-        if let Some(default) = default_sql(column)? {
+        if let Some(ColumnDefault::Identity {
+            always,
+            increment,
+            next_value,
+            ..
+        }) = &column.default
+        {
+            let mode = if *always { "ALWAYS" } else { "BY DEFAULT" };
+            part.push_str(&format!(
+                " GENERATED {mode} AS IDENTITY (START WITH {next_value} INCREMENT BY {increment})"
+            ));
+        } else if let Some(default) = default_sql(column)? {
             part.push_str(" DEFAULT ");
             part.push_str(&default);
         }
@@ -1238,8 +1250,18 @@ impl Target {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let overriding = if table.columns.iter().any(|column| {
+            matches!(
+                column.default,
+                Some(ColumnDefault::Identity { always: true, .. })
+            )
+        }) {
+            " OVERRIDING SYSTEM VALUE"
+        } else {
+            ""
+        };
         let sql = format!(
-            "INSERT INTO {} ({columns}) VALUES {tuples}",
+            "INSERT INTO {} ({columns}){overriding} VALUES {tuples}",
             quote_identifier(&table.name)
         );
         let rows = batch.len() as u64;

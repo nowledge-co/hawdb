@@ -109,12 +109,23 @@ pub(super) fn build() -> Result<Grammar, String> {
                 r("Name"),
                 o(r("HawInsertAlias")),
                 o(r("HawNames")),
+                o(r("HawOverriding")),
                 r("HawInsertSource"),
                 o(r("HawConflict")),
                 o(r("HawReturning")),
                 o(r("HawMutationTail")),
             ]),
         ),
+        (
+            "HawOverriding",
+            s(vec![
+                k("OVERRIDING"),
+                c(vec![r("HawOverridingSystem"), r("HawOverridingUser")]),
+                k("VALUE"),
+            ]),
+        ),
+        ("HawOverridingSystem", k("SYSTEM")),
+        ("HawOverridingUser", k("USER")),
         ("HawInto", k("INTO")),
         ("HawTableKeyword", k("TABLE")),
         (
@@ -144,6 +155,7 @@ pub(super) fn build() -> Result<Grammar, String> {
         (
             "HawInsertValue",
             c(vec![
+                r("HawDefaultKeyword"),
                 s(vec![
                     r("HawInsertLiteral"),
                     E::Ahead(
@@ -154,6 +166,7 @@ pub(super) fn build() -> Result<Grammar, String> {
                 r("Or"),
             ]),
         ),
+        ("HawDefaultKeyword", k("DEFAULT")),
         (
             "HawInsertLiteral",
             c(vec![
@@ -299,6 +312,7 @@ pub(super) fn build() -> Result<Grammar, String> {
             "HawType",
             s(vec![
                 c(vec![
+                    r("HawSerialType"),
                     r("HawIntegerType"),
                     r("HawDoubleType"),
                     r("HawFloatType"),
@@ -308,6 +322,17 @@ pub(super) fn build() -> Result<Grammar, String> {
                     r("HawCustomType"),
                 ]),
                 many(r("HawArrayType")),
+            ]),
+        ),
+        (
+            "HawSerialType",
+            kw(&[
+                "BIGSERIAL",
+                "SERIAL8",
+                "SERIAL",
+                "SERIAL4",
+                "SMALLSERIAL",
+                "SERIAL2",
             ]),
         ),
         (
@@ -383,6 +408,7 @@ pub(super) fn build() -> Result<Grammar, String> {
                     r("HawNotNull"),
                     r("HawNull"),
                     r("HawDefault"),
+                    r("HawGeneratedIdentity"),
                     r("HawPrimaryColumn"),
                     r("HawUnique"),
                     r("HawReference"),
@@ -397,6 +423,34 @@ pub(super) fn build() -> Result<Grammar, String> {
         ("HawNotNull", s(vec![k("NOT"), k("NULL")])),
         ("HawNull", k("NULL")),
         ("HawDefault", s(vec![k("DEFAULT"), r("Or")])),
+        (
+            "HawGeneratedIdentity",
+            s(vec![
+                k("GENERATED"),
+                c(vec![r("HawIdentityAlways"), r("HawIdentityByDefault")]),
+                k("AS"),
+                k("IDENTITY"),
+                o(group(many(r("HawIdentityOption")))),
+            ]),
+        ),
+        ("HawIdentityAlways", k("ALWAYS")),
+        ("HawIdentityByDefault", s(vec![k("BY"), k("DEFAULT")])),
+        (
+            "HawIdentityOption",
+            c(vec![r("HawIdentityStart"), r("HawIdentityIncrement")]),
+        ),
+        (
+            "HawIdentityStart",
+            s(vec![k("START"), o(k("WITH")), r("HawSignedInt")]),
+        ),
+        (
+            "HawIdentityIncrement",
+            s(vec![k("INCREMENT"), o(k("BY")), r("HawSignedInt")]),
+        ),
+        (
+            "HawSignedInt",
+            s(vec![o(c(vec![t(T::Plus), t(T::Minus)])), r("Number")]),
+        ),
         ("HawPrimaryColumn", s(vec![k("PRIMARY"), k("KEY")])),
         (
             "HawColumnUnsupported",

@@ -1,0 +1,304 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! PostgreSQL 18.0 `GENERATED { BY DEFAULT | ALWAYS } AS IDENTITY` and
+//! `BIGSERIAL`/`SERIAL` column tests including WAL replay, checkpoint/reopen
+//! across `Materialized` and `OutOfCore + DemandPaged`, and `ConcurrentDatabase`.
+
+use super::*;
+use crate::ConcurrentDatabase;
+use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(prefix: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("hawdb_{prefix}_{}_{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn identity_by_default_always_and_bigserial_match_pg18_semantics() {
+    let mut db = Database::new();
+
+    // 1) BIGSERIAL + SERIAL + SMALLSERIAL
+    db.query_sql(
+        "CREATE TABLE messages (
+            id BIGSERIAL PRIMARY KEY,
+            seq SERIAL NOT NULL,
+            body TEXT DEFAULT 'empty'
+        )",
+    )
+    .unwrap();
+    let r1 = db
+        .query_sql(
+            "INSERT INTO messages (body) VALUES ('hello'), ('world') RETURNING id, seq, body",
+        )
+        .unwrap();
+    assert_eq!(r1.rows.len(), 2);
+    assert_eq!(r1.rows[0]["id"], Value::Int(1));
+    assert_eq!(r1.rows[0]["seq"], Value::Int(1));
+    assert_eq!(r1.rows[1]["id"], Value::Int(2));
+    assert_eq!(r1.rows[1]["seq"], Value::Int(2));
+
+    // Explicit value on BIGSERIAL does NOT reset/advance the sequence (PG 18.0 semantics)
+    db.query_sql("INSERT INTO messages (id, seq, body) VALUES (100, 50, 'custom')")
+        .unwrap();
+    let r2 = db
+        .query_sql("INSERT INTO messages DEFAULT VALUES RETURNING id, seq, body")
+        .unwrap();
+    assert_eq!(r2.rows[0]["id"], Value::Int(3));
+    assert_eq!(r2.rows[0]["seq"], Value::Int(3));
+    assert_eq!(r2.rows[0]["body"], Value::String("empty".into()));
+
+    // Deleting highest row does NOT reuse sequence value
+    db.query_sql("DELETE FROM messages WHERE id >= 3").unwrap();
+    let r3 = db
+        .query_sql("INSERT INTO messages (id, body) VALUES (DEFAULT, 'after_delete') RETURNING id")
+        .unwrap();
+    assert_eq!(r3.rows[0]["id"], Value::Int(4));
+
+    // 2) GENERATED ALWAYS AS IDENTITY with custom START WITH & INCREMENT BY
+    db.query_sql(
+        "CREATE TABLE audit (
+            id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5) PRIMARY KEY,
+            note TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    let a1 = db
+        .query_sql("INSERT INTO audit (note) VALUES ('first'), ('second') RETURNING id")
+        .unwrap();
+    assert_eq!(a1.rows[0]["id"], Value::Int(10));
+    assert_eq!(a1.rows[1]["id"], Value::Int(15));
+
+    // Explicit non-DEFAULT value is refused on GENERATED ALWAYS
+    let always_err = db
+        .query_sql("INSERT INTO audit (id, note) VALUES (99, 'bad')")
+        .unwrap_err()
+        .to_string();
+    assert!(always_err.contains("GENERATED ALWAYS"), "{always_err}");
+
+    // OVERRIDING SYSTEM VALUE allows explicit value without advancing sequence
+    let a2 = db
+        .query_sql("INSERT INTO audit (id, note) OVERRIDING SYSTEM VALUE VALUES (99, 'override') RETURNING id")
+        .unwrap();
+    assert_eq!(a2.rows[0]["id"], Value::Int(99));
+
+    // Next omitted insert continues sequence from 20
+    let a3 = db
+        .query_sql("INSERT INTO audit (note) VALUES ('third') RETURNING id")
+        .unwrap();
+    assert_eq!(a3.rows[0]["id"], Value::Int(20));
+
+    // OVERRIDING USER VALUE ignores supplied value and allocates next sequence value (25)
+    let a4 = db
+        .query_sql("INSERT INTO audit (id, note) OVERRIDING USER VALUE VALUES (777, 'ignored') RETURNING id")
+        .unwrap();
+    assert_eq!(a4.rows[0]["id"], Value::Int(25));
+
+    // UPDATE of GENERATED ALWAYS column is refused
+    let upd_err = db
+        .query_sql("UPDATE audit SET id = 500 WHERE id = 10")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        upd_err.contains("can only be updated to DEFAULT"),
+        "{upd_err}"
+    );
+
+    // ON CONFLICT DO UPDATE targeting GENERATED ALWAYS column is refused
+    let upsert_err = db
+        .query_sql(
+            "INSERT INTO audit (id, note) OVERRIDING SYSTEM VALUE VALUES (10, 'dup') \
+             ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        upsert_err.contains("can only be updated to DEFAULT"),
+        "{upsert_err}"
+    );
+
+    // 3) GENERATED BY DEFAULT AS IDENTITY with negative increment
+    db.query_sql(
+        "CREATE TABLE countdown (
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 100 INCREMENT BY -10) PRIMARY KEY,
+            label TEXT
+        )",
+    )
+    .unwrap();
+    let c1 = db
+        .query_sql("INSERT INTO countdown (label) VALUES ('a'), ('b') RETURNING id")
+        .unwrap();
+    assert_eq!(c1.rows[0]["id"], Value::Int(100));
+    assert_eq!(c1.rows[1]["id"], Value::Int(90));
+    db.query_sql("INSERT INTO countdown (id, label) VALUES (42, 'manual')")
+        .unwrap();
+    let c2 = db
+        .query_sql("INSERT INTO countdown (label) VALUES ('c') RETURNING id")
+        .unwrap();
+    assert_eq!(c2.rows[0]["id"], Value::Int(80));
+}
+
+#[test]
+fn identity_ddl_guards_and_transactions() {
+    let mut db = Database::new();
+    for (sql, expected) in [
+        (
+            "CREATE TABLE bad1 (id TEXT GENERATED BY DEFAULT AS IDENTITY)",
+            "integer",
+        ),
+        (
+            "CREATE TABLE bad2 (id BIGINT NULL GENERATED BY DEFAULT AS IDENTITY)",
+            "NULL",
+        ),
+        (
+            "CREATE TABLE bad3 (id BIGSERIAL NULL)",
+            "NULL",
+        ),
+        (
+            "CREATE TABLE bad4 (id BIGINT DEFAULT 1 GENERATED BY DEFAULT AS IDENTITY)",
+            "multiple default",
+        ),
+        (
+            "CREATE TABLE bad5 (id BIGSERIAL DEFAULT 1)",
+            "multiple default",
+        ),
+        (
+            "CREATE TABLE bad6 (id BIGINT GENERATED ALWAYS AS IDENTITY (INCREMENT BY 0))",
+            "zero",
+        ),
+        (
+            "CREATE TABLE bad7 (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 1 START WITH 2))",
+            "duplicate START",
+        ),
+        (
+            "CREATE TABLE bad8 (id BIGINT GENERATED ALWAYS AS IDENTITY (INCREMENT BY 1 INCREMENT BY 2))",
+            "duplicate INCREMENT",
+        ),
+    ] {
+        let err = db.query_sql(sql).unwrap_err().to_string();
+        assert!(
+            err.to_ascii_lowercase()
+                .contains(&expected.to_ascii_lowercase()),
+            "{sql}: expected '{expected}' in '{err}'"
+        );
+    }
+
+    // Transaction allocation and rollback
+    db.query_sql("CREATE TABLE items (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    let mut tx = db.begin_transaction().unwrap();
+    let r1 = tx
+        .query_sql("INSERT INTO items (name) VALUES ('tx1') RETURNING id")
+        .unwrap();
+    let r2 = tx
+        .query_sql("INSERT INTO items (name) VALUES ('tx2') RETURNING id")
+        .unwrap();
+    assert_eq!(r1.rows[0]["id"], Value::Int(1));
+    assert_eq!(r2.rows[0]["id"], Value::Int(2));
+    tx.rollback();
+
+    let committed = db
+        .query_sql("INSERT INTO items (name) VALUES ('after_rb') RETURNING id")
+        .unwrap();
+    assert_eq!(committed.rows[0]["id"], Value::Int(1));
+}
+
+fn run_identity_persistence_lifecycle(label: &str, config: DatabaseConfig) {
+    let dir = ScratchDir::new(label);
+    let path = dir.path().join("identity.hawdb");
+    {
+        let mut db = Database::open_with_config(&path, config.clone()).unwrap();
+        db.query_sql(
+            "CREATE TABLE docs (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 5 INCREMENT BY 3) PRIMARY KEY,
+                title TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        db.query_sql("CREATE INDEX idx_docs_title ON docs (title)")
+            .unwrap();
+        let r = db
+            .query_sql("INSERT INTO docs (title) VALUES ('a'), ('b') RETURNING id")
+            .unwrap();
+        assert_eq!(r.rows[0]["id"], Value::Int(5));
+        assert_eq!(r.rows[1]["id"], Value::Int(8));
+        // Reopen via WAL replay (no checkpoint yet)
+    }
+    {
+        let mut db = Database::open_with_config(&path, config.clone()).unwrap();
+        let r = db
+            .query_sql("INSERT INTO docs (title) VALUES ('c') RETURNING id")
+            .unwrap();
+        assert_eq!(r.rows[0]["id"], Value::Int(11));
+        db.query_sql("DELETE FROM docs WHERE id = 11").unwrap();
+        db.checkpoint().unwrap();
+    }
+    {
+        let mut db = Database::open_with_config(&path, config.clone()).unwrap();
+        let r = db
+            .query_sql("INSERT INTO docs (title) VALUES ('d') RETURNING id")
+            .unwrap();
+        // Sequence persisted across checkpoint + reopen even though id=11 was deleted
+        assert_eq!(r.rows[0]["id"], Value::Int(14));
+        let queried = db
+            .query_sql("SELECT id, title FROM docs WHERE title = 'd'")
+            .unwrap();
+        assert_eq!(queried.rows.len(), 1);
+        assert_eq!(queried.rows[0]["id"], Value::Int(14));
+    }
+}
+
+#[test]
+fn identity_persistence_materialized() {
+    let config = DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Materialized,
+        storage_residency_mode: StorageResidencyMode::Auto,
+        ..DatabaseConfig::default()
+    };
+    run_identity_persistence_lifecycle("identity_materialized", config);
+}
+
+#[test]
+fn identity_persistence_out_of_core_demand_paged() {
+    let config = DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::DemandPaged,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        ..DatabaseConfig::default()
+    };
+    run_identity_persistence_lifecycle("identity_out_of_core_demand_paged", config);
+}
+
+#[test]
+fn identity_works_on_shared_concurrent_database() {
+    let db = ConcurrentDatabase::new(Database::new());
+    db.query_sql("CREATE TABLE jobs (id BIGSERIAL PRIMARY KEY, tag TEXT NOT NULL)")
+        .unwrap();
+    let r1 = db
+        .query_sql("INSERT INTO jobs (tag) VALUES ('j1') RETURNING id")
+        .unwrap();
+    let r2 = db
+        .query_sql("INSERT INTO jobs (tag) VALUES ('j2') RETURNING id")
+        .unwrap();
+    assert_eq!(r1.rows[0]["id"], Value::Int(1));
+    assert_eq!(r2.rows[0]["id"], Value::Int(2));
+}

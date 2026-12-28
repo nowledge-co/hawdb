@@ -39,7 +39,7 @@ pub(crate) fn sql_statement_kind(statement: &SqlStatement) -> &'static str {
     match statement {
         SqlStatement::Select(_) => "select",
         SqlStatement::Query(_) => "select",
-        SqlStatement::Insert(_) => "insert",
+        SqlStatement::Insert(_) | SqlStatement::InsertOverriding { .. } => "insert",
         SqlStatement::Update(_) => "update",
         SqlStatement::Delete(_) => "delete",
         SqlStatement::CreateTable(_) => "create_table",
@@ -718,7 +718,10 @@ impl Database {
                 // Strict append tables can return generated keys without RETURNING
                 // and must still validate their provisional result before commit.
                 let empty_result_table = match prepared.statement() {
-                    SqlStatement::Insert(insert) if insert.returning.is_empty() => {
+                    SqlStatement::Insert(insert)
+                    | SqlStatement::InsertOverriding { insert, .. }
+                        if insert.returning.is_empty() =>
+                    {
                         Some(&insert.table)
                     }
                     SqlStatement::Update(update) if update.returning.is_empty() => {
@@ -754,6 +757,7 @@ impl Database {
                         || matches!(
                             prepared.statement(),
                             SqlStatement::Insert(_)
+                                | SqlStatement::InsertOverriding { .. }
                                 | SqlStatement::Update(_)
                                 | SqlStatement::Delete(_)
                         ))

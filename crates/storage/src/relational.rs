@@ -491,6 +491,76 @@ pub struct RelationalColumnSchema {
     pub default: Option<RelationalColumnDefault>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationalIdentitySpec {
+    pub always: bool,
+    pub start: i64,
+    pub increment: i64,
+    pub next_value: i64,
+}
+
+pub(crate) fn identity_default_bytes(spec: RelationalIdentitySpec) -> [u8; 25] {
+    let mut out = [0u8; 25];
+    out[0] = u8::from(spec.always);
+    out[1..9].copy_from_slice(&spec.start.to_le_bytes());
+    out[9..17].copy_from_slice(&spec.increment.to_le_bytes());
+    out[17..25].copy_from_slice(&spec.next_value.to_le_bytes());
+    out
+}
+
+pub(crate) fn decode_identity_default(
+    bytes: [u8; 25],
+) -> Result<RelationalColumnDefault, RelationalError> {
+    let always = match bytes[0] {
+        0 => false,
+        1 => true,
+        tag => {
+            return Err(RelationalError::Corruption(format!(
+                "invalid identity always tag {tag}"
+            )));
+        }
+    };
+    let start = i64::from_le_bytes(bytes[1..9].try_into().expect("8 bytes"));
+    let increment = i64::from_le_bytes(bytes[9..17].try_into().expect("8 bytes"));
+    let next_value = i64::from_le_bytes(bytes[17..25].try_into().expect("8 bytes"));
+    if increment == 0 {
+        return Err(RelationalError::Corruption(
+            "invalid identity default with zero increment".into(),
+        ));
+    }
+    Ok(RelationalColumnDefault::Identity(RelationalIdentitySpec {
+        always,
+        start,
+        increment,
+        next_value,
+    }))
+}
+
+pub(crate) fn validate_identity_default(
+    column: &RelationalColumnSchema,
+    spec: RelationalIdentitySpec,
+) -> Result<(), RelationalError> {
+    if column.scalar_type != RelationalScalarType::BigInt {
+        return Err(RelationalError::Schema(format!(
+            "identity column {} must be BIGINT",
+            column.name
+        )));
+    }
+    if column.nullable {
+        return Err(RelationalError::Schema(format!(
+            "identity column {} must be NOT NULL",
+            column.name
+        )));
+    }
+    if spec.increment == 0 {
+        return Err(RelationalError::Schema(format!(
+            "identity column {} increment must not be zero",
+            column.name
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelationalColumnDefault {
     Literal(RelationalValue),
@@ -498,6 +568,8 @@ pub enum RelationalColumnDefault {
     /// `CURRENT_TIMESTAMP[(p)]`/`now()` (zoned) or `LOCALTIMESTAMP[(p)]`
     /// (local), materialized for each inserted row before it is logged.
     CurrentTimestamp(hawdb_core::sql_timestamp::TimestampType),
+    /// PostgreSQL 18.0 `GENERATED { BY DEFAULT | ALWAYS } AS IDENTITY` or `BIGSERIAL`/`SERIAL`.
+    Identity(RelationalIdentitySpec),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,6 +696,9 @@ fn clone_column_with_allocations(
         Some(RelationalColumnDefault::UuidV7) => Some(RelationalColumnDefault::UuidV7),
         Some(RelationalColumnDefault::CurrentTimestamp(kind)) => {
             Some(RelationalColumnDefault::CurrentTimestamp(*kind))
+        }
+        Some(RelationalColumnDefault::Identity(spec)) => {
+            Some(RelationalColumnDefault::Identity(*spec))
         }
         None => None,
     };
@@ -4812,6 +4887,7 @@ impl RelationalState {
                 RelationalWrite::Insert { table, mode, .. } => {
                     (table.as_str(), *mode == RelationalInsertMode::Error)
                 }
+                RelationalWrite::AdvanceIdentity { table, .. } => (table.as_str(), true),
                 RelationalWrite::Upsert { table, .. }
                 | RelationalWrite::DeleteByPrimaryKey { table, .. }
                 | RelationalWrite::DeleteWhere { table, .. }
@@ -4938,6 +5014,7 @@ impl RelationalState {
                         scan_tables.insert(table.clone());
                     }
                 }
+                RelationalWrite::AdvanceIdentity { .. } => {}
                 RelationalWrite::CreateTable(_)
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
@@ -5943,7 +6020,18 @@ impl RelationalState {
             None => self.clone(),
         };
         let counts = &mut *metadata.detached_row_counts;
+        let mut schema_updated = false;
         for table in self.schemas.keys() {
+            if after.schema_epoch != before.schema_epoch
+                && let (Some(before_schema), Some(after_schema)) =
+                    (before.schemas.get(table), after.schemas.get(table))
+                && before_schema != after_schema
+            {
+                metadata
+                    .schemas
+                    .insert(table.clone(), Arc::clone(after_schema));
+                schema_updated = true;
+            }
             let segment = metadata
                 .segments
                 .get_mut(table.as_str())
@@ -6002,6 +6090,9 @@ impl RelationalState {
                 .overflow_segments
                 .entry(*digest)
                 .or_insert_with(|| segment.clone());
+        }
+        if schema_updated {
+            metadata.bump_schema_epoch();
         }
         Ok(metadata)
     }
@@ -7045,6 +7136,13 @@ pub enum RelationalWrite {
         table: String,
         column: RelationalColumnSchema,
     },
+    /// Advances the persisted `next_value` of a PostgreSQL `IDENTITY`/`SERIAL`
+    /// column atomically alongside the `INSERT` writes that allocated values.
+    AdvanceIdentity {
+        table: String,
+        column: String,
+        next_value: i64,
+    },
     CreateIndex {
         table: String,
         index: RelationalIndexSchema,
@@ -7130,6 +7228,7 @@ impl RelationalTransaction {
                 | RelationalWrite::DropMaterializedView { .. }
                 | RelationalWrite::DropTable { .. }
                 | RelationalWrite::DropIndex { .. }
+                | RelationalWrite::AdvanceIdentity { .. }
                 | RelationalWrite::UpdateWhere { .. } => 0,
             })
             .sum()
@@ -7161,6 +7260,7 @@ impl RelationalTransaction {
                 | RelationalWrite::DropMaterializedView { .. }
                 | RelationalWrite::DropTable { .. }
                 | RelationalWrite::DropIndex { .. }
+                | RelationalWrite::AdvanceIdentity { .. }
                 | RelationalWrite::UpdateWhere { .. } => 0,
             })
             .sum()
@@ -7815,28 +7915,35 @@ fn add_column_with_allocations(
             limits.max_rows
         )));
     }
-    let fill =
-        match &column.default {
-            None => RelationalValue::Null,
-            Some(RelationalColumnDefault::Literal(value)) => value
-                .as_ref()
-                .to_owned_value_with_allocations(&fill_context)?,
-            Some(
-                RelationalColumnDefault::UuidV7 | RelationalColumnDefault::CurrentTimestamp(_),
-            ) if row_count == 0 => RelationalValue::Null,
-            Some(RelationalColumnDefault::UuidV7) => {
-                return Err(RelationalError::Schema(format!(
+    let fill = match &column.default {
+        None => RelationalValue::Null,
+        Some(RelationalColumnDefault::Literal(value)) => value
+            .as_ref()
+            .to_owned_value_with_allocations(&fill_context)?,
+        Some(
+            RelationalColumnDefault::UuidV7
+            | RelationalColumnDefault::CurrentTimestamp(_)
+            | RelationalColumnDefault::Identity(_),
+        ) if row_count == 0 => RelationalValue::Null,
+        Some(RelationalColumnDefault::Identity(_)) => {
+            return Err(RelationalError::Schema(format!(
+                "ALTER TABLE {table} cannot add IDENTITY column {} to a non-empty table",
+                column.name
+            )))
+        }
+        Some(RelationalColumnDefault::UuidV7) => {
+            return Err(RelationalError::Schema(format!(
             "ALTER TABLE {table} cannot add column {} with uuidv7() default to a non-empty table",
             column.name
         )))
-            }
-            Some(RelationalColumnDefault::CurrentTimestamp(_)) => {
-                return Err(RelationalError::Schema(format!(
+        }
+        Some(RelationalColumnDefault::CurrentTimestamp(_)) => {
+            return Err(RelationalError::Schema(format!(
             "ALTER TABLE {table} cannot add column {} with a clock default to a non-empty table",
             column.name
         )))
-            }
-        };
+        }
+    };
     if !column.nullable && matches!(&fill, RelationalValue::Null) && row_count != 0 {
         return Err(RelationalError::Constraint(format!("ALTER TABLE {table} cannot add NOT NULL column {} without a default to a non-empty table", column.name)));
     }
@@ -8543,6 +8650,31 @@ fn apply_transaction_inner_source(
                     checkpoint_allocations,
                 )?;
             }
+            RelationalWrite::AdvanceIdentity {
+                table,
+                column,
+                next_value,
+            } => {
+                let Some(existing) = next.schemas.get(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                let mut updated = RelationalTableSchema::clone(existing);
+                let Some(position) = updated.column_position(&column) else {
+                    return Err(RelationalError::Schema(format!(
+                        "table {table} has no column {column}"
+                    )));
+                };
+                let Some(RelationalColumnDefault::Identity(spec)) =
+                    updated.columns[position].default.as_mut()
+                else {
+                    return Err(RelationalError::Schema(format!(
+                        "column {table}.{column} is not an IDENTITY column"
+                    )));
+                };
+                spec.next_value = next_value;
+                next.schemas.insert(table, Arc::new(updated.into()));
+                next.bump_schema_epoch();
+            }
             RelationalWrite::DropIndex { table, index } => {
                 if index.is_empty() || is_reserved_relational_index_name(&index) {
                     return Err(RelationalError::Schema(format!(
@@ -8684,8 +8816,15 @@ fn apply_transaction_inner_source(
                     Some(RelationalColumnDefault::Literal(value)) => value,
                     Some(
                         RelationalColumnDefault::UuidV7
-                        | RelationalColumnDefault::CurrentTimestamp(_),
+                        | RelationalColumnDefault::CurrentTimestamp(_)
+                        | RelationalColumnDefault::Identity(_),
                     ) if row_count == 0 => RelationalValue::Null,
+                    Some(RelationalColumnDefault::Identity(_)) => {
+                        return Err(RelationalError::Schema(format!(
+                            "ALTER TABLE {table} cannot add IDENTITY column {} to a non-empty table",
+                            column.name
+                        )));
+                    }
                     Some(RelationalColumnDefault::UuidV7) => {
                         return Err(RelationalError::Schema(format!(
                             "ALTER TABLE {table} cannot add column {} with uuidv7() default to a non-empty table",
@@ -11466,6 +11605,9 @@ fn validate_table_schema(schema: &RelationalTableSchema) -> Result<(), Relationa
                 }
                 RelationalColumnDefault::CurrentTimestamp(_) => {
                     validate_clock_default(column)?;
+                }
+                RelationalColumnDefault::Identity(spec) => {
+                    validate_identity_default(column, *spec)?;
                 }
             }
         }

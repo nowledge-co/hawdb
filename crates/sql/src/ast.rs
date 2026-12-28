@@ -27,6 +27,10 @@ pub enum SqlStatement {
     Select(SelectStatement),
     Query(SqlQueryStatement),
     Insert(InsertStatement),
+    InsertOverriding {
+        insert: InsertStatement,
+        overriding: SqlInsertOverriding,
+    },
     Update(UpdateStatement),
     Delete(DeleteStatement),
     CreateTable(CreateTableStatement),
@@ -541,6 +545,12 @@ pub enum SqlLockStrength {
     Update,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlInsertOverriding {
+    SystemValue,
+    UserValue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsertStatement {
     pub table: SqlTableName,
@@ -676,6 +686,13 @@ pub struct SqlColumnDefinition {
     pub references: Option<SqlForeignKeyReference>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlIdentitySpec {
+    pub always: bool,
+    pub start: i64,
+    pub increment: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlColumnDefault {
     Literal(SqlValue),
@@ -683,6 +700,8 @@ pub enum SqlColumnDefault {
     /// `CURRENT_TIMESTAMP[(p)]`, `now()` or `LOCALTIMESTAMP[(p)]`, evaluated
     /// for each inserted row from the transaction-start clock.
     CurrentTimestamp(hawdb_core::sql_timestamp::TimestampType),
+    /// PostgreSQL 18.0 `GENERATED { BY DEFAULT | ALWAYS } AS IDENTITY` or `BIGSERIAL`/`SERIAL`.
+    Identity(SqlIdentitySpec),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

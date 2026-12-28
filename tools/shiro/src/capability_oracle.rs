@@ -10,6 +10,7 @@ mod cypher;
 mod cypher_fuzz;
 mod cypher_paths_and_optional;
 mod functions;
+mod identity_fuzz;
 mod json_fuzz;
 mod relational;
 mod simd_and_plan_cache;

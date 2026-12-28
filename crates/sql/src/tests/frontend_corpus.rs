@@ -180,7 +180,7 @@ fn production(sql: &str) -> Result<(Outcome, Option<&'static str>), String> {
             let family = match prepared.statement {
                 SqlStatement::Select(_) | SqlStatement::Query(_) => "select",
                 SqlStatement::Explain(_) => "explain",
-                SqlStatement::Insert(_) => "insert",
+                SqlStatement::Insert(_) | SqlStatement::InsertOverriding { .. } => "insert",
                 SqlStatement::Update(_) => "update",
                 SqlStatement::Delete(_) => "delete",
                 SqlStatement::CreateTable(_) => "create_table",

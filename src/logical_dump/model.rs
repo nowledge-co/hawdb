@@ -133,6 +133,13 @@ pub(super) enum ColumnDefault {
         zoned: bool,
         precision: u8,
     },
+    /// PostgreSQL 18.0 `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`.
+    Identity {
+        always: bool,
+        start: i64,
+        increment: i64,
+        next_value: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

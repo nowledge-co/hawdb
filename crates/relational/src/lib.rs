@@ -200,22 +200,48 @@ pub fn bind_relational_value(value: SqlValue, parameters: &[Value]) -> Result<Re
 #[doc(hidden)]
 pub fn compile_column(column: SqlColumnDefinition) -> Result<RelationalColumnSchema> {
     let scalar_type = compile_data_type(column.data_type);
+    let default = column
+        .default
+        .map(|default| match default {
+            SqlColumnDefault::Literal(value) => {
+                compile_schema_value(value, scalar_type).map(RelationalColumnDefault::Literal)
+            }
+            SqlColumnDefault::UuidV7 => Ok(RelationalColumnDefault::UuidV7),
+            SqlColumnDefault::CurrentTimestamp(kind) => {
+                Ok(RelationalColumnDefault::CurrentTimestamp(kind))
+            }
+            SqlColumnDefault::Identity(spec) => {
+                if scalar_type != RelationalScalarType::BigInt {
+                    return Err(HawDBError::Semantic(format!(
+                        "identity column {} must be BIGINT",
+                        column.name
+                    )));
+                }
+                if column.nullable {
+                    return Err(HawDBError::Semantic(format!(
+                        "identity column {} must be NOT NULL",
+                        column.name
+                    )));
+                }
+                if spec.increment == 0 {
+                    return Err(HawDBError::Semantic("INCREMENT must not be zero".into()));
+                }
+                Ok(RelationalColumnDefault::Identity(
+                    hawdb_storage::relational::RelationalIdentitySpec {
+                        always: spec.always,
+                        start: spec.start,
+                        increment: spec.increment,
+                        next_value: spec.start,
+                    },
+                ))
+            }
+        })
+        .transpose()?;
     Ok(RelationalColumnSchema {
         name: column.name,
         scalar_type,
         nullable: column.nullable,
-        default: column
-            .default
-            .map(|default| match default {
-                SqlColumnDefault::Literal(value) => {
-                    compile_schema_value(value, scalar_type).map(RelationalColumnDefault::Literal)
-                }
-                SqlColumnDefault::UuidV7 => Ok(RelationalColumnDefault::UuidV7),
-                SqlColumnDefault::CurrentTimestamp(kind) => {
-                    Ok(RelationalColumnDefault::CurrentTimestamp(kind))
-                }
-            })
-            .transpose()?,
+        default,
     })
 }
 
