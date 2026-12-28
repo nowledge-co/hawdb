@@ -133,6 +133,10 @@ class PrBodyValidationTest(unittest.TestCase):
         )
         self.assertEqual(CHECK.validate_pr_body(body), [])
 
+    def test_crlf_input_passes(self):
+        crlf_body = VALID_BODY.replace("\n", "\r\n")
+        self.assertEqual(CHECK.validate_pr_body(crlf_body), [])
+
 
 if __name__ == "__main__":
     unittest.main()

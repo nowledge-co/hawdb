@@ -65,7 +65,8 @@ def _find_heading(text, heading, start=0):
 
 
 def validate_pr_body(body):
-    cleaned = strip_comments(body or "")
+    normalized = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = strip_comments(normalized)
     errors = []
 
     positions = []
