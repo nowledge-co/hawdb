@@ -17,6 +17,37 @@
 import { CString, openNativeLibrary, type NativeLibrary, type NativePointer } from "./native.ts";
 import { parseLosslessJson, stringifyParameters } from "./json.ts";
 import { resolvePrebuiltLibrary } from "./platform.ts";
+import {
+  SQLStatement,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+  type DrizzlePgProxyBatchCallback,
+  type DrizzlePgProxyBatchQuery,
+  type DrizzlePgProxyCallback,
+  type DrizzlePgProxyMethod,
+  type DrizzlePgProxyResult,
+  type DrizzlePgProxyRowsResult,
+  type DrizzlePgProxySingleRowResult,
+  type SqlQueryable,
+  type SqlResultLike,
+  type TransactionalSqlQueryable,
+} from "./drizzle.ts";
+
+export {
+  SQLStatement,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+  type DrizzlePgProxyBatchCallback,
+  type DrizzlePgProxyBatchQuery,
+  type DrizzlePgProxyCallback,
+  type DrizzlePgProxyMethod,
+  type DrizzlePgProxyResult,
+  type DrizzlePgProxyRowsResult,
+  type DrizzlePgProxySingleRowResult,
+  type SqlQueryable,
+  type SqlResultLike,
+  type TransactionalSqlQueryable,
+};
 
 export {
   PLATFORM_PACKAGES,
@@ -887,6 +918,12 @@ export class Transaction {
     return this.library.query(this.liveHandle(), true, sql, parameters, true);
   }
 
+  prepareSQL(sql: string): SQLStatement<HawDBParameter, QueryResult> {
+    return new SQLStatement<HawDBParameter, QueryResult>(sql, (parameters) =>
+      this.querySQL(sql, parameters),
+    );
+  }
+
   exec(cypher: string, parameters: Record<string, HawDBParameter> = {}): void {
     this.query(cypher, parameters);
   }
@@ -937,6 +974,12 @@ export class Database {
       throw new TypeError("SQL parameters must be an array");
     }
     return this.library.query(this.liveHandle(), true, sql, parameters);
+  }
+
+  prepareSQL(sql: string): SQLStatement<HawDBParameter, QueryResult> {
+    return new SQLStatement<HawDBParameter, QueryResult>(sql, (parameters) =>
+      this.querySQL(sql, parameters),
+    );
   }
 
   exec(cypher: string, parameters: Record<string, HawDBParameter> = {}): void {

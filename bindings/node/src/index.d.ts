@@ -103,16 +103,68 @@ export class QueryResult {
   );
   dicts(): Record<string, HawDBValue>[];
 }
+export class SQLStatement {
+  readonly sql: string;
+  constructor(
+    sql: string,
+    execute: (parameters: HawDBValue[]) => QueryResult,
+  );
+  run(parameters?: HawDBValue[]): QueryResult;
+  all(parameters?: HawDBValue[]): Record<string, HawDBValue>[];
+  get(parameters?: HawDBValue[]): Record<string, HawDBValue> | undefined;
+  values(parameters?: HawDBValue[]): HawDBValue[][];
+  pluck(parameters?: HawDBValue[]): HawDBValue[];
+}
+export type DrizzlePgProxyMethod = "all" | "execute" | "values" | "get";
+export interface DrizzlePgProxyRowsResult {
+  rows: HawDBValue[][];
+}
+export interface DrizzlePgProxySingleRowResult {
+  rows: HawDBValue[] | undefined;
+}
+export type DrizzlePgProxyResult =
+  | DrizzlePgProxyRowsResult
+  | DrizzlePgProxySingleRowResult;
+export interface DrizzlePgProxyCallback {
+  (
+    sql: string,
+    params: unknown[],
+    method: "all" | "execute" | "values",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyRowsResult>;
+  (
+    sql: string,
+    params: unknown[],
+    method: "get",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxySingleRowResult>;
+  (
+    sql: string,
+    params: unknown[],
+    method: DrizzlePgProxyMethod,
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyResult>;
+}
+export interface DrizzlePgProxyBatchQuery {
+  sql: string;
+  params: unknown[];
+  method: DrizzlePgProxyMethod;
+}
+export type DrizzlePgProxyBatchCallback = (
+  queries: DrizzlePgProxyBatchQuery[],
+) => Promise<DrizzlePgProxyResult[]>;
 /** Valid only during the synchronous transaction callback. */
 export interface Transaction {
   query(cypher: string, parameters?: Parameters): QueryResult;
   querySQL(sql: string, parameters?: HawDBValue[]): QueryResult;
+  prepareSQL(sql: string): SQLStatement;
   exec(cypher: string, parameters?: Parameters): void;
 }
 export class Database implements Transaction {
   private constructor();
   query(cypher: string, parameters?: Parameters): QueryResult;
   querySQL(sql: string, parameters?: HawDBValue[]): QueryResult;
+  prepareSQL(sql: string): SQLStatement;
   exec(cypher: string, parameters?: Parameters): void;
   /** Promises/thenables are refused and cause rollback. */
   transaction<T>(body: (transaction: Transaction) => T): T;
@@ -131,3 +183,9 @@ export function restore(source: string, destination: string): Report;
 export function importDump(source: string, destination: string): Report;
 export function verifyDump(path: string): Report;
 export function confirmDumpPublication(path: string): void;
+export function createDrizzlePgProxy(
+  target: Pick<Transaction, "querySQL">,
+): DrizzlePgProxyCallback;
+export function createDrizzlePgProxyBatch(
+  database: Pick<Database, "querySQL" | "transaction">,
+): DrizzlePgProxyBatchCallback;

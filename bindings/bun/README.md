@@ -195,3 +195,34 @@ documents `bun:ffi` itself as experimental and recommends Node-API for the most
 stable production native integration. This adapter is consequently an explicit
 Bun host layer; it does not expand the HawDB C ABI compatibility promise or
 cover the experimental retained/native-column exports.
+
+## Reusable SQL statements and Drizzle ORM
+
+`database.prepareSQL(sql)` (and `transaction.prepareSQL(sql)`) returns a
+reusable `SQLStatement` with `.run(params)`, `.all(params)`, `.get(params)`,
+`.values(params)`, and `.pluck(params)`.
+
+For Drizzle ORM (`drizzle-orm/pg-proxy`), pass `createDrizzlePgProxy(raw)` as
+the `RemoteCallback` to `drizzle(callback, { schema })`. Use
+`createDrizzlePgProxyBatch(raw)` separately to run multiple parameterized SQL
+steps atomically inside one synchronous `raw.transaction`:
+
+```ts
+import { drizzle } from "drizzle-orm/pg-proxy";
+import {
+  loadHawDB,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+} from "@nowledge/hawdb-bun";
+
+const hawdb = loadHawDB();
+const raw = hawdb.open("./app.hawdb");
+const db = drizzle(createDrizzlePgProxy(raw), { schema });
+
+// Optional atomic multi-statement batch helper (runs inside raw.transaction):
+const runBatch = createDrizzlePgProxyBatch(raw);
+await runBatch([
+  { sql: "INSERT INTO threads (id, title) VALUES ($1, $2)", params: [1, "hello"], method: "execute" },
+  { sql: "SELECT id, title FROM threads WHERE id = $1", params: [1], method: "all" },
+]);
+```

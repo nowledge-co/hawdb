@@ -177,3 +177,41 @@ npm, Node 22/24 and Electron/ASAR checks against that artifact. The N-API build
 script and its platform link flags are shared with the Cargo developer path.
 Cargo strict Clippy retains download caching; it is not a second addon producer.
 Native builds follow the [local execution and dependency cache policy](../../docs/NATIVE_BUILD_CACHE.md).
+
+## Reusable SQL statements and Drizzle ORM
+
+`db.prepareSQL(sql)` (and `tx.prepareSQL(sql)`) returns a reusable
+`SQLStatement` with `.run(params)`, `.all(params)`, `.get(params)`,
+`.values(params)`, and `.pluck(params)`, preserving closed-handle and
+transaction-scope checks while reusing HawDB's SQL template cache:
+
+```js
+const findThread = db.prepareSQL(
+  "SELECT id, title FROM threads WHERE id = $1",
+);
+const thread = findThread.get([1]);
+```
+
+For Drizzle ORM (`drizzle-orm/pg-proxy`), pass `createDrizzlePgProxy(raw)` as
+the `RemoteCallback` to `drizzle(callback, { schema })`. Use
+`createDrizzlePgProxyBatch(raw)` separately when you want to execute multiple
+parameterized SQL steps atomically inside one synchronous `raw.transaction`:
+
+```js
+import { drizzle } from "drizzle-orm/pg-proxy";
+import {
+  open,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+} from "@nowledge/hawdb-node";
+
+const raw = open("./app.hawdb");
+const db = drizzle(createDrizzlePgProxy(raw), { schema });
+
+// Optional atomic multi-statement batch helper (runs inside raw.transaction):
+const runBatch = createDrizzlePgProxyBatch(raw);
+await runBatch([
+  { sql: "INSERT INTO threads (id, title) VALUES ($1, $2)", params: [1, "hello"], method: "execute" },
+  { sql: "SELECT id, title FROM threads WHERE id = $1", params: [1], method: "all" },
+]);
+```
