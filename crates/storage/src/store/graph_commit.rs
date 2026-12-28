@@ -579,13 +579,14 @@ impl GraphStore {
                     Some(hawdb_storage::relational::RelationalRowChangeCapture::Captured { .. })
                 )
             });
-            let encoded = hawdb_storage::relational::encode_relational_wal_batch_with_captures(
-                next_commit_epoch,
-                &transaction,
-                replay_access.as_ref(),
-                &staged.primary_key_changes,
-            )
-            .map_err(HawDBError::from_storage_error)?;
+            let encoded =
+                hawdb_storage::relational::encode_relational_wal_batch_with_owned_captures(
+                    next_commit_epoch,
+                    &transaction,
+                    replay_access.as_ref(),
+                    staged.primary_key_changes,
+                )
+                .map_err(HawDBError::from_storage_error)?;
             staged_relational_primary_key_changes = Some(encoded.primary_key_changes);
             ops.push(WalOp::Relational {
                 record: Arc::from(encoded.record),
@@ -4196,13 +4197,13 @@ fn collect_version_writes(
 // MVCC write intent. Pure inserts may claim unique values without mutating
 // another row. Complete primary-key predicates bound row-local replay; other
 // predicates and destructive constrained writes stay broad.
-struct RelationalVersionTable {
+struct RelationalVersionTable<'a> {
     columns: usize,
     primary_positions: Vec<usize>,
     unique_indexes: Vec<(
-        String,
+        std::borrow::Cow<'a, str>,
         Vec<usize>,
-        Option<hawdb_storage::relational::RelationalPredicate>,
+        Option<&'a hawdb_storage::relational::RelationalPredicate>,
     )>,
     cross_row_constraints: bool,
     preserves_constraint_keys: bool,
@@ -4411,10 +4412,10 @@ fn relational_predicate_primary_key(
 #[allow(clippy::large_enum_variant)]
 enum VersionTables<'a> {
     Inline {
-        entries: [Option<(&'a str, RelationalVersionTable)>; 6],
+        entries: [Option<(&'a str, RelationalVersionTable<'a>)>; 6],
         len: usize,
     },
-    Map(BTreeMap<&'a str, RelationalVersionTable>),
+    Map(BTreeMap<&'a str, RelationalVersionTable<'a>>),
 }
 
 impl<'a> VersionTables<'a> {
@@ -4425,7 +4426,7 @@ impl<'a> VersionTables<'a> {
         }
     }
 
-    fn get(&self, table: &str) -> Option<&RelationalVersionTable> {
+    fn get(&self, table: &str) -> Option<&RelationalVersionTable<'a>> {
         match self {
             Self::Inline { entries, len } => entries[..*len]
                 .iter()
@@ -4436,7 +4437,7 @@ impl<'a> VersionTables<'a> {
         }
     }
 
-    fn get_mut(&mut self, table: &str) -> Option<&mut RelationalVersionTable> {
+    fn get_mut(&mut self, table: &str) -> Option<&mut RelationalVersionTable<'a>> {
         match self {
             Self::Inline { entries, len } => entries[..*len]
                 .iter_mut()
@@ -4451,7 +4452,7 @@ impl<'a> VersionTables<'a> {
         self.get(table).is_some()
     }
 
-    fn insert(&mut self, table: &'a str, metadata: RelationalVersionTable) {
+    fn insert(&mut self, table: &'a str, metadata: RelationalVersionTable<'a>) {
         match self {
             Self::Inline { entries, len } => {
                 if let Some((_, existing)) = entries[..*len]
@@ -4573,14 +4574,24 @@ fn collect_relational_version_writes(
                 .unique_constraints
                 .iter()
                 .enumerate()
-                .map(|(ordinal, columns)| (relational_unique_index_name(ordinal), columns, None))
+                .map(|(ordinal, columns)| {
+                    (
+                        std::borrow::Cow::Owned(relational_unique_index_name(ordinal)),
+                        columns,
+                        None,
+                    )
+                })
                 .chain(
                     schema
                         .indexes
                         .iter()
                         .filter(|index| index.unique)
                         .map(|index| {
-                            (index.name.clone(), &index.columns, index.predicate.as_ref())
+                            (
+                                std::borrow::Cow::Borrowed(index.name.as_str()),
+                                &index.columns,
+                                index.predicate.as_ref(),
+                            )
                         }),
                 );
             for (name, columns, predicate) in unique_columns {
@@ -4591,7 +4602,7 @@ fn collect_relational_version_writes(
                 else {
                     return record_live_version(writes, VersionKey::Database);
                 };
-                unique_indexes.push((name, positions, predicate.cloned()));
+                unique_indexes.push((name, positions, predicate));
             }
             tables.insert(
                 table.as_str(),
@@ -4700,7 +4711,7 @@ fn collect_relational_version_writes(
                             writes,
                             VersionKey::RelationalIndex {
                                 table: table.clone(),
-                                index: index.clone(),
+                                index: index.as_ref().to_owned(),
                                 key,
                             },
                         )?;

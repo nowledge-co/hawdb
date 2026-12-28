@@ -740,8 +740,17 @@ fn relational_wal_round_trips_bounded_primary_key_changes_without_row_payloads()
         .expect("decode relational WAL captures");
     assert_eq!(
         decoded.primary_key_changes,
-        Some(staged.primary_key_changes)
+        Some(staged.primary_key_changes.clone())
     );
+    let owned = encode_relational_wal_batch_with_owned_captures(
+        2,
+        &transaction,
+        None,
+        staged.primary_key_changes,
+    )
+    .expect("encode relational WAL owned captures");
+    assert_eq!(owned.record, encoded.record);
+    assert_eq!(owned.primary_key_changes, encoded.primary_key_changes);
 }
 
 #[test]

@@ -116,6 +116,7 @@ pub use codec::{
     decode_relational_checkpoint_with_index_load, decode_relational_wal_batch,
     encode_relational_checkpoint, encode_relational_checkpoint_to_writer,
     encode_relational_wal_batch, encode_relational_wal_batch_with_captures,
+    encode_relational_wal_batch_with_owned_captures,
     encode_relational_wal_batch_with_replay_access, EncodedRelationalWalBatch,
     RelationalCheckpoint, RelationalCheckpointIndexLoad, RelationalDecodeLimits,
     RelationalWalBatch,

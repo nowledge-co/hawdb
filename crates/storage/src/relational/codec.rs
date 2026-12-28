@@ -326,20 +326,51 @@ pub fn encode_relational_wal_batch_with_captures(
     replay_access: Option<&RelationalReplayAccessSet>,
     primary_key_changes: &RelationalPrimaryKeyChangeCapture,
 ) -> Result<EncodedRelationalWalBatch, RelationalError> {
+    encode_wal_with_captures(
+        epoch,
+        transaction,
+        replay_access,
+        std::borrow::Cow::Borrowed(primary_key_changes),
+    )
+}
+
+/// Like [`encode_relational_wal_batch_with_captures`], consuming
+/// `primary_key_changes` by value so callers avoid cloning captured key vectors
+/// on the hot commit path.
+pub fn encode_relational_wal_batch_with_owned_captures(
+    epoch: u64,
+    transaction: &RelationalTransaction,
+    replay_access: Option<&RelationalReplayAccessSet>,
+    primary_key_changes: RelationalPrimaryKeyChangeCapture,
+) -> Result<EncodedRelationalWalBatch, RelationalError> {
+    encode_wal_with_captures(
+        epoch,
+        transaction,
+        replay_access,
+        std::borrow::Cow::Owned(primary_key_changes),
+    )
+}
+
+fn encode_wal_with_captures(
+    epoch: u64,
+    transaction: &RelationalTransaction,
+    replay_access: Option<&RelationalReplayAccessSet>,
+    primary_key_changes: std::borrow::Cow<'_, RelationalPrimaryKeyChangeCapture>,
+) -> Result<EncodedRelationalWalBatch, RelationalError> {
     match encode_relational_wal_batch_inner(
         epoch,
         transaction,
         replay_access,
-        Some(primary_key_changes),
+        Some(primary_key_changes.as_ref()),
         RelationalDecodeLimits::wal(),
     ) {
         Ok(record) => Ok(EncodedRelationalWalBatch {
             record,
-            primary_key_changes: primary_key_changes.clone(),
+            primary_key_changes: primary_key_changes.into_owned(),
         }),
         Err(exact_error @ RelationalError::Admission(_))
             if matches!(
-                primary_key_changes,
+                primary_key_changes.as_ref(),
                 RelationalPrimaryKeyChangeCapture::Captured { .. }
             ) =>
         {
