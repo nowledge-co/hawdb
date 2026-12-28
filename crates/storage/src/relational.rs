@@ -12845,25 +12845,32 @@ fn insert_secondary_index_posting(
                 work: context.work.clone(),
                 memory: Default::default(),
             });
-    let logical_key = row_key_with_allocations(row, target.positions, key_context.as_ref())?;
-    if target.enforce_unique
-        && target.role.is_unique()
-        && postings
-            .prefix_primary_keys(&logical_key, 2)
+    let unique_check = target.enforce_unique && target.role.is_unique();
+    let logical_key = if unique_check {
+        let key = row_key_with_allocations(row, target.positions, key_context.as_ref())?;
+        if postings
+            .prefix_primary_keys(&key, 2)
             .into_iter()
             .any(|existing| existing != primary_key)
-    {
-        return Err(RelationalError::Constraint(format!(
-            "unique index {} on table {} has a duplicate key",
-            target.index_name, target.table
-        )));
-    }
-    let index_key = index_storage_key_with_allocations(
-        row,
-        target.positions,
-        target.included_positions,
-        key_context.as_ref(),
-    )?;
+        {
+            return Err(RelationalError::Constraint(format!(
+                "unique index {} on table {} has a duplicate key",
+                target.index_name, target.table
+            )));
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let index_key = match logical_key {
+        Some(key) if target.included_positions.is_empty() => key,
+        _ => index_storage_key_with_allocations(
+            row,
+            target.positions,
+            target.included_positions,
+            key_context.as_ref(),
+        )?,
+    };
     let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
     postings.insert_posting_with_allocations(index_key, primary_key, target.allocations)?;
     Ok(())
