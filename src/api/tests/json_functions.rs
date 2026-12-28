@@ -333,53 +333,60 @@ fn postgres_json_hydrates_large_overflow_payloads_and_fails_closed_on_invalid_in
 }
 
 #[test]
-fn postgres_json_text_extraction_rejects_escaped_nul_and_preserves_literal_backslash_u0000() {
+fn postgres_json_extraction_rejects_escaped_nul_whole_document_and_preserves_literal_backslash() {
     let mut db = Database::new();
     let nul_doc = r#"{"k":"\u0000"}"#;
+    let unselected_nul_doc = r#"{"k":1,"other":"\u0000"}"#;
     let literal_doc = r#"{"k":"\\u0000"}"#;
 
-    // `->` keeps raw JSON syntax without converting `\u0000` to SQL text.
-    let raw = db
+    // All extraction forms (`->`, `->>`, `json_extract_path`, `json_extract_path_text`)
+    // reject `\u0000` anywhere in the document, including unselected sibling values,
+    // matching PostgreSQL 18.0 get_worker (need_escapes = true).
+    for (sql, doc) in [
+        ("SELECT $1 -> 'k' AS v", nul_doc),
+        ("SELECT $1 ->> 'k' AS v", nul_doc),
+        ("SELECT json_extract_path($1, 'k') AS v", nul_doc),
+        ("SELECT json_extract_path_text($1, 'k') AS v", nul_doc),
+        ("SELECT $1 ->> 'k' AS v", unselected_nul_doc),
+        ("SELECT $1 -> 'k' AS v", unselected_nul_doc),
+    ] {
+        let err = db
+            .query_sql_with_params(sql, &[Value::String(doc.into())])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported Unicode escape sequence"),
+            "{sql} on {doc}: {err}"
+        );
+    }
+
+    // Validation-only callers (`json_typeof`, `json_array_length`) allow raw `\u0000`.
+    let validation = db
         .query_sql_with_params(
-            "SELECT $1 -> 'k' AS raw_val",
-            &[Value::String(nul_doc.into())],
+            "SELECT json_typeof($1) AS t, json_array_length($2) AS len",
+            &[
+                Value::String(nul_doc.into()),
+                Value::String(r#"["\u0000"]"#.into()),
+            ],
         )
         .unwrap();
     assert_eq!(
-        raw.rows[0].get("raw_val"),
-        Some(&Value::String(r#""\u0000""#.into()))
+        validation.rows[0].get("t"),
+        Some(&Value::String("object".into()))
     );
+    assert_eq!(validation.rows[0].get("len"), Some(&Value::Int(1)));
 
-    // `->>` and `json_extract_path_text` reject `\u0000` with PG 18.0 error text.
-    let arrow_err = db
-        .query_sql_with_params("SELECT $1 ->> 'k' AS v", &[Value::String(nul_doc.into())])
-        .unwrap_err();
-    assert!(
-        arrow_err
-            .to_string()
-            .contains("unsupported Unicode escape sequence"),
-        "{arrow_err}"
-    );
-    let path_err = db
-        .query_sql_with_params(
-            "SELECT json_extract_path_text($1, 'k') AS v",
-            &[Value::String(nul_doc.into())],
-        )
-        .unwrap_err();
-    assert!(
-        path_err
-            .to_string()
-            .contains("unsupported Unicode escape sequence"),
-        "{path_err}"
-    );
-
-    // Positive control: literal backslash followed by `u0000` decodes cleanly to `\u0000`.
+    // Positive control: literal backslash followed by `u0000` succeeds for both raw and text extraction.
     let literal = db
         .query_sql_with_params(
-            "SELECT $1 ->> 'k' AS arrow_val, json_extract_path_text($1, 'k') AS path_val",
+            "SELECT $1 -> 'k' AS raw_val, $1 ->> 'k' AS arrow_val, json_extract_path_text($1, 'k') AS path_val",
             &[Value::String(literal_doc.into())],
         )
         .unwrap();
+    assert_eq!(
+        literal.rows[0].get("raw_val"),
+        Some(&Value::String(r#""\\u0000""#.into()))
+    );
     assert_eq!(
         literal.rows[0].get("arrow_val"),
         Some(&Value::String(r"\u0000".into()))

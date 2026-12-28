@@ -393,12 +393,23 @@ pub(crate) fn run_postgres_json_differential_case(seed: u64) -> Result<(), Strin
         }
     }
 
-    // 5. Verify escaped \u0000 fails text extraction while literal \\u0000 succeeds.
-    for sql in [
-        "SELECT $1 ->> 'k' AS v",
-        "SELECT json_extract_path_text($1, 'k') AS v",
+    // 5. Verify escaped \u0000 fails across all extraction paths (including raw ->,
+    //    json_extract_path, and unselected sibling values) while validation-only
+    //    callers and literal \\u0000 succeed.
+    for (sql, doc) in [
+        ("SELECT $1 -> 'k' AS v", r#"{"k":"\u0000"}"#),
+        ("SELECT $1 ->> 'k' AS v", r#"{"k":"\u0000"}"#),
+        (
+            "SELECT json_extract_path($1, 'k') AS v",
+            r#"{"k":"\u0000"}"#,
+        ),
+        (
+            "SELECT json_extract_path_text($1, 'k') AS v",
+            r#"{"k":"\u0000"}"#,
+        ),
+        ("SELECT $1 ->> 'k' AS v", r#"{"k":1,"other":"\u0000"}"#),
     ] {
-        let nul_err = db.query_sql_with_params(sql, &[Value::String(r#"{"k":"\u0000"}"#.into())]);
+        let nul_err = db.query_sql_with_params(sql, &[Value::String(doc.into())]);
         match nul_err {
             Err(err)
                 if err
@@ -406,14 +417,26 @@ pub(crate) fn run_postgres_json_differential_case(seed: u64) -> Result<(), Strin
                     .contains("unsupported Unicode escape sequence") => {}
             other => {
                 return Err(format!(
-                    "expected \\u0000 text refusal on `{sql}`, got {other:?}"
+                    "expected \\u0000 refusal on `{sql}` ({doc}), got {other:?}"
                 ));
             }
         }
+    }
+    for (sql, expected) in [
+        (
+            "SELECT $1 -> 'k' AS v",
+            Value::String(r#""\\u0000""#.into()),
+        ),
+        ("SELECT $1 ->> 'k' AS v", Value::String(r"\u0000".into())),
+        (
+            "SELECT json_extract_path_text($1, 'k') AS v",
+            Value::String(r"\u0000".into()),
+        ),
+    ] {
         let lit = db
             .query_sql_with_params(sql, &[Value::String(r#"{"k":"\\u0000"}"#.into())])
             .map_err(|e| format!("literal \\\\u0000 control failed on `{sql}`: {e}"))?;
-        if lit.rows[0].get("v") != Some(&Value::String(r"\u0000".into())) {
+        if lit.rows[0].get("v") != Some(&expected) {
             return Err(format!(
                 "literal \\\\u0000 mismatch on `{sql}`: {:?}",
                 lit.rows[0].get("v")

@@ -332,7 +332,7 @@ fn resolve_pg_array_index(index: i64, len: usize) -> Option<usize> {
 }
 
 fn validate_root(doc: &str) -> Result<MatchedSlice<'_>> {
-    let mut scanner = JsonScanner::new(doc);
+    let mut scanner = JsonScanner::new_for_validation(doc);
     let root = scanner.scan_value(0)?;
     scanner.skip_ws();
     if !scanner.is_eof() {
@@ -344,7 +344,7 @@ fn validate_root(doc: &str) -> Result<MatchedSlice<'_>> {
 }
 
 fn measure_root_array_length(doc: &str) -> Result<usize> {
-    let mut scanner = JsonScanner::new(doc);
+    let mut scanner = JsonScanner::new_for_validation(doc);
     scanner.skip_ws();
     if scanner.bytes.get(scanner.pos) != Some(&b'[') {
         let root = validate_root(doc)?;
@@ -371,9 +371,10 @@ fn measure_root_array_length(doc: &str) -> Result<usize> {
 }
 
 fn extract_path<'a>(doc: &'a str, steps: &[PathStep<'_>]) -> Result<Option<MatchedSlice<'a>>> {
-    // Validate full document up front on root traversal, and follow the requested
-    // path while validating every byte of the document (RFC 8259).
-    let mut scanner = JsonScanner::new(doc);
+    // Validate full document up front on root traversal, enforcing PostgreSQL
+    // 18.0 `get_worker` escape processing (`need_escapes = true`) across the
+    // entire document including unselected values.
+    let mut scanner = JsonScanner::new_for_extraction(doc);
     let mut current = scanner.scan_value(0)?;
     scanner.skip_ws();
     if !scanner.is_eof() {
@@ -409,7 +410,7 @@ fn find_object_field<'a>(
     object_raw: &'a str,
     target_key: &str,
 ) -> Result<Option<MatchedSlice<'a>>> {
-    let mut scanner = JsonScanner::new(object_raw);
+    let mut scanner = JsonScanner::new_for_extraction(object_raw);
     debug_assert_eq!(scanner.bytes.get(scanner.pos), Some(&b'{'));
     scanner.pos += 1;
     scanner.skip_ws();
@@ -439,7 +440,7 @@ fn find_object_field<'a>(
 }
 
 fn find_array_element(array_raw: &str, index: i64) -> Result<Option<MatchedSlice<'_>>> {
-    let mut scanner = JsonScanner::new(array_raw);
+    let mut scanner = JsonScanner::new_for_extraction(array_raw);
     debug_assert_eq!(scanner.bytes.get(scanner.pos), Some(&b'['));
     scanner.pos += 1;
     scanner.skip_ws();
@@ -486,14 +487,31 @@ struct JsonScanner<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    allow_nul: bool,
 }
 
 impl<'a> JsonScanner<'a> {
-    fn new(input: &'a str) -> Self {
+    /// Extraction scanner (`->`, `->>`, `json_extract_path[_text]`): mirrors
+    /// PostgreSQL 18.0 `get_worker` (`need_escapes = true`), rejecting `\u0000`
+    /// anywhere in the document, including unselected values.
+    fn new_for_extraction(input: &'a str) -> Self {
         Self {
             input,
             bytes: input.as_bytes(),
             pos: 0,
+            allow_nul: false,
+        }
+    }
+
+    /// Validation-only scanner (`json_typeof`, `json_array_length`): mirrors
+    /// PostgreSQL 18.0 `need_escapes = false`, where `\u0000` remains valid
+    /// raw JSON syntax.
+    fn new_for_validation(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+            allow_nul: true,
         }
     }
 
@@ -650,7 +668,7 @@ impl<'a> JsonScanner<'a> {
                     }
                     b'u' => {
                         self.pos += 1;
-                        let _ = decode_unicode_escape(self.bytes, &mut self.pos, true)?;
+                        let _ = decode_unicode_escape(self.bytes, &mut self.pos, self.allow_nul)?;
                     }
                     _ => {
                         return Err(HawDBError::Semantic(format!(
@@ -1167,46 +1185,103 @@ mod tests {
     }
 
     #[test]
-    fn json_text_extraction_rejects_unicode_nul_but_allows_literal_backslash_u0000() {
+    fn json_extraction_rejects_unicode_nul_whole_document_while_validation_allows_it() {
         let nul_doc = r#"{"k":"\u0000"}"#;
-        // Raw JSON extraction (`->`) preserves JSON syntax without converting to text.
+        let unselected_nul_doc = r#"{"k":1,"other":"\u0000"}"#;
+
+        // Extraction (`->`, `->>`, `json_extract_path`, `json_extract_path_text`)
+        // mirrors PG 18.0 get_worker (need_escapes = true), rejecting `\u0000`
+        // anywhere in the document including unselected sibling values.
+        for (label, result) in [
+            (
+                "raw ->",
+                evaluate_json_operator(
+                    RelationalValueRef::Text(nul_doc),
+                    RelationalValueRef::Text("k"),
+                    false,
+                ),
+            ),
+            (
+                "text ->>",
+                evaluate_json_operator(
+                    RelationalValueRef::Text(nul_doc),
+                    RelationalValueRef::Text("k"),
+                    true,
+                ),
+            ),
+            (
+                "json_extract_path",
+                evaluate_json_function(
+                    JsonFunctionKind::ExtractPath,
+                    RelationalValueRef::Text(nul_doc),
+                    &[RelationalValueRef::Text("k")],
+                ),
+            ),
+            (
+                "json_extract_path_text",
+                evaluate_json_function(
+                    JsonFunctionKind::ExtractPathText,
+                    RelationalValueRef::Text(nul_doc),
+                    &[RelationalValueRef::Text("k")],
+                ),
+            ),
+            (
+                "unselected sibling ->>",
+                evaluate_json_operator(
+                    RelationalValueRef::Text(unselected_nul_doc),
+                    RelationalValueRef::Text("k"),
+                    true,
+                ),
+            ),
+            (
+                "unselected sibling ->",
+                evaluate_json_operator(
+                    RelationalValueRef::Text(unselected_nul_doc),
+                    RelationalValueRef::Text("k"),
+                    false,
+                ),
+            ),
+        ] {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("unsupported Unicode escape sequence"),
+                "{label}: {err}"
+            );
+        }
+
+        // Validation-only callers (`json_typeof`, `json_array_length`) do not
+        // enable escape conversion (PG 18.0 need_escapes = false).
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::Typeof,
+                RelationalValueRef::Text(nul_doc),
+                &[],
+            )
+            .unwrap(),
+            RelationalValue::Text("object".into())
+        );
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ArrayLength,
+                RelationalValueRef::Text(r#"["\u0000"]"#),
+                &[],
+            )
+            .unwrap(),
+            RelationalValue::BigInt(1)
+        );
+
+        // Positive control: literal backslash followed by `u0000` works for both raw and text extraction.
+        let literal_doc = r#"{"k":"\\u0000"}"#;
         assert_eq!(
             evaluate_json_operator(
-                RelationalValueRef::Text(nul_doc),
+                RelationalValueRef::Text(literal_doc),
                 RelationalValueRef::Text("k"),
                 false,
             )
             .unwrap(),
-            RelationalValue::Text(r#""\u0000""#.into())
+            RelationalValue::Text(r#""\\u0000""#.into())
         );
-        // Text extraction (`->>` and `json_extract_path_text`) rejects `\u0000` per PG 18.0 jsonapi.c.
-        let arrow_err = evaluate_json_operator(
-            RelationalValueRef::Text(nul_doc),
-            RelationalValueRef::Text("k"),
-            true,
-        )
-        .unwrap_err();
-        assert!(
-            arrow_err
-                .to_string()
-                .contains("unsupported Unicode escape sequence"),
-            "{arrow_err}"
-        );
-        let path_err = evaluate_json_function(
-            JsonFunctionKind::ExtractPathText,
-            RelationalValueRef::Text(nul_doc),
-            &[RelationalValueRef::Text("k")],
-        )
-        .unwrap_err();
-        assert!(
-            path_err
-                .to_string()
-                .contains("unsupported Unicode escape sequence"),
-            "{path_err}"
-        );
-
-        // Positive control: literal backslash followed by `u0000` decodes to `\u0000`.
-        let literal_doc = r#"{"k":"\\u0000"}"#;
         assert_eq!(
             evaluate_json_operator(
                 RelationalValueRef::Text(literal_doc),

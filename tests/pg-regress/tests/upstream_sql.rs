@@ -350,39 +350,84 @@ fn json_extract_path_array_strtoint_semantics() {
 }
 
 #[test]
-fn json_text_extraction_rejects_unicode_nul_escape() {
-    // PostgreSQL 18.0 src/common/jsonapi.c rejects converting `\u0000` to SQL text
-    // while accepting literal `\\u0000` and preserving raw JSON on `->`.
+fn json_extraction_rejects_unicode_nul_escape_whole_document() {
+    // PostgreSQL 18.0 get_worker (src/backend/utils/adt/jsonfuncs.c#L1103-L1117)
+    // enables escape processing (need_escapes = true) independently of
+    // normalize_results, so `->`, `->>`, `json_extract_path`, and
+    // `json_extract_path_text` all reject `\u0000` anywhere in the document
+    // (including unselected sibling values), while validation-only callers
+    // (`json_typeof`, `json_array_length`) and literal `\\u0000` succeed.
     let mut database = Database::new();
     let nul_doc = r#"{"k":"\u0000"}"#;
+    let unselected_nul_doc = r#"{"k":1,"other":"\u0000"}"#;
     let literal_doc = r#"{"k":"\\u0000"}"#;
 
-    let raw = database
-        .query_sql_with_params("SELECT $1 -> 'k' AS v", &[Value::String(nul_doc.into())])
-        .unwrap();
-    assert_eq!(
-        raw.value_rows().next().and_then(|row| row.first().cloned()),
-        Some(Value::String(r#""\u0000""#.into()))
-    );
-
-    for sql in [
-        "SELECT $1 ->> 'k' AS v",
-        "SELECT json_extract_path_text($1, 'k') AS v",
+    for (sql, doc) in [
+        ("SELECT $1 -> 'k' AS v", nul_doc),
+        ("SELECT $1 ->> 'k' AS v", nul_doc),
+        ("SELECT json_extract_path($1, 'k') AS v", nul_doc),
+        ("SELECT json_extract_path_text($1, 'k') AS v", nul_doc),
+        ("SELECT $1 ->> 'k' AS v", unselected_nul_doc),
+        ("SELECT $1 -> 'k' AS v", unselected_nul_doc),
     ] {
         let err = database
-            .query_sql_with_params(sql, &[Value::String(nul_doc.into())])
+            .query_sql_with_params(sql, &[Value::String(doc.into())])
             .unwrap_err();
         assert!(
             err.to_string()
                 .contains("unsupported Unicode escape sequence"),
-            "{sql}: {err}"
+            "{sql} on {doc}: {err}"
         );
+    }
+
+    let typeof_out = database
+        .query_sql_with_params(
+            "SELECT json_typeof($1) AS v",
+            &[Value::String(nul_doc.into())],
+        )
+        .unwrap();
+    assert_eq!(
+        typeof_out
+            .value_rows()
+            .next()
+            .and_then(|row| row.first().cloned()),
+        Some(Value::String("object".into()))
+    );
+    let len_out = database
+        .query_sql_with_params(
+            "SELECT json_array_length($1) AS v",
+            &[Value::String(r#"["\u0000"]"#.into())],
+        )
+        .unwrap();
+    assert_eq!(
+        len_out
+            .value_rows()
+            .next()
+            .and_then(|row| row.first().cloned()),
+        Some(Value::Int(1))
+    );
+
+    for (sql, expected) in [
+        (
+            "SELECT $1 -> 'k' AS v",
+            Value::String(r#""\\u0000""#.into()),
+        ),
+        ("SELECT $1 ->> 'k' AS v", Value::String(r"\u0000".into())),
+        (
+            "SELECT json_extract_path($1, 'k') AS v",
+            Value::String(r#""\\u0000""#.into()),
+        ),
+        (
+            "SELECT json_extract_path_text($1, 'k') AS v",
+            Value::String(r"\u0000".into()),
+        ),
+    ] {
         let ok = database
             .query_sql_with_params(sql, &[Value::String(literal_doc.into())])
             .unwrap();
         assert_eq!(
             ok.value_rows().next().and_then(|row| row.first().cloned()),
-            Some(Value::String(r"\u0000".into())),
+            Some(expected),
             "{sql}"
         );
     }
