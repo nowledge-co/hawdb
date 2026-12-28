@@ -854,6 +854,160 @@ impl RelationalRowPages {
         self.page_bytes = Some(Arc::new(per_page_bytes));
     }
 
+    pub(super) fn remove_column_from_all_with_allocations(
+        &mut self,
+        column_index: usize,
+        allocations: &crate::background::CheckpointDecodeContext,
+    ) -> Result<(), RelationalError> {
+        self.materialize_checkpoint_pages();
+        let work = &allocations.work;
+        let directory_context = crate::background::CheckpointDecodeContext {
+            work: work.clone(),
+            memory: Default::default(),
+        };
+        let mut pages = directory_context
+            .vector_capacity(self.pages.len())
+            .map_err(RelationalError::from_admission)?;
+        directory_context
+            .reserve(RelationalRowDirectory::checkpoint_ownership_bytes())
+            .map_err(RelationalError::from_admission)?;
+        let mut entry_bytes = 0u128;
+        for source in self.pages.iter() {
+            let page_context = crate::background::CheckpointDecodeContext {
+                work: work.clone(),
+                memory: Default::default(),
+            };
+            let bytes = (source.len() / 4 + 2)
+                .checked_mul(crate::cow::checkpoint_tree_node_bytes::<
+                    Arc<RelationalKey>,
+                    RelationalRow,
+                >())
+                .and_then(|bytes| {
+                    source
+                        .len()
+                        .checked_mul(RELATIONAL_KEY_ARC_INNER_BYTES)
+                        .and_then(|arc_bytes| bytes.checked_add(arc_bytes))
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(RelationalRowPage::checkpoint_ownership_bytes())
+                })
+                .ok_or_else(|| {
+                    RelationalError::Admission("schema row page capacity overflow".into())
+                })?;
+            page_context
+                .reserve(bytes)
+                .map_err(RelationalError::from_admission)?;
+            let mut rows = BTreeMap::new();
+            for (key, row) in source.iter() {
+                let key = key.clone_with_allocations(&page_context)?;
+                let old_values = row.values();
+                if column_index >= old_values.len() {
+                    return Err(RelationalError::Corruption(format!(
+                        "row has {} columns, cannot drop column at position {column_index}",
+                        old_values.len()
+                    )));
+                }
+                let count = old_values.len() - 1;
+                let row = RelationalRow::reconstruct_values_with_allocations(
+                    count,
+                    Some(allocations),
+                    |ordinal| {
+                        let source_index = if ordinal < column_index {
+                            ordinal
+                        } else {
+                            ordinal + 1
+                        };
+                        Ok(old_values[source_index].as_ref())
+                    },
+                )?;
+                entry_bytes += relational_row_entry_bytes(&key, &row) as u128;
+                let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                rows.insert(Arc::new(key), row);
+                unit.finish();
+            }
+            let unit = work.start_unit().map_err(RelationalError::from_work)?;
+            pages.push(RelationalRowPage::from_checkpoint_value(
+                rows,
+                page_context.memory.into_inner(),
+            ));
+            unit.finish();
+        }
+        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+        let replacement = RelationalRowDirectory::from_checkpoint_value(
+            pages,
+            directory_context.memory.into_inner(),
+        );
+        unit.finish();
+        work.checkpoint().map_err(RelationalError::from_work)?;
+        self.pages = replacement;
+        self.entry_bytes = entry_bytes;
+        self.page_bytes = None;
+        self.last_page_bytes = None;
+        Ok(())
+    }
+
+    pub(super) fn remove_column_from_all(
+        &mut self,
+        column_index: usize,
+    ) -> Result<(), RelationalError> {
+        if let Some(live) = self.live_pages.as_mut() {
+            let mut entry_bytes = 0u128;
+            let mut per_page_bytes = Vec::with_capacity(live.len());
+            let pages = &mut **live;
+            for page in pages {
+                let mut this_page_bytes = 0usize;
+                for (key, row) in page.iter_mut() {
+                    let old_values = row.values();
+                    if column_index >= old_values.len() {
+                        return Err(RelationalError::Corruption(format!(
+                            "row has {} columns, cannot drop column at position {column_index}",
+                            old_values.len()
+                        )));
+                    }
+                    let mut values = Vec::with_capacity(old_values.len() - 1);
+                    values.extend_from_slice(&old_values[..column_index]);
+                    values.extend_from_slice(&old_values[column_index + 1..]);
+                    *row = RelationalRow::new(values);
+                    let bytes = relational_row_entry_bytes(key, row);
+                    this_page_bytes = this_page_bytes.saturating_add(bytes);
+                    entry_bytes += bytes as u128;
+                }
+                per_page_bytes.push(this_page_bytes);
+            }
+            self.entry_bytes = entry_bytes;
+            self.last_page_bytes = per_page_bytes.last().copied();
+            self.page_bytes = Some(Arc::new(per_page_bytes));
+            return Ok(());
+        }
+        let mut entry_bytes = 0u128;
+        let mut per_page_bytes = Vec::with_capacity(self.pages.len());
+        let pages = &mut *self.pages;
+        for page in pages {
+            let mut this_page_bytes = 0usize;
+            for (key, row) in page.iter_mut() {
+                let old_values = row.values();
+                if column_index >= old_values.len() {
+                    return Err(RelationalError::Corruption(format!(
+                        "row has {} columns, cannot drop column at position {column_index}",
+                        old_values.len()
+                    )));
+                }
+                let mut values = Vec::with_capacity(old_values.len() - 1);
+                values.extend_from_slice(&old_values[..column_index]);
+                values.extend_from_slice(&old_values[column_index + 1..]);
+                *row = RelationalRow::new(values);
+                let bytes = relational_row_entry_bytes(key, row);
+                this_page_bytes = this_page_bytes.saturating_add(bytes);
+                entry_bytes += bytes as u128;
+            }
+            per_page_bytes.push(this_page_bytes);
+        }
+        self.entry_bytes = entry_bytes;
+        self.last_page_bytes = per_page_bytes.last().copied();
+        self.page_bytes = Some(Arc::new(per_page_bytes));
+        Ok(())
+    }
+
     fn ensure_page_bytes(&mut self) -> &mut Vec<usize> {
         if self.page_bytes.is_none() {
             let computed = if let Some(live) = &self.live_pages {

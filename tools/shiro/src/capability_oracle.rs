@@ -5,6 +5,7 @@
 //! Inputs, rather than generated SQL, are reduced: every candidate is rebuilt in
 //! a fresh database and must reproduce the same phase and failure class.
 
+mod alter_ddl_fuzz;
 mod coddtest;
 mod cypher;
 mod cypher_fuzz;
@@ -331,6 +332,11 @@ fn run(case: &Case) -> (Run, Option<Failure>) {
             .and_then(|()| {
                 run.differential_model("postgres_json_differential", seed, || {
                     json_fuzz::run_postgres_json_differential_case(seed)
+                })
+            })
+            .and_then(|()| {
+                run.differential_model("alter_table_ddl_differential", seed, || {
+                    alter_ddl_fuzz::run_alter_ddl_differential_case(seed)
                 })
             }),
         1 => cypher::pipeline(case, &mut run)

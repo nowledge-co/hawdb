@@ -38,6 +38,9 @@ pub enum SqlStatement {
     CreateSearchIndex(CreateSearchIndexStatement),
     DropSearchIndex(DropSearchIndexStatement),
     AlterTableAddColumn(AlterTableAddColumnStatement),
+    AlterTableRenameTable(AlterTableRenameTableStatement),
+    AlterTableRenameColumn(AlterTableRenameColumnStatement),
+    AlterTableDropColumn(AlterTableDropColumnStatement),
     /// Project-scoped branch lifecycle commands. These are deliberately
     /// distinct from relational DDL: their executor operates on the durable
     /// branch catalog rather than a selected branch's schema.
@@ -765,6 +768,29 @@ pub struct AlterTableAddColumnStatement {
     pub table: SqlTableName,
     pub if_not_exists: bool,
     pub column: SqlColumnDefinition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableRenameTableStatement {
+    pub table: SqlTableName,
+    pub if_exists: bool,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableRenameColumnStatement {
+    pub table: SqlTableName,
+    pub if_exists: bool,
+    pub old_column: String,
+    pub new_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableDropColumnStatement {
+    pub table: SqlTableName,
+    pub table_if_exists: bool,
+    pub column_if_exists: bool,
+    pub column: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

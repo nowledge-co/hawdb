@@ -51,6 +51,9 @@ pub(crate) fn sql_statement_kind(statement: &SqlStatement) -> &'static str {
         SqlStatement::CreateSearchIndex(_) => "create_search_index",
         SqlStatement::DropSearchIndex(_) => "drop_search_index",
         SqlStatement::AlterTableAddColumn(_) => "alter_table_add_column",
+        SqlStatement::AlterTableRenameTable(_) => "alter_table_rename_table",
+        SqlStatement::AlterTableRenameColumn(_) => "alter_table_rename_column",
+        SqlStatement::AlterTableDropColumn(_) => "alter_table_drop_column",
         SqlStatement::Explain(_) => "explain",
         SqlStatement::Branch(_) => "branch",
     }
