@@ -351,23 +351,26 @@ fn search_diskann_inner(
     let mut local_distance;
     let (scratch, distance_scratch) = match reusable {
         Some(holder) => {
-            if let Some(existing) = holder.scratch.as_mut() {
-                if existing.allocated_bytes() > options.max_working_bytes
-                    || !existing.prepare_for(
+            if holder.allocated_bytes() > options.max_working_bytes {
+                // Release retained scratch + distance buffers before allocating
+                // a replacement so old and new buffers never overlap in memory.
+                holder.release();
+            } else {
+                let needs_replace = match holder.scratch.as_mut() {
+                    Some(existing) => !existing.prepare_for(
                         graph.len(),
                         initial_beam,
                         beam_width,
                         options.max_visited,
                         options.task,
-                    )?
-                {
-                    *existing = Scratch::new_with_initial_beam(
-                        graph.len(),
-                        initial_beam,
-                        options.max_visited,
-                    )?;
+                    )?,
+                    None => false,
+                };
+                if needs_replace {
+                    holder.scratch = None;
                 }
-            } else {
+            }
+            if holder.scratch.is_none() {
                 holder.scratch = Some(Scratch::new_with_initial_beam(
                     graph.len(),
                     initial_beam,
@@ -672,7 +675,7 @@ impl Scratch {
         self.bridges.max_bridges = count.min(max_visited);
         self.beam.clear();
         if self.beam.capacity() < initial_beam {
-            self.beam.reserve_exact(initial_beam - self.beam.capacity());
+            self.beam.reserve_exact(initial_beam);
         }
         self.next_unexpanded = 0;
         self.visited.clear();

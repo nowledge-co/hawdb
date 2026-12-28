@@ -2221,7 +2221,7 @@ fn search_diskann_with_scratch_reuses_buffers_lazy_beam_and_matches_fresh() {
     ));
     assert_eq!(scratch.allocated_bytes(), 0);
 
-    // Unfiltered search sizes initial beam to top_k (not full beam_width) and matches fresh.
+    // Unfiltered search sizes initial beam to beam_width and matches fresh.
     let expected_small = search_diskann(&small, &query, 4, None, opts).unwrap();
     let reused_small =
         search_diskann_with_scratch(&small, &query, 4, None, opts, &mut scratch).unwrap();
@@ -2260,6 +2260,27 @@ fn search_diskann_with_scratch_reuses_buffers_lazy_beam_and_matches_fresh() {
         expected_filt.report.visited_nodes
     );
     assert_eq!(filt_scratch.beam_capacity(), allow.len());
+
+    // Reusing the filtered scratch (capacity 20) for an unfiltered search
+    // (beam_width = 48) reserves the full target capacity after clear().
+    let reused_unfiltered_after_filt =
+        search_diskann_with_scratch(&large, &query, 4, None, opts, &mut filt_scratch).unwrap();
+    assert_eq!(reused_unfiltered_after_filt.hits, expected_large.hits);
+    assert_eq!(filt_scratch.beam_capacity(), opts.beam_width);
+
+    // Reusing a large scratch under a tighter budget releases retained buffers
+    // first and fits a smaller graph cleanly without overlapping allocations.
+    let tight_small_budget = opts.working_memory_bound(small.len(), 4).unwrap().max(1);
+    assert!(filt_scratch.allocated_bytes() > tight_small_budget);
+    let tight_opts = DiskAnnSearchOptions {
+        max_working_bytes: tight_small_budget,
+        ..opts
+    };
+    let reused_tight =
+        search_diskann_with_scratch(&small, &query, 4, None, tight_opts, &mut filt_scratch)
+            .unwrap();
+    assert_eq!(reused_tight.hits, expected_small.hits);
+    assert!(filt_scratch.allocated_bytes() <= tight_small_budget);
 
     // Shrinking back to a smaller graph stays exact and never exceeds beam_width.
     let reused_small_again =
