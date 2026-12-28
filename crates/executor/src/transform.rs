@@ -18,7 +18,10 @@
 //! Kernels honor the supplied task, reserve transform memory, and propagate
 //! stop/error without taking ownership of recursive plan dispatch.
 
-use crate::binding::{binding_memory_bytes, binding_memory_bytes_with_values, Binding};
+use crate::binding::{
+    binding_memory_bytes, binding_memory_bytes_with_parts, binding_memory_bytes_with_values,
+    Binding,
+};
 use crate::expression::{
     prepare_borrowed_projection, PreparedProjectionExpressions, ProjectedValue,
 };
@@ -136,6 +139,24 @@ pub fn stream_projection_batches(
     )
 }
 
+fn projected_graph_binding_memory_bytes<'a>(
+    binding: &'a Binding,
+    live_slots: Option<&std::collections::BTreeSet<String>>,
+    values: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> usize {
+    binding_memory_bytes_with_parts(
+        values,
+        binding
+            .nodes
+            .iter()
+            .filter(|(name, _)| live_slots.is_none_or(|live| live.contains(*name))),
+        binding
+            .relationships
+            .iter()
+            .filter(|(name, _)| live_slots.is_none_or(|live| live.contains(*name))),
+    )
+}
+
 pub(crate) fn stream_projection_batches_with_liveness(
     items: &[Projection],
     input: &PhysicalPlan,
@@ -217,19 +238,9 @@ pub(crate) fn stream_projection_batches_with_liveness(
                         graph.as_ref(),
                     )?);
                 }
-                let mut out_nodes = binding.nodes.clone();
-                let mut out_relationships = binding.relationships.clone();
-                if let Some(live) = live_slots {
-                    out_nodes.retain_keys(live);
-                    out_relationships.retain_keys(live);
-                }
-                let output_graph_binding = Binding {
-                    values: BTreeMap::new(),
-                    nodes: out_nodes,
-                    relationships: out_relationships,
-                };
-                let mut bytes = binding_memory_bytes_with_values(
-                    &output_graph_binding,
+                let mut bytes = projected_graph_binding_memory_bytes(
+                    &binding,
+                    live_slots,
                     items
                         .iter()
                         .zip(values.iter())
@@ -256,8 +267,9 @@ pub(crate) fn stream_projection_batches_with_liveness(
                             graph.as_ref(),
                         )?);
                     }
-                    bytes = binding_memory_bytes_with_values(
-                        &output_graph_binding,
+                    bytes = projected_graph_binding_memory_bytes(
+                        &binding,
+                        live_slots,
                         items
                             .iter()
                             .zip(values.iter())
@@ -293,11 +305,17 @@ pub(crate) fn stream_projection_batches_with_liveness(
                     drop(layout);
                     output
                 };
+                let mut out_nodes = binding.nodes;
+                let mut out_relationships = binding.relationships;
+                if let Some(live) = live_slots {
+                    out_nodes.retain_keys(live);
+                    out_relationships.retain_keys(live);
+                }
                 projected.push_admitted(
                     Binding {
                         values: owned,
-                        nodes: output_graph_binding.nodes,
-                        relationships: output_graph_binding.relationships,
+                        nodes: out_nodes,
+                        relationships: out_relationships,
                     },
                     bytes,
                 );
@@ -311,19 +329,9 @@ pub(crate) fn stream_projection_batches_with_liveness(
                 runtime_checkpoint(context.task_context)?;
                 let (mut values, mut layout) =
                     prepare_projection_values(items, &binding, context, &working, &prepared)?;
-                let mut out_nodes = binding.nodes.clone();
-                let mut out_relationships = binding.relationships.clone();
-                if let Some(live) = live_slots {
-                    out_nodes.retain_keys(live);
-                    out_relationships.retain_keys(live);
-                }
-                let output_graph_binding = Binding {
-                    values: BTreeMap::new(),
-                    nodes: out_nodes,
-                    relationships: out_relationships,
-                };
-                let mut bytes = binding_memory_bytes_with_values(
-                    &output_graph_binding,
+                let mut bytes = projected_graph_binding_memory_bytes(
+                    &binding,
+                    live_slots,
                     values
                         .iter()
                         .map(|(name, value)| (name.as_str(), value.as_ref())),
@@ -342,8 +350,9 @@ pub(crate) fn stream_projection_batches_with_liveness(
                     }
                     (values, layout) =
                         prepare_projection_values(items, &binding, context, &working, &prepared)?;
-                    bytes = binding_memory_bytes_with_values(
-                        &output_graph_binding,
+                    bytes = projected_graph_binding_memory_bytes(
+                        &binding,
+                        live_slots,
                         values
                             .iter()
                             .map(|(name, value)| (name.as_str(), value.as_ref())),
@@ -358,11 +367,17 @@ pub(crate) fn stream_projection_batches_with_liveness(
                 let sources = claim_projection_values(values, &binding.values);
                 drop(layout);
                 let values = owned_projection_values(sources, binding.values);
+                let mut out_nodes = binding.nodes;
+                let mut out_relationships = binding.relationships;
+                if let Some(live) = live_slots {
+                    out_nodes.retain_keys(live);
+                    out_relationships.retain_keys(live);
+                }
                 projected.push_admitted(
                     Binding {
                         values,
-                        nodes: output_graph_binding.nodes,
-                        relationships: output_graph_binding.relationships,
+                        nodes: out_nodes,
+                        relationships: out_relationships,
                     },
                     bytes,
                 );
@@ -1054,5 +1069,159 @@ mod inline_projected_values_tests {
                 ("f".to_string(), Value::Int(9)),
             ])
         );
+    }
+
+    #[test]
+    fn live_slots_projection_retains_in_place_and_survives_emit_retry() {
+        use crate::observer::NoopExecutionObserver;
+        use crate::{ExecutionMemoryConfig, QueryMemoryLedger};
+        use hawdb_core::Catalog;
+        use hawdb_storage_contracts::{NodeId, NodeRecord};
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        struct OneShotSource(Option<BindingBatch>);
+        impl BindingBatchSource for OneShotSource {
+            fn execute(
+                &mut self,
+                _: &PhysicalPlan,
+                _: ExecutionLimit,
+                emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                if let Some(batch) = self.0.take() {
+                    return emit(batch);
+                }
+                Ok(BatchControl::Continue)
+            }
+        }
+
+        let make_row = |pid: i64| {
+            let mut binding = Binding::values(BTreeMap::new());
+            let pruned = Arc::new(NodeRecord {
+                id: NodeId(pid as u64),
+                labels: BTreeSet::new(),
+                properties: BTreeMap::from([("pid".to_string(), Value::Int(pid))]),
+            });
+            let kept = Arc::new(NodeRecord {
+                id: NodeId((pid + 100) as u64),
+                labels: BTreeSet::new(),
+                properties: BTreeMap::from([("fid".to_string(), Value::Int(pid + 100))]),
+            });
+            binding.nodes.insert_arc("a".to_string(), pruned);
+            binding.nodes.insert_arc("f".to_string(), kept);
+            binding
+        };
+
+        let live = BTreeSet::from(["f".to_string()]);
+        let probe = make_row(1);
+        let probe_val = Value::Int(1);
+        let mut pruned_probe = probe.clone();
+        pruned_probe.nodes.retain_keys(&live);
+        let expected_bytes =
+            binding_memory_bytes_with_values(&pruned_probe, std::iter::once(("a_pid", &probe_val)));
+        assert_eq!(
+            projected_graph_binding_memory_bytes(
+                &probe,
+                Some(&live),
+                std::iter::once(("a_pid", &probe_val)),
+            ),
+            expected_bytes
+        );
+        assert_eq!(
+            projected_graph_binding_memory_bytes(
+                &probe,
+                None,
+                std::iter::once(("a_pid", &probe_val)),
+            ),
+            binding_memory_bytes_with_values(&probe, std::iter::once(("a_pid", &probe_val)))
+        );
+
+        let catalog = Catalog::default();
+        let observer = NoopExecutionObserver;
+
+        // Exercise both unique-name fast path (Branch 1) and duplicate-name fallback (Branch 2).
+        for duplicate_name in [false, true] {
+            let mut items = vec![Projection {
+                expression: ProjectionExpression::Property {
+                    variable: "a".to_string(),
+                    property: "pid".to_string(),
+                },
+                name: "a_pid".to_string(),
+            }];
+            let row_bytes = if duplicate_name {
+                items.push(Projection {
+                    expression: ProjectionExpression::Property {
+                        variable: "a".to_string(),
+                        property: "pid".to_string(),
+                    },
+                    name: "a_pid".to_string(),
+                });
+                projected_graph_binding_memory_bytes(
+                    &probe,
+                    Some(&live),
+                    [("a_pid", &probe_val), ("a_pid#2", &probe_val)].into_iter(),
+                )
+            } else {
+                expected_bytes
+            };
+
+            let row1 = make_row(1);
+            let row2 = make_row(2);
+            let orig_slot0_ptrs = [
+                row1.nodes.get_shared("a").unwrap() as *const Arc<NodeRecord>,
+                row2.nodes.get_shared("a").unwrap() as *const Arc<NodeRecord>,
+            ];
+            let orig_node_ptrs = [
+                Arc::as_ptr(row1.nodes.get_shared("f").unwrap()),
+                Arc::as_ptr(row2.nodes.get_shared("f").unwrap()),
+            ];
+
+            let memory = ExecutionMemoryConfig {
+                batch_rows: NonZeroUsize::new(4).unwrap(),
+                // Fit one projected row per batch so row 2 triggers emit-retry referencing pruned "a".
+                batch_payload_bytes: NonZeroUsize::new(row_bytes).unwrap(),
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+            let context = BatchExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                graph: None,
+            };
+            let mut source = OneShotSource(Some(vec![row1, row2]));
+            let mut emitted_batches = Vec::new();
+            stream_projection_batches_with_liveness(
+                &items,
+                &PhysicalPlan::EmptyExec,
+                Some(&live),
+                &mut source,
+                context,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    emitted_batches.push(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+
+            assert_eq!(emitted_batches.len(), 2, "duplicate_name={duplicate_name}");
+            let rows: Vec<_> = emitted_batches.into_iter().flatten().collect();
+            assert_eq!(rows.len(), 2);
+            for (i, row) in rows.iter().enumerate() {
+                let expected_pid = Value::Int((i + 1) as i64);
+                assert_eq!(row.values.get("a_pid"), Some(&expected_pid));
+                if duplicate_name {
+                    assert_eq!(row.values.get("a_pid#2"), Some(&expected_pid));
+                }
+                assert!(row.nodes.get("a").is_none());
+                let retained = row.nodes.get_shared("f").expect("retained f");
+                assert_eq!(Arc::as_ptr(retained), orig_node_ptrs[i]);
+                // SlotStorage::Two(["a", "f"]) shrunk in place to One(["f"]) at slot 0.
+                assert_eq!(retained as *const Arc<NodeRecord>, orig_slot0_ptrs[i]);
+            }
+        }
     }
 }
