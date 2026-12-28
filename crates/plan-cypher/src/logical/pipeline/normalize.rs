@@ -8,6 +8,11 @@ use super::*;
 mod aggregate_projection;
 mod order;
 
+enum NormalizeResult {
+    Lowered(LogicalPlan),
+    Unchanged(LogicalPlan),
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
     match plan {
@@ -34,13 +39,19 @@ pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
             input: Some(input),
         } => {
             let input = normalize(*input);
-            if let Some(plan) = chained_match(&program, &input) {
-                plan
-            } else if let Some(plan) = chained_optional_match(&program, input.clone()) {
-                plan
-            } else if let Some(plan) = column_node_lookup(&program, input.clone()) {
-                plan
-            } else if independent_nodes(&program, Some(&input)) {
+            let input = match chained_match(&program, input) {
+                NormalizeResult::Lowered(plan) => return plan,
+                NormalizeResult::Unchanged(input) => input,
+            };
+            let input = match chained_optional_match(&program, input) {
+                NormalizeResult::Lowered(plan) => return plan,
+                NormalizeResult::Unchanged(input) => input,
+            };
+            let input = match column_node_lookup(&program, input) {
+                NormalizeResult::Lowered(plan) => return plan,
+                NormalizeResult::Unchanged(input) => input,
+            };
+            if independent_nodes(&program, Some(&input)) {
                 node_product(program, Some(input))
             } else {
                 LogicalPlan::GraphMatch {
@@ -119,13 +130,13 @@ pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
 
 /// A predicate-free optional one-hop MATCH over an existing source binding has
 /// the same null-extending behavior as one optional Expand.
-fn chained_optional_match(program: &GraphMatchProgram, input: LogicalPlan) -> Option<LogicalPlan> {
+fn chained_optional_match(program: &GraphMatchProgram, input: LogicalPlan) -> NormalizeResult {
     if !program.optional
         || !program.imports.is_empty()
         || program.predicate.is_some()
         || !introduced_bindings_are_disjoint(program, &input)
     {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
     let [GraphMatchStep::Node(source), GraphMatchStep::Expand {
         source: expand_source,
@@ -142,7 +153,7 @@ fn chained_optional_match(program: &GraphMatchProgram, input: LogicalPlan) -> Op
         path_variable,
     }] = program.steps.as_slice()
     else {
-        return None;
+        return NormalizeResult::Unchanged(input);
     };
     // Expand reads one relationship type and has no per-hop predicate,
     // materialized relationship list, or path binding; those stay a GraphMatch.
@@ -153,7 +164,7 @@ fn chained_optional_match(program: &GraphMatchProgram, input: LogicalPlan) -> Op
         || ((*min_hops != 1 || *max_hops != 1)
             && (relationship.is_some() || !properties.is_empty()))
     {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
     // Expand cannot encode target-node properties. A filter above an optional
     // Expand would remove the required NULL row when all endpoints are rejected.
@@ -161,10 +172,10 @@ fn chained_optional_match(program: &GraphMatchProgram, input: LogicalPlan) -> Op
         || !source.properties.is_empty()
         || !target.properties.is_empty()
     {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
-    introduces_expand_bindings(program, &target.variable, relationship.as_deref()).then(|| {
-        LogicalPlan::Expand {
+    if introduces_expand_bindings(program, &target.variable, relationship.as_deref()) {
+        NormalizeResult::Lowered(LogicalPlan::Expand {
             source_variable: source.variable.clone(),
             source_label: source.label.clone(),
             rel_variable: relationship.clone(),
@@ -177,8 +188,10 @@ fn chained_optional_match(program: &GraphMatchProgram, input: LogicalPlan) -> Op
             max_hops: *max_hops,
             optional: true,
             input: Box::new(input),
-        }
-    })
+        })
+    } else {
+        NormalizeResult::Unchanged(input)
+    }
 }
 
 fn introduces_expand_bindings(
@@ -199,25 +212,30 @@ fn introduces_expand_bindings(
 /// each upstream row no longer scans the label (#1544). The other conjuncts
 /// must be infallible and must not include another equality on the node, which
 /// an index could serve. An optional MATCH still requires a lone key.
-fn column_node_lookup(program: &GraphMatchProgram, input: LogicalPlan) -> Option<LogicalPlan> {
+fn column_node_lookup(program: &GraphMatchProgram, input: LogicalPlan) -> NormalizeResult {
     if !program.imports.is_empty() || !introduced_bindings_are_disjoint(program, &input) {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
     let [GraphMatchStep::Node(node)] = program.steps.as_slice() else {
-        return None;
+        return NormalizeResult::Unchanged(input);
     };
     if program.introduced.as_slice() != [node.variable.as_str()] || !node.properties.is_empty() {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
-    let predicate = program.predicate.as_ref()?;
+    let Some(predicate) = program.predicate.as_ref() else {
+        return NormalizeResult::Unchanged(input);
+    };
     let mut conjuncts = Vec::new();
     flatten_conjuncts(predicate, &mut conjuncts);
     if program.optional && conjuncts.len() != 1 {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
-    let key = conjuncts
+    let Some(key) = conjuncts
         .iter()
-        .position(|conjunct| lookup_key(conjunct, &node.variable).is_some())?;
+        .position(|conjunct| lookup_key(conjunct, &node.variable).is_some())
+    else {
+        return NormalizeResult::Unchanged(input);
+    };
     // Planning has no index catalog. Another equality on the node may be the
     // indexed one the per-row path would seek, so keep that path (#1545).
     if conjuncts
@@ -225,9 +243,11 @@ fn column_node_lookup(program: &GraphMatchProgram, input: LogicalPlan) -> Option
         .enumerate()
         .any(|(index, conjunct)| index != key && node_equality(conjunct, &node.variable))
     {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
-    let (property, column) = lookup_key(conjuncts[key], &node.variable)?;
+    let Some((property, column)) = lookup_key(conjuncts[key], &node.variable) else {
+        return NormalizeResult::Unchanged(input);
+    };
     let mut residual = conjuncts
         .into_iter()
         .enumerate()
@@ -241,7 +261,7 @@ fn column_node_lookup(program: &GraphMatchProgram, input: LogicalPlan) -> Option
         .iter()
         .all(|conjunct| infallible_predicate(conjunct, &node.variable))
     {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
     // The remaining conjuncts become the lookup's node predicate, which it
     // evaluates on each matched node before counting the row, so a row limit
@@ -251,7 +271,7 @@ fn column_node_lookup(program: &GraphMatchProgram, input: LogicalPlan) -> Option
         1 => residual.pop(),
         _ => Some(Predicate::And(residual)),
     };
-    Some(LogicalPlan::NodeColumnLookup {
+    NormalizeResult::Lowered(LogicalPlan::NodeColumnLookup {
         variable: node.variable.clone(),
         label: node.label.clone(),
         property: property.to_owned(),
@@ -588,12 +608,12 @@ fn stored_value(expression: &ProjectionExpression) -> bool {
 /// clause. The generic representation includes the source node again so the
 /// binder can validate scope; the conventional plan represents that clause as
 /// one more `Expand` over the prior input.
-fn chained_match(program: &GraphMatchProgram, input: &LogicalPlan) -> Option<LogicalPlan> {
+fn chained_match(program: &GraphMatchProgram, input: LogicalPlan) -> NormalizeResult {
     if program.optional
         || !program.imports.is_empty()
-        || !introduced_bindings_are_disjoint(program, input)
+        || !introduced_bindings_are_disjoint(program, &input)
     {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
     let [GraphMatchStep::Node(source), GraphMatchStep::Expand {
         source: expand_source,
@@ -610,7 +630,7 @@ fn chained_match(program: &GraphMatchProgram, input: &LogicalPlan) -> Option<Log
         path_variable,
     }] = program.steps.as_slice()
     else {
-        return None;
+        return NormalizeResult::Unchanged(input);
     };
     // Expand reads one relationship type and has no per-hop predicate,
     // materialized relationship list, or path binding; those stay a GraphMatch.
@@ -622,14 +642,14 @@ fn chained_match(program: &GraphMatchProgram, input: &LogicalPlan) -> Option<Log
         || ((*min_hops != 1 || *max_hops != 1)
             && (relationship.is_some() || !properties.is_empty()))
     {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
 
     if !introduces_expand_bindings(program, &target.variable, relationship.as_deref()) {
-        return None;
+        return NormalizeResult::Unchanged(input);
     }
 
-    let (input, prior_predicate) = match input.clone() {
+    let (input, prior_predicate) = match input {
         LogicalPlan::Filter { predicate, input } if reorderable_filter(&predicate) => {
             (*input, Some(predicate))
         }
@@ -667,7 +687,7 @@ fn chained_match(program: &GraphMatchProgram, input: &LogicalPlan) -> Option<Log
             input: Box::new(output),
         };
     }
-    Some(output)
+    NormalizeResult::Lowered(output)
 }
 
 fn reorderable_filter(predicate: &Predicate) -> bool {
