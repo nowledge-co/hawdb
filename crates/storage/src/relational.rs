@@ -8475,7 +8475,7 @@ fn apply_transaction_inner_source(
                         "{table} is a materialized view; use DROP MATERIALIZED VIEW"
                     )));
                 }
-                for (other_name, other_schema) in &next.schemas {
+                for (other_name, other_schema) in next.schemas.iter() {
                     if other_name == &table {
                         continue;
                     }
@@ -8557,7 +8557,7 @@ fn apply_transaction_inner_source(
                                         && candidate.columns == columns
                                 })
                         };
-                        for (dependent_table, dependent_schema) in &next.schemas {
+                        for (dependent_table, dependent_schema) in next.schemas.iter() {
                             if dependent_schema.foreign_keys.iter().any(|fk| {
                                 fk.referenced_table == table
                                     && fk.referenced_columns == dropped.columns
