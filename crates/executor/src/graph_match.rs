@@ -15,15 +15,18 @@ use crate::pipeline::{
     BindingBatchSource,
 };
 use crate::predicate::{label_ids_for_pattern, node_matches_label_pattern};
-use crate::store::{admit_graph_read, AdjacencyReadMemory, GraphExecutionRead, ScanControl};
+use crate::store::{
+    admit_graph_read, admit_graph_read_lease, AdjacencyReadMemory, GraphExecutionRead, ScanControl,
+};
 use crate::traversal::shortest_path_bfs::{
     ShortestPathBfs, ShortestPathBfsOutcome, ShortestPathBfsSpec,
 };
 use crate::traversal::{
-    projected_node_with_allocation, visit_bounded_expand_filtered_trails,
-    visit_bounded_expand_trails, visit_one_hop_adjacency_entries,
-    visit_one_hop_relationship_records, visit_zero_hop_expand_target, BoundedTrailSpec,
-    FilteredTrailHooks, FilteredTrailOptions, OneHopRecordSpec,
+    projected_node_scoped, projected_node_with_allocation, projected_node_with_lease,
+    visit_bounded_expand_filtered_trails, visit_bounded_expand_trails,
+    visit_one_hop_adjacency_entries, visit_one_hop_relationship_records,
+    visit_zero_hop_expand_target, BoundedTrailSpec, FilteredTrailHooks, FilteredTrailOptions,
+    OneHopRecordSpec,
 };
 use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease};
 use hawdb_core::{HawDBError, RelTypeId, Result, Value};
@@ -671,6 +674,11 @@ enum Target {
     Read(NodeRecord),
 }
 
+enum TargetReadLease {
+    Scoped(#[allow(dead_code)] Option<QueryMemoryLease>),
+    Boxed(#[allow(dead_code)] Box<dyn GraphReadAllocation>),
+}
+
 impl MatchRuntime<'_> {
     fn labels_for(&self, label: &str) -> Option<Cow<'_, [hawdb_core::LabelId]>> {
         self.resolved_labels
@@ -694,7 +702,7 @@ impl MatchRuntime<'_> {
     }
 
     /// Reads an unbound target, limited to its projection, with an admitted
-    /// allocation retained by the caller while the record is bound.
+    /// lease retained by the caller while the record is bound.
     /// `related_bytes` is the size of the relationship read with it, which
     /// shares the read budget.
     fn read_target(
@@ -703,18 +711,19 @@ impl MatchRuntime<'_> {
         id: NodeId,
         label_ids: Option<&[hawdb_core::LabelId]>,
         related_bytes: usize,
-    ) -> Result<Option<(NodeRecord, Box<dyn GraphReadAllocation>)>> {
+    ) -> Result<Option<(NodeRecord, TargetReadLease)>> {
         let memory = self.adjacency_memory();
         let task_context = self.context.task_context;
         if let Some(properties) = self.projection(variable) {
-            return projected_node_with_allocation(
+            return projected_node_with_lease(
                 self.store,
                 id,
                 label_ids,
                 properties,
-                &mut |bytes| memory.admit_node(bytes, related_bytes, task_context),
+                &mut |bytes| memory.admit_node_lease(bytes, related_bytes, task_context),
                 task_context,
-            );
+            )
+            .map(|node| node.map(|(node, lease)| (node, TargetReadLease::Scoped(lease))));
         }
         let mut admit = |bytes| {
             memory
@@ -729,7 +738,10 @@ impl MatchRuntime<'_> {
                 task_context,
             ),
         )? {
-            AdmittedNodeRead::Node(node) => Ok(Some(node.into_parts())),
+            AdmittedNodeRead::Node(node) => {
+                let (node, allocation) = node.into_parts();
+                Ok(Some((node, TargetReadLease::Boxed(allocation))))
+            }
             // This admission never requests Stop; it fails instead.
             AdmittedNodeRead::Missing | AdmittedNodeRead::Stopped => Ok(None),
         }
@@ -2003,12 +2015,15 @@ impl MatchRuntime<'_> {
                 )?;
                 let mut nodes = Vec::with_capacity(node_ids.len());
                 for &id in node_ids {
-                    let Some((node, _allocation)) = projected_node_with_allocation(
+                    let Some(node) = projected_node_scoped(
                         self.store,
                         id,
                         None,
                         properties,
-                        &mut |bytes| admit_graph_read(self.source_account, task_context, bytes),
+                        &mut |bytes| {
+                            admit_graph_read_lease(self.source_account, task_context, bytes)
+                                .map(Some)
+                        },
                         task_context,
                     )?
                     else {
