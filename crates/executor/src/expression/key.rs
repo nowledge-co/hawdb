@@ -542,6 +542,89 @@ impl KeyMemory {
         runtime_checkpoint(task_context)?;
         Ok(PreparedKey { values, allocation })
     }
+
+    /// Compares a row's infallible sort keys (`Property`, `Id`, `Column`)
+    /// directly against `worst` without allocating `Vec<(Value, SortDirection)>`
+    /// or cloning key payloads. Ties return `false` because the incoming row
+    /// carries a strictly larger ordinal than every row already in the heap
+    /// (#2341).
+    pub(crate) fn sort_beats_worst(
+        &self,
+        items: &[SortItem],
+        binding: &Binding,
+        worst: &[(Value, SortDirection)],
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        debug_assert_eq!(items.len(), worst.len());
+        runtime_checkpoint(task_context)?;
+        for (item, (worst_value, worst_direction)) in items.iter().zip(worst) {
+            debug_assert_eq!(item.direction, *worst_direction);
+            let ordering = match &item.key {
+                SortKey::Property { variable, property } => {
+                    let value =
+                        binding_property(binding, variable, property).unwrap_or(&Value::Null);
+                    item.direction.compare(value, worst_value)
+                }
+                SortKey::Id { variable } => {
+                    let id_value = binding_id(binding, variable);
+                    item.direction
+                        .compare(id_value.as_ref().unwrap_or(&Value::Null), worst_value)
+                }
+                SortKey::Column(name) => {
+                    let value = binding.values.get(name).unwrap_or(&Value::Null);
+                    item.direction.compare(value, worst_value)
+                }
+                SortKey::Expression(_) => {
+                    unreachable!("caller gates sort_beats_worst on !has_expression_key")
+                }
+            };
+            if ordering != Ordering::Equal {
+                runtime_checkpoint(task_context)?;
+                return Ok(ordering == Ordering::Less);
+            }
+        }
+        runtime_checkpoint(task_context)?;
+        Ok(false)
+    }
+
+    /// Computes the exact `sort_values_memory_bytes` footprint that
+    /// [`Self::sort`] would produce for infallible keys (`Property`, `Id`,
+    /// `Column`) without allocating `Vec<(Value, SortDirection)>` or cloning
+    /// key payloads.
+    pub(crate) fn borrowed_sort_values_memory_bytes(
+        items: &[SortItem],
+        binding: &Binding,
+    ) -> usize {
+        let layout = std::mem::size_of::<Vec<(Value, SortDirection)>>().saturating_add(
+            items
+                .len()
+                .saturating_mul(std::mem::size_of::<(Value, SortDirection)>()),
+        );
+        items.iter().fold(layout, |total, item| {
+            let extra = match &item.key {
+                SortKey::Property { variable, property } => {
+                    let value =
+                        binding_property(binding, variable, property).unwrap_or(&Value::Null);
+                    value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>())
+                }
+                SortKey::Id { variable } => {
+                    let id_value = binding_id(binding, variable);
+                    value_memory_bytes(id_value.as_ref().unwrap_or(&Value::Null))
+                        .saturating_sub(std::mem::size_of::<Value>())
+                }
+                SortKey::Column(name) => {
+                    let value = binding.values.get(name).unwrap_or(&Value::Null);
+                    value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>())
+                }
+                SortKey::Expression(_) => {
+                    unreachable!(
+                        "caller gates borrowed_sort_values_memory_bytes on !has_expression_key"
+                    )
+                }
+            };
+            total.saturating_add(extra)
+        })
+    }
 }
 
 #[cfg(test)]
