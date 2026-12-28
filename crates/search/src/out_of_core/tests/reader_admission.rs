@@ -328,6 +328,7 @@ fn assert_admitted_segment_lifetime(with_vectors: bool) {
     #[cfg(feature = "vector-search")]
     if let Some(projection) = reader.rabitq_projection.as_ref() {
         let task = next.bind_task_context(Default::default());
+        let mut scratch = hawdb_vector_projection::diskann::DiskAnnSearchScratch::default();
         let result = projection
             .search(
                 &[1.0; 8],
@@ -335,6 +336,7 @@ fn assert_admitted_segment_lifetime(with_vectors: bool) {
                 hawdb_vector_projection::ProjectionSearchOptions::new().with_task_context(&task),
                 1024,
                 None,
+                &mut scratch,
             )
             .unwrap();
         assert_eq!(result.hits.len(), 1);

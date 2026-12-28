@@ -49,6 +49,44 @@ impl DiskAnnDistanceScratch {
         }
         (&mut self.bytes, &mut self.floats[..float_len])
     }
+
+    fn allocated_bytes(&self) -> usize {
+        self.bytes.capacity() + self.floats.capacity() * size_of::<f32>()
+    }
+}
+
+/// Reusable per-query DiskANN traversal scratch for callers that search
+/// multiple immutable graph segments in one query. Starts empty (zero heap
+/// allocations) and must be dropped when the query completes.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DiskAnnSearchScratch {
+    scratch: Option<Scratch>,
+    distance: DiskAnnDistanceScratch,
+}
+
+impl std::fmt::Debug for DiskAnnSearchScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskAnnSearchScratch")
+            .field("allocated_bytes", &self.allocated_bytes())
+            .finish()
+    }
+}
+
+impl DiskAnnSearchScratch {
+    pub fn allocated_bytes(&self) -> usize {
+        self.scratch.as_ref().map_or(0, Scratch::allocated_bytes) + self.distance.allocated_bytes()
+    }
+
+    pub fn release(&mut self) {
+        self.scratch = None;
+        self.distance = DiskAnnDistanceScratch::default();
+    }
+
+    #[cfg(test)]
+    fn beam_capacity(&self) -> usize {
+        self.scratch.as_ref().map_or(0, |s| s.beam.capacity())
+    }
 }
 
 /// A single immutable graph. Ordinals and links must belong to this same view.
@@ -220,7 +258,24 @@ pub fn search_diskann(
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<DiskAnnSearchOutput> {
-    search_diskann_inner(graph, query, top_k, candidates, options).map(|(output, _, _)| output)
+    search_diskann_inner(graph, query, top_k, candidates, options, None)
+        .map(|(output, _, _)| output)
+}
+
+/// Like [`search_diskann`], reusing a caller-owned per-query scratch across
+/// multiple immutable graph segments to avoid reallocating `Seen`, `Bridges`,
+/// `beam`, and coordinate-decode buffers on every layer.
+#[doc(hidden)]
+pub fn search_diskann_with_scratch(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    options: DiskAnnSearchOptions<'_>,
+    scratch: &mut DiskAnnSearchScratch,
+) -> Result<DiskAnnSearchOutput> {
+    search_diskann_inner(graph, query, top_k, candidates, options, Some(scratch))
+        .map(|(output, _, _)| output)
 }
 
 #[cfg(test)]
@@ -231,7 +286,7 @@ pub(super) fn search_diskann_with_scratch_stats(
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<(DiskAnnSearchOutput, usize, bool)> {
-    search_diskann_inner(graph, query, top_k, candidates, options)
+    search_diskann_inner(graph, query, top_k, candidates, options, None)
 }
 
 fn search_diskann_inner(
@@ -240,6 +295,7 @@ fn search_diskann_inner(
     top_k: usize,
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
+    reusable: Option<&mut DiskAnnSearchScratch>,
 ) -> Result<(DiskAnnSearchOutput, usize, bool)> {
     checkpoint(options.task)?;
     if graph.len() > u32::MAX as usize {
@@ -287,16 +343,57 @@ fn search_diskann_inner(
     let beam_width = options.beam_width.min(graph.len());
     let required = options.working_memory_bound(graph.len(), top_k)?;
     require_memory(required, options.max_working_bytes)?;
-    let mut scratch = Scratch::new(graph.len(), beam_width, options.max_visited)?;
-    let mut distance_scratch = DiskAnnDistanceScratch::default();
+    let initial_beam = candidates
+        .filter(|set| graph.ids_are_sorted() && set.ids.len() <= beam_width)
+        .map_or(beam_width, |set| set.ids.len().max(top_k))
+        .min(beam_width);
+    let mut local_scratch;
+    let mut local_distance;
+    let (scratch, distance_scratch) = match reusable {
+        Some(holder) => {
+            if let Some(existing) = holder.scratch.as_mut() {
+                if existing.allocated_bytes() > options.max_working_bytes
+                    || !existing.prepare_for(
+                        graph.len(),
+                        initial_beam,
+                        beam_width,
+                        options.max_visited,
+                        options.task,
+                    )?
+                {
+                    *existing = Scratch::new_with_initial_beam(
+                        graph.len(),
+                        initial_beam,
+                        options.max_visited,
+                    )?;
+                }
+            } else {
+                holder.scratch = Some(Scratch::new_with_initial_beam(
+                    graph.len(),
+                    initial_beam,
+                    options.max_visited,
+                )?);
+            }
+            (
+                holder.scratch.as_mut().expect("initialized scratch"),
+                &mut holder.distance,
+            )
+        }
+        None => {
+            local_scratch =
+                Scratch::new_with_initial_beam(graph.len(), initial_beam, options.max_visited)?;
+            local_distance = DiskAnnDistanceScratch::default();
+            (&mut local_scratch, &mut local_distance)
+        }
+    };
     let report = if let Some(candidates) = candidates.filter(|_| graph.ids_are_sorted()) {
         traverse_filtered(
             graph,
             &query,
             top_k,
             candidates,
-            &mut scratch,
-            &mut distance_scratch,
+            scratch,
+            distance_scratch,
             options,
         )?
     } else {
@@ -305,7 +402,7 @@ fn search_diskann_inner(
         });
         let mut report = traverse(
             graph,
-            &mut scratch,
+            scratch,
             options,
             // Without sorted IDs, eligible vertices cannot be looked up directly.
             candidates
@@ -320,7 +417,7 @@ fn search_diskann_inner(
             QueryScorer {
                 graph,
                 query: &query,
-                scratch: &mut distance_scratch,
+                scratch: distance_scratch,
                 task: options.task,
             },
         )?;
@@ -330,8 +427,8 @@ fn search_diskann_inner(
                 &query,
                 top_k,
                 None,
-                &mut scratch,
-                &mut distance_scratch,
+                scratch,
+                distance_scratch,
                 options,
                 &mut report,
             )?;
@@ -482,12 +579,10 @@ impl Bridges {
         self.chunks[..self.active].iter().map(Vec::len).sum()
     }
 
-    #[cfg(test)]
     fn capacity(&self) -> usize {
         self.chunks.iter().map(Vec::capacity).sum()
     }
 
-    #[cfg(test)]
     fn allocated_bytes(&self) -> usize {
         self.capacity() * size_of::<u32>()
     }
@@ -530,11 +625,20 @@ struct Scratch {
 }
 
 impl Scratch {
+    #[cfg(test)]
     fn new(count: usize, beam: usize, max_visited: usize) -> Result<Self> {
+        Self::new_with_initial_beam(count, beam, max_visited)
+    }
+
+    fn new_with_initial_beam(
+        count: usize,
+        initial_beam: usize,
+        max_visited: usize,
+    ) -> Result<Self> {
         let scratch = Self {
-            seen: Seen::new(count, beam, max_visited)?,
+            seen: Seen::new(count, initial_beam, max_visited)?,
             bridges: Bridges::new(count.min(max_visited)),
-            beam: Vec::with_capacity(beam),
+            beam: Vec::with_capacity(initial_beam),
             next_unexpanded: 0,
             visited: Vec::new(),
             collect_visited: false,
@@ -548,6 +652,36 @@ impl Scratch {
             scratch.peak_allocated_bytes = scratch.allocated_bytes();
         }
         Ok(scratch)
+    }
+
+    fn prepare_for(
+        &mut self,
+        count: usize,
+        initial_beam: usize,
+        beam_width: usize,
+        max_visited: usize,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        if !self
+            .seen
+            .prepare_for(count, beam_width, max_visited, task)?
+        {
+            return Ok(false);
+        }
+        self.bridges.clear();
+        self.bridges.max_bridges = count.min(max_visited);
+        self.beam.clear();
+        if self.beam.capacity() < initial_beam {
+            self.beam.reserve_exact(initial_beam - self.beam.capacity());
+        }
+        self.next_unexpanded = 0;
+        self.visited.clear();
+        self.collect_visited = false;
+        #[cfg(test)]
+        {
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes());
+        }
+        Ok(true)
     }
 
     fn new_for_build(count: usize, beam: usize) -> Self {
@@ -627,7 +761,6 @@ impl Scratch {
         Ok(())
     }
 
-    #[cfg(test)]
     fn allocated_bytes(&self) -> usize {
         self.seen.allocated_bytes()
             + self.bridges.allocated_bytes()
@@ -1092,7 +1225,61 @@ impl Seen {
         }
     }
 
-    #[cfg(test)]
+    fn prepare_for(
+        &mut self,
+        count: usize,
+        beam: usize,
+        max_visited: usize,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        if count == 0 {
+            self.reset(task)?;
+            return Ok(true);
+        }
+        match self {
+            Self::Dense { values, dirty } if count <= max_visited && values.capacity() >= count => {
+                if *dirty {
+                    for chunk in values.chunks_mut(16_384) {
+                        checkpoint(task)?;
+                        chunk.fill(0);
+                    }
+                    *dirty = false;
+                }
+                if values.len() < count {
+                    values.resize(count, 0);
+                } else {
+                    values.truncate(count);
+                }
+                Ok(true)
+            }
+            Self::Sparse32 {
+                values,
+                len,
+                count: existing_count,
+                max_slots: existing_max,
+                promote_to_dense,
+            } if count > max_visited && count <= MAX_SPARSE32_COUNT => {
+                let target_max_slots = sparse_slots(max_visited)?;
+                let target_initial = initial_sparse_slots_capped(beam, target_max_slots);
+                if values.capacity() < target_initial || values.capacity() > target_max_slots {
+                    return Ok(false);
+                }
+                if *len != 0 {
+                    for chunk in values.chunks_mut(8192) {
+                        checkpoint(task)?;
+                        chunk.fill(0);
+                    }
+                    *len = 0;
+                }
+                *existing_count = count;
+                *existing_max = target_max_slots;
+                *promote_to_dense = false;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn allocated_bytes(&self) -> usize {
         match self {
             Self::Dense { values, .. } => values.capacity() * size_of::<u8>(),
