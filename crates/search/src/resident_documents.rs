@@ -38,6 +38,62 @@ pub(crate) trait DocumentView {
     }
 }
 
+/// Owned result of metadata filtering without allocating a pointer `Vec` on
+/// unfiltered resident queries (#1918).
+pub(crate) enum FilteredDocuments<'a> {
+    All,
+    Subset(Vec<&'a SearchDocument>),
+}
+
+/// Sorted view over candidate documents shared across `lib`, `vector_execution`,
+/// and `resident_diskann` (#1918).
+#[derive(Clone, Copy)]
+pub(crate) enum CandidateDocuments<'a> {
+    All(&'a ResidentDocuments),
+    Filtered(&'a [&'a SearchDocument]),
+}
+
+impl<'a> CandidateDocuments<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::All(documents) => documents.len(),
+            Self::Filtered(documents) => documents.len(),
+        }
+    }
+
+    pub(crate) fn get(self, id: &str) -> Option<&'a SearchDocument> {
+        match self {
+            Self::All(documents) => documents.get(id),
+            Self::Filtered(documents) => documents
+                .binary_search_by(|document| document.id.as_str().cmp(id))
+                .ok()
+                .map(|index| documents[index]),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a SearchDocument> + Clone {
+        let (all, filtered) = match self {
+            Self::All(documents) => (Some(documents.values()), None),
+            Self::Filtered(documents) => (None, Some(documents.iter().copied())),
+        };
+        all.into_iter()
+            .flatten()
+            .chain(filtered.into_iter().flatten())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(crate) fn to_vec(self) -> Vec<&'a SearchDocument> {
+        match self {
+            Self::All(documents) => {
+                let mut out = Vec::with_capacity(documents.len());
+                out.extend(documents.values());
+                out
+            }
+            Self::Filtered(documents) => documents.to_vec(),
+        }
+    }
+}
+
 impl DocumentView for BTreeMap<String, SearchDocument> {
     fn len(&self) -> usize {
         self.len()
@@ -279,5 +335,34 @@ mod tests {
             documents.retained_capacity_bytes() >= documents.pages.page_directory_capacity_bytes()
         );
         assert!(documents.retained_capacity_bytes() < 1 << 20);
+    }
+
+    #[test]
+    fn candidate_documents_all_and_filtered_share_lookup_and_order() {
+        let mut documents = ResidentDocuments::default();
+        for id in ["doc-a", "doc-b", "doc-c"] {
+            documents.insert(id.into(), document(id, "body"));
+        }
+        let all = CandidateDocuments::All(&documents);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.get("doc-b").map(|d| d.id.as_str()), Some("doc-b"));
+        assert!(all.get("doc-missing").is_none());
+        assert_eq!(
+            all.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["doc-a", "doc-b", "doc-c"]
+        );
+
+        let subset = vec![
+            documents.get("doc-a").unwrap(),
+            documents.get("doc-c").unwrap(),
+        ];
+        let filtered = CandidateDocuments::Filtered(&subset);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered.get("doc-c").map(|d| d.id.as_str()), Some("doc-c"));
+        assert!(filtered.get("doc-b").is_none());
+        assert_eq!(
+            filtered.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["doc-a", "doc-c"]
+        );
     }
 }

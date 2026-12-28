@@ -3,6 +3,7 @@
 
 //! Immutable resident graph candidates with an exact changed-record overlay.
 
+use crate::resident_documents::CandidateDocuments;
 use crate::{DocumentView, HawDBError, Result, SearchDocument, SearchIndex};
 use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, VectorDistance};
 use hawdb_executor::{
@@ -286,7 +287,7 @@ impl ResidentDiskAnn {
     pub(super) fn admits_default_search(
         &self,
         index: &SearchIndex,
-        documents: &[&SearchDocument],
+        documents: CandidateDocuments<'_>,
         dimension: usize,
         limit: usize,
         options: crate::VectorSearchExecutionOptions<'_>,
@@ -403,7 +404,7 @@ impl ResidentDiskAnn {
     pub(super) fn search(
         &self,
         index: &SearchIndex,
-        documents: &[&SearchDocument],
+        documents: CandidateDocuments<'_>,
         query: &[f32],
         limit: usize,
         options: crate::VectorSearchExecutionOptions<'_>,
@@ -453,7 +454,7 @@ impl ResidentDiskAnn {
             let mut proj_cursor = 0usize;
             let mut sorted_unique = true;
             let mut prev_id: Option<&str> = None;
-            for document in documents {
+            for document in documents.iter() {
                 checkpoint()?;
                 if sorted_unique && prev_id.is_some_and(|prior| prior >= document.id.as_str()) {
                     sorted_unique = false;
@@ -625,7 +626,7 @@ impl ResidentDiskAnn {
 }
 
 fn query_memory<'a>(
-    documents: &[&SearchDocument],
+    documents: CandidateDocuments<'_>,
     count: usize,
     limit: usize,
     options: crate::VectorSearchExecutionOptions<'a>,

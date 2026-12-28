@@ -163,7 +163,7 @@ pub mod rabitq_projection;
 mod range_io;
 mod resident_documents;
 mod resident_snapshot;
-use resident_documents::{DocumentView, ResidentDocuments};
+use resident_documents::{CandidateDocuments, DocumentView, FilteredDocuments, ResidentDocuments};
 pub use resident_snapshot::{
     SearchIndexPublishedSnapshot, SearchIndexReadLease, SearchIndexReadSnapshot,
 };
@@ -1576,7 +1576,7 @@ impl VectorSearchBackend<'_> {
         }
     }
 
-    fn index_coverage(self, documents: &[&SearchDocument]) -> (usize, usize) {
+    fn index_coverage(self, documents: CandidateDocuments<'_>) -> (usize, usize) {
         let candidate_count = documents
             .iter()
             .filter(|document| document.embedding.is_some())
@@ -4405,7 +4405,7 @@ impl SearchIndex {
     fn prepare_adaptive_vector_backend(
         &self,
         request: AdaptiveVectorSearchRequest,
-        filtered_documents: &[&SearchDocument],
+        filtered_documents: CandidateDocuments<'_>,
         embedding_dimension: usize,
         execution: VectorSearchExecutionOptions<'_>,
     ) -> Result<PreparedAdaptiveVectorBackend> {
@@ -4665,8 +4665,14 @@ impl SearchIndex {
             predicate_pushdown.report.physical_bytes_read = range_read.bytes_read;
         }
         predicate_pushdown.report.field_summaries = filtered.field_summaries;
-        let mut filtered_documents = filtered.documents;
-        filtered_documents.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        let mut filtered_storage = filtered.documents;
+        if let FilteredDocuments::Subset(docs) = &mut filtered_storage {
+            docs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        }
+        let filtered_documents = match &filtered_storage {
+            FilteredDocuments::All => CandidateDocuments::All(&self.documents),
+            FilteredDocuments::Subset(docs) => CandidateDocuments::Filtered(docs.as_slice()),
+        };
         let filtered_document_count = filtered_documents.len();
         let mut prepared_adaptive_backend = None;
         self.vector_scoring
@@ -4729,7 +4735,7 @@ impl SearchIndex {
                                 .max(vector_execution_options.resident_candidate_window());
                             if self.resident_diskann.admits_default_search(
                                 self,
-                                &filtered_documents,
+                                filtered_documents,
                                 query_embedding.expect("valid query").len(),
                                 candidate_limit,
                                 vector_execution_options,
@@ -4758,7 +4764,7 @@ impl SearchIndex {
                 prepared_adaptive_backend = Some(
                     self.prepare_adaptive_vector_backend(
                         request,
-                        &filtered_documents,
+                        filtered_documents,
                         self.embedding_dimension
                             .unwrap_or_else(|| query_embedding.map_or(0, <[f32]>::len)),
                         vector_execution_options,
@@ -4867,7 +4873,7 @@ impl SearchIndex {
         if text_available && mode != SearchMode::Vector && lexical_snapshot.is_none() {
             let selection = resident_bm25::select_query_terms(
                 &mut query_terms,
-                filtered_documents.iter().copied(),
+                filtered_documents.iter(),
                 &self.analyzer_lexicon,
                 &self.lexical_config,
             )?;
@@ -4880,7 +4886,7 @@ impl SearchIndex {
             if text_available && mode != SearchMode::Vector && lexical_snapshot.is_none() {
                 Some(resident_bm25::Scorer::from_documents_with_control(
                     &query_terms,
-                    filtered_documents.iter().copied(),
+                    filtered_documents.iter(),
                     &self.analyzer_lexicon,
                     analyzer_stream::Control {
                         skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
@@ -4892,7 +4898,7 @@ impl SearchIndex {
             };
         let projection_freshness = self.projection_freshness();
         let (vector_index_covered_document_count, vector_index_candidate_document_count) =
-            vector_backend.index_coverage(&filtered_documents);
+            vector_backend.index_coverage(filtered_documents);
 
         let mut vector_execution = if vector_available && mode != SearchMode::Text {
             Some(execute_search_vector_plan(SearchVectorExecutionRequest {
@@ -4900,7 +4906,7 @@ impl SearchIndex {
                     .expect("vector_available requires query embedding"),
                 metric: self.vector_metric(),
                 scoring: self.vector_scoring,
-                documents: &filtered_documents,
+                documents: filtered_documents,
                 backend: vector_backend,
                 filter_fields: vector_filter_fields,
                 limit: options.offset.saturating_add(limit),
@@ -4929,11 +4935,7 @@ impl SearchIndex {
                     &query_terms,
                     delta,
                     retained_text_score_limit,
-                    |id| {
-                        Ok(filtered_documents
-                            .binary_search_by(|document| document.id.as_str().cmp(id))
-                            .is_ok())
-                    },
+                    |id| Ok(filtered_documents.get(id).is_some()),
                 )
             })
             .transpose()?;
@@ -4955,7 +4957,7 @@ impl SearchIndex {
             (BTreeMap::new(), 0, 0, 0, 0)
         };
         if let Some(corpus) = &mut text_corpus {
-            for document in &filtered_documents {
+            for document in filtered_documents.iter() {
                 let text_score = corpus.score(document, &self.analyzer_lexicon)?;
                 if text_score > 0.0 {
                     text_scores.insert(document.id.clone(), text_score);
@@ -5336,16 +5338,12 @@ impl SearchIndex {
         }
         let push_hit =
             |hits: &mut Vec<SearchHit>, candidate: BorrowedScoredCandidate<'_>| -> Result<()> {
-                let document = filtered_documents
-                    .binary_search_by(|document| document.id.as_str().cmp(candidate.id))
-                    .ok()
-                    .and_then(|index| filtered_documents.get(index).copied())
-                    .ok_or_else(|| {
-                        HawDBError::Storage(format!(
-                            "search candidate {} is missing from the filtered document set",
-                            candidate.id
-                        ))
-                    })?;
+                let document = filtered_documents.get(candidate.id).ok_or_else(|| {
+                    HawDBError::Storage(format!(
+                        "search candidate {} is missing from the filtered document set",
+                        candidate.id
+                    ))
+                })?;
                 let (matched_terms, matched_spans) = query_matches_bounded_with_control(
                     &query_terms,
                     document,
@@ -6450,7 +6448,7 @@ fn explain_search_segments_with_persisted_descriptor(
     }
 
     FilteredSearchDocuments {
-        documents: Vec::new(),
+        documents: FilteredDocuments::Subset(Vec::new()),
         segment_count: descriptor.segments.len(),
         pruned_segment_count,
         scanned_segment_count,
@@ -7348,7 +7346,7 @@ fn search_metadata_matches_predicates(
 }
 
 struct FilteredSearchDocuments<'a> {
-    documents: Vec<&'a SearchDocument>,
+    documents: FilteredDocuments<'a>,
     segment_count: usize,
     pruned_segment_count: usize,
     scanned_segment_count: usize,
@@ -7699,10 +7697,8 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
         && predicates.is_empty()
         && typed_predicates.is_empty()
     {
-        let mut collected = Vec::with_capacity(documents.len());
-        collected.extend(documents.values());
         return FilteredSearchDocuments {
-            documents: collected,
+            documents: FilteredDocuments::All,
             segment_count: 0,
             pruned_segment_count: 0,
             scanned_segment_count: 0,
@@ -7764,7 +7760,7 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
     }
 
     FilteredSearchDocuments {
-        documents: filtered_documents,
+        documents: FilteredDocuments::Subset(filtered_documents),
         segment_count: pruning.segment_count,
         pruned_segment_count: pruning.pruned_segment_count,
         scanned_segment_count: pruning.scanned_segment_count,
@@ -7833,7 +7829,7 @@ fn filter_search_documents_with_persisted_segments_typed<'a>(
     }
 
     FilteredSearchDocuments {
-        documents: filtered_documents,
+        documents: FilteredDocuments::Subset(filtered_documents),
         segment_count: descriptor.segments.len(),
         pruned_segment_count,
         scanned_segment_count,
@@ -9254,6 +9250,9 @@ fn query_matches_bounded_with_control(
     used_bytes: u64,
     control: analyzer_stream::Control<'_>,
 ) -> Result<(Vec<String>, Vec<SearchMatchedSpan>)> {
+    if query_terms.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let mut terms = BTreeSet::new();
     let mut spans = Vec::new();
     let mut span_bytes = 0u64;

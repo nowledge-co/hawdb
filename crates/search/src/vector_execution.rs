@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use super::{
-    SearchDocument, SearchFallbackReasonCode, VectorRelevanceQuery, VectorSearchBackend,
+    SearchFallbackReasonCode, VectorRelevanceQuery, VectorSearchBackend,
     VectorSearchExecutionOptions,
 };
 use crate::error::{HawDBError, Result};
+use crate::resident_documents::CandidateDocuments;
 use hawdb_cascades::{OptimizerContext, QueryFamily, ResourceHints, VectorPrecision};
 use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 use hawdb_executor::{
@@ -26,7 +27,6 @@ use hawdb_executor::{
 };
 use hawdb_vector_planning::plan_vector_search;
 use hawdb_vector_planning::VectorSearchLogicalPlan;
-use std::collections::BTreeMap;
 #[cfg(feature = "qualification")]
 use std::collections::BTreeSet;
 
@@ -75,7 +75,7 @@ pub(super) struct SearchVectorExecutionRequest<'a, 'b> {
     /// Final raw scores use the index's own metric, never a cosine default.
     pub metric: hawdb_core::VectorDistance,
     pub scoring: crate::SearchVectorScoring,
-    pub documents: &'a [&'a SearchDocument],
+    pub documents: CandidateDocuments<'a>,
     pub backend: VectorSearchBackend<'a>,
     pub filter_fields: Vec<String>,
     pub limit: usize,
@@ -187,7 +187,7 @@ struct SearchVectorSource<'a, 'b> {
     query_embedding: &'a [f32],
     metric: hawdb_core::VectorDistance,
     scoring: crate::SearchVectorScoring,
-    documents: &'a [&'a SearchDocument],
+    documents: CandidateDocuments<'a>,
     backend: VectorSearchBackend<'a>,
     fallback_reason_codes: &'b mut Vec<SearchFallbackReasonCode>,
     fallback_reasons: &'b mut Vec<String>,
@@ -254,8 +254,18 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                     .iter()
                     .filter(|document| document.embedding.is_some())
                     .count();
-                let allowlist = (filtered_vector_count != projection.manifest().document_count)
-                    .then_some(self.documents);
+                let owned_allowlist;
+                let allowlist = if filtered_vector_count != projection.manifest().document_count {
+                    match self.documents {
+                        CandidateDocuments::Filtered(slice) => Some(slice),
+                        CandidateDocuments::All(_) => {
+                            owned_allowlist = self.documents.to_vec();
+                            Some(owned_allowlist.as_slice())
+                        }
+                    }
+                } else {
+                    None
+                };
                 match projection.search_candidates_for_documents_with_options(
                     self.query_embedding,
                     request.candidate_limit,
@@ -341,38 +351,13 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
             }
             return Ok(scores);
         }
-        let sorted_documents = self
-            .documents
-            .windows(2)
-            .all(|pair| pair[0].id.as_str() <= pair[1].id.as_str());
-        let lookup_bytes = if sorted_documents {
-            0
-        } else {
-            self.documents
-                .len()
-                .saturating_mul(std::mem::size_of::<(&str, &SearchDocument)>().saturating_mul(3))
-        };
-        let required_working_bytes = candidate_bytes.saturating_add(lookup_bytes);
+        let required_working_bytes = candidate_bytes;
         ensure_rerank_working_memory(required_working_bytes, max_working_bytes)?;
-        let unsorted_lookup = (!sorted_documents).then(|| {
-            self.documents
-                .iter()
-                .map(|document| (document.id.as_str(), *document))
-                .collect::<BTreeMap<_, _>>()
-        });
         let mut query_scorer = self.query_scorer;
         let mut scores = Vec::with_capacity(request.candidates.len());
         for candidate in request.candidates {
             self.checkpoint()?;
-            let document = if let Some(lookup) = unsorted_lookup.as_ref() {
-                lookup.get(candidate.id.as_str()).copied()
-            } else {
-                self.documents
-                    .binary_search_by(|doc| doc.id.as_str().cmp(candidate.id.as_str()))
-                    .ok()
-                    .map(|index| self.documents[index])
-            };
-            let Some(document) = document else {
+            let Some(document) = self.documents.get(candidate.id.as_str()) else {
                 continue;
             };
             let Some(embedding) = document.embedding.as_deref() else {
@@ -547,7 +532,7 @@ impl<'a> SearchVectorSource<'a, '_> {
         let mut candidates = Vec::new();
         let mut id_bytes = 0usize;
         let mut admitted_bytes = 0usize;
-        for document in self.documents {
+        for document in self.documents.iter() {
             self.checkpoint()?;
             let Some(embedding) = document.embedding.as_deref() else {
                 continue;
