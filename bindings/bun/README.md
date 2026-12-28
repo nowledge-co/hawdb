@@ -202,8 +202,10 @@ cover the experimental retained/native-column exports.
 reusable `SQLStatement` with `.run(params)`, `.all(params)`, `.get(params)`,
 `.values(params)`, and `.pluck(params)`.
 
-For Drizzle ORM (`drizzle-orm/pg-proxy`), use `createDrizzlePgProxy` and
-`createDrizzlePgProxyBatch`:
+For Drizzle ORM (`drizzle-orm/pg-proxy`), pass `createDrizzlePgProxy(raw)` as
+the `RemoteCallback` to `drizzle(callback, { schema })`. Use
+`createDrizzlePgProxyBatch(raw)` separately to run multiple parameterized SQL
+steps atomically inside one synchronous `raw.transaction`:
 
 ```ts
 import { drizzle } from "drizzle-orm/pg-proxy";
@@ -215,9 +217,12 @@ import {
 
 const hawdb = loadHawDB();
 const raw = hawdb.open("./app.hawdb");
-const db = drizzle(
-  createDrizzlePgProxy(raw),
-  createDrizzlePgProxyBatch(raw),
-  { schema },
-);
+const db = drizzle(createDrizzlePgProxy(raw), { schema });
+
+// Optional atomic multi-statement batch helper (runs inside raw.transaction):
+const runBatch = createDrizzlePgProxyBatch(raw);
+await runBatch([
+  { sql: "INSERT INTO threads (id, title) VALUES ($1, $2)", params: [1, "hello"], method: "execute" },
+  { sql: "SELECT id, title FROM threads WHERE id = $1", params: [1], method: "all" },
+]);
 ```

@@ -192,8 +192,10 @@ const findThread = db.prepareSQL(
 const thread = findThread.get([1]);
 ```
 
-For Drizzle ORM (`drizzle-orm/pg-proxy`), use the built-in zero-dependency
-adapter:
+For Drizzle ORM (`drizzle-orm/pg-proxy`), pass `createDrizzlePgProxy(raw)` as
+the `RemoteCallback` to `drizzle(callback, { schema })`. Use
+`createDrizzlePgProxyBatch(raw)` separately when you want to execute multiple
+parameterized SQL steps atomically inside one synchronous `raw.transaction`:
 
 ```js
 import { drizzle } from "drizzle-orm/pg-proxy";
@@ -204,9 +206,12 @@ import {
 } from "@nowledge/hawdb-node";
 
 const raw = open("./app.hawdb");
-const db = drizzle(
-  createDrizzlePgProxy(raw),
-  createDrizzlePgProxyBatch(raw),
-  { schema },
-);
+const db = drizzle(createDrizzlePgProxy(raw), { schema });
+
+// Optional atomic multi-statement batch helper (runs inside raw.transaction):
+const runBatch = createDrizzlePgProxyBatch(raw);
+await runBatch([
+  { sql: "INSERT INTO threads (id, title) VALUES ($1, $2)", params: [1, "hello"], method: "execute" },
+  { sql: "SELECT id, title FROM threads WHERE id = $1", params: [1], method: "all" },
+]);
 ```

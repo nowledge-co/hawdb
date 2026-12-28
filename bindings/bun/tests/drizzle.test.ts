@@ -93,6 +93,14 @@ describe("SQLStatement and Drizzle pg-proxy adapter", () => {
   test("createDrizzlePgProxy and createDrizzlePgProxyBatch normalize parameters and roll back on error", async () => {
     const db = new FakeDatabase();
     const proxy = createDrizzlePgProxy(db);
+    // Assignable to drizzle-orm/pg-proxy's RemoteCallback signature.
+    const remoteCallback: (
+      sql: string,
+      params: any[],
+      method: "all" | "execute",
+      typings?: any[],
+    ) => Promise<{ rows: any[] }> = proxy;
+    void remoteCallback;
     const batch = createDrizzlePgProxyBatch(db);
 
     const timestamp = new Date("2026-04-01T00:00:00.000Z");

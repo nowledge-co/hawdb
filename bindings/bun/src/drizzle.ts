@@ -128,11 +128,26 @@ export type DrizzlePgProxyResult<V = unknown> =
   | DrizzlePgProxyRowsResult<V>
   | DrizzlePgProxySingleRowResult<V>;
 
-export type DrizzlePgProxyCallback<V = unknown> = (
-  sql: string,
-  params: unknown[],
-  method: DrizzlePgProxyMethod,
-) => Promise<DrizzlePgProxyResult<V>>;
+export interface DrizzlePgProxyCallback<V = unknown> {
+  (
+    sql: string,
+    params: unknown[],
+    method: "all" | "execute" | "values",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyRowsResult<V>>;
+  (
+    sql: string,
+    params: unknown[],
+    method: "get",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxySingleRowResult<V>>;
+  (
+    sql: string,
+    params: unknown[],
+    method: DrizzlePgProxyMethod,
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyResult<V>>;
+}
 
 export interface DrizzlePgProxyBatchQuery {
   sql: string;
@@ -208,18 +223,40 @@ export function createDrizzlePgProxy<V = unknown>(
       "createDrizzlePgProxy requires a HawDB Database or Transaction",
     );
   }
-  return async (
+  function proxy(
+    sql: string,
+    params: unknown[],
+    method: "all" | "execute" | "values",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyRowsResult<V>>;
+  function proxy(
+    sql: string,
+    params: unknown[],
+    method: "get",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxySingleRowResult<V>>;
+  function proxy(
     sql: string,
     params: unknown[],
     method: DrizzlePgProxyMethod,
-  ): Promise<DrizzlePgProxyResult<V>> =>
-    executeDrizzleStep(target, sql, params, method);
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyResult<V>>;
+  async function proxy(
+    sql: string,
+    params: unknown[],
+    method: DrizzlePgProxyMethod,
+  ): Promise<DrizzlePgProxyResult<V>> {
+    return executeDrizzleStep(target, sql, params, method);
+  }
+  return proxy;
 }
 
 /**
- * Create an atomic batch callback compatible with
- * `drizzle(callback, batchCallback, { schema })` from `drizzle-orm/pg-proxy`.
- * All queries in a batch execute inside one synchronous `database.transaction`.
+ * Create an atomic batch helper that runs a sequence of pg-proxy query steps
+ * inside one synchronous `database.transaction`. Use it directly alongside
+ * `drizzle(createDrizzlePgProxy(database), { schema })` (note that
+ * `drizzle-orm/pg-proxy`'s `drizzle(callback, config?)` accepts only the single
+ * query callback and optional config).
  */
 export function createDrizzlePgProxyBatch<V = unknown>(
   database: TransactionalSqlQueryable<V>,

@@ -125,11 +125,26 @@ export interface DrizzlePgProxySingleRowResult {
 export type DrizzlePgProxyResult =
   | DrizzlePgProxyRowsResult
   | DrizzlePgProxySingleRowResult;
-export type DrizzlePgProxyCallback = (
-  sql: string,
-  params: unknown[],
-  method: DrizzlePgProxyMethod,
-) => Promise<DrizzlePgProxyResult>;
+export interface DrizzlePgProxyCallback {
+  (
+    sql: string,
+    params: unknown[],
+    method: "all" | "execute" | "values",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyRowsResult>;
+  (
+    sql: string,
+    params: unknown[],
+    method: "get",
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxySingleRowResult>;
+  (
+    sql: string,
+    params: unknown[],
+    method: DrizzlePgProxyMethod,
+    typings?: unknown[],
+  ): Promise<DrizzlePgProxyResult>;
+}
 export interface DrizzlePgProxyBatchQuery {
   sql: string;
   params: unknown[];

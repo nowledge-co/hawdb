@@ -52,8 +52,37 @@ const allRows: Record<string, HawDBValue>[] = stmt.all([1]);
 const tupleRows: HawDBValue[][] = stmt.values([1]);
 const ids: HawDBValue[] = stmt.pluck([1]);
 const proxy: DrizzlePgProxyCallback = createDrizzlePgProxy(memory);
+// Verify assignability to drizzle-orm/pg-proxy's exact RemoteCallback contract
+// (method: "all" | "execute" returns Promise<{ rows: any[] }>, not undefined).
+type DrizzleOrmRemoteCallback = (
+  sql: string,
+  params: any[],
+  method: "all" | "execute",
+  typings?: any[],
+) => Promise<{ rows: any[] }>;
+const remoteCallback: DrizzleOrmRemoteCallback = proxy;
+const allProxyRows: Promise<{ rows: HawDBValue[][] }> = proxy(
+  "SELECT $1",
+  [1],
+  "all",
+);
+const singleProxyRow: Promise<{ rows: HawDBValue[] | undefined }> = proxy(
+  "SELECT $1",
+  [1],
+  "get",
+);
 const batch: DrizzlePgProxyBatchCallback = createDrizzlePgProxyBatch(memory);
-void [firstRow, allRows, tupleRows, ids, proxy, batch];
+void [
+  firstRow,
+  allRows,
+  tupleRows,
+  ids,
+  proxy,
+  remoteCallback,
+  allProxyRows,
+  singleProxyRow,
+  batch,
+];
 // @ts-expect-error Counters are read-only.
 counters.propertiesSet = 1;
 // @ts-expect-error Cypher uses named parameters, not SQL positional arrays.
