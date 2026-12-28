@@ -117,6 +117,35 @@ class PrBodyValidationTest(unittest.TestCase):
         errors = CHECK.validate_pr_body(body)
         self.assertTrue(any("release-note" in e for e in errors), errors)
 
+    def test_bare_node_and_go_prose_do_not_satisfy_binding_check(self):
+        body = VALID_BODY.replace(
+            "None for `bindings/*` (C ABI, Python, Node, Bun, Go, Swift, MoonBit, compression-zstd):\n"
+            "internal Rust storage metrics only.",
+            "Affects graph node eviction; writes go through WAL.",
+        )
+        errors = CHECK.validate_pr_body(body)
+        self.assertTrue(any("binding compatibility" in e for e in errors), errors)
+
+    def test_inline_heading_quote_in_summary_passes(self):
+        body = VALID_BODY.replace(
+            "Fixes torn WAL sync metric snapshots.",
+            "Validates `#### Side effects and compatibility` notes without matching inline quotes.",
+        )
+        self.assertEqual(CHECK.validate_pr_body(body), [])
+
+    def test_crlf_input_passes(self):
+        crlf_body = VALID_BODY.replace("\n", "\r\n")
+        self.assertEqual(CHECK.validate_pr_body(crlf_body), [])
+
+    def test_bindings_identifier_prefix_is_rejected(self):
+        body = VALID_BODY.replace(
+            "None for `bindings/*` (C ABI, Python, Node, Bun, Go, Swift, MoonBit, compression-zstd):\n"
+            "internal Rust storage metrics only.",
+            "bindingsCache changes only.",
+        )
+        errors = CHECK.validate_pr_body(body)
+        self.assertTrue(any("binding compatibility" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
