@@ -133,6 +133,9 @@ pub fn compile_prepared_append_statement_sql(
         SqlStatement::CreateIndex(create) if state.schema(&create.table.name).is_some() => Err(
             HawDBError::Semantic("strict append tables do not support CREATE INDEX".to_string()),
         ),
+        SqlStatement::DropTable(drop) if state.schema(&drop.name.name).is_some() => Err(
+            HawDBError::Semantic("strict append tables do not support DROP TABLE".to_string()),
+        ),
         SqlStatement::AlterTableAddColumn(alter) if state.schema(&alter.table.name).is_some() => {
             Err(HawDBError::Semantic(
                 "strict append tables do not support ALTER TABLE".to_string(),

@@ -171,11 +171,13 @@ pub(in crate::api) fn collect_transaction(
             )
         }
         SqlStatement::CreateTable(_)
+        | SqlStatement::DropTable(_)
         | SqlStatement::CreateMaterializedView(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
         | SqlStatement::DropSearchIndex(_)
         | SqlStatement::CreateIndex(_)
+        | SqlStatement::DropIndex(_)
         | SqlStatement::AlterTableAddColumn(_) => record(dependencies, VersionKey::Database),
         SqlStatement::Explain(_) | SqlStatement::Branch(_) => {
             Err(refusal("noncanonical transaction statement"))

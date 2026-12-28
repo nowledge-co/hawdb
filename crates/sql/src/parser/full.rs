@@ -178,7 +178,7 @@ impl Fold<'_> {
             Some("HawDropSearchIndex") => self.drop_search_index(node),
             Some("HawAlter") => self.alter(node),
             Some("HawCreateView") => self.create_view(node),
-            Some("HawDrop") => self.drop_view(node),
+            Some("HawDrop") => self.drop_statement(node),
             _ => Err(semantic("unsupported PostgreSQL statement kind")),
         }
     }
@@ -1207,30 +1207,54 @@ impl Fold<'_> {
             },
         ))
     }
-    fn drop_view(&self, node: NodeId) -> Result<SqlStatement> {
-        if !self.has(node, "HawMaterialized")
-            || !self
-                .text(self.child(node, "HawDropKind"))
-                .eq_ignore_ascii_case("VIEW")
-        {
-            return Err(semantic("unsupported PostgreSQL statement kind"));
-        }
+    fn drop_statement(&self, node: NodeId) -> Result<SqlStatement> {
+        let materialized = self.has(node, "HawMaterialized");
+        let kind = self.text(self.child(node, "HawDropKind"));
         let names = self.children(node, "Name");
-        if names.len() != 1
-            || self
-                .tree
-                .child(node, "HawDropOption")
-                .is_some_and(|id| !self.text(id).eq_ignore_ascii_case("RESTRICT"))
-        {
-            return Err(semantic(
-                "unsupported PostgreSQL DROP MATERIALIZED VIEW clause",
+        let has_unsupported_option = self
+            .tree
+            .child(node, "HawDropOption")
+            .is_some_and(|id| !self.text(id).eq_ignore_ascii_case("RESTRICT"));
+        if kind.eq_ignore_ascii_case("VIEW") {
+            if !materialized {
+                return Err(semantic("unsupported PostgreSQL statement kind"));
+            }
+            if names.len() != 1 || has_unsupported_option {
+                return Err(semantic(
+                    "unsupported PostgreSQL DROP MATERIALIZED VIEW clause",
+                ));
+            }
+            return Ok(SqlStatement::DropMaterializedView(
+                DropMaterializedViewStatement {
+                    name: self.table(names[0])?,
+                    if_exists: self.has(node, "HawIfExists"),
+                },
             ));
         }
-        Ok(SqlStatement::DropMaterializedView(
-            DropMaterializedViewStatement {
+        if kind.eq_ignore_ascii_case("TABLE") {
+            if materialized {
+                return Err(semantic("unsupported PostgreSQL statement kind"));
+            }
+            if names.len() != 1 || has_unsupported_option {
+                return Err(semantic("unsupported PostgreSQL DROP TABLE clause"));
+            }
+            return Ok(SqlStatement::DropTable(DropTableStatement {
                 name: self.table(names[0])?,
                 if_exists: self.has(node, "HawIfExists"),
-            },
-        ))
+            }));
+        }
+        if kind.eq_ignore_ascii_case("INDEX") {
+            if materialized {
+                return Err(semantic("unsupported PostgreSQL statement kind"));
+            }
+            if names.len() != 1 || has_unsupported_option {
+                return Err(semantic("unsupported PostgreSQL DROP INDEX clause"));
+            }
+            return Ok(SqlStatement::DropIndex(DropIndexStatement {
+                name: self.table(names[0])?,
+                if_exists: self.has(node, "HawIfExists"),
+            }));
+        }
+        Err(semantic("unsupported PostgreSQL statement kind"))
     }
 }

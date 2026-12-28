@@ -943,17 +943,33 @@ mod peg_baseline {
                 .collect();
         assert_eq!(changes.len(), 6);
         let mut replacements = 0;
+        let mut drop_table_upgrades = 0;
         let mut count = 0;
         for line in include_str!("../../fixtures/frontend_generated_peg_baseline_v1.jsonl").lines()
         {
             let expected: serde_json::Value = serde_json::from_str(line).unwrap();
             let input = expected["sql"].as_str().unwrap();
-            if let Some(current) = changes.get(expected["id"].as_str().unwrap()) {
+            let id = expected["id"].as_str().unwrap();
+            if let Some(current) = changes.get(id) {
                 assert_eq!(current["sql"], expected["sql"]);
                 assert_eq!(current["previous_kind"], expected["kind"]);
                 assert_eq!(current["previous_ast_sha256"], expected["ast_sha256"]);
                 assert_case(input, current);
                 replacements += 1;
+            } else if matches!(id, "generated-0471" | "generated-0472" | "generated-0473") {
+                // Issue #2872 intentionally accepts single-table DROP TABLE [IF EXISTS] [RESTRICT].
+                assert_eq!(expected["kind"], "Semantic");
+                assert_eq!(
+                    parse_postgres_sql(input).unwrap(),
+                    crate::SqlStatement::DropTable(crate::DropTableStatement {
+                        name: crate::SqlTableName {
+                            schema: None,
+                            name: "t".to_string(),
+                        },
+                        if_exists: false,
+                    })
+                );
+                drop_table_upgrades += 1;
             } else {
                 assert_case(input, &expected);
             }
@@ -961,6 +977,7 @@ mod peg_baseline {
         }
         assert_eq!(count, 489);
         assert_eq!(replacements, 6);
+        assert_eq!(drop_table_upgrades, 3);
     }
 
     #[test]
@@ -1207,5 +1224,71 @@ mod peg_baseline {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn drop_table_and_drop_index_syntax_and_rejections() {
+        use crate::{DropIndexStatement, DropTableStatement, SqlStatement, SqlTableName};
+        use hawdb_core::HawDBError;
+
+        assert_eq!(
+            parse_postgres_sql("DROP TABLE items").unwrap(),
+            SqlStatement::DropTable(DropTableStatement {
+                name: SqlTableName {
+                    schema: None,
+                    name: "items".to_string(),
+                },
+                if_exists: false,
+            })
+        );
+        assert_eq!(
+            parse_postgres_sql("DROP TABLE IF EXISTS public.\"Items\" RESTRICT").unwrap(),
+            SqlStatement::DropTable(DropTableStatement {
+                name: SqlTableName {
+                    schema: Some("public".to_string()),
+                    name: "Items".to_string(),
+                },
+                if_exists: true,
+            })
+        );
+        assert_eq!(
+            parse_postgres_sql("DROP INDEX idx_items_name").unwrap(),
+            SqlStatement::DropIndex(DropIndexStatement {
+                name: SqlTableName {
+                    schema: None,
+                    name: "idx_items_name".to_string(),
+                },
+                if_exists: false,
+            })
+        );
+        assert_eq!(
+            parse_postgres_sql("DROP INDEX IF EXISTS public.idx_items_name RESTRICT").unwrap(),
+            SqlStatement::DropIndex(DropIndexStatement {
+                name: SqlTableName {
+                    schema: Some("public".to_string()),
+                    name: "idx_items_name".to_string(),
+                },
+                if_exists: true,
+            })
+        );
+        for rejected in [
+            "DROP TABLE a, b",
+            "DROP TABLE a CASCADE",
+            "DROP TABLE a PURGE",
+            "DROP MATERIALIZED TABLE a",
+            "DROP INDEX i1, i2",
+            "DROP INDEX i1 CASCADE",
+            "DROP INDEX i1 PURGE",
+            "DROP MATERIALIZED INDEX i1",
+            "DROP VIEW v1",
+            "DROP SCHEMA s1",
+            "DROP SEQUENCE seq1",
+        ] {
+            let err = parse_postgres_sql(rejected).unwrap_err();
+            assert!(
+                matches!(err, HawDBError::Semantic(_)),
+                "expected Semantic error for `{rejected}`, got {err:?}"
+            );
+        }
     }
 }

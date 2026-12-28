@@ -40,8 +40,10 @@ pub fn prepare_postgres_sql(input: &str) -> Result<PreparedPostgresStatement> {
         && matches!(
             &statement,
             SqlStatement::CreateTable(_)
+                | SqlStatement::DropTable(_)
                 | SqlStatement::CreateMaterializedView(_)
                 | SqlStatement::CreateIndex(_)
+                | SqlStatement::DropIndex(_)
                 | SqlStatement::AlterTableAddColumn(_)
         )
     {
@@ -75,7 +77,9 @@ fn collect_statement_parameters(statement: &SqlStatement, positions: &mut BTreeS
         SqlStatement::CreateMaterializedView(create) => {
             collect_select_parameters(&create.query, positions)
         }
-        SqlStatement::DropMaterializedView(_)
+        SqlStatement::DropTable(_)
+        | SqlStatement::DropIndex(_)
+        | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
         | SqlStatement::DropSearchIndex(_) => {}
         SqlStatement::Insert(insert) => collect_insert_parameters(insert, positions),
