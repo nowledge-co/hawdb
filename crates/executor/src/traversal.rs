@@ -1321,6 +1321,79 @@ pub(crate) fn visit_zero_hop_expand_target(
     )
 }
 
+const INLINE_TRAIL_HOPS: usize = 8;
+
+/// Stack-backed relationship-ID trail for bounded variable-length traversals.
+/// Keeps up to `INLINE_TRAIL_HOPS` hops inline with zero heap allocation and
+/// promotes smoothly to `Vec<RelId>` if `with_capacity` or `push` exceeds 8.
+enum SmallTrail {
+    Inline {
+        items: [RelId; INLINE_TRAIL_HOPS],
+        len: usize,
+    },
+    Heap(Vec<RelId>),
+}
+
+impl SmallTrail {
+    fn with_capacity(capacity: usize) -> Self {
+        if capacity <= INLINE_TRAIL_HOPS {
+            Self::Inline {
+                items: [RelId(0); INLINE_TRAIL_HOPS],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(capacity))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[RelId] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn contains(&self, rel_id: &RelId) -> bool {
+        self.as_slice().contains(rel_id)
+    }
+
+    #[inline]
+    fn push(&mut self, rel_id: RelId) {
+        match self {
+            Self::Inline { items, len } if *len < INLINE_TRAIL_HOPS => {
+                items[*len] = rel_id;
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut promoted = Vec::with_capacity(INLINE_TRAIL_HOPS * 2);
+                promoted.extend_from_slice(&items[..*len]);
+                promoted.push(rel_id);
+                *self = Self::Heap(promoted);
+            }
+            Self::Heap(items) => items.push(rel_id),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<RelId> {
+        match self {
+            Self::Inline { items, len } if *len > 0 => {
+                *len -= 1;
+                Some(items[*len])
+            }
+            Self::Inline { .. } => None,
+            Self::Heap(items) => items.pop(),
+        }
+    }
+}
+
 enum TargetOutput<'a, 'b> {
     Owned(&'a mut TrailConsumer<'b>),
     Shared(
@@ -1366,7 +1439,7 @@ fn visit_bounded_expand_inner(
         memory: AdjacencyReadMemory<'a>,
         task_context: Option<&'a RuntimeTaskContext>,
         output: TargetOutput<'b, 'c>,
-        relationships: Vec<RelId>,
+        relationships: SmallTrail,
         /// Set for an unbounded pattern: extending a trail of this many hops
         /// is refused, never skipped.
         unbounded_depth_limit: Option<usize>,
@@ -1427,7 +1500,7 @@ fn visit_bounded_expand_inner(
                             )
                         },
                         task_context,
-                    )? && emit(&mut self.output, node, depth, &self.relationships)?
+                    )? && emit(&mut self.output, node, depth, self.relationships.as_slice())?
                         == ScanControl::Stop
                     {
                         return Ok(ScanControl::Stop);
@@ -1448,7 +1521,7 @@ fn visit_bounded_expand_inner(
                     )? {
                         AdmittedNodeRead::Node(node) => {
                             let (node, _allocation) = node.into_parts();
-                            if emit(&mut self.output, node, depth, &self.relationships)?
+                            if emit(&mut self.output, node, depth, self.relationships.as_slice())?
                                 == ScanControl::Stop
                             {
                                 return Ok(ScanControl::Stop);
@@ -1556,7 +1629,7 @@ fn visit_bounded_expand_inner(
         memory,
         task_context,
         output,
-        relationships: Vec::with_capacity(depth_limit),
+        relationships: SmallTrail::with_capacity(depth_limit),
         unbounded_depth_limit: unbounded.then_some(depth_limit),
     }
     .visit_depth(spec.source)
@@ -1605,7 +1678,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
         memory: AdjacencyReadMemory<'a>,
         task_context: Option<&'a RuntimeTaskContext>,
         hooks: &'b mut H,
-        relationships: Vec<RelId>,
+        relationships: SmallTrail,
         records: Vec<RelRecord>,
         record_leases: Vec<crate::QueryMemoryLease>,
         /// Full DFS node-ID stack (`[source, n1, ..., n_depth]`).
@@ -1647,7 +1720,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                 return self.hooks.on_match(
                     None,
                     0,
-                    &self.relationships,
+                    self.relationships.as_slice(),
                     &self.records,
                     &self.path_nodes,
                 );
@@ -1734,7 +1807,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
             self.hooks.on_match(
                 None,
                 depth,
-                &self.relationships,
+                self.relationships.as_slice(),
                 &self.records,
                 &self.path_nodes,
             )
@@ -1768,7 +1841,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                         )? && self.hooks.on_match(
                             Some(node),
                             depth,
-                            &self.relationships,
+                            self.relationships.as_slice(),
                             &self.records,
                             &[],
                         )? == ScanControl::Stop
@@ -1794,7 +1867,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                                 if self.hooks.on_match(
                                     Some(node),
                                     depth,
-                                    &self.relationships,
+                                    self.relationships.as_slice(),
                                     &self.records,
                                     &[],
                                 )? == ScanControl::Stop
@@ -1917,7 +1990,7 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
         memory,
         task_context,
         hooks,
-        relationships: Vec::with_capacity(depth_limit),
+        relationships: SmallTrail::with_capacity(depth_limit),
         records: Vec::with_capacity(record_cap),
         record_leases: Vec::with_capacity(record_cap),
         path_node_ids,
@@ -2791,5 +2864,41 @@ mod target_node_cache_tests {
             Some(TARGET_NODE_CACHE_LIMIT)
         );
         assert!(cache.get(NodeId(TARGET_NODE_CACHE_LIMIT as u64)).is_none());
+    }
+
+    #[test]
+    fn small_trail_handles_inline_boundary_promotion_and_backtracking() {
+        // <= 8 hops stays inline, supports contains/as_slice/pop cleanly.
+        let mut trail = SmallTrail::with_capacity(4);
+        assert!(matches!(trail, SmallTrail::Inline { .. }));
+        assert_eq!(trail.len(), 0);
+        assert_eq!(trail.pop(), None);
+        for i in 1..=INLINE_TRAIL_HOPS as u64 {
+            assert!(!trail.contains(&RelId(i)));
+            trail.push(RelId(i));
+            assert!(trail.contains(&RelId(i)));
+            assert_eq!(trail.len(), i as usize);
+            assert!(matches!(trail, SmallTrail::Inline { .. }));
+        }
+        let expected_inline: Vec<RelId> = (1..=INLINE_TRAIL_HOPS as u64).map(RelId).collect();
+        assert_eq!(trail.as_slice(), expected_inline.as_slice());
+
+        // 9th push promotes smoothly from Inline to Heap without losing order or dedup.
+        trail.push(RelId(9));
+        assert!(matches!(trail, SmallTrail::Heap(_)));
+        assert_eq!(trail.len(), 9);
+        assert!(trail.contains(&RelId(1)));
+        assert!(trail.contains(&RelId(9)));
+        assert!(!trail.contains(&RelId(10)));
+        assert_eq!(trail.pop(), Some(RelId(9)));
+        assert_eq!(trail.as_slice(), expected_inline.as_slice());
+
+        // with_capacity(> 8) starts on Heap directly.
+        let mut wide = SmallTrail::with_capacity(INLINE_TRAIL_HOPS + 4);
+        assert!(matches!(wide, SmallTrail::Heap(_)));
+        wide.push(RelId(42));
+        assert!(wide.contains(&RelId(42)));
+        assert_eq!(wide.pop(), Some(RelId(42)));
+        assert_eq!(wide.pop(), None);
     }
 }
