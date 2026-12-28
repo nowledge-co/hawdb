@@ -63,7 +63,9 @@ pub(super) fn query_can_generate_candidates(
 }
 
 pub(super) struct SearchVectorExecution {
-    pub scores: BTreeMap<String, f64>,
+    /// Positive finite raw scores returned by `execute_vector_plan`, unique by
+    /// `id` and ordered by descending score then ascending `id`.
+    pub scores: Vec<VectorRawScore>,
     pub candidate_ids: Vec<String>,
     pub report: VectorExecutionReport,
 }
@@ -171,14 +173,11 @@ pub(super) fn execute_search_vector_plan(
         hawdb_executor::VectorExecutionError::Source(error) => error,
         error => HawDBError::Storage(format!("vector physical execution failed: {error}")),
     })?;
+    let mut scores = output.scores;
+    scores.retain(|score| score.score > 0.0);
     Ok(SearchVectorExecution {
         candidate_ids: output.candidate_ids,
-        scores: output
-            .scores
-            .into_iter()
-            .filter(|score| score.score > 0.0)
-            .map(|score| (score.id, score.score))
-            .collect(),
+        scores,
         report: output.report,
     })
 }
