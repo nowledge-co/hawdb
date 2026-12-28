@@ -14,7 +14,7 @@ use crate::pipeline::{
     runtime_checkpoint, AccountedBindingBatch, BatchControl, BatchExecutionContext, BindingBatch,
     BindingBatchSource,
 };
-use crate::predicate::{label_ids_for_pattern, node_matches_label_pattern};
+use crate::predicate::label_ids_for_pattern;
 use crate::store::{
     admit_graph_read, admit_graph_read_lease, AdjacencyReadMemory, GraphExecutionRead, ScanControl,
 };
@@ -1143,7 +1143,7 @@ impl MatchRuntime<'_> {
                             bind(node)
                         },
                     ),
-                    (None, Some(properties)) => self.store.visit_projected_nodes_with_lease(
+                    (None, Some(properties)) => self.store.visit_projected_node_refs_with_lease(
                         label,
                         properties,
                         self.context.task_context,
@@ -1156,11 +1156,31 @@ impl MatchRuntime<'_> {
                             .map(Some)
                         },
                         &mut |node| {
-                            bind(NodeRecord {
-                                id: node.id,
-                                labels: node.labels,
-                                properties: node.properties,
-                            })
+                            runtime_checkpoint(self.context.task_context)?;
+                            self.charge_candidate()?;
+                            visited.set(visited.get().saturating_add(1));
+                            if !self.node_matches_ref(pattern, &node) {
+                                return Ok(ScanControl::Continue);
+                            }
+                            let node = node.into_projected(properties);
+                            self.visit_bound(
+                                BoundNodeStep {
+                                    index,
+                                    variable: &pattern.variable,
+                                    node: NodeRecord {
+                                        id: node.id,
+                                        labels: node.labels,
+                                        properties: node.properties,
+                                    },
+                                    hop: None,
+                                },
+                                row,
+                                used,
+                                &mut |row| {
+                                    matched.set(matched.get().saturating_add(1));
+                                    emit(row)
+                                },
+                            )
                         },
                     ),
                     (None, None) => self.store.visit_nodes_with_allocation(
@@ -2207,8 +2227,17 @@ impl MatchRuntime<'_> {
     }
 
     fn node_matches(&self, pattern: &GraphMatchNode, node: &NodeRecord) -> bool {
-        node_matches_label_pattern(node, self.labels_for(&pattern.label).as_deref())
+        label_ids_match(&node.labels, self.labels_for(&pattern.label).as_deref())
             && properties_match(&pattern.properties, &node.properties)
+    }
+
+    fn node_matches_ref(
+        &self,
+        pattern: &GraphMatchNode,
+        node: &hawdb_storage_contracts::read_view::ProjectedNodeRef<'_>,
+    ) -> bool {
+        label_ids_match(node.labels(), self.labels_for(&pattern.label).as_deref())
+            && properties_match(&pattern.properties, node.properties())
     }
 }
 
@@ -2305,6 +2334,16 @@ fn entity_id(values: &BTreeMap<String, Value>, field: &str) -> Result<u64> {
         _ => Err(HawDBError::Execution(format!(
             "typed graph value lacks identity field '{field}'"
         ))),
+    }
+}
+
+fn label_ids_match(
+    labels: &BTreeSet<hawdb_core::LabelId>,
+    expected: Option<&[hawdb_core::LabelId]>,
+) -> bool {
+    match expected {
+        None => true,
+        Some(expected) => expected.iter().any(|label_id| labels.contains(label_id)),
     }
 }
 
