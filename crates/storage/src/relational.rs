@@ -6911,6 +6911,8 @@ fn mutation_primary_key(
     .map(|values| Some(RelationalKey(values)))
 }
 
+const SMALL_PK_REF_COLS: usize = 4;
+
 fn mutation_candidate_rows<'a>(
     rows: &'a RelationalRowPages,
     schema: &RelationalTableSchema,
@@ -6919,13 +6921,45 @@ fn mutation_candidate_rows<'a>(
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<impl Iterator<Item = (&'a RelationalKey, &'a RelationalRow)> + use<'a>, RelationalError>
 {
-    let key = if primary_key_lookup {
-        mutation_primary_key(schema, predicate, allocations)?
+    let (point, scan_limit) = if primary_key_lookup {
+        if allocations.is_none()
+            && !schema.primary_key.is_empty()
+            && schema.primary_key.len() <= SMALL_PK_REF_COLS
+        {
+            let mut refs = [&RelationalValue::Null; SMALL_PK_REF_COLS];
+            let mut complete = true;
+            for (slot, column) in refs[..schema.primary_key.len()]
+                .iter_mut()
+                .zip(schema.primary_key.iter())
+            {
+                if let Some(value) = mutation_equality(predicate, column) {
+                    *slot = value;
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                match rows.get_key_value_by_refs(&refs[..schema.primary_key.len()]) {
+                    resident_rows::RowRefLookup::Found(key, row) => (Some((key, row)), 0),
+                    resident_rows::RowRefLookup::Missing => (None, 0),
+                    resident_rows::RowRefLookup::NeedsOwnedKey => {
+                        let key = mutation_primary_key(schema, predicate, allocations)?;
+                        let scan_limit = if key.is_some() { 0 } else { usize::MAX };
+                        (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+                    }
+                }
+            } else {
+                (None, usize::MAX)
+            }
+        } else {
+            let key = mutation_primary_key(schema, predicate, allocations)?;
+            let scan_limit = if key.is_some() { 0 } else { usize::MAX };
+            (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+        }
     } else {
-        None
+        (None, usize::MAX)
     };
-    let scan_limit = if key.is_some() { 0 } else { usize::MAX };
-    let point = key.and_then(|key| rows.get_key_value(&key));
     let range = if primary_key_lookup && scan_limit != 0 {
         mutation_primary_key_range(schema, predicate, allocations)?
     } else {
@@ -10371,6 +10405,19 @@ enum ChangedKeysView<'a> {
 }
 
 impl<'a> ChangedKeysView<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Small(map) => match map {
+                ChangedKeysMap::Empty => 0,
+                ChangedKeysMap::One(_, _) => 1,
+                ChangedKeysMap::Small(entries) => entries.len(),
+                ChangedKeysMap::Map(map) => map.len(),
+            },
+            #[cfg(test)]
+            Self::Map(map) => map.len(),
+        }
+    }
+
     fn get(&self, table: &str) -> Option<ChangedKeyView<'a>> {
         match self {
             Self::Small(map) => map.get(table),
@@ -12879,11 +12926,18 @@ fn capture_relational_primary_key_changes_small(
                     reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
                 };
             }
+            if primary_keys.is_empty() {
+                let remaining = limits.max_entries.get().saturating_sub(entry_count);
+                primary_keys.reserve_exact(keys.len().min(remaining));
+            }
             primary_keys.push(primary_key.clone());
             entry_count = next_entry_count;
             encoded_bytes = next_encoded_bytes;
         }
         if !primary_keys.is_empty() {
+            if tables.is_empty() {
+                tables.reserve_exact(changed_keys.len().min(limits.max_entries.get()));
+            }
             tables.push(RelationalTablePrimaryKeyChanges {
                 table: table.to_owned(),
                 primary_keys,

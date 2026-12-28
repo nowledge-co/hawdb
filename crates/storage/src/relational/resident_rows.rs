@@ -146,7 +146,7 @@ impl RelationalRowPages {
     /// Converts compact `live_pages` into checkpoint-layout `pages` so every
     /// checkpoint-accounted method keeps exact `CheckpointDecodeContext`
     /// ownership and page-boundary invariants.
-    fn materialize_checkpoint_pages(&mut self) {
+    pub(super) fn materialize_checkpoint_pages(&mut self) {
         let Some(live) = self.live_pages.take() else {
             return;
         };
@@ -579,6 +579,23 @@ impl RelationalRowPages {
         }
         self.page_index(key)
             .and_then(|index| self.pages[index].get(key))
+    }
+
+    pub(super) fn get_key_value_by_refs(&self, refs: &[&RelationalValue]) -> RowRefLookup<'_> {
+        let Some(live) = &self.live_pages else {
+            return RowRefLookup::NeedsOwnedKey;
+        };
+        let Some(index) = live_page_index_by_refs(live, refs) else {
+            return RowRefLookup::Missing;
+        };
+        let subpage = &live[index];
+        match subpage_slot_by_refs(subpage, refs) {
+            Ok(slot) => {
+                let (stored, row) = &subpage[slot];
+                RowRefLookup::Found(stored.as_ref(), row)
+            }
+            Err(_) => RowRefLookup::Missing,
+        }
     }
 
     pub(super) fn get_key_value(
@@ -1129,6 +1146,41 @@ impl<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> Doub
             Self::Right(iter) => iter.next_back(),
         }
     }
+}
+
+pub(super) enum RowRefLookup<'a> {
+    Found(&'a RelationalKey, &'a RelationalRow),
+    Missing,
+    /// Checkpoint-materialized `BTreeMap` pages require an owned `RelationalKey`.
+    NeedsOwnedKey,
+}
+
+fn cmp_key_to_refs(stored: &RelationalKey, refs: &[&RelationalValue]) -> std::cmp::Ordering {
+    stored
+        .0
+        .iter()
+        .zip(refs.iter())
+        .map(|(left, right)| left.cmp(*right))
+        .find(|order| *order != std::cmp::Ordering::Equal)
+        .unwrap_or_else(|| stored.0.len().cmp(&refs.len()))
+}
+
+fn live_page_index_by_refs(live: &LiveRowDirectory, refs: &[&RelationalValue]) -> Option<usize> {
+    if live.is_empty() {
+        return None;
+    }
+    let index = live.partition_point(|page| {
+        page.last()
+            .is_some_and(|(last_key, _)| cmp_key_to_refs(last_key.as_ref(), refs).is_lt())
+    });
+    Some(index.min(live.len() - 1))
+}
+
+fn subpage_slot_by_refs(
+    page: &[(Arc<RelationalKey>, RelationalRow)],
+    refs: &[&RelationalValue],
+) -> Result<usize, usize> {
+    page.binary_search_by(|(stored, _)| cmp_key_to_refs(stored.as_ref(), refs))
 }
 
 fn live_page_index(live: &LiveRowDirectory, key: &RelationalKey) -> Option<usize> {
