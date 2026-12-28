@@ -12,14 +12,22 @@
 //!   variable-length paths `*0..2`/`*1..2`, aggregates (`count`/`sum`/`min`/`max`/`collect`),
 //!   string predicates (`CONTAINS`/`STARTS WITH`/`ENDS WITH`), `CASE`, `coalesce`, and `-0.0`/`+0.0`.
 
+#[cfg(test)]
 use crate::{compare_rows, ResultSemantics};
-use hawdb::api::{Database, DatabaseConfig};
+use hawdb::api::Database;
+#[cfg(test)]
+use hawdb::api::DatabaseConfig;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 struct TempDbDir(PathBuf);
 
+#[cfg(test)]
 impl TempDbDir {
     fn new(prefix: &str) -> Result<Self, String> {
         static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -41,6 +49,7 @@ impl TempDbDir {
     }
 }
 
+#[cfg(test)]
 impl Drop for TempDbDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -236,6 +245,7 @@ fn check_correlated_top(db: &mut Database, seed: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_post_checkpoint_mutations(db: &mut Database, seed: u64) -> Result<(), String> {
     let base = (seed as i64) * 10;
     let mutations = [
@@ -309,6 +319,7 @@ fn check_quantified_edges(db: &mut Database, seed: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 #[test]
 fn quantified_edge_matches_legacy_trails() {
     for seed in [1, 7, 42] {
@@ -318,6 +329,7 @@ fn quantified_edge_matches_legacy_trails() {
     }
 }
 
+#[cfg(test)]
 fn gen_atom_pred(rng: &mut Rng, var: &str) -> String {
     match rng.range(22) {
         0 => format!("{var}.k = {}", (rng.range(9) as i64) - 4),
@@ -374,6 +386,7 @@ fn gen_atom_pred(rng: &mut Rng, var: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn gen_pred(rng: &mut Rng, var: &str, depth: usize) -> String {
     if depth == 0 || rng.coin(1, 3) {
         return gen_atom_pred(rng, var);
@@ -398,6 +411,7 @@ fn gen_pred(rng: &mut Rng, var: &str, depth: usize) -> String {
     }
 }
 
+#[cfg(test)]
 fn gen_query(rng: &mut Rng) -> (String, ResultSemantics) {
     match rng.range(10) {
         0 | 1 => {
@@ -592,6 +606,15 @@ fn check_list_positions(db: &mut Database, seed: u64) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn run_list_and_correlated_case(seed: u64) -> Result<(), String> {
+    let mut db = Database::new();
+    populate_graph(&mut db, seed, !seed.is_multiple_of(2))?;
+    check_list_positions(&mut db, seed)?;
+    check_correlated_top(&mut db, seed)?;
+    check_quantified_edges(&mut db, seed)
+}
+
+#[cfg(test)]
 pub(crate) fn run_cypher_fuzz_seed(seed: u64, queries: usize) -> Result<(usize, usize), String> {
     let mut rng = Rng::new(seed);
     let bare_dir = TempDbDir::new("cypher-bare")?;
@@ -808,7 +831,7 @@ mod tests {
     }
 }
 
-#[cfg(feature = "full-text-search")]
+#[cfg(all(test, feature = "full-text-search"))]
 #[test]
 fn graph_top_k_matches_full_ranked_semijoin() {
     use hawdb::{

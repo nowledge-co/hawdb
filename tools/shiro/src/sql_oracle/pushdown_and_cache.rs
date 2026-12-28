@@ -6,7 +6,6 @@
 
 use super::extended::{query, Definition, Relation};
 use super::*;
-#[cfg(test)]
 use hawdb::api::{Database, DatabaseConfig};
 
 pub(super) const ORACLE_NAMES: &[&str] = &[
@@ -181,12 +180,10 @@ pub(super) fn definitions(case: &SqlFuzzCase) -> Vec<Definition> {
     ]
 }
 
-#[cfg(test)]
 fn decimal_val(text: &str) -> Value {
     Value::Decimal(text.parse().expect("valid decimal literal"))
 }
 
-#[cfg(test)]
 fn compare_cached_vs_uncached(
     phase: &str,
     cached: &mut Database,
@@ -241,7 +238,6 @@ fn compare_cached_vs_uncached(
 /// Differential SQL plan-cache fuzzing: executes identical DDL/DML/query sequences
 /// with changing parameter types, schema evolution, materialized views, indexes,
 /// and transaction rollbacks on both a plan-cached database and an uncached database.
-#[cfg(test)]
 pub(crate) fn run_plan_cache_differential_case(seed: u64) -> std::result::Result<(), String> {
     let mut cached = Database::new_with_config(DatabaseConfig {
         max_plan_cache_entries: Some(64),
@@ -530,7 +526,6 @@ pub(crate) fn run_plan_cache_differential_case(seed: u64) -> std::result::Result
 /// overflow `TEXT`/`BYTEA` payloads (>8 KiB) and `TIMESTAMPTZ` across
 /// `Memory`, file-backed `Shadow`, and file-backed `DemandPaged` storage with
 /// WAL-tail and checkpoint reopens.
-#[cfg(test)]
 pub(crate) fn run_overflow_and_durable_union_all_case(
     seed: u64,
 ) -> std::result::Result<(), String> {
@@ -798,15 +793,12 @@ pub(crate) fn run_overflow_and_durable_union_all_case(
     verify_all("checkpoint_reopen", &mut mem_db, &mut disk_db)
 }
 
-#[cfg(test)]
 struct DirGuard(std::path::PathBuf);
-#[cfg(test)]
 impl Drop for DirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-#[cfg(test)]
 fn scopeguard_dir(path: std::path::PathBuf) -> DirGuard {
     DirGuard(path)
 }

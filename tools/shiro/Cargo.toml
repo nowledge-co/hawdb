@@ -27,12 +27,14 @@ default = [
     "background-maintenance",
     "full-text-search",
     "graph-analytics",
+    "nowledge-integration",
     "vector-search",
 ]
 acl = ["hawdb/acl"]
 background-maintenance = ["hawdb/background-maintenance"]
 full-text-search = ["hawdb/full-text-search"]
 graph-analytics = ["hawdb/graph-analytics"]
+nowledge-integration = ["hawdb/nowledge-integration"]
 qualification = ["hawdb/qualification"]
 vector-search = ["hawdb/vector-search"]
 
