@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::projection::NameLookup;
 use super::*;
 use hawdb_cypher::ScalarBinaryOp as AstOp;
 use hawdb_expression::ScalarBinaryOp;
 
 pub(super) fn plan_case_scalar(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
     expression: &ScalarExpression,
     parameters: &BTreeMap<String, Value>,
     top_level: bool,
@@ -100,8 +101,8 @@ fn value(expression: &ScalarExpression) -> Option<&ValueExpression> {
 /// Derive the existing physical fast paths from a general searched CASE tree.
 /// Unmatched shapes retain branch order and lazy evaluation in the generic executor.
 fn specialize_case(
-    scope: &BTreeSet<String>,
-    columns: &BTreeSet<String>,
+    scope: &dyn NameLookup,
+    columns: &dyn NameLookup,
     expression: &ScalarExpression,
     parameters: &BTreeMap<String, Value>,
     top_level: bool,
@@ -140,7 +141,7 @@ fn specialize_case(
             if lowered_name != second_name || variable != alias_variable || exact != second_exact {
                 return None;
             }
-            if columns.contains(variable) {
+            if columns.contains_name(variable) {
                 return None;
             }
             let (raw, normalized, input, exact, alias) = (
@@ -151,7 +152,7 @@ fn specialize_case(
                 value(alias)?,
             );
             Some((|| {
-                if !scope.contains(variable) {
+                if !scope.contains_name(variable) {
                     let position = if top_level {
                         "return item"
                     } else {
@@ -194,7 +195,7 @@ fn specialize_case(
             {
                 return None;
             }
-            if !columns.contains(column_name) {
+            if !columns.contains_name(column_name) {
                 return None;
             }
             let (raw, normalized, exact, contains) = (

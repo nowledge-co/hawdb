@@ -24,8 +24,14 @@ fn returns(query: &str, scope: &[&str], columns: &[&str]) -> Result<PlannedRetur
         panic!("expected RETURN");
     };
     plan_return_items_with_columns(
-        &scope.iter().map(|name| name.to_string()).collect(),
-        &columns.iter().map(|name| name.to_string()).collect(),
+        &scope
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>(),
+        &columns
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>(),
         &projection.items,
         &BTreeMap::from([("start".to_string(), Value::Int(10))]),
     )

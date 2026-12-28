@@ -102,6 +102,77 @@ pub fn plan_normalized_pipeline_query(
     plan_pipeline_query(query, parameters).map(normalize::normalize)
 }
 
+struct GraphScope<'a>(&'a Scope);
+
+impl NameLookup for GraphScope<'_> {
+    fn contains_name(&self, name: &str) -> bool {
+        matches!(self.0 .0.get(name), Some(BindingType::Graph { .. }))
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(self.0 .0.iter().filter_map(|(name, kind)| {
+            matches!(kind, BindingType::Graph { .. }).then_some(name.clone())
+        }));
+    }
+}
+
+struct ColumnScope<'a>(&'a Scope);
+
+impl NameLookup for ColumnScope<'_> {
+    fn contains_name(&self, name: &str) -> bool {
+        matches!(
+            self.0 .0.get(name),
+            Some(
+                BindingType::Scalar
+                    | BindingType::Unwound
+                    | BindingType::Path
+                    | BindingType::RelationshipList
+                    | BindingType::Graph {
+                        column: Some(_),
+                        ..
+                    }
+            )
+        )
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(self.0 .0.iter().filter_map(|(name, kind)| {
+            matches!(
+                kind,
+                BindingType::Scalar
+                    | BindingType::Unwound
+                    | BindingType::Path
+                    | BindingType::RelationshipList
+                    | BindingType::Graph {
+                        column: Some(_),
+                        ..
+                    }
+            )
+            .then_some(name.clone())
+        }));
+    }
+}
+
+struct ProjectedColumns<'a> {
+    names: &'a [String],
+    slots: &'a BTreeMap<String, GraphEntityKind>,
+}
+
+impl NameLookup for ProjectedColumns<'_> {
+    fn contains_name(&self, name: &str) -> bool {
+        !self.slots.contains_key(name) && self.names.iter().any(|candidate| candidate == name)
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(
+            self.names
+                .iter()
+                .filter(|name| !self.slots.contains_key(*name))
+                .cloned(),
+        );
+    }
+}
+
 #[derive(Clone)]
 enum BindingType {
     Graph {
@@ -125,6 +196,14 @@ enum BindingType {
 struct Scope(BTreeMap<String, BindingType>);
 
 impl Scope {
+    fn graph_view(&self) -> GraphScope<'_> {
+        GraphScope(self)
+    }
+
+    fn column_view(&self) -> ColumnScope<'_> {
+        ColumnScope(self)
+    }
+
     fn graph_names(&self) -> BTreeSet<String> {
         self.0
             .iter()
@@ -134,22 +213,11 @@ impl Scope {
             .collect()
     }
 
-    fn columns(&self) -> BTreeSet<String> {
+    fn all_names(&self) -> BTreeSet<String> {
         self.0
             .iter()
             .filter_map(|(name, kind)| {
-                matches!(
-                    kind,
-                    BindingType::Scalar
-                        | BindingType::Unwound
-                        | BindingType::Path
-                        | BindingType::RelationshipList
-                        | BindingType::Graph {
-                            column: Some(_),
-                            ..
-                        }
-                )
-                .then_some(name.clone())
+                (!matches!(kind, BindingType::UnmaterializedPath)).then_some(name.clone())
             })
             .collect()
     }
@@ -1630,8 +1698,8 @@ fn bind_read_clauses_scoped(
                     )));
                 }
                 let mut expression = plan_scalar_expression_with_columns(
-                    &scope.graph_names(),
-                    &scope.columns(),
+                    &scope.graph_view(),
+                    &scope.column_view(),
                     source,
                     parameters,
                 )?;
@@ -1689,8 +1757,8 @@ fn bind_read_clauses_scoped(
                     )));
                 }
                 let mut expression = plan_scalar_expression_with_columns(
-                    &scope.graph_names(),
-                    &scope.columns(),
+                    &scope.graph_view(),
+                    &scope.column_view(),
                     &row_value_expression(source.clone())?,
                     parameters,
                 )?;
@@ -1911,8 +1979,8 @@ fn bind_projection(
     parameters: &BTreeMap<String, Value>,
     with_clause: bool,
 ) -> Result<(LogicalPlan, Scope)> {
-    let graph = scope.graph_names();
-    let columns = scope.columns();
+    let graph = scope.graph_view();
+    let columns = scope.column_view();
     let mut planned = if projection
         .items
         .iter()
@@ -1958,12 +2026,11 @@ fn bind_projection(
         output_scope.0.insert(name.clone(), kind);
     }
     // A slotted name reads as a bound graph variable, not as a column.
-    let projected_names: BTreeSet<String> = names
-        .iter()
-        .filter(|name| !slots.contains_key(*name))
-        .cloned()
-        .collect();
-    let projected_graph = output_scope.graph_names();
+    let projected_names = ProjectedColumns {
+        names: &names,
+        slots: &slots,
+    };
+    let projected_graph = output_scope.graph_view();
     let mut sort_items = Vec::new();
     let mut hidden_order_keys = false;
     let mut hidden_names = Vec::new();
@@ -2518,9 +2585,9 @@ fn bind_predicate_unchecked(
     scope: &Scope,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<Predicate> {
-    let graph = scope.graph_names();
-    let columns = scope.columns();
-    let all = graph.union(&columns).cloned().collect();
+    let graph = scope.graph_view();
+    let columns = scope.column_view();
+    let all = scope.all_names();
     validate_predicate(&all, predicate)?;
     let bind =
         |expression| plan_scalar_expression_with_columns(&graph, &columns, expression, parameters);
@@ -2621,7 +2688,7 @@ fn bind_predicate_unchecked(
             variable,
             property,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionEq {
+        } if columns.contains_name(variable) => Predicate::ExpressionEq {
             expression: column_property(variable, property),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
         },
@@ -2629,7 +2696,7 @@ fn bind_predicate_unchecked(
             variable,
             property,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionNotEq {
+        } if columns.contains_name(variable) => Predicate::ExpressionNotEq {
             expression: column_property(variable, property),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
         },
@@ -2638,7 +2705,7 @@ fn bind_predicate_unchecked(
             property,
             op,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionCompare {
+        } if columns.contains_name(variable) => Predicate::ExpressionCompare {
             expression: column_property(variable, property),
             op: plan_comparison_op(*op),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
@@ -2647,13 +2714,13 @@ fn bind_predicate_unchecked(
             variable,
             property,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionContains {
+        } if columns.contains_name(variable) => Predicate::ExpressionContains {
             expression: column_property(variable, property),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
         },
         PropertyPredicate::IsNull { variable, property }
         | PropertyPredicate::IsNotNull { variable, property }
-            if columns.contains(variable) =>
+            if columns.contains_name(variable) =>
         {
             Predicate::ExpressionEq {
                 expression: ProjectionExpression::IsNull {
@@ -2666,11 +2733,15 @@ fn bind_predicate_unchecked(
         _ => {
             let mut variables = BTreeSet::new();
             collect_predicate_variables(predicate, &mut variables);
-            if variables.iter().any(|variable| columns.contains(variable)) {
+            if variables
+                .iter()
+                .any(|variable| columns.contains_name(variable))
+            {
                 return Err(HawDBError::Semantic(
                     "predicate requires a graph binding for this operation".to_string(),
                 ));
             }
+            let graph = scope.graph_names();
             plan_predicate(predicate, &graph, parameters)?
         }
     })
@@ -2713,5 +2784,77 @@ mod unique_projection_names_tests {
         assert_eq!(resolved[15], "c1#2");
         assert_eq!(resolved[16], "c1#2#2");
         assert_eq!(resolved[17], "c1#3");
+    }
+
+    #[test]
+    fn scope_and_projected_views_match_btreeset_equivalence() {
+        use super::*;
+
+        let mut scope = Scope::default();
+        scope.0.insert(
+            "n".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Node,
+                column: None,
+            },
+        );
+        scope.0.insert(
+            "g_col".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Relationship,
+                column: Some("g_col".to_string()),
+            },
+        );
+        scope.0.insert("s".to_string(), BindingType::Scalar);
+        scope.0.insert("u".to_string(), BindingType::Unwound);
+        scope.0.insert("p".to_string(), BindingType::Path);
+        scope
+            .0
+            .insert("rs".to_string(), BindingType::RelationshipList);
+        scope
+            .0
+            .insert("up".to_string(), BindingType::UnmaterializedPath);
+
+        let graph_view = scope.graph_view();
+        let column_view = scope.column_view();
+        let expected_graph = scope.graph_names();
+        let expected_columns = BTreeSet::from([
+            "g_col".to_string(),
+            "s".to_string(),
+            "u".to_string(),
+            "p".to_string(),
+            "rs".to_string(),
+        ]);
+        let expected_all: BTreeSet<String> =
+            expected_graph.union(&expected_columns).cloned().collect();
+
+        assert_eq!(graph_view.to_name_set(), expected_graph);
+        assert_eq!(column_view.to_name_set(), expected_columns);
+        assert_eq!(scope.all_names(), expected_all);
+        for probe in ["n", "g_col", "s", "u", "p", "rs", "up", "missing"] {
+            assert_eq!(
+                graph_view.contains_name(probe),
+                expected_graph.contains(probe)
+            );
+            assert_eq!(
+                column_view.contains_name(probe),
+                expected_columns.contains(probe)
+            );
+        }
+
+        let names = vec!["n".to_string(), "s".to_string(), "x".to_string()];
+        let slots = BTreeMap::from([("n".to_string(), GraphEntityKind::Node)]);
+        let projected = ProjectedColumns {
+            names: &names,
+            slots: &slots,
+        };
+        let expected_projected = BTreeSet::from(["s".to_string(), "x".to_string()]);
+        assert_eq!(projected.to_name_set(), expected_projected);
+        for probe in ["n", "s", "x", "missing"] {
+            assert_eq!(
+                projected.contains_name(probe),
+                expected_projected.contains(probe)
+            );
+        }
     }
 }
