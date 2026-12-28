@@ -49,7 +49,8 @@ RELEASE_NOTE_BLOCK = re.compile(
     re.DOTALL,
 )
 BINDING_MENTION = re.compile(
-    r"\b(?:bindings|c\s+abi|ffi|python|node|bun|go|swift|moonbit)\b",
+    r"\bbindings(?:/[\w.*-]+)?|\bbinding\b|\bc\s+abi\b|\bffi\b|\bpython\b"
+    r"|\bnode\.?js\b|\bbun\b|\bgolang\b|\bswift\b|\bmoonbit\b|\bcompression-zstd\b",
     re.IGNORECASE,
 )
 
@@ -58,17 +59,24 @@ def strip_comments(text):
     return HTML_COMMENT.sub("", text)
 
 
+def _find_heading(text, heading, start=0):
+    match = re.search(rf"(?m)^{re.escape(heading)}[ \t]*$", text[start:])
+    return (start + match.start(), start + match.end()) if match else None
+
+
 def validate_pr_body(body):
     cleaned = strip_comments(body or "")
     errors = []
 
     positions = []
+    heading_spans = {}
     for heading in REQUIRED_HEADINGS:
-        idx = cleaned.find(heading)
-        if idx == -1:
+        span = _find_heading(cleaned, heading)
+        if span is None:
             errors.append(f"missing required heading: {heading}")
         else:
-            positions.append((idx, heading))
+            positions.append((span[0], heading))
+            heading_spans[heading] = span
     if len(positions) == len(REQUIRED_HEADINGS):
         for (p1, h1), (p2, h2) in zip(positions, positions[1:]):
             if p1 > p2:
@@ -81,13 +89,13 @@ def validate_pr_body(body):
 
     compat_heading = "#### Side effects and compatibility"
     doc_heading = "#### Documentation"
-    compat_idx = cleaned.find(compat_heading)
-    if compat_idx != -1:
-        doc_idx = cleaned.find(doc_heading, compat_idx + len(compat_heading))
+    compat_span = heading_spans.get(compat_heading)
+    if compat_span is not None:
+        doc_span = _find_heading(cleaned, doc_heading, compat_span[1])
         compat_section = (
-            cleaned[compat_idx + len(compat_heading) : doc_idx]
-            if doc_idx != -1
-            else cleaned[compat_idx + len(compat_heading) :]
+            cleaned[compat_span[1] : doc_span[0]]
+            if doc_span is not None
+            else cleaned[compat_span[1] :]
         )
         # Check impact notes (outside checkbox labels) mention bindings/ABI.
         non_checkbox = "\n".join(
