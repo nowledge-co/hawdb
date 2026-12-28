@@ -1,7 +1,7 @@
 # Node and Bun prepareSQL statement ergonomics and Drizzle pg-proxy adapter (#2878)
 
 Owner: `bindings/node/tests/drizzle.test.mjs`; `bindings/node/tests/types.ts`; `bindings/bun/tests/drizzle.test.ts`; `bindings/bun/tests/npm-package.test.ts`
-Lane: `Node Bindings` (`.github/workflows/node-bindings.yml`); `Bun Bindings` (`.github/workflows/bun-bindings.yml`)
+Lane: `Node Bindings` (`.github/workflows/node-bindings.yml`); `Native Bindings` (`.github/workflows/native-bindings.yml`)
 Replay: `cd bindings/node && npm run build -- --native target/debug/libhawdb_node.so && npm run typecheck && node --test tests/drizzle.test.mjs`; `cd bindings/bun && bun test tests/drizzle.test.ts`
 
 Protects `SQLStatement` (`Database.prepareSQL` / `Transaction.prepareSQL` with
