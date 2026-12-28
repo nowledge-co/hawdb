@@ -455,7 +455,7 @@ impl DurableStore {
                     error
                 }
             })?;
-            self.wal_bytes = WAL_BINARY_FILE_HEADER_BYTES as u64;
+            self.set_synced_wal_bytes(WAL_BINARY_FILE_HEADER_BYTES as u64);
             self.wal_free_space_probe.wal_bytes_since_probe = self
                 .wal_free_space_probe
                 .wal_bytes_since_probe
@@ -2027,7 +2027,7 @@ mod tests {
             assert!(syncs[0].success);
             assert_eq!(
                 syncs[0].wal_bytes,
-                store.durable.as_ref().unwrap().wal_bytes
+                store.durable.as_ref().unwrap().wal_bytes - WAL_BINARY_FILE_HEADER_BYTES as u64
             );
             assert!(syncs[0].wal_bytes > 0);
             assert!(
@@ -2284,6 +2284,95 @@ mod tests {
                 .count,
             1
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_sync_metrics_survive_checkpoint_candidate_handoff() {
+        use hawdb_telemetry::{QueryTelemetry, TelemetrySink};
+        use std::sync::Arc;
+
+        #[derive(Debug, Default)]
+        struct NoopRootSink;
+
+        impl TelemetrySink for NoopRootSink {
+            fn record_query(&self, _event: QueryTelemetry<'_>) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-wal-sync-metrics-handoff-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = crate::schema::Catalog::default();
+        let mut store = crate::store::GraphStore::open_with_durability(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+        )
+        .unwrap();
+
+        // 1. Toggle-only mode: first write on a fresh WAL excludes the already-synced
+        // 28-byte WAL header from synced_delta_bytes and survives candidate handoff.
+        store.set_wal_sync_telemetry_enabled(true);
+        store
+            .create_node(&mut catalog, "Item", Default::default())
+            .unwrap();
+        let first_snap = store.wal_sync_metrics();
+        assert!(first_snap.enabled);
+        assert_eq!(first_snap.phase(WalSyncKind::Append).count, 1);
+        assert_eq!(
+            first_snap.phase(WalSyncKind::Append).wal_bytes_total,
+            store.durable.as_ref().unwrap().wal_bytes - WAL_BINARY_FILE_HEADER_BYTES as u64
+        );
+
+        let mut candidate = store
+            .prepare_checkpoint_candidate(&catalog)
+            .unwrap()
+            .expect("checkpoint candidate after first write");
+        catalog = store
+            .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+            .unwrap();
+
+        assert!(store.wal_sync_metrics().enabled);
+        assert_eq!(store.wal_sync_metrics().phase(WalSyncKind::Append).count, 1);
+        store
+            .create_node(&mut catalog, "Item", Default::default())
+            .unwrap();
+        let after_toggle_handoff = store.wal_sync_metrics();
+        assert!(after_toggle_handoff.enabled);
+        assert_eq!(after_toggle_handoff.phase(WalSyncKind::Append).count, 2);
+        assert!(
+            after_toggle_handoff
+                .phase(WalSyncKind::Append)
+                .wal_bytes_total
+                > first_snap.phase(WalSyncKind::Append).wal_bytes_total
+        );
+
+        // 2. Root TelemetrySink mode (toggle disabled): candidate handoff must keep
+        // `store.wal_sync_metrics` bound to the same Arc as `durable.telemetry`.
+        store.set_wal_sync_telemetry_enabled(false);
+        store.set_telemetry_sink(Some(Arc::new(NoopRootSink)));
+        assert!(store.wal_sync_metrics().enabled);
+
+        let mut candidate2 = store
+            .prepare_checkpoint_candidate(&catalog)
+            .unwrap()
+            .expect("checkpoint candidate after second write");
+        catalog = store
+            .publish_checkpoint_candidate(&mut candidate2, None, &Default::default())
+            .unwrap();
+
+        assert!(store.wal_sync_metrics().enabled);
+        assert_eq!(store.wal_sync_metrics().phase(WalSyncKind::Append).count, 2);
+        store
+            .create_node(&mut catalog, "Item", Default::default())
+            .unwrap();
+        let after_sink_handoff = store.wal_sync_metrics();
+        assert!(after_sink_handoff.enabled);
+        assert_eq!(after_sink_handoff.phase(WalSyncKind::Append).count, 3);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

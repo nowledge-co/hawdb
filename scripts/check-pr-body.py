@@ -44,9 +44,12 @@ ISSUE_LINE = re.compile(
     r"(?m)^\s*Issue Number:\s*(?:close|ref)\s+#[1-9]\d*(?:\s*,\s*(?:close|ref)\s+#[1-9]\d*)*\s*$",
     re.IGNORECASE,
 )
-RELEASE_NOTE_BLOCK = re.compile(r"```release-note\s*\n.*?\n```", re.DOTALL)
+RELEASE_NOTE_BLOCK = re.compile(
+    r"```release-note[ \t]*\r?\n(?:(?!```).)*?\S(?:(?!```).)*?\r?\n```",
+    re.DOTALL,
+)
 BINDING_MENTION = re.compile(
-    r"\b(?:bindings(?:/\*|/)?|c\s+abi|ffi|python|node|bun|go|swift|moonbit)\b",
+    r"\b(?:bindings|c\s+abi|ffi|python|node|bun|go|swift|moonbit)\b",
     re.IGNORECASE,
 )
 

@@ -522,8 +522,10 @@ impl GraphStore {
         self.runtime_governor = source.runtime_governor.clone();
         self.projection_generations = source.projection_generations.take();
         self.snapshot_file_context = source.snapshot_file_context.clone();
+        self.wal_sync_metrics = Arc::clone(&source.wal_sync_metrics);
         if let (Some(next), Some(current)) = (&mut self.durable, &source.durable) {
             next.telemetry = current.telemetry.clone();
+            next.wal_sync_metrics = current.wal_sync_metrics.clone();
         }
     }
 

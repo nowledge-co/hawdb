@@ -104,6 +104,19 @@ class PrBodyValidationTest(unittest.TestCase):
         errors = CHECK.validate_pr_body("ref #2163\n\n## Summary\nJust a summary.\n")
         self.assertGreaterEqual(len(errors), 5)
 
+    def test_standalone_bindings_glob_mention_passes(self):
+        body = VALID_BODY.replace(
+            "None for `bindings/*` (C ABI, Python, Node, Bun, Go, Swift, MoonBit, compression-zstd):\n"
+            "internal Rust storage metrics only.",
+            "No impact on `bindings/*`.",
+        )
+        self.assertEqual(CHECK.validate_pr_body(body), [])
+
+    def test_empty_release_note_block_is_rejected(self):
+        body = VALID_BODY.replace("```release-note\nNone\n```", "```release-note\n   \n```")
+        errors = CHECK.validate_pr_body(body)
+        self.assertTrue(any("release-note" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
