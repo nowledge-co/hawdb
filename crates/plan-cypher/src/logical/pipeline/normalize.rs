@@ -75,7 +75,7 @@ pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
                 }
             }
         }
-        LogicalPlan::Project { items, input } => project(items, normalize(*input)),
+        LogicalPlan::Project { items, input } => project_boxed(items, normalize_boxed(input)),
         LogicalPlan::UnwindRows {
             expression,
             variable,
@@ -386,24 +386,28 @@ fn lookup_key<'a>(predicate: &'a Predicate, variable: &str) -> Option<(&'a str, 
 }
 
 fn independent_nodes(program: &GraphMatchProgram, input: Option<&LogicalPlan>) -> bool {
-    if program.optional || !program.imports.is_empty() || program.steps.is_empty() {
+    if program.optional
+        || !program.imports.is_empty()
+        || program.steps.is_empty()
+        || program.steps.len() != program.introduced.len()
+    {
         return false;
     }
-    let mut variables = BTreeSet::new();
-    for step in &program.steps {
+    for (index, step) in program.steps.iter().enumerate() {
         let GraphMatchStep::Node(node) = step else {
             return false;
         };
-        if !variables.insert(node.variable.as_str()) {
+        let name = node.variable.as_str();
+        if program.steps[..index].iter().any(
+            |prev| matches!(prev, GraphMatchStep::Node(prev_node) if prev_node.variable == name),
+        ) || !program.introduced.iter().any(|entry| entry == name)
+        {
             return false;
         }
     }
-    if variables != program.introduced.iter().map(String::as_str).collect() {
-        return false;
-    }
     // Projection may retain stale native bindings after dropping their logical scope.
     // Only combine with inputs whose actual native bindings are fully known here.
-    input.is_none_or(|input| disjoint_node_input(input, &variables))
+    input.is_none_or(|input| disjoint_node_input(input, program.introduced.as_slice()))
 }
 
 // Project retains native nodes and relationships after their logical variables
@@ -489,9 +493,9 @@ fn disjoint_native_bindings(input: &LogicalPlan, variables: &[String], depth: us
     }
 }
 
-fn disjoint_node_input(input: &LogicalPlan, variables: &BTreeSet<&str>) -> bool {
+fn disjoint_node_input(input: &LogicalPlan, variables: &[String]) -> bool {
     match input {
-        LogicalPlan::NodeScan { variable, .. } => !variables.contains(variable.as_str()),
+        LogicalPlan::NodeScan { variable, .. } => !variables.iter().any(|name| name == variable),
         LogicalPlan::Filter { input, .. } => disjoint_node_input(input, variables),
         LogicalPlan::NodeCartesianProduct { left, right } => {
             disjoint_node_input(left, variables) && disjoint_node_input(right, variables)
@@ -690,7 +694,7 @@ fn chained_match(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> Normal
         input,
     };
     let mut predicates = node_predicates(source);
-    predicates.extend(node_predicates(target));
+    extend_node_predicates(&mut predicates, target);
     let predicate =
         combine_optional_predicates(combine_predicates(predicates), program.predicate.clone());
     let predicate = match (prior_predicate, predicate) {
@@ -894,6 +898,106 @@ fn reverse_direction(direction: RelationshipDirection) -> RelationshipDirection 
     }
 }
 
+enum SmallStrSet<'a> {
+    Inline { items: [&'a str; 8], len: usize },
+    Heap(BTreeSet<&'a str>),
+}
+
+impl<'a> SmallStrSet<'a> {
+    fn new(first: &'a str) -> Self {
+        let mut items = [""; 8];
+        items[0] = first;
+        Self::Inline { items, len: 1 }
+    }
+
+    fn insert(&mut self, value: &'a str) -> bool {
+        match self {
+            Self::Inline { items, len } => {
+                if items[..*len].contains(&value) {
+                    return false;
+                }
+                if *len < items.len() {
+                    items[*len] = value;
+                    *len += 1;
+                    return true;
+                }
+                let mut set = items.iter().copied().collect::<BTreeSet<_>>();
+                let inserted = set.insert(value);
+                *self = Self::Heap(set);
+                inserted
+            }
+            Self::Heap(set) => set.insert(value),
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        match self {
+            Self::Inline { items, len } => items[..*len].contains(&value),
+            Self::Heap(set) => set.contains(value),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(set) => set.len(),
+        }
+    }
+}
+
+// Keep the inline buffer unboxed so common short MATCH chains avoid heap allocation.
+#[allow(clippy::large_enum_variant)]
+enum SmallStrMap<'a> {
+    Inline {
+        items: [(&'a str, &'a str); 8],
+        len: usize,
+    },
+    Heap(BTreeMap<&'a str, &'a str>),
+}
+
+impl<'a> SmallStrMap<'a> {
+    fn new(key: &'a str, value: &'a str) -> Self {
+        let mut items = [("", ""); 8];
+        items[0] = (key, value);
+        Self::Inline { items, len: 1 }
+    }
+
+    fn get(&self, key: &str) -> Option<&'a str> {
+        match self {
+            Self::Inline { items, len } => items[..*len]
+                .iter()
+                .find(|(existing, _)| *existing == key)
+                .map(|(_, value)| *value),
+            Self::Heap(map) => map.get(key).copied(),
+        }
+    }
+
+    fn insert(&mut self, key: &'a str, value: &'a str) {
+        match self {
+            Self::Inline { items, len } => {
+                if let Some(slot) = items[..*len]
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == key)
+                {
+                    slot.1 = value;
+                    return;
+                }
+                if *len < items.len() {
+                    items[*len] = (key, value);
+                    *len += 1;
+                    return;
+                }
+                let mut map = items.iter().copied().collect::<BTreeMap<_, _>>();
+                map.insert(key, value);
+                *self = Self::Heap(map);
+            }
+            Self::Heap(map) => {
+                map.insert(key, value);
+            }
+        }
+    }
+}
+
 fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
     if program.optional || !program.imports.is_empty() {
         return None;
@@ -912,15 +1016,15 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
     if expansions > 1 && !has_distinct_fixed_relationship_types(tail) {
         return None;
     }
-    let mut introduced = BTreeSet::from([first.variable.as_str()]);
-    let mut node_labels = BTreeMap::from([(first.variable.as_str(), first.label.as_str())]);
+    let mut introduced = SmallStrSet::new(first.variable.as_str());
+    let mut node_labels = SmallStrMap::new(first.variable.as_str(), first.label.as_str());
     let mut predicates = node_predicates(first);
     let mut input = LogicalPlan::NodeScan {
         variable: first.variable.clone(),
         label: first.label.clone(),
     };
-    let mut source_variable = first.variable.clone();
-    let mut source_label = first.label.clone();
+    let mut source_variable = first.variable.as_str();
+    let mut source_label = first.label.as_str();
     for (index, step) in tail.iter().enumerate() {
         // A later comma pattern that starts from a node this clause already
         // bound, as in `(a)-[:R]->(b), (b)-[:S]->(c)`, continues from that
@@ -935,12 +1039,12 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
                 return None;
             }
             let label = node_labels.get(node.variable.as_str())?;
-            if !node.label.is_empty() && node.label != *label {
+            if !node.label.is_empty() && node.label != label {
                 return None;
             }
-            predicates.extend(node_predicates(node));
-            source_variable = node.variable.clone();
-            source_label = label.to_string();
+            extend_node_predicates(&mut predicates, node);
+            source_variable = node.variable.as_str();
+            source_label = label;
             continue;
         }
         let GraphMatchStep::Expand {
@@ -971,7 +1075,7 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
         {
             return None;
         }
-        if source != &source_variable || !introduced.insert(target.variable.as_str()) {
+        if source.as_str() != source_variable || !introduced.insert(target.variable.as_str()) {
             return None;
         }
         if let Some(relationship) = relationship
@@ -980,10 +1084,10 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
             return None;
         }
         node_labels.insert(target.variable.as_str(), target.label.as_str());
-        predicates.extend(node_predicates(target));
+        extend_node_predicates(&mut predicates, target);
         input = LogicalPlan::Expand {
-            source_variable: source_variable.clone(),
-            source_label,
+            source_variable: source_variable.to_string(),
+            source_label: source_label.to_string(),
             rel_variable: relationship.clone(),
             rel_type: rel_type.clone(),
             rel_properties: properties.clone(),
@@ -995,8 +1099,8 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
             optional: false,
             input: Box::new(input),
         };
-        source_variable = target.variable.clone();
-        source_label = target.label.clone();
+        source_variable = target.variable.as_str();
+        source_label = target.label.as_str();
     }
     if introduced.len() != program.introduced.len()
         || !program.introduced.iter().enumerate().all(|(i, name)| {
@@ -1042,48 +1146,75 @@ fn has_distinct_fixed_relationship_types(steps: &[GraphMatchStep]) -> bool {
     true
 }
 
-fn node_predicates(node: &GraphMatchNode) -> Vec<Predicate> {
-    node.properties
-        .iter()
-        .map(|(property, value)| Predicate::PropertyEq {
+fn extend_node_predicates(predicates: &mut Vec<Predicate>, node: &GraphMatchNode) {
+    if node.properties.is_empty() {
+        return;
+    }
+    predicates.reserve(node.properties.len());
+    for (property, value) in &node.properties {
+        predicates.push(Predicate::PropertyEq {
             variable: node.variable.clone(),
             property: property.clone(),
             value: value.clone(),
-        })
-        .collect()
+        });
+    }
 }
 
-fn project(projections: Vec<Projection>, input: LogicalPlan) -> LogicalPlan {
-    let (projections, input) = match aggregate_projection::project(projections, input) {
+fn node_predicates(node: &GraphMatchNode) -> Vec<Predicate> {
+    let mut predicates = Vec::new();
+    extend_node_predicates(&mut predicates, node);
+    predicates
+}
+
+fn all_projection_names_unique(projections: &[Projection]) -> bool {
+    if projections.len() <= 16 {
+        return projections.iter().enumerate().all(|(index, projection)| {
+            !projections[..index]
+                .iter()
+                .any(|prev| prev.name == projection.name)
+        });
+    }
+    let mut seen = BTreeSet::new();
+    projections
+        .iter()
+        .all(|projection| seen.insert(projection.name.as_str()))
+}
+
+fn project_boxed(projections: Vec<Projection>, mut input: Box<LogicalPlan>) -> LogicalPlan {
+    let placeholder = LogicalPlan::NodeScan {
+        variable: String::new(),
+        label: String::new(),
+    };
+    let inner = std::mem::replace(&mut *input, placeholder);
+    let (projections, inner) = match aggregate_projection::project(projections, inner) {
         aggregate_projection::ProjectRewrite::Applied(plan) => return plan,
         aggregate_projection::ProjectRewrite::Unchanged { items, input } => (items, input),
     };
-    if let Some(keys) = order::inline_keys(&projections, &input) {
-        return order::remove_hidden_keys(projections.len(), input, keys);
+    if let Some(keys) = order::inline_keys(&projections, &inner) {
+        return order::remove_hidden_keys(projections.len(), inner, keys);
     }
     if let LogicalPlan::Aggregate {
         group_keys, items, ..
-    } = &input
+    } = &inner
     {
         let input_names = group_keys
             .iter()
             .map(|item| &item.name)
             .chain(items.iter().map(|item| &item.name));
-        let mut output_names = BTreeSet::new();
         let identity = group_keys.iter().all(|item| item.name.starts_with('\0'))
             && items.iter().all(|item| item.name.starts_with('\0'))
             && projections.len() == group_keys.len() + items.len()
             && projections.iter().zip(input_names).all(|(projection, name)| {
                 matches!(&projection.expression, ProjectionExpression::Column(column) if column == name)
-                    && output_names.insert(projection.name.as_str())
-            });
+            })
+            && all_projection_names_unique(&projections);
         if identity {
             let LogicalPlan::Aggregate {
                 mut group_keys,
                 mut items,
                 graph_keys,
                 input,
-            } = input
+            } = inner
             else {
                 unreachable!()
             };
@@ -1103,9 +1234,10 @@ fn project(projections: Vec<Projection>, input: LogicalPlan) -> LogicalPlan {
             };
         }
     }
+    *input = inner;
     LogicalPlan::Project {
         items: projections,
-        input: Box::new(input),
+        input,
     }
 }
 
@@ -1265,5 +1397,104 @@ mod stacksafe_tests {
         let orig_ptr = Box::as_ptr(&inner_box);
         let normalized_box = normalize_boxed(inner_box);
         assert_eq!(Box::as_ptr(&normalized_box), orig_ptr);
+    }
+
+    #[test]
+    fn small_str_set_and_map_promote_cleanly_and_keep_semantics() {
+        let keys = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"];
+        let mut set = SmallStrSet::new(keys[0]);
+        let mut map = SmallStrMap::new(keys[0], "L0");
+        assert!(!set.insert(keys[0]));
+        assert_eq!(map.get(keys[0]), Some("L0"));
+        map.insert(keys[0], "L0_new");
+        assert_eq!(map.get(keys[0]), Some("L0_new"));
+        for (i, key) in keys.iter().enumerate().skip(1) {
+            assert!(set.insert(key));
+            assert!(!set.insert(key));
+            map.insert(key, if i % 2 == 0 { "Even" } else { "Odd" });
+        }
+        assert!(matches!(set, SmallStrSet::Heap(_)));
+        assert!(matches!(map, SmallStrMap::Heap(_)));
+        assert_eq!(set.len(), keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            assert!(set.contains(key));
+            let expected = if i == 0 {
+                "L0_new"
+            } else if i % 2 == 0 {
+                "Even"
+            } else {
+                "Odd"
+            };
+            assert_eq!(map.get(key), Some(expected));
+        }
+        assert!(!set.contains("missing"));
+        assert_eq!(map.get("missing"), None);
+    }
+
+    #[test]
+    fn project_boxed_reuses_input_box_allocation() {
+        let inner = Box::new(LogicalPlan::NodeScan {
+            variable: "n".into(),
+            label: "Person".into(),
+        });
+        let inner_ptr = Box::as_ptr(&inner);
+        let rewritten = project_boxed(
+            vec![Projection {
+                name: "n.pid".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "pid".into(),
+                },
+            }],
+            inner,
+        );
+        let LogicalPlan::Project { input, .. } = rewritten else {
+            panic!("expected Project");
+        };
+        assert_eq!(Box::as_ptr(&input), inner_ptr);
+    }
+
+    #[test]
+    fn independent_nodes_checks_distinctness_and_input_disjointness() {
+        let node = |variable: &str| {
+            GraphMatchStep::Node(GraphMatchNode {
+                variable: variable.into(),
+                label: String::new(),
+                properties: BTreeMap::new(),
+            })
+        };
+        let program = GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["b".into(), "a".into()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: vec![node("a"), node("b")],
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            optional: false,
+            hash_join: None,
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        };
+        let disjoint = LogicalPlan::NodeScan {
+            variable: "c".into(),
+            label: String::new(),
+        };
+        let overlapping = LogicalPlan::NodeScan {
+            variable: "a".into(),
+            label: String::new(),
+        };
+        assert!(independent_nodes(&program, None));
+        assert!(independent_nodes(&program, Some(&disjoint)));
+        assert!(!independent_nodes(&program, Some(&overlapping)));
+
+        let mut dup = program.clone();
+        dup.steps = vec![node("a"), node("a")];
+        assert!(!independent_nodes(&dup, None));
+
+        let mut mismatch = program;
+        mismatch.introduced = vec!["a".into(), "c".into()];
+        assert!(!independent_nodes(&mismatch, None));
     }
 }
