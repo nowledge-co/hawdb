@@ -8661,3 +8661,159 @@ fn apply_update_small_preserves_max_rows_error_precedence_over_assignment_overfl
         RelationalValue::BigInt(5)
     );
 }
+
+#[test]
+fn relational_small_column_positions_and_inplace_insert_preserve_isolation_and_accounting() {
+    let schema = RelationalTableSchema {
+        name: "wide_pk".into(),
+        columns: (0..6)
+            .map(|i| RelationalColumnSchema {
+                name: format!("c{i}"),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            })
+            .collect(),
+        primary_key: (0..5).map(|i| format!("c{i}")).collect(),
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+        materialized_view: None,
+    };
+
+    // Inline (<= 4 columns) matches heap lookup exactly.
+    let inline_cols: Vec<String> = (0..4).map(|i| format!("c{i}")).collect();
+    let inline = small_column_positions_with_allocations(&schema, &inline_cols, None).unwrap();
+    assert!(matches!(
+        inline,
+        SmallColumnPositions::Inline { len: 4, .. }
+    ));
+    assert_eq!(inline.as_slice(), &[0, 1, 2, 3]);
+
+    // Heap fallback (> 4 columns) matches column positions exactly.
+    let heap_cols: Vec<String> = (0..5).map(|i| format!("c{i}")).collect();
+    let heap = small_column_positions_with_allocations(&schema, &heap_cols, None).unwrap();
+    assert!(matches!(heap, SmallColumnPositions::Heap(_)));
+    assert_eq!(heap.as_slice(), &[0, 1, 2, 3, 4]);
+
+    // Missing column still returns Schema error.
+    let err = small_column_positions_with_allocations(&schema, &["missing".into()], None);
+    assert!(matches!(err, Err(RelationalError::Schema(_))));
+
+    // In-place insert validation/externalization preserves CoW snapshot
+    // isolation, rollback on row error, mutation_outcomes capacity, and exact
+    // row/entry accounting.
+    let state = RelationalState::default();
+    let (created, empty_outcomes) = state
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema.clone())],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert!(empty_outcomes.is_empty());
+    let (seeded, insert_outcomes) = created
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "wide_pk".into(),
+                    rows: vec![RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(3),
+                        RelationalValue::BigInt(4),
+                        RelationalValue::BigInt(5),
+                        RelationalValue::BigInt(10),
+                    ])],
+                    mode: RelationalInsertMode::Error,
+                }],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(insert_outcomes.len(), 1);
+    assert_eq!(insert_outcomes.capacity(), 1);
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+
+    // Failed second row in a multi-row insert leaves `seeded` untouched.
+    let err = seeded.stage_transaction_with_outcomes(
+        RelationalTransaction {
+            writes: vec![RelationalWrite::Insert {
+                table: "wide_pk".into(),
+                rows: vec![
+                    RelationalRow::new(vec![
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(3),
+                        RelationalValue::BigInt(4),
+                        RelationalValue::BigInt(5),
+                        RelationalValue::BigInt(20),
+                    ]),
+                    // Wrong arity triggers validation error after row 1.
+                    RelationalRow::new(vec![RelationalValue::BigInt(3)]),
+                ],
+                mode: RelationalInsertMode::Error,
+            }],
+        },
+        RelationalMutationLimits::default(),
+        RelationalOverflowConfig::default(),
+    );
+    assert!(err.is_err());
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+
+    // PK update uses heap fallback cleanly without disturbing `seeded`.
+    let (updated, update_outcomes) = seeded
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "wide_pk".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "c4".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::BigInt(9)),
+                    }],
+                    predicate: RelationalPredicate::IsNull {
+                        column: "c0".into(),
+                        negated: true,
+                    },
+                }],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(update_outcomes.len(), 1);
+    assert_eq!(update_outcomes.capacity(), 1);
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+    assert_eq!(updated.row_count("wide_pk"), 1);
+    assert!(seeded
+        .hydrate_row(
+            "wide_pk",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(5),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .is_some());
+    assert!(updated
+        .hydrate_row(
+            "wide_pk",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(9),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .is_some());
+}

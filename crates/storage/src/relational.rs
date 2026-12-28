@@ -8057,7 +8057,11 @@ fn apply_transaction_inner_source(
     let mut deferred_search_indexes = BTreeSet::new();
     let mut backfill_chunks = Vec::<(String, usize, usize)>::new();
     let mut projection_rebuild_tables = BTreeSet::new();
-    let mut mutation_outcomes = Vec::new();
+    let mut mutation_outcomes = if capture_mutation_outcomes {
+        Vec::with_capacity(transaction.writes.len())
+    } else {
+        Vec::new()
+    };
     let mut outcome_hydration = RelationalHydrationBudget {
         max_rows: limits.max_rows.get(),
         max_compressed_bytes: limits.max_payload_bytes.get(),
@@ -8810,45 +8814,55 @@ fn apply_transaction_inner_source(
                         memory: Default::default(),
                     }
                 });
-                let primary_key = column_positions_with_allocations(
+                let primary_key = small_column_positions_with_allocations(
                     &schema,
                     &schema.primary_key,
                     preparation_context.as_ref(),
                 )?;
                 let affected_rows = rows.len();
                 let logical_rows = capture_mutation_rows.then(|| rows.clone());
-                let mut prepared_rows = match &preparation_context {
-                    Some(context) => context
+                let prepared_rows = if let Some(context) = &preparation_context {
+                    let mut prepared = context
                         .vector_capacity(rows.len())
-                        .map_err(RelationalError::from_admission)?,
-                    None => Vec::with_capacity(rows.len()),
-                };
-                for mut row in rows {
-                    validate_row(&schema, &row)?;
-                    overflow::externalize_row_with_allocations(
-                        &mut next,
-                        &schema,
-                        &mut row,
-                        overflow_config,
-                        checkpoint_allocations,
-                    )?;
-                    let unit = preparation_context
-                        .as_ref()
-                        .map(|context| context.start_unit())
-                        .transpose()
-                        .map_err(RelationalError::from_work)?;
-                    prepared_rows.push(row);
-                    if let Some(unit) = unit {
+                        .map_err(RelationalError::from_admission)?;
+                    for mut row in rows {
+                        validate_row(&schema, &row)?;
+                        overflow::externalize_row_with_allocations(
+                            &mut next,
+                            &schema,
+                            &mut row,
+                            overflow_config,
+                            checkpoint_allocations,
+                        )?;
+                        let unit = context.start_unit().map_err(RelationalError::from_work)?;
+                        prepared.push(row);
                         unit.finish();
                     }
-                }
+                    prepared
+                } else {
+                    let mut prepared = rows;
+                    for row in &mut prepared {
+                        validate_row(&schema, row)?;
+                        overflow::externalize_row_with_allocations(
+                            &mut next,
+                            &schema,
+                            row,
+                            overflow_config,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    prepared
+                };
                 let segment = next.segments.get_mut(table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for table {table}"))
                 })?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for row in prepared_rows {
-                    let key =
-                        segment.allocate_row_handle(&row, &primary_key, checkpoint_allocations)?;
+                    let key = segment.allocate_row_handle(
+                        &row,
+                        primary_key.as_slice(),
+                        checkpoint_allocations,
+                    )?;
                     if mode == RelationalInsertMode::Error && segment.rows.contains_key(&key) {
                         return Err(RelationalError::Constraint(format!(
                             "duplicate primary key in table {table}"
@@ -9885,13 +9899,13 @@ fn apply_update_small(
             schema.primary_key.iter().any(|pk| pk == target_name)
         });
     let primary_key_positions = if touches_primary_key {
-        column_positions_with_allocations(
+        small_column_positions_with_allocations(
             &schema,
             &schema.primary_key,
             assignment_context.as_ref(),
         )?
     } else {
-        Vec::new()
+        SmallColumnPositions::Heap(Vec::new())
     };
     let resolved_len = match &resolved {
         SmallUpdateItems::Inline { len, .. } => *len,
@@ -10033,8 +10047,11 @@ fn apply_update_small(
             checkpoint_allocations,
         )?;
         let (retained_old_key, new_key) = if touches_primary_key {
-            let new_key =
-                row_key_with_allocations(&updated, &primary_key_positions, checkpoint_allocations)?;
+            let new_key = row_key_with_allocations(
+                &updated,
+                primary_key_positions.as_slice(),
+                checkpoint_allocations,
+            )?;
             (Some(old_key), new_key)
         } else {
             (None, old_key)
@@ -13425,6 +13442,46 @@ fn collect_results_with_allocations<T>(
     }
     context.checkpoint().map_err(RelationalError::from_work)?;
     Ok(values)
+}
+
+const SMALL_COLUMN_POSITIONS_INLINE: usize = 4;
+
+enum SmallColumnPositions {
+    Inline {
+        items: [usize; SMALL_COLUMN_POSITIONS_INLINE],
+        len: usize,
+    },
+    Heap(Vec<usize>),
+}
+
+impl SmallColumnPositions {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
+}
+
+fn small_column_positions_with_allocations(
+    schema: &RelationalTableSchema,
+    columns: &[String],
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<SmallColumnPositions, RelationalError> {
+    if allocations.is_some() || columns.len() > SMALL_COLUMN_POSITIONS_INLINE {
+        return column_positions_with_allocations(schema, columns, allocations)
+            .map(SmallColumnPositions::Heap);
+    }
+    let mut items = [0usize; SMALL_COLUMN_POSITIONS_INLINE];
+    for (slot, column) in items.iter_mut().zip(columns.iter()) {
+        *slot = schema.column_position(column).ok_or_else(|| {
+            RelationalError::Schema(format!("table {} has no column {column}", schema.name))
+        })?;
+    }
+    Ok(SmallColumnPositions::Inline {
+        items,
+        len: columns.len(),
+    })
 }
 
 fn column_positions_with_allocations(
