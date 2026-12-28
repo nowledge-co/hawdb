@@ -1583,7 +1583,7 @@ pub fn stream_grouped_aggregate_batches(
         }
         Ok(BatchControl::Continue)
     })?;
-    if (!runs.is_empty() || !all_dedup_count_distinct) && distinct_seen_bytes > 0 {
+    if !all_dedup_count_distinct && distinct_seen_bytes > 0 {
         for entry in groups.values_mut() {
             entry.distinct_seen = GroupDistinctCache::Disabled;
         }
@@ -1676,6 +1676,7 @@ fn spill_group_run(
         if drain_distinct_seen && let GroupDistinctCache::Active { sets, .. } = entry.distinct_seen
         {
             let width = sets.len();
+            let mut wrote_any = false;
             for (idx, set) in sets.into_iter().enumerate() {
                 let mut write_input = |input: AggregateInput, key: &mut GroupKey| -> Result<()> {
                     runtime_checkpoint(task_context)?;
@@ -1691,6 +1692,7 @@ fn spill_group_run(
                     writer.note_merge_record_bytes(row.memory_bytes());
                     let binding = encode_compact_group_binding(row.key, row.inputs);
                     writer.write(row.ordinal, &binding, spill_budget)?;
+                    wrote_any = true;
                     Ok(())
                 };
                 for (kind, id) in set.identities {
@@ -1699,6 +1701,17 @@ fn spill_group_run(
                 for value in set.values {
                     write_input(AggregateInput::Value(value), &mut key)?;
                 }
+            }
+            if !wrote_any && rows.len() == 0 {
+                runtime_checkpoint(task_context)?;
+                let row = GroupRunRow {
+                    key: std::mem::replace(&mut key, GroupKey::Empty).into_vec(),
+                    ordinal: 0,
+                    inputs: (0..width).map(|_| AggregateInput::Missing).collect(),
+                };
+                writer.note_merge_record_bytes(row.memory_bytes());
+                let binding = encode_compact_group_binding(row.key, row.inputs);
+                writer.write(row.ordinal, &binding, spill_budget)?;
             }
         }
         while let Some(row) = rows.next() {
@@ -2634,78 +2647,119 @@ mod tests {
             }
         }
 
-        // Compute exact reference counts for each group.
-        let mut expected: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
-        for g in 0..4i64 {
-            let mut sa = std::collections::HashSet::new();
-            let mut sb = std::collections::HashSet::new();
-            for row in rows
-                .iter()
-                .filter(|r| r.values.get("g") == Some(&Value::Int(g)))
-            {
-                if let Some(v) = row.values.get("a").filter(|v| !matches!(v, Value::Null)) {
-                    sa.insert(v.clone());
-                }
-                if let Some(v) = row.values.get("b").filter(|v| !matches!(v, Value::Null)) {
-                    sb.insert(v.clone());
-                }
+        struct RecordingObserver(std::cell::RefCell<Option<crate::BlockingOperatorMemoryReport>>);
+
+        impl crate::observer::ExecutionObserver for RecordingObserver {
+            fn record_blocking_memory_report(&self, report: crate::BlockingOperatorMemoryReport) {
+                *self.0.borrow_mut() = Some(report);
             }
-            expected.insert(g, (sa.len() as i64, sb.len() as i64));
         }
 
-        let run_case =
-            |rows: Vec<Binding>, memory: ExecutionMemoryConfig| -> BTreeMap<i64, (i64, i64)> {
-                let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
-                let mut output = Vec::new();
-                let mut source = VecSource(Some(rows));
-                stream_grouped_aggregate_batches(
-                    &PhysicalPlan::EmptyExec,
-                    &group_keys,
-                    &items,
-                    GraphGroupKeys::Values,
-                    &mut source,
-                    BlockingExecutionContext {
-                        catalog: &catalog,
-                        memory: &memory,
-                        memory_ledger: &ledger,
-                        task_context: None,
-                        observer: &crate::observer::NoopExecutionObserver,
-                        graph: None,
-                    },
-                    ExecutionLimit::unlimited(),
-                    &mut |batch| {
-                        output.extend(batch);
-                        Ok(BatchControl::Continue)
-                    },
-                )
-                .expect("count distinct aggregate succeeds");
-                assert_eq!(
-                    ledger.snapshot().used_bytes,
-                    0,
-                    "all tracked bytes must be released"
-                );
-                output
-                    .into_iter()
-                    .map(|row| {
-                        let Value::Int(g) = row.values["g"] else {
-                            panic!("expected int g")
-                        };
-                        let Value::Int(da) = row.values["da"] else {
-                            panic!("expected int da")
-                        };
-                        let Value::Int(db) = row.values["db"] else {
-                            panic!("expected int db")
-                        };
-                        (g, (da, db))
-                    })
-                    .collect()
-            };
+        let compute_expected = |rows: &[Binding]| -> BTreeMap<i64, (i64, i64)> {
+            let mut groups: BTreeMap<
+                i64,
+                (
+                    std::collections::HashSet<Value>,
+                    std::collections::HashSet<Value>,
+                ),
+            > = BTreeMap::new();
+            for row in rows {
+                let Value::Int(g) = row.values["g"] else {
+                    panic!("expected int g")
+                };
+                let entry = groups.entry(g).or_default();
+                if let Some(v) = row.values.get("a").filter(|v| !matches!(v, Value::Null)) {
+                    entry.0.insert(v.clone());
+                }
+                if let Some(v) = row.values.get("b").filter(|v| !matches!(v, Value::Null)) {
+                    entry.1.insert(v.clone());
+                }
+            }
+            groups
+                .into_iter()
+                .map(|(g, (sa, sb))| (g, (sa.len() as i64, sb.len() as i64)))
+                .collect()
+        };
+
+        let run_case = |rows: Vec<Binding>,
+                        memory: ExecutionMemoryConfig|
+         -> (
+            BTreeMap<i64, (i64, i64)>,
+            crate::BlockingOperatorMemoryReport,
+        ) {
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let observer = RecordingObserver(std::cell::RefCell::new(None));
+            let mut output = Vec::new();
+            let mut source = VecSource(Some(rows));
+            stream_grouped_aggregate_batches(
+                &PhysicalPlan::EmptyExec,
+                &group_keys,
+                &items,
+                GraphGroupKeys::Values,
+                &mut source,
+                BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                    task_context: None,
+                    observer: &observer,
+                    graph: None,
+                },
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    output.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .expect("count distinct aggregate succeeds");
+            assert_eq!(
+                ledger.snapshot().used_bytes,
+                0,
+                "all tracked bytes must be released"
+            );
+            let report = observer
+                .0
+                .into_inner()
+                .expect("blocking memory report recorded");
+            let map = output
+                .into_iter()
+                .map(|row| {
+                    let Value::Int(g) = row.values["g"] else {
+                        panic!("expected int g")
+                    };
+                    let Value::Int(da) = row.values["da"] else {
+                        panic!("expected int da")
+                    };
+                    let Value::Int(db) = row.values["db"] else {
+                        panic!("expected int db")
+                    };
+                    (g, (da, db))
+                })
+                .collect();
+            (map, report)
+        };
+
+        // Include a multi-row all-NULL / missing group in the base dataset.
+        for i in 0..3 {
+            let mut map = BTreeMap::new();
+            map.insert("g".to_string(), Value::Int(4));
+            if i % 2 == 0 {
+                map.insert("a".to_string(), Value::Null);
+            }
+            if i % 2 == 1 {
+                map.insert("b".to_string(), Value::Null);
+            }
+            rows.push(Binding::values(map));
+        }
+        let expected = compute_expected(&rows);
+        assert_eq!(expected.get(&4), Some(&(0, 0)));
 
         // 1. Generous in-memory budget exercises direct DistinctValueSet reuse (rows.is_empty()).
         let generous = ExecutionMemoryConfig::default();
-        assert_eq!(run_case(rows.clone(), generous), expected);
+        let (actual, report) = run_case(rows.clone(), generous);
+        assert_eq!(report.spill_run_count, 0);
+        assert_eq!(actual, expected);
 
-        // 2. Tighter budget forces hybrid overflow (Active distinct_seen + entry.rows) AND spill.
         let spill_dir = std::env::temp_dir().join(format!(
             "hawdb-agg-cd-test-{}-{}",
             std::process::id(),
@@ -2715,12 +2769,103 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&spill_dir).unwrap();
+
+        // 2. In-memory hybrid overflow (runs.is_empty(), Active distinct_seen + non-empty rows):
+        // distinct_seen_budget = 2048 B admits Active initialization on row 2, then large distinct
+        // payloads overflow distinct_seen_budget into entry.rows without spilling.
+        let mut hybrid_rows = Vec::new();
+        for (a, b) in [
+            ("seed_a".to_string(), "seed_b".to_string()),
+            ("seed_a".to_string(), "seed_b2".to_string()),
+            ("x".repeat(1500), "y".repeat(1500)),
+            ("z".repeat(1500), "seed_b".to_string()),
+        ] {
+            hybrid_rows.push(Binding::values(BTreeMap::from([
+                ("g".to_string(), Value::Int(1)),
+                ("a".to_string(), Value::String(a)),
+                ("b".to_string(), Value::String(b)),
+            ])));
+        }
+        let hybrid_expected = compute_expected(&hybrid_rows);
+        let hybrid_cfg = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(8_192).unwrap(),
+            spill_directory: spill_dir.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let (hybrid_actual, hybrid_report) = run_case(hybrid_rows, hybrid_cfg);
+        assert_eq!(hybrid_report.spill_run_count, 0);
+        assert_eq!(hybrid_actual, hybrid_expected);
+        assert_eq!(hybrid_actual.get(&1), Some(&(3, 3)));
+
+        // 3. Post-spill tail with Active distinct_seen sets:
+        // distinct_seen_budget = 2048 B > init_bytes (~700 B). Prefix groups force at least one
+        // mid-stream spill (resetting distinct_seen_bytes to 0), then fresh tail-only groups
+        // (g=100 with 2 distinct values across 3 rows; g=101 multi-row all-NULL) activate
+        // GroupDistinctCache::Active in the final run and must survive with counts (2, 2) and (0, 0).
+        let mut spill_rows = Vec::new();
+        for g in 0..20i64 {
+            for k in 0..2i64 {
+                spill_rows.push(Binding::values(BTreeMap::from([
+                    ("g".to_string(), Value::Int(g)),
+                    (
+                        "a".to_string(),
+                        Value::String(format!("p{g}_{k}_{}", "a".repeat(240))),
+                    ),
+                    (
+                        "b".to_string(),
+                        Value::String(format!("q{g}_{k}_{}", "b".repeat(240))),
+                    ),
+                ])));
+            }
+        }
+        // Tail group 100: 3 rows, 2 distinct values per column -> Active with empty entry.rows.
+        for (a, b) in [
+            ("tail_a1", "tail_b1"),
+            ("tail_a1", "tail_b2"),
+            ("tail_a2", "tail_b1"),
+        ] {
+            spill_rows.push(Binding::values(BTreeMap::from([
+                ("g".to_string(), Value::Int(100)),
+                ("a".to_string(), Value::String(a.to_string())),
+                ("b".to_string(), Value::String(b.to_string())),
+            ])));
+        }
+        // Tail group 101: 3 all-NULL/missing rows -> Active with empty sets and empty entry.rows.
+        for i in 0..3 {
+            let mut map = BTreeMap::new();
+            map.insert("g".to_string(), Value::Int(101));
+            if i == 0 {
+                map.insert("a".to_string(), Value::Null);
+                map.insert("b".to_string(), Value::Null);
+            } else if i == 1 {
+                map.insert("a".to_string(), Value::Null);
+            }
+            spill_rows.push(Binding::values(map));
+        }
+        let spill_expected = compute_expected(&spill_rows);
+        let active_spill_cfg = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(8_192).unwrap(),
+            spill_directory: spill_dir.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let (spill_actual, spill_report) = run_case(spill_rows, active_spill_cfg);
+        assert!(
+            spill_report.spill_run_count >= 2 && spill_report.spilled_bytes > 0,
+            "expected mid-stream and tail spill runs, got {spill_report:?}"
+        );
+        assert_eq!(spill_actual.get(&100), Some(&(2, 2)));
+        assert_eq!(spill_actual.get(&101), Some(&(0, 0)));
+        assert_eq!(spill_actual, spill_expected);
+
+        // 4. Ultra-tight budget (2048 B) exercises Disabled fallback under spill.
         let tight = ExecutionMemoryConfig {
             blocking_operator_bytes: NonZeroUsize::new(2048).unwrap(),
             spill_directory: spill_dir.clone(),
             ..ExecutionMemoryConfig::default()
         };
-        assert_eq!(run_case(rows, tight), expected);
+        let (tight_actual, tight_report) = run_case(rows, tight);
+        assert!(tight_report.spill_run_count >= 2);
+        assert_eq!(tight_actual, expected);
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }

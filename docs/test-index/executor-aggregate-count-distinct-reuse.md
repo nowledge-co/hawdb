@@ -21,12 +21,19 @@ When every aggregate item is `COUNT(DISTINCT <expr|prop|var>)` (excluding
    constructing `GroupAccumulator` or a second `HashSet`.
 2. If `entry.rows` is non-empty, `Active` sets and `entry.rows` both feed
    `GroupAccumulator` losslessly.
-3. If `spill_group_run` runs, both `Active` sets and remaining `entry.rows` drain
-   losslessly into the spill run.
+3. If `spill_group_run` runs (either mid-stream or on the post-spill final flush),
+   `Active` sets remain live until `spill_group_run` drains them alongside remaining
+   `entry.rows`, emitting a sentinel all-`Missing` row when an `Active` multi-row
+   all-`NULL`/missing group has empty `sets` and empty `entry.rows` so its group key
+   survives merge with count `0`.
 
 The regression test verifies exact multi-column `COUNT(DISTINCT)` parity across
-single-row groups, duplicates, `Value::Null`, missing properties, `-0.0`/`+0.0`, `List`,
-and `Map` under both generous in-memory and tight spill/hybrid budgets, asserting zero
-leaked bytes on `QueryMemoryLedger`.
+single-row groups, multi-row all-`NULL`/missing groups, duplicates, `-0.0`/`+0.0`,
+`List`, and `Map` under four budgets: (1) generous in-memory direct reuse,
+(2) `8192 B` in-memory hybrid overflow (`spill_run_count == 0`, `Active` + non-empty
+`entry.rows`), (3) `8192 B` post-spill tail (`spill_run_count >= 2`, asserting fresh
+tail-only `Active` distinct group survives with `(2, 2)` and tail-only multi-row
+all-`NULL` group survives with `(0, 0)`), and (4) `2048 B` `Disabled` spill fallback,
+asserting zero leaked bytes on `QueryMemoryLedger` in every case.
 
 No lane, profile, or persistent format changes.
