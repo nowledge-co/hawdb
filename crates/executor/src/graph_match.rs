@@ -1121,7 +1121,7 @@ impl MatchRuntime<'_> {
                             )
                             .map(Some)
                         },
-                        &mut |node, _lease| {
+                        &mut |node| {
                             bind(NodeRecord {
                                 id: node.id,
                                 labels: node.labels,
