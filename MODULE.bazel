@@ -3,7 +3,7 @@ module(
     version = "0.57.0",
 )
 
-bazel_dep(name = "rules_rust", version = "0.76.1")
+bazel_dep(name = "rules_rust", version = "0.76.2")
 bazel_dep(name = "apple_support", version = "2.14.0")
 bazel_dep(name = "rules_shell", version = "0.10.0")
 bazel_dep(name = "rules_tla", version = "0.2.0")
