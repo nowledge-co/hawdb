@@ -37,7 +37,8 @@ pub(super) fn projection_uses_non_aggregate_scalar_function(
             | ExprKind::Arithmetic { .. }
             | ExprKind::Negate(_)
             | ExprKind::Cast { .. }
-            | ExprKind::TimestampCast { .. } => !projection_contains_aggregate(projection),
+            | ExprKind::TimestampCast { .. }
+            | ExprKind::JsonExtract { .. } => !projection_contains_aggregate(projection),
             ExprKind::Function {
                 name, arguments, ..
             } => {
@@ -50,6 +51,7 @@ pub(super) fn projection_uses_non_aggregate_scalar_function(
                                 ..
                             })]
                         ))
+                    || crate::json_extract::JsonFunctionKind::from_name(name).is_some()
                     || hawdb_core::VectorDistance::from_function_name(name).is_some())
                     && !projection_contains_aggregate(projection)
             }
@@ -71,9 +73,11 @@ pub(super) fn validate_scalar_expressions(
             ExprKind::Arithmetic { .. }
             | ExprKind::Negate(_)
             | ExprKind::Cast { .. }
-            | ExprKind::TimestampCast { .. } => true,
+            | ExprKind::TimestampCast { .. }
+            | ExprKind::JsonExtract { .. } => true,
             ExprKind::Function { name, .. } => {
                 matches!(name.as_str(), "coalesce" | "octet_length")
+                    || crate::json_extract::JsonFunctionKind::from_name(name).is_some()
                     || hawdb_core::VectorDistance::from_function_name(name).is_some()
             }
             _ => false,
@@ -95,9 +99,16 @@ pub(super) fn validate_scalar_expressions(
     {
         expression.visit(&mut |expression| {
             if validation.is_ok()
-                && matches!(&expression.kind, ExprKind::Function { name, .. } if name == "octet_length")
+                && (matches!(&expression.kind, ExprKind::JsonExtract { .. })
+                    || matches!(
+                        &expression.kind,
+                        ExprKind::Function { name, .. }
+                            if name == "octet_length"
+                                || crate::json_extract::JsonFunctionKind::from_name(name).is_some()
+                    ))
             {
-                validation = infer_coalesce_scalar_type(expression, select, parameters, state).map(|_| ());
+                validation =
+                    infer_coalesce_scalar_type(expression, select, parameters, state).map(|_| ());
             }
         });
     }
@@ -158,6 +169,60 @@ pub(super) fn infer_coalesce_scalar_type(
                 kind.map(RelationalScalarType::logical_type),
             )?;
             Ok(Some(RelationalScalarType::BigInt))
+        }
+        Expr {
+            kind:
+                ExprKind::JsonExtract {
+                    left,
+                    right,
+                    as_text,
+                },
+            ..
+        } => {
+            let left_type = infer_coalesce_scalar_type(left, select, parameters, state)?;
+            let right_type = infer_coalesce_scalar_type(right, select, parameters, state)?;
+            crate::json_extract::validate_operator_operand_types(
+                *as_text,
+                left_type.map(RelationalScalarType::logical_type),
+                right_type.map(RelationalScalarType::logical_type),
+            )?;
+            Ok(Some(RelationalScalarType::Text))
+        }
+        Expr {
+            kind:
+                ExprKind::Function {
+                    name,
+                    arguments,
+                    distinct,
+                    filter,
+                },
+            ..
+        } if crate::json_extract::JsonFunctionKind::from_name(name).is_some() => {
+            let kind = crate::json_extract::JsonFunctionKind::from_name(name)
+                .expect("recognized JSON function");
+            if *distinct || filter.is_some() {
+                return Err(HawDBError::Semantic(format!(
+                    "{} does not accept DISTINCT or FILTER",
+                    kind.sql_name()
+                )));
+            }
+            let (document, path_elems) =
+                crate::json_extract::extract_function_arguments(kind, arguments)?;
+            let doc_type = infer_coalesce_scalar_type(document, select, parameters, state)?;
+            crate::json_extract::validate_text_argument_type(
+                kind.sql_name(),
+                "document",
+                doc_type.map(RelationalScalarType::logical_type),
+            )?;
+            for elem in path_elems {
+                let elem_type = infer_coalesce_scalar_type(elem, select, parameters, state)?;
+                crate::json_extract::validate_text_argument_type(
+                    kind.sql_name(),
+                    "path",
+                    elem_type.map(RelationalScalarType::logical_type),
+                )?;
+            }
+            Ok(Some(kind.return_scalar_type()))
         }
         Expr {
             kind:
@@ -563,6 +628,48 @@ pub(super) fn evaluate_projection_expression(
         }
         Expr {
             kind:
+                ExprKind::JsonExtract {
+                    left,
+                    right,
+                    as_text,
+                },
+            ..
+        } => {
+            let doc_value = evaluate_projection_expression(left, row, parameters)?;
+            let key_value = evaluate_projection_expression(right, row, parameters)?;
+            crate::json_extract::evaluate_json_operator(
+                doc_value.as_ref(),
+                key_value.as_ref(),
+                *as_text,
+            )
+        }
+        Expr {
+            kind:
+                ExprKind::Function {
+                    name,
+                    arguments,
+                    distinct: false,
+                    filter: None,
+                },
+            ..
+        } if crate::json_extract::JsonFunctionKind::from_name(name).is_some() => {
+            let kind = crate::json_extract::JsonFunctionKind::from_name(name)
+                .expect("recognized JSON function");
+            let (document, path_elems) =
+                crate::json_extract::extract_function_arguments(kind, arguments)?;
+            let doc_value = evaluate_projection_expression(document, row, parameters)?;
+            let elem_values = path_elems
+                .into_iter()
+                .map(|elem| evaluate_projection_expression(elem, row, parameters))
+                .collect::<Result<Vec<_>>>()?;
+            let elem_refs = elem_values
+                .iter()
+                .map(RelationalValue::as_ref)
+                .collect::<Vec<_>>();
+            crate::json_extract::evaluate_json_function(kind, doc_value.as_ref(), &elem_refs)
+        }
+        Expr {
+            kind:
                 ExprKind::Function {
                     name,
                     arguments,
@@ -624,6 +731,7 @@ pub(super) fn evaluate_coalesce(
                 kind: ExprKind::Function { name, .. },
                 ..
             } if name == "octet_length"
+                || crate::json_extract::JsonFunctionKind::from_name(name).is_some()
                 || hawdb_core::VectorDistance::from_function_name(name).is_some() =>
             {
                 evaluate_projection_expression(expression, row, parameters)?
@@ -641,7 +749,8 @@ pub(super) fn evaluate_coalesce(
                     ExprKind::Arithmetic { .. }
                     | ExprKind::Negate(_)
                     | ExprKind::Cast { .. }
-                    | ExprKind::TimestampCast { .. },
+                    | ExprKind::TimestampCast { .. }
+                    | ExprKind::JsonExtract { .. },
                 ..
             } => evaluate_projection_expression(expression, row, parameters)?,
             _ => {

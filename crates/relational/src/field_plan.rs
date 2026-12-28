@@ -1074,7 +1074,8 @@ fn collect_expression_hydration_columns(
                 ExprKind::And(left, right)
                 | ExprKind::Or(left, right)
                 | ExprKind::Compare { left, right, .. }
-                | ExprKind::Arithmetic { left, right, .. },
+                | ExprKind::Arithmetic { left, right, .. }
+                | ExprKind::JsonExtract { left, right, .. },
             ..
         } => {
             collect_expression_hydration_columns(left, metadata_columns, value_columns);

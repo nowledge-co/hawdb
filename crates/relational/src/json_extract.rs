@@ -1,0 +1,1080 @@
+// Copyright 2026 Nowledge
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Zero-dependency, depth-bounded RFC 8259 JSON validation and extraction with
+//! PostgreSQL 18.0 operator (`->`, `->>`) and function (`json_extract_path`,
+//! `json_extract_path_text`, `json_typeof`, `json_array_length`) semantics.
+
+use hawdb_core::{HawDBError, LogicalType, Result};
+use hawdb_sql::{Expr, SqlFunctionArgument};
+use hawdb_storage::relational::{RelationalScalarType, RelationalValue, RelationalValueRef};
+
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_PATH_SEGMENTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonFunctionKind {
+    ExtractPath,
+    ExtractPathText,
+    Typeof,
+    ArrayLength,
+}
+
+impl JsonFunctionKind {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "json_extract_path" => Some(Self::ExtractPath),
+            "json_extract_path_text" => Some(Self::ExtractPathText),
+            "json_typeof" => Some(Self::Typeof),
+            "json_array_length" => Some(Self::ArrayLength),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sql_name(self) -> &'static str {
+        match self {
+            Self::ExtractPath => "json_extract_path",
+            Self::ExtractPathText => "json_extract_path_text",
+            Self::Typeof => "json_typeof",
+            Self::ArrayLength => "json_array_length",
+        }
+    }
+
+    pub(crate) fn return_scalar_type(self) -> RelationalScalarType {
+        match self {
+            Self::ExtractPath | Self::ExtractPathText | Self::Typeof => RelationalScalarType::Text,
+            Self::ArrayLength => RelationalScalarType::BigInt,
+        }
+    }
+
+    pub(crate) fn return_logical_type(self) -> LogicalType {
+        self.return_scalar_type().logical_type()
+    }
+}
+
+pub(crate) fn extract_function_arguments(
+    kind: JsonFunctionKind,
+    arguments: &[SqlFunctionArgument],
+) -> Result<(&Expr, Vec<&Expr>)> {
+    match kind {
+        JsonFunctionKind::Typeof | JsonFunctionKind::ArrayLength => {
+            let [SqlFunctionArgument::Expression(doc)] = arguments else {
+                return Err(HawDBError::Semantic(format!(
+                    "{} requires exactly one scalar argument",
+                    kind.sql_name()
+                )));
+            };
+            Ok((doc, Vec::new()))
+        }
+        JsonFunctionKind::ExtractPath | JsonFunctionKind::ExtractPathText => {
+            if arguments.is_empty() {
+                return Err(HawDBError::Semantic(format!(
+                    "{} requires at least one scalar argument",
+                    kind.sql_name()
+                )));
+            }
+            if arguments.len() - 1 > MAX_PATH_SEGMENTS {
+                return Err(HawDBError::Semantic(format!(
+                    "{} exceeds maximum path depth of {MAX_PATH_SEGMENTS} segments",
+                    kind.sql_name()
+                )));
+            }
+            let mut exprs = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                let SqlFunctionArgument::Expression(expr) = argument else {
+                    return Err(HawDBError::Semantic(format!(
+                        "{} does not accept wildcard arguments",
+                        kind.sql_name()
+                    )));
+                };
+                exprs.push(expr);
+            }
+            let doc = exprs.remove(0);
+            Ok((doc, exprs))
+        }
+    }
+}
+
+pub(crate) fn validate_text_argument_type(
+    label: &str,
+    role: &str,
+    argument_type: Option<LogicalType>,
+) -> Result<()> {
+    if argument_type.is_some_and(|kind| !kind.is_utf8()) {
+        return Err(HawDBError::Semantic(format!(
+            "{label} requires TEXT {role} input"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_operator_operand_types(
+    as_text: bool,
+    left_type: Option<LogicalType>,
+    right_type: Option<LogicalType>,
+) -> Result<()> {
+    let op = if as_text { "->>" } else { "->" };
+    if left_type.is_some_and(|kind| !kind.is_utf8()) {
+        return Err(HawDBError::Semantic(format!(
+            "operator {op} requires TEXT JSON document input"
+        )));
+    }
+    if right_type.is_some_and(|kind| !kind.is_utf8() && kind != LogicalType::Int64) {
+        return Err(HawDBError::Semantic(format!(
+            "operator {op} requires TEXT field name or BIGINT array index"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn evaluate_json_operator(
+    doc: RelationalValueRef<'_>,
+    key: RelationalValueRef<'_>,
+    as_text: bool,
+) -> Result<RelationalValue> {
+    let op = if as_text { "->>" } else { "->" };
+    let doc = match doc {
+        RelationalValueRef::Null => return Ok(RelationalValue::Null),
+        RelationalValueRef::Text(text) => text,
+        RelationalValueRef::Overflow(_) => {
+            return Err(HawDBError::Execution(format!(
+                "operator {op} reached an overflow value without hydration"
+            )));
+        }
+        _ => {
+            return Err(HawDBError::Semantic(format!(
+                "operator {op} requires TEXT JSON document input"
+            )));
+        }
+    };
+    let step = match key {
+        RelationalValueRef::Null => return Ok(RelationalValue::Null),
+        RelationalValueRef::Text(field) => PathStep::ObjectField(field),
+        RelationalValueRef::BigInt(index) => PathStep::ArrayIndex(index),
+        RelationalValueRef::Overflow(_) => {
+            return Err(HawDBError::Execution(format!(
+                "operator {op} reached an overflow key value without hydration"
+            )));
+        }
+        _ => {
+            return Err(HawDBError::Semantic(format!(
+                "operator {op} requires TEXT field name or BIGINT array index"
+            )));
+        }
+    };
+    let matched = extract_path(doc, &[step])?;
+    format_extracted_value(matched, as_text)
+}
+
+pub(crate) fn evaluate_json_function(
+    kind: JsonFunctionKind,
+    doc: RelationalValueRef<'_>,
+    path_elems: &[RelationalValueRef<'_>],
+) -> Result<RelationalValue> {
+    let doc = match doc {
+        RelationalValueRef::Null => return Ok(RelationalValue::Null),
+        RelationalValueRef::Text(text) => text,
+        RelationalValueRef::Overflow(_) => {
+            return Err(HawDBError::Execution(format!(
+                "{} reached an overflow value without hydration",
+                kind.sql_name()
+            )));
+        }
+        _ => {
+            return Err(HawDBError::Semantic(format!(
+                "{} requires TEXT document input",
+                kind.sql_name()
+            )));
+        }
+    };
+
+    match kind {
+        JsonFunctionKind::Typeof => {
+            let root = validate_root(doc)?;
+            Ok(RelationalValue::Text(
+                classify_pg_json_type(root.kind).to_owned(),
+            ))
+        }
+        JsonFunctionKind::ArrayLength => {
+            let count = measure_root_array_length(doc)?;
+            let count = i64::try_from(count).map_err(|_| {
+                HawDBError::Semantic("JSON array length exceeds BIGINT range".to_owned())
+            })?;
+            Ok(RelationalValue::BigInt(count))
+        }
+        JsonFunctionKind::ExtractPath | JsonFunctionKind::ExtractPathText => {
+            let mut steps = Vec::with_capacity(path_elems.len());
+            for elem in path_elems {
+                match elem {
+                    RelationalValueRef::Null => return Ok(RelationalValue::Null),
+                    RelationalValueRef::Text(text) => steps.push(PathStep::TextOrIndex(text)),
+                    RelationalValueRef::Overflow(_) => {
+                        return Err(HawDBError::Execution(format!(
+                            "{} reached an overflow path element without hydration",
+                            kind.sql_name()
+                        )));
+                    }
+                    _ => {
+                        return Err(HawDBError::Semantic(format!(
+                            "{} requires TEXT path elements",
+                            kind.sql_name()
+                        )));
+                    }
+                }
+            }
+            let matched = extract_path(doc, &steps)?;
+            format_extracted_value(matched, kind == JsonFunctionKind::ExtractPathText)
+        }
+    }
+}
+
+fn format_extracted_value(
+    matched: Option<MatchedSlice<'_>>,
+    as_text: bool,
+) -> Result<RelationalValue> {
+    let Some(matched) = matched else {
+        return Ok(RelationalValue::Null);
+    };
+    if !as_text {
+        // PostgreSQL `->` / `json_extract_path`: returns the JSON token verbatim
+        // (including `"..."` for JSON strings and `null` for JSON null).
+        return Ok(RelationalValue::Text(matched.raw.to_owned()));
+    }
+    // PostgreSQL `->>` / `json_extract_path_text`: converts JSON null to SQL NULL
+    // and unquotes JSON strings; other JSON tokens are returned verbatim as TEXT.
+    match matched.kind {
+        MatchedKind::Null => Ok(RelationalValue::Null),
+        MatchedKind::String => Ok(RelationalValue::Text(unescape_json_string(matched.raw)?)),
+        MatchedKind::Boolean | MatchedKind::Number | MatchedKind::Array | MatchedKind::Object => {
+            Ok(RelationalValue::Text(matched.raw.to_owned()))
+        }
+    }
+}
+
+fn classify_pg_json_type(kind: MatchedKind) -> &'static str {
+    match kind {
+        MatchedKind::Object => "object",
+        MatchedKind::Array => "array",
+        MatchedKind::String => "string",
+        MatchedKind::Number => "number",
+        MatchedKind::Boolean => "boolean",
+        MatchedKind::Null => "null",
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PathStep<'a> {
+    ObjectField(&'a str),
+    ArrayIndex(i64),
+    TextOrIndex(&'a str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchedKind {
+    Null,
+    Boolean,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MatchedSlice<'a> {
+    kind: MatchedKind,
+    raw: &'a str,
+}
+
+fn parse_pg_array_index(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let digits = if bytes[0] == b'-' {
+        if bytes.len() == 1 {
+            return None;
+        }
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
+fn resolve_pg_array_index(index: i64, len: usize) -> Option<usize> {
+    if index >= 0 {
+        usize::try_from(index).ok().filter(|&i| i < len)
+    } else {
+        let len_i128 = i128::try_from(len).ok()?;
+        let resolved = len_i128 + i128::from(index);
+        if resolved < 0 {
+            None
+        } else {
+            usize::try_from(resolved).ok().filter(|&i| i < len)
+        }
+    }
+}
+
+fn validate_root(doc: &str) -> Result<MatchedSlice<'_>> {
+    let mut scanner = JsonScanner::new(doc);
+    let root = scanner.scan_value(0)?;
+    scanner.skip_ws();
+    if !scanner.is_eof() {
+        return Err(HawDBError::Semantic(
+            "invalid input syntax for type json: trailing characters after root value".to_owned(),
+        ));
+    }
+    Ok(root)
+}
+
+fn measure_root_array_length(doc: &str) -> Result<usize> {
+    let mut scanner = JsonScanner::new(doc);
+    scanner.skip_ws();
+    if scanner.bytes.get(scanner.pos) != Some(&b'[') {
+        let root = validate_root(doc)?;
+        return Err(HawDBError::Semantic(
+            match root.kind {
+                MatchedKind::Object => "cannot get array length of a non-array",
+                MatchedKind::Null
+                | MatchedKind::Boolean
+                | MatchedKind::Number
+                | MatchedKind::String => "cannot get array length of a scalar",
+                MatchedKind::Array => unreachable!("non-array checked above"),
+            }
+            .to_owned(),
+        ));
+    }
+    let count = scanner.scan_array_count(1)?;
+    scanner.skip_ws();
+    if !scanner.is_eof() {
+        return Err(HawDBError::Semantic(
+            "invalid input syntax for type json: trailing characters after root value".to_owned(),
+        ));
+    }
+    Ok(count)
+}
+
+fn extract_path<'a>(doc: &'a str, steps: &[PathStep<'_>]) -> Result<Option<MatchedSlice<'a>>> {
+    // Validate full document up front on root traversal, and follow the requested
+    // path while validating every byte of the document (RFC 8259).
+    let mut scanner = JsonScanner::new(doc);
+    let mut current = scanner.scan_value(0)?;
+    scanner.skip_ws();
+    if !scanner.is_eof() {
+        return Err(HawDBError::Semantic(
+            "invalid input syntax for type json: trailing characters after root value".to_owned(),
+        ));
+    }
+    for &step in steps {
+        let next = match (current.kind, step) {
+            (MatchedKind::Object, PathStep::ObjectField(key) | PathStep::TextOrIndex(key)) => {
+                find_object_field(current.raw, key)?
+            }
+            (MatchedKind::Array, PathStep::ArrayIndex(index)) => {
+                find_array_element(current.raw, index)?
+            }
+            (MatchedKind::Array, PathStep::TextOrIndex(raw_index)) => {
+                let Some(index) = parse_pg_array_index(raw_index) else {
+                    return Ok(None);
+                };
+                find_array_element(current.raw, index)?
+            }
+            _ => return Ok(None),
+        };
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        current = next;
+    }
+    Ok(Some(current))
+}
+
+fn find_object_field<'a>(
+    object_raw: &'a str,
+    target_key: &str,
+) -> Result<Option<MatchedSlice<'a>>> {
+    let mut scanner = JsonScanner::new(object_raw);
+    debug_assert_eq!(scanner.bytes.get(scanner.pos), Some(&b'{'));
+    scanner.pos += 1;
+    scanner.skip_ws();
+    if scanner.bytes.get(scanner.pos) == Some(&b'}') {
+        return Ok(None);
+    }
+    let mut found = None;
+    loop {
+        scanner.skip_ws();
+        let key_start = scanner.pos;
+        scanner.scan_string_only()?;
+        let key_raw = &scanner.input[key_start..scanner.pos];
+        scanner.skip_ws();
+        scanner.pos += 1; // ':' (already validated)
+        let value = scanner.scan_value(1)?;
+        if json_string_equals(key_raw, target_key)? {
+            // PostgreSQL returns the last matching member when duplicate keys occur.
+            found = Some(value);
+        }
+        scanner.skip_ws();
+        match scanner.bytes.get(scanner.pos) {
+            Some(&b',') => scanner.pos += 1,
+            Some(&b'}') => return Ok(found),
+            _ => unreachable!("object was validated"),
+        }
+    }
+}
+
+fn find_array_element(array_raw: &str, index: i64) -> Result<Option<MatchedSlice<'_>>> {
+    let mut scanner = JsonScanner::new(array_raw);
+    debug_assert_eq!(scanner.bytes.get(scanner.pos), Some(&b'['));
+    scanner.pos += 1;
+    scanner.skip_ws();
+    if scanner.bytes.get(scanner.pos) == Some(&b']') {
+        return Ok(None);
+    }
+    if index >= 0 {
+        let Ok(target) = usize::try_from(index) else {
+            return Ok(None);
+        };
+        let mut current = 0usize;
+        loop {
+            let value = scanner.scan_value(1)?;
+            if current == target {
+                return Ok(Some(value));
+            }
+            current += 1;
+            scanner.skip_ws();
+            match scanner.bytes.get(scanner.pos) {
+                Some(&b',') => scanner.pos += 1,
+                Some(&b']') => return Ok(None),
+                _ => unreachable!("array was validated"),
+            }
+        }
+    } else {
+        let mut elements = Vec::new();
+        loop {
+            elements.push(scanner.scan_value(1)?);
+            scanner.skip_ws();
+            match scanner.bytes.get(scanner.pos) {
+                Some(&b',') => scanner.pos += 1,
+                Some(&b']') => {
+                    return Ok(
+                        resolve_pg_array_index(index, elements.len()).map(|pos| elements[pos])
+                    );
+                }
+                _ => unreachable!("array was validated"),
+            }
+        }
+    }
+}
+
+struct JsonScanner<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn scan_value(&mut self, depth: usize) -> Result<MatchedSlice<'a>> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(HawDBError::Semantic(format!(
+                "invalid input syntax for type json: nesting depth exceeds {MAX_JSON_DEPTH}"
+            )));
+        }
+        self.skip_ws();
+        let start = self.pos;
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(HawDBError::Semantic(
+                "invalid input syntax for type json: unexpected end of input".to_owned(),
+            ));
+        };
+        let kind = match b {
+            b'n' => {
+                self.expect_literal(b"null")?;
+                MatchedKind::Null
+            }
+            b't' => {
+                self.expect_literal(b"true")?;
+                MatchedKind::Boolean
+            }
+            b'f' => {
+                self.expect_literal(b"false")?;
+                MatchedKind::Boolean
+            }
+            b'"' => {
+                self.scan_string_only()?;
+                MatchedKind::String
+            }
+            b'-' | b'0'..=b'9' => {
+                self.scan_number()?;
+                MatchedKind::Number
+            }
+            b'[' => {
+                let _ = self.scan_array_count(depth + 1)?;
+                MatchedKind::Array
+            }
+            b'{' => {
+                self.scan_object(depth + 1)?;
+                MatchedKind::Object
+            }
+            _ => {
+                return Err(HawDBError::Semantic(format!(
+                    "invalid input syntax for type json: unexpected token at byte {}",
+                    self.pos
+                )));
+            }
+        };
+        Ok(MatchedSlice {
+            kind,
+            raw: &self.input[start..self.pos],
+        })
+    }
+
+    fn expect_literal(&mut self, expected: &[u8]) -> Result<()> {
+        if self.bytes.get(self.pos..self.pos + expected.len()) != Some(expected) {
+            return Err(HawDBError::Semantic(format!(
+                "invalid input syntax for type json: invalid literal at byte {}",
+                self.pos
+            )));
+        }
+        self.pos += expected.len();
+        Ok(())
+    }
+
+    fn scan_number(&mut self) -> Result<()> {
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(&b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(HawDBError::Semantic(format!(
+                    "invalid input syntax for type json: invalid number at byte {}",
+                    self.pos
+                )));
+            }
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(HawDBError::Semantic(format!(
+                    "invalid input syntax for type json: missing fraction digits at byte {}",
+                    self.pos
+                )));
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(HawDBError::Semantic(format!(
+                    "invalid input syntax for type json: missing exponent digits at byte {}",
+                    self.pos
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_string_only(&mut self) -> Result<()> {
+        debug_assert_eq!(self.bytes.get(self.pos), Some(&b'"'));
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let Some(&esc) = self.bytes.get(self.pos) else {
+                    return Err(HawDBError::Semantic(
+                        "invalid input syntax for type json: unterminated string escape".to_owned(),
+                    ));
+                };
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        self.pos += 1;
+                    }
+                    b'u' => {
+                        self.pos += 1;
+                        let _ = decode_unicode_escape(self.bytes, &mut self.pos)?;
+                    }
+                    _ => {
+                        return Err(HawDBError::Semantic(format!(
+                            "invalid input syntax for type json: invalid escape sequence at byte {}",
+                            self.pos
+                        )));
+                    }
+                }
+            } else if b < 0x20 {
+                return Err(HawDBError::Semantic(format!(
+                    "invalid input syntax for type json: unescaped control character at byte {}",
+                    self.pos
+                )));
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(HawDBError::Semantic(
+            "invalid input syntax for type json: unterminated string".to_owned(),
+        ))
+    }
+
+    fn scan_array_count(&mut self, depth: usize) -> Result<usize> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        loop {
+            let _ = self.scan_value(depth)?;
+            count += 1;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    return Ok(count);
+                }
+                _ => {
+                    return Err(HawDBError::Semantic(format!(
+                        "invalid input syntax for type json: expected ',' or ']' in array at byte {}",
+                        self.pos
+                    )));
+                }
+            }
+        }
+    }
+
+    fn scan_object(&mut self, depth: usize) -> Result<()> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(HawDBError::Semantic(format!(
+                    "invalid input syntax for type json: expected string key at byte {}",
+                    self.pos
+                )));
+            }
+            self.scan_string_only()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(HawDBError::Semantic(format!(
+                    "invalid input syntax for type json: expected ':' after object key at byte {}",
+                    self.pos
+                )));
+            }
+            self.pos += 1;
+            let _ = self.scan_value(depth)?;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(HawDBError::Semantic(format!(
+                        "invalid input syntax for type json: expected ',' or '}}' in object at byte {}",
+                        self.pos
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn json_string_equals(raw_quoted: &str, target: &str) -> Result<bool> {
+    let inner = &raw_quoted[1..raw_quoted.len() - 1];
+    if !inner.as_bytes().contains(&b'\\') {
+        return Ok(inner == target);
+    }
+    Ok(unescape_json_string(raw_quoted)? == target)
+}
+
+fn unescape_json_string(raw_quoted: &str) -> Result<String> {
+    let inner = &raw_quoted[1..raw_quoted.len() - 1];
+    if !inner.as_bytes().contains(&b'\\') {
+        return Ok(inner.to_owned());
+    }
+    let bytes = inner.as_bytes();
+    let mut pos = 0usize;
+    let mut out = String::with_capacity(inner.len());
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos += 1;
+            match bytes[pos] {
+                b'"' => {
+                    out.push('"');
+                    pos += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    pos += 1;
+                }
+                b'/' => {
+                    out.push('/');
+                    pos += 1;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    pos += 1;
+                }
+                b'f' => {
+                    out.push('\u{000C}');
+                    pos += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    pos += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    pos += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    pos += 1;
+                }
+                b'u' => {
+                    pos += 1;
+                    let ch = decode_unicode_escape(bytes, &mut pos)?;
+                    out.push(ch);
+                }
+                _ => unreachable!("scanner already validated escape"),
+            }
+        } else {
+            let ch = inner[pos..].chars().next().expect("valid UTF-8");
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+fn decode_unicode_escape(bytes: &[u8], pos: &mut usize) -> Result<char> {
+    let first = parse_hex4(bytes, pos)?;
+    if (0xD800..=0xDBFF).contains(&first) {
+        if bytes.get(*pos) != Some(&b'\\') || bytes.get(*pos + 1) != Some(&b'u') {
+            return Err(HawDBError::Semantic(
+                "invalid input syntax for type json: unpaired high surrogate".to_owned(),
+            ));
+        }
+        *pos += 2;
+        let second = parse_hex4(bytes, pos)?;
+        if !(0xDC00..=0xDFFF).contains(&second) {
+            return Err(HawDBError::Semantic(
+                "invalid input syntax for type json: invalid low surrogate".to_owned(),
+            ));
+        }
+        let code = 0x10000 + (((u32::from(first) - 0xD800) << 10) | (u32::from(second) - 0xDC00));
+        return char::from_u32(code).ok_or_else(|| {
+            HawDBError::Semantic(
+                "invalid input syntax for type json: invalid surrogate pair".to_owned(),
+            )
+        });
+    }
+    if (0xDC00..=0xDFFF).contains(&first) {
+        return Err(HawDBError::Semantic(
+            "invalid input syntax for type json: unpaired low surrogate".to_owned(),
+        ));
+    }
+    char::from_u32(u32::from(first)).ok_or_else(|| {
+        HawDBError::Semantic(
+            "invalid input syntax for type json: invalid unicode scalar value".to_owned(),
+        )
+    })
+}
+
+fn parse_hex4(bytes: &[u8], pos: &mut usize) -> Result<u16> {
+    if *pos + 4 > bytes.len() {
+        return Err(HawDBError::Semantic(
+            "invalid input syntax for type json: truncated \\uXXXX escape".to_owned(),
+        ));
+    }
+    let mut value = 0u16;
+    for _ in 0..4 {
+        let digit = match bytes[*pos] {
+            b'0'..=b'9' => u16::from(bytes[*pos] - b'0'),
+            b'a'..=b'f' => u16::from(bytes[*pos] - b'a' + 10),
+            b'A'..=b'F' => u16::from(bytes[*pos] - b'A' + 10),
+            _ => {
+                return Err(HawDBError::Semantic(
+                    "invalid input syntax for type json: non-hexadecimal unicode escape".to_owned(),
+                ));
+            }
+        };
+        value = (value << 4) | digit;
+        *pos += 1;
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_arrow_and_path_semantics_match_pg18() {
+        let doc = r#"{"role":"assistant","empty":null,"arr":[10,"hi\n\u4e2d\ud83d\ude00",null],"a.b":{"c\"d":42},"dup":1,"dup":2}"#;
+
+        // `->` keeps JSON quoting and JSON `null`; `->>` unquotes strings and maps JSON `null` to SQL NULL.
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text("role"),
+                false,
+            )
+            .unwrap(),
+            RelationalValue::Text("\"assistant\"".into())
+        );
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text("role"),
+                true,
+            )
+            .unwrap(),
+            RelationalValue::Text("assistant".into())
+        );
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text("empty"),
+                false,
+            )
+            .unwrap(),
+            RelationalValue::Text("null".into())
+        );
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text("empty"),
+                true,
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
+        // Literal key with dots (no JSONPath splitting).
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text("a.b"),
+                false,
+            )
+            .unwrap(),
+            RelationalValue::Text("{\"c\\\"d\":42}".into())
+        );
+        // Duplicate keys return last matching entry.
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text("dup"),
+                true,
+            )
+            .unwrap(),
+            RelationalValue::Text("2".into())
+        );
+        // Negative array indexing matches PostgreSQL.
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPathText,
+                RelationalValueRef::Text(doc),
+                &[
+                    RelationalValueRef::Text("arr"),
+                    RelationalValueRef::Text("-2"),
+                ],
+            )
+            .unwrap(),
+            RelationalValue::Text("hi\n中😀".into())
+        );
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPath,
+                RelationalValueRef::Text(doc),
+                &[
+                    RelationalValueRef::Text("arr"),
+                    RelationalValueRef::Text("-1"),
+                ],
+            )
+            .unwrap(),
+            RelationalValue::Text("null".into())
+        );
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPathText,
+                RelationalValueRef::Text(doc),
+                &[
+                    RelationalValueRef::Text("arr"),
+                    RelationalValueRef::Text("-1"),
+                ],
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
+        // Out of bounds / wrong container returns SQL NULL.
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text("[10,20]"),
+                RelationalValueRef::BigInt(-3),
+                true,
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text("[10,20]"),
+                RelationalValueRef::Text("0"),
+                true,
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(r#"{"0":"a"}"#),
+                RelationalValueRef::BigInt(0),
+                true,
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
+        // PostgreSQL json_typeof returns exact PG type labels.
+        for (input, expected) in [
+            ("{}", "object"),
+            ("[]", "array"),
+            ("\"s\"", "string"),
+            ("123", "number"),
+            ("1.5", "number"),
+            ("true", "boolean"),
+            ("false", "boolean"),
+            ("null", "null"),
+        ] {
+            assert_eq!(
+                evaluate_json_function(
+                    JsonFunctionKind::Typeof,
+                    RelationalValueRef::Text(input),
+                    &[],
+                )
+                .unwrap(),
+                RelationalValue::Text(expected.into())
+            );
+        }
+        // PostgreSQL json_array_length counts elements and rejects non-arrays.
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ArrayLength,
+                RelationalValueRef::Text("[1,2,3]"),
+                &[],
+            )
+            .unwrap(),
+            RelationalValue::BigInt(3)
+        );
+        let err = evaluate_json_function(
+            JsonFunctionKind::ArrayLength,
+            RelationalValueRef::Text("{}"),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot get array length of a non-array"),
+            "{err}"
+        );
+        let scalar_err = evaluate_json_function(
+            JsonFunctionKind::ArrayLength,
+            RelationalValueRef::Text("4"),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            scalar_err
+                .to_string()
+                .contains("cannot get array length of a scalar"),
+            "{scalar_err}"
+        );
+    }
+
+    #[test]
+    fn malformed_json_fails_closed() {
+        for bad in [
+            "",
+            "{",
+            r#"{"a":1,}"#,
+            r#"{"a":01}"#,
+            r#"{"a":"\uD800"}"#,
+            r#"{"a":1} extra"#,
+            "[1,2,]",
+        ] {
+            assert!(
+                evaluate_json_operator(
+                    RelationalValueRef::Text(bad),
+                    RelationalValueRef::Text("a"),
+                    true,
+                )
+                .is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+}

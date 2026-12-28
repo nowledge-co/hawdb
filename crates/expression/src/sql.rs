@@ -75,6 +75,12 @@ pub enum ExprKind {
         expression: Box<Expr>,
         target: hawdb_core::sql_timestamp::TimestampCast,
     },
+    /// PostgreSQL JSON extraction operator (`->` when `as_text` is false, `->>` when true).
+    JsonExtract {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        as_text: bool,
+    },
     Function {
         name: String,
         arguments: Vec<SqlFunctionArgument>,
@@ -193,7 +199,8 @@ impl Expr {
             ExprKind::And(left, right)
             | ExprKind::Or(left, right)
             | ExprKind::Compare { left, right, .. }
-            | ExprKind::Arithmetic { left, right, .. } => {
+            | ExprKind::Arithmetic { left, right, .. }
+            | ExprKind::JsonExtract { left, right, .. } => {
                 left.try_visit_mut(visitor)?;
                 right.try_visit_mut(visitor)?;
             }
@@ -243,7 +250,8 @@ impl Expr {
             ExprKind::And(left, right)
             | ExprKind::Or(left, right)
             | ExprKind::Compare { left, right, .. }
-            | ExprKind::Arithmetic { left, right, .. } => {
+            | ExprKind::Arithmetic { left, right, .. }
+            | ExprKind::JsonExtract { left, right, .. } => {
                 left.visit(visitor);
                 right.visit(visitor);
             }

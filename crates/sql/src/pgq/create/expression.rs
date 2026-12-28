@@ -217,6 +217,13 @@ impl Binder<'_> {
                         self.require(&mut right, PgqDataType::String, span)?;
                         PgqDataType::String
                     }
+                    Binary::JsonGet | Binary::JsonGetText => {
+                        return Err(self.error(
+                            Code::UnsupportedExpression,
+                            span,
+                            "JSON extraction operators are not supported in SQL/PGQ expressions",
+                        ));
+                    }
                     Binary::Equal
                     | Binary::NotEqual
                     | Binary::Less

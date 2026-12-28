@@ -394,6 +394,261 @@
       "kinds": [
         "int"
       ]
+    },
+    {
+      "id": "json/array-length-nonempty",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 966,
+        "last_line": 970
+      },
+      "kinds": [
+        "int"
+      ]
+    },
+    {
+      "id": "json/array-length-empty",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 972,
+        "last_line": 976
+      },
+      "kinds": [
+        "int"
+      ]
+    },
+    {
+      "id": "json/array-length-object-error",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 978,
+        "last_line": 979
+      },
+      "error": {
+        "upstream": "ERROR:  cannot get array length of a non-array",
+        "hawdb": "cannot get array length of a non-array"
+      }
+    },
+    {
+      "id": "json/array-length-scalar-error",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 980,
+        "last_line": 981
+      },
+      "error": {
+        "upstream": "ERROR:  cannot get array length of a scalar",
+        "hawdb": "cannot get array length of a scalar"
+      }
+    },
+    {
+      "id": "json/extract-path-string",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 1021,
+        "last_line": 1025
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "json/extract-path-object",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 1027,
+        "last_line": 1031
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "json/extract-path-text-string",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 1045,
+        "last_line": 1049
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "json/extract-path-text-object",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 1051,
+        "last_line": 1055
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-missing-scalar",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 652,
+        "last_line": 658
+      },
+      "kinds": [
+        "nullable_json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-missing-array",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 660,
+        "last_line": 666
+      },
+      "kinds": [
+        "nullable_json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-missing-object",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 668,
+        "last_line": 674
+      },
+      "kinds": [
+        "nullable_json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-field2",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 676,
+        "last_line": 682
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field2",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 684,
+        "last_line": 690
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-index-on-scalar",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 692,
+        "last_line": 698
+      },
+      "kinds": [
+        "nullable_json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-array-index",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 700,
+        "last_line": 706
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-array-negative",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 708,
+        "last_line": 714
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-index-on-object",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 716,
+        "last_line": 722
+      },
+      "kinds": [
+        "nullable_json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-array-index",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 724,
+        "last_line": 730
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-array-nested-array",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 732,
+        "last_line": 736
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-array-nested-object",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 738,
+        "last_line": 742
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field4",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 744,
+        "last_line": 748
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field5",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 750,
+        "last_line": 754
+      },
+      "kinds": [
+        "json_text"
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field6",
+      "source": {
+        "file": "data/expected/json.out",
+        "first_line": 756,
+        "last_line": 760
+      },
+      "kinds": [
+        "json_text"
+      ]
     }
   ]
 }

@@ -45,6 +45,8 @@ enum Kind {
     Int,
     NullableInt,
     Text,
+    JsonText,
+    NullableJsonText,
 }
 
 // Only the bounded integer/ASCII-word fixtures selected below use this decoder.
@@ -83,6 +85,12 @@ fn expected_table(text: &str, kinds: &[Kind]) -> (Vec<String>, Vec<Vec<Value>>) 
                         assert!(!cell.is_empty() && cell.bytes().all(|c| c.is_ascii_alphabetic()));
                         Value::String((*cell).to_owned())
                     }
+                    Kind::JsonText => {
+                        assert!(!cell.is_empty());
+                        Value::String((*cell).to_owned())
+                    }
+                    Kind::NullableJsonText if cell.is_empty() => Value::Null,
+                    Kind::NullableJsonText => Value::String((*cell).to_owned()),
                 })
                 .collect::<Vec<_>>()
         })
@@ -99,7 +107,7 @@ fn upstream_case(id: &str) {
     let expectations: Expectations =
         serde_json::from_slice(&fs::read(root.join("data/hawdb-expectations.json")).unwrap())
             .unwrap();
-    assert_eq!(expectations.cases.len(), 33);
+    assert_eq!(expectations.cases.len(), 56);
     let expected = expectations
         .cases
         .iter()
@@ -152,7 +160,11 @@ fn upstream_case(id: &str) {
             assert!(matches!(row.remove(0), Value::Int(_)));
         }
     }
-    assert_eq!(actual_columns, columns, "{id}: result columns");
+    if query.compare_column_names {
+        assert_eq!(actual_columns, columns, "{id}: result columns");
+    } else {
+        assert_eq!(actual_columns.len(), columns.len(), "{id}: column count");
+    }
     if !query.ordered {
         actual_rows.sort_by_cached_key(|row| format!("{row:?}"));
         expected_rows.sort_by_cached_key(|row| format!("{row:?}"));
@@ -230,3 +242,63 @@ regression!(
     parenthesized_derived_select,
     "subselect/parenthesized-derived-select"
 );
+
+regression!(json_array_length_nonempty, "json/array-length-nonempty");
+regression!(json_array_length_empty, "json/array-length-empty");
+regression!(
+    json_array_length_object_error,
+    "json/array-length-object-error"
+);
+regression!(
+    json_array_length_scalar_error,
+    "json/array-length-scalar-error"
+);
+regression!(json_extract_path_string, "json/extract-path-string");
+regression!(json_extract_path_object, "json/extract-path-object");
+regression!(
+    json_extract_path_text_string,
+    "json/extract-path-text-string"
+);
+regression!(
+    json_extract_path_text_object,
+    "json/extract-path-text-object"
+);
+regression!(
+    json_arrow_missing_scalar,
+    "adapted/json/arrow-missing-scalar"
+);
+regression!(json_arrow_missing_array, "adapted/json/arrow-missing-array");
+regression!(
+    json_arrow_missing_object,
+    "adapted/json/arrow-missing-object"
+);
+regression!(json_arrow_field2, "adapted/json/arrow-field2");
+regression!(json_arrow_text_field2, "adapted/json/arrow-text-field2");
+regression!(
+    json_arrow_index_on_scalar,
+    "adapted/json/arrow-index-on-scalar"
+);
+regression!(json_arrow_array_index, "adapted/json/arrow-array-index");
+regression!(
+    json_arrow_array_negative,
+    "adapted/json/arrow-array-negative"
+);
+regression!(
+    json_arrow_index_on_object,
+    "adapted/json/arrow-index-on-object"
+);
+regression!(
+    json_arrow_text_array_index,
+    "adapted/json/arrow-text-array-index"
+);
+regression!(
+    json_arrow_text_array_nested_array,
+    "adapted/json/arrow-text-array-nested-array"
+);
+regression!(
+    json_arrow_text_array_nested_object,
+    "adapted/json/arrow-text-array-nested-object"
+);
+regression!(json_arrow_text_field4, "adapted/json/arrow-text-field4");
+regression!(json_arrow_text_field5, "adapted/json/arrow-text-field5");
+regression!(json_arrow_text_field6, "adapted/json/arrow-text-field6");

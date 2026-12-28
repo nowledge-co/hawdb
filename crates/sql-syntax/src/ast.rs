@@ -494,6 +494,8 @@ pub enum BinaryOperatorSyntax {
     Greater,
     GreaterOrEqual,
     Concat,
+    JsonGet,
+    JsonGetText,
     Add,
     Subtract,
     Multiply,

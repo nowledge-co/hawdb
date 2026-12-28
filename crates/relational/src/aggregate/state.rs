@@ -564,7 +564,8 @@ pub(super) fn sql_expression_memory_bytes(expression: &SqlExpression) -> usize {
         ExprKind::And(left, right)
         | ExprKind::Or(left, right)
         | ExprKind::Compare { left, right, .. }
-        | ExprKind::Arithmetic { left, right, .. } => {
+        | ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::JsonExtract { left, right, .. } => {
             sql_expression_memory_bytes(left).saturating_add(sql_expression_memory_bytes(right))
         }
         ExprKind::RowCompare { left, right, .. } => left.iter().chain(right).fold(

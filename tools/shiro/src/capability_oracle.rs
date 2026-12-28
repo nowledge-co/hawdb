@@ -10,6 +10,7 @@ mod cypher;
 mod cypher_fuzz;
 mod cypher_paths_and_optional;
 mod functions;
+mod json_fuzz;
 mod relational;
 mod simd_and_plan_cache;
 
@@ -320,12 +321,18 @@ fn run(case: &Case) -> (Run, Option<Failure>) {
     let mut run = Run::default();
     let seed = model_seed(case);
     let result = match case.family {
-        0 => relational::decimal(case, &mut run).and_then(|()| {
-            run.differential_model("dml_and_index_differential", seed, || {
-                crate::sql_oracle::dml_and_index_fuzz::run_dml_and_index_fuzz_seed(seed, 16)
-                    .map(|_| ())
+        0 => relational::decimal(case, &mut run)
+            .and_then(|()| {
+                run.differential_model("dml_and_index_differential", seed, || {
+                    crate::sql_oracle::dml_and_index_fuzz::run_dml_and_index_fuzz_seed(seed, 16)
+                        .map(|_| ())
+                })
             })
-        }),
+            .and_then(|()| {
+                run.differential_model("postgres_json_differential", seed, || {
+                    json_fuzz::run_postgres_json_differential_case(seed)
+                })
+            }),
         1 => cypher::pipeline(case, &mut run)
             .and_then(|()| functions::check(case, &mut run))
             .and_then(|()| {

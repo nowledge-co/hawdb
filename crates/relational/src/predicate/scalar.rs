@@ -1,11 +1,29 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::json_extract::{
+    evaluate_json_function, evaluate_json_operator, extract_function_arguments,
+    validate_operator_operand_types, validate_text_argument_type, JsonFunctionKind,
+};
 use crate::query_value::{bind_sql_value, core_value_ref, value_to_relational};
 use hawdb_core::numeric::{self, NumericBinaryOp, NumericType};
 use hawdb_core::{HawDBError, LogicalType, Result, Value};
 use hawdb_sql::{Expr, ExprKind, SqlColumnRef};
 use hawdb_storage::relational::{RelationalScalarType, RelationalValue, RelationalValueRef};
+
+pub(super) enum EvalValue<'a> {
+    Borrowed(RelationalValueRef<'a>),
+    Owned(RelationalValue),
+}
+
+impl EvalValue<'_> {
+    pub(super) fn as_ref(&self) -> RelationalValueRef<'_> {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value.as_ref(),
+        }
+    }
+}
 
 /// Bound once; evaluation borrows leaves and keeps numeric results inline.
 #[derive(Clone)]
@@ -16,6 +34,16 @@ pub(super) enum Scalar {
     Negate(Box<Self>),
     Cast(Box<Self>, NumericType),
     OctetLength(Box<Self>),
+    JsonOperator {
+        left: Box<Self>,
+        right: Box<Self>,
+        as_text: bool,
+    },
+    JsonFunction {
+        kind: JsonFunctionKind,
+        document: Box<Self>,
+        path_elems: Box<[Self]>,
+    },
 }
 
 impl Scalar {
@@ -43,6 +71,25 @@ impl Scalar {
             Self::OctetLength(value) => {
                 crate::query_value::validate_octet_length_type(value.kind()?)?;
                 Ok(Some(LogicalType::Int64))
+            }
+            Self::JsonOperator {
+                left,
+                right,
+                as_text,
+            } => {
+                validate_operator_operand_types(*as_text, left.kind()?, right.kind()?)?;
+                Ok(Some(LogicalType::Text))
+            }
+            Self::JsonFunction {
+                kind,
+                document,
+                path_elems,
+            } => {
+                validate_text_argument_type(kind.sql_name(), "document", document.kind()?)?;
+                for elem in path_elems {
+                    validate_text_argument_type(kind.sql_name(), "path", elem.kind()?)?;
+                }
+                Ok(Some(kind.return_logical_type()))
             }
             Self::Cast(value, target) => {
                 if value
@@ -90,30 +137,74 @@ impl Scalar {
     pub(super) fn evaluate<'a>(
         &'a self,
         resolve: &impl Fn(usize) -> Result<RelationalValueRef<'a>>,
-    ) -> Result<RelationalValueRef<'a>> {
+    ) -> Result<EvalValue<'a>> {
         let value = match self {
-            Self::Value(value) => return Ok(value.as_ref()),
-            Self::Column(index, _) => return resolve(*index),
+            Self::Value(value) => return Ok(EvalValue::Borrowed(value.as_ref())),
+            Self::Column(index, _) => return Ok(EvalValue::Borrowed(resolve(*index)?)),
             Self::OctetLength(value) => {
-                return crate::query_value::octet_length(value.evaluate(resolve)?)
+                let evaluated = value.evaluate(resolve)?;
+                return Ok(EvalValue::Borrowed(crate::query_value::octet_length(
+                    evaluated.as_ref(),
+                )?));
             }
-            Self::Binary(left, op, right) => numeric::evaluate_numeric(
-                core_value_ref(left.evaluate(resolve)?)?,
-                *op,
-                core_value_ref(right.evaluate(resolve)?)?,
-            )?,
+            Self::JsonOperator {
+                left,
+                right,
+                as_text,
+            } => {
+                let left = left.evaluate(resolve)?;
+                let right = right.evaluate(resolve)?;
+                return Ok(EvalValue::Owned(evaluate_json_operator(
+                    left.as_ref(),
+                    right.as_ref(),
+                    *as_text,
+                )?));
+            }
+            Self::JsonFunction {
+                kind,
+                document,
+                path_elems,
+            } => {
+                let doc = document.evaluate(resolve)?;
+                let evaluated_elems = path_elems
+                    .iter()
+                    .map(|elem| elem.evaluate(resolve))
+                    .collect::<Result<Vec<_>>>()?;
+                let refs = evaluated_elems
+                    .iter()
+                    .map(EvalValue::as_ref)
+                    .collect::<Vec<_>>();
+                return Ok(EvalValue::Owned(evaluate_json_function(
+                    *kind,
+                    doc.as_ref(),
+                    &refs,
+                )?));
+            }
+            Self::Binary(left, op, right) => {
+                let left = left.evaluate(resolve)?;
+                let right = right.evaluate(resolve)?;
+                numeric::evaluate_numeric(
+                    core_value_ref(left.as_ref())?,
+                    *op,
+                    core_value_ref(right.as_ref())?,
+                )?
+            }
             Self::Negate(value) => {
-                numeric::negate_numeric(core_value_ref(value.evaluate(resolve)?)?)?
+                let value = value.evaluate(resolve)?;
+                numeric::negate_numeric(core_value_ref(value.as_ref())?)?
             }
             Self::Cast(value, target) => {
-                numeric::cast_numeric(core_value_ref(value.evaluate(resolve)?)?, *target)?
+                let value = value.evaluate(resolve)?;
+                numeric::cast_numeric(core_value_ref(value.as_ref())?, *target)?
             }
         };
         match value {
-            Value::Null => Ok(RelationalValueRef::Null),
-            Value::Int(value) => Ok(RelationalValueRef::BigInt(value)),
-            Value::Float(value) => Ok(RelationalValueRef::DoublePrecision(value)),
-            Value::Decimal(value) => Ok(RelationalValueRef::Decimal(value)),
+            Value::Null => Ok(EvalValue::Borrowed(RelationalValueRef::Null)),
+            Value::Int(value) => Ok(EvalValue::Borrowed(RelationalValueRef::BigInt(value))),
+            Value::Float(value) => Ok(EvalValue::Borrowed(RelationalValueRef::DoublePrecision(
+                value,
+            ))),
+            Value::Decimal(value) => Ok(EvalValue::Borrowed(RelationalValueRef::Decimal(value))),
             _ => Err(HawDBError::Execution(
                 "numeric kernel returned a nonnumeric value".into(),
             )),
@@ -164,6 +255,33 @@ where
             } if name == "octet_length" => {
                 let argument = crate::query_value::octet_length_argument(arguments)?;
                 Scalar::OctetLength(Box::new(self.bind(argument, depth + 1)?))
+            }
+            ExprKind::JsonExtract {
+                left,
+                right,
+                as_text,
+            } => Scalar::JsonOperator {
+                left: Box::new(self.bind(left, depth + 1)?),
+                right: Box::new(self.bind(right, depth + 1)?),
+                as_text: *as_text,
+            },
+            ExprKind::Function {
+                name,
+                arguments,
+                distinct: false,
+                filter: None,
+            } if JsonFunctionKind::from_name(name).is_some() => {
+                let kind = JsonFunctionKind::from_name(name).expect("recognized JSON function");
+                let (document, path_elems) = extract_function_arguments(kind, arguments)?;
+                let bound_elems = path_elems
+                    .into_iter()
+                    .map(|elem| self.bind(elem, depth + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                Scalar::JsonFunction {
+                    kind,
+                    document: Box::new(self.bind(document, depth + 1)?),
+                    path_elems: bound_elems.into_boxed_slice(),
+                }
             }
             _ => {
                 return Err(HawDBError::Semantic(

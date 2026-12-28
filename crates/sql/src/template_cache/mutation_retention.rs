@@ -148,6 +148,7 @@ fn expression(expr: &Expr) -> Option<usize> {
         ExprKind::Value(item) => value(item),
         ExprKind::CurrentTimestamp(_) => Some(0),
         ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::JsonExtract { left, right, .. }
         | ExprKind::And(left, right)
         | ExprKind::Or(left, right)
         | ExprKind::Compare { left, right, .. } => {

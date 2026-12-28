@@ -930,7 +930,9 @@ fn binary_result_type(
         | BinaryOperatorSyntax::LessOrEqual
         | BinaryOperatorSyntax::Greater
         | BinaryOperatorSyntax::GreaterOrEqual => PgqDataType::Boolean,
-        BinaryOperatorSyntax::Concat => PgqDataType::String,
+        BinaryOperatorSyntax::Concat
+        | BinaryOperatorSyntax::JsonGet
+        | BinaryOperatorSyntax::JsonGetText => PgqDataType::String,
         BinaryOperatorSyntax::Add
         | BinaryOperatorSyntax::Subtract
         | BinaryOperatorSyntax::Multiply
@@ -953,6 +955,13 @@ fn validate_binary_operands(
         BinaryOperatorSyntax::Concat => {
             require_string(left, span)?;
             require_string(right, span)
+        }
+        BinaryOperatorSyntax::JsonGet | BinaryOperatorSyntax::JsonGetText => {
+            Err(PgqBindError::new(
+                PgqBindErrorCode::UnsupportedExpression,
+                span,
+                "JSON extraction operators are not supported in SQL/PGQ expressions",
+            ))
         }
         BinaryOperatorSyntax::Add
         | BinaryOperatorSyntax::Subtract

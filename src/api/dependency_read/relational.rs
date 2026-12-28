@@ -368,6 +368,7 @@ fn qualify_expression(expression: &Expr, nodes: &mut usize, depth: usize) -> Res
         | ExprKind::Or(left, right)
         | ExprKind::Compare { left, right, .. }
         | ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::JsonExtract { left, right, .. }
         | ExprKind::Like {
             left,
             pattern: right,

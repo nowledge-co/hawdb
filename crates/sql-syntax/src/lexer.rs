@@ -200,6 +200,12 @@ fn tokenize_inner(
                 TokenKind::GreaterOrEqual
             }
             b'>' => single(&mut position, TokenKind::Greater),
+            b'-' if bytes.get(position + 1) == Some(&b'>')
+                && bytes.get(position + 2) == Some(&b'>') =>
+            {
+                position += 3;
+                TokenKind::DoubleArrowRight
+            }
             b'-' if bytes.get(position + 1) == Some(&b'>') => {
                 position += 2;
                 TokenKind::ArrowRight

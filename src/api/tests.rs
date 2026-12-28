@@ -102,6 +102,7 @@ pub(super) mod immutable_retirement_reads;
 mod index_twin_differential;
 mod induced_edge_reads;
 mod joint_ndv_statistics;
+mod json_functions;
 mod knowledge_community_entity_visibility;
 mod knowledge_community_memories;
 mod knowledge_context_memory_preview;
