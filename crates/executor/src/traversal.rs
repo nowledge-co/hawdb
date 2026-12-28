@@ -847,7 +847,7 @@ fn visit_one_hop_relationships_selected(
         }
         if let Some(properties) = target_properties {
             let related_bytes = relationship_memory_bytes(&relationship);
-            let target = projected_node_scoped(
+            let target = projected_node_with_lease(
                 store,
                 target_id,
                 spec.target_label_ids,
@@ -856,7 +856,7 @@ fn visit_one_hop_relationships_selected(
                 task_context,
             )?;
             return match target {
-                Some(target) => consumer(relationship, target),
+                Some((target, _lease)) => consumer(relationship, target),
                 None => Ok(ScanControl::Continue),
             };
         }

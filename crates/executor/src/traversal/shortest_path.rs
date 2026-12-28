@@ -271,7 +271,7 @@ pub(super) fn visit_shortest_paths(
                         search.path_node_visibility_filter,
                         visibility_props.as_ref(),
                     ) {
-                        let Some(node) = projected_node_scoped(
+                        let Some((node, _lease)) = projected_node_with_lease(
                             store,
                             next_id,
                             None,
@@ -413,7 +413,7 @@ pub(super) fn search_shortest_paths(
                         search.path_node_visibility_filter,
                         visibility_props.as_ref(),
                     ) {
-                        let Some(node) = projected_node_scoped(
+                        let Some((node, _lease)) = projected_node_with_lease(
                             store,
                             next_id,
                             None,

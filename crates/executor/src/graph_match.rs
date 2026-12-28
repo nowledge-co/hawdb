@@ -22,7 +22,7 @@ use crate::traversal::shortest_path_bfs::{
     ShortestPathBfs, ShortestPathBfsOutcome, ShortestPathBfsSpec,
 };
 use crate::traversal::{
-    projected_node_scoped, projected_node_with_allocation, projected_node_with_lease,
+    projected_node_with_allocation, projected_node_with_lease,
     visit_bounded_expand_filtered_trails, visit_bounded_expand_trails,
     visit_one_hop_adjacency_entries, visit_one_hop_relationship_records,
     visit_zero_hop_expand_target, BoundedTrailSpec, FilteredTrailHooks, FilteredTrailOptions,
@@ -2015,7 +2015,7 @@ impl MatchRuntime<'_> {
                 )?;
                 let mut nodes = Vec::with_capacity(node_ids.len());
                 for &id in node_ids {
-                    let Some(node) = projected_node_scoped(
+                    let Some((node, _lease)) = projected_node_with_lease(
                         self.store,
                         id,
                         None,
