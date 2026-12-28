@@ -26,8 +26,10 @@ The regression test verifies:
 1. `insert_inline_shared` unique in-place overwrite, shared CoW replace, and zero-clone
    unique `remove` / `into_iter` / `discard`.
 2. `get_shared` vs `get_shared_cloned` contract and `retain_keys` clearing.
-3. Exact `size_of::<SlotStorage<NodeRecord>>() == 80`, `size_of::<SlotStorage<RelRecord>>() == 80`,
-   and conservative `graph_slot_memory_bytes(1)` bound.
+3. Target-aware comparison against the pre-`OneInline` baseline enum (`size_of == baseline`
+   on 64-bit targets) and compile-time + runtime verification that retained backing bytes
+   for `NodeRecord` and `RelRecord` stay within `graph_slot_memory_bytes(1..=4)` across
+   all targets (including 32-bit `wasm32`).
 4. `singleton_shared` retains `SlotStorage::One` so fanout expansion shares `Arc<NodeRecord>`.
 
 No lane, profile, or persistent format changes.

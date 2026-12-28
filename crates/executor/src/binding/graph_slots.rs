@@ -54,11 +54,46 @@ pub struct GraphSlots<T> {
 
 // Keep GraphSlots a thin pointer so Binding does not grow (hawdb#2822 R1).
 const _: () = assert!(std::mem::size_of::<GraphSlots<()>>() == std::mem::size_of::<usize>());
-// Keep inline single-slot storage zero-bloat for NodeRecord and RelRecord (#2341).
+
+const fn slot_storage_retained_upper_bound<T>(entries: usize) -> usize {
+    let word = std::mem::size_of::<usize>();
+    let arc_storage = std::mem::size_of::<SlotStorage<T>>() + 2 * word;
+    let heap_slots = if entries > 3 {
+        entries * std::mem::size_of::<Slot<T>>()
+    } else {
+        0
+    };
+    let entry_headers = if entries == 1 {
+        // Worst case between `One` (5 words) and `OneInline` (3 words for Arc<str>).
+        5 * word
+    } else {
+        entries * 5 * word
+    };
+    arc_storage + heap_slots + entry_headers
+}
+
+// Keep inline single-slot storage zero-bloat vs Three([Slot<T>; 3]) on 64-bit
+// targets and strictly within retained `graph_slot_memory_bytes` accounting on
+// every target architecture (including 32-bit wasm32) (#2341).
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>() == 80
         && std::mem::size_of::<SlotStorage<hawdb_storage_contracts::RelRecord>>() == 80
 );
+const _: () = {
+    let mut entries = 1;
+    while entries <= 4 {
+        assert!(
+            slot_storage_retained_upper_bound::<hawdb_storage_contracts::NodeRecord>(entries)
+                <= crate::binding::graph_slot_memory_bytes(entries)
+        );
+        assert!(
+            slot_storage_retained_upper_bound::<hawdb_storage_contracts::RelRecord>(entries)
+                <= crate::binding::graph_slot_memory_bytes(entries)
+        );
+        entries += 1;
+    }
+};
 
 struct ReplaceSlotIter<'a, T> {
     entries: &'a [Slot<T>],
@@ -1283,20 +1318,65 @@ mod tests {
         assert!(cleared.is_empty());
         assert_eq!(sibling.get("r").unwrap().payload, "v2");
 
-        // Conservative accounting remains >= actual OneInline allocation for NodeRecord/RelRecord.
-        assert!(
-            crate::binding::graph_slot_memory_bytes(1)
-                >= std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>()
-                    + 2 * std::mem::size_of::<usize>()
-        );
-        assert_eq!(
-            std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>(),
-            80
-        );
-        assert_eq!(
-            std::mem::size_of::<SlotStorage<hawdb_storage_contracts::RelRecord>>(),
-            80
-        );
+        // Compare backing representation against the pre-OneInline baseline enum
+        // for the current target and verify retained accounting across 1..=4 entries.
+        enum BaselineSlotStorage<T> {
+            One([Slot<T>; 1]),
+            Two([Slot<T>; 2]),
+            Three([Slot<T>; 3]),
+            Heap(Box<[Slot<T>]>),
+        }
+        fn exercise_baseline_variants() -> usize {
+            let slot = || (Arc::<str>::from("k"), Arc::new(0u8));
+            let variants = [
+                BaselineSlotStorage::One([slot()]),
+                BaselineSlotStorage::Two([slot(), slot()]),
+                BaselineSlotStorage::Three([slot(), slot(), slot()]),
+                BaselineSlotStorage::Heap(vec![slot()].into_boxed_slice()),
+            ];
+            variants
+                .iter()
+                .map(|variant| match variant {
+                    BaselineSlotStorage::One(s) => s.len(),
+                    BaselineSlotStorage::Two(s) => s.len(),
+                    BaselineSlotStorage::Three(s) => s.len(),
+                    BaselineSlotStorage::Heap(s) => s.len(),
+                })
+                .sum()
+        }
+        assert_eq!(exercise_baseline_variants(), 7);
+
+        let node_baseline =
+            std::mem::size_of::<BaselineSlotStorage<hawdb_storage_contracts::NodeRecord>>();
+        let rel_baseline =
+            std::mem::size_of::<BaselineSlotStorage<hawdb_storage_contracts::RelRecord>>();
+        let node_actual = std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>();
+        let rel_actual = std::mem::size_of::<SlotStorage<hawdb_storage_contracts::RelRecord>>();
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(node_actual, node_baseline);
+            assert_eq!(rel_actual, rel_baseline);
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            assert!(node_actual >= node_baseline);
+            assert!(rel_actual >= rel_baseline);
+        }
+        for entries in 1..=4 {
+            let accounted = crate::binding::graph_slot_memory_bytes(entries);
+            assert!(
+                slot_storage_retained_upper_bound::<hawdb_storage_contracts::NodeRecord>(entries)
+                    <= accounted,
+                "NodeRecord retained bytes exceed graph_slot_memory_bytes({entries})"
+            );
+            assert!(
+                slot_storage_retained_upper_bound::<hawdb_storage_contracts::RelRecord>(entries)
+                    <= accounted,
+                "RelRecord retained bytes exceed graph_slot_memory_bytes({entries})"
+            );
+        }
+        assert!(node_actual <= crate::binding::graph_slot_memory_bytes(1));
+        assert!(rel_actual <= crate::binding::graph_slot_memory_bytes(1));
     }
 
     #[test]
