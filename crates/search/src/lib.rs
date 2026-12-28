@@ -7098,6 +7098,7 @@ struct SearchTimestampRange {
     max_epoch_millis: i64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 struct SearchFilterSegmentSummary<'a> {
     document_count: usize,
@@ -7105,6 +7106,248 @@ struct SearchFilterSegmentSummary<'a> {
     values: BTreeMap<&'a str, BTreeSet<Cow<'a, str>>>,
     numeric_ranges: BTreeMap<&'a str, SearchNumericRange>,
     timestamp_ranges: BTreeMap<&'a str, SearchTimestampRange>,
+}
+
+const IN_MEMORY_SUMMARY_LINEAR_DEDUP_LIMIT: usize = 32;
+
+/// Query-scoped, reusable scratch buffer for in-memory segment pruning summaries.
+///
+/// Mirrors [`SearchFilterSegmentSummary`] semantics while reusing per-field
+/// value vectors across segments instead of allocating per-segment maps/sets.
+struct InMemorySegmentSummaryScratch<'f, 'd> {
+    document_count: usize,
+    fields: Vec<FieldSummaryScratch<'f, 'd>>,
+}
+
+struct FieldSummaryScratch<'f, 'd> {
+    field: &'f str,
+    list_field: bool,
+    present_count: usize,
+    values: Vec<Cow<'d, str>>,
+    values_may_have_duplicates: bool,
+    numeric_range: Option<SearchNumericRange>,
+    timestamp_range: Option<SearchTimestampRange>,
+}
+
+impl<'f, 'd> FieldSummaryScratch<'f, 'd> {
+    fn new(field: &'f str) -> Self {
+        Self {
+            field,
+            list_field: field == "labels" || field.starts_with("metadata."),
+            present_count: 0,
+            values: Vec::new(),
+            values_may_have_duplicates: false,
+            numeric_range: None,
+            timestamp_range: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.present_count = 0;
+        self.values.clear();
+        self.values_may_have_duplicates = false;
+        self.numeric_range = None;
+        self.timestamp_range = None;
+    }
+
+    fn observe_ranges(&mut self, raw: &str) {
+        if let Some(number) = metadata_numeric_value(raw) {
+            self.numeric_range = Some(match self.numeric_range {
+                Some(range) => range.with_value(number),
+                None => SearchNumericRange::point(number),
+            });
+        }
+        if let Some(timestamp) = metadata_timestamp_value(raw) {
+            self.timestamp_range = Some(match self.timestamp_range {
+                Some(range) => range.with_value(timestamp),
+                None => SearchTimestampRange::point(timestamp),
+            });
+        }
+    }
+
+    fn observe_borrowed_value(&mut self, normalized: Cow<'d, str>, raw: &str) {
+        if self.values.len() < IN_MEMORY_SUMMARY_LINEAR_DEDUP_LIMIT {
+            if !self
+                .values
+                .iter()
+                .any(|existing| existing.as_ref() == normalized.as_ref())
+            {
+                self.values.push(normalized);
+            }
+        } else {
+            self.values.push(normalized);
+            self.values_may_have_duplicates = true;
+        }
+        self.observe_ranges(raw);
+    }
+
+    fn observe_owned_value(&mut self, normalized: Cow<'_, str>, raw: &str) {
+        if self.values.len() < IN_MEMORY_SUMMARY_LINEAR_DEDUP_LIMIT {
+            if !self
+                .values
+                .iter()
+                .any(|existing| existing.as_ref() == normalized.as_ref())
+            {
+                self.values.push(Cow::Owned(normalized.into_owned()));
+            }
+        } else {
+            self.values.push(Cow::Owned(normalized.into_owned()));
+            self.values_may_have_duplicates = true;
+        }
+        self.observe_ranges(raw);
+    }
+
+    fn finish(&mut self) {
+        if self.values_may_have_duplicates {
+            self.values.sort_unstable();
+            self.values.dedup();
+            self.values_may_have_duplicates = false;
+        }
+    }
+}
+
+impl<'f, 'd> InMemorySegmentSummaryScratch<'f, 'd> {
+    fn new(fields: &'f BTreeSet<String>) -> Self {
+        Self {
+            document_count: 0,
+            fields: fields
+                .iter()
+                .map(|field| FieldSummaryScratch::new(field.as_str()))
+                .collect(),
+        }
+    }
+
+    fn populate(&mut self, documents: &[&'d SearchDocument]) {
+        self.document_count = documents.len();
+        for entry in &mut self.fields {
+            entry.reset();
+            let field_name = entry.field;
+            if entry.list_field {
+                for document in documents {
+                    let mut has_value = false;
+                    visit_document_field_values(document, field_name, |value| {
+                        has_value = true;
+                        let normalized = search_segment_summary_value_cow(field_name, value);
+                        entry.observe_owned_value(normalized, value);
+                    });
+                    if has_value {
+                        entry.present_count += 1;
+                    }
+                }
+            } else {
+                use crate::document_encoding::HeaderSource;
+                for &document in documents {
+                    if let Some(value) = document.header().field(field_name) {
+                        entry.present_count += 1;
+                        let normalized = search_segment_summary_value_cow(field_name, value);
+                        entry.observe_borrowed_value(normalized, value);
+                    }
+                }
+            }
+            entry.finish();
+        }
+    }
+
+    fn field(&self, name: &str) -> Option<&FieldSummaryScratch<'f, 'd>> {
+        self.fields
+            .binary_search_by_key(&name, |entry| entry.field)
+            .ok()
+            .map(|idx| &self.fields[idx])
+    }
+
+    fn may_match_predicates(&self, predicates: &SearchPredicateSet) -> bool {
+        if predicates.is_unsatisfiable() {
+            return false;
+        }
+        predicates
+            .predicates()
+            .iter()
+            .all(|predicate| self.may_match_predicate(predicate))
+    }
+
+    fn may_match_predicate(&self, predicate: &SearchPredicate) -> bool {
+        match predicate.op() {
+            SearchPredicateOp::Eq(expected) => self
+                .values_may_match_any(predicate.field().name(), std::iter::once(expected.as_str())),
+            SearchPredicateOp::In(expected_values) => self.values_may_match_any(
+                predicate.field().name(),
+                expected_values.iter().map(|value| value.as_str()),
+            ),
+            SearchPredicateOp::NotIn(excluded_values) => {
+                self.values_may_match_not_in(predicate.field().name(), excluded_values)
+            }
+            SearchPredicateOp::Gt(expected)
+            | SearchPredicateOp::Gte(expected)
+            | SearchPredicateOp::Lt(expected)
+            | SearchPredicateOp::Lte(expected) => self.numeric_range_may_match(
+                predicate.field().name(),
+                predicate.op(),
+                expected.as_str(),
+            ),
+            SearchPredicateOp::Exists => self.field_may_exist(predicate.field().name()),
+            SearchPredicateOp::IsMissing => self.field_may_be_missing(predicate.field().name()),
+        }
+    }
+
+    fn field_may_exist(&self, field: &str) -> bool {
+        self.field(field)
+            .map(|entry| entry.present_count)
+            .unwrap_or_default()
+            > 0
+    }
+
+    fn field_may_be_missing(&self, field: &str) -> bool {
+        self.field(field)
+            .map(|entry| entry.present_count)
+            .unwrap_or_default()
+            < self.document_count
+    }
+
+    fn values_may_match_any<'e>(
+        &self,
+        field: &str,
+        expected_values: impl Iterator<Item = &'e str>,
+    ) -> bool {
+        let Some(entry) = self.field(field).filter(|entry| entry.present_count > 0) else {
+            return false;
+        };
+        expected_values.into_iter().any(|expected| {
+            entry
+                .values
+                .iter()
+                .any(|actual| metadata_value_matches(field, actual, expected))
+        })
+    }
+
+    fn values_may_match_not_in(
+        &self,
+        field: &str,
+        excluded_values: &BTreeSet<hawdb_optimizer_predicate::SearchScalarValue>,
+    ) -> bool {
+        let entry = self.field(field);
+        let present_count = entry.map(|entry| entry.present_count).unwrap_or_default();
+        if present_count < self.document_count {
+            return true;
+        }
+        let Some(entry) = entry.filter(|entry| entry.present_count > 0) else {
+            return true;
+        };
+        entry.values.iter().any(|actual| {
+            excluded_values
+                .iter()
+                .all(|excluded| !metadata_value_matches(field, actual, excluded.as_str()))
+        })
+    }
+
+    fn numeric_range_may_match(&self, field: &str, op: &SearchPredicateOp, expected: &str) -> bool {
+        let entry = self.field(field).filter(|entry| entry.present_count > 0);
+        metadata_range_may_match(
+            entry.and_then(|entry| entry.numeric_range),
+            entry.and_then(|entry| entry.timestamp_range),
+            op,
+            expected,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -7183,8 +7426,10 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
         && predicates.is_empty()
         && typed_predicates.is_empty()
     {
+        let mut collected = Vec::with_capacity(documents.len());
+        collected.extend(documents.values());
         return FilteredSearchDocuments {
-            documents: documents.values().collect(),
+            documents: collected,
             segment_count: 0,
             pruned_segment_count: 0,
             scanned_segment_count: 0,
@@ -7212,6 +7457,7 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
     let typed_fields = typed_predicates.referenced_fields();
     let mut filtered_documents = Vec::new();
     let mut segment_documents = Vec::with_capacity(SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS);
+    let mut summary_scratch = InMemorySegmentSummaryScratch::new(&predicate_fields);
     let mut pruning = SearchSegmentPruningState::new(predicates);
 
     for document in documents.values() {
@@ -7220,8 +7466,8 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
             filter_search_document_segment_typed(
                 &mut filtered_documents,
                 &mut pruning,
+                &mut summary_scratch,
                 &segment_documents,
-                &predicate_fields,
                 &typed_fields,
                 predicates,
                 typed_predicates,
@@ -7235,8 +7481,8 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
         filter_search_document_segment_typed(
             &mut filtered_documents,
             &mut pruning,
+            &mut summary_scratch,
             &segment_documents,
-            &predicate_fields,
             &typed_fields,
             predicates,
             typed_predicates,
@@ -7330,19 +7576,19 @@ fn filter_search_documents_with_persisted_segments_typed<'a>(
 fn filter_search_document_segment_typed<'a>(
     output: &mut Vec<&'a SearchDocument>,
     pruning: &mut SearchSegmentPruningState,
+    summary: &mut InMemorySegmentSummaryScratch<'_, 'a>,
     segment_documents: &[&'a SearchDocument],
-    predicate_fields: &BTreeSet<String>,
     typed_fields: &BTreeSet<&str>,
     predicates: &SearchPredicateSet,
     typed_predicates: &TypedSearchPredicateSet,
     typed_report: &mut TypedSearchPredicateReport,
 ) {
     pruning.segment_count += 1;
-    let summary = SearchFilterSegmentSummary::from_documents(segment_documents, predicate_fields);
+    summary.populate(segment_documents);
     pruning.segment_pruning_candidate_document_count += summary.document_count;
     pruning
         .field_pruning
-        .observe_in_memory_segment(&summary, predicates);
+        .observe_in_memory_segment(summary, predicates);
     let legacy_match = summary.may_match_predicates(predicates);
     let typed_match = if legacy_match && typed_predicates.is_unsatisfiable() {
         false
@@ -7471,7 +7717,7 @@ impl SearchFieldPruningAccumulator {
 
     fn observe_in_memory_segment(
         &mut self,
-        summary: &SearchFilterSegmentSummary<'_>,
+        summary: &InMemorySegmentSummaryScratch<'_, '_>,
         predicates: &SearchPredicateSet,
     ) {
         self.observe_segment(predicates, |predicate| {
@@ -7585,6 +7831,7 @@ fn range_predicate_expects_timestamp(predicate: &SearchPredicate) -> bool {
     }
 }
 
+#[cfg(test)]
 impl<'a> SearchFilterSegmentSummary<'a> {
     fn from_documents(documents: &[&'a SearchDocument], fields: &'a BTreeSet<String>) -> Self {
         let mut present_counts = BTreeMap::new();
@@ -11022,6 +11269,150 @@ mod filter_summary_tests {
                 && matches!(preds.predicates()[0].op(), SearchPredicateOp::Eq(_))
             {
                 assert!(omitted.may_match_predicates(preds));
+            }
+        }
+    }
+
+    #[test]
+    fn in_memory_segment_summary_scratch_parity_and_reuse() {
+        let mut owned_docs = Vec::new();
+        for i in 0..48usize {
+            owned_docs.push(doc(
+                &format!("seg1-{i}"),
+                &[
+                    ("bucket", &format!("b{i}")),
+                    ("kind", if i % 2 == 0 { "NOTE" } else { "task" }),
+                    ("score", &format!("{i}")),
+                    ("ts", &format!("2026-01-{:02}T00:00:00Z", (i % 28) + 1)),
+                    ("metadata.tag", &format!("Tag{}", i % 40)),
+                ],
+            ));
+        }
+        let seg1_refs = owned_docs.iter().collect::<Vec<_>>();
+        let seg2_docs = [
+            doc(
+                "seg2-0",
+                &[
+                    ("bucket", "z0"),
+                    ("score", "100"),
+                    ("ts", "2026-05-01T00:00:00Z"),
+                ],
+            ),
+            doc("seg2-1", &[("bucket", "z1")]),
+        ];
+        let seg2_refs = seg2_docs.iter().collect::<Vec<_>>();
+        let empty_refs: Vec<&SearchDocument> = Vec::new();
+        let seg3_docs = [doc(
+            "seg3-0",
+            &[("bucket", "q0"), ("score", "2"), ("metadata.tag", "only")],
+        )];
+        let seg3_refs = seg3_docs.iter().collect::<Vec<_>>();
+
+        let fields = [
+            "bucket",
+            "kind",
+            "score",
+            "ts",
+            "metadata.tag",
+            "missing",
+            "labels",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>();
+
+        let cases = [
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "b1")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "b47")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "z0")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "q0")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("kind", "note")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("metadata.tag", "tag39")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("metadata.tag", "only")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("labels", "any")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gte("score", "40")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gt("score", "99")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lte("score", "3")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lt("score", "2")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gte("ts", "2026-04-01T00:00:00Z")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lt("ts", "2026-01-10T00:00:00Z")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("bucket")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("kind")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("missing")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("bucket")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("score")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("missing")]),
+            SearchPredicateSet::new(vec![SearchPredicate::in_list(
+                "bucket",
+                ["b3".to_string(), "z1".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "bucket",
+                ["q0".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "bucket",
+                ["z0".to_string(), "z1".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "score",
+                ["2".to_string()],
+            )]),
+            SearchPredicateSet::unsatisfiable(),
+        ];
+
+        let mut scratch = InMemorySegmentSummaryScratch::new(&fields);
+        let mut bucket_ptr = None;
+        let mut bucket_cap = 0usize;
+
+        for (seg_name, refs) in [
+            ("seg1_overflow_dedup", seg1_refs.as_slice()),
+            ("seg2_partial_missing_reset", seg2_refs.as_slice()),
+            ("seg_empty", empty_refs.as_slice()),
+            ("seg3_post_empty_reuse", seg3_refs.as_slice()),
+        ] {
+            let expected = SearchFilterSegmentSummary::from_documents(refs, &fields);
+            scratch.populate(refs);
+            assert_eq!(
+                scratch.document_count, expected.document_count,
+                "{seg_name}"
+            );
+            let bucket = scratch.field("bucket").expect("bucket entry");
+            if seg_name == "seg1_overflow_dedup" {
+                assert_eq!(bucket.values.len(), 48);
+                assert!(bucket
+                    .values
+                    .iter()
+                    .all(|value| matches!(value, Cow::Borrowed(_))));
+                assert!(!bucket.values_may_have_duplicates);
+                bucket_ptr = Some(bucket.values.as_ptr());
+                bucket_cap = bucket.values.capacity();
+            } else {
+                assert_eq!(bucket.values.as_ptr(), bucket_ptr.unwrap(), "{seg_name}");
+                assert_eq!(bucket.values.capacity(), bucket_cap, "{seg_name}");
+            }
+            if seg_name == "seg_empty" {
+                for entry in &scratch.fields {
+                    assert_eq!(entry.present_count, 0);
+                    assert!(entry.values.is_empty());
+                    assert!(!entry.values_may_have_duplicates);
+                    assert!(entry.numeric_range.is_none());
+                    assert!(entry.timestamp_range.is_none());
+                }
+            }
+            for preds in &cases {
+                assert_eq!(
+                    scratch.may_match_predicates(preds),
+                    expected.may_match_predicates(preds),
+                    "segment={seg_name} preds={preds:?}"
+                );
+                for pred in preds.predicates() {
+                    assert_eq!(
+                        scratch.may_match_predicate(pred),
+                        expected.may_match_predicate(pred),
+                        "segment={seg_name} pred={pred:?}"
+                    );
+                }
             }
         }
     }
