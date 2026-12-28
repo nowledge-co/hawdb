@@ -230,6 +230,13 @@ impl<T> GraphSlots<T> {
     pub fn iter(&self) -> GraphSlotIter<'_, T> {
         GraphSlotIter(self.entries().iter())
     }
+    /// Yields cloned `Arc<str>` slot keys alongside entity references so
+    /// callers can retain keys without allocating a `String` (#2341).
+    pub(crate) fn iter_arc(&self) -> impl Iterator<Item = (Arc<str>, &T)> {
+        self.entries()
+            .iter()
+            .map(|(key, value)| (Arc::clone(key), value.as_ref()))
+    }
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.iter().map(|(name, _)| name)
     }

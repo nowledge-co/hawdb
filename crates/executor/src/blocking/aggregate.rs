@@ -531,13 +531,17 @@ fn aggregate_input(
     })
 }
 
-fn aggregate_input_memory_bytes(input: &AggregateInput) -> usize {
-    std::mem::size_of::<AggregateInput>().saturating_add(match input {
+fn aggregate_input_extra_bytes(input: &AggregateInput) -> usize {
+    match input {
         AggregateInput::Value(value) => {
             value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>())
         }
         AggregateInput::Missing | AggregateInput::Present | AggregateInput::Identity(_, _) => 0,
-    })
+    }
+}
+
+fn aggregate_input_memory_bytes(input: &AggregateInput) -> usize {
+    std::mem::size_of::<AggregateInput>().saturating_add(aggregate_input_extra_bytes(input))
 }
 
 /// How a finished group leaves the operator.
@@ -587,7 +591,7 @@ impl<'a> GroupAccumulator<'a> {
         Ok(delta)
     }
 
-    fn update_inputs(&mut self, inputs: Vec<AggregateInput>) -> Result<MemoryDelta> {
+    fn update_inputs(&mut self, inputs: GroupInputs) -> Result<MemoryDelta> {
         if inputs.len() != self.states.len() {
             return Err(HawDBError::Execution(
                 "AggregateExec compact input width mismatch".to_string(),
@@ -646,14 +650,99 @@ struct GroupRunRow {
     inputs: Vec<AggregateInput>,
 }
 
+/// Stores a single aggregate input inline so single-aggregate grouped queries
+/// (such as `COUNT(DISTINCT ...)`) avoid a heap `Vec` allocation per row (#2341).
+enum GroupInputs {
+    One(AggregateInput),
+    Many(Vec<AggregateInput>),
+}
+
+impl GroupInputs {
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(values) => values.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[AggregateInput] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [AggregateInput] {
+        match self {
+            Self::One(value) => std::slice::from_mut(value),
+            Self::Many(values) => values.as_mut_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<AggregateInput> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
+}
+
+enum GroupInputsIntoIter {
+    One(Option<AggregateInput>),
+    Many(std::vec::IntoIter<AggregateInput>),
+}
+
+impl Iterator for GroupInputsIntoIter {
+    type Item = AggregateInput;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(value) => value.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::One(Some(_)) => (1, Some(1)),
+            Self::One(None) => (0, Some(0)),
+            Self::Many(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl IntoIterator for GroupInputs {
+    type Item = AggregateInput;
+    type IntoIter = GroupInputsIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::One(value) => GroupInputsIntoIter::One(Some(value)),
+            Self::Many(values) => GroupInputsIntoIter::Many(values.into_iter()),
+        }
+    }
+}
+
 struct BufferedGroupRow {
     ordinal: u64,
-    inputs: Vec<AggregateInput>,
+    inputs: GroupInputs,
 }
 
 impl BufferedGroupRow {
+    /// Heap payload beyond `size_of::<BufferedGroupRow>()` (which already
+    /// accounts for the inline `GroupInputs::One` slot).
     fn payload_bytes(&self) -> usize {
-        self.inputs.iter().fold(0usize, |total, input| {
+        match &self.inputs {
+            GroupInputs::One(input) => aggregate_input_extra_bytes(input),
+            GroupInputs::Many(inputs) => inputs.iter().fold(0usize, |total, input| {
+                total.saturating_add(aggregate_input_memory_bytes(input))
+            }),
+        }
+    }
+
+    /// Payload footprint once materialized into a spilled `GroupRunRow`.
+    fn spill_payload_bytes(&self) -> usize {
+        self.inputs.as_slice().iter().fold(0usize, |total, input| {
             total.saturating_add(aggregate_input_memory_bytes(input))
         })
     }
@@ -782,7 +871,7 @@ struct BufferedGroupEntry {
     distinct_seen: GroupDistinctCache,
 }
 
-type BufferedGroups = HashGroups<Vec<GroupKeyValue>, BufferedGroupEntry>;
+type BufferedGroups = HashGroups<GroupKey, BufferedGroupEntry>;
 
 fn buffered_key_bytes(key: &[GroupKeyValue]) -> usize {
     group_key_memory_bytes(key)
@@ -1233,11 +1322,22 @@ pub fn stream_grouped_aggregate_batches(
                 task_context,
                 graph.as_ref(),
             )?;
-            let mut inputs = items
-                .iter()
-                .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
-                .collect::<Result<Vec<_>>>()?;
-            let key = HashedKey::new(key.into_vec(), &key_hasher);
+            let mut inputs = if items.len() == 1 {
+                GroupInputs::One(aggregate_input(
+                    &items[0],
+                    catalog,
+                    &binding,
+                    graph.as_ref(),
+                )?)
+            } else {
+                GroupInputs::Many(
+                    items
+                        .iter()
+                        .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            };
+            let key = HashedKey::new(key, &key_hasher);
             if can_dedup_distinct
                 && distinct_seen_budget > 0
                 && let Some(entry) = groups.get_mut(&key)
@@ -1253,7 +1353,7 @@ pub fn stream_grouped_aggregate_batches(
                     let mut init_bytes = vec_bytes;
                     if let Some(first_row) = seed_row {
                         for (seed_input, &is_distinct) in
-                            first_row.inputs.iter().zip(&dedup_distinct_mask)
+                            first_row.inputs.as_slice().iter().zip(&dedup_distinct_mask)
                         {
                             if is_distinct {
                                 match seed_input {
@@ -1286,6 +1386,7 @@ pub fn stream_grouped_aggregate_batches(
                         if let Some(first_row) = seed_row {
                             for (idx, (seed_input, &is_distinct)) in first_row
                                 .inputs
+                                .as_slice()
                                 .iter()
                                 .zip(&dedup_distinct_mask)
                                 .enumerate()
@@ -1305,8 +1406,11 @@ pub fn stream_grouped_aggregate_batches(
                 }
                 if let GroupDistinctCache::Active(sets) = &mut entry.distinct_seen {
                     let mut any_kept = false;
-                    for (idx, (input, &is_distinct)) in
-                        inputs.iter_mut().zip(&dedup_distinct_mask).enumerate()
+                    for (idx, (input, &is_distinct)) in inputs
+                        .as_mut_slice()
+                        .iter_mut()
+                        .zip(&dedup_distinct_mask)
+                        .enumerate()
                     {
                         if !is_distinct {
                             any_kept = true;
@@ -1342,7 +1446,7 @@ pub fn stream_grouped_aggregate_batches(
             let key_bytes = buffered_key_bytes(&key.key);
             let bytes = std::mem::size_of::<GroupRunRow>()
                 .saturating_add(key_bytes)
-                .saturating_add(row.payload_bytes());
+                .saturating_add(row.spill_payload_bytes());
             ensure_operator_item_fits("AggregateExec", bytes, &tracker)?;
             let new_group_payload = key_bytes
                 .saturating_add(std::mem::size_of::<BufferedGroupRow>())
@@ -1464,14 +1568,14 @@ fn spill_group_run(
         while let Some(row) = rows.next() {
             runtime_checkpoint(task_context)?;
             let row_key = if rows.len() == 0 {
-                std::mem::take(&mut key)
+                std::mem::replace(&mut key, GroupKey::Empty)
             } else {
                 key.clone()
             };
             let row = GroupRunRow {
-                key: row_key,
+                key: row_key.into_vec(),
                 ordinal: row.ordinal,
-                inputs: row.inputs,
+                inputs: row.inputs.into_vec(),
             };
             writer.note_merge_record_bytes(row.memory_bytes());
             let binding = encode_compact_group_binding(row.key, row.inputs);
@@ -1621,7 +1725,7 @@ fn aggregate_buffered_groups(
         let row_array_bytes = rows
             .capacity()
             .saturating_mul(std::mem::size_of::<BufferedGroupRow>());
-        let mut accumulator = GroupAccumulator::new(key, group_output);
+        let mut accumulator = GroupAccumulator::new(key.into_vec(), group_output);
         let base_bytes = accumulator.base_memory_bytes();
         ensure_operator_item_fits("AggregateExec group state", base_bytes, &tracker)?;
         input_tracker.transfer_to(key_bytes, &mut tracker, base_bytes)?;
@@ -1759,7 +1863,7 @@ fn merge_group_runs(
         }
         update_group_accumulator_inputs(
             accumulator.as_mut().expect("group exists"),
-            row.inputs,
+            GroupInputs::Many(row.inputs),
             &mut accumulator_tracker,
         )?;
         merge_tracker.release(row_bytes);
@@ -1843,7 +1947,7 @@ fn update_group_accumulator(
 
 fn update_group_accumulator_inputs(
     accumulator: &mut GroupAccumulator<'_>,
-    inputs: Vec<AggregateInput>,
+    inputs: GroupInputs,
     tracker: &mut OperatorMemoryTracker,
 ) -> Result<()> {
     let delta = accumulator.update_inputs(inputs)?;
@@ -2127,5 +2231,66 @@ mod tests {
             "expected value 3->7 and 7->14 transitions, saw {val_caps:?}"
         );
         assert!(val_charged > val_set.values_charged_table_bytes);
+    }
+
+    #[test]
+    fn buffered_groups_inline_single_key_and_single_input_account_accurately() {
+        assert_eq!(
+            GroupInputs::One(AggregateInput::Missing).into_vec().len(),
+            1
+        );
+        let single_row = BufferedGroupRow {
+            ordinal: 0,
+            inputs: GroupInputs::One(AggregateInput::Value(Value::String("hello".to_string()))),
+        };
+        assert_eq!(
+            single_row.payload_bytes(),
+            value_memory_bytes(&Value::String("hello".to_string()))
+                .saturating_sub(std::mem::size_of::<Value>())
+        );
+        assert_eq!(
+            single_row.spill_payload_bytes(),
+            aggregate_input_memory_bytes(&AggregateInput::Value(Value::String(
+                "hello".to_string()
+            )))
+        );
+        let many_row = BufferedGroupRow {
+            ordinal: 1,
+            inputs: GroupInputs::Many(vec![
+                AggregateInput::Present,
+                AggregateInput::Identity(0, 7),
+            ]),
+        };
+        assert_eq!(many_row.inputs.len(), 2);
+        assert_eq!(many_row.payload_bytes(), many_row.spill_payload_bytes());
+        assert_eq!(many_row.inputs.into_iter().count(), 2);
+        let single_key = GroupKey::Single(GroupKeyValue::Value(Value::Int(42)));
+        let mut groups = BufferedGroups::default();
+        let tracker_account = QueryMemoryLedger::new(NonZeroUsize::new(64 * 1024).unwrap())
+            .account(
+                QueryMemoryClass::BlockingState,
+                "test",
+                NonZeroUsize::new(64 * 1024).unwrap(),
+            );
+        let mut tracker = OperatorMemoryTracker::with_blocking_account(
+            NonZeroUsize::new(64 * 1024).unwrap(),
+            tracker_account,
+        );
+        let hasher = RandomState::new();
+        let hashed = HashedKey::new(single_key.clone(), &hasher);
+        assert!(matches!(
+            groups.try_insert(
+                hashed,
+                BufferedGroupEntry {
+                    rows: vec![single_row],
+                    distinct_seen: GroupDistinctCache::Uninitialized,
+                },
+                buffered_key_bytes(&single_key),
+                &mut tracker,
+            ),
+            crate::blocking::hash_key::InsertAttempt::Inserted
+        ));
+        let lookup = HashedKey::new(single_key, &hasher);
+        assert_eq!(groups.get(&lookup).unwrap().rows.len(), 1);
     }
 }
