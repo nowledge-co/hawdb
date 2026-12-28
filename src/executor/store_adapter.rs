@@ -346,6 +346,25 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         .map(to_execution_control)
     }
 
+    fn visit_projected_nodes_with_lease(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        GraphStore::visit_projected_nodes_with_permit(
+            &self.0,
+            label_id,
+            properties,
+            task_context,
+            admit,
+            &mut |node, _lease| consumer(node).map(to_store_control),
+        )
+        .map(to_execution_control)
+    }
+
     fn visit_projected_nodes_by_access_admitted(
         &self,
         label_id: LabelId,

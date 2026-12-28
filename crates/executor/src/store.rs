@@ -507,6 +507,48 @@ pub trait GraphExecutionRead {
         ))
     }
 
+    /// Like [`Self::visit_projected_nodes_with_allocation`], keeping each
+    /// `QueryMemoryLease` on the stack without boxing
+    /// `QueryGraphReadAllocation` when the implementation supports unboxed
+    /// permits and the consumer only needs admission kept alive during the
+    /// callback. Fallback readers preserve the original boxed per-record
+    /// ownership contract.
+    fn visit_projected_nodes_with_lease(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<crate::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        let mut box_admit = |bytes: usize| {
+            let Some(lease) = admit(bytes)? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(QueryGraphReadAllocation {
+                allocation: lease,
+                task_context: task_context.cloned(),
+                retained_state: None,
+            })
+                as Box<
+                    dyn hawdb_storage_contracts::read_view::GraphReadAllocation,
+                >))
+        };
+        let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut box_admit,
+            task_context,
+        );
+        self.visit_projected_nodes_with_allocation(
+            label_id,
+            properties,
+            &mut allocator,
+            &mut |input| {
+                let (node, _allocation) = input.into_parts();
+                consumer(node)
+            },
+        )
+    }
+
     /// Admit owned input before cloning/decoding; retain its allocation through
     /// the consumer call. An unsupported reader must refuse this contract.
     fn visit_projected_nodes_by_access_admitted(
@@ -981,6 +1023,302 @@ mod lease_tests {
             std::mem::discriminant(&err_node_boxed)
         );
         assert_eq!(err_node.to_string(), err_node_boxed.to_string());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn visit_projected_nodes_with_lease_fallback_preserves_per_record_ownership_for_buffered_readers(
+    ) {
+        use hawdb_core::Value;
+        use hawdb_storage_contracts::read_view::AdmittedProjectedNode;
+        use std::cell::Cell;
+        use std::collections::BTreeMap;
+
+        struct BufferedFallbackReader<'a> {
+            ledger: &'a crate::QueryMemoryLedger,
+            budget_during_first_grow: Cell<usize>,
+            budget_after_first_consumer: Cell<usize>,
+            second_yielded: Cell<bool>,
+        }
+
+        impl GraphExecutionRead for BufferedFallbackReader<'_> {
+            fn is_out_of_core(&self) -> bool {
+                false
+            }
+            fn node_owned(&self, _: NodeId) -> Result<Option<NodeRecord>> {
+                unreachable!()
+            }
+            fn scan_nodes_borrowed<'a>(
+                &'a self,
+                _: Option<LabelId>,
+            ) -> Box<dyn Iterator<Item = &'a NodeRecord> + 'a> {
+                unreachable!()
+            }
+            fn node_count_for_label(&self, _: Option<LabelId>) -> usize {
+                2
+            }
+            fn relationship_count_for_type(&self, _: Option<RelTypeId>) -> usize {
+                0
+            }
+            fn visit_nodes_owned(
+                &self,
+                _: Option<LabelId>,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_projected_nodes_with_allocation(
+                &self,
+                _: Option<LabelId>,
+                _: &BTreeSet<String>,
+                allocator: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<
+                    '_,
+                >,
+                consumer: &mut dyn FnMut(AdmittedProjectedNode) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                // Pre-admit two differently sized rows before consuming either.
+                let Some(mut alloc_a) = allocator.reserve(40)? else {
+                    return Ok(ScanControl::Stop);
+                };
+                let Some(alloc_b) = allocator.reserve(96)? else {
+                    return Ok(ScanControl::Stop);
+                };
+                assert_eq!(self.ledger.snapshot().used_bytes, 136);
+
+                // Growing A must charge A's own lease without disturbing B.
+                alloc_a.grow(24)?;
+                assert_eq!(alloc_a.bytes(), 64);
+                assert_eq!(alloc_b.bytes(), 96);
+                let live_after_grow = self.ledger.snapshot().used_bytes;
+                assert_eq!(live_after_grow, 160);
+                self.budget_during_first_grow.set(live_after_grow);
+
+                let node_a = ProjectedNodeRecord {
+                    id: NodeId(1),
+                    labels: BTreeSet::new(),
+                    properties: BTreeMap::new(),
+                };
+                let node_b = ProjectedNodeRecord {
+                    id: NodeId(2),
+                    labels: BTreeSet::new(),
+                    properties: BTreeMap::new(),
+                };
+
+                // Yield A while B's admission remains live.
+                let control = consumer(AdmittedProjectedNode::new(node_a, alloc_a))?;
+                // A's lease drops when consumer returns; B's 96-byte lease stays live.
+                let live_after_a = self.ledger.snapshot().used_bytes;
+                assert_eq!(live_after_a, 96);
+                self.budget_after_first_consumer.set(live_after_a);
+                if control == ScanControl::Stop {
+                    drop(alloc_b);
+                    return Ok(ScanControl::Stop);
+                }
+
+                self.second_yielded.set(true);
+                consumer(AdmittedProjectedNode::new(node_b, alloc_b))
+            }
+            fn visit_projected_nodes_by_access_owned(
+                &self,
+                _: LabelId,
+                _: &NodeProjectionAccess,
+                _: &BTreeSet<String>,
+                _: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_property_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: &[Value],
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_composite_property_owned(
+                &self,
+                _: LabelId,
+                _: &[(String, Value)],
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_composite_range_owned(
+                &self,
+                _: LabelId,
+                _: &CompositeRangeSeek,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_property_range_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: Option<&(Value, bool)>,
+                _: Option<&(Value, bool)>,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_full_text_property_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn projected_graph_definition(&self, _: &str) -> Option<ProjectedGraphDefinition> {
+                unreachable!()
+            }
+            fn visit_source_scan_candidates(
+                &self,
+                _: &ScanPredicate,
+                _: SourceScanReadLimits,
+                _: Option<&hawdb_core::RuntimeTaskContext>,
+                _: &mut dyn FnMut(SourceScanCandidateRow) -> Result<ScanControl>,
+            ) -> Result<SourceScanCandidateVisit> {
+                unreachable!()
+            }
+            fn visit_adjacent_relationships_owned(
+                &self,
+                _: NodeId,
+                _: Option<RelTypeId>,
+                _: AdjacencyDirection,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_adjacent_relationships_with_filter_owned(
+                &self,
+                _: NodeId,
+                _: Option<RelTypeId>,
+                _: AdjacencyDirection,
+                _: &PropertyFilter,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<(ScanControl, Option<ScanPruningReport>)> {
+                unreachable!()
+            }
+            fn visit_relationships_owned(
+                &self,
+                _: Option<RelTypeId>,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn scan_relationships_with_filter_pruning<'a>(
+                &'a self,
+                _: Option<RelTypeId>,
+                _: Option<&PropertyFilter>,
+            ) -> Result<PrunedRelationshipScan<'a>> {
+                unreachable!()
+            }
+            fn scan_nodes_with_filter_pruning<'a>(
+                &'a self,
+                _: &Catalog,
+                _: Option<LabelId>,
+                _: Option<&PropertyFilter>,
+            ) -> Result<PrunedNodeScan<'a>> {
+                unreachable!()
+            }
+        }
+
+        let budget = NonZeroUsize::new(256).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(
+            crate::QueryMemoryClass::ExternalRead,
+            "buffered-fallback",
+            budget,
+        );
+        let props = BTreeSet::new();
+
+        // 1. Early stop after row A keeps A alive during bind, drops A after bind,
+        //    and releases buffered row B on cleanup.
+        let reader_stop = BufferedFallbackReader {
+            ledger: &ledger,
+            budget_during_first_grow: Cell::new(0),
+            budget_after_first_consumer: Cell::new(0),
+            second_yielded: Cell::new(false),
+        };
+        let mut seen_stop = Vec::new();
+        let control = reader_stop
+            .visit_projected_nodes_with_lease(
+                None,
+                &props,
+                None,
+                &mut |bytes| admit_graph_read_lease(&account, None, bytes).map(Some),
+                &mut |node| {
+                    // Both A (64) and B (96) are live while consuming A.
+                    assert_eq!(ledger.snapshot().used_bytes, 160);
+                    seen_stop.push(node.id);
+                    Ok(ScanControl::Stop)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, ScanControl::Stop);
+        assert_eq!(seen_stop, vec![NodeId(1)]);
+        assert_eq!(reader_stop.budget_during_first_grow.get(), 160);
+        assert_eq!(reader_stop.budget_after_first_consumer.get(), 96);
+        assert!(!reader_stop.second_yielded.get());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Full scan consumes both A and B with accurate per-record live budget
+        //    at every step and zero residual budget after return.
+        let reader_all = BufferedFallbackReader {
+            ledger: &ledger,
+            budget_during_first_grow: Cell::new(0),
+            budget_after_first_consumer: Cell::new(0),
+            second_yielded: Cell::new(false),
+        };
+        let mut seen_all = Vec::new();
+        let control = reader_all
+            .visit_projected_nodes_with_lease(
+                None,
+                &props,
+                None,
+                &mut |bytes| admit_graph_read_lease(&account, None, bytes).map(Some),
+                &mut |node| {
+                    let expected_live = if node.id == NodeId(1) { 160 } else { 96 };
+                    assert_eq!(ledger.snapshot().used_bytes, expected_live);
+                    seen_all.push(node.id);
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, ScanControl::Continue);
+        assert_eq!(seen_all, vec![NodeId(1), NodeId(2)]);
+        assert!(reader_all.second_yielded.get());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 3. Returning Ok(None) on the second pre-admission cleanly releases row A.
+        let reader_none = BufferedFallbackReader {
+            ledger: &ledger,
+            budget_during_first_grow: Cell::new(0),
+            budget_after_first_consumer: Cell::new(0),
+            second_yielded: Cell::new(false),
+        };
+        let mut calls = 0usize;
+        let control = reader_none
+            .visit_projected_nodes_with_lease(
+                None,
+                &props,
+                None,
+                &mut |bytes| {
+                    calls += 1;
+                    if calls == 2 {
+                        assert_eq!(ledger.snapshot().used_bytes, 40);
+                        return Ok(None);
+                    }
+                    admit_graph_read_lease(&account, None, bytes).map(Some)
+                },
+                &mut |_| panic!("consumer must not run when second pre-admit stops"),
+            )
+            .unwrap();
+        assert_eq!(control, ScanControl::Stop);
+        assert_eq!(calls, 2);
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
