@@ -157,6 +157,29 @@ fn projected_graph_binding_memory_bytes<'a>(
     )
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProjectionSlotPolicy<'a> {
+    pub(crate) live_slots: Option<&'a std::collections::BTreeSet<String>>,
+    pub(crate) skip_slot_values: Option<&'a std::collections::BTreeSet<String>>,
+}
+
+fn is_skippable_slot_item(
+    item: &Projection,
+    binding: &Binding,
+    skip_slot_values: Option<&std::collections::BTreeSet<String>>,
+) -> bool {
+    skip_slot_values.is_some_and(|skip| {
+        matches!(
+            &item.expression,
+            ProjectionExpression::Variable { variable }
+                if variable == &item.name
+                    && skip.contains(variable)
+                    && !binding.values.contains_key(variable)
+                    && binding.nodes.contains_key(variable)
+        )
+    })
+}
+
 pub(crate) fn stream_projection_batches_with_liveness(
     items: &[Projection],
     input: &PhysicalPlan,
@@ -166,6 +189,33 @@ pub(crate) fn stream_projection_batches_with_liveness(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_projection_batches_with_slot_policy(
+        items,
+        input,
+        ProjectionSlotPolicy {
+            live_slots,
+            skip_slot_values: None,
+        },
+        source,
+        context,
+        execution_limit,
+        emit,
+    )
+}
+
+pub(crate) fn stream_projection_batches_with_slot_policy(
+    items: &[Projection],
+    input: &PhysicalPlan,
+    slot_policy: ProjectionSlotPolicy<'_>,
+    source: &mut dyn BindingBatchSource,
+    context: BatchExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let ProjectionSlotPolicy {
+        live_slots,
+        skip_slot_values,
+    } = slot_policy;
     runtime_checkpoint(context.task_context)?;
     let prepared_account = context.source_account("ProjectExec CASE dispatch");
     let prepared = PreparedProjectionExpressions::new(
@@ -180,6 +230,11 @@ pub(crate) fn stream_projection_batches_with_liveness(
         None
     } else {
         live_slots
+    };
+    let skip_slot_values = if preserves_annotations {
+        None
+    } else {
+        skip_slot_values
     };
     let output_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
@@ -226,6 +281,142 @@ pub(crate) fn stream_projection_batches_with_liveness(
             let graph = context.expression_graph();
             for mut binding in batch {
                 runtime_checkpoint(context.task_context)?;
+                if let Some(skip) = skip_slot_values {
+                    if items
+                        .iter()
+                        .all(|item| is_skippable_slot_item(item, &binding, Some(skip)))
+                    {
+                        let bytes = projected_graph_binding_memory_bytes(
+                            &binding,
+                            live_slots,
+                            std::iter::empty(),
+                        );
+                        if bytes <= context.memory.batch_payload_bytes.get()
+                            && projected.would_exceed_payload(bytes)
+                            && !projected.is_empty()
+                            && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
+                            == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        runtime_checkpoint(context.task_context)?;
+                        let mut out_nodes = binding.nodes;
+                        let mut out_relationships = binding.relationships;
+                        if let Some(live) = live_slots {
+                            out_nodes.retain_keys(live);
+                            out_relationships.retain_keys(live);
+                        }
+                        projected.push_admitted(
+                            Binding {
+                                values: BTreeMap::new(),
+                                nodes: out_nodes,
+                                relationships: out_relationships,
+                            },
+                            bytes,
+                        );
+                        if projected.is_full()
+                            && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        continue;
+                    }
+                    if items
+                        .iter()
+                        .any(|item| is_skippable_slot_item(item, &binding, Some(skip)))
+                    {
+                        let mut layout = working.reserve(prep_bytes)?;
+                        let mut eval_items: Vec<&Projection> = Vec::with_capacity(items.len());
+                        let mut values = InlineProjectedValues::with_capacity(items.len());
+                        for item in items {
+                            if is_skippable_slot_item(item, &binding, Some(skip)) {
+                                continue;
+                            }
+                            eval_items.push(item);
+                            values.push(prepared.evaluate_in_graph(
+                                &item.expression,
+                                context.catalog,
+                                &binding,
+                                Some(&working),
+                                context.observer,
+                                graph.as_ref(),
+                            )?);
+                        }
+                        let mut bytes = projected_graph_binding_memory_bytes(
+                            &binding,
+                            live_slots,
+                            eval_items
+                                .iter()
+                                .zip(values.iter())
+                                .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+                        );
+                        if bytes <= context.memory.batch_payload_bytes.get()
+                            && projected.would_exceed_payload(bytes)
+                            && !projected.is_empty()
+                        {
+                            drop(values);
+                            drop(layout);
+                            if projected.emit(&mut emit_projected)? == BatchControl::Stop {
+                                return Ok(BatchControl::Stop);
+                            }
+                            layout = working.reserve(prep_bytes)?;
+                            values = InlineProjectedValues::with_capacity(eval_items.len());
+                            for item in &eval_items {
+                                values.push(prepared.evaluate_in_graph(
+                                    &item.expression,
+                                    context.catalog,
+                                    &binding,
+                                    Some(&working),
+                                    context.observer,
+                                    graph.as_ref(),
+                                )?);
+                            }
+                            bytes = projected_graph_binding_memory_bytes(
+                                &binding,
+                                live_slots,
+                                eval_items
+                                    .iter()
+                                    .zip(values.iter())
+                                    .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+                            );
+                        }
+                        if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
+                            == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        runtime_checkpoint(context.task_context)?;
+                        let mut output = BTreeMap::new();
+                        for (item, value) in eval_items.iter().zip(values) {
+                            output.insert(item.name.clone(), value.into_owned());
+                        }
+                        drop(layout);
+                        let mut out_nodes = binding.nodes;
+                        let mut out_relationships = binding.relationships;
+                        if let Some(live) = live_slots {
+                            out_nodes.retain_keys(live);
+                            out_relationships.retain_keys(live);
+                        }
+                        projected.push_admitted(
+                            Binding {
+                                values: output,
+                                nodes: out_nodes,
+                                relationships: out_relationships,
+                            },
+                            bytes,
+                        );
+                        if projected.is_full()
+                            && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        continue;
+                    }
+                }
                 let mut layout = working.reserve(prep_bytes)?;
                 let mut values = InlineProjectedValues::with_capacity(items.len());
                 for item in items {
