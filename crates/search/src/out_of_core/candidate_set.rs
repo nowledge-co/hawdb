@@ -148,6 +148,7 @@ impl SearchOutOfCoreReader {
             .map(|context| context.memory.reserve(0))
             .transpose()?;
         let mut encoded = Vec::new();
+        let mut postings_buf = Vec::new();
         let visibility_only_filter = predicates.is_empty()
             && typed_predicates.is_empty()
             && !typed_predicates.is_unsatisfiable()
@@ -279,11 +280,17 @@ impl SearchOutOfCoreReader {
                             query,
                             metrics,
                             context,
+                            &mut postings_buf,
                             |id, vector_ordinal| append_entry(id, vector_ordinal, None, true, true),
                         )?;
-                    } else if let Some(selection) =
-                        self.select_postings_segment(artifact, segment, query, metrics, context)?
-                    {
+                    } else if let Some(selection) = self.select_postings_segment(
+                        artifact,
+                        segment,
+                        query,
+                        metrics,
+                        context,
+                        &mut postings_buf,
+                    )? {
                         prefiltered = true;
                         if !selection.is_empty() {
                             let residual_keys = residual_keys

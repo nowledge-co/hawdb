@@ -1079,6 +1079,7 @@ impl SearchOutOfCoreReader {
     /// `query` according to its postings. Returns `false` without visiting
     /// when the segment has no postings or a predicate's field is not
     /// indexed in it; the caller then scans its metadata.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn visit_postings_segment(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
@@ -1086,6 +1087,7 @@ impl SearchOutOfCoreReader {
         query: &Query<'_>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
+        postings_buf: &mut Vec<u8>,
         mut visit: impl FnMut(&str, Option<u64>) -> Result<()>,
     ) -> Result<bool> {
         let selected = self.with_postings_selection(
@@ -1094,6 +1096,7 @@ impl SearchOutOfCoreReader {
             query,
             metrics,
             context,
+            postings_buf,
             |postings, layout, selection| {
                 let checkpoint = || context.map_or(Ok(()), |context| context.checkpoint());
                 let mut vectors = 0u64;
@@ -1131,6 +1134,7 @@ impl SearchOutOfCoreReader {
         query: &Query<'_>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
+        postings_buf: &mut Vec<u8>,
     ) -> Result<Option<Selection>> {
         self.with_postings_selection(
             artifact,
@@ -1138,10 +1142,12 @@ impl SearchOutOfCoreReader {
             query,
             metrics,
             context,
+            postings_buf,
             |_, _, selection| Ok(selection),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_postings_selection<T>(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
@@ -1149,6 +1155,7 @@ impl SearchOutOfCoreReader {
         query: &Query<'_>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
+        postings_buf: &mut Vec<u8>,
         use_selection: impl FnOnce(&Segment<'_>, &SearchOutOfCoreSegmentLayout, Selection) -> Result<T>,
     ) -> Result<Option<T>> {
         let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
@@ -1160,8 +1167,26 @@ impl SearchOutOfCoreReader {
         if range.length > self.postings_byte_limit() {
             return Ok(None);
         }
-        let bytes = self.read_postings_range(artifact, segment, range, metrics, context)?;
-        let postings = Segment::parse(&bytes, segment, layout)?;
+        let owned_bytes;
+        let bytes: &[u8] = if context.is_some() {
+            owned_bytes = self.read_postings_range(artifact, segment, range, metrics, context)?;
+            &owned_bytes
+        } else {
+            super::read_out_of_core_payload_range_into(
+                &artifact.metadata_payload,
+                range,
+                segment.segment_id,
+                "postings",
+                metrics,
+                postings_buf,
+            )
+            .map_err(|error| artifact.locate(super::SegmentFile::Metadata, error))?;
+            metrics.metadata_segment_bytes_read = metrics
+                .metadata_segment_bytes_read
+                .saturating_add(range.length);
+            postings_buf.as_slice()
+        };
+        let postings = Segment::parse(bytes, segment, layout)?;
         let mut checkpoint = || context.map_or(Ok(()), |context| context.checkpoint());
         let Some(selection) = postings.select(
             query,
