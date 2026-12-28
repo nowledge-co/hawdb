@@ -160,18 +160,19 @@ impl GraphStore {
                 _ => None,
             };
             if let Some(values) = exact {
+                let property_key = self.property_name_interner.get(property);
                 for value in values {
                     descriptor.grow(0)?;
                     let Some(_key) = admit_key_copy(admit, property, value)? else {
                         return Ok(None);
                     };
                     record_index_entry_visit();
-                    let Some(property_key) = self.property_name_interner.get(property) else {
+                    let Some(property_key) = property_key.as_ref() else {
                         continue;
                     };
                     let Some(posting) = self.relationship_property_index.get(&(
                         rel_type,
-                        property_key,
+                        Arc::clone(property_key),
                         value.clone(),
                     )) else {
                         continue;
@@ -191,39 +192,41 @@ impl GraphStore {
                 let Some(_key) = admit_key_copy(admit, property, &Value::Null)? else {
                     return Ok(None);
                 };
-                // `property` followed by NUL is the least greater string, so the
-                // interval covers exactly this property's keys (and possibly a
-                // NULL key of that successor, which the property check skips).
-                let first = (rel_type, Arc::<str>::from(property.as_str()), Value::Null);
-                let last = (
-                    rel_type,
-                    Arc::<str>::from(format!("{property}\u{0}")),
-                    Value::Null,
-                );
-                for ((candidate_type, candidate_property, value), posting) in
-                    self.relationship_property_index.range(&first, &last)
-                {
-                    descriptor.grow(0)?;
-                    record_index_entry_visit();
-                    if *candidate_type != rel_type
-                        || candidate_property.as_ref() != property.as_str()
+                if let Some(property_key) = self.property_name_interner.get(property) {
+                    // `property` followed by NUL is the least greater string, so the
+                    // interval covers exactly this property's keys (and possibly a
+                    // NULL key of that successor, which the property check skips).
+                    let first = (rel_type, property_key, Value::Null);
+                    let last = (
+                        rel_type,
+                        Arc::<str>::from(format!("{property}\u{0}")),
+                        Value::Null,
+                    );
+                    for ((candidate_type, candidate_property, value), posting) in
+                        self.relationship_property_index.range(&first, &last)
                     {
-                        continue;
-                    }
-                    let matches = match filter {
-                        PropertyFilter::NotEq {
-                            value: expected, ..
-                        } => value != expected,
-                        PropertyFilter::IsNotNull { .. } => value != &Value::Null,
-                        PropertyFilter::Range { lower, upper, .. } => {
-                            range_bounds_match(value, lower.as_ref(), upper.as_ref())
+                        descriptor.grow(0)?;
+                        record_index_entry_visit();
+                        if *candidate_type != rel_type
+                            || candidate_property.as_ref() != property.as_str()
+                        {
+                            continue;
                         }
-                        _ => unreachable!(),
-                    };
-                    if matches {
-                        for id in posting.iter() {
-                            if !insert(*id)? {
-                                return Ok(None);
+                        let matches = match filter {
+                            PropertyFilter::NotEq {
+                                value: expected, ..
+                            } => value != expected,
+                            PropertyFilter::IsNotNull { .. } => value != &Value::Null,
+                            PropertyFilter::Range { lower, upper, .. } => {
+                                range_bounds_match(value, lower.as_ref(), upper.as_ref())
+                            }
+                            _ => unreachable!(),
+                        };
+                        if matches {
+                            for id in posting.iter() {
+                                if !insert(*id)? {
+                                    return Ok(None);
+                                }
                             }
                         }
                     }
@@ -374,15 +377,16 @@ impl GraphStore {
         for (property, values) in probes {
             let mut postings = Vec::with_capacity(values.len());
             let mut len = 0usize;
+            let property_key = self.property_name_interner.get(property);
             for value in values {
                 let Some(_key) = admit_key_copy(admit, property, value)? else {
                     return Ok(None);
                 };
                 record_index_entry_visit();
-                if let Some(property_key) = self.property_name_interner.get(property)
+                if let Some(property_key) = property_key.as_ref()
                     && let Some(posting) = self.relationship_property_index.get(&(
                         rel_type,
-                        property_key,
+                        Arc::clone(property_key),
                         value.clone(),
                     ))
                 {
@@ -481,13 +485,14 @@ impl GraphStore {
         let mut best = None;
         let mut best_len = None;
         for (estimate, property, values) in ranked {
+            let property_key = self.property_name_interner.get(property);
             let delta = values
                 .iter()
                 .filter_map(|value| {
-                    let property_key = self.property_name_interner.get(property)?;
+                    let property_key = property_key.as_ref()?;
                     self.relationship_property_index.get(&(
                         rel_type,
-                        property_key,
+                        Arc::clone(property_key),
                         (*value).clone(),
                     ))
                 })

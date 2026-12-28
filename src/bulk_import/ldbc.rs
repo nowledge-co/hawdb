@@ -262,17 +262,21 @@ pub fn ldbc_snb_interactive_v1_plan(
             continue;
         }
         let entries = fs::read_dir(&subdir).map_err(|error| {
-            HawDBError::Storage(format!(
-                "bulk import: read directory '{}': {error}",
-                subdir.display()
-            ))
+            HawDBError::or_stop(&error, || {
+                HawDBError::Storage(format!(
+                    "bulk import: read directory '{}': {error}",
+                    subdir.display()
+                ))
+            })
         })?;
         for entry in entries {
             let entry = entry.map_err(|error| {
-                HawDBError::Storage(format!(
-                    "bulk import: read entry in '{}': {error}",
-                    subdir.display()
-                ))
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "bulk import: read entry in '{}': {error}",
+                        subdir.display()
+                    ))
+                })
             })?;
             let path = entry.path();
             if path.is_file() && path.extension().is_some_and(|ext| ext == "csv") {

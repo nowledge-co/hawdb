@@ -1004,12 +1004,32 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         );
     }
 
-    pub fn rebalance_key(&mut self, key: &K) {
+    pub fn rebalance_key<Q: Ord + ?Sized>(&mut self, key: &Q)
+    where
+        K: Borrow<Q>,
+    {
         let Some(index) = self.segment_index(key) else {
             return;
         };
         let segments = &mut *self.segments;
         Self::split_oversized_segment(segments, index);
+    }
+
+    /// Replaces an existing key's value in place (preserving the stored key
+    /// allocation, e.g. `Arc<K>`) and splits the segment if the updated value
+    /// exceeds the target segment byte budget. Returns `Err(value)` when `key`
+    /// is not present so callers can move `value` into [`Self::insert`].
+    pub fn replace_existing<Q: Ord + ?Sized>(&mut self, key: &Q, value: V) -> Result<V, V>
+    where
+        K: Borrow<Q>,
+    {
+        let Some(mut existing) = self.get_mut(key) else {
+            return Err(value);
+        };
+        let previous = std::mem::replace(&mut *existing, value);
+        drop(existing);
+        self.rebalance_key(key);
+        Ok(previous)
     }
 
     pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<CowMapValueMut<'_, V>>

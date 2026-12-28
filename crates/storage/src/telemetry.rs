@@ -15,7 +15,7 @@
 //! Storage-owned telemetry records for durable protocol outcomes.
 
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 pub use hawdb_telemetry::*;
 
@@ -91,12 +91,24 @@ impl WalSyncMetricsSnapshot {
     }
 
     pub const fn total_count(self) -> u64 {
-        self.phases[0].count + self.phases[1].count + self.phases[2].count
+        self.phases[0]
+            .count
+            .saturating_add(self.phases[1].count)
+            .saturating_add(self.phases[2].count)
     }
 }
 
+/// Cache-line-aligned per-phase seqlock counters.
+///
+/// Writers serialize briefly on the odd parity bit of `seq` (~10 ns, negligible
+/// relative to WAL `sync_data` / directory sync barriers) while readers perform
+/// lock-free optimistic snapshots without blocking writers or each other. All
+/// payload fields are `AtomicU64` so concurrent reads remain data-race free
+/// under the Rust/C++20 memory model and ThreadSanitizer.
+#[repr(align(64))]
 #[derive(Debug, Default)]
 struct WalSyncPhaseCounters {
+    seq: AtomicU64,
     count: AtomicU64,
     failed_count: AtomicU64,
     sync_data_micros_total: AtomicU64,
@@ -110,49 +122,144 @@ struct WalSyncPhaseCounters {
 
 impl WalSyncPhaseCounters {
     fn record(&self, event: WalSyncTelemetry) {
-        self.count.fetch_add(1, Ordering::Relaxed);
+        let mut spins = 0u32;
+        let seq = loop {
+            let current = self.seq.load(Ordering::Acquire);
+            if current & 1 != 0 {
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(64) {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+                continue;
+            }
+            if self
+                .seq
+                .compare_exchange_weak(
+                    current,
+                    current.wrapping_add(1),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                break current;
+            }
+            std::hint::spin_loop();
+        };
+        // Release fence before payload stores pairs with the reader's acquire
+        // fence before re-checking `seq` (Boehm 2012): any reader observing a
+        // store below cannot subsequently observe the prior even `seq`.
+        fence(Ordering::Release);
+
+        let count = self.count.load(Ordering::Relaxed).saturating_add(1);
+        self.count.store(count, Ordering::Relaxed);
         if !event.success {
-            self.failed_count.fetch_add(1, Ordering::Relaxed);
+            let failed = self.failed_count.load(Ordering::Relaxed).saturating_add(1);
+            self.failed_count.store(failed, Ordering::Relaxed);
         }
+        let sync_data_total = self
+            .sync_data_micros_total
+            .load(Ordering::Relaxed)
+            .saturating_add(event.sync_data_micros);
         self.sync_data_micros_total
-            .fetch_add(event.sync_data_micros, Ordering::Relaxed);
+            .store(sync_data_total, Ordering::Relaxed);
+        let sync_data_max = self
+            .sync_data_micros_max
+            .load(Ordering::Relaxed)
+            .max(event.sync_data_micros);
         self.sync_data_micros_max
-            .fetch_max(event.sync_data_micros, Ordering::Relaxed);
+            .store(sync_data_max, Ordering::Relaxed);
+        let namespace_total = self
+            .namespace_sync_micros_total
+            .load(Ordering::Relaxed)
+            .saturating_add(event.namespace_sync_micros);
         self.namespace_sync_micros_total
-            .fetch_add(event.namespace_sync_micros, Ordering::Relaxed);
+            .store(namespace_total, Ordering::Relaxed);
+        let namespace_max = self
+            .namespace_sync_micros_max
+            .load(Ordering::Relaxed)
+            .max(event.namespace_sync_micros);
         self.namespace_sync_micros_max
-            .fetch_max(event.namespace_sync_micros, Ordering::Relaxed);
-        self.total_micros_total
-            .fetch_add(event.total_micros, Ordering::Relaxed);
-        self.total_micros_max
-            .fetch_max(event.total_micros, Ordering::Relaxed);
-        self.wal_bytes_total
-            .fetch_add(event.wal_bytes, Ordering::Relaxed);
+            .store(namespace_max, Ordering::Relaxed);
+        let total = self
+            .total_micros_total
+            .load(Ordering::Relaxed)
+            .saturating_add(event.total_micros);
+        self.total_micros_total.store(total, Ordering::Relaxed);
+        let total_max = self
+            .total_micros_max
+            .load(Ordering::Relaxed)
+            .max(event.total_micros);
+        self.total_micros_max.store(total_max, Ordering::Relaxed);
+        let wal_bytes = self
+            .wal_bytes_total
+            .load(Ordering::Relaxed)
+            .saturating_add(event.wal_bytes);
+        self.wal_bytes_total.store(wal_bytes, Ordering::Relaxed);
+
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
     fn snapshot(&self) -> WalSyncPhaseSnapshot {
-        WalSyncPhaseSnapshot {
-            count: self.count.load(Ordering::Relaxed),
-            failed_count: self.failed_count.load(Ordering::Relaxed),
-            sync_data_micros_total: self.sync_data_micros_total.load(Ordering::Relaxed),
-            sync_data_micros_max: self.sync_data_micros_max.load(Ordering::Relaxed),
-            namespace_sync_micros_total: self.namespace_sync_micros_total.load(Ordering::Relaxed),
-            namespace_sync_micros_max: self.namespace_sync_micros_max.load(Ordering::Relaxed),
-            total_micros_total: self.total_micros_total.load(Ordering::Relaxed),
-            total_micros_max: self.total_micros_max.load(Ordering::Relaxed),
-            wal_bytes_total: self.wal_bytes_total.load(Ordering::Relaxed),
+        let mut spins = 0u32;
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(64) {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+                continue;
+            }
+            let snap = WalSyncPhaseSnapshot {
+                count: self.count.load(Ordering::Relaxed),
+                failed_count: self.failed_count.load(Ordering::Relaxed),
+                sync_data_micros_total: self.sync_data_micros_total.load(Ordering::Relaxed),
+                sync_data_micros_max: self.sync_data_micros_max.load(Ordering::Relaxed),
+                namespace_sync_micros_total: self
+                    .namespace_sync_micros_total
+                    .load(Ordering::Relaxed),
+                namespace_sync_micros_max: self.namespace_sync_micros_max.load(Ordering::Relaxed),
+                total_micros_total: self.total_micros_total.load(Ordering::Relaxed),
+                total_micros_max: self.total_micros_max.load(Ordering::Relaxed),
+                wal_bytes_total: self.wal_bytes_total.load(Ordering::Relaxed),
+            };
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return snap;
+            }
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
     }
 }
 
-/// Lock-free per-[`WalSyncKind`] aggregator populated only when WAL sync
-/// telemetry or a root `TelemetrySink` is enabled (#2163).
+/// Seqlock-protected per-[`WalSyncKind`] aggregator populated only when WAL
+/// sync telemetry or a root `TelemetrySink` is enabled (#2163).
 #[derive(Debug, Default)]
 pub struct WalSyncMetrics {
+    enabled: AtomicBool,
     phases: [WalSyncPhaseCounters; WalSyncKind::ALL.len()],
 }
 
 impl WalSyncMetrics {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
     pub fn record(&self, event: WalSyncTelemetry) {
         self.phases[event.kind as usize].record(event);
     }
@@ -267,5 +374,121 @@ mod tests {
             }
         );
         assert!(!metrics.snapshot(false).enabled);
+    }
+
+    #[test]
+    fn wal_sync_metrics_saturates_totals_and_total_count() {
+        let metrics = WalSyncMetrics::default();
+        for kind in WalSyncKind::ALL {
+            metrics.record(WalSyncTelemetry {
+                kind,
+                success: false,
+                sync_data_micros: u64::MAX - 5,
+                namespace_sync_micros: u64::MAX - 5,
+                total_micros: u64::MAX - 5,
+                wal_bytes: u64::MAX - 5,
+                generation: 1,
+            });
+            metrics.record(WalSyncTelemetry {
+                kind,
+                success: false,
+                sync_data_micros: 100,
+                namespace_sync_micros: 100,
+                total_micros: 100,
+                wal_bytes: 100,
+                generation: 1,
+            });
+        }
+        let snap = metrics.snapshot(true);
+        assert_eq!(snap.total_count(), 6);
+        assert_eq!(snap.phase(WalSyncKind::Append).wal_bytes_total, u64::MAX);
+        assert_eq!(snap.phase(WalSyncKind::Append).total_micros_total, u64::MAX);
+
+        let maxed = WalSyncMetricsSnapshot {
+            enabled: true,
+            phases: [
+                WalSyncPhaseSnapshot {
+                    count: u64::MAX,
+                    ..WalSyncPhaseSnapshot::default()
+                },
+                WalSyncPhaseSnapshot {
+                    count: 10,
+                    ..WalSyncPhaseSnapshot::default()
+                },
+                WalSyncPhaseSnapshot::default(),
+            ],
+        };
+        assert_eq!(maxed.total_count(), u64::MAX);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wal_sync_metrics_concurrent_snapshots_never_tear() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let metrics = Arc::new(WalSyncMetrics::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..2u64)
+            .map(|worker| {
+                let metrics = Arc::clone(&metrics);
+                std::thread::spawn(move || {
+                    for i in 1..=20_000u64 {
+                        let sync_data = 10 + (i % 97);
+                        let ns = if i % 5 == 0 { 5 + (i % 31) } else { 0 };
+                        let total = sync_data + ns + 3;
+                        metrics.record(WalSyncTelemetry {
+                            kind: WalSyncKind::Append,
+                            success: (i + worker) % 3 != 0,
+                            sync_data_micros: sync_data,
+                            namespace_sync_micros: ns,
+                            total_micros: total,
+                            wal_bytes: 128,
+                            generation: 1,
+                        });
+                    }
+                })
+            })
+            .collect();
+
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let metrics = Arc::clone(&metrics);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let mut observations = 0usize;
+                    while !done.load(Ordering::Relaxed) || observations < 200 {
+                        let phase = metrics.snapshot(true).phase(WalSyncKind::Append);
+                        assert!(phase.failed_count <= phase.count);
+                        assert!(phase.sync_data_micros_max <= phase.sync_data_micros_total);
+                        assert!(
+                            phase.namespace_sync_micros_max <= phase.namespace_sync_micros_total
+                        );
+                        assert!(phase.total_micros_max <= phase.total_micros_total);
+                        assert!(
+                            phase
+                                .sync_data_micros_total
+                                .saturating_add(phase.namespace_sync_micros_total)
+                                <= phase.total_micros_total
+                        );
+                        assert!(phase.total_micros_max >= phase.sync_data_micros_max);
+                        assert!(phase.total_micros_max >= phase.namespace_sync_micros_max);
+                        assert_eq!(phase.wal_bytes_total, phase.count * 128);
+                        observations += 1;
+                    }
+                })
+            })
+            .collect();
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let final_phase = metrics.snapshot(true).phase(WalSyncKind::Append);
+        assert_eq!(final_phase.count, 40_000);
+        assert_eq!(final_phase.wal_bytes_total, 40_000 * 128);
     }
 }

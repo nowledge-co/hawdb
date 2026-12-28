@@ -140,6 +140,7 @@ pub(super) struct DurableStore {
     pub(super) wal_replay_start_lsn: u64,
     pub(super) next_lsn: u64,
     pub(super) wal_bytes: u64,
+    pub(super) synced_wal_bytes: u64,
     // Age of checkpoint debt, rather than time since the most recent write.
     // Reopening starts a fresh monotonic observation window; active writes
     // never move its beginning forward.
@@ -952,6 +953,7 @@ impl DurableStore {
             wal_replay_start_lsn: manifest.wal_replay_start_lsn,
             next_lsn: manifest.next_lsn,
             wal_bytes,
+            synced_wal_bytes: wal_bytes,
             wal_uncheckpointed_since: (wal_bytes > WAL_BINARY_FILE_HEADER_BYTES as u64)
                 .then(std::time::Instant::now),
             wal_tail_repair,

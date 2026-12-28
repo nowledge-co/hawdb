@@ -1123,6 +1123,7 @@ impl GraphStore {
     ) {
         let nodes = self.nodes.values().cloned().collect::<Vec<_>>();
         let mut statistics_eligible = true;
+        let mut property_key: Option<Arc<str>> = None;
         for node in nodes {
             if !node.labels.contains(&label_id) {
                 continue;
@@ -1140,12 +1141,11 @@ impl GraphStore {
             {
                 statistics_eligible = false;
             }
+            let key = Arc::clone(
+                property_key.get_or_insert_with(|| self.property_name_interner.intern(property)),
+            );
             self.property_index
-                .entry_or_default((
-                    label_id,
-                    self.property_name_interner.intern(property),
-                    value.clone(),
-                ))
+                .entry_or_default((label_id, key, value.clone()))
                 .insert(node.id);
         }
         if self.canonical_base_out_of_core {

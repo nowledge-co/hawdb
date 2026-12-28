@@ -293,10 +293,12 @@ impl TargetStage {
                     )));
                 }
                 let mut entries = fs::read_dir(destination).map_err(|error| {
-                    HawDBError::Storage(format!(
-                        "bulk import: inspect target '{}': {error}",
-                        destination.display()
-                    ))
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Storage(format!(
+                            "bulk import: inspect target '{}': {error}",
+                            destination.display()
+                        ))
+                    })
                 })?;
                 if entries.next().is_some() {
                     return Err(HawDBError::Storage(format!(
@@ -337,10 +339,12 @@ impl TargetStage {
                     SEQUENCE.fetch_add(1, Ordering::Relaxed)
                 ));
                 fs::create_dir(&staging).map_err(|error| {
-                    HawDBError::Storage(format!(
-                        "bulk import: create staging '{}': {error}",
-                        staging.display()
-                    ))
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Storage(format!(
+                            "bulk import: create staging '{}': {error}",
+                            staging.display()
+                        ))
+                    })
                 })?;
                 Ok(Self::NewPath {
                     staging,
@@ -442,16 +446,20 @@ impl Drop for TargetStage {
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<()> {
     let dir = File::open(path).map_err(|error| {
-        HawDBError::Storage(format!(
-            "bulk import: open directory '{}' for sync: {error}",
-            path.display()
-        ))
+        HawDBError::or_stop(&error, || {
+            HawDBError::Storage(format!(
+                "bulk import: open directory '{}' for sync: {error}",
+                path.display()
+            ))
+        })
     })?;
     dir.sync_all().map_err(|error| {
-        HawDBError::Storage(format!(
-            "bulk import: sync directory '{}': {error}",
-            path.display()
-        ))
+        HawDBError::or_stop(&error, || {
+            HawDBError::Storage(format!(
+                "bulk import: sync directory '{}': {error}",
+                path.display()
+            ))
+        })
     })
 }
 
@@ -466,10 +474,14 @@ fn open_reader(
     options: &BulkImportOptions,
 ) -> Result<CsvRecordReader<File>> {
     let file = File::open(path).map_err(|error| {
-        HawDBError::Storage(format!("bulk import: open '{}': {error}", path.display()))
+        HawDBError::or_stop(&error, || {
+            HawDBError::Storage(format!("bulk import: open '{}': {error}", path.display()))
+        })
     })?;
     let meta = file.metadata().map_err(|error| {
-        HawDBError::Storage(format!("bulk import: stat '{}': {error}", path.display()))
+        HawDBError::or_stop(&error, || {
+            HawDBError::Storage(format!("bulk import: stat '{}': {error}", path.display()))
+        })
     })?;
     if !meta.is_file() {
         return Err(HawDBError::Semantic(format!(

@@ -2311,6 +2311,7 @@ impl GraphStore {
             self.composite_property_index = CowSegmentedMap::default();
             self.full_text_property_index = CowSegmentedMap::default();
             self.relationship_property_index = CowSegmentedMap::default();
+            self.property_name_interner = crate::graph_index::PropertyNameInterner::default();
         }
         self.mount_relational_row_pages_for_recovery()?;
         self.install_prepared_relational_index_candidate(
