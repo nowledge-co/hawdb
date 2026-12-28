@@ -10184,23 +10184,32 @@ fn refresh_secondary_index_with_allocations(
             "table {table} is missing materialized index {index_name}"
         ))
     })?;
+    let target = SecondaryIndexTarget {
+        table,
+        index_name,
+        role,
+        predicate,
+        positions: &positions,
+        included_positions: &included_positions,
+        enforce_unique,
+        allocations,
+    };
+    let mut pending_context =
+        allocations.map(|context| crate::background::CheckpointDecodeContext {
+            work: context.work.clone(),
+            memory: Default::default(),
+        });
+    let mut pending_inserts: Option<Vec<(&RelationalKey, &RelationalRow)>> = None;
+    let single_key = keys.len() == 1;
     for primary_key in keys {
-        if secondary_index_entry_unchanged(
+        let change = classify_secondary_index_change(
             schema,
-            role,
-            predicate,
-            &positions,
-            &included_positions,
+            &target,
             previous_rows,
             next_rows,
             primary_key,
-        )? {
-            continue;
-        }
-        if let Some(previous_row) = previous_rows.and_then(|rows| rows.get(primary_key)) {
-            if !index_entry_includes_row_parts(schema, role, predicate, previous_row, &positions)? {
-                continue;
-            }
+        )?;
+        if let Some(previous_row) = change.remove {
             let key_context =
                 allocations.map(|context| crate::background::CheckpointDecodeContext {
                     work: context.work.clone(),
@@ -10221,94 +10230,147 @@ fn refresh_secondary_index_with_allocations(
                 None => postings.remove_posting(&index_key, primary_key),
             }
         }
+        if let Some(next_row) = change.insert {
+            if single_key {
+                insert_secondary_index_posting(&target, postings, primary_key, next_row)?;
+            } else {
+                let inserts = match pending_inserts.as_mut() {
+                    Some(inserts) => inserts,
+                    None => {
+                        let vec = match pending_context.as_mut() {
+                            Some(context) => context
+                                .vector_capacity(keys.len())
+                                .map_err(RelationalError::from_admission)?,
+                            None => Vec::with_capacity(keys.len()),
+                        };
+                        pending_inserts.insert(vec)
+                    }
+                };
+                inserts.push((primary_key, next_row));
+            }
+        }
     }
-    for primary_key in keys {
-        if secondary_index_entry_unchanged(
-            schema,
-            role,
-            predicate,
-            &positions,
-            &included_positions,
-            previous_rows,
-            next_rows,
-            primary_key,
-        )? {
-            continue;
+    if let Some(inserts) = pending_inserts {
+        for (primary_key, row) in inserts {
+            insert_secondary_index_posting(&target, postings, primary_key, row)?;
         }
-        let Some(row) = next_rows.get(primary_key) else {
-            continue;
-        };
-        if !index_entry_includes_row_parts(schema, role, predicate, row, &positions)? {
-            continue;
-        }
-        let key_context = allocations.map(|context| crate::background::CheckpointDecodeContext {
-            work: context.work.clone(),
-            memory: Default::default(),
-        });
-        let logical_key = row_key_with_allocations(row, &positions, key_context.as_ref())?;
-        if enforce_unique
-            && role.is_unique()
-            && postings
-                .prefix_primary_keys(&logical_key, 2)
-                .into_iter()
-                .any(|existing| existing != primary_key)
-        {
-            return Err(RelationalError::Constraint(format!(
-                "unique index {index_name} on table {table} has a duplicate key",
-            )));
-        }
-        let index_key = index_storage_key_with_allocations(
-            row,
-            &positions,
-            &included_positions,
-            key_context.as_ref(),
-        )?;
-        let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
-        postings.insert_posting_with_allocations(index_key, primary_key, allocations)?;
     }
     Ok(())
 }
 
-/// Returns `true` when `primary_key`'s secondary index entry (inclusion plus
-/// bit-exact indexed and included column values) is unchanged between
-/// `previous_rows` and `next_rows`, so both remove and insert passes can skip
-/// key allocations and CoW clones (#2163).
-#[allow(clippy::too_many_arguments)]
-fn secondary_index_entry_unchanged(
-    schema: &RelationalTableSchema,
+struct SecondaryIndexTarget<'a> {
+    table: &'a str,
+    index_name: &'a str,
     role: RelationalIndexRole,
-    predicate: Option<&RelationalPredicate>,
-    positions: &[usize],
-    included_positions: &[usize],
-    previous_rows: Option<&RelationalRowPages>,
-    next_rows: &RelationalRowPages,
+    predicate: Option<&'a RelationalPredicate>,
+    positions: &'a [usize],
+    included_positions: &'a [usize],
+    enforce_unique: bool,
+    allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+}
+
+struct SecondaryIndexKeyChange<'a> {
+    remove: Option<&'a RelationalRow>,
+    insert: Option<&'a RelationalRow>,
+}
+
+/// Classifies one key's secondary-index transition (inclusion plus bit-exact
+/// indexed and included column values) in a single row-lookup and predicate
+/// pass, skipping both remove and insert when unchanged (#2163).
+fn classify_secondary_index_change<'a>(
+    schema: &RelationalTableSchema,
+    target: &SecondaryIndexTarget<'_>,
+    previous_rows: Option<&'a RelationalRowPages>,
+    next_rows: &'a RelationalRowPages,
     primary_key: &RelationalKey,
-) -> Result<bool, RelationalError> {
-    let (Some(previous_row), Some(next_row)) = (
-        previous_rows.and_then(|rows| rows.get(primary_key)),
-        next_rows.get(primary_key),
-    ) else {
-        return Ok(false);
+) -> Result<SecondaryIndexKeyChange<'a>, RelationalError> {
+    let previous_row = match previous_rows.and_then(|rows| rows.get(primary_key)) {
+        Some(row)
+            if index_entry_includes_row_parts(
+                schema,
+                target.role,
+                target.predicate,
+                row,
+                target.positions,
+            )? =>
+        {
+            Some(row)
+        }
+        _ => None,
     };
-    let prev_included =
-        index_entry_includes_row_parts(schema, role, predicate, previous_row, positions)?;
-    let next_included =
-        index_entry_includes_row_parts(schema, role, predicate, next_row, positions)?;
-    if prev_included != next_included {
-        return Ok(false);
+    let next_row = match next_rows.get(primary_key) {
+        Some(row)
+            if index_entry_includes_row_parts(
+                schema,
+                target.role,
+                target.predicate,
+                row,
+                target.positions,
+            )? =>
+        {
+            Some(row)
+        }
+        _ => None,
+    };
+    if let (Some(previous), Some(next)) = (previous_row, next_row)
+        && target
+            .positions
+            .iter()
+            .chain(target.included_positions.iter())
+            .all(|&pos| {
+                matches!(
+                    (previous.values().get(pos), next.values().get(pos)),
+                    (Some(prev_val), Some(next_val))
+                        if resident_rows::values_bit_identical(prev_val, next_val)
+                )
+            })
+    {
+        return Ok(SecondaryIndexKeyChange {
+            remove: None,
+            insert: None,
+        });
     }
-    if !prev_included {
-        return Ok(true);
+    Ok(SecondaryIndexKeyChange {
+        remove: previous_row,
+        insert: next_row,
+    })
+}
+
+fn insert_secondary_index_posting(
+    target: &SecondaryIndexTarget<'_>,
+    postings: &mut RelationalIndexPages,
+    primary_key: &RelationalKey,
+    row: &RelationalRow,
+) -> Result<(), RelationalError> {
+    let key_context =
+        target
+            .allocations
+            .map(|context| crate::background::CheckpointDecodeContext {
+                work: context.work.clone(),
+                memory: Default::default(),
+            });
+    let logical_key = row_key_with_allocations(row, target.positions, key_context.as_ref())?;
+    if target.enforce_unique
+        && target.role.is_unique()
+        && postings
+            .prefix_primary_keys(&logical_key, 2)
+            .into_iter()
+            .any(|existing| existing != primary_key)
+    {
+        return Err(RelationalError::Constraint(format!(
+            "unique index {} on table {} has a duplicate key",
+            target.index_name, target.table
+        )));
     }
-    Ok(positions
-        .iter()
-        .chain(included_positions.iter())
-        .all(|&pos| {
-            resident_rows::values_bit_identical(
-                &previous_row.values()[pos],
-                &next_row.values()[pos],
-            )
-        }))
+    let index_key = index_storage_key_with_allocations(
+        row,
+        target.positions,
+        target.included_positions,
+        key_context.as_ref(),
+    )?;
+    let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
+    postings.insert_posting_with_allocations(index_key, primary_key, target.allocations)?;
+    Ok(())
 }
 
 fn clone_string_with_allocations(
@@ -10644,7 +10706,13 @@ fn capture_relational_index_changes_with_allocations(
                     (Some(previous), Some(next)) => positions
                         .iter()
                         .chain(included_positions.iter())
-                        .all(|position| previous.values()[*position] == next.values()[*position]),
+                        .all(|&position| {
+                            matches!(
+                                (previous.values().get(position), next.values().get(position)),
+                                (Some(prev_val), Some(next_val))
+                                    if resident_rows::values_bit_identical(prev_val, next_val)
+                            )
+                        }),
                     _ => false,
                 };
                 if equal {
