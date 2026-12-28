@@ -59,7 +59,7 @@ pub(in crate::out_of_core) fn load(
     )?;
     let mut values = BTreeMap::<String, SearchDocument>::new();
     let mut used = 0u64;
-    let mut decoder = None;
+    let mut metadata_scratch = super::super::metadata_blocks::MetadataBlockScratch::default();
     for ((layer, segment_id), ids) in &routes {
         checkpoint()?;
         let artifact = reader
@@ -114,7 +114,7 @@ pub(in crate::out_of_core) fn load(
                 metrics,
                 query.map(|query| query.memory),
                 query,
-                &mut decoder,
+                &mut metadata_scratch,
                 admit_owned,
             )?;
         } else {
