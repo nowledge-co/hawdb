@@ -460,6 +460,21 @@ impl<'a> AdmittedHashJoin<'a> {
         self.work
     }
 
+    /// Whether the build side has spilled to disk.
+    pub fn is_spilled(&self) -> bool {
+        self.build_run.is_some()
+    }
+
+    /// Checks whether an in-memory build partition contains a row with `hash`
+    /// matching `predicate`. Always returns `false` once the build has spilled.
+    pub fn contains_in_memory_match(
+        &self,
+        hash: u64,
+        predicate: impl Fn(&Binding) -> bool,
+    ) -> bool {
+        self.build_run.is_none() && self.table.hashed_values(hash).any(predicate)
+    }
+
     /// Current live tracked bytes held by this hash join's operator account and
     /// spill staging buffer.
     pub fn current_tracked_bytes(&self) -> usize {

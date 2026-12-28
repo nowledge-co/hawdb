@@ -152,6 +152,12 @@ fn graph_slot_entry_bytes(name: &str) -> usize {
         .saturating_add(std::mem::size_of::<NodeRecord>())
 }
 
+pub(crate) struct GraphMatchExecutionSpec<'a> {
+    pub(crate) program: &'a GraphMatchProgram,
+    pub(crate) input: Option<&'a PhysicalPlan>,
+    pub(crate) drop_import_column: bool,
+}
+
 pub(crate) fn stream_graph_match(
     program: &GraphMatchProgram,
     input: Option<&PhysicalPlan>,
@@ -161,6 +167,33 @@ pub(crate) fn stream_graph_match(
     limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_graph_match_spec(
+        GraphMatchExecutionSpec {
+            program,
+            input,
+            drop_import_column: false,
+        },
+        source,
+        store,
+        context,
+        limit,
+        emit,
+    )
+}
+
+pub(crate) fn stream_graph_match_spec(
+    spec: GraphMatchExecutionSpec<'_>,
+    source: &mut dyn BindingBatchSource,
+    store: &dyn GraphExecutionRead,
+    context: BatchExecutionContext<'_>,
+    limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let GraphMatchExecutionSpec {
+        program,
+        input,
+        drop_import_column,
+    } = spec;
     // Validate before reading input so empty streams cannot bypass shape checks.
     validate_program(program)?;
     let placed = PlacedPredicate::new(program)?;
@@ -185,6 +218,7 @@ pub(crate) fn stream_graph_match(
                 program,
                 join,
                 input,
+                drop_import_column,
             },
             source,
             store,

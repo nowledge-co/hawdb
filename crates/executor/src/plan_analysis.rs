@@ -146,6 +146,10 @@ pub(crate) struct PlanMemoryAnnotations {
     rel_property_projections: HashMap<usize, BTreeSet<String>>,
     /// Tighter projections for `GraphMatchExec` under late materialization.
     graph_match_overrides: HashMap<usize, GraphMatchProjectionOverride>,
+    /// `GraphMatchExec` hash joins whose imported map column is only needed to
+    /// extract the join key and is never read as a value column by the join or
+    /// any ancestor operator (#2341).
+    graph_match_drop_import_columns: HashSet<usize>,
     /// Deferred hydration to apply on surviving rows emitted by `TopNExec`/`LimitExec`.
     deferred_hydration: HashMap<usize, DeferredHydration>,
     /// `DistinctExec` nodes whose input is guaranteed ordered on all output value columns.
@@ -187,6 +191,7 @@ impl PlanMemoryAnnotations {
                 prune_root_project,
                 &mut annotations,
             );
+            clear_drop_import_under_distinct(root, false, &mut annotations);
         }
         analyze_ordering(root, catalog, store, &mut annotations);
         annotations
@@ -222,6 +227,11 @@ impl PlanMemoryAnnotations {
         plan: &PhysicalPlan,
     ) -> Option<&GraphMatchProjectionOverride> {
         self.graph_match_overrides.get(&plan_ptr(plan))
+    }
+
+    pub(crate) fn graph_match_drop_import_column(&self, plan: &PhysicalPlan) -> bool {
+        self.graph_match_drop_import_columns
+            .contains(&plan_ptr(plan))
     }
 
     pub(crate) fn deferred_hydration(&self, plan: &PhysicalPlan) -> Option<&DeferredHydration> {
@@ -330,6 +340,10 @@ pub(crate) fn active_graph_match_override(
     plan: &PhysicalPlan,
 ) -> Option<GraphMatchProjectionOverride> {
     with_active_annotations(|a| a.and_then(|a| a.graph_match_override(plan).cloned()))
+}
+
+pub(crate) fn active_graph_match_drop_import_column(plan: &PhysicalPlan) -> bool {
+    with_active_annotations(|a| a.is_some_and(|a| a.graph_match_drop_import_column(plan)))
 }
 
 pub(crate) fn active_deferred_hydration(plan: &PhysicalPlan) -> Option<DeferredHydration> {
@@ -1536,10 +1550,15 @@ fn analyze_demand(
             analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
         }
         PhysicalPlan::GraphMatchExec { program, input } => {
-            let (override_proj, input_demand) =
+            let (override_proj, drop_import_column, input_demand) =
                 compute_graph_match_override(program, &demand, has_deferred_ancestor);
             if let Some(ov) = override_proj {
                 annotations.graph_match_overrides.insert(plan_ptr(plan), ov);
+            }
+            if drop_import_column {
+                annotations
+                    .graph_match_drop_import_columns
+                    .insert(plan_ptr(plan));
             }
             if let Some(input) = input {
                 analyze_demand(
@@ -1787,7 +1806,7 @@ fn compute_graph_match_override(
     program: &GraphMatchProgram,
     demand: &Demand,
     has_deferred_ancestor: bool,
-) -> (Option<GraphMatchProjectionOverride>, Demand) {
+) -> (Option<GraphMatchProjectionOverride>, bool, Demand) {
     let own = program_demand(program);
     let bound: BTreeSet<String> = program
         .introduced
@@ -1881,7 +1900,54 @@ fn compute_graph_match_override(
             GraphEntityKind::Relationship => input_demand.whole(&import.column),
         }
     }
-    (override_proj, input_demand)
+    let drop_import_column = !has_deferred_ancestor
+        && program.hash_join.is_some()
+        && matches!(
+            program.imports.as_slice(),
+            [import]
+                if import.kind == GraphEntityKind::Node
+                    && import.variable == import.column
+                    && !matches!(total.0.get(&import.column), Some(Need::Whole))
+        );
+    (override_proj, drop_import_column, input_demand)
+}
+
+/// Clears `graph_match_drop_import_columns` beneath a `DistinctExec` that is
+/// not separated by a `ProjectExec` / `AggregateExec`, because `DistinctExec`
+/// compares every `Binding.values` entry implicitly.
+fn clear_drop_import_under_distinct(
+    plan: &PhysicalPlan,
+    under_opaque_values: bool,
+    annotations: &mut PlanMemoryAnnotations,
+) {
+    match plan {
+        PhysicalPlan::DistinctExec { input } => {
+            clear_drop_import_under_distinct(input, true, annotations);
+        }
+        PhysicalPlan::ProjectExec { input, .. } | PhysicalPlan::AggregateExec { input, .. } => {
+            clear_drop_import_under_distinct(input, false, annotations);
+        }
+        PhysicalPlan::GraphMatchExec { input, .. } => {
+            if under_opaque_values {
+                annotations
+                    .graph_match_drop_import_columns
+                    .remove(&plan_ptr(plan));
+            }
+            if let Some(input) = input {
+                clear_drop_import_under_distinct(input, under_opaque_values, annotations);
+            }
+        }
+        _ => match plan.children() {
+            PlanChildren::None => {}
+            PlanChildren::Unary(input) => {
+                clear_drop_import_under_distinct(input, under_opaque_values, annotations);
+            }
+            PlanChildren::Binary(left, right) => {
+                clear_drop_import_under_distinct(left, under_opaque_values, annotations);
+                clear_drop_import_under_distinct(right, under_opaque_values, annotations);
+            }
+        },
+    }
 }
 
 fn program_demand(program: &GraphMatchProgram) -> Demand {

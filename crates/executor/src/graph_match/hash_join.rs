@@ -187,6 +187,7 @@ struct JoinAdapter<'r, 'm, 'o> {
     probe_conjuncts: usize,
     introduced: &'r [String],
     optional: bool,
+    drop_import_column: bool,
     hash_state: RandomState,
     output: &'o mut AccountedBindingBatch,
     emit: &'o mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
@@ -326,11 +327,22 @@ impl AdmittedHashJoinAdapter for JoinAdapter<'_, '_, '_> {
         if build_id.is_none() || probe_key(probe, self.import)?.map(|(id, _)| id) != build_id {
             return Ok(AdmittedHashJoinCandidate::rejected());
         }
+        let skip_import_col =
+            self.drop_import_column && probe.values.contains_key(&self.import.column);
+        let probe_bytes = if skip_import_col {
+            binding_memory_bytes_without_value_key(probe, &self.import.column)
+        } else {
+            binding_memory_bytes(probe)
+        };
         let _lease = self
             .runtime
             .account
-            .reserve(binding_memory_bytes(probe).saturating_add(binding_memory_bytes(build)))?;
-        let mut row = probe.clone();
+            .reserve(probe_bytes.saturating_add(binding_memory_bytes(build)))?;
+        let mut row = if skip_import_col {
+            clone_binding_without_value_key(probe, &self.import.column)
+        } else {
+            probe.clone()
+        };
         row.nodes.extend_shared(&build.nodes);
         row.relationships.extend_shared(&build.relationships);
         for (name, value) in &build.values {
@@ -360,6 +372,7 @@ pub(super) struct GraphMatchHashJoinSpec<'a> {
     pub(super) program: &'a GraphMatchProgram,
     pub(super) join: &'a GraphMatchHashJoin,
     pub(super) input: &'a PhysicalPlan,
+    pub(super) drop_import_column: bool,
 }
 
 /// Runs `spec.program` as a hash join on `spec.join.key` over `spec.input`.
@@ -375,6 +388,7 @@ pub(super) fn stream_graph_match_hash_join(
         program,
         join,
         input,
+        drop_import_column,
     } = spec;
     let SplitProgram {
         build,
@@ -447,6 +461,7 @@ pub(super) fn stream_graph_match_hash_join(
         probe_conjuncts,
         introduced: &program.introduced,
         optional: program.optional,
+        drop_import_column,
         hash_state: RandomState::new(),
         output: &mut output,
         emit,
@@ -486,6 +501,12 @@ pub(super) fn stream_graph_match_hash_join(
         return Err(error);
     }
     table.finish_build()?;
+    // An in-memory build already indexes every build key by hash; drop the
+    // duplicate `HashSet<u64>` and release its lease before probing (#2341).
+    if !table.is_spilled() {
+        keys = None;
+        keys_lease.reset();
+    }
     let source_control = source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         for mut probe in batch {
             runtime_checkpoint(context.task_context)?;
@@ -494,8 +515,22 @@ pub(super) fn stream_graph_match_hash_join(
                 probe.relationships.discard(name);
                 probe.values.remove(name);
             }
+            let has_build_key = |id: u64| {
+                if let Some(set) = keys.as_ref() {
+                    set.contains(&id)
+                } else if !table.is_spilled() {
+                    table.contains_in_memory_match(adapter.hash(id), |build| {
+                        build
+                            .nodes
+                            .get(&join.key)
+                            .is_some_and(|node| node.id.0 == id)
+                    })
+                } else {
+                    false
+                }
+            };
             let control = match probe_key(&probe, adapter.import)? {
-                Some((id, _)) if keys.as_ref().is_some_and(|set| set.contains(&id)) => {
+                Some((id, _)) if has_build_key(id) => {
                     if adapter.probe_rejected(&probe)? {
                         adapter.visit_unmatched(&probe)?
                     } else {
@@ -508,7 +543,7 @@ pub(super) fn stream_graph_match_hash_join(
                         )?
                     }
                 }
-                Some((id, from_column)) if keys.is_none() => {
+                Some((id, from_column)) if keys.is_none() && table.is_spilled() => {
                     if from_column && !node_exists(store, &runtime, NodeId(id))? {
                         return Err(HawDBError::Execution(
                             "bound node disappeared during MATCH".to_string(),
@@ -560,4 +595,33 @@ pub(super) fn stream_graph_match_hash_join(
         return Ok(BatchControl::Stop);
     }
     Ok(control)
+}
+
+fn binding_memory_bytes_without_value_key(binding: &Binding, skip: &str) -> usize {
+    crate::binding::binding_memory_bytes_with_parts(
+        binding
+            .values
+            .iter()
+            .filter_map(|(name, value)| (name.as_str() != skip).then_some((name.as_str(), value))),
+        binding.nodes.iter(),
+        binding.relationships.iter(),
+    )
+}
+
+fn clone_binding_without_value_key(binding: &Binding, skip: &str) -> Binding {
+    let values = if binding.values.len() == 1 {
+        BTreeMap::new()
+    } else {
+        binding
+            .values
+            .iter()
+            .filter(|(name, _)| name.as_str() != skip)
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    };
+    Binding {
+        values,
+        nodes: binding.nodes.clone(),
+        relationships: binding.relationships.clone(),
+    }
 }
