@@ -1387,14 +1387,53 @@ fn split_project_under_limit_or_topn(
     })
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
+#[derive(Clone, Copy)]
+struct DemandWalk<'a> {
+    has_deferred_ancestor: bool,
+    prune_project_slots: bool,
+    under_opaque_values: bool,
+    skip_dropped_import: Option<&'a str>,
+}
+
 fn analyze_demand(
     plan: &PhysicalPlan,
-    mut demand: Demand,
+    demand: Demand,
     has_deferred_ancestor: bool,
     prune_project_slots: bool,
     annotations: &mut PlanMemoryAnnotations,
 ) {
+    analyze_demand_inner(
+        plan,
+        demand,
+        DemandWalk {
+            has_deferred_ancestor,
+            prune_project_slots,
+            under_opaque_values: false,
+            skip_dropped_import: None,
+        },
+        annotations,
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
+fn analyze_demand_inner(
+    plan: &PhysicalPlan,
+    mut demand: Demand,
+    walk: DemandWalk<'_>,
+    annotations: &mut PlanMemoryAnnotations,
+) {
+    let DemandWalk {
+        has_deferred_ancestor,
+        prune_project_slots,
+        under_opaque_values,
+        skip_dropped_import,
+    } = walk;
+    let next_walk = |has_deferred_ancestor, prune_project_slots, under_opaque_values| DemandWalk {
+        has_deferred_ancestor,
+        prune_project_slots,
+        under_opaque_values,
+        skip_dropped_import: None,
+    };
     match plan {
         PhysicalPlan::ProjectExec { items, input } => {
             // Any graph variable referenced above this ProjectExec must survive
@@ -1406,10 +1445,35 @@ fn analyze_demand(
                     .project_live_slots
                     .insert(plan_ptr(plan), live_slots);
             }
+            let skip_col = skip_dropped_import.filter(|col| {
+                !prune_project_slots
+                    || annotations
+                        .project_live_slots
+                        .get(&plan_ptr(plan))
+                        .is_none_or(|live| live.contains(*col))
+            });
             for item in items {
+                // Skip only the single same-name pass-through `Variable(col)`
+                // item whose `node_value` is dropped before `GraphMatchExec`;
+                // every other projection expression still records its full
+                // property / whole-node demand (#2341/#1615).
+                if skip_col.is_some_and(|col| {
+                    item.name == col
+                        && matches!(
+                            &item.expression,
+                            ProjectionExpression::Variable { variable } if variable == col
+                        )
+                }) {
+                    continue;
+                }
                 expression_demand(&item.expression, &mut demand);
             }
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, false),
+                annotations,
+            );
         }
         PhysicalPlan::AggregateExec {
             group_keys,
@@ -1445,27 +1509,34 @@ fn analyze_demand(
                 }
                 demand
             };
-            analyze_demand(
+            analyze_demand_inner(
                 input,
                 input_demand,
-                has_deferred_ancestor,
-                true,
+                next_walk(has_deferred_ancestor, true, false),
                 annotations,
             );
         }
         PhysicalPlan::FilterExec { predicate, input } => {
             predicate_demand(predicate, &mut demand);
-            analyze_demand(
+            analyze_demand_inner(
                 input,
                 demand,
-                has_deferred_ancestor,
-                prune_project_slots,
+                next_walk(
+                    has_deferred_ancestor,
+                    prune_project_slots,
+                    under_opaque_values,
+                ),
                 annotations,
             );
         }
         PhysicalPlan::SortExec { items, input } => {
             sort_items_demand(items, &mut demand);
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
         }
         PhysicalPlan::TopNExec { items, input, .. } => {
             let mut own = Demand::default();
@@ -1476,7 +1547,12 @@ fn analyze_demand(
                 annotations
                     .deferred_hydration
                     .insert(plan_ptr(plan), deferred);
-                analyze_demand(input, early, true, true, annotations);
+                analyze_demand_inner(
+                    input,
+                    early,
+                    next_walk(true, true, under_opaque_values),
+                    annotations,
+                );
             } else if let PhysicalPlan::ProjectExec {
                 items: proj_items,
                 input: subplan,
@@ -1499,10 +1575,20 @@ fn analyze_demand(
                 annotations
                     .deferred_hydration
                     .insert(plan_ptr(plan), split.deferred);
-                analyze_demand(subplan, split.early_demand, true, true, annotations);
+                analyze_demand_inner(
+                    subplan,
+                    split.early_demand,
+                    next_walk(true, true, false),
+                    annotations,
+                );
             } else {
                 demand.merge(&own);
-                analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+                analyze_demand_inner(
+                    input,
+                    demand,
+                    next_walk(has_deferred_ancestor, true, under_opaque_values),
+                    annotations,
+                );
             }
         }
         PhysicalPlan::LimitExec { limit, input, .. } => {
@@ -1517,7 +1603,12 @@ fn analyze_demand(
                 annotations
                     .deferred_hydration
                     .insert(plan_ptr(plan), deferred);
-                analyze_demand(input, early, true, prune_project_slots, annotations);
+                analyze_demand_inner(
+                    input,
+                    early,
+                    next_walk(true, prune_project_slots, under_opaque_values),
+                    annotations,
+                );
             } else if limit.is_some()
                 && let PhysicalPlan::ProjectExec {
                     items: proj_items,
@@ -1541,19 +1632,32 @@ fn analyze_demand(
                 annotations
                     .deferred_hydration
                     .insert(plan_ptr(plan), split.deferred);
-                analyze_demand(subplan, split.early_demand, true, true, annotations);
+                analyze_demand_inner(
+                    subplan,
+                    split.early_demand,
+                    next_walk(true, true, false),
+                    annotations,
+                );
             } else {
-                analyze_demand(
+                analyze_demand_inner(
                     input,
                     demand,
-                    has_deferred_ancestor,
-                    prune_project_slots,
+                    next_walk(
+                        has_deferred_ancestor,
+                        prune_project_slots,
+                        under_opaque_values,
+                    ),
                     annotations,
                 );
             }
         }
         PhysicalPlan::DistinctExec { input } => {
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, true),
+                annotations,
+            );
         }
         PhysicalPlan::UnwindRowsExec {
             expression,
@@ -1563,7 +1667,12 @@ fn analyze_demand(
         } => {
             demand.0.remove(variable);
             expression_demand(expression, &mut demand);
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
         }
         PhysicalPlan::GraphMatchExec { program, input } => {
             let (override_proj, drop_import_column, input_demand) =
@@ -1577,11 +1686,20 @@ fn analyze_demand(
                     .insert(plan_ptr(plan));
             }
             if let Some(input) = input {
-                analyze_demand(
+                let skip_dropped_import = if drop_import_column && !under_opaque_values {
+                    dropped_import_project_column(program, input)
+                } else {
+                    None
+                };
+                analyze_demand_inner(
                     input,
                     input_demand,
-                    has_deferred_ancestor,
-                    true,
+                    DemandWalk {
+                        has_deferred_ancestor,
+                        prune_project_slots: true,
+                        under_opaque_values,
+                        skip_dropped_import,
+                    },
                     annotations,
                 );
             }
@@ -1622,7 +1740,12 @@ fn analyze_demand(
                 demand.0.remove(target_variable);
             }
             demand.identity(source_variable);
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
         }
         PhysicalPlan::AdjacencyExistsExec {
             source_variable,
@@ -1632,7 +1755,12 @@ fn analyze_demand(
         } => {
             demand.identity(source_variable);
             demand.identity(target_variable);
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
         }
         PhysicalPlan::OptionalDegreeExec {
             source_variable,
@@ -1642,7 +1770,12 @@ fn analyze_demand(
         } => {
             demand.0.remove(alias);
             demand.identity(source_variable);
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
         }
         PhysicalPlan::NodeColumnLookupExec {
             column,
@@ -1667,7 +1800,12 @@ fn analyze_demand(
             }
             demand.0.remove(variable);
             demand.whole(column);
-            analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                input,
+                demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
         }
         PhysicalPlan::HashJoinExec {
             left_key,
@@ -1679,41 +1817,55 @@ fn analyze_demand(
             left_demand.property(&left_key.variable, &left_key.property);
             let mut right_demand = demand;
             right_demand.property(&right_key.variable, &right_key.property);
-            analyze_demand(left, left_demand, has_deferred_ancestor, true, annotations);
-            analyze_demand(
+            analyze_demand_inner(
+                left,
+                left_demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
+            analyze_demand_inner(
                 right,
                 right_demand,
-                has_deferred_ancestor,
-                true,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
                 annotations,
             );
         }
         PhysicalPlan::UnionAllExec { left, right } => {
             // Each branch has the same output contract as its parent.
-            analyze_demand(
+            analyze_demand_inner(
                 left,
                 demand.clone(),
-                has_deferred_ancestor,
-                prune_project_slots,
+                next_walk(
+                    has_deferred_ancestor,
+                    prune_project_slots,
+                    under_opaque_values,
+                ),
                 annotations,
             );
-            analyze_demand(
+            analyze_demand_inner(
                 right,
                 demand,
-                has_deferred_ancestor,
-                prune_project_slots,
+                next_walk(
+                    has_deferred_ancestor,
+                    prune_project_slots,
+                    under_opaque_values,
+                ),
                 annotations,
             );
         }
         PhysicalPlan::NodeCartesianProductExec { left, right } => {
-            analyze_demand(
+            analyze_demand_inner(
                 left,
                 demand.clone(),
-                has_deferred_ancestor,
-                true,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
                 annotations,
             );
-            analyze_demand(right, demand, has_deferred_ancestor, true, annotations);
+            analyze_demand_inner(
+                right,
+                demand,
+                next_walk(has_deferred_ancestor, true, under_opaque_values),
+                annotations,
+            );
         }
         PhysicalPlan::GraphSeedScan {
             variable,
@@ -1966,6 +2118,39 @@ fn clear_drop_import_under_distinct(
     }
 }
 
+/// Returns the single same-name node import column when `input` is a
+/// `ProjectExec` with unique output names that passes `import.column` through
+/// verbatim (`WITH f`). Shared between `analyze_demand_inner` and
+/// `mark_skip_dropped_import_node_values` so demand narrowing and `node_value`
+/// skipping never diverge (#2341/#1615).
+fn dropped_import_project_column<'a>(
+    program: &'a GraphMatchProgram,
+    input: &PhysicalPlan,
+) -> Option<&'a str> {
+    let [import] = program.imports.as_slice() else {
+        return None;
+    };
+    if import.kind != GraphEntityKind::Node || import.variable != import.column {
+        return None;
+    }
+    let PhysicalPlan::ProjectExec { items, .. } = input else {
+        return None;
+    };
+    let unique_names = !items.iter().enumerate().any(|(index, item)| {
+        items[..index]
+            .iter()
+            .any(|previous| previous.name == item.name)
+    });
+    let passes_import = items.iter().any(|item| {
+        item.name == import.column
+            && matches!(
+                &item.expression,
+                ProjectionExpression::Variable { variable } if variable == &import.column
+            )
+    });
+    (unique_names && passes_import).then_some(import.column.as_str())
+}
+
 /// Marks `ProjectExec` nodes directly feeding a `GraphMatchExec` in
 /// `graph_match_drop_import_columns` so same-name pass-through
 /// `Variable { variable }` items skip materializing `node_value` into
@@ -1980,32 +2165,17 @@ fn mark_skip_dropped_import_node_values(
         input: Some(input),
     } = plan
         && annotations.graph_match_drop_import_column(plan)
-        && let [import] = program.imports.as_slice()
-        && import.kind == GraphEntityKind::Node
-        && import.variable == import.column
-        && let PhysicalPlan::ProjectExec { items, .. } = input.as_ref()
+        && let Some(column) = dropped_import_project_column(program, input)
     {
-        let unique_names = !items.iter().enumerate().any(|(index, item)| {
-            items[..index]
-                .iter()
-                .any(|previous| previous.name == item.name)
-        });
-        let passes_import = items.iter().any(|item| {
-            item.name == import.column
-                && matches!(
-                    &item.expression,
-                    ProjectionExpression::Variable { variable } if variable == &import.column
-                )
-        });
         let retains_slot = annotations
             .project_live_slots(input)
-            .is_none_or(|live| live.contains(&import.column));
-        if unique_names && passes_import && retains_slot {
+            .is_none_or(|live| live.contains(column));
+        if retains_slot {
             annotations
                 .project_skip_slot_values
                 .entry(plan_ptr(input))
                 .or_default()
-                .insert(import.column.clone());
+                .insert(column.to_owned());
         }
     }
     match plan.children() {

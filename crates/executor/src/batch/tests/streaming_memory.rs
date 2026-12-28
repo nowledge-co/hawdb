@@ -3847,3 +3847,227 @@ fn skip_dropped_import_node_value_preserves_semantics_and_skips_materialization(
     assert_eq!(out[2].nodes.get("f").map(|n| n.id), Some(NodeId(2)));
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn dropped_gm_import_preserves_projected_scan_demand_and_sibling_needs() {
+    use hawdb_plan_cypher::{
+        GraphBindingImport, GraphEntityKind, GraphMatchHashJoin, GraphMatchNode, GraphMatchProgram,
+        GraphMatchStep, Projection, ProjectionExpression,
+    };
+
+    let mut catalog = Catalog::default();
+    let person = catalog.get_or_create_label("Person");
+    let store = store::ReadFixture {
+        supports_projected_node_scans: true,
+        nodes: vec![
+            NodeRecord {
+                id: NodeId(1),
+                labels: [person].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(10)),
+                    ("extra".into(), Value::String("keep".into())),
+                    ("unused".into(), Value::String("drop".into())),
+                ]),
+            },
+            NodeRecord {
+                id: NodeId(2),
+                labels: [person].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(20)),
+                    ("extra".into(), Value::String("also".into())),
+                    ("unused".into(), Value::String("drop2".into())),
+                ]),
+            },
+        ],
+        relationships: Vec::new(),
+        ..Default::default()
+    };
+    let make_program = |projected_props: &[&str]| GraphMatchProgram {
+        imports: vec![GraphBindingImport {
+            variable: "f".into(),
+            column: "f".into(),
+            kind: GraphEntityKind::Node,
+        }],
+        introduced: Vec::new(),
+        projected_nodes: BTreeMap::from([(
+            "f".into(),
+            projected_props.iter().map(|s| (*s).to_string()).collect(),
+        )]),
+        projected_relationships: BTreeMap::new(),
+        steps: vec![GraphMatchStep::Node(GraphMatchNode {
+            variable: "f".into(),
+            label: "Person".into(),
+            properties: BTreeMap::new(),
+        })],
+        predicate: None,
+        predicate_steps: Vec::new(),
+        edge_predicates: Vec::new(),
+        optional: false,
+        hash_join: Some(GraphMatchHashJoin {
+            key: "f".into(),
+            build_conjuncts: Vec::new(),
+            residual_order: Vec::new(),
+            residual_placed: 0,
+            probe_conjuncts: 0,
+        }),
+        id_set_conjuncts: Vec::new(),
+        seeded_union: Vec::new(),
+    };
+    let build_plan =
+        |inner_items: Vec<Projection>, outer_items: Vec<Projection>, wrap_distinct: bool| {
+            let gm = PhysicalPlan::GraphMatchExec {
+                program: make_program(&["id"]),
+                input: Some(Box::new(PhysicalPlan::ProjectExec {
+                    items: inner_items,
+                    input: Box::new(PhysicalPlan::SeqNodeScan {
+                        variable: "f".into(),
+                        label: "Person".into(),
+                    }),
+                })),
+            };
+            let middle = if wrap_distinct {
+                PhysicalPlan::DistinctExec {
+                    input: Box::new(gm),
+                }
+            } else {
+                gm
+            };
+            PhysicalPlan::ProjectExec {
+                items: outer_items,
+                input: Box::new(middle),
+            }
+        };
+    fn inner_scan(plan: &PhysicalPlan) -> &PhysicalPlan {
+        let mut cursor = plan;
+        loop {
+            match cursor {
+                PhysicalPlan::SeqNodeScan { .. } => return cursor,
+                PhysicalPlan::ProjectExec { input, .. }
+                | PhysicalPlan::DistinctExec { input }
+                | PhysicalPlan::GraphMatchExec {
+                    input: Some(input), ..
+                } => cursor = input.as_ref(),
+                other => panic!("unexpected plan node: {other:?}"),
+            }
+        }
+    }
+    let pass_f = Projection {
+        name: "f".into(),
+        expression: ProjectionExpression::Variable {
+            variable: "f".into(),
+        },
+    };
+    let ret_fid = Projection {
+        name: "fid".into(),
+        expression: ProjectionExpression::Property {
+            variable: "f".into(),
+            property: "id".into(),
+        },
+    };
+
+    // (a) `WITH f MATCH (f)... RETURN f.id` keeps Need::Properties({"id"}).
+    let proj_plan = build_plan(vec![pass_f.clone()], vec![ret_fid.clone()], false);
+    let ann_proj =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&proj_plan, &catalog, &store, true);
+    assert_eq!(
+        ann_proj.node_property_projection(inner_scan(&proj_plan)),
+        Some(&std::collections::BTreeSet::from(["id".to_string()]))
+    );
+
+    // (b) `WITH f, f AS m` (sibling whole-node expression) still promotes `f` to Need::Whole (None).
+    let whole_plan = build_plan(
+        vec![
+            pass_f.clone(),
+            Projection {
+                name: "m".into(),
+                expression: ProjectionExpression::Variable {
+                    variable: "f".into(),
+                },
+            },
+        ],
+        vec![
+            ret_fid.clone(),
+            Projection {
+                name: "m".into(),
+                expression: ProjectionExpression::Column("m".into()),
+            },
+        ],
+        false,
+    );
+    let ann_whole =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&whole_plan, &catalog, &store, true);
+    assert_eq!(
+        ann_whole.node_property_projection(inner_scan(&whole_plan)),
+        None
+    );
+
+    // (c) `WITH f, f.extra AS e` merges sibling property demand -> {"extra", "id"}.
+    let merge_plan = build_plan(
+        vec![
+            pass_f.clone(),
+            Projection {
+                name: "e".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "f".into(),
+                    property: "extra".into(),
+                },
+            },
+        ],
+        vec![
+            ret_fid.clone(),
+            Projection {
+                name: "e".into(),
+                expression: ProjectionExpression::Column("e".into()),
+            },
+        ],
+        false,
+    );
+    let ann_merge =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&merge_plan, &catalog, &store, true);
+    assert_eq!(
+        ann_merge.node_property_projection(inner_scan(&merge_plan)),
+        Some(&std::collections::BTreeSet::from([
+            "extra".to_string(),
+            "id".to_string(),
+        ]))
+    );
+
+    // (d) Unseparated DistinctExec above GraphMatchExec disables skipping -> Need::Whole.
+    let distinct_plan = build_plan(vec![pass_f.clone()], vec![ret_fid], true);
+    let ann_distinct = crate::plan_analysis::PlanMemoryAnnotations::analyze(
+        &distinct_plan,
+        &catalog,
+        &store,
+        true,
+    );
+    assert_eq!(
+        ann_distinct.node_property_projection(inner_scan(&distinct_plan)),
+        None
+    );
+
+    // (e) Zero-property `RETURN id(f)` keeps empty projected property set.
+    let labels_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "fid".into(),
+            expression: ProjectionExpression::Id {
+                variable: "f".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::GraphMatchExec {
+            program: make_program(&[]),
+            input: Some(Box::new(PhysicalPlan::ProjectExec {
+                items: vec![pass_f],
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "f".into(),
+                    label: "Person".into(),
+                }),
+            })),
+        }),
+    };
+    let ann_labels =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&labels_plan, &catalog, &store, true);
+    assert_eq!(
+        ann_labels.node_property_projection(inner_scan(&labels_plan)),
+        Some(&std::collections::BTreeSet::new())
+    );
+}
