@@ -1683,10 +1683,10 @@ impl RelationalReplayAccessTracker {
 
     fn record_changed_keys(
         &mut self,
-        changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
+        changed_keys: &ChangedKeysMap,
     ) -> Result<(), RelationalError> {
-        for (table, keys) in changed_keys {
-            for primary_key in keys {
+        for (table, keys) in changed_keys.iter() {
+            for primary_key in keys.iter() {
                 self.record(table, primary_key)?;
             }
         }
@@ -2971,7 +2971,7 @@ fn next_relational_schema_epoch() -> u64 {
 pub struct RelationalState {
     schemas: crate::cow::CowSegment<BTreeMap<String, Arc<RelationalSchemaData>>>,
     schema_epoch: u64,
-    segments: crate::cow::CowSegment<BTreeMap<String, Arc<RelationalTableSegment>>>,
+    segments: crate::cow::CowSegment<BTreeMap<Arc<str>, Arc<RelationalTableSegment>>>,
     overflow_segments: BTreeMap<Sha256Digest, RelationalOverflowSegment>,
     materialized_index_postings_resident: bool,
     materialized_rows_resident: bool,
@@ -3143,7 +3143,7 @@ impl RelationalState {
         self.schemas.insert(name.clone(), Arc::new(schema.into()));
         self.bump_schema_epoch();
         self.segments.insert(
-            name.clone(),
+            Arc::from(name.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id,
                 rows: RelationalRowPages::from_map(keyed),
@@ -3208,13 +3208,13 @@ impl RelationalState {
             work: work.clone(),
             memory: Default::default(),
         };
-        reserve_tree::<String, Arc<RelationalTableSegment>>(
+        reserve_tree::<Arc<str>, Arc<RelationalTableSegment>>(
             self.segments.len(),
             &segment_allocations,
         )?;
         segment_allocations
             .reserve(crate::cow::CowSegment::<
-                BTreeMap<String, Arc<RelationalTableSegment>>,
+                BTreeMap<Arc<str>, Arc<RelationalTableSegment>>,
             >::checkpoint_ownership_bytes())
             .map_err(admission)?;
         reserve_tree::<Sha256Digest, RelationalOverflowSegment>(
@@ -3256,9 +3256,8 @@ impl RelationalState {
             schema_allocations.memory.into_inner(),
         );
         for (name, segment) in self.segments.iter() {
-            let name = segment_allocations.string(name).map_err(admission)?;
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
-            segments.insert(name, segment.clone());
+            segments.insert(Arc::clone(name), segment.clone());
             unit.finish();
         }
         let segments = crate::cow::CowSegment::from_checkpoint_value(
@@ -3361,7 +3360,7 @@ impl RelationalState {
         let counts = self
             .segments
             .iter()
-            .map(|(table, segment)| (table.clone(), segment.rows.len()))
+            .map(|(table, segment)| (table.as_ref().to_owned(), segment.rows.len()))
             .collect::<BTreeMap<_, _>>();
         self.detached_total_row_count = counts.values().copied().sum();
         self.detached_row_bytes = self.estimated_materialized_row_bytes();
@@ -3452,7 +3451,7 @@ impl RelationalState {
                 )));
             }
             segments.insert(
-                table.table.clone(),
+                Arc::from(table.table.as_str()),
                 Arc::new(RelationalTableSegment {
                     last_row_id: table.last_row_id,
                     ..Default::default()
@@ -3529,8 +3528,12 @@ impl RelationalState {
             ));
         }
         for (table, last_row_id) in allocators {
-            Arc::make_mut(self.segments.get_mut(&table).expect("validated table")).last_row_id =
-                last_row_id;
+            Arc::make_mut(
+                self.segments
+                    .get_mut(table.as_str())
+                    .expect("validated table"),
+            )
+            .last_row_id = last_row_id;
         }
         self.detached_total_row_count = total;
         self.detached_row_counts = counts.into();
@@ -5479,7 +5482,7 @@ impl RelationalState {
             let node_bytes =
                 crate::cow::checkpoint_tree_node_bytes::<String, Arc<RelationalSchemaData>>()
                     .checked_add(crate::cow::checkpoint_tree_node_bytes::<
-                        String,
+                        Arc<str>,
                         Arc<RelationalTableSegment>,
                     >())
                     .and_then(|bytes| bytes.checked_mul(nodes))
@@ -5494,7 +5497,7 @@ impl RelationalState {
                 .map_err(admission)?;
             context
                 .reserve(crate::cow::CowSegment::<
-                    BTreeMap<String, Arc<RelationalTableSegment>>,
+                    BTreeMap<Arc<str>, Arc<RelationalTableSegment>>,
                 >::checkpoint_ownership_bytes())
                 .map_err(admission)?;
             context
@@ -5515,16 +5518,16 @@ impl RelationalState {
                         .map_err(admission)?;
                     (
                         context.string(table).map_err(admission)?,
-                        context.string(table).map_err(admission)?,
+                        clone_arc_str_with_allocations(table, Some(context))?,
                     )
                 }
-                None => (table.clone(), table.clone()),
+                None => (table.clone(), Arc::from(table.as_str())),
             };
             schemas.insert(schema_name, schema.clone());
             segments.insert(
                 segment_name,
                 Arc::new(RelationalTableSegment {
-                    last_row_id: self.segments[table].last_row_id,
+                    last_row_id: self.segments[table.as_str()].last_row_id,
                     ..Default::default()
                 }),
             );
@@ -5608,7 +5611,7 @@ impl RelationalState {
             if schema.primary_key.is_empty() {
                 validate_hidden_row_handle(
                     &hydrated.primary_key,
-                    self.segments[&hydrated.table].last_row_id,
+                    self.segments[hydrated.table.as_str()].last_row_id,
                 )?;
             }
             if !schema.primary_key.is_empty()
@@ -5624,7 +5627,7 @@ impl RelationalState {
             }
             let segment = Arc::make_mut(
                 segments
-                    .get_mut(&hydrated.table)
+                    .get_mut(hydrated.table.as_str())
                     .expect("known sparse recovery table has a workspace segment"),
             );
             let replaced = if let Some(context) = &workspace_allocations {
@@ -5940,8 +5943,11 @@ impl RelationalState {
         };
         let counts = &mut *metadata.detached_row_counts;
         for table in self.schemas.keys() {
-            let segment = metadata.segments.get_mut(table).expect("known table");
-            let last_row_id = after.segments[table].last_row_id;
+            let segment = metadata
+                .segments
+                .get_mut(table.as_str())
+                .expect("known table");
+            let last_row_id = after.segments[table.as_str()].last_row_id;
             if segment.last_row_id != last_row_id {
                 if let Some(work) = work {
                     *segment = segment.checkpoint_clone(work)?;
@@ -5950,13 +5956,13 @@ impl RelationalState {
             }
             let before_count = before
                 .segments
-                .get(table)
+                .get(table.as_str())
                 .expect("sparse recovery workspace covers every table")
                 .rows
                 .len();
             let after_count = after
                 .segments
-                .get(table)
+                .get(table.as_str())
                 .expect("staged sparse recovery workspace covers every table")
                 .rows
                 .len();
@@ -6946,7 +6952,9 @@ fn transaction_uses_primary_key_predicate_lookup(
             state.segments.iter().any(|(table, segment)| {
                 transaction.writes.iter().any(|write| match write {
                     RelationalWrite::UpdateWhere { table: target, .. }
-                    | RelationalWrite::DeleteWhere { table: target, .. } => target == table,
+                    | RelationalWrite::DeleteWhere { table: target, .. } => {
+                        target.as_str() == table.as_ref()
+                    }
                     _ => false,
                 }) && segment.rows.iter().any(|(key, _)| {
                     access
@@ -6954,7 +6962,8 @@ fn transaction_uses_primary_key_predicate_lookup(
                         .binary_search_by(|entry| {
                             entry
                                 .table
-                                .cmp(table)
+                                .as_str()
+                                .cmp(table.as_ref())
                                 .then_with(|| entry.primary_key.cmp(key))
                         })
                         .is_err()
@@ -7533,8 +7542,8 @@ struct DeleteCascadeContext<'a> {
     admitted_payload_bytes: usize,
     unbounded_delete_rows: usize,
     unbounded_delete_payload_bytes: usize,
-    changed_keys: &'a mut BTreeMap<String, BTreeSet<RelationalKey>>,
-    touched: &'a mut BTreeSet<String>,
+    changed_keys: &'a mut ChangedKeysMap,
+    touched: &'a mut TouchedTables,
     replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
     checkpoint_allocations: Option<&'a crate::background::CheckpointDecodeContext>,
     queue_allocations: Option<&'a crate::background::CheckpointDecodeContext>,
@@ -7661,7 +7670,7 @@ fn apply_delete_cascades(
                 &foreign_key.columns,
                 child_context.as_ref(),
             )?;
-            let child_segment = state.segments.get(&child_table).ok_or_else(|| {
+            let child_segment = state.segments.get(child_table.as_str()).ok_or_else(|| {
                 RelationalError::Schema(format!(
                     "missing row segment for child table {child_table} during delete cascade"
                 ))
@@ -7731,14 +7740,22 @@ fn apply_delete_cascades(
                 if let Some(tracker) = replay_access_tracker.as_deref_mut() {
                     tracker.record(&child_table, &key)?;
                 }
-                let changed = changed_table_keys_with_allocations(
+                let mut changed = changed_table_keys_small_with_allocations(
                     changed_keys,
                     &child_table,
                     checkpoint_allocations,
                 )?;
-                insert_changed_key_with_allocations(changed, &key, checkpoint_allocations)?;
-                insert_table_name_with_allocations(touched, &child_table, checkpoint_allocations)?;
-                let segment = mutable_segment_with_allocations(state.segments.get_mut(&child_table).ok_or_else(|| {
+                insert_changed_key_small_with_allocations(
+                    &mut changed,
+                    &key,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    touched,
+                    &child_table,
+                    checkpoint_allocations,
+                )?;
+                let segment = mutable_segment_with_allocations(state.segments.get_mut(child_table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for child table {child_table} during delete cascade"))
                 })?, checkpoint_allocations)?;
                 if let Some(context) = checkpoint_allocations {
@@ -8004,7 +8021,7 @@ fn apply_transaction_inner_source(
     }
     if let (Some(context), Some(access)) = (checkpoint_allocations, checkpoint_access) {
         for entry in access.entries() {
-            let Some(segment) = next.segments.get_mut(&entry.table) else {
+            let Some(segment) = next.segments.get_mut(entry.table.as_str()) else {
                 continue;
             };
             if Arc::strong_count(segment) > 1 {
@@ -8030,8 +8047,8 @@ fn apply_transaction_inner_source(
             memory: Default::default(),
         });
     let mut deleted_rows = VecDeque::new();
-    let mut touched = BTreeSet::new();
-    let mut changed_keys = BTreeMap::<String, BTreeSet<RelationalKey>>::new();
+    let mut touched = TouchedTables::new();
+    let mut changed_keys = ChangedKeysMap::new();
     let mut replay_access_tracker = replay_access_limits
         .map(|limits| RelationalReplayAccessTracker::new(limits, checkpoint_allocations));
     let mut full_index_rebuild = BTreeSet::new();
@@ -8055,15 +8072,15 @@ fn apply_transaction_inner_source(
                 assignments,
                 predicate,
             } => {
-                let (affected_rows, rows) = apply_update(
+                let (affected_rows, rows) = apply_update_small(
                     &mut next,
                     table,
                     assignments,
                     predicate,
-                    UpdateApplyContext {
+                    UpdateApplyContextSmall {
                         limits,
                         overflow_config,
-                        changed_keys: changed_table_keys_with_allocations(
+                        changed_keys: changed_table_keys_small_with_allocations(
                             &mut changed_keys,
                             table,
                             checkpoint_allocations,
@@ -8083,22 +8100,26 @@ fn apply_transaction_inner_source(
                         rows,
                     });
                 }
-                insert_table_name_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(&mut touched, table, checkpoint_allocations)?;
                 continue;
             }
             RelationalWrite::DeleteByPrimaryKey { table, keys } => {
                 let segment = next
                     .segments
-                    .get_mut(table)
+                    .get_mut(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for key in keys {
-                    let changed = changed_table_keys_with_allocations(
+                    let mut changed = changed_table_keys_small_with_allocations(
                         &mut changed_keys,
                         table,
                         checkpoint_allocations,
                     )?;
-                    insert_changed_key_with_allocations(changed, key, checkpoint_allocations)?;
+                    insert_changed_key_small_with_allocations(
+                        &mut changed,
+                        key,
+                        checkpoint_allocations,
+                    )?;
                     if let Some(context) = checkpoint_allocations {
                         segment
                             .rows
@@ -8113,7 +8134,7 @@ fn apply_transaction_inner_source(
                         )?;
                     }
                 }
-                insert_table_name_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(&mut touched, table, checkpoint_allocations)?;
                 continue;
             }
             RelationalWrite::DeleteWhere { table, predicate } => {
@@ -8124,7 +8145,7 @@ fn apply_transaction_inner_source(
                 validate_predicate(schema, predicate)?;
                 let segment = next
                     .segments
-                    .get(table)
+                    .get(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let match_context = checkpoint_allocations.map(|context| {
                     crate::background::CheckpointDecodeContext {
@@ -8216,16 +8237,20 @@ fn apply_transaction_inner_source(
                 let affected_rows = keys.len();
                 let segment = next
                     .segments
-                    .get_mut(table)
+                    .get_mut(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for key in keys {
-                    let changed = changed_table_keys_with_allocations(
+                    let mut changed = changed_table_keys_small_with_allocations(
                         &mut changed_keys,
                         table,
                         checkpoint_allocations,
                     )?;
-                    insert_changed_key_with_allocations(changed, &key, checkpoint_allocations)?;
+                    insert_changed_key_small_with_allocations(
+                        &mut changed,
+                        &key,
+                        checkpoint_allocations,
+                    )?;
                     if let Some(context) = checkpoint_allocations {
                         segment
                             .rows
@@ -8248,7 +8273,7 @@ fn apply_transaction_inner_source(
                         rows: returned_rows,
                     });
                 }
-                insert_table_name_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(&mut touched, table, checkpoint_allocations)?;
                 continue;
             }
             _ => {}
@@ -8272,7 +8297,7 @@ fn apply_transaction_inner_source(
                         schema.name
                     )));
                 }
-                insert_table_name_with_allocations(
+                insert_touched_table_with_allocations(
                     &mut touched,
                     &schema.name,
                     checkpoint_allocations,
@@ -8306,14 +8331,14 @@ fn apply_transaction_inner_source(
                             .map_err(RelationalError::from_admission)?;
                         map_context
                             .reserve(crate::cow::checkpoint_tree_node_bytes::<
-                                String,
+                                Arc<str>,
                                 Arc<RelationalTableSegment>,
                             >())
                             .map_err(RelationalError::from_admission)?;
                         let schema_name =
                             clone_string_with_allocations(&schema.name, Some(&map_context))?;
                         let segment_name =
-                            clone_string_with_allocations(&schema.name, Some(&map_context))?;
+                            clone_arc_str_with_allocations(&schema.name, Some(&map_context))?;
                         let mut memory = map_context.memory.into_inner();
                         next._metadata_memory
                             .append_retained(&mut memory, &context.work)
@@ -8326,7 +8351,7 @@ fn apply_transaction_inner_source(
                     }
                     None => {
                         next.segments.insert(
-                            schema.name.clone(),
+                            Arc::from(schema.name.as_str()),
                             Arc::new(RelationalTableSegment::default()),
                         );
                         next.schemas
@@ -8355,7 +8380,7 @@ fn apply_transaction_inner_source(
                         schema.name
                     )));
                 }
-                insert_table_name_with_allocations(
+                insert_touched_table_with_allocations(
                     &mut touched,
                     &schema.name,
                     checkpoint_allocations,
@@ -8387,14 +8412,14 @@ fn apply_transaction_inner_source(
                             .map_err(RelationalError::from_admission)?;
                         map_context
                             .reserve(crate::cow::checkpoint_tree_node_bytes::<
-                                String,
+                                Arc<str>,
                                 Arc<RelationalTableSegment>,
                             >())
                             .map_err(RelationalError::from_admission)?;
                         let schema_name =
                             clone_string_with_allocations(&schema.name, Some(&map_context))?;
                         let segment_name =
-                            clone_string_with_allocations(&schema.name, Some(&map_context))?;
+                            clone_arc_str_with_allocations(&schema.name, Some(&map_context))?;
                         let mut memory = map_context.memory.into_inner();
                         next._metadata_memory
                             .append_retained(&mut memory, &context.work)
@@ -8407,7 +8432,7 @@ fn apply_transaction_inner_source(
                     }
                     None => {
                         next.segments.insert(
-                            schema.name.clone(),
+                            Arc::from(schema.name.as_str()),
                             Arc::new(RelationalTableSegment::default()),
                         );
                         next.schemas
@@ -8446,9 +8471,9 @@ fn apply_transaction_inner_source(
                     )));
                 }
                 next.schemas.remove(&table);
-                next.segments.remove(&table);
-                changed_keys.remove(&table);
-                touched.remove(&table);
+                next.segments.remove(table.as_str());
+                changed_keys.remove(table.as_str());
+                touched.remove(table.as_str());
                 next.bump_schema_epoch();
                 insert_table_name_with_allocations(
                     &mut full_index_rebuild,
@@ -8502,9 +8527,9 @@ fn apply_transaction_inner_source(
                     }
                 }
                 next.schemas.remove(&table);
-                next.segments.remove(&table);
-                changed_keys.remove(&table);
-                touched.remove(&table);
+                next.segments.remove(table.as_str());
+                changed_keys.remove(table.as_str());
+                touched.remove(table.as_str());
                 next.bump_schema_epoch();
                 insert_table_name_with_allocations(
                     &mut full_index_rebuild,
@@ -8593,7 +8618,11 @@ fn apply_transaction_inner_source(
                     &table,
                     checkpoint_allocations,
                 )?;
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
             }
             RelationalWrite::AddColumn { table, column } => {
                 if let Some(context) = checkpoint_allocations {
@@ -8618,7 +8647,7 @@ fn apply_transaction_inner_source(
                             checkpoint_allocations,
                         )?;
                     }
-                    insert_table_name_with_allocations(
+                    insert_touched_table_with_allocations(
                         &mut touched,
                         &table,
                         checkpoint_allocations,
@@ -8637,7 +8666,7 @@ fn apply_transaction_inner_source(
                         column.name
                     )));
                 }
-                let segment = next.segments.get(&table).ok_or_else(|| {
+                let segment = next.segments.get(table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!(
                         "table {table} is missing its relational row segment"
                     ))
@@ -8702,7 +8731,7 @@ fn apply_transaction_inner_source(
                     .expect("validated relational schema contains the added column");
                 let segment = next
                     .segments
-                    .get_mut(&table)
+                    .get_mut(table.as_str())
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 Arc::make_mut(segment).rows.append_value_to_all(&fill);
                 next.schemas.insert(table.clone(), Arc::new(schema.into()));
@@ -8719,7 +8748,11 @@ fn apply_transaction_inner_source(
                         checkpoint_allocations,
                     )?;
                 }
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
             }
             RelationalWrite::CreateIndex { table, index } => {
                 let schema = next
@@ -8759,7 +8792,11 @@ fn apply_transaction_inner_source(
                     &table,
                     checkpoint_allocations,
                 )?;
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
             }
             RelationalWrite::Insert { table, rows, mode } => {
                 let schema =
@@ -8804,7 +8841,7 @@ fn apply_transaction_inner_source(
                         unit.finish();
                     }
                 }
-                let segment = next.segments.get_mut(&table).ok_or_else(|| {
+                let segment = next.segments.get_mut(table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for table {table}"))
                 })?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
@@ -8816,17 +8853,25 @@ fn apply_transaction_inner_source(
                             "duplicate primary key in table {table}"
                         )));
                     }
-                    let keys = changed_table_keys_with_allocations(
+                    let mut keys = changed_table_keys_small_with_allocations(
                         &mut changed_keys,
                         &table,
                         checkpoint_allocations,
                     )?;
-                    insert_changed_key_with_allocations(keys, &key, checkpoint_allocations)?;
+                    insert_changed_key_small_with_allocations(
+                        &mut keys,
+                        &key,
+                        checkpoint_allocations,
+                    )?;
                     segment
                         .rows
                         .insert_with_allocations(key, row, checkpoint_allocations)?;
                 }
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
                 if capture_mutation_outcomes {
                     mutation_outcomes.push(RelationalMutationOutcome {
                         table,
@@ -8851,7 +8896,7 @@ fn apply_transaction_inner_source(
                     overflow_config,
                     UpsertIndexContext {
                         changed_keys: changed_table_keys_with_allocations(
-                            &mut changed_keys,
+                            changed_keys.promote_to_map(),
                             &table,
                             checkpoint_allocations,
                         )?,
@@ -8862,7 +8907,11 @@ fn apply_transaction_inner_source(
                         checkpoint_allocations,
                     },
                 )?;
-                insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
                 if capture_mutation_outcomes {
                     mutation_outcomes.push(outcome);
                 }
@@ -8890,22 +8939,33 @@ fn apply_transaction_inner_source(
             queue_allocations: deletion_context.as_ref(),
         },
     )?;
-    let search_index_hydration_targets =
-        if index_mode == TransactionIndexMode::AuthoritativeBaseDryRun {
-            materialized_view::collect_search_index_hydration_targets(
-                state,
-                &next,
-                &changed_keys,
-                limits,
-            )?
-        } else {
+    let search_index_hydration_targets = if index_mode
+        == TransactionIndexMode::AuthoritativeBaseDryRun
+    {
+        let changed_map = changed_keys.promote_to_map();
+        materialized_view::collect_search_index_hydration_targets(
+            state,
+            &next,
+            changed_map,
+            limits,
+        )?
+    } else {
+        if !deferred_search_indexes.is_empty()
+            || !backfill_chunks.is_empty()
+            || next
+                .schemas
+                .values()
+                .any(|schema| schema.materialized_view.is_some())
+        {
+            let changed_map = changed_keys.promote_to_map();
+            let touched_set = touched.promote_to_set();
             for table in &deferred_search_indexes {
                 materialized_view::init_deferred_search_index(
                     state,
                     &mut next,
                     table,
-                    &mut changed_keys,
-                    &mut touched,
+                    changed_map,
+                    touched_set,
                     materialized_view::MaintenanceOptions {
                         limits,
                         overflow_config,
@@ -8915,20 +8975,26 @@ fn apply_transaction_inner_source(
                     },
                 )?;
             }
-            materialized_view::maintain(
-                state,
-                &mut next,
-                &mut changed_keys,
-                &mut touched,
-                &created_views,
-                materialized_view::MaintenanceOptions {
-                    limits,
-                    overflow_config,
-                    allocations: checkpoint_allocations,
-                    replay_access_tracker: replay_access_tracker.as_mut(),
-                    task_context,
-                },
-            )?;
+            if next
+                .schemas
+                .values()
+                .any(|schema| schema.materialized_view.is_some())
+            {
+                materialized_view::maintain(
+                    state,
+                    &mut next,
+                    changed_map,
+                    touched_set,
+                    &created_views,
+                    materialized_view::MaintenanceOptions {
+                        limits,
+                        overflow_config,
+                        allocations: checkpoint_allocations,
+                        replay_access_tracker: replay_access_tracker.as_mut(),
+                        task_context,
+                    },
+                )?;
+            }
             for (table, max_rows, max_work_units) in backfill_chunks {
                 let (affected_rows, completed) = materialized_view::backfill_search_index_chunk(
                     state,
@@ -8938,8 +9004,8 @@ fn apply_transaction_inner_source(
                         max_rows,
                         max_work_units,
                     },
-                    &mut changed_keys,
-                    &mut touched,
+                    changed_map,
+                    touched_set,
                     materialized_view::MaintenanceOptions {
                         limits,
                         overflow_config,
@@ -8967,17 +9033,26 @@ fn apply_transaction_inner_source(
                     });
                 }
             }
-            Vec::new()
-        };
-    overflow::prune_unreachable_segments_after_changes(
-        state,
-        &mut next,
-        &changed_keys,
-        !full_index_rebuild.is_empty() || !projection_rebuild_tables.is_empty(),
-        checkpoint_allocations,
-    )?;
+        }
+        Vec::new()
+    };
+    if !next.overflow_segments.is_empty()
+        || !full_index_rebuild.is_empty()
+        || !projection_rebuild_tables.is_empty()
+        || !state.materialized_rows_resident
+        || !next.materialized_rows_resident
+    {
+        let changed_map = changed_keys.promote_to_map();
+        overflow::prune_unreachable_segments_after_changes(
+            state,
+            &mut next,
+            changed_map,
+            !full_index_rebuild.is_empty() || !projection_rebuild_tables.is_empty(),
+            checkpoint_allocations,
+        )?;
+    }
     if index_mode == TransactionIndexMode::Materialized {
-        for table in &touched {
+        for table in touched.iter() {
             if !next.schemas.contains_key(table) {
                 continue;
             }
@@ -8988,7 +9063,7 @@ fn apply_transaction_inner_source(
                 }
             } else if let Some(keys) = changed_keys.get(table) {
                 match checkpoint_allocations {
-                    Some(context) => refresh_indexes_for_keys_with_allocations(
+                    Some(context) => refresh_indexes_for_keys_small_with_allocations(
                         state,
                         &mut next,
                         table,
@@ -8996,22 +9071,22 @@ fn apply_transaction_inner_source(
                         true,
                         Some(context),
                     )?,
-                    None => refresh_indexes_for_keys(state, &mut next, table, keys, true)?,
+                    None => refresh_indexes_for_keys_small(state, &mut next, table, keys, true)?,
                 }
             }
         }
     }
     let index_capture = index_capture_limits
         .map(|capture_limits| match checkpoint_allocations {
-            Some(context) => capture_relational_index_changes_with_allocations(
+            Some(context) => capture_relational_index_changes_small_with_allocations(
                 state,
                 &next,
-                &changed_keys,
+                ChangedKeysView::Small(&changed_keys),
                 &full_index_rebuild,
                 capture_limits,
                 Some(context),
             ),
-            None => Ok(capture_relational_index_changes(
+            None => Ok(capture_relational_index_changes_small(
                 state,
                 &next,
                 &changed_keys,
@@ -9022,15 +9097,15 @@ fn apply_transaction_inner_source(
         .transpose()?;
     let row_capture = row_capture_limits
         .map(|capture_limits| match checkpoint_allocations {
-            Some(context) => capture_relational_row_changes_with_allocations(
+            Some(context) => capture_relational_row_changes_small_with_allocations(
                 state,
                 &next,
-                &changed_keys,
+                ChangedKeysView::Small(&changed_keys),
                 &full_index_rebuild,
                 capture_limits,
                 Some(context),
             ),
-            None => Ok(capture_relational_row_changes(
+            None => Ok(capture_relational_row_changes_small(
                 state,
                 &next,
                 &changed_keys,
@@ -9040,10 +9115,10 @@ fn apply_transaction_inner_source(
         })
         .transpose()?;
     let primary_key_changes = primary_key_capture_limits.map(|capture_limits| {
-        capture_relational_primary_key_changes(
+        capture_relational_primary_key_changes_small(
             state,
             &next,
-            &changed_keys,
+            ChangedKeysView::Small(&changed_keys),
             &projection_rebuild_tables,
             capture_limits,
         )
@@ -9056,10 +9131,10 @@ fn apply_transaction_inner_source(
     };
     match (index_mode, constraint_index) {
         (TransactionIndexMode::Materialized, None) => {
-            validate_foreign_keys_incremental(
+            validate_foreign_keys_incremental_small(
                 state,
                 &next,
-                &changed_keys,
+                ChangedKeysView::Small(&changed_keys),
                 &full_index_rebuild,
                 checkpoint_allocations,
             )?;
@@ -9069,10 +9144,11 @@ fn apply_transaction_inner_source(
                 .as_ref()
                 .expect("authoritative constraints require index change capture")
                 .changes()?;
+            let changed_map = changed_keys.promote_to_map();
             constraints::validate_authoritative_constraints(
                 state,
                 &next,
-                &changed_keys,
+                changed_map,
                 changes,
                 constraint_index,
             )?;
@@ -9533,6 +9609,7 @@ fn conflict_primary_key(
         .transpose()
 }
 
+#[cfg(test)]
 struct UpdateApplyContext<'a> {
     limits: RelationalMutationLimits,
     overflow_config: RelationalOverflowConfig,
@@ -9544,6 +9621,18 @@ struct UpdateApplyContext<'a> {
     outcome_hydration: &'a mut RelationalHydrationBudget,
 }
 
+struct UpdateApplyContextSmall<'a> {
+    limits: RelationalMutationLimits,
+    overflow_config: RelationalOverflowConfig,
+    changed_keys: ChangedKeySetMut<'a>,
+    checkpoint_allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
+    primary_key_lookup: bool,
+    capture_mutation_outcome: bool,
+    outcome_hydration: &'a mut RelationalHydrationBudget,
+}
+
+#[cfg(test)]
 fn apply_update(
     state: &mut RelationalState,
     table: &str,
@@ -9551,10 +9640,35 @@ fn apply_update(
     predicate: &RelationalPredicate,
     context: UpdateApplyContext<'_>,
 ) -> Result<(usize, Vec<RelationalRow>), RelationalError> {
-    let UpdateApplyContext {
+    apply_update_small(
+        state,
+        table,
+        assignments,
+        predicate,
+        UpdateApplyContextSmall {
+            limits: context.limits,
+            overflow_config: context.overflow_config,
+            changed_keys: ChangedKeySetMut::Set(context.changed_keys),
+            checkpoint_allocations: context.checkpoint_allocations,
+            replay_access_tracker: context.replay_access_tracker,
+            primary_key_lookup: context.primary_key_lookup,
+            capture_mutation_outcome: context.capture_mutation_outcome,
+            outcome_hydration: context.outcome_hydration,
+        },
+    )
+}
+
+fn apply_update_small(
+    state: &mut RelationalState,
+    table: &str,
+    assignments: &[RelationalUpdateAssignment],
+    predicate: &RelationalPredicate,
+    context: UpdateApplyContextSmall<'_>,
+) -> Result<(usize, Vec<RelationalRow>), RelationalError> {
+    let UpdateApplyContextSmall {
         limits,
         overflow_config,
-        changed_keys,
+        mut changed_keys,
         mut replay_access_tracker,
         checkpoint_allocations,
         primary_key_lookup,
@@ -9793,7 +9907,11 @@ fn apply_update(
         // this skips one redundant CoW page clone per update and lets
         // `RelationalRowPages::insert` preserve shared pages on no-op updates (#2163).
         for (_, new_key, row) in updates {
-            insert_changed_key_with_allocations(changed_keys, &new_key, checkpoint_allocations)?;
+            insert_changed_key_small_with_allocations(
+                &mut changed_keys,
+                &new_key,
+                checkpoint_allocations,
+            )?;
             if let Some(context) = checkpoint_allocations {
                 segment
                     .rows
@@ -9810,7 +9928,11 @@ fn apply_update(
         }
     } else {
         for (old_key, _, _) in &updates {
-            insert_changed_key_with_allocations(changed_keys, old_key, checkpoint_allocations)?;
+            insert_changed_key_small_with_allocations(
+                &mut changed_keys,
+                old_key,
+                checkpoint_allocations,
+            )?;
             if let Some(context) = checkpoint_allocations {
                 segment
                     .rows
@@ -9819,7 +9941,11 @@ fn apply_update(
             segment.rows.remove(old_key);
         }
         for (_, new_key, row) in updates {
-            insert_changed_key_with_allocations(changed_keys, &new_key, checkpoint_allocations)?;
+            insert_changed_key_small_with_allocations(
+                &mut changed_keys,
+                &new_key,
+                checkpoint_allocations,
+            )?;
             if segment
                 .rows
                 .insert_with_allocations(new_key, row, checkpoint_allocations)?
@@ -9849,6 +9975,615 @@ fn push_cloned_key_with_allocations(
             Ok(())
         }
     }
+}
+
+const SMALL_CHANGED_TABLES: usize = 8;
+const SMALL_CHANGED_KEYS: usize = 8;
+
+/// Small-set optimized changed primary keys for a single table. Keeps 0..=8
+/// keys inline (single key with zero heap allocation) in strictly ascending
+/// order and promotes transparently to `BTreeSet` above the threshold or under
+/// controlled checkpoint allocation tracking.
+#[derive(Debug, Clone)]
+enum ChangedKeySet {
+    Empty,
+    One(RelationalKey),
+    Small(Vec<RelationalKey>),
+    Set(BTreeSet<RelationalKey>),
+}
+
+#[derive(Clone, Copy)]
+enum ChangedKeyView<'a> {
+    Single(&'a RelationalKey),
+    Slice(&'a [RelationalKey]),
+    Set(&'a BTreeSet<RelationalKey>),
+}
+
+enum ChangedKeyIter<'a> {
+    Single(std::option::IntoIter<&'a RelationalKey>),
+    Slice(std::slice::Iter<'a, RelationalKey>),
+    Set(std::collections::btree_set::Iter<'a, RelationalKey>),
+}
+
+impl<'a> Iterator for ChangedKeyIter<'a> {
+    type Item = &'a RelationalKey;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(iter) => iter.next(),
+            Self::Slice(iter) => iter.next(),
+            Self::Set(iter) => iter.next(),
+        }
+    }
+}
+
+impl<'a> ChangedKeyView<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Slice(slice) => slice.len(),
+            Self::Set(set) => set.len(),
+        }
+    }
+
+    fn iter(&self) -> ChangedKeyIter<'a> {
+        match self {
+            Self::Single(key) => ChangedKeyIter::Single(Some(*key).into_iter()),
+            Self::Slice(slice) => ChangedKeyIter::Slice(slice.iter()),
+            Self::Set(set) => ChangedKeyIter::Set(set.iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for ChangedKeyView<'a> {
+    type Item = &'a RelationalKey;
+    type IntoIter = ChangedKeyIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl ChangedKeySet {
+    fn new() -> Self {
+        Self::Empty
+    }
+
+    fn contains(&self, key: &RelationalKey) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => existing == key,
+            Self::Small(keys) => keys.binary_search(key).is_ok(),
+            Self::Set(set) => set.contains(key),
+        }
+    }
+
+    fn view(&self) -> ChangedKeyView<'_> {
+        match self {
+            Self::Empty => ChangedKeyView::Slice(&[]),
+            Self::One(key) => ChangedKeyView::Single(key),
+            Self::Small(keys) => ChangedKeyView::Slice(keys.as_slice()),
+            Self::Set(set) => ChangedKeyView::Set(set),
+        }
+    }
+
+    fn promote_to_set(&mut self) -> &mut BTreeSet<RelationalKey> {
+        if !matches!(self, Self::Set(_)) {
+            let mut set = BTreeSet::new();
+            match std::mem::replace(self, Self::Empty) {
+                Self::Empty => {}
+                Self::One(key) => {
+                    set.insert(key);
+                }
+                Self::Small(keys) => {
+                    for key in keys {
+                        set.insert(key);
+                    }
+                }
+                Self::Set(_) => unreachable!(),
+            }
+            *self = Self::Set(set);
+        }
+        match self {
+            Self::Set(set) => set,
+            _ => unreachable!(),
+        }
+    }
+
+    fn insert_owned(&mut self, key: RelationalKey) {
+        match self {
+            Self::Empty => *self = Self::One(key),
+            Self::One(existing) => {
+                if *existing == key {
+                    return;
+                }
+                let prev = match std::mem::replace(self, Self::Empty) {
+                    Self::One(k) => k,
+                    _ => unreachable!(),
+                };
+                let mut vec = Vec::with_capacity(2);
+                if prev < key {
+                    vec.push(prev);
+                    vec.push(key);
+                } else {
+                    vec.push(key);
+                    vec.push(prev);
+                }
+                *self = Self::Small(vec);
+            }
+            Self::Small(keys) => {
+                let Err(pos) = keys.binary_search(&key) else {
+                    return;
+                };
+                if keys.len() < SMALL_CHANGED_KEYS {
+                    keys.insert(pos, key);
+                } else {
+                    let set = self.promote_to_set();
+                    set.insert(key);
+                }
+            }
+            Self::Set(set) => {
+                set.insert(key);
+            }
+        }
+    }
+}
+
+enum ChangedKeySetMut<'a> {
+    Inline(&'a mut ChangedKeySet),
+    Set(&'a mut BTreeSet<RelationalKey>),
+}
+
+impl ChangedKeySetMut<'_> {
+    fn contains(&self, key: &RelationalKey) -> bool {
+        match self {
+            Self::Inline(keys) => keys.contains(key),
+            Self::Set(set) => set.contains(key),
+        }
+    }
+
+    fn promote_to_set(&mut self) -> &mut BTreeSet<RelationalKey> {
+        match self {
+            Self::Inline(keys) => keys.promote_to_set(),
+            Self::Set(set) => set,
+        }
+    }
+
+    fn insert_owned(&mut self, key: RelationalKey) {
+        match self {
+            Self::Inline(keys) => keys.insert_owned(key),
+            Self::Set(set) => {
+                set.insert(key);
+            }
+        }
+    }
+}
+
+/// Small-map optimized table -> changed keys index. Keeps 1 table inline with
+/// zero heap container allocation and up to 8 tables in a sorted `Vec` before
+/// promoting to `BTreeMap`.
+#[derive(Debug)]
+enum ChangedKeysMap {
+    Empty,
+    One(String, ChangedKeySet),
+    Small(Vec<(String, ChangedKeySet)>),
+    Map(BTreeMap<String, BTreeSet<RelationalKey>>),
+}
+
+#[derive(Clone, Copy)]
+enum ChangedKeysView<'a> {
+    Small(&'a ChangedKeysMap),
+    #[cfg(test)]
+    Map(&'a BTreeMap<String, BTreeSet<RelationalKey>>),
+}
+
+impl<'a> ChangedKeysView<'a> {
+    fn get(&self, table: &str) -> Option<ChangedKeyView<'a>> {
+        match self {
+            Self::Small(map) => map.get(table),
+            #[cfg(test)]
+            Self::Map(map) => map.get(table).map(ChangedKeyView::Set),
+        }
+    }
+
+    fn iter(&self) -> ChangedKeysIter<'a> {
+        match self {
+            Self::Small(map) => map.iter(),
+            #[cfg(test)]
+            Self::Map(map) => ChangedKeysIter::Map(map.iter()),
+        }
+    }
+}
+
+enum ChangedKeysIter<'a> {
+    Single(std::option::IntoIter<(&'a str, ChangedKeyView<'a>)>),
+    Slice(std::slice::Iter<'a, (String, ChangedKeySet)>),
+    Map(std::collections::btree_map::Iter<'a, String, BTreeSet<RelationalKey>>),
+}
+
+impl<'a> Iterator for ChangedKeysIter<'a> {
+    type Item = (&'a str, ChangedKeyView<'a>);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(iter) => iter.next(),
+            Self::Slice(iter) => iter.next().map(|(t, k)| (t.as_str(), k.view())),
+            Self::Map(iter) => iter
+                .next()
+                .map(|(t, k)| (t.as_str(), ChangedKeyView::Set(k))),
+        }
+    }
+}
+
+impl ChangedKeysMap {
+    fn new() -> Self {
+        Self::Empty
+    }
+
+    fn get(&self, table: &str) -> Option<ChangedKeyView<'_>> {
+        match self {
+            Self::Empty => None,
+            Self::One(name, keys) => (name == table).then(|| keys.view()),
+            Self::Small(entries) => entries
+                .binary_search_by(|(name, _)| name.as_str().cmp(table))
+                .ok()
+                .map(|i| entries[i].1.view()),
+            Self::Map(map) => map.get(table).map(ChangedKeyView::Set),
+        }
+    }
+
+    fn iter(&self) -> ChangedKeysIter<'_> {
+        match self {
+            Self::Empty => ChangedKeysIter::Single(None.into_iter()),
+            Self::One(name, keys) => {
+                ChangedKeysIter::Single(Some((name.as_str(), keys.view())).into_iter())
+            }
+            Self::Small(entries) => ChangedKeysIter::Slice(entries.iter()),
+            Self::Map(map) => ChangedKeysIter::Map(map.iter()),
+        }
+    }
+
+    fn remove(&mut self, table: &str) {
+        match self {
+            Self::Empty => {}
+            Self::One(name, _) => {
+                if name == table {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(entries) => {
+                if let Ok(pos) = entries.binary_search_by(|(name, _)| name.as_str().cmp(table)) {
+                    entries.remove(pos);
+                }
+                if entries.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Map(map) => {
+                map.remove(table);
+            }
+        }
+    }
+
+    fn promote_to_map(&mut self) -> &mut BTreeMap<String, BTreeSet<RelationalKey>> {
+        if !matches!(self, Self::Map(_)) {
+            let mut map = BTreeMap::new();
+            match std::mem::replace(self, Self::Empty) {
+                Self::Empty => {}
+                Self::One(name, mut keys) => {
+                    map.insert(name, std::mem::take(keys.promote_to_set()));
+                }
+                Self::Small(entries) => {
+                    for (name, mut keys) in entries {
+                        map.insert(name, std::mem::take(keys.promote_to_set()));
+                    }
+                }
+                Self::Map(_) => unreachable!(),
+            }
+            *self = Self::Map(map);
+        }
+        match self {
+            Self::Map(map) => map,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Small-set optimized touched table names kept strictly ascending.
+#[derive(Debug)]
+enum TouchedTables {
+    Empty,
+    One(String),
+    Small(Vec<String>),
+    Set(BTreeSet<String>),
+}
+
+enum TouchedTablesIter<'a> {
+    Single(std::option::IntoIter<&'a str>),
+    Slice(std::slice::Iter<'a, String>),
+    Set(std::collections::btree_set::Iter<'a, String>),
+}
+
+impl<'a> Iterator for TouchedTablesIter<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(iter) => iter.next(),
+            Self::Slice(iter) => iter.next().map(String::as_str),
+            Self::Set(iter) => iter.next().map(String::as_str),
+        }
+    }
+}
+
+impl TouchedTables {
+    fn new() -> Self {
+        Self::Empty
+    }
+
+    fn contains(&self, table: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => existing == table,
+            Self::Small(entries) => entries
+                .binary_search_by(|name| name.as_str().cmp(table))
+                .is_ok(),
+            Self::Set(set) => set.contains(table),
+        }
+    }
+
+    fn iter(&self) -> TouchedTablesIter<'_> {
+        match self {
+            Self::Empty => TouchedTablesIter::Single(None.into_iter()),
+            Self::One(name) => TouchedTablesIter::Single(Some(name.as_str()).into_iter()),
+            Self::Small(entries) => TouchedTablesIter::Slice(entries.iter()),
+            Self::Set(set) => TouchedTablesIter::Set(set.iter()),
+        }
+    }
+
+    fn remove(&mut self, table: &str) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if existing == table {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(entries) => {
+                if let Ok(pos) = entries.binary_search_by(|name| name.as_str().cmp(table)) {
+                    entries.remove(pos);
+                }
+                if entries.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Set(set) => {
+                set.remove(table);
+            }
+        }
+    }
+
+    fn promote_to_set(&mut self) -> &mut BTreeSet<String> {
+        if !matches!(self, Self::Set(_)) {
+            let mut set = BTreeSet::new();
+            match std::mem::replace(self, Self::Empty) {
+                Self::Empty => {}
+                Self::One(name) => {
+                    set.insert(name);
+                }
+                Self::Small(entries) => {
+                    for name in entries {
+                        set.insert(name);
+                    }
+                }
+                Self::Set(_) => unreachable!(),
+            }
+            *self = Self::Set(set);
+        }
+        match self {
+            Self::Set(set) => set,
+            _ => unreachable!(),
+        }
+    }
+
+    fn insert_owned(&mut self, table: String) {
+        match self {
+            Self::Empty => *self = Self::One(table),
+            Self::One(existing) => {
+                if existing == &table {
+                    return;
+                }
+                let prev = match std::mem::replace(self, Self::Empty) {
+                    Self::One(name) => name,
+                    _ => unreachable!(),
+                };
+                let mut vec = Vec::with_capacity(2);
+                if prev < table {
+                    vec.push(prev);
+                    vec.push(table);
+                } else {
+                    vec.push(table);
+                    vec.push(prev);
+                }
+                *self = Self::Small(vec);
+            }
+            Self::Small(entries) => {
+                let Err(pos) = entries.binary_search(&table) else {
+                    return;
+                };
+                if entries.len() < SMALL_CHANGED_TABLES {
+                    entries.insert(pos, table);
+                } else {
+                    self.promote_to_set().insert(table);
+                }
+            }
+            Self::Set(set) => {
+                set.insert(table);
+            }
+        }
+    }
+}
+
+fn changed_table_keys_small_with_allocations<'a>(
+    tables: &'a mut ChangedKeysMap,
+    table: &str,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<ChangedKeySetMut<'a>, RelationalError> {
+    if let Some(context) = allocations {
+        // Keep controlled checkpoint admission accounting identical to BTreeMap.
+        let map = tables.promote_to_map();
+        if !map.contains_key(table) {
+            context
+                .reserve(crate::cow::checkpoint_tree_node_bytes::<
+                    String,
+                    BTreeSet<RelationalKey>,
+                >())
+                .map_err(RelationalError::from_admission)?;
+            let name = context
+                .string(table)
+                .map_err(RelationalError::from_admission)?;
+            let unit = context.start_unit().map_err(RelationalError::from_work)?;
+            map.insert(name, BTreeSet::new());
+            unit.finish();
+        }
+        return Ok(ChangedKeySetMut::Set(
+            map.get_mut(table).expect("admitted changed table"),
+        ));
+    }
+    let spill_small = match tables {
+        ChangedKeysMap::Small(entries) => {
+            entries.len() >= SMALL_CHANGED_TABLES
+                && entries
+                    .binary_search_by(|(name, _)| name.as_str().cmp(table))
+                    .is_err()
+        }
+        _ => false,
+    };
+    if spill_small {
+        let map = tables.promote_to_map();
+        let set = map.entry(table.to_owned()).or_default();
+        return Ok(ChangedKeySetMut::Set(set));
+    }
+    match tables {
+        ChangedKeysMap::Empty => {
+            *tables = ChangedKeysMap::One(table.to_owned(), ChangedKeySet::new());
+            match tables {
+                ChangedKeysMap::One(_, keys) => Ok(ChangedKeySetMut::Inline(keys)),
+                _ => unreachable!(),
+            }
+        }
+        ChangedKeysMap::One(name, _) if name == table => match tables {
+            ChangedKeysMap::One(_, keys) => Ok(ChangedKeySetMut::Inline(keys)),
+            _ => unreachable!(),
+        },
+        ChangedKeysMap::One(_, _) => {
+            let (prev_name, prev_keys) = match std::mem::replace(tables, ChangedKeysMap::Empty) {
+                ChangedKeysMap::One(name, keys) => (name, keys),
+                _ => unreachable!(),
+            };
+            let new_name = table.to_owned();
+            let mut entries = Vec::with_capacity(2);
+            let target_idx = if prev_name.as_str() < table {
+                entries.push((prev_name, prev_keys));
+                entries.push((new_name, ChangedKeySet::new()));
+                1
+            } else {
+                entries.push((new_name, ChangedKeySet::new()));
+                entries.push((prev_name, prev_keys));
+                0
+            };
+            *tables = ChangedKeysMap::Small(entries);
+            match tables {
+                ChangedKeysMap::Small(entries) => {
+                    Ok(ChangedKeySetMut::Inline(&mut entries[target_idx].1))
+                }
+                _ => unreachable!(),
+            }
+        }
+        ChangedKeysMap::Small(entries) => {
+            let idx = match entries.binary_search_by(|(name, _)| name.as_str().cmp(table)) {
+                Ok(idx) => idx,
+                Err(idx) => {
+                    entries.insert(idx, (table.to_owned(), ChangedKeySet::new()));
+                    idx
+                }
+            };
+            Ok(ChangedKeySetMut::Inline(&mut entries[idx].1))
+        }
+        ChangedKeysMap::Map(map) => {
+            let set = if map.contains_key(table) {
+                map.get_mut(table).expect("existing changed table")
+            } else {
+                map.entry(table.to_owned()).or_default()
+            };
+            Ok(ChangedKeySetMut::Set(set))
+        }
+    }
+}
+
+fn insert_touched_table_with_allocations(
+    tables: &mut TouchedTables,
+    table: &str,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<(), RelationalError> {
+    if tables.contains(table) {
+        return Ok(());
+    }
+    if let Some(context) = allocations {
+        let set = tables.promote_to_set();
+        return insert_table_name_with_allocations(set, table, Some(context));
+    }
+    tables.insert_owned(table.to_owned());
+    Ok(())
+}
+
+fn insert_table_name_with_allocations(
+    tables: &mut BTreeSet<String>,
+    table: &str,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<(), RelationalError> {
+    if tables.contains(table) {
+        return Ok(());
+    }
+    let name = match allocations {
+        Some(context) => {
+            context
+                .reserve(crate::cow::checkpoint_tree_node_bytes::<String, ()>())
+                .map_err(RelationalError::from_admission)?;
+            context
+                .string(table)
+                .map_err(RelationalError::from_admission)?
+        }
+        None => table.to_owned(),
+    };
+    let unit = allocations
+        .map(|context| context.start_unit())
+        .transpose()
+        .map_err(RelationalError::from_work)?;
+    tables.insert(name);
+    if let Some(unit) = unit {
+        unit.finish();
+    }
+    Ok(())
+}
+
+fn insert_changed_key_small_with_allocations(
+    keys: &mut ChangedKeySetMut<'_>,
+    key: &RelationalKey,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<(), RelationalError> {
+    if keys.contains(key) {
+        return Ok(());
+    }
+    if let Some(context) = allocations {
+        let set = keys.promote_to_set();
+        context
+            .reserve(crate::cow::checkpoint_tree_node_bytes::<RelationalKey, ()>())
+            .map_err(RelationalError::from_admission)?;
+        let owned = key.clone_with_allocations(context)?;
+        let unit = context.start_unit().map_err(RelationalError::from_work)?;
+        set.insert(owned);
+        unit.finish();
+        return Ok(());
+    }
+    keys.insert_owned(key.clone());
+    Ok(())
 }
 
 fn changed_table_keys_with_allocations<'a>(
@@ -9883,62 +10618,294 @@ fn changed_table_keys_with_allocations<'a>(
     Ok(tables.get_mut(table).expect("admitted changed table"))
 }
 
-fn insert_table_name_with_allocations(
-    tables: &mut BTreeSet<String>,
-    table: &str,
-    allocations: Option<&crate::background::CheckpointDecodeContext>,
-) -> Result<(), RelationalError> {
-    if tables.contains(table) {
-        return Ok(());
-    }
-    let name = match allocations {
-        Some(context) => {
-            context
-                .reserve(crate::cow::checkpoint_tree_node_bytes::<String, ()>())
-                .map_err(RelationalError::from_admission)?;
-            context
-                .string(table)
-                .map_err(RelationalError::from_admission)?
-        }
-        None => table.to_owned(),
-    };
-    let unit = allocations
-        .map(|context| context.start_unit())
-        .transpose()
-        .map_err(RelationalError::from_work)?;
-    tables.insert(name);
-    if let Some(unit) = unit {
-        unit.finish();
-    }
-    Ok(())
-}
-
 fn insert_changed_key_with_allocations(
     keys: &mut BTreeSet<RelationalKey>,
     key: &RelationalKey,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<(), RelationalError> {
-    if keys.contains(key) {
-        return Ok(());
-    }
-    let owned = match allocations {
-        Some(context) => {
-            context
-                .reserve(crate::cow::checkpoint_tree_node_bytes::<RelationalKey, ()>())
-                .map_err(RelationalError::from_admission)?;
-            key.clone_with_allocations(context)?
+    let mut wrapped = ChangedKeySetMut::Set(keys);
+    insert_changed_key_small_with_allocations(&mut wrapped, key, allocations)
+}
+
+#[cfg(test)]
+mod changed_keys_tests {
+    use super::*;
+
+    #[test]
+    fn small_changed_keys_and_touched_preserve_order_dedup_and_spill() {
+        let k = |i: i64| RelationalKey(vec![RelationalValue::BigInt(i)]);
+        let mut map = ChangedKeysMap::new();
+        let mut touched = TouchedTables::new();
+        // Insert out of order, crossing single -> small -> BTreeMap/BTreeSet thresholds.
+        let tables = ["t5", "t2", "t9", "t0", "t3", "t1", "t7", "t4", "t8", "t6"];
+        for (ti, &table) in tables.iter().enumerate() {
+            insert_touched_table_with_allocations(&mut touched, table, None).unwrap();
+            insert_touched_table_with_allocations(&mut touched, table, None).unwrap();
+            let mut keys =
+                changed_table_keys_small_with_allocations(&mut map, table, None).unwrap();
+            if ti == 0 {
+                // Verify single-key inline path + dedup + sorted promotion past 8 keys.
+                for key_id in [5, 2, 5, 0, 9, 1, 7, 3, 8, 4, 6] {
+                    insert_changed_key_small_with_allocations(&mut keys, &k(key_id), None).unwrap();
+                }
+            } else {
+                insert_changed_key_small_with_allocations(&mut keys, &k(ti as i64), None).unwrap();
+            }
         }
-        None => key.clone(),
-    };
-    let unit = allocations
-        .map(|context| context.start_unit())
-        .transpose()
-        .map_err(RelationalError::from_work)?;
-    keys.insert(owned);
-    if let Some(unit) = unit {
-        unit.finish();
+        assert!(matches!(map, ChangedKeysMap::Map(_)));
+        assert!(matches!(touched, TouchedTables::Set(_)));
+        let expected_tables: Vec<&str> = {
+            let mut v = tables.to_vec();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(touched.iter().collect::<Vec<_>>(), expected_tables);
+        assert_eq!(
+            map.iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            expected_tables
+        );
+        let t5_keys: Vec<_> = map.get("t5").unwrap().iter().cloned().collect();
+        assert_eq!(t5_keys, (0..=9).map(k).collect::<Vec<_>>());
+
+        // Single-table, single-key fast path never allocates a BTreeMap/BTreeSet.
+        let mut single_map = ChangedKeysMap::new();
+        let mut single_keys =
+            changed_table_keys_small_with_allocations(&mut single_map, "district", None).unwrap();
+        insert_changed_key_small_with_allocations(&mut single_keys, &k(42), None).unwrap();
+        insert_changed_key_small_with_allocations(&mut single_keys, &k(42), None).unwrap();
+        assert!(matches!(
+            single_map,
+            ChangedKeysMap::One(_, ChangedKeySet::One(_))
+        ));
     }
-    Ok(())
+
+    #[test]
+    fn overflow_table_with_more_than_eight_wide_keys_borrows_promoted_map_without_unaccounted_copies(
+    ) {
+        use crate::background::{CheckpointDecodeContext, CheckpointWorkContext};
+        use crate::test_allocator::AllocationObservation;
+        use hawdb_qos::{
+            IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeTaskContext,
+            RuntimeWorkRequest,
+        };
+
+        let limits = RelationalMutationLimits::default();
+        // Threshold 100 KiB: 80 KiB wide keys stay inline during Replace while
+        // exceeding AllocationObservation::start()'s 64 KiB floor, and a single
+        // 128 KiB anchor payload creates a real overflow segment.
+        let overflow_cfg = RelationalOverflowConfig {
+            threshold_bytes: 100 * 1024,
+            ..RelationalOverflowConfig::default()
+        };
+        let create = RelationalTransaction {
+            writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                name: "wide_docs".into(),
+                columns: vec![
+                    RelationalColumnSchema {
+                        name: "id".into(),
+                        scalar_type: RelationalScalarType::Text,
+                        nullable: false,
+                        default: None,
+                    },
+                    RelationalColumnSchema {
+                        name: "payload".into(),
+                        scalar_type: RelationalScalarType::Text,
+                        nullable: false,
+                        default: None,
+                    },
+                ],
+                primary_key: vec!["id".into()],
+                foreign_keys: Vec::new(),
+                unique_constraints: Vec::new(),
+                indexes: Vec::new(),
+                materialized_view: None,
+            })],
+        };
+
+        // 10 wide keys (> SMALL_CHANGED_KEYS = 8), each > 64 KiB so
+        // AllocationObservation::start() catches any unaccounted key clone.
+        let wide_ids: Vec<String> = (0..10)
+            .map(|i| format!("wide-{i:02}-{}", "k".repeat(80 * 1024)))
+            .collect();
+        let seed_rows: Vec<RelationalRow> = wide_ids
+            .iter()
+            .map(|id| {
+                RelationalRow::new(vec![
+                    RelationalValue::Text(id.clone()),
+                    RelationalValue::Text("v0".into()),
+                ])
+            })
+            .collect();
+        let overflow_anchor_row = RelationalRow::new(vec![
+            RelationalValue::Text("overflow-anchor".into()),
+            RelationalValue::Text("p".repeat(128 * 1024)),
+        ]);
+        let inline_anchor_row = RelationalRow::new(vec![
+            RelationalValue::Text("overflow-anchor".into()),
+            RelationalValue::Text("small".into()),
+        ]);
+
+        let base_with_overflow = RelationalState::default()
+            .stage_transaction(create.clone(), limits, overflow_cfg)
+            .unwrap()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "wide_docs".into(),
+                        rows: std::iter::once(overflow_anchor_row)
+                            .chain(seed_rows.clone())
+                            .collect(),
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                limits,
+                overflow_cfg,
+            )
+            .unwrap();
+        assert!(
+            !base_with_overflow.overflow_segments.is_empty(),
+            "overflow anchor row must create an overflow segment"
+        );
+
+        let base_without_overflow = RelationalState::default()
+            .stage_transaction(create, limits, overflow_cfg)
+            .unwrap()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "wide_docs".into(),
+                        rows: std::iter::once(inline_anchor_row)
+                            .chain(seed_rows)
+                            .collect(),
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                limits,
+                overflow_cfg,
+            )
+            .unwrap();
+        assert!(base_without_overflow.overflow_segments.is_empty());
+
+        let update_tx = RelationalTransaction {
+            writes: vec![RelationalWrite::Insert {
+                table: "wide_docs".into(),
+                rows: wide_ids
+                    .iter()
+                    .map(|id| {
+                        RelationalRow::new(vec![
+                            RelationalValue::Text(id.clone()),
+                            RelationalValue::Text("v1".into()),
+                        ])
+                    })
+                    .collect(),
+                mode: RelationalInsertMode::Replace,
+            }],
+        };
+
+        let run_controlled = |state: &RelationalState,
+                              overflow_cfg: RelationalOverflowConfig,
+                              ceiling: u64| {
+            let governor = RuntimeGovernor::detect(
+                RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(ceiling),
+                    ..RuntimeGovernorConfig::shared_host()
+                },
+                IoConcurrencyBudget::new(2, 1),
+            );
+            governor.pin_resources();
+            let permit = governor
+                .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+                .unwrap();
+            let work =
+                CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()));
+            let context = CheckpointDecodeContext {
+                work,
+                memory: Default::default(),
+            };
+            let obs = AllocationObservation::start();
+            let result = state.stage_materialized_recovery_with_allocations(
+                RelationalMaterializedRecoveryStage {
+                    transaction: update_tx.clone(),
+                    mutation_limits: limits,
+                    overflow_config: overflow_cfg,
+                    index_capture_limits: None,
+                    row_capture_limits: None,
+                },
+                &context,
+            );
+            let large_allocs = obs.finish();
+            let row_count = result.map(|(next, _, _)| next.row_count("wide_docs"));
+            drop(context);
+            drop(permit);
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+            (row_count, large_allocs)
+        };
+
+        // Direct promotion check: once promoted under checkpoint_allocations,
+        // promote_to_map() borrows in place with zero allocations.
+        let direct_governor = RuntimeGovernor::detect(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(32 * 1024 * 1024),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            IoConcurrencyBudget::new(2, 1),
+        );
+        direct_governor.pin_resources();
+        let direct_permit = direct_governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(32 * 1024 * 1024))
+            .unwrap();
+        let direct_ctx = CheckpointDecodeContext {
+            work: CheckpointWorkContext::new(
+                direct_permit.bind_task_context(RuntimeTaskContext::default()),
+            ),
+            memory: Default::default(),
+        };
+        let mut promoted = ChangedKeysMap::new();
+        {
+            let mut keys = changed_table_keys_small_with_allocations(
+                &mut promoted,
+                "wide_docs",
+                Some(&direct_ctx),
+            )
+            .unwrap();
+            for id in &wide_ids {
+                let key = RelationalKey(vec![RelationalValue::Text(id.clone())]);
+                insert_changed_key_small_with_allocations(&mut keys, &key, Some(&direct_ctx))
+                    .unwrap();
+            }
+        }
+        let ptr_before = match &promoted {
+            ChangedKeysMap::Map(map) => map as *const BTreeMap<String, BTreeSet<RelationalKey>>,
+            _ => panic!("checkpoint_allocations must promote ChangedKeysMap immediately"),
+        };
+        let borrow_obs = AllocationObservation::start_all();
+        let ptr_after =
+            promoted.promote_to_map() as *const BTreeMap<String, BTreeSet<RelationalKey>>;
+        assert_eq!(borrow_obs.finish(), 0);
+        assert_eq!(ptr_before, ptr_after);
+        drop(promoted);
+        drop(direct_ctx);
+        drop(direct_permit);
+        assert_eq!(direct_governor.snapshot().admitted_memory_bytes, 0);
+
+        // Tight budget still fails closed cleanly without leaking admission.
+        let (denied, _) = run_controlled(&base_with_overflow, overflow_cfg, 4096);
+        assert!(denied.is_err());
+
+        // Allocation parity: overflow-bearing table exercising overflow pruning
+        // after >8 changed wide keys performs zero extra >64 KiB clones vs the
+        // identical non-overflow table.
+        let (rows_with_overflow, allocs_with_overflow) =
+            run_controlled(&base_with_overflow, overflow_cfg, 32 * 1024 * 1024);
+        let (rows_without_overflow, allocs_without_overflow) =
+            run_controlled(&base_without_overflow, overflow_cfg, 32 * 1024 * 1024);
+        assert_eq!(rows_with_overflow.unwrap(), 11);
+        assert_eq!(rows_without_overflow.unwrap(), 11);
+        assert_eq!(
+            allocs_with_overflow, allocs_without_overflow,
+            "overflow pruning must borrow promoted changed_keys without cloning wide keys"
+        );
+    }
 }
 
 enum ResolvedUpdateValue<'a> {
@@ -10578,6 +11545,25 @@ fn rebuild_indexes_with_allocations(
     Ok(())
 }
 
+fn clone_arc_str_with_allocations(
+    value: &str,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<Arc<str>, RelationalError> {
+    if let Some(context) = allocations {
+        // Reserve the Arc inner allocation (strong + weak counters + UTF-8 bytes).
+        let bytes = value
+            .len()
+            .checked_add(2 * std::mem::size_of::<usize>())
+            .ok_or_else(|| {
+                RelationalError::Admission("relational table name size overflow".into())
+            })?;
+        context
+            .reserve(bytes)
+            .map_err(RelationalError::from_admission)?;
+    }
+    Ok(Arc::from(value))
+}
+
 fn rebuild_indexes(state: &mut RelationalState, table: &str) -> Result<(), RelationalError> {
     let schema = state
         .schemas
@@ -10616,6 +11602,7 @@ fn rebuild_indexes(state: &mut RelationalState, table: &str) -> Result<(), Relat
     Ok(())
 }
 
+#[cfg(test)]
 fn refresh_indexes_for_keys(
     previous: &RelationalState,
     next: &mut RelationalState,
@@ -10623,14 +11610,38 @@ fn refresh_indexes_for_keys(
     keys: &BTreeSet<RelationalKey>,
     enforce_unique: bool,
 ) -> Result<(), RelationalError> {
-    refresh_indexes_for_keys_with_allocations(previous, next, table, keys, enforce_unique, None)
+    refresh_indexes_for_keys_small_with_allocations(
+        previous,
+        next,
+        table,
+        ChangedKeyView::Set(keys),
+        enforce_unique,
+        None,
+    )
 }
 
-fn refresh_indexes_for_keys_with_allocations(
+fn refresh_indexes_for_keys_small(
     previous: &RelationalState,
     next: &mut RelationalState,
     table: &str,
-    keys: &BTreeSet<RelationalKey>,
+    keys: ChangedKeyView<'_>,
+    enforce_unique: bool,
+) -> Result<(), RelationalError> {
+    refresh_indexes_for_keys_small_with_allocations(
+        previous,
+        next,
+        table,
+        keys,
+        enforce_unique,
+        None,
+    )
+}
+
+fn refresh_indexes_for_keys_small_with_allocations(
+    previous: &RelationalState,
+    next: &mut RelationalState,
+    table: &str,
+    keys: ChangedKeyView<'_>,
     enforce_unique: bool,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<(), RelationalError> {
@@ -10752,7 +11763,7 @@ fn refresh_secondary_index_with_allocations(
     included_columns: &[String],
     role: RelationalIndexRole,
     predicate: Option<&RelationalPredicate>,
-    keys: &BTreeSet<RelationalKey>,
+    keys: ChangedKeyView<'_>,
     enforce_unique: bool,
     previous_segment: Option<&Arc<RelationalTableSegment>>,
     next_segment: &mut RelationalTableSegment,
@@ -11137,6 +12148,7 @@ fn admitted_ordinal_index_name(
     Ok(name)
 }
 
+#[cfg(test)]
 fn capture_relational_index_changes(
     previous: &RelationalState,
     next: &RelationalState,
@@ -11155,10 +12167,47 @@ fn capture_relational_index_changes(
     .expect("ordinary index capture has no allocation refusal")
 }
 
+fn capture_relational_index_changes_small(
+    previous: &RelationalState,
+    next: &RelationalState,
+    changed_keys: &ChangedKeysMap,
+    full_index_rebuild: &BTreeSet<String>,
+    limits: RelationalIndexChangeCaptureLimits,
+) -> RelationalIndexChangeCapture {
+    capture_relational_index_changes_small_with_allocations(
+        previous,
+        next,
+        ChangedKeysView::Small(changed_keys),
+        full_index_rebuild,
+        limits,
+        None,
+    )
+    .expect("ordinary index capture has no allocation refusal")
+}
+
+#[cfg(test)]
 fn capture_relational_index_changes_with_allocations(
     previous: &RelationalState,
     next: &RelationalState,
     changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
+    full_index_rebuild: &BTreeSet<String>,
+    limits: RelationalIndexChangeCaptureLimits,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<RelationalIndexChangeCapture, RelationalError> {
+    capture_relational_index_changes_small_with_allocations(
+        previous,
+        next,
+        ChangedKeysView::Map(changed_keys),
+        full_index_rebuild,
+        limits,
+        allocations,
+    )
+}
+
+fn capture_relational_index_changes_small_with_allocations(
+    previous: &RelationalState,
+    next: &RelationalState,
+    changed_keys: ChangedKeysView<'_>,
     full_index_rebuild: &BTreeSet<String>,
     limits: RelationalIndexChangeCaptureLimits,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
@@ -11179,7 +12228,7 @@ fn capture_relational_index_changes_with_allocations(
 
     let mut changes = Vec::new();
     let mut encoded_bytes = 0usize;
-    for (table, keys) in changed_keys {
+    for (table, keys) in changed_keys.iter() {
         let Some(schema) = next
             .schemas
             .get(table)
@@ -11401,6 +12450,7 @@ fn capture_relational_index_changes_with_allocations(
     })
 }
 
+#[cfg(test)]
 fn capture_relational_row_changes(
     previous: &RelationalState,
     next: &RelationalState,
@@ -11419,10 +12469,47 @@ fn capture_relational_row_changes(
     .expect("ordinary row capture has no allocation refusal")
 }
 
+fn capture_relational_row_changes_small(
+    previous: &RelationalState,
+    next: &RelationalState,
+    changed_keys: &ChangedKeysMap,
+    rewritten_tables: &BTreeSet<String>,
+    limits: RelationalRowChangeCaptureLimits,
+) -> RelationalRowChangeCapture {
+    capture_relational_row_changes_small_with_allocations(
+        previous,
+        next,
+        ChangedKeysView::Small(changed_keys),
+        rewritten_tables,
+        limits,
+        None,
+    )
+    .expect("ordinary row capture has no allocation refusal")
+}
+
+#[cfg(test)]
 fn capture_relational_row_changes_with_allocations(
     previous: &RelationalState,
     next: &RelationalState,
     changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
+    rewritten_tables: &BTreeSet<String>,
+    limits: RelationalRowChangeCaptureLimits,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<RelationalRowChangeCapture, RelationalError> {
+    capture_relational_row_changes_small_with_allocations(
+        previous,
+        next,
+        ChangedKeysView::Map(changed_keys),
+        rewritten_tables,
+        limits,
+        allocations,
+    )
+}
+
+fn capture_relational_row_changes_small_with_allocations(
+    previous: &RelationalState,
+    next: &RelationalState,
+    changed_keys: ChangedKeysView<'_>,
     rewritten_tables: &BTreeSet<String>,
     limits: RelationalRowChangeCaptureLimits,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
@@ -11467,14 +12554,14 @@ fn capture_relational_row_changes_with_allocations(
 fn capture_relational_row_change_entries(
     previous: &RelationalState,
     next: &RelationalState,
-    changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
+    changed_keys: ChangedKeysView<'_>,
     skipped_tables: &BTreeSet<String>,
     limits: RelationalRowChangeCaptureLimits,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<RelationalRowChangeCapture, RelationalError> {
     let mut changes = Vec::new();
     let mut encoded_bytes = 0usize;
-    for (table, keys) in changed_keys {
+    for (table, keys) in changed_keys.iter() {
         if skipped_tables.contains(table) {
             continue;
         }
@@ -11511,7 +12598,7 @@ fn capture_relational_row_change_entries(
                 Some(context) => context
                     .string(table)
                     .map_err(RelationalError::from_admission)?,
-                None => table.clone(),
+                None => table.to_owned(),
             };
             let primary_key = clone_key_with_allocations(primary_key, allocations)?;
             let change = RelationalRowChange {
@@ -11537,10 +12624,10 @@ fn capture_relational_row_change_entries(
     })
 }
 
-fn capture_relational_primary_key_changes(
+fn capture_relational_primary_key_changes_small(
     previous: &RelationalState,
     next: &RelationalState,
-    changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
+    changed_keys: ChangedKeysView<'_>,
     rewritten_tables: &BTreeSet<String>,
     limits: RelationalPrimaryKeyChangeCaptureLimits,
 ) -> RelationalPrimaryKeyChangeCapture {
@@ -11555,7 +12642,7 @@ fn capture_relational_primary_key_changes(
     let mut tables = Vec::new();
     let mut encoded_bytes = 0usize;
     let mut entry_count = 0usize;
-    for (table, keys) in changed_keys {
+    for (table, keys) in changed_keys.iter() {
         let mut primary_keys = Vec::new();
         let Some(table_bytes) = TABLE_FIXED_BYTES.checked_add(table.len()) else {
             return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
@@ -11603,7 +12690,7 @@ fn capture_relational_primary_key_changes(
         }
         if !primary_keys.is_empty() {
             tables.push(RelationalTablePrimaryKeyChanges {
-                table: table.clone(),
+                table: table.to_owned(),
                 primary_keys,
             });
         }
@@ -11817,7 +12904,7 @@ fn estimated_relational_values_encoding_bytes<'a>(
 
 fn validate_foreign_keys(state: &RelationalState) -> Result<(), RelationalError> {
     for (table, schema) in state.schemas.iter() {
-        let Some(segment) = state.segments.get(table) else {
+        let Some(segment) = state.segments.get(table.as_str()) else {
             continue;
         };
         for foreign_key in &schema.foreign_keys {
@@ -11854,7 +12941,7 @@ fn validate_foreign_keys(state: &RelationalState) -> Result<(), RelationalError>
             }
             let referenced_rows = state
                 .segments
-                .get(&foreign_key.referenced_table)
+                .get(foreign_key.referenced_table.as_str())
                 .ok_or_else(|| {
                     RelationalError::Schema(format!(
                         "missing row segment for table {}",
@@ -11887,6 +12974,7 @@ fn validate_foreign_keys(state: &RelationalState) -> Result<(), RelationalError>
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_foreign_keys_incremental(
     previous: &RelationalState,
     next: &RelationalState,
@@ -11894,8 +12982,24 @@ fn validate_foreign_keys_incremental(
     full_validation_tables: &BTreeSet<String>,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<(), RelationalError> {
+    validate_foreign_keys_incremental_small(
+        previous,
+        next,
+        ChangedKeysView::Map(changed_keys),
+        full_validation_tables,
+        allocations,
+    )
+}
+
+fn validate_foreign_keys_incremental_small(
+    previous: &RelationalState,
+    next: &RelationalState,
+    changed_keys: ChangedKeysView<'_>,
+    full_validation_tables: &BTreeSet<String>,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<(), RelationalError> {
     for (table, schema) in next.schemas.iter() {
-        let Some(segment) = next.segments.get(table) else {
+        let Some(segment) = next.segments.get(table.as_str()) else {
             continue;
         };
         for foreign_key in &schema.foreign_keys {
@@ -11961,7 +13065,7 @@ fn validate_foreign_keys_incremental(
             let Some(referenced_changes) = changed_keys.get(&foreign_key.referenced_table) else {
                 continue;
             };
-            let previous_referenced = previous.segments.get(&foreign_key.referenced_table);
+            let previous_referenced = previous.segments.get(foreign_key.referenced_table.as_str());
             for changed_key in referenced_changes {
                 let Some(previous_row) =
                     previous_referenced.and_then(|segment| segment.rows.get(changed_key))
@@ -12369,6 +13473,73 @@ fn row_key(row: &RelationalRow, positions: &[usize]) -> RelationalKey {
             .map(|position| row.values[*position].clone())
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod segments_arc_key_tests {
+    use super::*;
+
+    #[test]
+    fn segments_cow_clone_and_metadata_clone_share_arc_str_keys() {
+        let mut state = RelationalState::default();
+        for name in ["orders", "stock"] {
+            let key: Arc<str> = Arc::from(name);
+            state.schemas.insert(
+                name.to_string(),
+                Arc::new(
+                    RelationalTableSchema {
+                        name: name.to_string(),
+                        columns: vec![],
+                        primary_key: vec![],
+                        unique_constraints: vec![],
+                        foreign_keys: vec![],
+                        indexes: vec![],
+                        materialized_view: None,
+                    }
+                    .into(),
+                ),
+            );
+            state
+                .segments
+                .insert(key, Arc::new(RelationalTableSegment::default()));
+        }
+        let orders_key = state.segments.get_key_value("orders").unwrap().0.clone();
+        let stock_key = state.segments.get_key_value("stock").unwrap().0.clone();
+
+        // CoW detach via get_mut clones the map node but reuses every Arc<str> key.
+        let mut detached = state.clone();
+        let _ = detached.segments.get_mut("orders").unwrap();
+        assert!(Arc::ptr_eq(
+            detached.segments.get_key_value("orders").unwrap().0,
+            &orders_key
+        ));
+        assert!(Arc::ptr_eq(
+            detached.segments.get_key_value("stock").unwrap().0,
+            &stock_key
+        ));
+
+        // Controlled metadata clone shares the immutable Arc<str> keys as well.
+        let work = crate::background::CheckpointWorkContext::new(
+            hawdb_core::RuntimeTaskContext::default(),
+        );
+        let cloned = state.clone_metadata_with_work_context(&work).unwrap();
+        assert!(Arc::ptr_eq(
+            cloned.segments.get_key_value("orders").unwrap().0,
+            &orders_key
+        ));
+        assert!(Arc::ptr_eq(
+            cloned.segments.get_key_value("stock").unwrap().0,
+            &stock_key
+        ));
+
+        // clone_arc_str_with_allocations reserves exact Arc<str> inner bytes.
+        let ctx = crate::background::CheckpointDecodeContext {
+            work,
+            memory: Default::default(),
+        };
+        let allocated = clone_arc_str_with_allocations("orders", Some(&ctx)).unwrap();
+        assert_eq!(allocated.as_ref(), "orders");
+    }
 }
 
 #[cfg(test)]

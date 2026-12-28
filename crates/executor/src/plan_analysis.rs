@@ -722,6 +722,35 @@ pub(crate) fn hydrate_deferred_batch(
                         }
                         continue;
                     }
+                    if !cache_var {
+                        let mut lease = None;
+                        let mut admit = |bytes| {
+                            lease = Some(crate::store::admit_graph_read_lease(
+                                account,
+                                task_context,
+                                bytes,
+                            )?);
+                            Ok(())
+                        };
+                        let found = store.visit_projected_node_properties_admitted(
+                            node_id,
+                            None,
+                            &needed,
+                            &mut admit,
+                            &mut |key, value| {
+                                if let Some(target) = binding.nodes.get_mut(variable) {
+                                    target.properties.insert(key, value);
+                                }
+                            },
+                        )?;
+                        if found.is_none() {
+                            return Err(HawDBError::Execution(format!(
+                                "deferred node hydration failed: node {} unavailable",
+                                node_id.0
+                            )));
+                        }
+                        continue;
+                    }
                     let mut lease = None;
                     let mut admit = |bytes| {
                         lease = Some(crate::store::admit_graph_read_lease(
@@ -742,7 +771,7 @@ pub(crate) fn hydrate_deferred_batch(
                     // Release the transient read permit before opportunistically
                     // reserving batch-local cache memory so the two do not stack.
                     drop(lease);
-                    if cache_var && let Some(cache) = node_cache.as_mut() {
+                    if let Some(cache) = node_cache.as_mut() {
                         let is_full_missing = matches!(needed, std::borrow::Cow::Borrowed(_));
                         match cache.try_insert(
                             (var_idx, node_id),
@@ -2669,6 +2698,8 @@ mod deferred_hydration_dedup_tests {
     struct CountingNodeStore {
         nodes: Vec<NodeRecord>,
         projected_reads: Cell<usize>,
+        direct_calls: Cell<usize>,
+        direct_fusion: bool,
         last_admitted_bytes: Cell<usize>,
     }
 
@@ -2677,6 +2708,8 @@ mod deferred_hydration_dedup_tests {
             Self {
                 nodes,
                 projected_reads: Cell::new(0),
+                direct_calls: Cell::new(0),
+                direct_fusion: false,
                 last_admitted_bytes: Cell::new(0),
             }
         }
@@ -2710,6 +2743,42 @@ mod deferred_hydration_dedup_tests {
                 node,
                 required_properties,
             )))
+        }
+        fn visit_projected_node_properties_admitted(
+            &self,
+            id: NodeId,
+            label_ids: Option<&[LabelId]>,
+            required_properties: &BTreeSet<String>,
+            admit: &mut dyn FnMut(usize) -> Result<()>,
+            consumer: &mut dyn FnMut(String, hawdb_core::Value),
+        ) -> Result<Option<()>> {
+            if !self.direct_fusion {
+                let Some(projected) =
+                    self.projected_node_owned_admitted(id, label_ids, required_properties, admit)?
+                else {
+                    return Ok(None);
+                };
+                for (key, value) in projected.properties {
+                    consumer(key, value);
+                }
+                return Ok(Some(()));
+            }
+            let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+                return Ok(None);
+            };
+            if !crate::predicate::node_matches_label_pattern(node, label_ids) {
+                return Ok(None);
+            }
+            self.direct_calls.set(self.direct_calls.get() + 1);
+            let bytes = hawdb_core::ids::projected_node_allocation_bytes(node, required_properties);
+            self.last_admitted_bytes.set(bytes);
+            admit(bytes)?;
+            for key in required_properties {
+                if let Some(value) = node.properties.get(key) {
+                    consumer(key.clone(), value.clone());
+                }
+            }
+            Ok(Some(()))
         }
         fn scan_nodes_borrowed<'a>(
             &'a self,
@@ -3174,5 +3243,83 @@ mod deferred_hydration_dedup_tests {
             demand.projection("m"),
             Some(BTreeSet::from(["ts".to_string()]))
         );
+    }
+
+    #[test]
+    fn hydrate_deferred_batch_streams_directly_and_keeps_oom_atomic() {
+        let full = NodeRecord {
+            id: NodeId(7),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([
+                ("pid".to_string(), hawdb_core::Value::Int(7)),
+                (
+                    "name".to_string(),
+                    hawdb_core::Value::String("Ada".to_string()),
+                ),
+            ]),
+        };
+        let mut store = CountingNodeStore::new(vec![full.clone()]);
+        store.direct_fusion = true;
+        let hydration = DeferredHydration {
+            nodes: BTreeMap::from([("f".to_string(), Some(BTreeSet::from(["name".to_string()])))]),
+            ..DeferredHydration::default()
+        };
+        let catalog = Catalog::default();
+
+        // Direct fusion hits visit_projected_node_properties_admitted and preserves existing keys.
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.nodes.insert(
+            "f".to_string(),
+            NodeRecord {
+                id: NodeId(7),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("pid".to_string(), hawdb_core::Value::Int(7))]),
+            },
+        );
+        let mut batch = vec![binding];
+        let ledger = crate::QueryMemoryLedger::new(NonZeroUsize::new(64 * 1024).unwrap());
+        let account = ledger.account(
+            crate::QueryMemoryClass::ExternalRead,
+            "direct-fusion",
+            NonZeroUsize::new(64 * 1024).unwrap(),
+        );
+        hydrate_deferred_batch(&mut batch, &hydration, &catalog, &store, &account, None).unwrap();
+        assert_eq!(store.direct_calls.get(), 1);
+        assert_eq!(store.projected_reads.get(), 0);
+        assert_eq!(account.used_bytes(), 0);
+        assert_eq!(batch[0].nodes.get("f").unwrap().properties, full.properties);
+
+        // Over-budget admit fails before mutating target.properties.
+        let mut denied_binding = Binding::values(BTreeMap::new());
+        let initial_props = BTreeMap::from([("pid".to_string(), hawdb_core::Value::Int(7))]);
+        denied_binding.nodes.insert(
+            "f".to_string(),
+            NodeRecord {
+                id: NodeId(7),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: initial_props.clone(),
+            },
+        );
+        let mut denied_batch = vec![denied_binding];
+        let tiny_ledger = crate::QueryMemoryLedger::new(NonZeroUsize::new(1).unwrap());
+        let tiny_account = tiny_ledger.account(
+            crate::QueryMemoryClass::ExternalRead,
+            "direct-fusion-oom",
+            NonZeroUsize::new(1).unwrap(),
+        );
+        assert!(hydrate_deferred_batch(
+            &mut denied_batch,
+            &hydration,
+            &catalog,
+            &store,
+            &tiny_account,
+            None,
+        )
+        .is_err());
+        assert_eq!(
+            denied_batch[0].nodes.get("f").unwrap().properties,
+            initial_props
+        );
+        assert_eq!(tiny_account.used_bytes(), 0);
     }
 }

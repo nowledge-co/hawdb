@@ -149,6 +149,24 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         )
     }
 
+    fn visit_projected_node_properties_admitted(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        required_properties: &BTreeSet<String>,
+        admit: &mut dyn FnMut(usize) -> Result<()>,
+        consumer: &mut dyn FnMut(String, hawdb_core::Value),
+    ) -> Result<Option<()>> {
+        GraphStore::visit_projected_node_properties_admitted(
+            &self.0,
+            id,
+            label_ids,
+            required_properties,
+            admit,
+            consumer,
+        )
+    }
+
     fn node_owned(&self, id: NodeId) -> Result<Option<NodeRecord>> {
         GraphStore::node_owned(&self.0, id)
     }
@@ -342,6 +360,25 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
             properties,
             admit,
             &mut |node| consumer(node).map(to_store_control),
+        )
+        .map(to_execution_control)
+    }
+
+    fn visit_projected_nodes_with_lease(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        GraphStore::visit_projected_nodes_with_permit(
+            &self.0,
+            label_id,
+            properties,
+            task_context,
+            admit,
+            &mut |node, _lease| consumer(node).map(to_store_control),
         )
         .map(to_execution_control)
     }

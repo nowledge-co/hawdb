@@ -551,10 +551,16 @@ fn controlled_metadata_clone_denies_wide_names_and_keeps_shared_count_ownership(
             assert!(!cloned
                 .detached_row_counts
                 .shares_storage_with(&source.detached_row_counts));
+            // `segments` shares immutable `Arc<str>` keys, so only `schemas` and
+            // `detached_row_counts` reserve copies of the wide table name.
+            assert!(Arc::ptr_eq(
+                cloned.segments.get_key_value(name.as_str()).unwrap().0,
+                source.segments.get_key_value(name.as_str()).unwrap().0
+            ));
             assert!(
                 matches!(work.task_context().reserve_working_memory(ceiling),
                 Err(hawdb_core::RuntimeMemoryError::ReservationExceeded { available_bytes, .. })
-                if available_bytes <= ceiling - 3 * 128 * 1024)
+                if available_bytes <= ceiling - 2 * 128 * 1024)
             );
             let retained = cloned.detached_row_counts.clone();
             drop(cloned);

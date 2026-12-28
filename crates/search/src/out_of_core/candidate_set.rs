@@ -28,7 +28,7 @@ pub(super) struct CandidateFilter<'a> {
 impl SearchOutOfCoreReader {
     #[cfg(any(test, feature = "vector-search"))]
     pub(super) fn build_candidate_set<'a>(
-        &self,
+        &'a self,
         filter: CandidateFilter<'_>,
         report: &mut SearchPredicatePushdownReport,
         metrics: &mut SearchOutOfCoreMetrics,
@@ -50,7 +50,7 @@ impl SearchOutOfCoreReader {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_candidate_set_typed<'a>(
-        &self,
+        &'a self,
         filter: CandidateFilter<'_>,
         report: &mut SearchPredicatePushdownReport,
         typed_report: &mut crate::TypedSearchPredicateReport,
@@ -101,20 +101,6 @@ impl SearchOutOfCoreReader {
         let mut blocks = Vec::new();
         if let Some(memory) = block_memory.as_mut() {
             reserve_capacity(&mut blocks, block_count, memory)?;
-            let names = self
-                .segments
-                .iter()
-                .flat_map(|artifact| &artifact.descriptor.segments)
-                .try_fold(0usize, |total, segment| {
-                    add(
-                        total,
-                        add(
-                            segment.first_document_id.len(),
-                            segment.last_document_id.len(),
-                        )?,
-                    )
-                })?;
-            memory.grow(names)?;
         } else {
             blocks = Vec::with_capacity(block_count);
         }
@@ -185,7 +171,7 @@ impl SearchOutOfCoreReader {
                         typed_report.typed_pruned_segment_count =
                             typed_report.typed_pruned_segment_count.saturating_add(1);
                     }
-                    blocks.push(CandidateBlock::empty(layer, segment)?);
+                    blocks.push(CandidateBlock::empty(layer, segment));
                     continue;
                 }
                 report.scanned_segment_count = report.scanned_segment_count.saturating_add(1);
@@ -444,7 +430,7 @@ impl SearchOutOfCoreReader {
                     .into());
                 }
                 file.write_all(&encoded)?;
-                let mut block = CandidateBlock::empty(layer, segment)?;
+                let mut block = CandidateBlock::empty(layer, segment);
                 block.offset = offset;
                 block.length = encoded.len() as u64;
                 block.cardinality = block_cardinality;
@@ -601,40 +587,31 @@ impl CandidateSet<'_> {
 }
 
 #[derive(Debug)]
-struct CandidateBlock {
+struct CandidateBlock<'a> {
     layer: usize,
     segment_id: u64,
-    first_document_id: String,
-    last_document_id: String,
+    first_document_id: &'a str,
+    last_document_id: &'a str,
     offset: u64,
     length: u64,
     cardinality: usize,
 }
 
-impl CandidateBlock {
-    fn empty(layer: usize, segment: &SearchSegmentDescriptorEntry) -> Result<Self> {
-        let first_document_id = segment.first_document_id.clone();
-        let last_document_id = segment.last_document_id.clone();
-        if first_document_id.capacity() > segment.first_document_id.len()
-            || last_document_id.capacity() > segment.last_document_id.len()
-        {
-            return Err(HawDBError::Execution(
-                "candidate block bounds exceeded admission".into(),
-            ));
-        }
-        Ok(Self {
+impl<'a> CandidateBlock<'a> {
+    fn empty(layer: usize, segment: &'a SearchSegmentDescriptorEntry) -> Self {
+        Self {
             layer,
             segment_id: segment.segment_id,
-            first_document_id,
-            last_document_id,
+            first_document_id: segment.first_document_id.as_str(),
+            last_document_id: segment.last_document_id.as_str(),
             offset: 0,
             length: 0,
             cardinality: 0,
-        })
+        }
     }
 
     fn contains_range(&self, id: &str) -> bool {
-        self.first_document_id.as_str() <= id && id <= self.last_document_id.as_str()
+        self.first_document_id <= id && id <= self.last_document_id
     }
 }
 
@@ -659,7 +636,7 @@ struct CandidateEntry {
 
 pub(super) struct SpilledCandidateSet<'a> {
     file: SpillFile<'a>,
-    blocks: Vec<CandidateBlock>,
+    blocks: Vec<CandidateBlock<'a>>,
     cardinality: usize,
     max_block_bytes: u64,
     cache: Mutex<CacheState>,
@@ -810,7 +787,7 @@ impl SpilledCandidateSet<'_> {
         Ok(ordinals)
     }
 
-    fn checked_block_length(&self, block: &CandidateBlock) -> Result<usize> {
+    fn checked_block_length(&self, block: &CandidateBlock<'_>) -> Result<usize> {
         if block.length > self.max_block_bytes {
             return Err(HawDBError::Storage(format!(
                 "search candidate block {} exceeds its read budget",
@@ -824,7 +801,7 @@ impl SpilledCandidateSet<'_> {
 
     fn read_block_bytes_into<'b>(
         &self,
-        block: &CandidateBlock,
+        block: &CandidateBlock<'_>,
         length: usize,
         buffer: &'b mut BlockBuffer,
         metrics: &mut SearchOutOfCoreMetrics,

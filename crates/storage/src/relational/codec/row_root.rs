@@ -533,7 +533,7 @@ pub fn decode_relational_checkpoint_from_row_root(
             .schemas
             .insert(table.table.clone(), Arc::new(schema.clone().into()));
         state.segments.insert(
-            table.table.clone(),
+            Arc::from(table.table.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id: table.last_row_id,
                 rows: super::super::RelationalRowPages::from_map(table_rows),

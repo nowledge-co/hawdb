@@ -160,12 +160,113 @@ pub(super) fn admitted_score_entries_option(
 }
 
 #[cfg(feature = "vector-search")]
+const INLINE_LOGICAL_ID_BYTES: usize = 22;
+
+/// Compact optional logical document ID sized identically to `Option<String>`
+/// (24 bytes on 64-bit targets): stores IDs up to 22 bytes inline without a
+/// heap allocation while keeping `String` buffer reuse via `Box<String>` for
+/// longer IDs.
+#[cfg(feature = "vector-search")]
+#[derive(Debug)]
+enum OptionalLogicalId {
+    None,
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_LOGICAL_ID_BYTES],
+    },
+    // Keep OptionalLogicalId at 24 bytes (matching Option<String>) while preserving
+    // String capacity reuse for IDs longer than INLINE_LOGICAL_ID_BYTES.
+    #[allow(clippy::box_collection)]
+    Heap(Box<String>),
+}
+
+#[cfg(all(feature = "vector-search", target_pointer_width = "64"))]
+const _: () =
+    assert!(std::mem::size_of::<OptionalLogicalId>() == std::mem::size_of::<Option<String>>());
+
+#[cfg(feature = "vector-search")]
+impl OptionalLogicalId {
+    fn from_str(id: &str) -> Self {
+        if id.len() <= INLINE_LOGICAL_ID_BYTES {
+            let mut bytes = [0u8; INLINE_LOGICAL_ID_BYTES];
+            bytes[..id.len()].copy_from_slice(id.as_bytes());
+            Self::Inline {
+                len: id.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(Box::new(id.to_owned()))
+        }
+    }
+
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Inline { len, bytes } => Some(
+                std::str::from_utf8(&bytes[..*len as usize])
+                    .expect("valid inline UTF-8 logical ID"),
+            ),
+            Self::Heap(value) => Some(value.as_str()),
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::None)
+    }
+
+    /// Tracked byte footprint matching `String::capacity()` for heap IDs and
+    /// exact byte length for inline IDs.
+    fn capacity(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(value) => value.capacity(),
+        }
+    }
+}
+
+#[cfg(feature = "vector-search")]
+impl PartialEq for OptionalLogicalId {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_deref() == other.as_deref()
+    }
+}
+
+#[cfg(feature = "vector-search")]
+impl Eq for OptionalLogicalId {}
+
+#[cfg(feature = "vector-search")]
+impl PartialOrd for OptionalLogicalId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(feature = "vector-search")]
+impl Ord for OptionalLogicalId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_deref().cmp(&other.as_deref())
+    }
+}
+
+#[cfg(feature = "vector-search")]
+impl From<&str> for OptionalLogicalId {
+    fn from(value: &str) -> Self {
+        Self::from_str(value)
+    }
+}
+
+#[cfg(feature = "vector-search")]
 #[derive(Debug)]
 struct LayeredProjectionHit {
     layer: usize,
     ordinal: u64,
     score: f64,
-    logical_id: Option<String>,
+    logical_id: OptionalLogicalId,
 }
 
 #[cfg(feature = "vector-search")]
@@ -245,16 +346,14 @@ impl BoundedLayeredProjectionHits {
             if candidate.cmp(worst).is_le() {
                 return Ok(());
             }
-            worst.logical_id.as_ref().map_or(0, String::capacity)
+            worst.logical_id.capacity()
         } else {
             0
         };
         let required = self
             .logical_id_bytes
             .checked_sub(evicted_bytes)
-            .and_then(|bytes| {
-                bytes.checked_add(candidate.logical_id.as_ref().map_or(0, String::capacity))
-            })
+            .and_then(|bytes| bytes.checked_add(candidate.logical_id.capacity()))
             .ok_or_else(|| {
                 HawDBError::Storage("search RaBitQ logical candidate ID size overflow".into())
             })?;
@@ -265,7 +364,7 @@ impl BoundedLayeredProjectionHits {
                 "search RaBitQ logical candidate IDs exceed the working budget".into(),
             ));
         }
-        let incoming_bytes = candidate.logical_id.as_ref().map_or(0, String::capacity);
+        let incoming_bytes = candidate.logical_id.capacity();
         if let Some(memory) = &mut self.id_memory {
             memory.grow(incoming_bytes)?;
         }
@@ -304,17 +403,39 @@ impl BoundedLayeredProjectionHits {
             if order.is_le() {
                 return Ok(());
             }
-            if let Some(mut reused) = worst.0.logical_id.take() {
+            let mut reused = worst.0.logical_id.take();
+            if reused.is_some() {
                 let evicted_bytes = reused.capacity();
                 if logical_id.len() <= evicted_bytes {
-                    reused.clear();
-                    reused.push_str(logical_id);
-                    debug_assert_eq!(reused.capacity(), evicted_bytes);
+                    let shrunk = match &mut reused {
+                        OptionalLogicalId::None => unreachable!("checked reused is_some"),
+                        OptionalLogicalId::Inline { len, bytes } => {
+                            let prev = *len as usize;
+                            bytes[..logical_id.len()].copy_from_slice(logical_id.as_bytes());
+                            *len = logical_id.len() as u8;
+                            prev - logical_id.len()
+                        }
+                        OptionalLogicalId::Heap(buf) => {
+                            buf.clear();
+                            buf.push_str(logical_id);
+                            debug_assert_eq!(buf.capacity(), evicted_bytes);
+                            0
+                        }
+                    };
+                    if shrunk > 0 {
+                        self.logical_id_bytes = self
+                            .logical_id_bytes
+                            .checked_sub(shrunk)
+                            .expect("tracked logical ID bytes cover evicted inline ID");
+                        if let Some(memory) = &mut self.id_memory {
+                            memory.shrink(shrunk);
+                        }
+                    }
                     worst.0 = LayeredProjectionHit {
                         layer,
                         ordinal,
                         score,
-                        logical_id: Some(reused),
+                        logical_id: reused,
                     };
                     return Ok(());
                 }
@@ -328,7 +449,7 @@ impl BoundedLayeredProjectionHits {
                         )
                     })?;
                 if required > self.max_logical_id_bytes {
-                    worst.0.logical_id = Some(reused);
+                    worst.0.logical_id = reused;
                     return Err(RabitqScanError::budget(
                         required as u64,
                         self.max_logical_id_bytes as u64,
@@ -338,7 +459,7 @@ impl BoundedLayeredProjectionHits {
                 let _copy_memory = match query.map(|query| query.memory.reserve(logical_id.len())) {
                     Some(Ok(lease)) => Some(lease),
                     Some(Err(error)) => {
-                        worst.0.logical_id = Some(reused);
+                        worst.0.logical_id = reused;
                         return Err(error.into());
                     }
                     None => None,
@@ -346,20 +467,20 @@ impl BoundedLayeredProjectionHits {
                 if let Some(memory) = &mut self.id_memory
                     && let Err(error) = memory.grow(logical_id.len())
                 {
-                    worst.0.logical_id = Some(reused);
+                    worst.0.logical_id = reused;
                     return Err(error.into());
                 }
                 drop(reused);
                 if let Some(memory) = &mut self.id_memory {
                     memory.shrink(evicted_bytes);
                 }
-                let owned = logical_id.to_owned();
+                let owned = OptionalLogicalId::from_str(logical_id);
                 debug_assert_eq!(owned.capacity(), logical_id.len());
                 worst.0 = LayeredProjectionHit {
                     layer,
                     ordinal,
                     score,
-                    logical_id: Some(owned),
+                    logical_id: owned,
                 };
                 self.logical_id_bytes = required;
                 return Ok(());
@@ -373,7 +494,7 @@ impl BoundedLayeredProjectionHits {
             layer,
             ordinal,
             score,
-            logical_id: Some(logical_id.to_owned()),
+            logical_id: OptionalLogicalId::from_str(logical_id),
         })
     }
 
@@ -1357,7 +1478,7 @@ impl SearchOutOfCoreReader {
                         layer,
                         ordinal: hit.id,
                         score: hit.score,
-                        logical_id: None,
+                        logical_id: OptionalLogicalId::None,
                     })?;
                 }
             } else {
@@ -1455,16 +1576,16 @@ impl SearchOutOfCoreReader {
                 {
                     for candidate in selected_layer.iter_mut() {
                         checkpoint_vector_task(task_context)?;
-                        let logical_id = candidate
-                            .logical_id
-                            .take()
+                        let logical_id = candidate.logical_id.take();
+                        let id_str = logical_id
+                            .as_deref()
                             .expect("checked logical_id is present");
                         if let Some(lease) = &mut selected_id_memory {
-                            lease.shrink(logical_id.len());
+                            lease.shrink(id_str.len());
                         }
                         if policy
                             .overlay
-                            .is_some_and(|overlay| overlay.is_superseded(&logical_id))
+                            .is_some_and(|overlay| overlay.is_superseded(id_str))
                         {
                             skipped_superseded_count = skipped_superseded_count.saturating_add(1);
                             continue;
@@ -1476,7 +1597,20 @@ impl SearchOutOfCoreReader {
                             candidate.score,
                             policy.score,
                         ) {
-                            collector.push(logical_id, score)?;
+                            match logical_id {
+                                OptionalLogicalId::None => {
+                                    unreachable!("checked logical_id is present")
+                                }
+                                OptionalLogicalId::Inline { .. } => {
+                                    collector.push_borrowed(
+                                        logical_id.as_deref().expect("inline ID"),
+                                        score,
+                                    )?;
+                                }
+                                OptionalLogicalId::Heap(id) => {
+                                    collector.push(*id, score)?;
+                                }
+                            }
                         }
                     }
                     selected_start = selected_end;
@@ -1554,16 +1688,16 @@ impl SearchOutOfCoreReader {
                     // from DiskANN's verified mmap without re-reading sidecars.
                     for candidate in selected_layer.iter_mut() {
                         checkpoint_vector_task(task_context)?;
-                        let logical_id = candidate
-                            .logical_id
-                            .take()
+                        let logical_id = candidate.logical_id.take();
+                        let id_str = logical_id
+                            .as_deref()
                             .expect("checked logical_id is present");
                         if let Some(lease) = &mut selected_id_memory {
-                            lease.shrink(logical_id.len());
+                            lease.shrink(id_str.len());
                         }
                         if policy
                             .overlay
-                            .is_some_and(|overlay| overlay.is_superseded(&logical_id))
+                            .is_some_and(|overlay| overlay.is_superseded(id_str))
                         {
                             skipped_superseded_count = skipped_superseded_count.saturating_add(1);
                             continue;
@@ -1596,7 +1730,20 @@ impl SearchOutOfCoreReader {
                                 )
                             })?;
                         if let Some(score) = score {
-                            collector.push(logical_id, score)?;
+                            match logical_id {
+                                OptionalLogicalId::None => {
+                                    unreachable!("checked logical_id is present")
+                                }
+                                OptionalLogicalId::Inline { .. } => {
+                                    collector.push_borrowed(
+                                        logical_id.as_deref().expect("inline ID"),
+                                        score,
+                                    )?;
+                                }
+                                OptionalLogicalId::Heap(id) => {
+                                    collector.push(*id, score)?;
+                                }
+                            }
                         }
                     }
                     selected_start = selected_end;
@@ -2118,7 +2265,7 @@ pub(super) fn vector_projection_error(
 
 #[cfg(all(test, feature = "vector-search"))]
 mod tests {
-    use super::{BoundedLayeredProjectionHits, LayeredProjectionHit};
+    use super::{BoundedLayeredProjectionHits, LayeredProjectionHit, OptionalLogicalId};
 
     #[test]
     fn projection_fallback_requires_a_typed_resource_error() {
@@ -2173,14 +2320,14 @@ mod tests {
             layer: 0,
             ordinal: 0,
             score: 1.0,
-            logical_id: None,
+            logical_id: OptionalLogicalId::None,
         })
         .unwrap();
         hits.push(LayeredProjectionHit {
             layer: 1,
             ordinal: 0,
             score: 2.0,
-            logical_id: None,
+            logical_id: OptionalLogicalId::None,
         })
         .unwrap();
 
@@ -2197,7 +2344,7 @@ mod tests {
             layer,
             ordinal: 0,
             score,
-            logical_id: Some(id.into()),
+            logical_id: OptionalLogicalId::from_str(id),
         };
         hits.push(candidate(0, "z", 1.0)).unwrap();
         hits.push(candidate(1, "a", 1.0)).unwrap();
@@ -2220,7 +2367,7 @@ mod tests {
             layer: 1,
             ordinal: 5,
             score: 1.0,
-            logical_id: Some("m".into()),
+            logical_id: OptionalLogicalId::from_str("m"),
         })
         .unwrap();
 
@@ -2248,10 +2395,11 @@ mod tests {
             .unwrap()
             .0
             .logical_id
-            .as_ref()
+            .as_deref()
             .unwrap()
             .as_ptr();
-        // Better score with same-or-shorter ID reuses the exact heap buffer.
+        // Better score with same-or-shorter inline ID reuses the inline slot
+        // and shrinks tracked bytes to the new length (no heap buffer to retain).
         hits.push_borrowed_id(0, 2, 2.0, "xy", None).unwrap();
         let ptr_after = hits
             .heap
@@ -2259,18 +2407,18 @@ mod tests {
             .unwrap()
             .0
             .logical_id
-            .as_ref()
+            .as_deref()
             .unwrap()
             .as_ptr();
         assert_eq!(ptr_before, ptr_after);
-        assert_eq!(hits.logical_id_bytes, 4);
+        assert_eq!(hits.logical_id_bytes, 2);
         // Oversized replacement fails closed without losing the existing entry.
         assert!(hits.push_borrowed_id(0, 3, 3.0, "toolong", None).is_err());
         assert_eq!(
             hits.heap.peek().unwrap().0.logical_id.as_deref(),
             Some("xy")
         );
-        assert_eq!(hits.logical_id_bytes, 4);
+        assert_eq!(hits.logical_id_bytes, 2);
 
         // Multi-entry heap re-sifts cleanly on PeekMut drop and tracks growth
         // identically across `logical_id_bytes` and `id_memory`.
@@ -2295,6 +2443,15 @@ mod tests {
         multi.push_borrowed_id(0, 4, 4.0, "dd", None).unwrap();
         assert_eq!(multi.logical_id_bytes, 8);
         assert_eq!(ledger.snapshot().used_bytes, 8);
+        // Replace worst (3.0, "cccccc") with shorter inline ID ("z") and verify
+        // both logical_id_bytes and id_memory shrink accurately.
+        multi.push_borrowed_id(0, 5, 5.0, "z", None).unwrap();
+        assert_eq!(multi.logical_id_bytes, 3);
+        assert_eq!(ledger.snapshot().used_bytes, 3);
+        // Replace worst (4.0, "dd") with longer inline ID ("wwww") and verify exact growth.
+        multi.push_borrowed_id(0, 6, 6.0, "wwww", None).unwrap();
+        assert_eq!(multi.logical_id_bytes, 5);
+        assert_eq!(ledger.snapshot().used_bytes, 5);
         let (ordered, lease) = multi.finish();
         drop(lease);
         assert_eq!(ledger.snapshot().used_bytes, 0);
@@ -2303,7 +2460,46 @@ mod tests {
                 .iter()
                 .map(|hit| (hit.score, hit.logical_id.as_deref()))
                 .collect::<Vec<_>>(),
-            vec![(4.0, Some("dd")), (3.0, Some("cccccc"))]
+            vec![(6.0, Some("wwww")), (5.0, Some("z"))]
+        );
+
+        // Heap OptionalLogicalId (> 22 B) also reuses its buffer and tracks exact capacity.
+        let long_a = "a".repeat(30);
+        let long_b = "b".repeat(26);
+        let mut heap_hits = BoundedLayeredProjectionHits::new(1, 32);
+        heap_hits
+            .push_borrowed_id(0, 1, 1.0, &long_a, None)
+            .unwrap();
+        assert!(matches!(
+            heap_hits.heap.peek().unwrap().0.logical_id,
+            OptionalLogicalId::Heap(_)
+        ));
+        let h_before = heap_hits
+            .heap
+            .peek()
+            .unwrap()
+            .0
+            .logical_id
+            .as_deref()
+            .unwrap()
+            .as_ptr();
+        heap_hits
+            .push_borrowed_id(0, 2, 2.0, &long_b, None)
+            .unwrap();
+        let h_after = heap_hits
+            .heap
+            .peek()
+            .unwrap()
+            .0
+            .logical_id
+            .as_deref()
+            .unwrap()
+            .as_ptr();
+        assert_eq!(h_before, h_after);
+        assert_eq!(heap_hits.logical_id_bytes, 30);
+        assert_eq!(
+            heap_hits.heap.peek().unwrap().0.logical_id.as_deref(),
+            Some(long_b.as_str())
         );
     }
 }

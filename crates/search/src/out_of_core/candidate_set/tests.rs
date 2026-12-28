@@ -145,8 +145,8 @@ fn set<'a>(context: QueryContext<'a>, scratch: &'a ScratchDirectory) -> SpilledC
         blocks.push(CandidateBlock {
             layer: 0,
             segment_id: segment_id as u64,
-            first_document_id: id.into(),
-            last_document_id: id.into(),
+            first_document_id: id,
+            last_document_id: id,
             offset,
             length: bytes.len() as u64,
             cardinality: 1,
@@ -460,8 +460,8 @@ fn candidate_block_reads_reuse_single_buffer_across_multiple_blocks() {
             blocks.push(CandidateBlock {
                 layer: 0,
                 segment_id: segment_id as u64,
-                first_document_id: id.into(),
-                last_document_id: id.into(),
+                first_document_id: id,
+                last_document_id: id,
                 offset,
                 length: bytes.len() as u64,
                 cardinality: 1,

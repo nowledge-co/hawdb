@@ -1039,7 +1039,7 @@ pub(super) fn maintain(
         );
         let mut keys_live = LiveReservationGroup::default();
         let keys = if rebuild {
-            let rows = &next.segments[&source.name].rows;
+            let rows = &next.segments[source.name.as_str()].rows;
             // Reject known read + output costs before allocating backfill keys.
             // Filtered projections and grouped cardinalities are charged exactly
             // as they are discovered, without a second scan to estimate them.
@@ -1269,7 +1269,9 @@ fn write_output(
         })
         .transpose()?;
     let segment = mutable_segment_with_allocations(
-        next.segments.get_mut(&schema.name).expect("view segment"),
+        next.segments
+            .get_mut(schema.name.as_str())
+            .expect("view segment"),
         budget.allocations,
     )?;
     if let Some(row) = row {

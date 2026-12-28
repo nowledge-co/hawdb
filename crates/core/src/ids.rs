@@ -42,15 +42,14 @@ pub fn project_node_record(
     node: NodeRecord,
     required_properties: &BTreeSet<String>,
 ) -> ProjectedNodeRecord {
-    let properties = required_properties
-        .iter()
-        .filter_map(|property| {
-            node.properties
-                .get(property)
-                .cloned()
-                .map(|value| (property.clone(), value))
-        })
-        .collect();
+    // Explicit inserts avoid rustc's `BTreeMap::from_iter` staging `Vec<(K, V)>`
+    // (224 B on 64-bit) even when `required_properties` is already sorted.
+    let mut properties = BTreeMap::new();
+    for property in required_properties {
+        if let Some(value) = node.properties.get(property) {
+            properties.insert(property.clone(), value.clone());
+        }
+    }
     ProjectedNodeRecord {
         id: node.id,
         labels: node.labels,
@@ -65,17 +64,16 @@ pub fn project_node_record_ref(
     node: &NodeRecord,
     required_properties: &BTreeSet<String>,
 ) -> ProjectedNodeRecord {
+    let mut properties = BTreeMap::new();
+    for name in required_properties {
+        if let Some(value) = node.properties.get(name) {
+            properties.insert(name.clone(), value.clone());
+        }
+    }
     ProjectedNodeRecord {
         id: node.id,
         labels: node.labels.clone(),
-        properties: required_properties
-            .iter()
-            .filter_map(|name| {
-                node.properties
-                    .get(name)
-                    .map(|value| (name.clone(), value.clone()))
-            })
-            .collect(),
+        properties,
     }
 }
 
@@ -233,19 +231,65 @@ pub fn project_relationship_record_ref(
     relationship: &RelRecord,
     required_properties: &BTreeSet<String>,
 ) -> RelRecord {
+    let mut properties = BTreeMap::new();
+    for name in required_properties {
+        if let Some(value) = relationship.properties.get(name) {
+            properties.insert(name.clone(), value.clone());
+        }
+    }
     RelRecord {
         id: relationship.id,
         source: relationship.source,
         target: relationship.target,
         rel_type: relationship.rel_type,
-        properties: required_properties
-            .iter()
-            .filter_map(|name| {
-                relationship
-                    .properties
-                    .get(name)
-                    .map(|value| (name.clone(), value.clone()))
-            })
-            .collect(),
+        properties,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_record_explicit_insert_preserves_selected_properties() {
+        let node = NodeRecord {
+            id: NodeId(7),
+            labels: BTreeSet::from([LabelId(1), LabelId(3)]),
+            properties: BTreeMap::from([
+                ("pid".into(), Value::Int(42)),
+                ("name".into(), Value::String("alice".into())),
+                ("city".into(), Value::String("tokyo".into())),
+            ]),
+        };
+        let req = BTreeSet::from(["city".into(), "missing".into(), "pid".into()]);
+        let expected = BTreeMap::from([
+            ("city".into(), Value::String("tokyo".into())),
+            ("pid".into(), Value::Int(42)),
+        ]);
+
+        let by_ref = project_node_record_ref(&node, &req);
+        assert_eq!(by_ref.id, NodeId(7));
+        assert_eq!(by_ref.labels, node.labels);
+        assert_eq!(by_ref.properties, expected);
+
+        let by_val = project_node_record(node, &req);
+        assert_eq!(by_val, by_ref);
+
+        let rel = RelRecord {
+            id: RelId(9),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type: RelTypeId(4),
+            properties: BTreeMap::from([
+                ("since".into(), Value::Int(2024)),
+                ("weight".into(), Value::Int(3)),
+            ]),
+        };
+        let rel_req = BTreeSet::from(["absent".into(), "since".into()]);
+        let projected_rel = project_relationship_record_ref(&rel, &rel_req);
+        assert_eq!(
+            projected_rel.properties,
+            BTreeMap::from([("since".into(), Value::Int(2024))])
+        );
     }
 }

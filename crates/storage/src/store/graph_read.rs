@@ -723,6 +723,68 @@ impl GraphStore {
         result.map_err(canonical_segment_error).map(Option::flatten)
     }
 
+    /// Admit selected properties for `id` and feed each `(key, value)` pair
+    /// directly to `consumer` without allocating a temporary `labels` set or
+    /// intermediate `BTreeMap`. Preserves tombstone/label checks and calls
+    /// `admit(bytes)` before cloning or invoking `consumer`.
+    pub fn visit_projected_node_properties_admitted(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        required_properties: &BTreeSet<String>,
+        admit: &mut dyn FnMut(usize) -> Result<()>,
+        consumer: &mut dyn FnMut(String, Value),
+    ) -> Result<Option<()>> {
+        #[cfg(any(test, feature = "test-support"))]
+        record_read(|reads| reads.projected_nodes += 1);
+        if self.node_tombstones.contains(&id) {
+            return Ok(None);
+        }
+        if let Some(node) = self.nodes.get(&id) {
+            if label_ids
+                .is_some_and(|labels| !labels.iter().any(|label| node.labels.contains(label)))
+            {
+                return Ok(None);
+            }
+            admit(projected_node_allocation_bytes(node, required_properties))?;
+            for name in required_properties {
+                if let Some(value) = node.properties.get(name) {
+                    consumer(name.clone(), value.clone());
+                }
+            }
+            return Ok(Some(()));
+        }
+        let Some(reader) = self.canonical_base.as_ref() else {
+            return Ok(None);
+        };
+        let mut admission_error = None;
+        let result = reader.with_node_input(id, |input| {
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
+            }
+            input
+                .decode_selected(required_properties, |bytes| {
+                    admit(bytes).map_err(|error| {
+                        admission_error = Some(error);
+                        CanonicalSegmentError::Source("graph read admission refused".into())
+                    })
+                })
+                .map(|(node, ())| Some(node))
+        });
+        if let Some(error) = admission_error {
+            return Err(error);
+        }
+        let Some(node) = result.map_err(canonical_segment_error)?.flatten() else {
+            return Ok(None);
+        };
+        for (key, value) in node.properties {
+            consumer(key, value);
+        }
+        Ok(Some(()))
+    }
+
     pub fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
         if self.relationship_tombstones.contains(&id) {
             return Ok(None);
@@ -6036,6 +6098,114 @@ fn relationship_matches_endpoint(
     match direction {
         AdjacencyDirection::Outgoing => relationship.source == node_id,
         AdjacencyDirection::Incoming => relationship.target == node_id,
+    }
+}
+
+#[cfg(test)]
+mod visit_projected_properties_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn streams_selected_properties_and_enforces_labels_tombstones_and_admission() {
+        let mut store = GraphStore::in_memory();
+        let mut catalog = crate::schema::Catalog::default();
+        let id = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([
+                    ("name".to_string(), Value::String("Ada".to_string())),
+                    ("city".to_string(), Value::String("London".to_string())),
+                    ("unused".to_string(), Value::Int(99)),
+                ]),
+            )
+            .unwrap();
+        let label = catalog.label_id("Person").unwrap();
+        let other = LabelId(label.0 + 1);
+        let needed = BTreeSet::from(["name".to_string(), "city".to_string()]);
+
+        // Direct resident hit streams only requested keys and calls admit first.
+        let mut collected = BTreeMap::new();
+        let admitted = Cell::new(0usize);
+        let found = store
+            .visit_projected_node_properties_admitted(
+                id,
+                Some(&[label]),
+                &needed,
+                &mut |bytes| {
+                    admitted.set(bytes);
+                    Ok(())
+                },
+                &mut |k, v| {
+                    collected.insert(k, v);
+                },
+            )
+            .unwrap();
+        assert_eq!(found, Some(()));
+        assert!(admitted.get() > 0);
+        assert_eq!(
+            collected,
+            BTreeMap::from([
+                ("name".to_string(), Value::String("Ada".to_string())),
+                ("city".to_string(), Value::String("London".to_string())),
+            ])
+        );
+
+        // Label mismatch returns Ok(None) without invoking admit or consumer.
+        let called = Cell::new(false);
+        let filtered = store
+            .visit_projected_node_properties_admitted(
+                id,
+                Some(&[other]),
+                &needed,
+                &mut |_| {
+                    called.set(true);
+                    Ok(())
+                },
+                &mut |_, _| {
+                    called.set(true);
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered, None);
+        assert!(!called.get());
+
+        // Admission denial returns Err before invoking consumer.
+        let consumer_called = Cell::new(false);
+        let denied = store.visit_projected_node_properties_admitted(
+            id,
+            None,
+            &needed,
+            &mut |_| Err(HawDBError::Execution("denied".into())),
+            &mut |_, _| {
+                consumer_called.set(true);
+            },
+        );
+        assert!(denied.is_err());
+        assert!(!consumer_called.get());
+
+        // Deleted/tombstoned node returns Ok(None) without invoking admit or consumer.
+        store
+            .delete_nodes(&mut catalog, "Person", None, true)
+            .unwrap();
+        let called = Cell::new(false);
+        let missing = store
+            .visit_projected_node_properties_admitted(
+                id,
+                None,
+                &needed,
+                &mut |_| {
+                    called.set(true);
+                    Ok(())
+                },
+                &mut |_, _| {
+                    called.set(true);
+                },
+            )
+            .unwrap();
+        assert_eq!(missing, None);
+        assert!(!called.get());
     }
 }
 
