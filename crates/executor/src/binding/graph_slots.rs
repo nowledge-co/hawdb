@@ -193,11 +193,14 @@ impl<T> GraphSlots<T> {
     /// Scans and mutation preflight bind exactly one record per row; the
     /// conversion path allocated a map node solely to discard it immediately.
     pub fn singleton(name: &str, value: T) -> Self {
+        Self::singleton_shared(Arc::from(name), value)
+    }
+
+    /// Build one graph slot reusing a caller-owned `Arc<str>` variable key
+    /// without allocating a new key string per scanned row.
+    pub(crate) fn singleton_shared(name: Arc<str>, value: T) -> Self {
         Self {
-            slots: Some(Arc::new(SlotStorage::One([(
-                Arc::from(name),
-                Arc::new(value),
-            )]))),
+            slots: Some(Arc::new(SlotStorage::One([(name, Arc::new(value))]))),
         }
     }
 
@@ -482,14 +485,94 @@ impl<T: Clone> GraphSlots<T> {
             self.clear();
             return;
         }
-        let Some(current) = self.slots.as_ref() else {
-            return;
+        let is_inline = {
+            let Some(current) = self.slots.as_ref() else {
+                return;
+            };
+            let entries = current.as_slice();
+            if entries.iter().all(|(name, _)| keep.contains(name.as_ref())) {
+                return;
+            }
+            matches!(
+                current.as_ref(),
+                SlotStorage::One(_) | SlotStorage::Two(_) | SlotStorage::Three(_)
+            )
         };
-        let entries = current.as_slice();
-        if entries.iter().all(|(name, _)| keep.contains(name.as_ref())) {
+        if is_inline {
+            if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
+                let mut kept: [Option<Slot<T>>; 3] = [None, None, None];
+                let mut len = 0usize;
+                let old = std::mem::replace(unique, SlotStorage::Heap(Box::new([])));
+                let mut push = |slot: Slot<T>| {
+                    if keep.contains(slot.0.as_ref()) {
+                        kept[len] = Some(slot);
+                        len += 1;
+                    }
+                };
+                match old {
+                    SlotStorage::One([a]) => push(a),
+                    SlotStorage::Two([a, b]) => {
+                        push(a);
+                        push(b);
+                    }
+                    SlotStorage::Three([a, b, c]) => {
+                        push(a);
+                        push(b);
+                        push(c);
+                    }
+                    SlotStorage::Heap(_) => unreachable!("matched inline storage"),
+                }
+                match len {
+                    0 => self.slots = None,
+                    1 => {
+                        *unique = SlotStorage::One([kept[0].take().expect("slot 0")]);
+                    }
+                    2 => {
+                        *unique = SlotStorage::Two([
+                            kept[0].take().expect("slot 0"),
+                            kept[1].take().expect("slot 1"),
+                        ]);
+                    }
+                    3 => {
+                        *unique = SlotStorage::Three([
+                            kept[0].take().expect("slot 0"),
+                            kept[1].take().expect("slot 1"),
+                            kept[2].take().expect("slot 2"),
+                        ]);
+                    }
+                    _ => unreachable!("at most three inline slots"),
+                }
+                return;
+            }
+            let entries = self.entries();
+            let mut kept: [Option<Slot<T>>; 3] = [None, None, None];
+            let mut len = 0usize;
+            for (name, value) in entries {
+                if keep.contains(name.as_ref()) {
+                    kept[len] = Some((Arc::clone(name), Arc::clone(value)));
+                    len += 1;
+                }
+            }
+            self.slots = match len {
+                0 => None,
+                1 => Some(Arc::new(SlotStorage::One([kept[0]
+                    .take()
+                    .expect("slot 0")]))),
+                2 => Some(Arc::new(SlotStorage::Two([
+                    kept[0].take().expect("slot 0"),
+                    kept[1].take().expect("slot 1"),
+                ]))),
+                3 => Some(Arc::new(SlotStorage::Three([
+                    kept[0].take().expect("slot 0"),
+                    kept[1].take().expect("slot 1"),
+                    kept[2].take().expect("slot 2"),
+                ]))),
+                _ => unreachable!("at most three inline slots"),
+            };
             return;
         }
-        let retained: Vec<Slot<T>> = entries
+        let retained: Vec<Slot<T>> = self
+            .entries()
             .iter()
             .filter(|(name, _)| keep.contains(name.as_ref()))
             .map(|(name, value)| (Arc::clone(name), Arc::clone(value)))
@@ -805,5 +888,100 @@ mod tests {
         assert!(Arc::ptr_eq(s2.get_shared("f").expect("s2 f"), &v2));
         s1.insert_arc_shared(&key, Arc::clone(&v2));
         assert!(Arc::ptr_eq(s1.get_shared("f").expect("replaced f"), &v2));
+    }
+
+    #[test]
+    fn singleton_shared_reuses_key_arc_and_matches_singleton() {
+        let key: Arc<str> = Arc::from("p");
+        let shared = GraphSlots::singleton_shared(Arc::clone(&key), 99u64);
+        let plain = GraphSlots::singleton("p", 99u64);
+        assert_eq!(shared, plain);
+        assert!(Arc::ptr_eq(&shared.entries()[0].0, &key));
+        assert_eq!(
+            std::mem::size_of::<GraphSlots<()>>(),
+            std::mem::size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn retain_keys_rewrites_unique_inline_in_place_and_preserves_shared_cow() {
+        use std::collections::BTreeSet;
+        let make = |n: usize| {
+            let mut slots = GraphSlots::new();
+            for i in 0..n {
+                slots.insert(format!("v{i}"), i);
+            }
+            slots
+        };
+        let keep = |names: &[&str]| {
+            names
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<BTreeSet<_>>()
+        };
+
+        // Unique Two -> One rewrites the same Arc<SlotStorage> in place.
+        let mut two = make(2);
+        let two_ptr = Arc::as_ptr(two.slots.as_ref().unwrap());
+        let two_v1_key = Arc::clone(&two.entries()[1].0);
+        let two_v1_val = Arc::clone(&two.entries()[1].1);
+        two.retain_keys(&keep(&["v1"]));
+        assert_eq!(Arc::as_ptr(two.slots.as_ref().unwrap()), two_ptr);
+        assert_eq!(two.keys().collect::<Vec<_>>(), vec!["v1"]);
+        assert!(Arc::ptr_eq(&two.entries()[0].0, &two_v1_key));
+        assert!(Arc::ptr_eq(&two.entries()[0].1, &two_v1_val));
+
+        // Unique Three -> Two and Three -> One rewrite in place.
+        let mut three_to_two = make(3);
+        let t2_ptr = Arc::as_ptr(three_to_two.slots.as_ref().unwrap());
+        three_to_two.retain_keys(&keep(&["v0", "v2"]));
+        assert_eq!(Arc::as_ptr(three_to_two.slots.as_ref().unwrap()), t2_ptr);
+        assert_eq!(three_to_two.keys().collect::<Vec<_>>(), vec!["v0", "v2"]);
+
+        let mut three_to_one = make(3);
+        let t1_ptr = Arc::as_ptr(three_to_one.slots.as_ref().unwrap());
+        three_to_one.retain_keys(&keep(&["v2"]));
+        assert_eq!(Arc::as_ptr(three_to_one.slots.as_ref().unwrap()), t1_ptr);
+        assert_eq!(three_to_one.keys().collect::<Vec<_>>(), vec!["v2"]);
+
+        // Unique Three -> 0 (non-empty keep set missing all keys) clears to None.
+        let mut three_to_none = make(3);
+        three_to_none.retain_keys(&keep(&["missing"]));
+        assert!(three_to_none.slots.is_none());
+
+        // Unique One -> 0 clears to None; all-kept preserves ptr.
+        let mut one = make(1);
+        let one_ptr = Arc::as_ptr(one.slots.as_ref().unwrap());
+        one.retain_keys(&keep(&["v0"]));
+        assert_eq!(Arc::as_ptr(one.slots.as_ref().unwrap()), one_ptr);
+        one.retain_keys(&keep(&["missing"]));
+        assert!(one.slots.is_none());
+
+        // Shared Three -> One MUST allocate a new Arc and leave sibling untouched (CoW).
+        let mut shared = make(3);
+        let sibling = shared.clone();
+        let orig_ptr = Arc::as_ptr(shared.slots.as_ref().unwrap());
+        shared.retain_keys(&keep(&["v1"]));
+        assert_ne!(Arc::as_ptr(shared.slots.as_ref().unwrap()), orig_ptr);
+        assert_eq!(shared.keys().collect::<Vec<_>>(), vec!["v1"]);
+        assert_eq!(sibling.keys().collect::<Vec<_>>(), vec!["v0", "v1", "v2"]);
+        assert_eq!(Arc::as_ptr(sibling.slots.as_ref().unwrap()), orig_ptr);
+
+        // Shared Three -> 0 clears only the caller handle.
+        let mut shared_clear = make(3);
+        let sibling_clear = shared_clear.clone();
+        shared_clear.retain_keys(&keep(&["missing"]));
+        assert!(shared_clear.slots.is_none());
+        assert_eq!(
+            sibling_clear.keys().collect::<Vec<_>>(),
+            vec!["v0", "v1", "v2"]
+        );
+
+        // Heap fallback (4 -> 2 -> 0) stays accurate.
+        let mut heap = make(4);
+        heap.retain_keys(&keep(&["v1", "v3"]));
+        assert_eq!(heap.keys().collect::<Vec<_>>(), vec!["v1", "v3"]);
+        heap.retain_keys(&BTreeSet::new());
+        assert!(heap.slots.is_none());
     }
 }
