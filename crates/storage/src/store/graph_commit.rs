@@ -541,24 +541,22 @@ impl GraphStore {
                         &hydrated_workspace.proven_absent_primary_keys,
                     );
                 self.relational_state
-                    .stage_sparse_transaction_with_primary_key_changes_and_row_capture(
-                        RelationalSparseLiveStage {
-                            transaction: transaction.clone(),
-                            hydrated_workspace: hydrated_workspace.rows,
-                            mutation_limits: self.relational_mutation_limits,
-                            overflow_config: self.relational_overflow_config,
-                            index_capture_limits: index_limits,
-                            row_capture_limits: row_limits,
-                            constraint_index: &proven_constraint_index,
-                        },
+                    .stage_sparse_transaction_with_primary_key_changes_and_row_capture_ref(
+                        &transaction,
+                        hydrated_workspace.rows,
+                        self.relational_mutation_limits,
+                        self.relational_overflow_config,
+                        index_limits,
+                        row_limits,
+                        &proven_constraint_index,
                         self.search_projection_primary_key_capture_limits,
                         capture_relational_mutation_rows,
                     )
                     .map_err(map_relational_staging_error)?
             } else {
                 self.relational_state
-                    .stage_transaction_with_primary_key_changes_and_row_capture(
-                        transaction.clone(),
+                    .stage_transaction_with_primary_key_changes_and_row_capture_ref(
+                        &transaction,
                         self.relational_mutation_limits,
                         self.relational_overflow_config,
                         index_limits,

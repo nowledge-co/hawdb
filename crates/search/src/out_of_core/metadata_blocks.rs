@@ -1153,6 +1153,7 @@ fn read_block_into<'s>(
 pub(super) enum KeyFilter<'a> {
     All,
     Set(&'a crate::MetadataKeys),
+    #[cfg(test)]
     Pred(fn(&str) -> bool),
 }
 
@@ -1161,6 +1162,7 @@ impl KeyFilter<'_> {
         match self {
             Self::All => true,
             Self::Set(allowed) => allowed.contains_plain(key),
+            #[cfg(test)]
             Self::Pred(predicate) => predicate(key),
         }
     }
@@ -1172,12 +1174,23 @@ impl KeyFilter<'_> {
 enum WantedIds<'a> {
     #[cfg(test)]
     Set(&'a BTreeSet<&'a str>),
+    #[cfg(test)]
     Sorted(&'a [&'a str]),
+    #[cfg(not(test))]
+    _Unused(std::marker::PhantomData<&'a ()>),
 }
 
 enum RecordMemory<'a> {
     Temporary(Option<&'a QueryMemoryAccount>),
     Cached(&'a mut hawdb_executor::QueryMemoryLease),
+}
+
+pub(super) struct SidecarMetadataRecord {
+    pub(super) id: String,
+    pub(super) vector_ordinal: Option<u64>,
+    pub(super) kind: Option<String>,
+    pub(super) external_id: Option<String>,
+    pub(super) source_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1196,6 +1209,7 @@ fn parse_block_records(
     let mut count = 0u32;
     let mut previous_id: Option<&str> = None;
     let mut selected_pos = 0usize;
+    #[cfg(test)]
     let mut wanted_pos = 0usize;
     while at < block.len() {
         if count == entry.document_count {
@@ -1234,6 +1248,7 @@ fn parse_block_records(
             }
             #[cfg(test)]
             (None, Some(WantedIds::Set(wanted))) => wanted.contains(id),
+            #[cfg(test)]
             (None, Some(WantedIds::Sorted(wanted))) => {
                 while wanted_pos < wanted.len() && wanted[wanted_pos] < id {
                     wanted_pos += 1;
@@ -1245,6 +1260,8 @@ fn parse_block_records(
                     false
                 }
             }
+            #[cfg(not(test))]
+            (None, Some(WantedIds::_Unused(_))) => unreachable!(),
             (None, None) => true,
         };
 
@@ -1320,6 +1337,129 @@ fn parse_block_records(
         || previous_id != Some(last_id)
         || selected_local.is_some_and(|selected| selected_pos != selected.len())
     {
+        return Err(invalid("block record count or bounds mismatch"));
+    }
+    Ok(())
+}
+
+fn parse_block_sidecar_records(
+    block: &[u8],
+    entry: &BlockEntry,
+    first_id: &str,
+    last_id: &str,
+    wanted: &[&str],
+    memory: Option<&QueryMemoryAccount>,
+    mut visit: impl FnMut(SidecarMetadataRecord) -> Result<()>,
+) -> Result<()> {
+    let mut at = 0usize;
+    let mut count = 0u32;
+    let mut previous_id: Option<&str> = None;
+    let mut wanted_pos = 0usize;
+    while at < block.len() {
+        if count == entry.document_count {
+            return Err(invalid("more records than declared in block"));
+        }
+        if at + RECORD_PREFIX_BYTES > block.len() {
+            return Err(invalid("record header is truncated"));
+        }
+        let id_len = u32_at(block, at) as usize;
+        let has_vector = block[at + 4];
+        if has_vector > 1 {
+            return Err(invalid("record has invalid vector flag"));
+        }
+        let vector_ordinal = u64_at(block, at + 5);
+        let metadata_count = u32_at(block, at + 13) as usize;
+        at += RECORD_PREFIX_BYTES;
+        if at + id_len > block.len() {
+            return Err(invalid("record id is truncated"));
+        }
+        let id = std::str::from_utf8(&block[at..at + id_len])
+            .map_err(|_| invalid("record id is not UTF-8"))?;
+        at += id_len;
+        if (count == 0 && id != first_id) || previous_id.is_some_and(|prev| prev >= id) {
+            return Err(invalid("record bounds or ordering mismatch"));
+        }
+        previous_id = Some(id);
+
+        while wanted_pos < wanted.len() && wanted[wanted_pos] < id {
+            wanted_pos += 1;
+        }
+        let include = if wanted.get(wanted_pos) == Some(&id) {
+            wanted_pos += 1;
+            true
+        } else {
+            false
+        };
+
+        let pairs_start = at;
+        let mut owned_bytes = id.len();
+        for _ in 0..metadata_count {
+            if at + PAIR_PREFIX_BYTES > block.len() {
+                return Err(invalid("metadata pair header is truncated"));
+            }
+            let key_len = u32_at(block, at) as usize;
+            let val_len = u32_at(block, at + 4) as usize;
+            at += PAIR_PREFIX_BYTES;
+            let pair_end = at
+                .checked_add(key_len)
+                .and_then(|end| end.checked_add(val_len))
+                .ok_or_else(|| invalid("metadata pair length overflow"))?;
+            if pair_end > block.len() {
+                return Err(invalid("metadata pair payload is truncated"));
+            }
+            if include {
+                let key_str = std::str::from_utf8(&block[at..at + key_len])
+                    .map_err(|_| invalid("metadata key is not UTF-8"))?;
+                if matches!(key_str, "kind" | "external_id" | "source_id") {
+                    owned_bytes = add(owned_bytes, val_len)?;
+                }
+            }
+            at = pair_end;
+        }
+
+        if include {
+            let _temporary = memory
+                .map(|account| {
+                    account.reserve(add(size_of::<SidecarMetadataRecord>(), owned_bytes)?)
+                })
+                .transpose()?;
+            let mut kind = None;
+            let mut external_id = None;
+            let mut source_id = None;
+            let mut cursor = pairs_start;
+            for _ in 0..metadata_count {
+                let key_len = u32_at(block, cursor) as usize;
+                let val_len = u32_at(block, cursor + 4) as usize;
+                cursor += PAIR_PREFIX_BYTES;
+                let key_bytes = &block[cursor..cursor + key_len];
+                cursor += key_len;
+                let val_bytes = &block[cursor..cursor + val_len];
+                cursor += val_len;
+                let key = std::str::from_utf8(key_bytes)
+                    .map_err(|_| invalid("metadata key is not UTF-8"))?;
+                let slot = match key {
+                    "kind" => &mut kind,
+                    "external_id" => &mut external_id,
+                    "source_id" => &mut source_id,
+                    _ => continue,
+                };
+                let value = std::str::from_utf8(val_bytes)
+                    .map_err(|_| invalid("metadata value is not UTF-8"))?;
+                *slot = Some(value.to_owned());
+            }
+            visit(SidecarMetadataRecord {
+                id: id.to_owned(),
+                vector_ordinal: (has_vector == 1).then_some(vector_ordinal),
+                kind,
+                external_id,
+                source_id,
+            })?;
+        }
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid("block document count overflow"))?;
+    }
+    if count != entry.document_count || previous_id != Some(last_id) {
         return Err(invalid("block record count or bounds mismatch"));
     }
     Ok(())
@@ -1645,19 +1785,17 @@ fn next_block_run<'a>(
     Ok((block_idx, &ids[start..*cursor]))
 }
 
-/// Reads only the specific documents in strictly ascending, deduplicated `ids`
-/// from an `HDMBLK01` segment, filtering decoded metadata pairs through `keys`
-/// and scanning multi-block ranges without allocating temporary `BTreeMap`/`BTreeSet`s.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn read_owned_documents_by_sorted_ids_with_keys(
+/// Reads only the sidecar hydration fields (`kind`, `external_id`, `source_id`)
+/// for the strictly ascending, deduplicated `ids` from an `HDMBLK01` segment,
+/// without allocating per-record `BTreeMap`s or metadata key `String`s.
+pub(super) fn read_sidecar_records_by_sorted_ids(
     target: SegmentRef<'_>,
     ids: &[&str],
-    keys: KeyFilter<'_>,
     metrics: &mut SearchOutOfCoreMetrics,
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
     scratch: &mut MetadataBlockScratch,
-    mut visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
+    mut visit: impl FnMut(SidecarMetadataRecord) -> Result<()>,
 ) -> Result<()> {
     debug_assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
     let SegmentRef {
@@ -1695,21 +1833,11 @@ pub(super) fn read_owned_documents_by_sorted_ids_with_keys(
             scratch,
         )?;
         let mut matched = 0usize;
-        parse_block_records(
-            block,
-            entry,
-            first_id,
-            last_id,
-            keys,
-            None,
-            Some(WantedIds::Sorted(ids)),
-            RecordMemory::Temporary(memory),
-            |document| {
-                matched += 1;
-                visit(document)?;
-                Ok(())
-            },
-        )?;
+        parse_block_sidecar_records(block, entry, first_id, last_id, ids, memory, |record| {
+            matched += 1;
+            visit(record)?;
+            Ok(())
+        })?;
         if matched != ids.len() {
             return Err(invalid(
                 "requested document id is missing from metadata block",
@@ -1735,18 +1863,16 @@ pub(super) fn read_owned_documents_by_sorted_ids_with_keys(
             scratch,
         )?;
         let mut matched = 0usize;
-        parse_block_records(
+        parse_block_sidecar_records(
             block,
             entry,
             index.first_id(entry),
             index.last_id(entry),
-            keys,
-            None,
-            Some(WantedIds::Sorted(block_ids)),
-            RecordMemory::Temporary(memory),
-            |document| {
+            block_ids,
+            memory,
+            |record| {
                 matched += 1;
-                visit(document)?;
+                visit(record)?;
                 Ok(())
             },
         )?;
@@ -2187,5 +2313,87 @@ mod decoder_tests {
         let high_ids = ["doc:99"];
         let mut high_cursor = 0usize;
         assert!(next_block_run(&index, &high_ids, &mut high_cursor).is_err());
+    }
+
+    #[test]
+    fn parse_block_sidecar_records_matches_parse_block_records() {
+        let mut block = Vec::new();
+        let pairs_a = [("bucket", "b1"), ("title", "ignored")];
+        let pairs_b = [("bucket", "b2"), ("kind", "note")];
+        let pairs_c = [
+            ("bucket", "b3"),
+            ("external_id", "ext-c"),
+            ("kind", "first"),
+            ("kind", "memory"),
+            ("source_id", "src-c"),
+        ];
+        block.extend_from_slice(&encode_record("doc:a", &pairs_a));
+        block.extend_from_slice(&encode_record("doc:b", &pairs_b));
+        block.extend_from_slice(&encode_record("doc:c", &pairs_c));
+        let entry = make_entry(3);
+        let is_sidecar = |key: &str| matches!(key, "kind" | "external_id" | "source_id");
+        let wanted = ["doc:a", "doc:b", "doc:c"];
+
+        let mut expected = Vec::new();
+        parse_block_records(
+            &block,
+            &entry,
+            "doc:a",
+            "doc:c",
+            KeyFilter::Pred(is_sidecar),
+            None,
+            Some(WantedIds::Sorted(&wanted)),
+            RecordMemory::Temporary(None),
+            |doc| {
+                expected.push((
+                    doc.id,
+                    doc.vector_ordinal,
+                    doc.metadata.get("kind").cloned(),
+                    doc.metadata.get("external_id").cloned(),
+                    doc.metadata.get("source_id").cloned(),
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let mut actual = Vec::new();
+        parse_block_sidecar_records(&block, &entry, "doc:a", "doc:c", &wanted, None, |record| {
+            actual.push((
+                record.id,
+                record.vector_ordinal,
+                record.kind,
+                record.external_id,
+                record.source_id,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        let mut bad_block = Vec::new();
+        let bad_id = "doc:bad";
+        bad_block.extend_from_slice(&(bad_id.len() as u32).to_le_bytes());
+        bad_block.push(0);
+        bad_block.extend_from_slice(&0u64.to_le_bytes());
+        bad_block.extend_from_slice(&1u32.to_le_bytes());
+        bad_block.extend_from_slice(bad_id.as_bytes());
+        let bad_key = b"kind";
+        let bad_val = &[0xFF, 0xFE];
+        bad_block.extend_from_slice(&(bad_key.len() as u32).to_le_bytes());
+        bad_block.extend_from_slice(&(bad_val.len() as u32).to_le_bytes());
+        bad_block.extend_from_slice(bad_key);
+        bad_block.extend_from_slice(bad_val);
+        let bad_entry = make_entry(1);
+        let err = parse_block_sidecar_records(
+            &bad_block,
+            &bad_entry,
+            bad_id,
+            bad_id,
+            &[bad_id],
+            None,
+            |_| Ok(()),
+        );
+        assert!(err.is_err());
     }
 }

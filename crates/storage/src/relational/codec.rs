@@ -697,7 +697,7 @@ pub fn encode_relational_checkpoint_to_writer<W: Write + Seek>(
     let mut tables = Encoder::default();
     tables.count(state.schemas.len(), "checkpoint tables")?;
     payload.write_all(&tables.finish())?;
-    for (name, schema) in &state.schemas {
+    for (name, schema) in state.schemas.iter() {
         let segment = state.segments.get(name).ok_or_else(|| {
             RelationalError::Corruption(format!("table {name} is missing its row segment"))
         })?;

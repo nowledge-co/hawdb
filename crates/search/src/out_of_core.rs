@@ -5203,26 +5203,48 @@ impl SearchOutOfCoreReader {
         let mut matched_span_count = 0usize;
         let mut matched_span_bytes = 0u64;
         for candidate in candidates {
-            let disk_doc;
-            let document: &SearchDocument = if let Some(doc) = context
-                .overlay
-                .and_then(|overlay| overlay.live_document(&candidate.id))
-            {
-                doc
-            } else {
-                disk_doc = hydrated.remove(&candidate.id).ok_or_else(|| {
-                    HawDBError::Storage(format!(
-                        "search candidate {} was not found during late hydration",
-                        candidate.id
-                    ))
-                })?;
-                &disk_doc
-            };
+            let disk_hit;
+            let (embedding, doc_for_matches, kind_opt, external_id_opt, source_id_opt) =
+                if let Some(doc) = context
+                    .overlay
+                    .and_then(|overlay| overlay.live_document(&candidate.id))
+                {
+                    (
+                        doc.embedding.as_deref(),
+                        Some(doc),
+                        doc.metadata.get("kind").map(String::as_str),
+                        doc.metadata.get("external_id").map(String::as_str),
+                        doc.metadata.get("source_id").map(String::as_str),
+                    )
+                } else {
+                    disk_hit = hydrated.remove(&candidate.id).ok_or_else(|| {
+                        HawDBError::Storage(format!(
+                            "search candidate {} was not found during late hydration",
+                            candidate.id
+                        ))
+                    })?;
+                    match &disk_hit {
+                        HydratedHit::Document(doc) => (
+                            doc.embedding.as_deref(),
+                            Some(&**doc),
+                            doc.metadata.get("kind").map(String::as_str),
+                            doc.metadata.get("external_id").map(String::as_str),
+                            doc.metadata.get("source_id").map(String::as_str),
+                        ),
+                        HydratedHit::Sidecar(hit) => (
+                            hit.embedding.as_deref(),
+                            None,
+                            hit.kind.as_deref(),
+                            hit.external_id.as_deref(),
+                            hit.source_id.as_deref(),
+                        ),
+                    }
+                };
             let vector_score = if context.mode == SearchMode::Text {
                 0.0
             } else if !candidate_needs_embedding(candidate) {
                 candidate.vector_score
-            } else if let Some(embedding) = document.embedding.as_deref() {
+            } else if let Some(embedding) = embedding {
                 let raw_score = context
                     .query_embedding
                     .filter(|query| !embedding.is_empty() && query.len() == embedding.len())
@@ -5251,26 +5273,31 @@ impl SearchOutOfCoreReader {
             } else {
                 0.0
             };
-            let matched = context.output_memory.matches_with_term_limit(
-                if matches {
-                    context.query_terms
-                } else {
-                    &NO_TERMS
-                },
-                document,
-                &self.analyzer_lexicon,
-                query_output::matches::Limits {
-                    count: self
-                        .config
-                        .max_matched_spans
-                        .get()
-                        .saturating_sub(matched_span_count),
-                    bytes: self.config.max_matched_span_bytes.get(),
-                    used: matched_span_bytes,
-                },
-                self.lexical_term_policy.skip_term_bytes_above(),
-            )?;
-            let matched_spans = matched.spans;
+            let (matched_terms, matched_spans) = if let Some(document) = doc_for_matches {
+                let matched = context.output_memory.matches_with_term_limit(
+                    if matches {
+                        context.query_terms
+                    } else {
+                        &NO_TERMS
+                    },
+                    document,
+                    &self.analyzer_lexicon,
+                    query_output::matches::Limits {
+                        count: self
+                            .config
+                            .max_matched_spans
+                            .get()
+                            .saturating_sub(matched_span_count),
+                        bytes: self.config.max_matched_span_bytes.get(),
+                        used: matched_span_bytes,
+                    },
+                    self.lexical_term_policy.skip_term_bytes_above(),
+                )?;
+                (matched.terms, matched.spans)
+            } else {
+                debug_assert!(!matches);
+                (Vec::new(), Vec::new())
+            };
             matched_span_count = matched_span_count.saturating_add(matched_spans.len());
             matched_span_bytes = matched_span_bytes.saturating_add(
                 matched_spans
@@ -5288,16 +5315,10 @@ impl SearchOutOfCoreReader {
                 text_rrf_score: candidate.text_rrf_score,
                 vector_rank: candidate.vector_rank,
                 text_rank: candidate.text_rank,
-                kind: context
-                    .output_memory
-                    .optional(document.metadata.get("kind").map(String::as_str))?,
-                external_id: context
-                    .output_memory
-                    .optional(document.metadata.get("external_id").map(String::as_str))?,
-                source_id: context
-                    .output_memory
-                    .optional(document.metadata.get("source_id").map(String::as_str))?,
-                matched_terms: matched.terms,
+                kind: context.output_memory.optional(kind_opt)?,
+                external_id: context.output_memory.optional(external_id_opt)?,
+                source_id: context.output_memory.optional(source_id_opt)?,
+                matched_terms,
                 matched_spans,
                 fallback_reason_codes: context
                     .output_memory
@@ -8298,17 +8319,7 @@ enum HydratedHits {
 
 enum HydratedHit {
     Document(hydration::query::Document),
-    Sidecar(SearchDocument),
-}
-
-impl std::ops::Deref for HydratedHit {
-    type Target = SearchDocument;
-    fn deref(&self) -> &SearchDocument {
-        match self {
-            Self::Document(document) => document,
-            Self::Sidecar(document) => document,
-        }
-    }
+    Sidecar(hydration::sidecar::SidecarHit),
 }
 
 impl HydratedHits {
@@ -8316,7 +8327,7 @@ impl HydratedHits {
         match self {
             Self::Empty => None,
             Self::Documents(loaded) => loaded.remove(id).map(HydratedHit::Document),
-            Self::Sidecars(hits) => hits.values.remove(id).map(HydratedHit::Sidecar),
+            Self::Sidecars(hits) => hits.remove(id).map(HydratedHit::Sidecar),
         }
     }
 }
