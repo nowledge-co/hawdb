@@ -244,7 +244,9 @@ pub(super) fn memory_configs(
         (
             "spill",
             ExecutionMemoryConfig {
-                blocking_operator_bytes: NonZeroUsize::new(20 * 1024).unwrap(),
+                // Tight enough to still force spills for compact single-column
+                // inline PartialGroup / GroupKey entries (#2832 R2).
+                blocking_operator_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
                 batch_payload_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
                 batch_rows: NonZeroUsize::new(3).unwrap(),
                 query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),

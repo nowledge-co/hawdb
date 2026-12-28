@@ -47,7 +47,7 @@ mod value;
 #[cfg(test)]
 pub(crate) use key::with_legacy_map_keys;
 pub(crate) use key::{
-    group_key_memory_bytes, group_output_binding, GroupKeyValue, KeyMemory, PreparedKey,
+    group_key_memory_bytes, group_output_binding, GroupKey, GroupKeyValue, KeyMemory, PreparedKey,
 };
 pub use predicate::*;
 pub(crate) use projection::{
