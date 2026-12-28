@@ -331,3 +331,61 @@ fn postgres_json_hydrates_large_overflow_payloads_and_fails_closed_on_invalid_in
         "{arr_err}"
     );
 }
+
+#[test]
+fn postgres_json_text_extraction_rejects_escaped_nul_and_preserves_literal_backslash_u0000() {
+    let mut db = Database::new();
+    let nul_doc = r#"{"k":"\u0000"}"#;
+    let literal_doc = r#"{"k":"\\u0000"}"#;
+
+    // `->` keeps raw JSON syntax without converting `\u0000` to SQL text.
+    let raw = db
+        .query_sql_with_params(
+            "SELECT $1 -> 'k' AS raw_val",
+            &[Value::String(nul_doc.into())],
+        )
+        .unwrap();
+    assert_eq!(
+        raw.rows[0].get("raw_val"),
+        Some(&Value::String(r#""\u0000""#.into()))
+    );
+
+    // `->>` and `json_extract_path_text` reject `\u0000` with PG 18.0 error text.
+    let arrow_err = db
+        .query_sql_with_params("SELECT $1 ->> 'k' AS v", &[Value::String(nul_doc.into())])
+        .unwrap_err();
+    assert!(
+        arrow_err
+            .to_string()
+            .contains("unsupported Unicode escape sequence"),
+        "{arrow_err}"
+    );
+    let path_err = db
+        .query_sql_with_params(
+            "SELECT json_extract_path_text($1, 'k') AS v",
+            &[Value::String(nul_doc.into())],
+        )
+        .unwrap_err();
+    assert!(
+        path_err
+            .to_string()
+            .contains("unsupported Unicode escape sequence"),
+        "{path_err}"
+    );
+
+    // Positive control: literal backslash followed by `u0000` decodes cleanly to `\u0000`.
+    let literal = db
+        .query_sql_with_params(
+            "SELECT $1 ->> 'k' AS arrow_val, json_extract_path_text($1, 'k') AS path_val",
+            &[Value::String(literal_doc.into())],
+        )
+        .unwrap();
+    assert_eq!(
+        literal.rows[0].get("arrow_val"),
+        Some(&Value::String(r"\u0000".into()))
+    );
+    assert_eq!(
+        literal.rows[0].get("path_val"),
+        Some(&Value::String(r"\u0000".into()))
+    );
+}

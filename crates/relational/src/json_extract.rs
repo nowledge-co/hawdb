@@ -650,7 +650,7 @@ impl<'a> JsonScanner<'a> {
                     }
                     b'u' => {
                         self.pos += 1;
-                        let _ = decode_unicode_escape(self.bytes, &mut self.pos)?;
+                        let _ = decode_unicode_escape(self.bytes, &mut self.pos, true)?;
                     }
                     _ => {
                         return Err(HawDBError::Semantic(format!(
@@ -799,7 +799,7 @@ fn unescape_json_string(raw_quoted: &str) -> Result<String> {
                 }
                 b'u' => {
                     pos += 1;
-                    let ch = decode_unicode_escape(bytes, &mut pos)?;
+                    let ch = decode_unicode_escape(bytes, &mut pos, false)?;
                     out.push(ch);
                 }
                 _ => unreachable!("scanner already validated escape"),
@@ -813,8 +813,13 @@ fn unescape_json_string(raw_quoted: &str) -> Result<String> {
     Ok(out)
 }
 
-fn decode_unicode_escape(bytes: &[u8], pos: &mut usize) -> Result<char> {
+fn decode_unicode_escape(bytes: &[u8], pos: &mut usize, allow_nul: bool) -> Result<char> {
     let first = parse_hex4(bytes, pos)?;
+    if first == 0 && !allow_nul {
+        return Err(HawDBError::Semantic(
+            "unsupported Unicode escape sequence: \\u0000 cannot be converted to text".to_owned(),
+        ));
+    }
     if (0xD800..=0xDBFF).contains(&first) {
         if bytes.get(*pos) != Some(&b'\\') || bytes.get(*pos + 1) != Some(&b'u') {
             return Err(HawDBError::Semantic(
@@ -1158,6 +1163,67 @@ mod tests {
             )
             .unwrap(),
             RelationalValue::Null
+        );
+    }
+
+    #[test]
+    fn json_text_extraction_rejects_unicode_nul_but_allows_literal_backslash_u0000() {
+        let nul_doc = r#"{"k":"\u0000"}"#;
+        // Raw JSON extraction (`->`) preserves JSON syntax without converting to text.
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(nul_doc),
+                RelationalValueRef::Text("k"),
+                false,
+            )
+            .unwrap(),
+            RelationalValue::Text(r#""\u0000""#.into())
+        );
+        // Text extraction (`->>` and `json_extract_path_text`) rejects `\u0000` per PG 18.0 jsonapi.c.
+        let arrow_err = evaluate_json_operator(
+            RelationalValueRef::Text(nul_doc),
+            RelationalValueRef::Text("k"),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            arrow_err
+                .to_string()
+                .contains("unsupported Unicode escape sequence"),
+            "{arrow_err}"
+        );
+        let path_err = evaluate_json_function(
+            JsonFunctionKind::ExtractPathText,
+            RelationalValueRef::Text(nul_doc),
+            &[RelationalValueRef::Text("k")],
+        )
+        .unwrap_err();
+        assert!(
+            path_err
+                .to_string()
+                .contains("unsupported Unicode escape sequence"),
+            "{path_err}"
+        );
+
+        // Positive control: literal backslash followed by `u0000` decodes to `\u0000`.
+        let literal_doc = r#"{"k":"\\u0000"}"#;
+        assert_eq!(
+            evaluate_json_operator(
+                RelationalValueRef::Text(literal_doc),
+                RelationalValueRef::Text("k"),
+                true,
+            )
+            .unwrap(),
+            RelationalValue::Text(r"\u0000".into())
+        );
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPathText,
+                RelationalValueRef::Text(literal_doc),
+                &[RelationalValueRef::Text("k")],
+            )
+            .unwrap(),
+            RelationalValue::Text(r"\u0000".into())
         );
     }
 }

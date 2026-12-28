@@ -348,3 +348,42 @@ fn json_extract_path_array_strtoint_semantics() {
         assert_eq!(actual, expected, "doc={doc} path={path:?}");
     }
 }
+
+#[test]
+fn json_text_extraction_rejects_unicode_nul_escape() {
+    // PostgreSQL 18.0 src/common/jsonapi.c rejects converting `\u0000` to SQL text
+    // while accepting literal `\\u0000` and preserving raw JSON on `->`.
+    let mut database = Database::new();
+    let nul_doc = r#"{"k":"\u0000"}"#;
+    let literal_doc = r#"{"k":"\\u0000"}"#;
+
+    let raw = database
+        .query_sql_with_params("SELECT $1 -> 'k' AS v", &[Value::String(nul_doc.into())])
+        .unwrap();
+    assert_eq!(
+        raw.value_rows().next().and_then(|row| row.first().cloned()),
+        Some(Value::String(r#""\u0000""#.into()))
+    );
+
+    for sql in [
+        "SELECT $1 ->> 'k' AS v",
+        "SELECT json_extract_path_text($1, 'k') AS v",
+    ] {
+        let err = database
+            .query_sql_with_params(sql, &[Value::String(nul_doc.into())])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported Unicode escape sequence"),
+            "{sql}: {err}"
+        );
+        let ok = database
+            .query_sql_with_params(sql, &[Value::String(literal_doc.into())])
+            .unwrap();
+        assert_eq!(
+            ok.value_rows().next().and_then(|row| row.first().cloned()),
+            Some(Value::String(r"\u0000".into())),
+            "{sql}"
+        );
+    }
+}
