@@ -296,23 +296,25 @@ struct MatchedSlice<'a> {
     raw: &'a str,
 }
 
+/// Parses a JSON array path element matching PostgreSQL 18.0's `strtoint`
+/// (`src/backend/utils/adt/jsonfuncs.c`): skips leading ASCII whitespace
+/// (`isspace` in the C locale), accepts an optional `'+'` or `'-'` sign,
+/// requires at least one ASCII digit, rejects trailing characters including
+/// trailing whitespace, and requires the parsed value to fit in `i32`.
 fn parse_pg_array_index(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let digits = if bytes[0] == b'-' {
-        if bytes.len() == 1 {
-            return None;
-        }
-        &bytes[1..]
-    } else {
-        bytes
+    let start = bytes
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))?;
+    let rest = &bytes[start..];
+    let digits = match rest.first()? {
+        b'+' | b'-' => &rest[1..],
+        _ => rest,
     };
-    if !digits.iter().all(u8::is_ascii_digit) {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    text.parse::<i64>().ok()
+    text[start..].parse::<i32>().ok().map(i64::from)
 }
 
 fn resolve_pg_array_index(index: i64, len: usize) -> Option<usize> {
@@ -1076,5 +1078,86 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn pg_array_path_strtoint_and_literal_object_keys() {
+        // Positive array path cases matching PostgreSQL 18.0 strtoint:
+        // leading C-locale ASCII whitespace and optional '+' / '-' sign.
+        for (path, expected) in [
+            ("+1", "20"),
+            (" 1", "20"),
+            ("\t\n\r\x0b\x0c+1", "20"),
+            (" -1", "20"),
+            (" -2", "10"),
+            ("+0", "10"),
+        ] {
+            assert_eq!(
+                evaluate_json_function(
+                    JsonFunctionKind::ExtractPathText,
+                    RelationalValueRef::Text("[10,20]"),
+                    &[RelationalValueRef::Text(path)],
+                )
+                .unwrap(),
+                RelationalValue::Text(expected.into()),
+                "array path {path:?}"
+            );
+        }
+
+        // Negative array path cases: trailing whitespace, space after sign,
+        // empty/sign-only, or i32 overflow must return SQL NULL.
+        for path in [
+            "1 ",
+            "+1 ",
+            " 1 ",
+            "+ 1",
+            "- 1",
+            "++1",
+            "+",
+            "-",
+            " ",
+            "2147483648",
+            "-2147483649",
+        ] {
+            assert_eq!(
+                evaluate_json_function(
+                    JsonFunctionKind::ExtractPathText,
+                    RelationalValueRef::Text("[10,20]"),
+                    &[RelationalValueRef::Text(path)],
+                )
+                .unwrap(),
+                RelationalValue::Null,
+                "rejected array path {path:?}"
+            );
+        }
+
+        // Object lookups remain strictly literal without trimming or sign parsing.
+        let obj = r#"{"+1":"plus"," 1":"lead","1 ":"trail","1":"plain"}"#;
+        for (key, expected) in [
+            ("+1", "plus"),
+            (" 1", "lead"),
+            ("1 ", "trail"),
+            ("1", "plain"),
+        ] {
+            assert_eq!(
+                evaluate_json_function(
+                    JsonFunctionKind::ExtractPathText,
+                    RelationalValueRef::Text(obj),
+                    &[RelationalValueRef::Text(key)],
+                )
+                .unwrap(),
+                RelationalValue::Text(expected.into()),
+                "literal object key {key:?}"
+            );
+        }
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPathText,
+                RelationalValueRef::Text(r#"{"1":"plain"}"#),
+                &[RelationalValueRef::Text("+1")],
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
     }
 }

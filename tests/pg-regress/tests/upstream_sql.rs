@@ -302,3 +302,49 @@ regression!(
 regression!(json_arrow_text_field4, "adapted/json/arrow-text-field4");
 regression!(json_arrow_text_field5, "adapted/json/arrow-text-field5");
 regression!(json_arrow_text_field6, "adapted/json/arrow-text-field6");
+
+#[test]
+fn json_extract_path_array_strtoint_semantics() {
+    // PostgreSQL 18.0 jsonfuncs.c uses strtoint(path_elems[i], &endptr, 10)
+    // with full end-pointer consumption for array path elements, while object
+    // keys remain strictly literal.
+    let mut database = Database::new();
+    for (doc, path, expected) in [
+        ("[10,20]", "+1", Value::String("20".into())),
+        ("[10,20]", " 1", Value::String("20".into())),
+        ("[10,20]", "\t-1", Value::String("20".into())),
+        ("[10,20]", "1 ", Value::Null),
+        ("[10,20]", "+1 ", Value::Null),
+        ("[10,20]", "+ 1", Value::Null),
+        ("[10,20]", "2147483648", Value::Null),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            "+1",
+            Value::String("literal_plus".into()),
+        ),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            " 1",
+            Value::String("literal_space".into()),
+        ),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            "1 ",
+            Value::String("literal_trail".into()),
+        ),
+        (r#"{"1":"plain"}"#, "+1", Value::Null),
+    ] {
+        let out = database
+            .query_sql_with_params(
+                "SELECT json_extract_path_text($1, $2) AS v",
+                &[Value::String(doc.into()), Value::String(path.into())],
+            )
+            .unwrap_or_else(|err| panic!("doc={doc} path={path:?}: {err}"));
+        let actual = out
+            .value_rows()
+            .next()
+            .and_then(|row| row.first().cloned())
+            .unwrap_or(Value::Null);
+        assert_eq!(actual, expected, "doc={doc} path={path:?}");
+    }
+}

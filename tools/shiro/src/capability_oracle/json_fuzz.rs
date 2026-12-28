@@ -31,7 +31,7 @@ impl Rng {
 }
 
 const KEYS: &[&str] = &[
-    "a", "b", "role", "usage", "a.b", "x\"y", "empty", "arr", "nested", "0", "-1",
+    "a", "b", "role", "usage", "a.b", "x\"y", "empty", "arr", "nested", "0", "-1", "+1", " 1", "1 ",
 ];
 
 const STRINGS: &[&str] = &[
@@ -124,28 +124,29 @@ fn ref_extract_steps<'a>(root: &'a Json, steps: &[Step]) -> Option<&'a Json> {
     Some(cur)
 }
 
+fn ref_parse_pg_array_index(elem: &str) -> Option<i64> {
+    let bytes = elem.as_bytes();
+    let start = bytes
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))?;
+    let rest = &bytes[start..];
+    let digits = match rest.first()? {
+        b'+' | b'-' => &rest[1..],
+        _ => rest,
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    elem[start..].parse::<i32>().ok().map(i64::from)
+}
+
 fn ref_extract_path<'a>(root: &'a Json, elems: &[String]) -> Option<&'a Json> {
     let mut cur = root;
     for elem in elems {
         cur = match cur {
             Json::Object(map) => map.get(elem)?,
             Json::Array(arr) => {
-                let bytes = elem.as_bytes();
-                if bytes.is_empty() {
-                    return None;
-                }
-                let digits = if bytes[0] == b'-' {
-                    if bytes.len() == 1 {
-                        return None;
-                    }
-                    &bytes[1..]
-                } else {
-                    bytes
-                };
-                if !digits.iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                let idx = elem.parse::<i64>().ok()?;
+                let idx = ref_parse_pg_array_index(elem)?;
                 arr.get(pg_array_index(idx, arr.len())?)?
             }
             _ => return None,
@@ -352,7 +353,47 @@ pub(crate) fn run_postgres_json_differential_case(seed: u64) -> Result<(), Strin
         }
     }
 
-    // 4. Verify malformed JSON fails closed with PostgreSQL error text.
+    // 4. Verify PostgreSQL 18.0 strtoint array path rules vs literal object keys.
+    for (doc, elem, expected) in [
+        ("[10,20]", "+1", Value::String("20".into())),
+        ("[10,20]", " 1", Value::String("20".into())),
+        ("[10,20]", "\t-1", Value::String("20".into())),
+        ("[10,20]", "1 ", Value::Null),
+        ("[10,20]", "+1 ", Value::Null),
+        ("[10,20]", "+ 1", Value::Null),
+        ("[10,20]", "2147483648", Value::Null),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            "+1",
+            Value::String("literal_plus".into()),
+        ),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            " 1",
+            Value::String("literal_space".into()),
+        ),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            "1 ",
+            Value::String("literal_trail".into()),
+        ),
+        (r#"{"1":"plain"}"#, "+1", Value::Null),
+    ] {
+        let out = db
+            .query_sql_with_params(
+                "SELECT json_extract_path_text($1, $2) AS v",
+                &[Value::String(doc.into()), Value::String(elem.into())],
+            )
+            .map_err(|e| format!("path edge-case query failed for {doc} / {elem:?}: {e}"))?;
+        let actual = out.rows[0].get("v").cloned().unwrap_or(Value::Null);
+        if actual != expected {
+            return Err(format!(
+                "strtoint path mismatch for doc={doc} elem={elem:?}: actual={actual:?} expected={expected:?}"
+            ));
+        }
+    }
+
+    // 5. Verify malformed JSON fails closed with PostgreSQL error text.
     let bad = db.query_sql("SELECT '{bad' -> 'a'");
     match bad {
         Err(err)
