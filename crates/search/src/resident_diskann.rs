@@ -761,13 +761,20 @@ fn retain_candidate(candidates: &mut Vec<VectorCandidate>, limit: usize, id: &st
     if position >= limit {
         return;
     }
-    if candidates.len() == limit {
-        candidates.pop();
-    }
+    let reused_id = if candidates.len() == limit {
+        candidates.pop().map(|evicted| {
+            let mut buf = evicted.id;
+            buf.clear();
+            buf.push_str(id);
+            buf
+        })
+    } else {
+        None
+    };
     candidates.insert(
         position,
         VectorCandidate {
-            id: id.to_owned(),
+            id: reused_id.unwrap_or_else(|| id.to_owned()),
             score,
         },
     );
@@ -831,6 +838,28 @@ fn projection_error(error: ProjectionError) -> HawDBError {
             available,
         } => memory_error(required, available),
         error => crate::rabitq_projection::map_projection_error(error, "resident DiskANN"),
+    }
+}
+
+#[cfg(test)]
+mod retain_candidate_tests {
+    use super::*;
+
+    #[test]
+    fn retain_candidate_reuses_evicted_buffer_and_preserves_order() {
+        let mut candidates = Vec::with_capacity(2);
+        retain_candidate(&mut candidates, 2, "doc:a", 1.0);
+        retain_candidate(&mut candidates, 2, "doc:b", 2.0);
+        let evicted_ptr = candidates[1].id.as_ptr();
+        let evicted_cap = candidates[1].id.capacity();
+        assert_eq!(candidates[1].id, "doc:a");
+        // Better score evicts "doc:a" and reuses its String allocation for "doc:c".
+        retain_candidate(&mut candidates, 2, "doc:c", 3.0);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].id, "doc:c");
+        assert_eq!(candidates[0].id.as_ptr(), evicted_ptr);
+        assert_eq!(candidates[0].id.capacity(), evicted_cap);
+        assert_eq!(candidates[1].id, "doc:b");
     }
 }
 
