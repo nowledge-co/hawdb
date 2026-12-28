@@ -182,7 +182,95 @@ impl hawdb_storage_contracts::read_view::GraphReadAllocation for LocalGraphReadA
     }
 }
 
+/// Result of a scoped full node point read whose admission permit is dropped
+/// before returning the owned node record.
+#[derive(Debug)]
+pub enum ScopedNodeRead {
+    Missing,
+    Stopped,
+    Node(NodeRecord),
+}
+
+/// Stack-owned node-read permit that avoids boxing `QueryGraphReadAllocation`
+/// and cloning `RuntimeTaskContext` when a query account is attached, while
+/// keeping local budget checks for standalone traversal.
+#[doc(hidden)]
+pub struct ScopedNodeLease {
+    lease: Option<crate::QueryMemoryLease>,
+    bytes: usize,
+    limit: usize,
+    task_context: Option<hawdb_core::RuntimeTaskContext>,
+}
+
+impl hawdb_storage_contracts::read_view::GraphReadAllocation for ScopedNodeLease {
+    fn bytes(&self) -> usize {
+        self.lease
+            .as_ref()
+            .map_or(self.bytes, |lease| lease.bytes())
+    }
+
+    fn grow(&mut self, bytes: usize) -> Result<()> {
+        if let Some(lease) = &mut self.lease {
+            return lease.grow(bytes);
+        }
+        crate::pipeline::runtime_checkpoint(self.task_context.as_ref())?;
+        let next = self
+            .bytes
+            .checked_add(bytes)
+            .filter(|&next| next <= self.limit)
+            .ok_or_else(|| {
+                hawdb_core::HawDBError::Execution(
+                    "graph read exceeds blocking_operator_bytes".into(),
+                )
+            })?;
+        self.bytes = next;
+        Ok(())
+    }
+}
+
 impl AdjacencyReadMemory<'_> {
+    /// Like [`Self::admit_node_lease`], returning a stack [`ScopedNodeLease`]
+    /// so standalone reads keep local budget checks and callers can distinguish
+    /// an admitted standalone read from Stop without boxing.
+    #[doc(hidden)]
+    pub fn admit_scoped_node_lease(
+        self,
+        bytes: usize,
+        related_bytes: usize,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<ScopedNodeLease> {
+        crate::pipeline::runtime_checkpoint(task_context)?;
+        let limit = self
+            .budget_bytes
+            .checked_sub(related_bytes)
+            .ok_or_else(|| {
+                hawdb_core::HawDBError::Execution(
+                    "graph read exceeds blocking_operator_bytes".into(),
+                )
+            })?;
+        if bytes > limit {
+            return Err(hawdb_core::HawDBError::Execution(format!(
+                "graph read uses {} bytes, exceeding blocking_operator_bytes {}",
+                bytes.saturating_add(related_bytes),
+                self.budget_bytes,
+            )));
+        }
+        let lease = self
+            .account
+            .map(|account| account.reserve(bytes))
+            .transpose()?;
+        Ok(ScopedNodeLease {
+            lease,
+            bytes,
+            limit,
+            task_context: if self.account.is_none() {
+                task_context.cloned()
+            } else {
+                None
+            },
+        })
+    }
+
     /// Standalone traversal keeps its explicit local bound even without a
     /// Like [`Self::admit_node`], returning a stack `QueryMemoryLease` when a
     /// query account is attached so scoped reads avoid boxing
@@ -313,6 +401,45 @@ pub trait GraphExecutionRead {
         Err(hawdb_core::HawDBError::Execution(
             "storage reader does not support admitted full node point reads".into(),
         ))
+    }
+
+    /// Scoped full node point read whose admission permit is dropped before
+    /// returning the owned node record. Default fallback wraps each call's
+    /// lease directly with no shared `Rc<RefCell<_>>` slot.
+    fn node_with_lease(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<ScopedNodeLease>>,
+    ) -> Result<ScopedNodeRead> {
+        let mut boxed = |bytes: usize| -> Result<
+            Option<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>>,
+        > {
+            match admit(bytes)? {
+                Some(lease) => Ok(Some(Box::new(lease))),
+                None => Ok(None),
+            }
+        };
+        match self.node_with_allocation(
+            id,
+            label_ids,
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                &mut boxed,
+                task_context,
+            ),
+        )? {
+            hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(node) => {
+                let (node, _allocation) = node.into_parts();
+                Ok(ScopedNodeRead::Node(node))
+            }
+            hawdb_storage_contracts::read_view::AdmittedNodeRead::Missing => {
+                Ok(ScopedNodeRead::Missing)
+            }
+            hawdb_storage_contracts::read_view::AdmittedNodeRead::Stopped => {
+                Ok(ScopedNodeRead::Stopped)
+            }
+        }
     }
 
     /// Endpoint ids of `rel_type` relationships satisfying `constraints`
@@ -1344,6 +1471,225 @@ mod lease_tests {
             .unwrap();
         assert_eq!(control, ScanControl::Stop);
         assert_eq!(calls, 2);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn admit_scoped_node_lease_and_default_fallback_release_before_return() {
+        use hawdb_storage_contracts::read_view::{
+            AdmittedNodeRead, AdmittedNodeRecord, GraphReadAllocation,
+        };
+        use std::collections::BTreeMap;
+
+        let budget = NonZeroUsize::new(64).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(crate::QueryMemoryClass::ExternalRead, "scoped-node", budget);
+
+        // With query account: reserves on ledger, supports grow, refunds on drop.
+        let mem = AdjacencyReadMemory {
+            budget_bytes: 64,
+            account: Some(&account),
+        };
+        let mut lease = mem.admit_scoped_node_lease(24, 8, None).unwrap();
+        assert_eq!(lease.bytes(), 24);
+        assert_eq!(ledger.snapshot().used_bytes, 24);
+        lease.grow(16).unwrap();
+        assert_eq!(lease.bytes(), 40);
+        assert_eq!(ledger.snapshot().used_bytes, 40);
+        assert!(lease.grow(30).is_err());
+        drop(lease);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Standalone (no query account): tracks local budget & limit on grow.
+        let standalone = AdjacencyReadMemory {
+            budget_bytes: 64,
+            account: None,
+        };
+        let mut local = standalone.admit_scoped_node_lease(40, 8, None).unwrap();
+        assert_eq!(local.bytes(), 40);
+        local.grow(16).unwrap();
+        assert_eq!(local.bytes(), 56);
+        assert!(local.grow(1).is_err());
+        assert!(standalone.admit_scoped_node_lease(57, 8, None).is_err());
+
+        // Reuse BufferedFallbackReader by implementing node_with_allocation on a local wrapper
+        struct FallbackNodeReader(Option<NodeId>);
+        impl GraphExecutionRead for FallbackNodeReader {
+            fn is_out_of_core(&self) -> bool {
+                false
+            }
+            fn node_owned(&self, _: NodeId) -> Result<Option<NodeRecord>> {
+                unreachable!()
+            }
+            fn scan_nodes_borrowed<'a>(
+                &'a self,
+                _: Option<LabelId>,
+            ) -> Box<dyn Iterator<Item = &'a NodeRecord> + 'a> {
+                unreachable!()
+            }
+            fn node_count_for_label(&self, _: Option<LabelId>) -> usize {
+                1
+            }
+            fn relationship_count_for_type(&self, _: Option<RelTypeId>) -> usize {
+                0
+            }
+            fn visit_nodes_owned(
+                &self,
+                _: Option<LabelId>,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_projected_nodes_by_access_owned(
+                &self,
+                _: LabelId,
+                _: &NodeProjectionAccess,
+                _: &BTreeSet<String>,
+                _: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_property_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: &[hawdb_core::Value],
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_composite_property_owned(
+                &self,
+                _: LabelId,
+                _: &[(String, hawdb_core::Value)],
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_composite_range_owned(
+                &self,
+                _: LabelId,
+                _: &CompositeRangeSeek,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_property_range_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: Option<&(hawdb_core::Value, bool)>,
+                _: Option<&(hawdb_core::Value, bool)>,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_nodes_by_full_text_property_owned(
+                &self,
+                _: LabelId,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn projected_graph_definition(&self, _: &str) -> Option<ProjectedGraphDefinition> {
+                unreachable!()
+            }
+            fn visit_source_scan_candidates(
+                &self,
+                _: &ScanPredicate,
+                _: SourceScanReadLimits,
+                _: Option<&hawdb_core::RuntimeTaskContext>,
+                _: &mut dyn FnMut(SourceScanCandidateRow) -> Result<ScanControl>,
+            ) -> Result<SourceScanCandidateVisit> {
+                unreachable!()
+            }
+            fn visit_adjacent_relationships_owned(
+                &self,
+                _: NodeId,
+                _: Option<RelTypeId>,
+                _: AdjacencyDirection,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn visit_adjacent_relationships_with_filter_owned(
+                &self,
+                _: NodeId,
+                _: Option<RelTypeId>,
+                _: AdjacencyDirection,
+                _: &PropertyFilter,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<(ScanControl, Option<ScanPruningReport>)> {
+                unreachable!()
+            }
+            fn visit_relationships_owned(
+                &self,
+                _: Option<RelTypeId>,
+                _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+            ) -> Result<ScanControl> {
+                unreachable!()
+            }
+            fn scan_relationships_with_filter_pruning<'a>(
+                &'a self,
+                _: Option<RelTypeId>,
+                _: Option<&PropertyFilter>,
+            ) -> Result<PrunedRelationshipScan<'a>> {
+                unreachable!()
+            }
+            fn scan_nodes_with_filter_pruning<'a>(
+                &'a self,
+                _: &Catalog,
+                _: Option<LabelId>,
+                _: Option<&PropertyFilter>,
+            ) -> Result<PrunedNodeScan<'a>> {
+                unreachable!()
+            }
+            fn node_with_allocation(
+                &self,
+                id: NodeId,
+                _label_ids: Option<&[LabelId]>,
+                admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+            ) -> Result<AdmittedNodeRead> {
+                if self.0 != Some(id) {
+                    return Ok(AdmittedNodeRead::Missing);
+                }
+                let Some(allocation) = admit.reserve(32)? else {
+                    return Ok(AdmittedNodeRead::Stopped);
+                };
+                Ok(AdmittedNodeRead::Node(AdmittedNodeRecord::new(
+                    NodeRecord {
+                        id,
+                        labels: BTreeSet::new(),
+                        properties: BTreeMap::new(),
+                    },
+                    allocation,
+                )))
+            }
+        }
+
+        let reader = FallbackNodeReader(Some(NodeId(7)));
+        let found = reader
+            .node_with_lease(NodeId(7), None, None, &mut |bytes| {
+                mem.admit_scoped_node_lease(bytes, 0, None).map(Some)
+            })
+            .unwrap();
+        assert!(matches!(found, ScopedNodeRead::Node(ref node) if node.id == NodeId(7)));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        let missing = reader
+            .node_with_lease(NodeId(9), None, None, &mut |bytes| {
+                mem.admit_scoped_node_lease(bytes, 0, None).map(Some)
+            })
+            .unwrap();
+        assert!(matches!(missing, ScopedNodeRead::Missing));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        let stopped = reader
+            .node_with_lease(NodeId(7), None, None, &mut |_| Ok(None))
+            .unwrap();
+        assert!(matches!(stopped, ScopedNodeRead::Stopped));
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

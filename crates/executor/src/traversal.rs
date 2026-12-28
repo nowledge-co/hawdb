@@ -38,7 +38,6 @@ use hawdb_plan_cypher::{
     RelationshipCountFilter, RelationshipCountLeg, ShortestPathProjection,
     ShortestPathProjectionExpression, THREAD_REPAIR_STATS_COLUMNS,
 };
-use hawdb_storage_contracts::read_view::AdmittedNodeRead;
 use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection, mutation::PropertyFilter, NodeId, NodeRecord, RelId, RelRecord,
 };
@@ -862,27 +861,22 @@ fn visit_one_hop_relationships_selected(
         }
         let mut admit_node = |bytes| {
             memory
-                .admit_node(
+                .admit_scoped_node_lease(
                     bytes,
                     relationship_memory_bytes(&relationship),
                     task_context,
                 )
                 .map(Some)
         };
-        match store.node_with_allocation(
+        match store.node_with_lease(
             target_id,
             spec.target_label_ids,
-            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                &mut admit_node,
-                task_context,
-            ),
+            task_context,
+            &mut admit_node,
         )? {
-            AdmittedNodeRead::Node(target) => {
-                let (target, _allocation) = target.into_parts();
-                consumer(relationship, target)
-            }
-            AdmittedNodeRead::Missing => Ok(ScanControl::Continue),
-            AdmittedNodeRead::Stopped => Ok(ScanControl::Stop),
+            crate::store::ScopedNodeRead::Node(target) => consumer(relationship, target),
+            crate::store::ScopedNodeRead::Missing => Ok(ScanControl::Continue),
+            crate::store::ScopedNodeRead::Stopped => Ok(ScanControl::Stop),
         }
     };
     let mut visit_direction = |adjacency_direction: AdjacencyDirection,
@@ -1508,27 +1502,28 @@ fn visit_bounded_expand_inner(
                 } else {
                     let mut admit_node = |bytes| {
                         memory
-                            .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                            .admit_scoped_node_lease(
+                                bytes,
+                                std::mem::size_of::<usize>(),
+                                task_context,
+                            )
                             .map(Some)
                     };
-                    match self.store.node_with_allocation(
+                    match self.store.node_with_lease(
                         current,
                         self.spec.target_label_ids,
-                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                            &mut admit_node,
-                            task_context,
-                        ),
+                        task_context,
+                        &mut admit_node,
                     )? {
-                        AdmittedNodeRead::Node(node) => {
-                            let (node, _allocation) = node.into_parts();
+                        crate::store::ScopedNodeRead::Node(node) => {
                             if emit(&mut self.output, node, depth, self.relationships.as_slice())?
                                 == ScanControl::Stop
                             {
                                 return Ok(ScanControl::Stop);
                             }
                         }
-                        AdmittedNodeRead::Missing => {}
-                        AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
+                        crate::store::ScopedNodeRead::Missing => {}
+                        crate::store::ScopedNodeRead::Stopped => return Ok(ScanControl::Stop),
                     }
                 }
             }
@@ -1740,27 +1735,28 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                 let (endpoint, endpoint_lease) = {
                     let mut admit_node = |bytes| {
                         memory
-                            .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                            .admit_scoped_node_lease(
+                                bytes,
+                                std::mem::size_of::<usize>(),
+                                task_context,
+                            )
                             .map(Some)
                     };
-                    match self.store.node_with_allocation(
+                    match self.store.node_with_lease(
                         current,
                         self.spec.target_label_ids,
-                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                            &mut admit_node,
-                            task_context,
-                        ),
+                        task_context,
+                        &mut admit_node,
                     )? {
-                        AdmittedNodeRead::Node(node) => {
-                            let (node, _allocation) = node.into_parts();
+                        crate::store::ScopedNodeRead::Node(node) => {
                             let lease = match memory.account {
                                 Some(account) => Some(account.reserve(node_memory_bytes(&node))?),
                                 None => None,
                             };
                             (node, lease)
                         }
-                        AdmittedNodeRead::Missing => return Ok(ScanControl::Continue),
-                        AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
+                        crate::store::ScopedNodeRead::Missing => return Ok(ScanControl::Continue),
+                        crate::store::ScopedNodeRead::Stopped => return Ok(ScanControl::Stop),
                     }
                 };
                 // Lazily extend the contiguous decoded prefix and retain it on
@@ -1776,27 +1772,28 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                     let node_id = self.path_node_ids[self.path_nodes.len()];
                     let mut admit_node = |bytes| {
                         memory
-                            .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                            .admit_scoped_node_lease(
+                                bytes,
+                                std::mem::size_of::<usize>(),
+                                task_context,
+                            )
                             .map(Some)
                     };
-                    match self.store.node_with_allocation(
+                    match self.store.node_with_lease(
                         node_id,
                         None,
-                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                            &mut admit_node,
-                            task_context,
-                        ),
+                        task_context,
+                        &mut admit_node,
                     )? {
-                        AdmittedNodeRead::Node(node) => {
-                            let (node, _allocation) = node.into_parts();
+                        crate::store::ScopedNodeRead::Node(node) => {
                             if let Some(account) = memory.account {
                                 self.path_node_leases
                                     .push(account.reserve(node_memory_bytes(&node))?);
                             }
                             self.path_nodes.push(node);
                         }
-                        AdmittedNodeRead::Missing => return Ok(ScanControl::Continue),
-                        AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
+                        crate::store::ScopedNodeRead::Missing => return Ok(ScanControl::Continue),
+                        crate::store::ScopedNodeRead::Stopped => return Ok(ScanControl::Stop),
                     }
                 }
                 if let Some(lease) = endpoint_lease {
@@ -1851,19 +1848,20 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                     } else {
                         let mut admit_node = |bytes| {
                             memory
-                                .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                                .admit_scoped_node_lease(
+                                    bytes,
+                                    std::mem::size_of::<usize>(),
+                                    task_context,
+                                )
                                 .map(Some)
                         };
-                        match self.store.node_with_allocation(
+                        match self.store.node_with_lease(
                             current,
                             self.spec.target_label_ids,
-                            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                                &mut admit_node,
-                                task_context,
-                            ),
+                            task_context,
+                            &mut admit_node,
                         )? {
-                            AdmittedNodeRead::Node(node) => {
-                                let (node, _allocation) = node.into_parts();
+                            crate::store::ScopedNodeRead::Node(node) => {
                                 if self.hooks.on_match(
                                     Some(node),
                                     depth,
@@ -1875,8 +1873,8 @@ pub(crate) fn visit_bounded_expand_filtered_trails(
                                     return Ok(ScanControl::Stop);
                                 }
                             }
-                            AdmittedNodeRead::Missing => {}
-                            AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
+                            crate::store::ScopedNodeRead::Missing => {}
+                            crate::store::ScopedNodeRead::Stopped => return Ok(ScanControl::Stop),
                         }
                     }
                 }

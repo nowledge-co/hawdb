@@ -184,6 +184,32 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         GraphStore::node_with_allocation(&self.0, id, label_ids, admit)
     }
 
+    fn node_with_lease(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::store::ScopedNodeLease>>,
+    ) -> Result<hawdb_executor::store::ScopedNodeRead> {
+        let mut found = None;
+        let continued = GraphStore::node_with_lease(
+            &self.0,
+            id,
+            label_ids,
+            task_context,
+            admit,
+            &mut |node| found = Some(node),
+        )?;
+        if !continued {
+            Ok(hawdb_executor::store::ScopedNodeRead::Stopped)
+        } else {
+            Ok(found.map_or(
+                hawdb_executor::store::ScopedNodeRead::Missing,
+                hawdb_executor::store::ScopedNodeRead::Node,
+            ))
+        }
+    }
+
     fn relationship_property_endpoint_candidates(
         &self,
         rel_type: RelTypeId,

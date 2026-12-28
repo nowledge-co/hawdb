@@ -665,6 +665,93 @@ impl GraphStore {
         })
     }
 
+    /// Scoped full point read holding caller-provided permit `P` on the stack
+    /// only while cloning or decoding. Drops `P` before invoking `on_node`,
+    /// returns `Ok(true)` when missing/filtered or handled, and `Ok(false)`
+    /// when admission requested stop.
+    pub fn node_with_lease<P: GraphReadAllocation>(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        on_node: &mut dyn FnMut(NodeRecord),
+    ) -> Result<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        record_read(|reads| reads.full_nodes += 1);
+        if let Some(task) = task_context {
+            task.charge_work(1)?;
+        }
+        if self.node_tombstones.contains(&id) {
+            return Ok(true);
+        }
+        if let Some(node) = self.nodes.get(&id) {
+            if label_ids
+                .is_some_and(|labels| !labels.iter().any(|label| node.labels.contains(label)))
+            {
+                return Ok(true);
+            }
+            let Some(allocation) = admit(node_allocation_bytes(node))? else {
+                return Ok(false);
+            };
+            let cloned = node.clone();
+            drop(allocation);
+            on_node(cloned);
+            return Ok(true);
+        }
+        let Some(reader) = self.canonical_base.as_ref() else {
+            return Ok(true);
+        };
+        let mut admission_error = None;
+        let mut stopped = false;
+        let result = reader.with_node_input(id, |input| {
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
+            }
+            input
+                .decode_selection(None, |bytes| {
+                    let refused =
+                        || CanonicalSegmentError::Source("graph read admission refused".into());
+                    match admit(bytes) {
+                        Ok(Some(allocation)) if allocation.bytes() >= bytes => Ok(allocation),
+                        Ok(Some(_)) => {
+                            admission_error = Some(HawDBError::Execution(
+                                "full node admission returned an insufficient allocation permit"
+                                    .into(),
+                            ));
+                            Err(refused())
+                        }
+                        Ok(None) => {
+                            stopped = true;
+                            Err(refused())
+                        }
+                        Err(error) => {
+                            admission_error = Some(error);
+                            Err(refused())
+                        }
+                    }
+                })
+                .map(Some)
+        });
+        if let Some(error) = admission_error {
+            return Err(error);
+        }
+        if stopped {
+            return Ok(false);
+        }
+        if let Some((node, allocation)) = result.map_err(canonical_segment_error)?.flatten() {
+            drop(allocation);
+            on_node(NodeRecord {
+                id: node.id,
+                labels: node.labels,
+                properties: node.properties,
+            });
+        }
+        Ok(true)
+    }
+
     /// Admit the selected node allocation before cloning or decoding values.
     /// The immutable reader pins the same record across preflight and decoding.
     pub fn projected_node_owned_admitted(
@@ -6205,6 +6292,127 @@ mod visit_projected_properties_tests {
             )
             .unwrap();
         assert_eq!(missing, None);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn node_with_lease_drops_permit_before_callback_and_enforces_filters() {
+        use std::cell::Cell;
+
+        struct ProbePermit {
+            bytes: usize,
+            live: std::rc::Rc<Cell<bool>>,
+        }
+        impl GraphReadAllocation for ProbePermit {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                self.bytes = self.bytes.saturating_add(bytes);
+                Ok(())
+            }
+        }
+        impl Drop for ProbePermit {
+            fn drop(&mut self) {
+                self.live.set(false);
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let id = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([("name".to_string(), Value::String("alice".into()))]),
+            )
+            .unwrap();
+        let label = catalog.label_id("Person").unwrap();
+        let other_label = LabelId(label.0 + 1);
+
+        let live = std::rc::Rc::new(Cell::new(false));
+        let mut seen = None;
+        let ok = store
+            .node_with_lease(
+                id,
+                Some(&[label]),
+                None,
+                &mut |bytes| {
+                    live.set(true);
+                    Ok(Some(ProbePermit {
+                        bytes,
+                        live: std::rc::Rc::clone(&live),
+                    }))
+                },
+                &mut |node| {
+                    assert!(!live.get(), "permit must be dropped before on_node");
+                    seen = Some(node);
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(seen.as_ref().map(|n| n.id), Some(id));
+        assert!(!live.get());
+
+        // Label mismatch skips admit and callback.
+        let called = Cell::new(false);
+        let ok = store
+            .node_with_lease(
+                id,
+                Some(&[other_label]),
+                None,
+                &mut |_| {
+                    called.set(true);
+                    Ok(None::<ProbePermit>)
+                },
+                &mut |_| called.set(true),
+            )
+            .unwrap();
+        assert!(ok);
+        assert!(!called.get());
+
+        // Returning Ok(None) stops without invoking callback.
+        let ok = store
+            .node_with_lease(
+                id,
+                None,
+                None,
+                &mut |_| Ok(None::<ProbePermit>),
+                &mut |_| called.set(true),
+            )
+            .unwrap();
+        assert!(!ok);
+        assert!(!called.get());
+
+        // Budget denial propagates Err without invoking callback.
+        let err = store.node_with_lease(
+            id,
+            None,
+            None,
+            &mut |_| Err::<Option<ProbePermit>, _>(HawDBError::Execution("denied".into())),
+            &mut |_| called.set(true),
+        );
+        assert!(err.is_err());
+        assert!(!called.get());
+        assert!(!live.get());
+
+        // Deleted/tombstoned node skips admit and callback.
+        store
+            .delete_nodes(&mut catalog, "Person", None, true)
+            .unwrap();
+        let ok = store
+            .node_with_lease(
+                id,
+                None,
+                None,
+                &mut |_| {
+                    called.set(true);
+                    Ok(None::<ProbePermit>)
+                },
+                &mut |_| called.set(true),
+            )
+            .unwrap();
+        assert!(ok);
         assert!(!called.get());
     }
 }
