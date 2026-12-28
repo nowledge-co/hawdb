@@ -323,12 +323,7 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
     fn rerank_raw(&mut self, request: VectorRawRerankRequest<'_>) -> Result<Vec<VectorRawScore>> {
         self.checkpoint()?;
         debug_assert_eq!(request.embedding_dimension, self.query_embedding.len());
-        let candidate_bytes = request.candidates.iter().fold(0usize, |total, candidate| {
-            total
-                .saturating_add(std::mem::size_of::<VectorCandidate>())
-                .saturating_add(std::mem::size_of::<VectorRawScore>())
-                .saturating_add(candidate.id.capacity().saturating_mul(2))
-        });
+        let candidate_bytes = estimated_rerank_candidate_bytes(request.candidates);
         let max_working_bytes = self.vector_execution_options.max_working_bytes;
         #[cfg(feature = "vector-search")]
         if matches!(self.backend, VectorSearchBackend::DiskAnn { .. }) {
@@ -336,17 +331,7 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
             // with the exact `VectorRelevanceQuery` and accounted their raw
             // vector bytes; forward those scores without rebuilding a corpus
             // map or double-scoring (#2209).
-            if candidate_bytes > max_working_bytes {
-                return Err(working_memory_refusal(
-                    "raw vector rerank",
-                    candidate_bytes,
-                    0,
-                    max_working_bytes,
-                    format!(
-                        "raw vector rerank requires {candidate_bytes} estimated bytes, exceeding admitted working memory {max_working_bytes}"
-                    ),
-                ));
-            }
+            ensure_rerank_working_memory(candidate_bytes, max_working_bytes)?;
             let mut scores = Vec::with_capacity(request.candidates.len());
             for candidate in request.candidates {
                 self.checkpoint()?;
@@ -369,17 +354,7 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                 .saturating_mul(std::mem::size_of::<(&str, &SearchDocument)>().saturating_mul(3))
         };
         let required_working_bytes = candidate_bytes.saturating_add(lookup_bytes);
-        if required_working_bytes > max_working_bytes {
-            return Err(working_memory_refusal(
-                "raw vector rerank",
-                required_working_bytes,
-                0,
-                max_working_bytes,
-                format!(
-                    "raw vector rerank requires {required_working_bytes} estimated bytes, exceeding admitted working memory {max_working_bytes}"
-                ),
-            ));
-        }
+        ensure_rerank_working_memory(required_working_bytes, max_working_bytes)?;
         let unsorted_lookup = (!sorted_documents).then(|| {
             self.documents
                 .iter()
@@ -437,6 +412,47 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
             "supported Nowledge filters must be descriptor-safe"
         );
         Ok(request.candidates)
+    }
+
+    fn forwards_validated_candidates_in_rerank(&self) -> bool {
+        #[cfg(feature = "vector-search")]
+        {
+            matches!(self.backend, VectorSearchBackend::DiskAnn { .. })
+        }
+        #[cfg(not(feature = "vector-search"))]
+        {
+            false
+        }
+    }
+
+    fn rerank_raw_owned(
+        &mut self,
+        embedding_dimension: usize,
+        candidates: Vec<VectorCandidate>,
+    ) -> Result<Vec<VectorRawScore>> {
+        #[cfg(feature = "vector-search")]
+        if matches!(self.backend, VectorSearchBackend::DiskAnn { .. }) {
+            self.checkpoint()?;
+            debug_assert_eq!(embedding_dimension, self.query_embedding.len());
+            let candidate_bytes = estimated_rerank_candidate_bytes(&candidates);
+            ensure_rerank_working_memory(
+                candidate_bytes,
+                self.vector_execution_options.max_working_bytes,
+            )?;
+            let mut scores = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                self.checkpoint()?;
+                scores.push(VectorRawScore {
+                    id: candidate.id,
+                    score: candidate.score,
+                });
+            }
+            return Ok(scores);
+        }
+        self.rerank_raw(VectorRawRerankRequest {
+            embedding_dimension,
+            candidates: &candidates,
+        })
     }
 
     fn raw_vector_bytes_read(&self) -> u64 {
@@ -604,6 +620,33 @@ fn working_memory_refusal(
         retryable: false,
     }
     .into()
+}
+
+fn estimated_rerank_candidate_bytes(candidates: &[VectorCandidate]) -> usize {
+    candidates.iter().fold(0usize, |total, candidate| {
+        total
+            .saturating_add(std::mem::size_of::<VectorCandidate>())
+            .saturating_add(std::mem::size_of::<VectorRawScore>())
+            .saturating_add(candidate.id.capacity().saturating_mul(2))
+    })
+}
+
+fn ensure_rerank_working_memory(
+    required_working_bytes: usize,
+    max_working_bytes: usize,
+) -> Result<()> {
+    if required_working_bytes > max_working_bytes {
+        return Err(working_memory_refusal(
+            "raw vector rerank",
+            required_working_bytes,
+            0,
+            max_working_bytes,
+            format!(
+                "raw vector rerank requires {required_working_bytes} estimated bytes, exceeding admitted working memory {max_working_bytes}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn vector_bytes(dimension: usize) -> u64 {

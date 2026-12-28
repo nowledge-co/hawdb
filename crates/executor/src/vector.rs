@@ -77,6 +77,27 @@ pub trait VectorExecutionSource {
         request: VectorRawRerankRequest<'_>,
     ) -> Result<Vec<VectorRawScore>, Self::Error>;
 
+    /// Returns `true` only when [`Self::rerank_raw_owned`] preserves the exact
+    /// validated candidate IDs and finite scores without adding, dropping, or
+    /// reordering entries, allowing `execute_vector_plan` to move candidates
+    /// directly and skip redundant raw-score validation and re-sorting.
+    fn forwards_validated_candidates_in_rerank(&self) -> bool {
+        false
+    }
+
+    /// Reranks owned candidates, allowing sources that already computed exact
+    /// raw scores (such as resident DiskANN) to move candidate IDs without cloning.
+    fn rerank_raw_owned(
+        &mut self,
+        embedding_dimension: usize,
+        candidates: Vec<VectorCandidate>,
+    ) -> Result<Vec<VectorRawScore>, Self::Error> {
+        self.rerank_raw(VectorRawRerankRequest {
+            embedding_dimension,
+            candidates: &candidates,
+        })
+    }
+
     fn raw_vector_bytes_read(&self) -> u64 {
         0
     }
@@ -256,14 +277,26 @@ pub fn execute_vector_plan<S: VectorExecutionSource>(
         Vec::new()
     };
 
-    let mut raw_scores = source
-        .rerank_raw(VectorRawRerankRequest {
-            embedding_dimension: *rerank_dimension,
-            candidates: &batch.candidates,
-        })
-        .map_err(VectorExecutionError::Source)?;
-    validate_raw_scores(&batch.candidates, &raw_scores)?;
-    sort_raw_scores(&mut raw_scores);
+    let mut raw_scores = if source.forwards_validated_candidates_in_rerank() {
+        let mut scores = source
+            .rerank_raw_owned(*rerank_dimension, batch.candidates)
+            .map_err(VectorExecutionError::Source)?;
+        // `filter_residual` may reorder or rescore candidates after the initial sort.
+        if residual_filter.is_some() {
+            sort_raw_scores(&mut scores);
+        }
+        scores
+    } else {
+        let mut scores = source
+            .rerank_raw(VectorRawRerankRequest {
+                embedding_dimension: *rerank_dimension,
+                candidates: &batch.candidates,
+            })
+            .map_err(VectorExecutionError::Source)?;
+        validate_raw_scores(&batch.candidates, &scores)?;
+        sort_raw_scores(&mut scores);
+        scores
+    };
     let reranked_candidate_count = raw_scores.len();
     raw_scores.truncate(*top_k);
 
