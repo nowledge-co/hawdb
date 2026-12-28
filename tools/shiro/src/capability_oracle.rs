@@ -13,6 +13,7 @@ mod functions;
 mod json_fuzz;
 mod relational;
 mod simd_and_plan_cache;
+mod window_fuzz;
 
 mod dqe;
 

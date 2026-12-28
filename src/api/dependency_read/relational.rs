@@ -393,6 +393,20 @@ fn qualify_expression(expression: &Expr, nodes: &mut usize, depth: usize) -> Res
             }
             Ok(())
         }
+        ExprKind::Window {
+            arguments, window, ..
+        } => {
+            for arg in arguments {
+                qualify_expression(arg, nodes, depth + 1)?;
+            }
+            for expr in &window.partition_by {
+                qualify_expression(expr, nodes, depth + 1)?;
+            }
+            for item in &window.order_by {
+                qualify_expression(&item.expression, nodes, depth + 1)?;
+            }
+            Ok(())
+        }
         ExprKind::RowCompare { left, right, .. } => {
             for expression in left.iter().chain(right) {
                 qualify_expression(expression, nodes, depth + 1)?;

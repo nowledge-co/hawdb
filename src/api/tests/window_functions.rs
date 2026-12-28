@@ -1,0 +1,358 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! PostgreSQL 18.0 window function integration tests (`ROW_NUMBER`, `RANK`,
+//! `DENSE_RANK`, `LAG`, `LEAD` with `OVER ([PARTITION BY ...] [ORDER BY ...])`).
+
+use super::*;
+
+#[test]
+fn window_ranking_functions_match_pg18_partitions_ties_and_null_order() {
+    let mut db = Database::new();
+    db.query_sql(
+        "CREATE TABLE scores (
+            id BIGINT PRIMARY KEY,
+            grp TEXT,
+            pts BIGINT
+        )",
+    )
+    .unwrap();
+    db.query_sql(
+        "INSERT INTO scores (id, grp, pts) VALUES
+            (1, 'a', 100),
+            (2, 'a', 100),
+            (3, 'a', 80),
+            (4, 'a', NULL),
+            (5, 'b', 50),
+            (6, 'b', 50),
+            (7, NULL, 10),
+            (8, NULL, 20),
+            (9, NULL, NULL)",
+    )
+    .unwrap();
+
+    // Default DESC => NULLS FIRST in PostgreSQL 18.0; NULL partition groups NULLs together.
+    let out = db
+        .query_sql(
+            "SELECT
+                id,
+                grp,
+                pts,
+                ROW_NUMBER() OVER (PARTITION BY grp ORDER BY pts DESC NULLS LAST, id ASC) AS rn,
+                RANK() OVER (PARTITION BY grp ORDER BY pts DESC NULLS LAST) AS rk,
+                DENSE_RANK() OVER (PARTITION BY grp ORDER BY pts DESC NULLS LAST) AS drk
+             FROM scores
+             ORDER BY grp ASC NULLS LAST, rn ASC",
+        )
+        .unwrap();
+    type RankRow = (i64, Option<String>, Option<i64>, i64, i64, i64);
+    let got: Vec<RankRow> = out
+        .rows
+        .iter()
+        .map(|row| {
+            let id = match &row["id"] {
+                Value::Int(v) => *v,
+                other => panic!("{other:?}"),
+            };
+            let grp = match &row["grp"] {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => panic!("{other:?}"),
+            };
+            let pts = match &row["pts"] {
+                Value::Int(v) => Some(*v),
+                Value::Null => None,
+                other => panic!("{other:?}"),
+            };
+            let rn = match &row["rn"] {
+                Value::Int(v) => *v,
+                other => panic!("{other:?}"),
+            };
+            let rk = match &row["rk"] {
+                Value::Int(v) => *v,
+                other => panic!("{other:?}"),
+            };
+            let drk = match &row["drk"] {
+                Value::Int(v) => *v,
+                other => panic!("{other:?}"),
+            };
+            (id, grp, pts, rn, rk, drk)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (1, Some("a".into()), Some(100), 1, 1, 1),
+            (2, Some("a".into()), Some(100), 2, 1, 1),
+            (3, Some("a".into()), Some(80), 3, 3, 2),
+            (4, Some("a".into()), None, 4, 4, 3),
+            (5, Some("b".into()), Some(50), 1, 1, 1),
+            (6, Some("b".into()), Some(50), 2, 1, 1),
+            (8, None, Some(20), 1, 1, 1),
+            (7, None, Some(10), 2, 2, 2),
+            (9, None, None, 3, 3, 3),
+        ]
+    );
+
+    // Empty ORDER BY: all rows in partition are peers (RANK and DENSE_RANK are 1).
+    let no_order = db
+        .query_sql(
+            "SELECT id, RANK() OVER (PARTITION BY grp), DENSE_RANK() OVER (PARTITION BY grp) \
+             FROM scores ORDER BY id ASC",
+        )
+        .unwrap();
+    assert_eq!(
+        no_order.rows.schema().columns(),
+        ["id", "rank", "dense_rank"].map(String::from)
+    );
+    for row in &no_order.rows {
+        assert_eq!(row["rank"], Value::Int(1));
+        assert_eq!(row["dense_rank"], Value::Int(1));
+    }
+
+    // Multiple NULL peers tie with each other in RANK/DENSE_RANK
+    db.query_sql("INSERT INTO scores (id, grp, pts) VALUES (10, 'a', NULL)")
+        .unwrap();
+    let null_ties = db
+        .query_sql(
+            "SELECT id, RANK() OVER (ORDER BY pts DESC) AS rk, DENSE_RANK() OVER (ORDER BY pts DESC) AS drk \
+             FROM scores WHERE grp = 'a' ORDER BY rk ASC, id ASC",
+        )
+        .unwrap();
+    // DESC defaults to NULLS FIRST in PG 18.0: two NULLs tie at rk=1, drk=1, then 100s at rk=3, drk=2, then 80 at rk=5, drk=3
+    let pairs: Vec<(i64, i64, i64)> = null_ties
+        .rows
+        .iter()
+        .map(|row| {
+            let (Value::Int(id), Value::Int(rk), Value::Int(drk)) =
+                (&row["id"], &row["rk"], &row["drk"])
+            else {
+                panic!("unexpected row {row:?}");
+            };
+            (*id, *rk, *drk)
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![(4, 1, 1), (10, 1, 1), (1, 3, 2), (2, 3, 2), (3, 5, 3)]
+    );
+}
+
+#[test]
+fn window_lag_and_lead_offsets_defaults_expressions_and_cte() {
+    let mut db = Database::new();
+    db.query_sql(
+        "CREATE TABLE series (
+            id BIGINT PRIMARY KEY,
+            grp TEXT NOT NULL,
+            val BIGINT NOT NULL,
+            price DOUBLE PRECISION NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql(
+        "INSERT INTO series (id, grp, val, price) VALUES
+            (1, 'x', 10, 1.5),
+            (2, 'x', 25, 2.5),
+            (3, 'x', 40, 4.0),
+            (4, 'y', 5, 0.5),
+            (5, 'y', 12, 1.25)",
+    )
+    .unwrap();
+
+    // LAG/LEAD with 1, 2, 3 args, negative offset, zero offset, NULL offset, dynamic default, arithmetic
+    let out = db
+        .query_sql(
+            "SELECT
+                id,
+                LAG(val) OVER (PARTITION BY grp ORDER BY id) AS lag1,
+                LAG(val, 2, -id) OVER (PARTITION BY grp ORDER BY id) AS lag2_dyn,
+                LAG(val, -1, 999) OVER (PARTITION BY grp ORDER BY id) AS lag_neg1,
+                LEAD(val, 0, -1) OVER (PARTITION BY grp ORDER BY id) AS lead0,
+                LEAD(val, CAST(NULL AS BIGINT), 77) OVER (PARTITION BY grp ORDER BY id) AS lead_null_off,
+                val - LAG(val, 1, 0) OVER (PARTITION BY grp ORDER BY id) AS delta,
+                LAG(price, 1, 0) OVER (PARTITION BY grp ORDER BY id) AS prev_price
+             FROM series
+             ORDER BY id ASC",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 5);
+    assert_eq!(out.rows[0]["lag1"], Value::Null);
+    assert_eq!(out.rows[0]["lag2_dyn"], Value::Int(-1)); // default evaluated on current row (id=1)
+    assert_eq!(out.rows[0]["lag_neg1"], Value::Int(25)); // negative LAG == LEAD(1)
+    assert_eq!(out.rows[0]["lead0"], Value::Int(10));
+    assert_eq!(out.rows[0]["lead_null_off"], Value::Null);
+    assert_eq!(out.rows[0]["delta"], Value::Int(10));
+    assert_eq!(out.rows[0]["prev_price"], Value::Float(0.0));
+
+    assert_eq!(out.rows[2]["lag1"], Value::Int(25));
+    assert_eq!(out.rows[2]["lag2_dyn"], Value::Int(10));
+    assert_eq!(out.rows[2]["lag_neg1"], Value::Int(999));
+    assert_eq!(out.rows[2]["delta"], Value::Int(15));
+    assert_eq!(out.rows[2]["prev_price"], Value::Float(2.5));
+
+    // Top-N per group via CTE + window function
+    let top1 = db
+        .query_sql(
+            "WITH ranked AS (
+                SELECT
+                    id,
+                    grp,
+                    val,
+                    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC) AS rn
+                FROM series
+             )
+             SELECT grp, id, val FROM ranked WHERE rn = 1 ORDER BY grp ASC",
+        )
+        .unwrap();
+    assert_eq!(top1.rows.len(), 2);
+    assert_eq!(top1.rows[0]["grp"], Value::String("x".into()));
+    assert_eq!(top1.rows[0]["id"], Value::Int(3));
+    assert_eq!(top1.rows[1]["grp"], Value::String("y".into()));
+    assert_eq!(top1.rows[1]["id"], Value::Int(5));
+
+    // Multiple different window specs in one SELECT + JOIN + DISTINCT + LIMIT/OFFSET
+    db.query_sql("CREATE TABLE groups (name TEXT PRIMARY KEY, owner TEXT NOT NULL)")
+        .unwrap();
+    db.query_sql("INSERT INTO groups VALUES ('x', 'alice'), ('y', 'bob')")
+        .unwrap();
+    let joined = db
+        .query_sql(
+            "SELECT
+                s.id,
+                g.owner,
+                ROW_NUMBER() OVER (PARTITION BY g.owner ORDER BY s.val DESC) AS owner_rn,
+                ROW_NUMBER() OVER (ORDER BY s.id ASC) AS global_rn
+             FROM series AS s
+             JOIN groups AS g ON s.grp = g.name
+             ORDER BY global_rn ASC
+             LIMIT 2 OFFSET 1",
+        )
+        .unwrap();
+    assert_eq!(joined.rows.len(), 2);
+    assert_eq!(joined.rows[0]["id"], Value::Int(2));
+    assert_eq!(joined.rows[0]["owner"], Value::String("alice".into()));
+    assert_eq!(joined.rows[0]["owner_rn"], Value::Int(2));
+    assert_eq!(joined.rows[0]["global_rn"], Value::Int(2));
+
+    let distinct = db
+        .query_sql(
+            "SELECT DISTINCT RANK() OVER (PARTITION BY grp ORDER BY val DESC) AS rk \
+             FROM series ORDER BY rk ASC",
+        )
+        .unwrap();
+    let ranks: Vec<i64> = distinct
+        .rows
+        .iter()
+        .map(|row| match &row["rk"] {
+            Value::Int(v) => *v,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ranks, vec![1, 2, 3]);
+
+    // FROM-less window query
+    let fromless = db
+        .query_sql("SELECT ROW_NUMBER() OVER () AS rn, LAG(42, 1, -1) OVER () AS prev")
+        .unwrap();
+    assert_eq!(fromless.rows.len(), 1);
+    assert_eq!(fromless.rows[0]["rn"], Value::Int(1));
+    assert_eq!(fromless.rows[0]["prev"], Value::Int(-1));
+}
+
+#[test]
+fn window_functions_explain_empty_table_and_pg18_rejection_guards() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT, val BIGINT)")
+        .unwrap();
+
+    // Empty table succeeds with 0 rows
+    let empty = db
+        .query_sql("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items")
+        .unwrap();
+    assert!(empty.rows.is_empty());
+
+    // Empty table STILL rejects unknown columns and type mismatches
+    assert!(db
+        .query_sql("SELECT id, ROW_NUMBER() OVER (ORDER BY missing) AS rn FROM items")
+        .is_err());
+    assert!(db
+        .query_sql("SELECT LAG(name, 1, 42) OVER (ORDER BY id) FROM items")
+        .is_err());
+    assert!(db
+        .query_sql("SELECT LAG(val, 'one') OVER (ORDER BY id) FROM items")
+        .is_err());
+
+    // EXPLAIN and EXPLAIN ANALYZE
+    db.query_sql("INSERT INTO items VALUES (1, 'a', 10), (2, 'b', 20)")
+        .unwrap();
+    let explain = db
+        .query_sql(
+            "EXPLAIN SELECT id, ROW_NUMBER() OVER (ORDER BY val DESC) AS rn FROM items ORDER BY rn ASC LIMIT 1",
+        )
+        .unwrap();
+    assert!(explain.rows.iter().any(|row| {
+        matches!(row.get("id"), Some(Value::String(id)) if id.contains("WindowExec"))
+            && matches!(row.get("operator info"), Some(Value::String(info)) if info.contains("row_number"))
+    }));
+    let analyze = db
+        .query_sql("EXPLAIN ANALYZE SELECT id, LAG(val) OVER (ORDER BY id) AS prev FROM items")
+        .unwrap();
+    assert!(analyze.rows.iter().any(|row| {
+        matches!(row.get("execution info"), Some(Value::String(info)) if info.contains("input_rows=2"))
+    }));
+    assert!(db
+        .query_sql("EXPLAIN SELECT ROW_NUMBER() OVER (ORDER BY bogus) FROM items")
+        .is_err());
+
+    // Strict PG 18.0 rejection cases
+    for (sql, expected_substr) in [
+        ("SELECT ROW_NUMBER() FROM items", "OVER"),
+        ("SELECT RANK() FROM items", "OVER"),
+        ("SELECT DENSE_RANK() FROM items", "OVER"),
+        ("SELECT LAG(val) FROM items", "OVER"),
+        ("SELECT LEAD(val) FROM items", "OVER"),
+        ("SELECT ROW_NUMBER(1) OVER () FROM items", "0 arguments"),
+        ("SELECT LAG() OVER () FROM items", "between 1 and 3"),
+        (
+            "SELECT LEAD(val, 1, 0, 9) OVER () FROM items",
+            "between 1 and 3",
+        ),
+        (
+            "SELECT id FROM items WHERE ROW_NUMBER() OVER () = 1",
+            "window",
+        ),
+        (
+            "SELECT id, LAG(ROW_NUMBER() OVER ()) OVER () FROM items",
+            "nested",
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER (ORDER BY ROW_NUMBER() OVER ()) FROM items",
+            "nested",
+        ),
+        (
+            "SELECT ROW_NUMBER() FILTER (WHERE val > 0) OVER () FROM items",
+            "FILTER",
+        ),
+        ("SELECT LAG(DISTINCT val) OVER () FROM items", "DISTINCT"),
+        (
+            "SELECT id, ROW_NUMBER() OVER () FROM items ORDER BY ROW_NUMBER() OVER ()",
+            "column reference",
+        ),
+        (
+            "SELECT id, ROW_NUMBER() OVER () FROM items GROUP BY id",
+            "GROUP BY",
+        ),
+        (
+            "SELECT id, ROW_NUMBER() OVER () FROM items FOR UPDATE",
+            "FOR UPDATE",
+        ),
+    ] {
+        let err = db.query_sql(sql).unwrap_err().to_string();
+        assert!(
+            err.to_ascii_lowercase()
+                .contains(&expected_substr.to_ascii_lowercase()),
+            "{sql}: expected '{expected_substr}' in '{err}'"
+        );
+    }
+}

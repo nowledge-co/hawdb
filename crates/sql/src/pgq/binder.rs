@@ -508,6 +508,7 @@ impl<'a> GraphTableBinder<'a> {
         let (kind, data_type) = match &expression.kind {
             ExpressionKindSyntax::Like { .. }
             | ExpressionKindSyntax::Filtered { .. }
+            | ExpressionKindSyntax::Over { .. }
             | ExpressionKindSyntax::Exists { .. }
             | ExpressionKindSyntax::InSubquery { .. } => {
                 return Err(PgqBindError::new(

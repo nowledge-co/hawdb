@@ -91,6 +91,20 @@ pub struct RelationalReadRow {
 }
 
 impl RelationalReadRow {
+    pub(crate) fn from_values(values: Vec<RelationalValue>) -> Self {
+        let fields = values
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, value)| RelationalProjectedField { ordinal, value })
+            .collect();
+        Self {
+            row: Arc::new(RelationalProjectedRow {
+                primary_key: RelationalKey(Vec::new()),
+                fields,
+            }),
+        }
+    }
+
     pub(crate) fn with_vector_distance(self, ordinal: usize, distance: f64) -> Self {
         let mut row = Arc::unwrap_or_clone(self.row);
         row.fields.push(RelationalProjectedField {

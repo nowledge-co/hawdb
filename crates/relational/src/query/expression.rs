@@ -190,6 +190,25 @@ pub(super) fn infer_coalesce_scalar_type(
         }
         Expr {
             kind:
+                ExprKind::Window {
+                    function,
+                    arguments,
+                    ..
+                },
+            ..
+        } => match function {
+            hawdb_sql::SqlWindowFunctionKind::RowNumber
+            | hawdb_sql::SqlWindowFunctionKind::Rank
+            | hawdb_sql::SqlWindowFunctionKind::DenseRank => Ok(Some(RelationalScalarType::BigInt)),
+            hawdb_sql::SqlWindowFunctionKind::Lag | hawdb_sql::SqlWindowFunctionKind::Lead => {
+                match arguments.first() {
+                    Some(arg) => infer_coalesce_scalar_type(arg, select, parameters, state),
+                    None => Ok(None),
+                }
+            }
+        },
+        Expr {
+            kind:
                 ExprKind::Function {
                     name,
                     arguments,

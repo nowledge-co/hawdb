@@ -1066,6 +1066,26 @@ fn collect_expression_hydration_columns(
             }
         }
         Expr {
+            kind: ExprKind::Window {
+                arguments, window, ..
+            },
+            ..
+        } => {
+            for argument in arguments {
+                collect_expression_hydration_columns(argument, metadata_columns, value_columns);
+            }
+            for expr in &window.partition_by {
+                collect_expression_hydration_columns(expr, metadata_columns, value_columns);
+            }
+            for item in &window.order_by {
+                collect_expression_hydration_columns(
+                    &item.expression,
+                    metadata_columns,
+                    value_columns,
+                );
+            }
+        }
+        Expr {
             kind: ExprKind::Value(_) | ExprKind::CurrentTimestamp(_),
             ..
         } => {}

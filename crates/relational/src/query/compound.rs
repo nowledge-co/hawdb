@@ -385,6 +385,16 @@ fn plan_body_typed<'a, R: RelationalQueryStoreReader>(
                     stage_timings,
                     false,
                 )?;
+            } else if super::window::select_contains_window(&select) {
+                super::window::explain_window_select(
+                    &select,
+                    parameters,
+                    state,
+                    read_modes,
+                    resources,
+                    stage_timings,
+                    false,
+                )?;
             } else if select.from.is_some() {
                 prepare_relational_select_with_snapshot(
                     select.clone(),
@@ -2221,6 +2231,27 @@ fn select_output_types(
                     ExprKind::Function { name, .. } if name == "version" => {
                         Some(RelationalScalarType::Text)
                     }
+                    ExprKind::Window {
+                        function,
+                        arguments,
+                        ..
+                    } => match function {
+                        hawdb_sql::SqlWindowFunctionKind::RowNumber
+                        | hawdb_sql::SqlWindowFunctionKind::Rank
+                        | hawdb_sql::SqlWindowFunctionKind::DenseRank => {
+                            Some(RelationalScalarType::BigInt)
+                        }
+                        hawdb_sql::SqlWindowFunctionKind::Lag
+                        | hawdb_sql::SqlWindowFunctionKind::Lead => {
+                            arguments.first().and_then(|arg| {
+                                super::expression::infer_coalesce_scalar_type(
+                                    arg, select, parameters, state,
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                        }
+                    },
                     ExprKind::Function {
                         name, arguments, ..
                     } if matches!(name.as_str(), "sum" | "min" | "max") => arguments

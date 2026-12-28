@@ -432,3 +432,123 @@ fn json_extraction_rejects_unicode_nul_escape_whole_document() {
         );
     }
 }
+
+#[test]
+fn window_functions_match_pg18() {
+    let mut database = Database::new();
+    database
+        .query_sql(
+            "CREATE TABLE empsalary (
+                depname TEXT,
+                empno BIGINT PRIMARY KEY,
+                salary BIGINT
+            )",
+        )
+        .unwrap();
+    database
+        .query_sql(
+            "INSERT INTO empsalary VALUES
+                ('develop', 11, 5200),
+                ('develop', 7, 4200),
+                ('develop', 9, 4500),
+                ('develop', 8, 6000),
+                ('develop', 10, 5200),
+                ('personnel', 5, 3500),
+                ('personnel', 2, 3900),
+                ('sales', 3, 4800),
+                ('sales', 1, 5000),
+                ('sales', 4, 4800)",
+        )
+        .unwrap();
+
+    // Classic PostgreSQL window.sql parity check (depname, empno, salary, rank, dense_rank, row_number)
+    let ranked = database
+        .query_sql(
+            "SELECT
+                depname,
+                empno,
+                salary,
+                RANK() OVER (PARTITION BY depname ORDER BY salary DESC) AS rk,
+                DENSE_RANK() OVER (PARTITION BY depname ORDER BY salary DESC) AS drk,
+                ROW_NUMBER() OVER (PARTITION BY depname ORDER BY salary DESC, empno ASC) AS rn
+             FROM empsalary
+             ORDER BY depname ASC, rn ASC",
+        )
+        .unwrap();
+    let got: Vec<(String, i64, i64, i64, i64, i64)> = ranked
+        .value_rows()
+        .map(|r| match (&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]) {
+            (
+                Value::String(d),
+                Value::Int(e),
+                Value::Int(s),
+                Value::Int(rk),
+                Value::Int(drk),
+                Value::Int(rn),
+            ) => (d.clone(), *e, *s, *rk, *drk, *rn),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("develop".into(), 8, 6000, 1, 1, 1),
+            ("develop".into(), 10, 5200, 2, 2, 2),
+            ("develop".into(), 11, 5200, 2, 2, 3),
+            ("develop".into(), 9, 4500, 4, 3, 4),
+            ("develop".into(), 7, 4200, 5, 4, 5),
+            ("personnel".into(), 2, 3900, 1, 1, 1),
+            ("personnel".into(), 5, 3500, 2, 2, 2),
+            ("sales".into(), 1, 5000, 1, 1, 1),
+            ("sales".into(), 3, 4800, 2, 2, 2),
+            ("sales".into(), 4, 4800, 2, 2, 3),
+        ]
+    );
+
+    // LAG/LEAD with negative offset & defaults (PostgreSQL 18.0 window.sql semantics)
+    let lag_lead = database
+        .query_sql(
+            "SELECT
+                empno,
+                LAG(salary, 1, 0) OVER (PARTITION BY depname ORDER BY empno) AS prev_sal,
+                LEAD(salary, 1) OVER (PARTITION BY depname ORDER BY empno) AS next_sal,
+                LAG(salary, -1, -1) OVER (PARTITION BY depname ORDER BY empno) AS neg_lag
+             FROM empsalary
+             WHERE depname = 'sales'
+             ORDER BY empno ASC",
+        )
+        .unwrap();
+    let sales: Vec<(i64, i64, Option<i64>, i64)> = lag_lead
+        .value_rows()
+        .map(|r| {
+            let Value::Int(empno) = r[0] else { panic!() };
+            let Value::Int(prev) = r[1] else { panic!() };
+            let next = match r[2] {
+                Value::Int(v) => Some(v),
+                Value::Null => None,
+                _ => panic!(),
+            };
+            let Value::Int(neg) = r[3] else { panic!() };
+            (empno, prev, next, neg)
+        })
+        .collect();
+    assert_eq!(
+        sales,
+        vec![
+            (1, 0, Some(4800), 4800),
+            (3, 5000, Some(4800), 4800),
+            (4, 4800, None, -1),
+        ]
+    );
+
+    // PG 18.0 errors: missing OVER, window in WHERE, nested window
+    assert!(database
+        .query_sql("SELECT ROW_NUMBER() FROM empsalary")
+        .is_err());
+    assert!(database
+        .query_sql("SELECT empno FROM empsalary WHERE ROW_NUMBER() OVER () = 1")
+        .is_err());
+    assert!(database
+        .query_sql("SELECT LAG(ROW_NUMBER() OVER ()) OVER () FROM empsalary")
+        .is_err());
+}

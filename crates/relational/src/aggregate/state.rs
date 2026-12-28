@@ -584,6 +584,15 @@ pub(super) fn sql_expression_memory_bytes(expression: &SqlExpression) -> usize {
         ExprKind::Like { left, pattern, .. } => {
             sql_expression_memory_bytes(left).saturating_add(sql_expression_memory_bytes(pattern))
         }
+        ExprKind::Window {
+            arguments, window, ..
+        } => arguments
+            .iter()
+            .chain(&window.partition_by)
+            .chain(window.order_by.iter().map(|item| &item.expression))
+            .fold(0usize, |total, expr| {
+                total.saturating_add(sql_expression_memory_bytes(expr))
+            }),
     };
     std::mem::size_of::<Expr>().saturating_add(children)
 }

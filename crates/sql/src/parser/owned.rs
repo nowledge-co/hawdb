@@ -501,7 +501,21 @@ impl<'a> Lowerer<'a> {
             order_by: select
                 .order_by
                 .iter()
-                .map(|item| self.order_item(item, allow_positional_order))
+                .map(|item| {
+                    let lowered = self.order_item(item, allow_positional_order)?;
+                    let mut has_window = false;
+                    lowered.expression.visit(&mut |node| {
+                        if matches!(node.kind, ExprKind::Window { .. }) {
+                            has_window = true;
+                        }
+                    });
+                    if has_window {
+                        return Err(HawDBError::Semantic(
+                            "window functions are not supported in ORDER BY; reference a projection alias instead".into(),
+                        ));
+                    }
+                    Ok(lowered)
+                })
                 .collect::<Result<_>>()?,
             limit: select
                 .limit
@@ -562,6 +576,17 @@ impl<'a> Lowerer<'a> {
                 function,
                 predicate,
             } => self.contains_subquery(function) || self.contains_subquery(predicate),
+            E::Over { function, window } => {
+                self.contains_subquery(function)
+                    || window
+                        .partition_by
+                        .iter()
+                        .any(|expr| self.contains_subquery(expr))
+                    || window
+                        .order_by
+                        .iter()
+                        .any(|item| self.contains_subquery(&item.expression))
+            }
             E::InList {
                 expression, values, ..
             } => {
