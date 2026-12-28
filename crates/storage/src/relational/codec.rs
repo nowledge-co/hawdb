@@ -698,7 +698,7 @@ pub fn encode_relational_checkpoint_to_writer<W: Write + Seek>(
     tables.count(state.schemas.len(), "checkpoint tables")?;
     payload.write_all(&tables.finish())?;
     for (name, schema) in state.schemas.iter() {
-        let segment = state.segments.get(name).ok_or_else(|| {
+        let segment = state.segments.get(name.as_str()).ok_or_else(|| {
             RelationalError::Corruption(format!("table {name} is missing its row segment"))
         })?;
         let mut table = Encoder::default();
@@ -1020,7 +1020,7 @@ fn decode_relational_checkpoint_from_decoder<I: DecodeInput>(
         state.schemas.insert(schema_name, Arc::new(schema.into()));
         state.bump_schema_epoch();
         state.segments.insert(
-            name,
+            Arc::from(name.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id,
                 rows,

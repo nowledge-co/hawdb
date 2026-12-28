@@ -126,7 +126,7 @@ fn fixture() -> RelationalState {
             })
             .collect();
         state.segments.insert(
-            schema.name.clone(),
+            Arc::from(schema.name.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id: 0,
                 rows: RelationalRowPages::from_map(rows),
@@ -160,7 +160,7 @@ fn assert_complete(expected: &RelationalState, actual: &RelationalState) {
         expected.materialized_index_postings_resident
     );
     for (name, expected) in expected.segments.iter() {
-        let actual = &actual.segments[name];
+        let actual = &actual.segments[name.as_ref()];
         assert_eq!(actual.rows.len(), 1025);
         assert!(
             actual.rows.iter().eq(expected.rows.iter()),
