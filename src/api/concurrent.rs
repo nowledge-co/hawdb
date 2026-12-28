@@ -1976,6 +1976,9 @@ fn sql_lock_requests(
         SqlStatement::DropTable(drop) if append_state.schema(&drop.name.name).is_some() => {
             Some(LockMode::Exclusive)
         }
+        SqlStatement::DropIndex(drop) if append_state.schema(&drop.name.name).is_some() => {
+            Some(LockMode::Exclusive)
+        }
         SqlStatement::AlterTableAddColumn(alter)
             if append_state.schema(&alter.table.name).is_some() =>
         {

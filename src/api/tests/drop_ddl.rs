@@ -135,6 +135,8 @@ fn drop_table_and_drop_index_enforce_dependency_and_object_kind_guards() {
         .unwrap();
     db.query_sql("CREATE SEARCH INDEX idx_parents_slug_search ON parents (slug)")
         .unwrap();
+    db.query_sql("INSERT INTO parents (id, slug) VALUES (1, 'alpha')")
+        .unwrap();
 
     // Dependent objects block DROP TABLE.
     assert!(db.query_sql("DROP TABLE parents").is_err());
@@ -150,7 +152,8 @@ fn drop_table_and_drop_index_enforce_dependency_and_object_kind_guards() {
     // Now the remaining unique index is required and blocked.
     assert!(db.query_sql("DROP INDEX idx_parents_slug_alt").is_err());
 
-    // Wrong DROP kind on materialized view or search index fails closed with guidance.
+    // Wrong DROP kind on table, materialized view, or search index fails closed
+    // even with IF EXISTS, leaving all original objects intact and readable.
     let err = db.query_sql("DROP TABLE parent_counts").unwrap_err();
     assert!(err.to_string().contains("DROP MATERIALIZED VIEW"), "{err}");
     let err = db
@@ -162,9 +165,50 @@ fn drop_table_and_drop_index_enforce_dependency_and_object_kind_guards() {
         .unwrap_err();
     assert!(err.to_string().contains("DROP SEARCH INDEX"), "{err}");
     let err = db
+        .query_sql("DROP TABLE IF EXISTS idx_parents_slug_search")
+        .unwrap_err();
+    assert!(err.to_string().contains("DROP SEARCH INDEX"), "{err}");
+    let err = db.query_sql("DROP INDEX parents").unwrap_err();
+    assert!(err.to_string().contains("DROP TABLE"), "{err}");
+    let err = db.query_sql("DROP INDEX IF EXISTS parents").unwrap_err();
+    assert!(err.to_string().contains("DROP TABLE"), "{err}");
+    let err = db.query_sql("DROP INDEX parent_counts").unwrap_err();
+    assert!(err.to_string().contains("DROP MATERIALIZED VIEW"), "{err}");
+    let err = db
+        .query_sql("DROP INDEX IF EXISTS parent_counts")
+        .unwrap_err();
+    assert!(err.to_string().contains("DROP MATERIALIZED VIEW"), "{err}");
+    let err = db
         .query_sql("DROP INDEX idx_parents_slug_search")
         .unwrap_err();
     assert!(err.to_string().contains("DROP SEARCH INDEX"), "{err}");
+    let err = db
+        .query_sql("DROP INDEX IF EXISTS idx_parents_slug_search")
+        .unwrap_err();
+    assert!(err.to_string().contains("DROP SEARCH INDEX"), "{err}");
+    // Actually absent index name succeeds as a no-op with IF EXISTS.
+    db.query_sql("DROP INDEX IF EXISTS definitely_missing_index")
+        .unwrap();
+
+    // Verify all original objects remain readable after wrong-kind refusals.
+    assert_eq!(
+        db.query_sql("SELECT slug FROM parents WHERE id = 1")
+            .unwrap()
+            .rows[0]
+            .get("slug"),
+        Some(&Value::String("alpha".into()))
+    );
+    assert_eq!(
+        db.query_sql("SELECT n FROM parent_counts").unwrap().rows[0].get("n"),
+        Some(&Value::Int(1))
+    );
+    assert_eq!(
+        db.query_sql("SELECT id FROM text_search('idx_parents_slug_search', 'alpha', top_k => 5)")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
 
     // Dropping a declared index on a materialized view is allowed.
     db.query_sql("DROP INDEX idx_parent_counts_n").unwrap();
@@ -198,13 +242,30 @@ fn drop_table_and_drop_index_enforce_dependency_and_object_kind_guards() {
     let err = db.query_sql("DROP INDEX shared_idx").unwrap_err();
     assert!(err.to_string().contains("ambiguous"), "{err}");
 
-    // Strict append tables reject DROP TABLE.
+    // Strict append tables reject DROP TABLE and DROP INDEX (even with IF EXISTS).
     db.query_sql(
         "CREATE TABLE append_events (stream TEXT NOT NULL, seq BIGINT NOT NULL, body TEXT) WITH (storage_mode = 'strict_append', partition_key = 'stream', order_key = 'seq')",
     )
     .unwrap();
+    db.query_sql("INSERT INTO append_events (stream, seq, body) VALUES ('s1', 1, 'hello')")
+        .unwrap();
     let err = db.query_sql("DROP TABLE append_events").unwrap_err();
     assert!(err.to_string().contains("strict append"), "{err}");
+    let err = db.query_sql("DROP INDEX append_events").unwrap_err();
+    assert!(err.to_string().contains("strict append"), "{err}");
+    let err = db
+        .query_sql("DROP INDEX IF EXISTS append_events")
+        .unwrap_err();
+    assert!(err.to_string().contains("strict append"), "{err}");
+    assert_eq!(
+        db.query_sql(
+            "SELECT body FROM append_events WHERE stream = 's1' ORDER BY seq ASC LIMIT 10"
+        )
+        .unwrap()
+        .rows[0]
+            .get("body"),
+        Some(&Value::String("hello".into()))
+    );
 
     // Self-referencing FK table can be dropped cleanly.
     db.query_sql("DROP TABLE self_ref").unwrap();

@@ -1342,12 +1342,21 @@ fn compile_drop_index(
             index: drop.name.name.clone(),
         }]),
         [] => {
-            if state
-                .table_schema(&drop.name.name)
-                .is_some_and(|schema| schema.search_index().is_some())
-            {
+            if let Some(schema) = state.table_schema(&drop.name.name) {
+                if schema.search_index().is_some() {
+                    return Err(HawDBError::Semantic(format!(
+                        "{} is a search index; use DROP SEARCH INDEX",
+                        drop.name.name
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(HawDBError::Semantic(format!(
+                        "{} is a materialized view; use DROP MATERIALIZED VIEW",
+                        drop.name.name
+                    )));
+                }
                 return Err(HawDBError::Semantic(format!(
-                    "{} is a search index; use DROP SEARCH INDEX",
+                    "{} is a table; use DROP TABLE",
                     drop.name.name
                 )));
             }
