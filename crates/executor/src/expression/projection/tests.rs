@@ -289,3 +289,30 @@ fn filtered_projection_rejection_releases_reserved_output_bytes() {
         }
     }
 }
+
+#[test]
+fn own_projection_values_preserves_all_entries_and_releases_lease() {
+    let ledger = QueryMemoryLedger::new(size(65536));
+    let working = ledger.account(QueryMemoryClass::ExternalRead, "projection", size(16384));
+    let cases = [
+        vec![],
+        vec![("a", Value::Int(7))],
+        vec![
+            ("z", Value::String("last".into())),
+            ("a", Value::Null),
+            ("m", Value::List(vec![Value::Int(1), Value::Bool(true)])),
+        ],
+    ];
+    for pairs in cases {
+        let layout = working.reserve(256).expect("reserve layout");
+        let borrowed: BTreeMap<String, ProjectedValue<'_>> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), ProjectedValue::borrowed(v)))
+            .collect();
+        let owned = own_projection_values(borrowed, layout);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        let expected: BTreeMap<String, Value> =
+            pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(owned, expected);
+    }
+}
