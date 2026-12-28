@@ -3244,3 +3244,282 @@ fn graph_match_hash_join_drops_unreferenced_import_column_and_releases_keys() {
     assert_eq!(fids, vec![10, 20]);
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn graph_match_hash_join_post_finish_build_spill_handles_match_optional_and_missing_node() {
+    use crate::blocking::BindingBatchSource;
+    use hawdb_core::RuntimeTaskContext;
+    use hawdb_plan_cypher::{
+        GraphBindingImport, GraphEntityKind, GraphMatchHashJoin, GraphMatchNode, GraphMatchProgram,
+        GraphMatchStep,
+    };
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    #[derive(Debug)]
+    struct Target(AtomicU64);
+    impl hawdb_core::RuntimeMemoryTarget for Target {
+        fn target_bytes(&self, hard: u64) -> u64 {
+            self.0.load(Ordering::Relaxed).min(hard)
+        }
+    }
+
+    struct PressureProbeSource {
+        batches: Vec<(Option<u64>, BindingBatch)>,
+        target: Arc<Target>,
+    }
+
+    impl BindingBatchSource for PressureProbeSource {
+        fn execute(
+            &mut self,
+            _input: &PhysicalPlan,
+            _execution_limit: ExecutionLimit,
+            emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            for (next_target, batch) in std::mem::take(&mut self.batches) {
+                if let Some(bytes) = next_target {
+                    self.target.0.store(bytes, Ordering::Relaxed);
+                }
+                if emit(batch)? == BatchControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
+            }
+            Ok(BatchControl::Continue)
+        }
+    }
+
+    fn imported_node_probe(probe_tag: i64, node_id: i64) -> Binding {
+        Binding::values(BTreeMap::from([
+            ("tag".into(), Value::Int(probe_tag)),
+            (
+                "f".into(),
+                Value::Map(BTreeMap::from([
+                    ("_id".into(), Value::Int(node_id)),
+                    (
+                        "labels".into(),
+                        Value::List(vec![Value::String("Person".into())]),
+                    ),
+                ])),
+            ),
+        ]))
+    }
+
+    let mut catalog = Catalog::default();
+    let person = catalog.get_or_create_label("Person");
+    let other = catalog.get_or_create_label("Other");
+    let mut nodes: Vec<NodeRecord> = (1..=40)
+        .map(|id| NodeRecord {
+            id: NodeId(id),
+            labels: [person].into_iter().collect(),
+            properties: BTreeMap::from([
+                ("id".into(), Value::Int(id as i64)),
+                ("bio".into(), Value::String("x".repeat(2048))),
+            ]),
+        })
+        .collect();
+    // Node 100 exists in the snapshot under a different label, so it is absent
+    // from the Person build table and must pad as an unmatched optional row.
+    nodes.push(NodeRecord {
+        id: NodeId(100),
+        labels: [other].into_iter().collect(),
+        properties: BTreeMap::from([("id".into(), Value::Int(100))]),
+    });
+    let store = store::ReadFixture {
+        nodes,
+        relationships: Vec::new(),
+        ..Default::default()
+    };
+
+    let program = GraphMatchProgram {
+        imports: vec![GraphBindingImport {
+            variable: "f".into(),
+            column: "f".into(),
+            kind: GraphEntityKind::Node,
+        }],
+        introduced: vec!["tag_match".into()],
+        projected_nodes: BTreeMap::from([(
+            "f".into(),
+            std::collections::BTreeSet::from(["id".to_string(), "bio".to_string()]),
+        )]),
+        projected_relationships: BTreeMap::new(),
+        steps: vec![GraphMatchStep::Node(GraphMatchNode {
+            variable: "f".into(),
+            label: "Person".into(),
+            properties: BTreeMap::new(),
+        })],
+        predicate: None,
+        predicate_steps: Vec::new(),
+        edge_predicates: Vec::new(),
+        optional: true,
+        hash_join: Some(GraphMatchHashJoin {
+            key: "f".into(),
+            build_conjuncts: Vec::new(),
+            residual_order: Vec::new(),
+            residual_placed: 0,
+            probe_conjuncts: 0,
+        }),
+        id_set_conjuncts: Vec::new(),
+        seeded_union: Vec::new(),
+    };
+    let dummy_input = PhysicalPlan::SeqNodeScan {
+        variable: "f".into(),
+        label: "Person".into(),
+    };
+
+    let spill_dir = std::env::temp_dir().join(format!(
+        "hawdb-gm-hash-join-post-build-spill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(4 * 1024 * 1024),
+        blocking_operator_bytes: nz(256 * 1024),
+        batch_payload_bytes: nz(128 * 1024),
+        batch_rows: nz(16),
+        max_spill_bytes: NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+        max_spill_runs: nz(64),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        spill_directory: spill_dir.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+
+    // Case 1: build fits in memory (finish_build releases `keys`), probe #1
+    // matches in memory, pressure drops to 0 and triggers spill across matching
+    // probes once feedback refreshes, and the final probe is an unmatched
+    // optional row routed through `keys.is_none() && table.is_spilled()`.
+    let target = Arc::new(Target(AtomicU64::new(u64::MAX)));
+    let task = RuntimeTaskContext::default().with_memory_target(target.clone());
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&dummy_input);
+    let parameters = BTreeMap::new();
+    let mut external = NoExternalReadOperator;
+    let external = BatchExternalReadAdapter::new(&mut external);
+    let pressure_matches: Vec<Binding> = (0..80)
+        .map(|index| imported_node_probe(2 + index, 1 + (index % 40)))
+        .collect();
+    let mut source = PressureProbeSource {
+        batches: vec![
+            (None, vec![imported_node_probe(1, 1)]),
+            (Some(0), pressure_matches),
+            (None, vec![imported_node_probe(1000, 100)]),
+        ],
+        target: target.clone(),
+    };
+    let mut rows = Vec::new();
+    let batch_ctx = BatchReadContext {
+        catalog: &catalog,
+        store: &store,
+        memory: &memory,
+        memory_ledger: &ledger,
+        parameters: &parameters,
+        external: &external,
+        observer: &observer,
+        host_scorer: None,
+        task_context: Some(&task),
+    };
+    crate::graph_match::stream_graph_match_spec(
+        crate::graph_match::GraphMatchExecutionSpec {
+            program: &program,
+            input: Some(&dummy_input),
+            drop_import_column: true,
+        },
+        &mut source,
+        &store,
+        batch_ctx.kernel_context(),
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+
+    let reports = observer.into_reports();
+    let join_report = reports
+        .blocking_memory
+        .into_iter()
+        .find(|report| report.operator == "GraphMatchExec hash join")
+        .expect("hash join blocking memory report");
+    assert!(
+        join_report.spill_run_count > 0,
+        "expected post-finish_build pressure to spill the hash join"
+    );
+    assert_eq!(rows.len(), 82);
+    rows.sort_by_key(|row| match row.values["tag"] {
+        Value::Int(tag) => tag,
+        ref other => panic!("unexpected tag: {other:?}"),
+    });
+    // Matched rows (both pre-spill and post-spill) dropped the unreferenced
+    // import column `f` and bound node `f`.
+    for (idx, row) in rows[..81].iter().enumerate() {
+        assert!(!row.values.contains_key("f"));
+        let expected_id = if idx == 0 {
+            1
+        } else {
+            1 + ((idx as u64 - 1) % 40)
+        };
+        assert_eq!(row.nodes.get("f").unwrap().id, NodeId(expected_id));
+    }
+    // Unmatched optional row was padded after spilling to disk.
+    let unmatched = rows.last().unwrap();
+    assert_eq!(unmatched.values.get("tag"), Some(&Value::Int(1000)));
+    assert!(unmatched.nodes.get("f").is_none());
+    assert_eq!(unmatched.values.get("tag_match"), Some(&Value::Null));
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+
+    // Case 2: missing imported node after the post-finish_build spill transition
+    // still fails with "bound node disappeared during MATCH".
+    let target = Arc::new(Target(AtomicU64::new(u64::MAX)));
+    let task = RuntimeTaskContext::default().with_memory_target(target.clone());
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&dummy_input);
+    let pressure_matches: Vec<Binding> = (0..80)
+        .map(|index| imported_node_probe(1 + index, 1 + (index % 40)))
+        .collect();
+    let mut source = PressureProbeSource {
+        batches: vec![
+            (Some(0), pressure_matches),
+            (None, vec![imported_node_probe(1000, 999)]),
+        ],
+        target,
+    };
+    let batch_ctx = BatchReadContext {
+        catalog: &catalog,
+        store: &store,
+        memory: &memory,
+        memory_ledger: &ledger,
+        parameters: &parameters,
+        external: &external,
+        observer: &observer,
+        host_scorer: None,
+        task_context: Some(&task),
+    };
+    let err = crate::graph_match::stream_graph_match_spec(
+        crate::graph_match::GraphMatchExecutionSpec {
+            program: &program,
+            input: Some(&dummy_input),
+            drop_import_column: true,
+        },
+        &mut source,
+        &store,
+        batch_ctx.kernel_context(),
+        ExecutionLimit::unlimited(),
+        &mut |_batch| Ok(BatchControl::Continue),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("bound node disappeared during MATCH"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+    std::fs::remove_dir_all(&spill_dir).unwrap();
+}
