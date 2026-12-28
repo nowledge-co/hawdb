@@ -49,7 +49,7 @@ RELEASE_NOTE_BLOCK = re.compile(
     re.DOTALL,
 )
 BINDING_MENTION = re.compile(
-    r"\bbindings(?:/[\w.*-]+)?|\bbinding\b|\bc\s+abi\b|\bffi\b|\bpython\b"
+    r"\bbindings\b(?:/[\w.*-]+)?|\bbinding\b|\bc\s+abi\b|\bffi\b|\bpython\b"
     r"|\bnode\.?js\b|\bbun\b|\bgolang\b|\bswift\b|\bmoonbit\b|\bcompression-zstd\b",
     re.IGNORECASE,
 )

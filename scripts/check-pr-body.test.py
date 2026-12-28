@@ -137,6 +137,15 @@ class PrBodyValidationTest(unittest.TestCase):
         crlf_body = VALID_BODY.replace("\n", "\r\n")
         self.assertEqual(CHECK.validate_pr_body(crlf_body), [])
 
+    def test_bindings_identifier_prefix_is_rejected(self):
+        body = VALID_BODY.replace(
+            "None for `bindings/*` (C ABI, Python, Node, Bun, Go, Swift, MoonBit, compression-zstd):\n"
+            "internal Rust storage metrics only.",
+            "bindingsCache changes only.",
+        )
+        errors = CHECK.validate_pr_body(body)
+        self.assertTrue(any("binding compatibility" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
