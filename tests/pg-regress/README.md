@@ -78,6 +78,14 @@ The additional selection keeps the upstream query text unchanged:
   `w6` shadowing an enclosing `w6`, checking the upstream one-row result.
 - `with/recursive-sum`: the stock recursive CTE that sums the integers from 1
   through 100.
+- `json/`: eight stock queries from upstream `json.sql` covering
+  `json_array_length` (non-empty array, empty array, non-array object error,
+  scalar error), `json_extract_path`, and `json_extract_path_text`.
+- `adapted/json/`: fifteen verbatim `->` and `->>` queries over the upstream
+  three-row `test_json` fixture (adapted from `CREATE TEMP TABLE ... json` to
+  `CREATE TABLE ... text` with `json_type PRIMARY KEY`, and comparing row
+  values while documenting HawDB's `expression` label vs PostgreSQL's
+  `?column?`).
 
 The `select_having` and `select_implicit` fixtures use the original, already
 unique `a` column as a BIGINT
@@ -106,7 +114,7 @@ The manifest retains the source query and any ordering clause verbatim.
 
 ## Run locally
 
-Run all 33 migrated cases on HawDB alone with the pinned Rust toolchain:
+Run all 56 migrated cases on HawDB alone with the pinned Rust toolchain:
 
 ```bash
 make pg-regress-hawdb

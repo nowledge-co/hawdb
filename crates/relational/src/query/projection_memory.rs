@@ -222,6 +222,7 @@ fn output_payload_bytes(
             target: hawdb_core::sql_timestamp::TimestampCast::Text,
         } => Ok(output_payload_bytes(expression, row, parameters)?.max(32)),
         ExprKind::TimestampCast { .. } => Ok(32),
+        ExprKind::JsonExtract { left, .. } => output_payload_bytes(left, row, parameters),
         ExprKind::Value(value) => {
             let value = match value {
                 SqlValue::Literal(value) => Some(value),
@@ -251,6 +252,22 @@ fn output_payload_bytes(
         {
             Ok(8)
         }
+        ExprKind::Function {
+            name, arguments, ..
+        } if matches!(
+            name.as_str(),
+            "json_extract_path" | "json_extract_path_text"
+        ) =>
+        {
+            match arguments.first() {
+                Some(SqlFunctionArgument::Expression(doc)) => {
+                    output_payload_bytes(doc, row, parameters)
+                }
+                _ => Ok(0),
+            }
+        }
+        ExprKind::Function { name, .. } if name == "json_typeof" => Ok(16),
+        ExprKind::Function { name, .. } if name == "json_array_length" => Ok(8),
         // Unsupported shapes still fail during scalar evaluation; metadata
         // traversal here must not allocate or evaluate volatile expressions.
         _ => Ok(0),
@@ -353,7 +370,8 @@ fn expression_bytes(
             ExprKind::Arithmetic { .. }
             | ExprKind::Negate(_)
             | ExprKind::Cast { .. }
-            | ExprKind::TimestampCast { .. } => Ok(1024),
+            | ExprKind::TimestampCast { .. }
+            | ExprKind::JsonExtract { .. } => Ok(1024),
             _ => Ok(0),
         };
         match payload {

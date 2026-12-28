@@ -189,15 +189,20 @@ pub fn predicate_truth_with<'a>(
             negated,
             escape,
         } => {
-            let (left, scalar_type) = resolve(left.require_column()?)?;
-            if scalar_type != RelationalScalarType::Text {
-                return Err(HawDBError::Semantic(
-                    "LIKE and ILIKE require a TEXT column".to_string(),
-                ));
-            }
+            let left = if let Some(column) = left.as_column() {
+                let (value, scalar_type) = resolve(column)?;
+                if scalar_type != RelationalScalarType::Text {
+                    return Err(HawDBError::Semantic(
+                        "LIKE and ILIKE require a TEXT column".to_string(),
+                    ));
+                }
+                std::borrow::Cow::Borrowed(value)
+            } else {
+                predicate_expression(left, parameters, resolve)?
+            };
             let pattern =
                 predicate_operand(pattern, parameters, RelationalScalarType::Text, resolve)?;
-            match (left, pattern.as_ref()) {
+            match (left.as_ref(), pattern.as_ref()) {
                 (RelationalValue::Null, _) | (_, RelationalValue::Null) => Ok(None),
                 (RelationalValue::Text(value), RelationalValue::Text(pattern)) => {
                     let matched =
@@ -328,6 +333,46 @@ fn predicate_expression<'a>(
             let value = predicate_expression(argument, parameters, resolve)?;
             crate::query_value::octet_length(value.as_ref().as_ref())
                 .map(|value| Cow::Owned(value.to_owned_value()))
+        }
+        ExprKind::JsonExtract {
+            left,
+            right,
+            as_text,
+        } => {
+            let doc = predicate_expression(left, parameters, resolve)?;
+            let key = predicate_expression(right, parameters, resolve)?;
+            crate::json_extract::evaluate_json_operator(
+                doc.as_ref().as_ref(),
+                key.as_ref().as_ref(),
+                *as_text,
+            )
+            .map(Cow::Owned)
+        }
+        ExprKind::Function {
+            name,
+            arguments,
+            distinct: false,
+            filter: None,
+        } if crate::json_extract::JsonFunctionKind::from_name(name).is_some() => {
+            let kind = crate::json_extract::JsonFunctionKind::from_name(name)
+                .expect("recognized JSON function");
+            let (document, path_elems) =
+                crate::json_extract::extract_function_arguments(kind, arguments)?;
+            let doc_value = predicate_expression(document, parameters, resolve)?;
+            let elem_values = path_elems
+                .into_iter()
+                .map(|elem| predicate_expression(elem, parameters, resolve))
+                .collect::<Result<Vec<_>>>()?;
+            let elem_refs = elem_values
+                .iter()
+                .map(|v| v.as_ref().as_ref())
+                .collect::<Vec<_>>();
+            crate::json_extract::evaluate_json_function(
+                kind,
+                doc_value.as_ref().as_ref(),
+                &elem_refs,
+            )
+            .map(Cow::Owned)
         }
         _ => Err(HawDBError::Semantic("unsupported predicate operand".into())),
     }

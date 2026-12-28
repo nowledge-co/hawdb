@@ -3,5 +3,6 @@ test: boolean
 test: int8
 test: subselect
 test: with
+test: json
 test: isolation
 test: adapted

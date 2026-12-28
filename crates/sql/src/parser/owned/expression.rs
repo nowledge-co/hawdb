@@ -539,6 +539,19 @@ impl Lowerer<'_> {
                 } => {
                     use hawdb_core::numeric::NumericBinaryOp as N;
                     use syntax::BinaryOperatorSyntax as B;
+                    if matches!(operator, B::JsonGet | B::JsonGetText) {
+                        let left = self.lower(left, position)?;
+                        let right = self.lower(right, position)?;
+                        let span = union(left.span, right.span);
+                        return Ok(expression(
+                            ExprKind::JsonExtract {
+                                left: Box::new(left),
+                                right: Box::new(right),
+                                as_text: *operator == B::JsonGetText,
+                            },
+                            span,
+                        ));
+                    }
                     let op = match operator {
                         B::Add => N::Add,
                         B::Subtract => N::Subtract,
@@ -778,7 +791,16 @@ impl Lowerer<'_> {
             ));
         };
         let name = self.ident(identifier);
-        if matches!(position, P::PredicateScalar) && name != "octet_length" {
+        if matches!(position, P::PredicateScalar)
+            && !matches!(
+                name.as_str(),
+                "octet_length"
+                    | "json_extract_path"
+                    | "json_extract_path_text"
+                    | "json_typeof"
+                    | "json_array_length"
+            )
+        {
             return Err(semantic("unsupported PostgreSQL predicate function"));
         }
         let mut span = self.span(identifier.span);
@@ -815,9 +837,27 @@ impl Lowerer<'_> {
         } else {
             match name.as_str() {
                 "count" | "sum" => {}
-                "min" | "max" | "coalesce" | "octet_length" | "uuidv7" | "version"
+                "min"
+                | "max"
+                | "coalesce"
+                | "octet_length"
+                | "uuidv7"
+                | "version"
+                | "json_extract_path"
+                | "json_extract_path_text"
+                | "json_typeof"
+                | "json_array_length"
                     if filter.is_none() => {}
-                "min" | "max" | "coalesce" | "octet_length" | "uuidv7" | "version" => {
+                "min"
+                | "max"
+                | "coalesce"
+                | "octet_length"
+                | "uuidv7"
+                | "version"
+                | "json_extract_path"
+                | "json_extract_path_text"
+                | "json_typeof"
+                | "json_array_length" => {
                     return Err(semantic(
                         "FILTER is supported only for COUNT and SUM aggregates",
                     ))

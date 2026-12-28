@@ -87,6 +87,16 @@
       "file": "data/sql/with.sql",
       "upstream": "src/test/regress/sql/with.sql",
       "sha256": "72b9d9da0f4ed0b8aaf0a974202d7b4ded796c01af152a797e1fc0e310343db7"
+    },
+    {
+      "file": "data/sql/json.sql",
+      "upstream": "src/test/regress/sql/json.sql",
+      "sha256": "39d077b1873b7c8f184b6d91f1a4dbe118fb25ee91cf8f9a013c600e0ede8c26"
+    },
+    {
+      "file": "data/expected/json.out",
+      "upstream": "src/test/regress/expected/json.out",
+      "sha256": "cb689405c4b2b60ecde7ee7802e930cfaa324786169848f206d8835ffd0bf8a6"
     }
   ],
   "cases": [
@@ -4349,6 +4359,636 @@
             "first_line": 14,
             "last_line": 14
           }
+        }
+      ]
+    },
+    {
+      "id": "json/array-length-nonempty",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "SELECT json_array_length('[1,2,3,{\"f1\":1,\"f2\":[5,6]},4]');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 326,
+            "last_line": 326
+          }
+        }
+      ]
+    },
+    {
+      "id": "json/array-length-empty",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "SELECT json_array_length('[]');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 328,
+            "last_line": 328
+          }
+        }
+      ]
+    },
+    {
+      "id": "json/array-length-object-error",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "SELECT json_array_length('{\"f1\":1,\"f2\":[5,6]}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 330,
+            "last_line": 330
+          },
+          "expected_error": {
+            "pg_sqlstate": "22023",
+            "hawdb_kind": "Semantic"
+          }
+        }
+      ]
+    },
+    {
+      "id": "json/array-length-scalar-error",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "SELECT json_array_length('4');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 332,
+            "last_line": 332
+          },
+          "expected_error": {
+            "pg_sqlstate": "22023",
+            "hawdb_kind": "Semantic"
+          }
+        }
+      ]
+    },
+    {
+      "id": "json/extract-path-string",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "select json_extract_path('{\"f2\":{\"f3\":1},\"f4\":{\"f5\":99,\"f6\":\"stringy\"}}','f4','f6');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 344,
+            "last_line": 344
+          }
+        }
+      ]
+    },
+    {
+      "id": "json/extract-path-object",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "select json_extract_path('{\"f2\":{\"f3\":1},\"f4\":{\"f5\":99,\"f6\":\"stringy\"}}','f2');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 345,
+            "last_line": 345
+          }
+        }
+      ]
+    },
+    {
+      "id": "json/extract-path-text-string",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "select json_extract_path_text('{\"f2\":{\"f3\":1},\"f4\":{\"f5\":99,\"f6\":\"stringy\"}}','f4','f6');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 348,
+            "last_line": 348
+          }
+        }
+      ]
+    },
+    {
+      "id": "json/extract-path-text-object",
+      "group": "json",
+      "steps": [
+        {
+          "sql": "select json_extract_path_text('{\"f2\":{\"f3\":1},\"f4\":{\"f5\":99,\"f6\":\"stringy\"}}','f2');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 349,
+            "last_line": 349
+          }
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-missing-scalar",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json -> 'x'\nFROM test_json\nWHERE json_type = 'scalar';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 213,
+            "last_line": 215
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-missing-array",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json -> 'x'\nFROM test_json\nWHERE json_type = 'array';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 217,
+            "last_line": 219
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-missing-object",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json -> 'x'\nFROM test_json\nWHERE json_type = 'object';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 221,
+            "last_line": 223
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-field2",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json->'field2'\nFROM test_json\nWHERE json_type = 'object';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 225,
+            "last_line": 227
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field2",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json->>'field2'\nFROM test_json\nWHERE json_type = 'object';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 229,
+            "last_line": 231
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-index-on-scalar",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json -> 2\nFROM test_json\nWHERE json_type = 'scalar';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 233,
+            "last_line": 235
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-array-index",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json -> 2\nFROM test_json\nWHERE json_type = 'array';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 237,
+            "last_line": 239
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-array-negative",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json -> -1\nFROM test_json\nWHERE json_type = 'array';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 241,
+            "last_line": 243
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-index-on-object",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json -> 2\nFROM test_json\nWHERE json_type = 'object';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 245,
+            "last_line": 247
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-array-index",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json->>2\nFROM test_json\nWHERE json_type = 'array';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 249,
+            "last_line": 251
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-array-nested-array",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json ->> 6 FROM test_json WHERE json_type = 'array';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 253,
+            "last_line": 253
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-array-nested-object",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json ->> 7 FROM test_json WHERE json_type = 'array';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 254,
+            "last_line": 254
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field4",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json ->> 'field4' FROM test_json WHERE json_type = 'object';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 256,
+            "last_line": 256
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field5",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json ->> 'field5' FROM test_json WHERE json_type = 'object';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 257,
+            "last_line": 257
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
+        }
+      ]
+    },
+    {
+      "id": "adapted/json/arrow-text-field6",
+      "group": "adapted",
+      "steps": [
+        {
+          "sql": "CREATE TEMP TABLE test_json (\n       json_type text,\n       test_json json\n);",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 203,
+            "last_line": 206
+          },
+          "execute_sql": "CREATE TABLE test_json (json_type text PRIMARY KEY, test_json text);",
+          "adaptation": "Use an ordinary RowPage table with json_type PRIMARY KEY and TEXT column for JSON payloads instead of CREATE TEMP TABLE with json column."
+        },
+        {
+          "sql": "INSERT INTO test_json VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 208,
+            "last_line": 211
+          }
+        },
+        {
+          "sql": "SELECT test_json ->> 'field6' FROM test_json WHERE json_type = 'object';",
+          "source": {
+            "file": "data/sql/json.sql",
+            "first_line": 258,
+            "last_line": 258
+          },
+          "compare_column_names": false,
+          "adaptation": "HawDB labels unaliased operator expressions as 'expression' rather than PostgreSQL's '?column?'."
         }
       ]
     }

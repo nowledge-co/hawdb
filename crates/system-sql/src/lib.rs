@@ -3240,6 +3240,7 @@ fn expr_references_column(expr: &Expr, name: &str) -> bool {
             expression: inner, ..
         } => expr_references_column(inner, name),
         ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::JsonExtract { left, right, .. }
         | ExprKind::And(left, right)
         | ExprKind::Or(left, right)
         | ExprKind::Compare { left, right, .. } => {

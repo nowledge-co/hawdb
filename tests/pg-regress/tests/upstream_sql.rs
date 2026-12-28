@@ -45,6 +45,8 @@ enum Kind {
     Int,
     NullableInt,
     Text,
+    JsonText,
+    NullableJsonText,
 }
 
 // Only the bounded integer/ASCII-word fixtures selected below use this decoder.
@@ -83,6 +85,12 @@ fn expected_table(text: &str, kinds: &[Kind]) -> (Vec<String>, Vec<Vec<Value>>) 
                         assert!(!cell.is_empty() && cell.bytes().all(|c| c.is_ascii_alphabetic()));
                         Value::String((*cell).to_owned())
                     }
+                    Kind::JsonText => {
+                        assert!(!cell.is_empty());
+                        Value::String((*cell).to_owned())
+                    }
+                    Kind::NullableJsonText if cell.is_empty() => Value::Null,
+                    Kind::NullableJsonText => Value::String((*cell).to_owned()),
                 })
                 .collect::<Vec<_>>()
         })
@@ -99,7 +107,7 @@ fn upstream_case(id: &str) {
     let expectations: Expectations =
         serde_json::from_slice(&fs::read(root.join("data/hawdb-expectations.json")).unwrap())
             .unwrap();
-    assert_eq!(expectations.cases.len(), 33);
+    assert_eq!(expectations.cases.len(), 56);
     let expected = expectations
         .cases
         .iter()
@@ -152,7 +160,11 @@ fn upstream_case(id: &str) {
             assert!(matches!(row.remove(0), Value::Int(_)));
         }
     }
-    assert_eq!(actual_columns, columns, "{id}: result columns");
+    if query.compare_column_names {
+        assert_eq!(actual_columns, columns, "{id}: result columns");
+    } else {
+        assert_eq!(actual_columns.len(), columns.len(), "{id}: column count");
+    }
     if !query.ordered {
         actual_rows.sort_by_cached_key(|row| format!("{row:?}"));
         expected_rows.sort_by_cached_key(|row| format!("{row:?}"));
@@ -230,3 +242,193 @@ regression!(
     parenthesized_derived_select,
     "subselect/parenthesized-derived-select"
 );
+
+regression!(json_array_length_nonempty, "json/array-length-nonempty");
+regression!(json_array_length_empty, "json/array-length-empty");
+regression!(
+    json_array_length_object_error,
+    "json/array-length-object-error"
+);
+regression!(
+    json_array_length_scalar_error,
+    "json/array-length-scalar-error"
+);
+regression!(json_extract_path_string, "json/extract-path-string");
+regression!(json_extract_path_object, "json/extract-path-object");
+regression!(
+    json_extract_path_text_string,
+    "json/extract-path-text-string"
+);
+regression!(
+    json_extract_path_text_object,
+    "json/extract-path-text-object"
+);
+regression!(
+    json_arrow_missing_scalar,
+    "adapted/json/arrow-missing-scalar"
+);
+regression!(json_arrow_missing_array, "adapted/json/arrow-missing-array");
+regression!(
+    json_arrow_missing_object,
+    "adapted/json/arrow-missing-object"
+);
+regression!(json_arrow_field2, "adapted/json/arrow-field2");
+regression!(json_arrow_text_field2, "adapted/json/arrow-text-field2");
+regression!(
+    json_arrow_index_on_scalar,
+    "adapted/json/arrow-index-on-scalar"
+);
+regression!(json_arrow_array_index, "adapted/json/arrow-array-index");
+regression!(
+    json_arrow_array_negative,
+    "adapted/json/arrow-array-negative"
+);
+regression!(
+    json_arrow_index_on_object,
+    "adapted/json/arrow-index-on-object"
+);
+regression!(
+    json_arrow_text_array_index,
+    "adapted/json/arrow-text-array-index"
+);
+regression!(
+    json_arrow_text_array_nested_array,
+    "adapted/json/arrow-text-array-nested-array"
+);
+regression!(
+    json_arrow_text_array_nested_object,
+    "adapted/json/arrow-text-array-nested-object"
+);
+regression!(json_arrow_text_field4, "adapted/json/arrow-text-field4");
+regression!(json_arrow_text_field5, "adapted/json/arrow-text-field5");
+regression!(json_arrow_text_field6, "adapted/json/arrow-text-field6");
+
+#[test]
+fn json_extract_path_array_strtoint_semantics() {
+    // PostgreSQL 18.0 jsonfuncs.c uses strtoint(path_elems[i], &endptr, 10)
+    // with full end-pointer consumption for array path elements, while object
+    // keys remain strictly literal.
+    let mut database = Database::new();
+    for (doc, path, expected) in [
+        ("[10,20]", "+1", Value::String("20".into())),
+        ("[10,20]", " 1", Value::String("20".into())),
+        ("[10,20]", "\t-1", Value::String("20".into())),
+        ("[10,20]", "1 ", Value::Null),
+        ("[10,20]", "+1 ", Value::Null),
+        ("[10,20]", "+ 1", Value::Null),
+        ("[10,20]", "2147483648", Value::Null),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            "+1",
+            Value::String("literal_plus".into()),
+        ),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            " 1",
+            Value::String("literal_space".into()),
+        ),
+        (
+            r#"{"+1":"literal_plus"," 1":"literal_space","1 ":"literal_trail"}"#,
+            "1 ",
+            Value::String("literal_trail".into()),
+        ),
+        (r#"{"1":"plain"}"#, "+1", Value::Null),
+    ] {
+        let out = database
+            .query_sql_with_params(
+                "SELECT json_extract_path_text($1, $2) AS v",
+                &[Value::String(doc.into()), Value::String(path.into())],
+            )
+            .unwrap_or_else(|err| panic!("doc={doc} path={path:?}: {err}"));
+        let actual = out
+            .value_rows()
+            .next()
+            .and_then(|row| row.first().cloned())
+            .unwrap_or(Value::Null);
+        assert_eq!(actual, expected, "doc={doc} path={path:?}");
+    }
+}
+
+#[test]
+fn json_extraction_rejects_unicode_nul_escape_whole_document() {
+    // PostgreSQL 18.0 get_worker (src/backend/utils/adt/jsonfuncs.c#L1103-L1117)
+    // enables escape processing (need_escapes = true) independently of
+    // normalize_results, so `->`, `->>`, `json_extract_path`, and
+    // `json_extract_path_text` all reject `\u0000` anywhere in the document
+    // (including unselected sibling values), while validation-only callers
+    // (`json_typeof`, `json_array_length`) and literal `\\u0000` succeed.
+    let mut database = Database::new();
+    let nul_doc = r#"{"k":"\u0000"}"#;
+    let unselected_nul_doc = r#"{"k":1,"other":"\u0000"}"#;
+    let literal_doc = r#"{"k":"\\u0000"}"#;
+
+    for (sql, doc) in [
+        ("SELECT $1 -> 'k' AS v", nul_doc),
+        ("SELECT $1 ->> 'k' AS v", nul_doc),
+        ("SELECT json_extract_path($1, 'k') AS v", nul_doc),
+        ("SELECT json_extract_path_text($1, 'k') AS v", nul_doc),
+        ("SELECT $1 ->> 'k' AS v", unselected_nul_doc),
+        ("SELECT $1 -> 'k' AS v", unselected_nul_doc),
+    ] {
+        let err = database
+            .query_sql_with_params(sql, &[Value::String(doc.into())])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported Unicode escape sequence"),
+            "{sql} on {doc}: {err}"
+        );
+    }
+
+    let typeof_out = database
+        .query_sql_with_params(
+            "SELECT json_typeof($1) AS v",
+            &[Value::String(nul_doc.into())],
+        )
+        .unwrap();
+    assert_eq!(
+        typeof_out
+            .value_rows()
+            .next()
+            .and_then(|row| row.first().cloned()),
+        Some(Value::String("object".into()))
+    );
+    let len_out = database
+        .query_sql_with_params(
+            "SELECT json_array_length($1) AS v",
+            &[Value::String(r#"["\u0000"]"#.into())],
+        )
+        .unwrap();
+    assert_eq!(
+        len_out
+            .value_rows()
+            .next()
+            .and_then(|row| row.first().cloned()),
+        Some(Value::Int(1))
+    );
+
+    for (sql, expected) in [
+        (
+            "SELECT $1 -> 'k' AS v",
+            Value::String(r#""\\u0000""#.into()),
+        ),
+        ("SELECT $1 ->> 'k' AS v", Value::String(r"\u0000".into())),
+        (
+            "SELECT json_extract_path($1, 'k') AS v",
+            Value::String(r#""\\u0000""#.into()),
+        ),
+        (
+            "SELECT json_extract_path_text($1, 'k') AS v",
+            Value::String(r"\u0000".into()),
+        ),
+    ] {
+        let ok = database
+            .query_sql_with_params(sql, &[Value::String(literal_doc.into())])
+            .unwrap();
+        assert_eq!(
+            ok.value_rows().next().and_then(|row| row.first().cloned()),
+            Some(expected),
+            "{sql}"
+        );
+    }
+}

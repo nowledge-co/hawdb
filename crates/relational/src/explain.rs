@@ -826,6 +826,16 @@ fn explain_expression(expression: &SqlExpression) -> String {
             explain_expression(expression),
             explain_timestamp_cast(*target)
         ),
+        ExprKind::JsonExtract {
+            left,
+            right,
+            as_text,
+        } => format!(
+            "({} {} {})",
+            explain_expression(left),
+            if *as_text { "->>" } else { "->" },
+            explain_expression(right)
+        ),
         ExprKind::Function {
             name,
             arguments,

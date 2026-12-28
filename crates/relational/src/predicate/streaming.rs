@@ -288,7 +288,7 @@ enum StreamingPredicate {
         _memory: QueryMemoryLease,
     },
     Like {
-        left: usize,
+        left: Scalar,
         pattern: RelationalValue,
         case_insensitive: bool,
         negated: bool,
@@ -419,18 +419,34 @@ impl StreamingPredicate {
                 negated,
                 escape,
             } => {
-                let (left_slot, scalar_type) = resolve_column(left.require_column()?)?;
-                if scalar_type != RelationalScalarType::Text {
-                    return Err(HawDBError::Semantic(
-                        "LIKE and ILIKE require a TEXT column".to_string(),
-                    ));
-                }
+                let left = Scalar::bind_with(left, parameters, resolve_column)?;
                 let pattern =
                     value_to_relational(bind_sql_value(pattern.require_value()?, parameters)?)?;
-                let (name, _) = column_meta(left_slot);
-                validate_value_type_meta(name, scalar_type, &pattern)?;
+                match &left {
+                    Scalar::Column(left_slot, scalar_type) => {
+                        if *scalar_type != RelationalScalarType::Text {
+                            return Err(HawDBError::Semantic(
+                                "LIKE and ILIKE require a TEXT column".to_string(),
+                            ));
+                        }
+                        let (name, _) = column_meta(*left_slot);
+                        validate_value_type_meta(name, *scalar_type, &pattern)?;
+                    }
+                    other => {
+                        if other.kind()?.is_some_and(|kind| !kind.is_utf8()) {
+                            return Err(HawDBError::Semantic(
+                                "LIKE and ILIKE require TEXT values".to_string(),
+                            ));
+                        }
+                        if !matches!(pattern, RelationalValue::Null | RelationalValue::Text(_)) {
+                            return Err(HawDBError::Semantic(
+                                "LIKE and ILIKE require TEXT values".to_string(),
+                            ));
+                        }
+                    }
+                }
                 Ok(Self::Like {
-                    left: left_slot,
+                    left,
                     pattern,
                     case_insensitive: *case_insensitive,
                     negated: *negated,
@@ -511,15 +527,15 @@ impl StreamingPredicate {
                 .truth(resolve)
                 .map(|truth| truth.map(|value| !value)),
             Self::Compare { left, op, right } => {
-                compare_value_refs(left.evaluate(resolve)?, right.evaluate(resolve)?, *op)
+                let left = left.evaluate(resolve)?;
+                let right = right.evaluate(resolve)?;
+                compare_value_refs(left.as_ref(), right.as_ref(), *op)
             }
             Self::RowCompare { left, op, right } => {
                 compare_row_fields(left.len(), right.len(), *op, |index, field_op| {
-                    compare_value_refs(
-                        left[index].evaluate(resolve)?,
-                        right[index].evaluate(resolve)?,
-                        field_op,
-                    )
+                    let left = left[index].evaluate(resolve)?;
+                    let right = right[index].evaluate(resolve)?;
+                    compare_value_refs(left.as_ref(), right.as_ref(), field_op)
                 })
             }
             Self::InList {
@@ -530,7 +546,8 @@ impl StreamingPredicate {
                 let left = left.evaluate(resolve)?;
                 let mut has_unknown = false;
                 for value in values {
-                    match compare_value_refs(left, value.evaluate(resolve)?, SqlComparisonOp::Eq)? {
+                    let value = value.evaluate(resolve)?;
+                    match compare_value_refs(left.as_ref(), value.as_ref(), SqlComparisonOp::Eq)? {
                         Some(true) => return Ok(Some(!*negated)),
                         None => has_unknown = true,
                         Some(false) => {}
@@ -546,6 +563,7 @@ impl StreamingPredicate {
                 _memory: _,
             } => {
                 let left = left.evaluate(resolve)?;
+                let left = left.as_ref();
                 if matches!(left, RelationalValueRef::Overflow(_)) {
                     return Err(HawDBError::Execution(
                         "predicate comparison reached an overflow value without hydration"
@@ -569,23 +587,33 @@ impl StreamingPredicate {
                 case_insensitive,
                 negated,
                 escape,
-            } => match (resolve(*left)?, pattern.as_ref()) {
-                (RelationalValueRef::Null, _) | (_, RelationalValueRef::Null) => Ok(None),
-                (RelationalValueRef::Text(value), RelationalValueRef::Text(pattern)) => {
-                    let matched =
-                        hawdb_sql::sql_like_matches(value, pattern, *escape, *case_insensitive)?;
-                    Ok(Some(matched != *negated))
+            } => {
+                let left = left.evaluate(resolve)?;
+                match (left.as_ref(), pattern.as_ref()) {
+                    (RelationalValueRef::Null, _) | (_, RelationalValueRef::Null) => Ok(None),
+                    (RelationalValueRef::Text(value), RelationalValueRef::Text(pattern)) => {
+                        let matched = hawdb_sql::sql_like_matches(
+                            value,
+                            pattern,
+                            *escape,
+                            *case_insensitive,
+                        )?;
+                        Ok(Some(matched != *negated))
+                    }
+                    (RelationalValueRef::Overflow(_), _) => Err(HawDBError::Execution(
+                        "LIKE reached an overflow value without hydration".to_string(),
+                    )),
+                    _ => Err(HawDBError::Semantic(
+                        "LIKE and ILIKE require TEXT values".to_string(),
+                    )),
                 }
-                (RelationalValueRef::Overflow(_), _) => Err(HawDBError::Execution(
-                    "LIKE reached an overflow value without hydration".to_string(),
-                )),
-                _ => Err(HawDBError::Semantic(
-                    "LIKE and ILIKE require TEXT values".to_string(),
-                )),
-            },
-            Self::IsNull { column, negated } => Ok(Some(
-                matches!(column.evaluate(resolve)?, RelationalValueRef::Null) != *negated,
-            )),
+            }
+            Self::IsNull { column, negated } => {
+                let value = column.evaluate(resolve)?;
+                Ok(Some(
+                    matches!(value.as_ref(), RelationalValueRef::Null) != *negated,
+                ))
+            }
         }
     }
 }

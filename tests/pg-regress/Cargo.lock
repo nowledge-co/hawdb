@@ -359,15 +359,12 @@ dependencies = [
  "getrandom",
  "hawdb-analytics",
  "hawdb-artifact",
- "hawdb-bootstrap",
- "hawdb-compat",
  "hawdb-core",
  "hawdb-cypher",
  "hawdb-ddl",
  "hawdb-evidence",
  "hawdb-executor",
  "hawdb-explain",
- "hawdb-fuzz-contracts",
  "hawdb-integrity",
  "hawdb-optimizer",
  "hawdb-optimizer-relational",
@@ -375,10 +372,8 @@ dependencies = [
  "hawdb-plan-cypher",
  "hawdb-qos",
  "hawdb-query",
- "hawdb-readiness",
  "hawdb-relational",
  "hawdb-resource-profile",
- "hawdb-route-ownership",
  "hawdb-scheduler",
  "hawdb-search",
  "hawdb-sql",
@@ -407,32 +402,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "hawdb-bootstrap"
-version = "0.57.0"
-dependencies = [
- "hawdb-core",
- "hawdb-integrity",
- "hawdb-search",
- "hawdb-storage",
- "serde_json",
-]
-
-[[package]]
 name = "hawdb-cascades"
 version = "0.57.0"
-
-[[package]]
-name = "hawdb-compat"
-version = "0.57.0"
-dependencies = [
- "hawdb-analytics",
- "hawdb-core",
- "hawdb-evidence",
- "hawdb-executor",
- "hawdb-storage",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "hawdb-core"
@@ -510,14 +481,6 @@ version = "0.57.0"
 dependencies = [
  "hawdb-core",
  "stacksafe",
-]
-
-[[package]]
-name = "hawdb-fuzz-contracts"
-version = "0.57.0"
-dependencies = [
- "hawdb-core",
- "serde_json",
 ]
 
 [[package]]
@@ -618,24 +581,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hawdb-readiness"
-version = "0.57.0"
-dependencies = [
- "hawdb-core",
- "hawdb-cypher",
- "hawdb-evidence",
- "hawdb-executor",
- "hawdb-plan-cache",
- "hawdb-qos",
- "hawdb-route-ownership",
- "hawdb-search",
- "hawdb-storage",
- "hawdb-system-sql",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "hawdb-relational"
 version = "0.57.0"
 dependencies = [
@@ -657,13 +602,6 @@ dependencies = [
  "hawdb-evidence",
  "hawdb-executor",
  "hawdb-storage",
- "serde_json",
-]
-
-[[package]]
-name = "hawdb-route-ownership"
-version = "0.57.0"
-dependencies = [
  "serde_json",
 ]
 
