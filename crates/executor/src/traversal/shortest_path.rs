@@ -271,12 +271,12 @@ pub(super) fn visit_shortest_paths(
                         search.path_node_visibility_filter,
                         visibility_props.as_ref(),
                     ) {
-                        let Some((node, _alloc)) = projected_node_with_allocation(
+                        let Some((node, _lease)) = projected_node_with_lease(
                             store,
                             next_id,
                             None,
                             props,
-                            &mut |bytes| memory.admit_node(bytes, 0, task_context),
+                            &mut |bytes| memory.admit_node_lease(bytes, 0, task_context),
                             task_context,
                         )?
                         else {
@@ -413,12 +413,12 @@ pub(super) fn search_shortest_paths(
                         search.path_node_visibility_filter,
                         visibility_props.as_ref(),
                     ) {
-                        let Some((node, _alloc)) = projected_node_with_allocation(
+                        let Some((node, _lease)) = projected_node_with_lease(
                             store,
                             next_id,
                             None,
                             props,
-                            &mut |bytes| memory.admit_node(bytes, 0, task_context),
+                            &mut |bytes| memory.admit_node_lease(bytes, 0, task_context),
                             task_context,
                         )?
                         else {

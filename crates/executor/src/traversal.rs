@@ -757,17 +757,17 @@ pub(crate) fn projected_node_with_allocation(
     Ok(Some((node, allocation)))
 }
 
-/// Like [`projected_node_with_allocation`], holding any query-ledger lease on
-/// the stack for the duration of the read so callers that do not retain the
-/// allocation avoid boxing `QueryGraphReadAllocation` and cloning `RuntimeTaskContext`.
-pub(crate) fn projected_node_scoped(
+/// Like [`projected_node_with_allocation`], returning the raw stack
+/// `QueryMemoryLease` so callers that hold admission across a synchronous scope
+/// avoid boxing `QueryGraphReadAllocation` and cloning `RuntimeTaskContext`.
+pub(crate) fn projected_node_with_lease(
     store: &dyn GraphExecutionRead,
     id: NodeId,
     label_ids: Option<&[LabelId]>,
     properties: &BTreeSet<String>,
     admit: &mut dyn FnMut(usize) -> Result<Option<crate::QueryMemoryLease>>,
     task_context: Option<&RuntimeTaskContext>,
-) -> Result<Option<NodeRecord>> {
+) -> Result<Option<(NodeRecord, Option<crate::QueryMemoryLease>)>> {
     if let Some(task) = task_context {
         task.charge_work(1)?;
     }
@@ -787,12 +787,29 @@ pub(crate) fn projected_node_scoped(
             "projected node read returned a record without admission".into(),
         ));
     }
-    drop(lease);
-    Ok(Some(NodeRecord {
-        id: node.id,
-        labels: node.labels,
-        properties: node.properties,
-    }))
+    Ok(Some((
+        NodeRecord {
+            id: node.id,
+            labels: node.labels,
+            properties: node.properties,
+        },
+        lease,
+    )))
+}
+
+/// Like [`projected_node_with_allocation`], holding any query-ledger lease on
+/// the stack for the duration of the read so callers that do not retain the
+/// allocation avoid boxing `QueryGraphReadAllocation` and cloning `RuntimeTaskContext`.
+pub(crate) fn projected_node_scoped(
+    store: &dyn GraphExecutionRead,
+    id: NodeId,
+    label_ids: Option<&[LabelId]>,
+    properties: &BTreeSet<String>,
+    admit: &mut dyn FnMut(usize) -> Result<Option<crate::QueryMemoryLease>>,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<Option<NodeRecord>> {
+    projected_node_with_lease(store, id, label_ids, properties, admit, task_context)
+        .map(|node| node.map(|(node, _lease)| node))
 }
 
 fn visit_one_hop_relationships_selected(
@@ -830,16 +847,16 @@ fn visit_one_hop_relationships_selected(
         }
         if let Some(properties) = target_properties {
             let related_bytes = relationship_memory_bytes(&relationship);
-            let target = projected_node_with_allocation(
+            let target = projected_node_with_lease(
                 store,
                 target_id,
                 spec.target_label_ids,
                 properties,
-                &mut |bytes| memory.admit_node(bytes, related_bytes, task_context),
+                &mut |bytes| memory.admit_node_lease(bytes, related_bytes, task_context),
                 task_context,
             )?;
             return match target {
-                Some((target, _allocation)) => consumer(relationship, target),
+                Some((target, _lease)) => consumer(relationship, target),
                 None => Ok(ScanControl::Continue),
             };
         }
