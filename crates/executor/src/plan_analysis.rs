@@ -15,7 +15,7 @@
 //! - Guaranteed input ordering for `O(1)`-memory streaming `DistinctExec` and
 //!   `AggregateExec`.
 
-use crate::memory_ledger::QueryMemoryAccount;
+use crate::memory_ledger::{QueryMemoryAccount, QueryMemoryLease};
 use crate::pipeline::{runtime_checkpoint, BindingBatch};
 use crate::store::GraphExecutionRead;
 use hawdb_core::{Catalog, HawDBError, IndexKind, Result, RuntimeTaskContext};
@@ -27,6 +27,7 @@ use hawdb_plan_cypher::{
 use hawdb_storage_contracts::read_view::{
     AdmittedNodeRead, AdmittedRelationshipRead, ControlledGraphReadAllocator,
 };
+use hawdb_storage_contracts::{NodeId, NodeRecord, ProjectedNodeRecord};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -365,6 +366,251 @@ fn merge_hydrated_properties(
     }
 }
 
+enum CachedRequest {
+    /// Matches `hydration.nodes[var_idx]` verbatim (`Cow::Borrowed`).
+    FullMissingProps,
+    /// Matches a strict subset of `missing_props` when a row had preloaded keys.
+    Subset(BTreeSet<String>),
+}
+
+impl CachedRequest {
+    fn matches(
+        &self,
+        missing_props: &BTreeSet<String>,
+        is_full_missing: bool,
+        needed: &BTreeSet<String>,
+    ) -> bool {
+        match self {
+            Self::FullMissingProps => is_full_missing || needed == missing_props,
+            Self::Subset(req) => req == needed,
+        }
+    }
+
+    fn from_needed(is_full_missing: bool, needed: &BTreeSet<String>) -> Self {
+        if is_full_missing {
+            Self::FullMissingProps
+        } else {
+            Self::Subset(needed.clone())
+        }
+    }
+}
+
+struct CachedNodeProjection {
+    key: (usize, NodeId),
+    requested: CachedRequest,
+    node: Arc<NodeRecord>,
+    entry_bytes: usize,
+}
+
+fn cached_node_projection_bytes(
+    is_full_missing: bool,
+    needed: &BTreeSet<String>,
+    node: &NodeRecord,
+    heap_entry: bool,
+) -> usize {
+    let req_bytes = if is_full_missing {
+        0
+    } else {
+        std::mem::size_of::<BTreeSet<String>>().saturating_add(needed.iter().fold(
+            0usize,
+            |acc, prop| {
+                acc.saturating_add(std::mem::size_of::<String>() * 2)
+                    .saturating_add(prop.len())
+            },
+        ))
+    };
+    let table_overhead = if heap_entry {
+        std::mem::size_of::<((usize, NodeId), CachedNodeProjection)>().saturating_mul(2)
+    } else {
+        0
+    };
+    table_overhead
+        .saturating_add(req_bytes)
+        .saturating_add(crate::binding::node_memory_bytes(node))
+}
+
+const INLINE_HYDRATION_CACHE_CAP: usize = 8;
+
+struct DeferredNodeHydrationCache<'a> {
+    account: &'a QueryMemoryAccount,
+    inline: [Option<CachedNodeProjection>; INLINE_HYDRATION_CACHE_CAP],
+    inline_len: usize,
+    heap: Option<HashMap<(usize, NodeId), CachedNodeProjection>>,
+    lease: Option<QueryMemoryLease>,
+}
+
+impl<'a> DeferredNodeHydrationCache<'a> {
+    fn new(account: &'a QueryMemoryAccount) -> Self {
+        Self {
+            account,
+            inline: std::array::from_fn(|_| None),
+            inline_len: 0,
+            heap: None,
+            lease: None,
+        }
+    }
+
+    fn get(
+        &self,
+        key: (usize, NodeId),
+        missing_props: &BTreeSet<String>,
+        is_full_missing: bool,
+        needed: &BTreeSet<String>,
+    ) -> Option<&Arc<NodeRecord>> {
+        let entry = self.inline[..self.inline_len]
+            .iter()
+            .filter_map(Option::as_ref)
+            .find(|entry| entry.key == key)
+            .or_else(|| self.heap.as_ref().and_then(|map| map.get(&key)))?;
+        entry
+            .requested
+            .matches(missing_props, is_full_missing, needed)
+            .then_some(&entry.node)
+    }
+
+    fn absorb_lease(&mut self, extra: QueryMemoryLease) {
+        if let Some(existing) = self.lease.as_mut() {
+            debug_assert!(existing.absorb(extra).is_ok());
+        } else {
+            self.lease = Some(extra);
+        }
+    }
+
+    fn try_insert(
+        &mut self,
+        key: (usize, NodeId),
+        is_full_missing: bool,
+        needed: &BTreeSet<String>,
+        projected: ProjectedNodeRecord,
+    ) -> std::result::Result<Arc<NodeRecord>, ProjectedNodeRecord> {
+        let node = NodeRecord {
+            id: projected.id,
+            labels: projected.labels,
+            properties: projected.properties,
+        };
+        let inline_idx = self.inline[..self.inline_len]
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|e| e.key == key));
+        let in_heap =
+            inline_idx.is_none() && self.heap.as_ref().is_some_and(|map| map.contains_key(&key));
+        let will_use_heap =
+            in_heap || (inline_idx.is_none() && self.inline_len == INLINE_HYDRATION_CACHE_CAP);
+        let entry_bytes =
+            cached_node_projection_bytes(is_full_missing, needed, &node, will_use_heap);
+        let old_bytes = if let Some(idx) = inline_idx {
+            self.inline[idx].as_ref().map_or(0, |e| e.entry_bytes)
+        } else {
+            self.heap
+                .as_ref()
+                .and_then(|map| map.get(&key))
+                .map_or(0, |e| e.entry_bytes)
+        };
+        let delta = entry_bytes.saturating_sub(old_bytes);
+        if delta > 0 {
+            let Ok(extra) = self.account.try_reserve_opportunistic(delta) else {
+                return Err(ProjectedNodeRecord {
+                    id: node.id,
+                    labels: node.labels,
+                    properties: node.properties,
+                });
+            };
+            self.absorb_lease(extra);
+        } else if entry_bytes < old_bytes
+            && let Some(lease) = self.lease.as_mut()
+        {
+            lease.shrink(old_bytes - entry_bytes);
+        }
+        let shared = Arc::new(node);
+        let entry = CachedNodeProjection {
+            key,
+            requested: CachedRequest::from_needed(is_full_missing, needed),
+            node: Arc::clone(&shared),
+            entry_bytes,
+        };
+        if let Some(idx) = inline_idx {
+            self.inline[idx] = Some(entry);
+        } else if self.inline_len < INLINE_HYDRATION_CACHE_CAP {
+            self.inline[self.inline_len] = Some(entry);
+            self.inline_len += 1;
+        } else {
+            self.heap
+                .get_or_insert_with(HashMap::new)
+                .insert(key, entry);
+        }
+        Ok(shared)
+    }
+}
+
+/// Returns `true` when `variable` binds the same `NodeId` at least twice in
+/// `batch`. Uses a stack buffer for batches up to 32 rows so unique-node
+/// variables (e.g., expanded posts) skip batch-local caching with zero heap
+/// allocations.
+fn variable_has_duplicate_nodes(batch: &BindingBatch, variable: &str) -> bool {
+    let mut seen_inline = [NodeId(0); 32];
+    let mut seen_len = 0usize;
+    let mut seen_heap: Option<HashSet<NodeId>> = None;
+    for binding in batch.iter() {
+        let Some(node) = binding.nodes.get(variable) else {
+            continue;
+        };
+        if let Some(set) = seen_heap.as_mut() {
+            if !set.insert(node.id) {
+                return true;
+            }
+        } else if seen_inline[..seen_len].contains(&node.id) {
+            return true;
+        } else if seen_len < seen_inline.len() {
+            seen_inline[seen_len] = node.id;
+            seen_len += 1;
+        } else {
+            let mut set: HashSet<NodeId> = seen_inline.iter().copied().collect();
+            if !set.insert(node.id) {
+                return true;
+            }
+            seen_heap = Some(set);
+        }
+    }
+    false
+}
+
+/// Tracks which `hydration.nodes` indices contain duplicate `NodeId`s in the
+/// current batch. Holds up to 16 variable flags inline on the stack.
+enum VarDupMask {
+    Inline([bool; 16]),
+    Heap(Vec<bool>),
+}
+
+impl VarDupMask {
+    fn from_batch(batch: &BindingBatch, hydration: &DeferredHydration) -> (Self, bool) {
+        let mut any = false;
+        if hydration.nodes.len() <= 16 {
+            let mut flags = [false; 16];
+            for (idx, (var, props)) in hydration.nodes.iter().enumerate() {
+                if props.is_some() && variable_has_duplicate_nodes(batch, var) {
+                    flags[idx] = true;
+                    any = true;
+                }
+            }
+            (Self::Inline(flags), any)
+        } else {
+            let mut flags = Vec::with_capacity(hydration.nodes.len());
+            for (var, props) in &hydration.nodes {
+                let dup = props.is_some() && variable_has_duplicate_nodes(batch, var);
+                any |= dup;
+                flags.push(dup);
+            }
+            (Self::Heap(flags), any)
+        }
+    }
+
+    fn is_enabled(&self, idx: usize) -> bool {
+        match self {
+            Self::Inline(flags) => flags.get(idx).copied().unwrap_or(false),
+            Self::Heap(flags) => flags.get(idx).copied().unwrap_or(false),
+        }
+    }
+}
+
 /// Hydrates deferred properties (or full records) onto surviving rows emitted
 /// by `TopNExec` or finite `LimitExec`, and materializes any deferred
 /// projection items that were hoisted across the `TopNExec` / `LimitExec`.
@@ -379,14 +625,59 @@ pub(crate) fn hydrate_deferred_batch(
     if hydration.is_empty() || batch.is_empty() {
         return Ok(());
     }
+    let (dup_mask, any_dup) = if batch.len() > 1 && hydration.nodes.values().any(Option::is_some) {
+        let (mask, any) = VarDupMask::from_batch(batch, hydration);
+        (Some(mask), any)
+    } else {
+        (None, false)
+    };
+    let mut node_cache = any_dup.then(|| DeferredNodeHydrationCache::new(account));
     for binding in batch.iter_mut() {
         runtime_checkpoint(task_context)?;
-        for (variable, props) in &hydration.nodes {
-            let Some(existing) = binding.nodes.get(variable) else {
-                continue;
+        for (var_idx, (variable, props)) in hydration.nodes.iter().enumerate() {
+            let cache_var = dup_mask
+                .as_ref()
+                .is_some_and(|mask| mask.is_enabled(var_idx));
+            let (node_id, existing_empty, needed, cached_hit) = {
+                let Some(existing) = binding.nodes.get(variable) else {
+                    continue;
+                };
+                match props {
+                    None => (existing.id, false, None, None),
+                    Some(missing_props) => {
+                        let needed = missing_properties(&existing.properties, missing_props);
+                        if needed.is_empty() {
+                            continue;
+                        }
+                        let is_full_missing = matches!(needed, std::borrow::Cow::Borrowed(_));
+                        let hit = if cache_var {
+                            node_cache.as_ref().and_then(|cache| {
+                                cache
+                                    .get(
+                                        (var_idx, existing.id),
+                                        missing_props,
+                                        is_full_missing,
+                                        needed.as_ref(),
+                                    )
+                                    .map(|cached| {
+                                        let share_arc = existing.properties.is_empty()
+                                            && existing.labels == cached.labels;
+                                        (Arc::clone(cached), share_arc)
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        (
+                            existing.id,
+                            existing.properties.is_empty(),
+                            Some(needed),
+                            hit,
+                        )
+                    }
+                }
             };
-            let node_id = existing.id;
-            match props {
+            match needed {
                 None => {
                     let mut admit = |bytes| {
                         crate::store::admit_graph_read(account, task_context, bytes).map(Some)
@@ -405,9 +696,16 @@ pub(crate) fn hydrate_deferred_batch(
                         }
                     }
                 }
-                Some(missing_props) => {
-                    let needed = missing_properties(&existing.properties, missing_props);
-                    if needed.is_empty() {
+                Some(needed) => {
+                    if let Some((cached_node, share_arc)) = cached_hit {
+                        if share_arc {
+                            binding.nodes.insert_arc(variable.clone(), cached_node);
+                        } else if let Some(target) = binding.nodes.get_mut(variable) {
+                            merge_hydrated_properties(
+                                &mut target.properties,
+                                cached_node.properties.clone(),
+                            );
+                        }
                         continue;
                     }
                     let mut lease = None;
@@ -427,8 +725,42 @@ pub(crate) fn hydrate_deferred_batch(
                             node_id.0
                         )));
                     };
+                    // Release the transient read permit before opportunistically
+                    // reserving batch-local cache memory so the two do not stack.
                     drop(lease);
-                    if let Some(target) = binding.nodes.get_mut(variable) {
+                    if cache_var && let Some(cache) = node_cache.as_mut() {
+                        let is_full_missing = matches!(needed, std::borrow::Cow::Borrowed(_));
+                        match cache.try_insert(
+                            (var_idx, node_id),
+                            is_full_missing,
+                            needed.as_ref(),
+                            projected,
+                        ) {
+                            Ok(shared_node) => {
+                                let share_arc = existing_empty
+                                    && binding
+                                        .nodes
+                                        .get(variable)
+                                        .is_some_and(|n| n.labels == shared_node.labels);
+                                if share_arc {
+                                    binding.nodes.insert_arc(variable.clone(), shared_node);
+                                } else if let Some(target) = binding.nodes.get_mut(variable) {
+                                    merge_hydrated_properties(
+                                        &mut target.properties,
+                                        shared_node.properties.clone(),
+                                    );
+                                }
+                            }
+                            Err(projected) => {
+                                if let Some(target) = binding.nodes.get_mut(variable) {
+                                    merge_hydrated_properties(
+                                        &mut target.properties,
+                                        projected.properties,
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some(target) = binding.nodes.get_mut(variable) {
                         merge_hydrated_properties(&mut target.properties, projected.properties);
                     }
                 }
@@ -537,13 +869,57 @@ fn returns_values(plan: &PhysicalPlan) -> bool {
     }
 }
 
+/// Zero-allocation small borrowed string set used during plan analysis.
+/// Holds up to 8 distinct variable/column names inline before promoting to a
+/// `BTreeSet`.
+enum SmallStrSet<'a> {
+    Inline { items: [&'a str; 8], len: usize },
+    Heap(BTreeSet<&'a str>),
+}
+
+impl<'a> SmallStrSet<'a> {
+    fn new() -> Self {
+        Self::Inline {
+            items: [""; 8],
+            len: 0,
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        match self {
+            Self::Inline { items, len } => items[..*len].contains(&value),
+            Self::Heap(set) => set.contains(value),
+        }
+    }
+
+    fn insert(&mut self, value: &'a str) -> bool {
+        match self {
+            Self::Inline { items, len } => {
+                if items[..*len].contains(&value) {
+                    return false;
+                }
+                if *len < items.len() {
+                    items[*len] = value;
+                    *len += 1;
+                    return true;
+                }
+                let mut set: BTreeSet<&'a str> = items.iter().copied().collect();
+                set.insert(value);
+                *self = Self::Heap(set);
+                true
+            }
+            Self::Heap(set) => set.insert(value),
+        }
+    }
+}
+
 /// Collects native node and relationship variables directly bound by `plan`
 /// without crossing a value-only projection or aggregation boundary.
 #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
-fn collect_native_graph_vars(
-    plan: &PhysicalPlan,
-    nodes: &mut BTreeSet<String>,
-    rels: &mut BTreeSet<String>,
+fn collect_native_graph_vars<'a>(
+    plan: &'a PhysicalPlan,
+    nodes: &mut SmallStrSet<'a>,
+    rels: &mut SmallStrSet<'a>,
 ) -> bool {
     match plan {
         PhysicalPlan::SeqNodeScan { variable, .. }
@@ -555,7 +931,7 @@ fn collect_native_graph_vars(
         | PhysicalPlan::IndexNodeRangeSeek { variable, .. }
         | PhysicalPlan::IndexNodeTextSeek { variable, .. }
         | PhysicalPlan::IndexNodeUnionSeek { variable, .. } => {
-            nodes.insert(variable.clone());
+            nodes.insert(variable.as_str());
             true
         }
         PhysicalPlan::GraphSeedScan {
@@ -566,14 +942,14 @@ fn collect_native_graph_vars(
             if variable == score_column {
                 return false;
             }
-            nodes.insert(variable.clone());
+            nodes.insert(variable.as_str());
             true
         }
         PhysicalPlan::VectorIndexScan(scan) => {
             if scan.variable == scan.distance_column {
                 return false;
             }
-            nodes.insert(scan.variable.clone());
+            nodes.insert(scan.variable.as_str());
             true
         }
         PhysicalPlan::AdjacencyExpandExec {
@@ -584,25 +960,25 @@ fn collect_native_graph_vars(
             input,
             ..
         } => {
-            nodes.insert(target_variable.clone());
+            nodes.insert(target_variable.as_str());
             if let Some(rel) = rel_variable
                 && *min_hops == 1
                 && *max_hops == 1
             {
-                rels.insert(rel.clone());
+                rels.insert(rel.as_str());
             }
             collect_native_graph_vars(input, nodes, rels)
         }
         PhysicalPlan::GraphMatchExec { program, input } => {
             for import in &program.imports {
                 if import.kind == GraphEntityKind::Node {
-                    nodes.insert(import.variable.clone());
+                    nodes.insert(import.variable.as_str());
                 }
             }
             for step in &program.steps {
                 match step {
                     GraphMatchStep::Node(node) => {
-                        nodes.insert(node.variable.clone());
+                        nodes.insert(node.variable.as_str());
                     }
                     GraphMatchStep::Expand {
                         relationship,
@@ -611,12 +987,12 @@ fn collect_native_graph_vars(
                         max_hops,
                         ..
                     } => {
-                        nodes.insert(target.variable.clone());
+                        nodes.insert(target.variable.as_str());
                         if let Some(rel) = relationship
                             && *min_hops == 1
                             && *max_hops == 1
                         {
-                            rels.insert(rel.clone());
+                            rels.insert(rel.as_str());
                         }
                     }
                     GraphMatchStep::ShortestPath(_) => {}
@@ -636,7 +1012,7 @@ fn collect_native_graph_vars(
         PhysicalPlan::NodeColumnLookupExec {
             variable, input, ..
         } => {
-            nodes.insert(variable.clone());
+            nodes.insert(variable.as_str());
             collect_native_graph_vars(input, nodes, rels)
         }
         PhysicalPlan::HashJoinExec { left, right, .. }
@@ -658,16 +1034,16 @@ fn split_late_materialization(
     if has_deferred_ancestor || upper_demand.0.is_empty() {
         return None;
     }
-    let mut native_nodes = BTreeSet::new();
-    let mut native_rels = BTreeSet::new();
+    let mut native_nodes = SmallStrSet::new();
+    let mut native_rels = SmallStrSet::new();
     if !collect_native_graph_vars(input, &mut native_nodes, &mut native_rels) {
         return None;
     }
     let mut early = own_demand.clone();
     let mut deferred = DeferredHydration::default();
     for (variable, upper_need) in &upper_demand.0 {
-        let is_node = native_nodes.contains(variable);
-        let is_rel = !is_node && native_rels.contains(variable);
+        let is_node = native_nodes.contains(variable.as_str());
+        let is_rel = !is_node && native_rels.contains(variable.as_str());
         if !is_node && !is_rel {
             // Non-native variable (scalar column): keep its demand intact.
             match upper_need {
@@ -734,24 +1110,28 @@ struct SplitProjectUnderLimit {
     deferred: DeferredHydration,
 }
 
-fn collect_sort_columns(items: &[SortItem], cols: &mut BTreeSet<String>) {
+fn collect_sort_columns<'a>(
+    items: &'a [SortItem],
+    cols: &mut SmallStrSet<'a>,
+) -> Option<BTreeSet<String>> {
+    let mut expr_cols: Option<BTreeSet<String>> = None;
     for item in items {
         match &item.key {
             SortKey::Column(name) => {
-                cols.insert(name.clone());
+                cols.insert(name.as_str());
             }
-            SortKey::Expression(expr) => collect_expr_columns(expr, cols),
+            SortKey::Expression(expr) => {
+                let mut demand = Demand::default();
+                expression_demand(expr, &mut demand);
+                let set = expr_cols.get_or_insert_with(BTreeSet::new);
+                for name in demand.0.into_keys() {
+                    set.insert(name);
+                }
+            }
             SortKey::Property { .. } | SortKey::Id { .. } => {}
         }
     }
-}
-
-fn collect_expr_columns(expr: &ProjectionExpression, cols: &mut BTreeSet<String>) {
-    let mut demand = Demand::default();
-    expression_demand(expr, &mut demand);
-    for name in demand.0.into_keys() {
-        cols.insert(name);
-    }
+    expr_cols
 }
 
 fn split_project_under_limit_or_topn(
@@ -765,21 +1145,18 @@ fn split_project_under_limit_or_topn(
     if has_deferred_ancestor {
         return None;
     }
-    let mut native_nodes = BTreeSet::new();
-    let mut native_rels = BTreeSet::new();
+    let mut native_nodes = SmallStrSet::new();
+    let mut native_rels = SmallStrSet::new();
     if !collect_native_graph_vars(subplan, &mut native_nodes, &mut native_rels) {
         return None;
     }
     // Require unique output names so deferred insertion into `binding.values`
     // matches `ProjectExec` semantics identically.
-    let mut seen_names = HashSet::with_capacity(proj_items.len());
-    for item in proj_items {
-        if !seen_names.insert(item.name.as_str()) {
-            return None;
-        }
+    if !unique_projection_names(proj_items) {
+        return None;
     }
-    let mut sort_columns = BTreeSet::new();
-    collect_sort_columns(sort_items, &mut sort_columns);
+    let mut sort_columns = SmallStrSet::new();
+    let expr_sort_columns = collect_sort_columns(sort_items, &mut sort_columns);
 
     let mut early_items = Vec::new();
     let mut deferred_items = Vec::new();
@@ -789,7 +1166,7 @@ fn split_project_under_limit_or_topn(
 
     // Preserve any native graph variables referenced directly above TopN/Limit.
     for (var, need) in &upper_demand.0 {
-        if native_nodes.contains(var) || native_rels.contains(var) {
+        if native_nodes.contains(var.as_str()) || native_rels.contains(var.as_str()) {
             match need {
                 Need::Properties(props) => {
                     for p in props {
@@ -806,11 +1183,16 @@ fn split_project_under_limit_or_topn(
     }
 
     for item in proj_items {
-        let is_deferrable_graph_expr = !sort_columns.contains(&item.name)
+        let is_sort_col = sort_columns.contains(item.name.as_str())
+            || expr_sort_columns
+                .as_ref()
+                .is_some_and(|cols| cols.contains(item.name.as_str()));
+        let is_deferrable_graph_expr = !is_sort_col
             && match &item.expression {
                 ProjectionExpression::Property { variable, .. }
                 | ProjectionExpression::Variable { variable } => {
-                    native_nodes.contains(variable) || native_rels.contains(variable)
+                    native_nodes.contains(variable.as_str())
+                        || native_rels.contains(variable.as_str())
                 }
                 _ => false,
             };
@@ -848,7 +1230,7 @@ fn split_project_under_limit_or_topn(
             upper_demand
                 .0
                 .keys()
-                .filter(|v| native_nodes.contains(*v) || native_rels.contains(*v))
+                .filter(|v| native_nodes.contains(v.as_str()) || native_rels.contains(v.as_str()))
                 .cloned()
                 .collect()
         }),
@@ -856,8 +1238,8 @@ fn split_project_under_limit_or_topn(
     };
 
     for (variable, upper_need) in &deferred_demand.0 {
-        let is_node = native_nodes.contains(variable);
-        let is_rel = native_rels.contains(variable);
+        let is_node = native_nodes.contains(variable.as_str());
+        let is_rel = native_rels.contains(variable.as_str());
         if !is_node && !is_rel {
             continue;
         }
@@ -914,7 +1296,7 @@ fn split_project_under_limit_or_topn(
     let mut inner_live_slots: BTreeSet<String> = early_demand
         .0
         .keys()
-        .filter(|v| native_nodes.contains(*v) || native_rels.contains(*v))
+        .filter(|v| native_nodes.contains(v.as_str()) || native_rels.contains(v.as_str()))
         .cloned()
         .collect();
     for var in deferred.nodes.keys().chain(deferred.relationships.keys()) {
@@ -1813,7 +2195,15 @@ fn projection_ordered_key(expr: &ProjectionExpression) -> Option<OrderedKey> {
 }
 
 fn unique_projection_names(items: &[Projection]) -> bool {
-    let mut names = BTreeSet::new();
+    if items.len() <= 16 {
+        for (i, item) in items.iter().enumerate() {
+            if items[..i].iter().any(|prev| prev.name == item.name) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let mut names = HashSet::with_capacity(items.len());
     items.iter().all(|item| names.insert(item.name.as_str()))
 }
 
@@ -2236,5 +2626,510 @@ mod slot_group_key_demand_tests {
         );
         assert_eq!(dst.get("a"), Some(&hawdb_core::Value::Int(1)));
         assert_eq!(dst.get("b"), Some(&hawdb_core::Value::Int(2)));
+    }
+}
+
+#[cfg(test)]
+mod deferred_hydration_dedup_tests {
+    use super::*;
+    use crate::binding::Binding;
+    use crate::memory_ledger::{QueryMemoryClass, QueryMemoryLedger};
+    use crate::pipeline::BindingBatch;
+    use crate::store::{
+        PrunedNodeScan, PrunedRelationshipScan, ScanControl, SourceScanCandidateRow,
+        SourceScanCandidateVisit, SourceScanReadLimits,
+    };
+    use hawdb_core::{LabelId, RelTypeId, Value};
+    use hawdb_plan_cypher::CompositeRangeSeek;
+    use hawdb_storage_contracts::adjacency::AdjacencyDirection;
+    use hawdb_storage_contracts::mutation::PropertyFilter;
+    use hawdb_storage_contracts::projection::ProjectedGraphDefinition;
+    use hawdb_storage_contracts::scan::{ScanPredicate, ScanPruningReport};
+    use hawdb_storage_contracts::RelRecord;
+    use std::cell::Cell;
+    use std::num::NonZeroUsize;
+
+    struct CountingNodeStore {
+        nodes: Vec<NodeRecord>,
+        projected_reads: Cell<usize>,
+        last_admitted_bytes: Cell<usize>,
+    }
+
+    impl CountingNodeStore {
+        fn new(nodes: Vec<NodeRecord>) -> Self {
+            Self {
+                nodes,
+                projected_reads: Cell::new(0),
+                last_admitted_bytes: Cell::new(0),
+            }
+        }
+    }
+
+    impl GraphExecutionRead for CountingNodeStore {
+        fn is_out_of_core(&self) -> bool {
+            false
+        }
+        fn node_owned(&self, id: NodeId) -> Result<Option<NodeRecord>> {
+            Ok(self.nodes.iter().find(|n| n.id == id).cloned())
+        }
+        fn projected_node_owned_admitted(
+            &self,
+            id: NodeId,
+            label_ids: Option<&[LabelId]>,
+            required_properties: &BTreeSet<String>,
+            admit: &mut dyn FnMut(usize) -> Result<()>,
+        ) -> Result<Option<ProjectedNodeRecord>> {
+            let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+                return Ok(None);
+            };
+            if !crate::predicate::node_matches_label_pattern(node, label_ids) {
+                return Ok(None);
+            }
+            self.projected_reads.set(self.projected_reads.get() + 1);
+            let bytes = hawdb_core::ids::projected_node_allocation_bytes(node, required_properties);
+            self.last_admitted_bytes.set(bytes);
+            admit(bytes)?;
+            Ok(Some(hawdb_core::ids::project_node_record_ref(
+                node,
+                required_properties,
+            )))
+        }
+        fn scan_nodes_borrowed<'a>(
+            &'a self,
+            _: Option<LabelId>,
+        ) -> Box<dyn Iterator<Item = &'a NodeRecord> + 'a> {
+            unreachable!()
+        }
+        fn node_count_for_label(&self, _: Option<LabelId>) -> usize {
+            self.nodes.len()
+        }
+        fn relationship_count_for_type(&self, _: Option<RelTypeId>) -> usize {
+            0
+        }
+        fn visit_nodes_owned(
+            &self,
+            _: Option<LabelId>,
+            _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn visit_projected_nodes_by_access_owned(
+            &self,
+            _: LabelId,
+            _: &NodeProjectionAccess,
+            _: &BTreeSet<String>,
+            _: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn visit_nodes_by_property_owned(
+            &self,
+            _: LabelId,
+            _: &str,
+            _: &[Value],
+            _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn visit_nodes_by_composite_property_owned(
+            &self,
+            _: LabelId,
+            _: &[(String, Value)],
+            _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn visit_nodes_by_composite_range_owned(
+            &self,
+            _: LabelId,
+            _: &CompositeRangeSeek,
+            _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn visit_nodes_by_property_range_owned(
+            &self,
+            _: LabelId,
+            _: &str,
+            _: Option<&(Value, bool)>,
+            _: Option<&(Value, bool)>,
+            _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn visit_nodes_by_full_text_property_owned(
+            &self,
+            _: LabelId,
+            _: &str,
+            _: &str,
+            _: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn projected_graph_definition(&self, _: &str) -> Option<ProjectedGraphDefinition> {
+            unreachable!()
+        }
+        fn visit_source_scan_candidates(
+            &self,
+            _: &ScanPredicate,
+            _: SourceScanReadLimits,
+            _: Option<&RuntimeTaskContext>,
+            _: &mut dyn FnMut(SourceScanCandidateRow) -> Result<ScanControl>,
+        ) -> Result<SourceScanCandidateVisit> {
+            unreachable!()
+        }
+        fn visit_adjacent_relationships_owned(
+            &self,
+            _: NodeId,
+            _: Option<RelTypeId>,
+            _: AdjacencyDirection,
+            _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn visit_adjacent_relationships_with_filter_owned(
+            &self,
+            _: NodeId,
+            _: Option<RelTypeId>,
+            _: AdjacencyDirection,
+            _: &PropertyFilter,
+            _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+        ) -> Result<(ScanControl, Option<ScanPruningReport>)> {
+            unreachable!()
+        }
+        fn visit_relationships_owned(
+            &self,
+            _: Option<RelTypeId>,
+            _: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+        ) -> Result<ScanControl> {
+            unreachable!()
+        }
+        fn scan_relationships_with_filter_pruning<'a>(
+            &'a self,
+            _: Option<RelTypeId>,
+            _: Option<&PropertyFilter>,
+        ) -> Result<PrunedRelationshipScan<'a>> {
+            unreachable!()
+        }
+        fn scan_nodes_with_filter_pruning<'a>(
+            &'a self,
+            _: &Catalog,
+            _: Option<LabelId>,
+            _: Option<&PropertyFilter>,
+        ) -> Result<PrunedNodeScan<'a>> {
+            unreachable!()
+        }
+    }
+
+    fn person_node(id: u64, first: &str, last: &str) -> NodeRecord {
+        NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([
+                ("first".to_string(), Value::String(first.into())),
+                ("last".to_string(), Value::String(last.into())),
+            ]),
+        }
+    }
+
+    fn stub_binding(entries: Vec<(&str, u64, BTreeMap<String, Value>)>) -> Binding {
+        let mut binding = Binding::values(BTreeMap::new());
+        for (var, id, props) in entries {
+            binding.nodes.insert(
+                var.to_string(),
+                NodeRecord {
+                    id: NodeId(id),
+                    labels: BTreeSet::from([LabelId(1)]),
+                    properties: props,
+                },
+            );
+        }
+        binding
+    }
+
+    fn make_batch(rows: Vec<Binding>) -> BindingBatch {
+        let mut batch = BindingBatch::with_capacity(rows.len());
+        for row in rows {
+            batch.push(row);
+        }
+        batch
+    }
+
+    #[test]
+    fn small_str_set_inline_boundary_dedup_and_heap_promotion() {
+        let mut set = SmallStrSet::new();
+        assert!(!set.contains("v0"));
+        assert!(matches!(set, SmallStrSet::Inline { len: 0, .. }));
+
+        let names = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"];
+        for (idx, name) in names[..8].iter().enumerate() {
+            assert!(set.insert(name));
+            assert!(!set.insert(name));
+            assert!(set.contains(name));
+            assert!(matches!(set, SmallStrSet::Inline { len, .. } if len == idx + 1));
+        }
+        assert!(set.insert(names[8]));
+        assert!(matches!(set, SmallStrSet::Heap(_)));
+        assert!(!set.insert(names[8]));
+        for name in &names {
+            assert!(set.contains(name));
+        }
+        assert!(!set.contains("missing"));
+    }
+
+    #[test]
+    fn unique_projection_names_handles_inline_and_hash_paths() {
+        let make = |n: usize, dup: Option<(usize, usize)>| {
+            (0..n)
+                .map(|i| {
+                    let name_idx = dup
+                        .and_then(|(from, to)| (i == to).then_some(from))
+                        .unwrap_or(i);
+                    Projection {
+                        expression: ProjectionExpression::Column(format!("c{name_idx}")),
+                        name: format!("c{name_idx}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(unique_projection_names(&make(16, None)));
+        assert!(!unique_projection_names(&make(16, Some((2, 15)))));
+        assert!(unique_projection_names(&make(17, None)));
+        assert!(!unique_projection_names(&make(17, Some((3, 16)))));
+    }
+
+    #[test]
+    fn hydrate_deferred_batch_dedup_exact_key_missing_and_oom_safe() {
+        let catalog = Catalog::default();
+        let store = CountingNodeStore::new(vec![
+            person_node(1, "Ada", "Lovelace"),
+            person_node(2, "Grace", "Hopper"),
+        ]);
+        let props = BTreeSet::from(["first".to_string(), "last".to_string()]);
+        let hydration = DeferredHydration {
+            nodes: BTreeMap::from([("f".to_string(), Some(props.clone()))]),
+            ..DeferredHydration::default()
+        };
+
+        // 1. Repeated node_id with identical missing_props hits cache (1 read for 4 rows).
+        let budget = NonZeroUsize::new(1024 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "test", budget);
+        let mut batch = make_batch(vec![
+            stub_binding(vec![("f", 1, BTreeMap::new())]),
+            stub_binding(vec![("f", 1, BTreeMap::new())]),
+            stub_binding(vec![("f", 1, BTreeMap::new())]),
+            stub_binding(vec![("f", 1, BTreeMap::new())]),
+        ]);
+        hydrate_deferred_batch(&mut batch, &hydration, &catalog, &store, &account, None).unwrap();
+        assert_eq!(store.projected_reads.get(), 1);
+        assert_eq!(account.used_bytes(), 0);
+        for row in batch.iter() {
+            let f = row.nodes.get("f").unwrap();
+            assert_eq!(
+                f.properties.get("first"),
+                Some(&Value::String("Ada".into()))
+            );
+            assert_eq!(
+                f.properties.get("last"),
+                Some(&Value::String("Lovelace".into()))
+            );
+        }
+
+        // 2. Differing preloaded props for the same node_id must never under-hydrate;
+        //    replacing the cache entry with the wider set serves the subsequent matching row.
+        store.projected_reads.set(0);
+        let mut mixed = make_batch(vec![
+            stub_binding(vec![(
+                "f",
+                1,
+                BTreeMap::from([("first".to_string(), Value::String("Ada".into()))]),
+            )]),
+            stub_binding(vec![("f", 1, BTreeMap::new())]),
+            stub_binding(vec![("f", 1, BTreeMap::new())]),
+        ]);
+        hydrate_deferred_batch(&mut mixed, &hydration, &catalog, &store, &account, None).unwrap();
+        assert_eq!(store.projected_reads.get(), 2);
+        assert_eq!(account.used_bytes(), 0);
+        for row in mixed.iter() {
+            let f = row.nodes.get("f").unwrap();
+            assert_eq!(
+                f.properties.get("first"),
+                Some(&Value::String("Ada".into()))
+            );
+            assert_eq!(
+                f.properties.get("last"),
+                Some(&Value::String("Lovelace".into()))
+            );
+        }
+
+        // 3. Distinct variables referencing the same node_id have distinct var_idx keys.
+        store.projected_reads.set(0);
+        let two_vars = DeferredHydration {
+            nodes: BTreeMap::from([
+                ("a".to_string(), Some(props.clone())),
+                ("b".to_string(), Some(props.clone())),
+            ]),
+            ..DeferredHydration::default()
+        };
+        let mut two_var_batch = make_batch(vec![
+            stub_binding(vec![("a", 1, BTreeMap::new()), ("b", 1, BTreeMap::new())]),
+            stub_binding(vec![("a", 1, BTreeMap::new()), ("b", 1, BTreeMap::new())]),
+        ]);
+        hydrate_deferred_batch(
+            &mut two_var_batch,
+            &two_vars,
+            &catalog,
+            &store,
+            &account,
+            None,
+        )
+        .unwrap();
+        assert_eq!(store.projected_reads.get(), 2);
+        assert_eq!(account.used_bytes(), 0);
+
+        // 4. Empty missing_props skips store and cache entirely.
+        store.projected_reads.set(0);
+        let mut already_hydrated = make_batch(vec![
+            stub_binding(vec![(
+                "f",
+                1,
+                BTreeMap::from([
+                    ("first".to_string(), Value::String("Ada".into())),
+                    ("last".to_string(), Value::String("Lovelace".into())),
+                ]),
+            )]),
+            stub_binding(vec![(
+                "f",
+                1,
+                BTreeMap::from([
+                    ("first".to_string(), Value::String("Ada".into())),
+                    ("last".to_string(), Value::String("Lovelace".into())),
+                ]),
+            )]),
+        ]);
+        hydrate_deferred_batch(
+            &mut already_hydrated,
+            &hydration,
+            &catalog,
+            &store,
+            &account,
+            None,
+        )
+        .unwrap();
+        assert_eq!(store.projected_reads.get(), 0);
+        assert_eq!(account.used_bytes(), 0);
+
+        // 5. Missing node after a cached hit returns the exact error and releases cache memory.
+        store.projected_reads.set(0);
+        let mut missing_batch = make_batch(vec![
+            stub_binding(vec![("f", 1, BTreeMap::new())]),
+            stub_binding(vec![("f", 999, BTreeMap::new())]),
+        ]);
+        let err = hydrate_deferred_batch(
+            &mut missing_batch,
+            &hydration,
+            &catalog,
+            &store,
+            &account,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("deferred node hydration failed: node 999 unavailable"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(account.used_bytes(), 0);
+
+        // 6. Tight budget allows direct reads but rejects opportunistic cache reserve
+        //    (when a row preloads a subset of properties, the owned subset key
+        //    plus node bytes exceeds the projected read permit): caching is skipped
+        //    harmlessly with zero semantic change and zero leaked bytes.
+        let oom_props = BTreeSet::from([
+            "first".to_string(),
+            "last".to_string(),
+            format!("absent_{}", "x".repeat(1024)),
+        ]);
+        let oom_hydration = DeferredHydration {
+            nodes: BTreeMap::from([("f".to_string(), Some(oom_props.clone()))]),
+            ..DeferredHydration::default()
+        };
+        let preloaded = BTreeMap::from([("first".to_string(), Value::String("Grace".into()))]);
+        store.projected_reads.set(0);
+        let mut probe_batch = make_batch(vec![stub_binding(vec![("f", 2, preloaded.clone())])]);
+        hydrate_deferred_batch(
+            &mut probe_batch,
+            &oom_hydration,
+            &catalog,
+            &store,
+            &account,
+            None,
+        )
+        .unwrap();
+        let read_bytes = store.last_admitted_bytes.get().max(1);
+        let owned_needed: BTreeSet<String> = oom_props
+            .iter()
+            .filter(|p| !preloaded.contains_key(*p))
+            .cloned()
+            .collect();
+        assert!(
+            cached_node_projection_bytes(false, &owned_needed, &store.nodes[1], false) > read_bytes
+        );
+        let tight_budget = NonZeroUsize::new(read_bytes).unwrap();
+        let tight_ledger = QueryMemoryLedger::new(tight_budget);
+        let tight_account =
+            tight_ledger.account(QueryMemoryClass::ExternalRead, "tight", tight_budget);
+        store.projected_reads.set(0);
+        let mut tight_batch = make_batch(vec![
+            stub_binding(vec![("f", 2, preloaded.clone())]),
+            stub_binding(vec![("f", 2, preloaded)]),
+        ]);
+        hydrate_deferred_batch(
+            &mut tight_batch,
+            &oom_hydration,
+            &catalog,
+            &store,
+            &tight_account,
+            None,
+        )
+        .unwrap();
+        assert_eq!(store.projected_reads.get(), 2);
+        assert_eq!(tight_account.used_bytes(), 0);
+        for row in tight_batch.iter() {
+            let f = row.nodes.get("f").unwrap();
+            assert_eq!(
+                f.properties.get("first"),
+                Some(&Value::String("Grace".into()))
+            );
+            assert_eq!(
+                f.properties.get("last"),
+                Some(&Value::String("Hopper".into()))
+            );
+        }
+
+        // 7. Inline-to-heap overflow (> 8 distinct repeated nodes) still hits cache
+        //    and releases every byte of ledger memory on exit.
+        let many_nodes: Vec<NodeRecord> = (1..=10)
+            .map(|id| person_node(id, "First", "Last"))
+            .collect();
+        let many_store = CountingNodeStore::new(many_nodes);
+        let mut many_rows = Vec::with_capacity(20);
+        for id in 1..=10 {
+            many_rows.push(stub_binding(vec![("f", id, BTreeMap::new())]));
+            many_rows.push(stub_binding(vec![("f", id, BTreeMap::new())]));
+        }
+        let mut many_batch = make_batch(many_rows);
+        hydrate_deferred_batch(
+            &mut many_batch,
+            &hydration,
+            &catalog,
+            &many_store,
+            &account,
+            None,
+        )
+        .unwrap();
+        assert_eq!(many_store.projected_reads.get(), 10);
+        assert_eq!(account.used_bytes(), 0);
     }
 }
