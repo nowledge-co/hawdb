@@ -46,23 +46,33 @@ struct Demand(BTreeMap<String, Need>);
 
 impl Demand {
     fn whole(&mut self, variable: &str) {
-        self.0.insert(variable.to_string(), Need::Whole);
+        if let Some(need) = self.0.get_mut(variable) {
+            *need = Need::Whole;
+        } else {
+            self.0.insert(variable.to_string(), Need::Whole);
+        }
     }
 
     fn identity(&mut self, variable: &str) {
-        self.0
-            .entry(variable.to_string())
-            .or_insert_with(|| Need::Properties(BTreeSet::new()));
+        if !self.0.contains_key(variable) {
+            self.0
+                .insert(variable.to_string(), Need::Properties(BTreeSet::new()));
+        }
     }
 
     fn property(&mut self, variable: &str, property: &str) {
-        let need = self
-            .0
-            .entry(variable.to_string())
-            .or_insert_with(|| Need::Properties(BTreeSet::new()));
-        if let Need::Properties(properties) = need {
-            properties.insert(property.to_string());
+        if let Some(need) = self.0.get_mut(variable) {
+            if let Need::Properties(properties) = need
+                && !properties.contains(property)
+            {
+                properties.insert(property.to_string());
+            }
+            return;
         }
+        let mut properties = BTreeSet::new();
+        properties.insert(property.to_string());
+        self.0
+            .insert(variable.to_string(), Need::Properties(properties));
     }
 
     fn merge_need(&mut self, variable: &str, need: &Need) {
@@ -686,7 +696,9 @@ pub(crate) fn hydrate_deferred_batch(
                     match store.node_with_allocation(node_id, None, &mut allocator)? {
                         AdmittedNodeRead::Node(admitted) => {
                             let (full, _alloc) = admitted.into_parts();
-                            binding.nodes.insert_arc(variable.clone(), Arc::new(full));
+                            let replaced =
+                                binding.nodes.replace_existing_arc(variable, Arc::new(full));
+                            debug_assert!(replaced);
                         }
                         AdmittedNodeRead::Missing | AdmittedNodeRead::Stopped => {
                             return Err(HawDBError::Execution(format!(
@@ -699,7 +711,9 @@ pub(crate) fn hydrate_deferred_batch(
                 Some(needed) => {
                     if let Some((cached_node, share_arc)) = cached_hit {
                         if share_arc {
-                            binding.nodes.insert_arc(variable.clone(), cached_node);
+                            let replaced =
+                                binding.nodes.replace_existing_arc(variable, cached_node);
+                            debug_assert!(replaced);
                         } else if let Some(target) = binding.nodes.get_mut(variable) {
                             merge_hydrated_properties(
                                 &mut target.properties,
@@ -743,7 +757,9 @@ pub(crate) fn hydrate_deferred_batch(
                                         .get(variable)
                                         .is_some_and(|n| n.labels == shared_node.labels);
                                 if share_arc {
-                                    binding.nodes.insert_arc(variable.clone(), shared_node);
+                                    let replaced =
+                                        binding.nodes.replace_existing_arc(variable, shared_node);
+                                    debug_assert!(replaced);
                                 } else if let Some(target) = binding.nodes.get_mut(variable) {
                                     merge_hydrated_properties(
                                         &mut target.properties,
@@ -780,9 +796,10 @@ pub(crate) fn hydrate_deferred_batch(
                     match store.relationship_with_allocation(rel_id, &mut allocator)? {
                         AdmittedRelationshipRead::Relationship(admitted) => {
                             let (full, _alloc) = admitted.into_parts();
-                            binding
+                            let replaced = binding
                                 .relationships
-                                .insert_arc(variable.clone(), Arc::new(full));
+                                .replace_existing_arc(variable, Arc::new(full));
+                            debug_assert!(replaced);
                         }
                         AdmittedRelationshipRead::Missing | AdmittedRelationshipRead::Stopped => {
                             return Err(HawDBError::Execution(format!(
@@ -1158,8 +1175,8 @@ fn split_project_under_limit_or_topn(
     let mut sort_columns = SmallStrSet::new();
     let expr_sort_columns = collect_sort_columns(sort_items, &mut sort_columns);
 
-    let mut early_items = Vec::new();
-    let mut deferred_items = Vec::new();
+    let mut early_items = Vec::with_capacity(proj_items.len());
+    let mut deferred_items = Vec::with_capacity(proj_items.len());
     let mut deferred_demand = Demand::default();
     let mut early_demand = Demand::default();
     sort_items_demand(sort_items, &mut early_demand);
@@ -3131,5 +3148,31 @@ mod deferred_hydration_dedup_tests {
         .unwrap();
         assert_eq!(many_store.projected_reads.get(), 10);
         assert_eq!(account.used_bytes(), 0);
+    }
+
+    #[test]
+    fn demand_guards_repeat_keys_and_whole_overrides_properties() {
+        let mut demand = Demand::default();
+        demand.identity("f");
+        demand.identity("f");
+        demand.property("f", "name");
+        demand.property("f", "name");
+        demand.property("f", "pid");
+        assert_eq!(
+            demand.projection("f"),
+            Some(BTreeSet::from(["name".to_string(), "pid".to_string()]))
+        );
+        demand.whole("f");
+        assert_eq!(demand.projection("f"), None);
+        demand.property("f", "city");
+        assert_eq!(demand.projection("f"), None);
+        demand.identity("f");
+        assert_eq!(demand.projection("f"), None);
+        demand.property("m", "ts");
+        demand.property("m", "ts");
+        assert_eq!(
+            demand.projection("m"),
+            Some(BTreeSet::from(["ts".to_string()]))
+        );
     }
 }

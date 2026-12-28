@@ -377,6 +377,23 @@ impl<T: Clone> GraphSlots<T> {
             }
         }
     }
+    /// Replaces an existing slot's shared record without allocating a `String`
+    /// or fresh `Arc<str>` key. Updates in place when uniquely owned and uses
+    /// copy-on-write otherwise. Returns `false` if `name` is not bound.
+    pub(crate) fn replace_existing_arc(&mut self, name: &str, value: Arc<T>) -> bool {
+        let Ok(i) = self.position(name) else {
+            return false;
+        };
+        if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
+            unique.as_mut_slice()[i].1 = value;
+            return true;
+        }
+        let entries = self.entries();
+        let key = Arc::clone(&entries[i].0);
+        self.slots = Some(build_slot_slice(entries, Ok(i), (key, value)));
+        true
+    }
+
     /// Binds a pre-shared `Arc<str>` key to a shared record without allocating
     /// a temporary `String` or fresh `Arc<str>` header per row.
     pub(crate) fn insert_arc_shared(&mut self, name: &Arc<str>, value: Arc<T>) {
@@ -983,5 +1000,37 @@ mod tests {
         assert_eq!(heap.keys().collect::<Vec<_>>(), vec!["v1", "v3"]);
         heap.retain_keys(&BTreeSet::new());
         assert!(heap.slots.is_none());
+    }
+
+    #[test]
+    fn replace_existing_arc_updates_in_place_and_cow_reuses_key_arc() {
+        let mut slots = GraphSlots::new();
+        let v1 = Arc::new(10u64);
+        let v2 = Arc::new(20u64);
+        let v3 = Arc::new(30u64);
+        let key: Arc<str> = Arc::from("f");
+        slots.insert_arc_shared(&key, Arc::clone(&v1));
+        slots.insert_arc("p".to_string(), Arc::new(99u64));
+
+        // Missing slot returns false without touching existing storage.
+        let before_ptr = Arc::as_ptr(slots.slots.as_ref().unwrap());
+        assert!(!slots.replace_existing_arc("missing", Arc::clone(&v2)));
+        assert_eq!(Arc::as_ptr(slots.slots.as_ref().unwrap()), before_ptr);
+
+        // Unique owner mutates slot in place with zero new SlotStorage or key allocation.
+        let orig_key = Arc::clone(&slots.entries()[0].0);
+        assert!(slots.replace_existing_arc("f", Arc::clone(&v2)));
+        assert_eq!(Arc::as_ptr(slots.slots.as_ref().unwrap()), before_ptr);
+        assert!(Arc::ptr_eq(&slots.entries()[0].0, &orig_key));
+        assert!(Arc::ptr_eq(slots.get_shared("f").unwrap(), &v2));
+
+        // Shared owner performs CoW while reusing the existing Arc<str> key and leaving sibling intact.
+        let sibling = slots.clone();
+        assert!(slots.replace_existing_arc("f", Arc::clone(&v3)));
+        assert_ne!(Arc::as_ptr(slots.slots.as_ref().unwrap()), before_ptr);
+        assert_eq!(Arc::as_ptr(sibling.slots.as_ref().unwrap()), before_ptr);
+        assert!(Arc::ptr_eq(&slots.entries()[0].0, &orig_key));
+        assert!(Arc::ptr_eq(slots.get_shared("f").unwrap(), &v3));
+        assert!(Arc::ptr_eq(sibling.get_shared("f").unwrap(), &v2));
     }
 }
