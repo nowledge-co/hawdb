@@ -229,6 +229,31 @@ pub(crate) fn group_key_memory_bytes(key: &[GroupKeyValue]) -> usize {
     })
 }
 
+/// Per-operator cache of shared `Arc<str>` graph-slot names used when emitting
+/// grouped entities so every group row reuses one key allocation per column.
+pub(crate) enum GroupSlotKeyCache {
+    Inline([Option<Arc<str>>; 2]),
+    Heap(Vec<Option<Arc<str>>>),
+}
+
+impl GroupSlotKeyCache {
+    pub(crate) fn new(len: usize) -> Self {
+        if len <= 2 {
+            Self::Inline([None, None])
+        } else {
+            Self::Heap(vec![None; len])
+        }
+    }
+
+    fn key_for(&mut self, index: usize, name: &str) -> &Arc<str> {
+        let slot = match self {
+            Self::Inline(slots) => &mut slots[index],
+            Self::Heap(slots) => &mut slots[index],
+        };
+        slot.get_or_insert_with(|| Arc::from(name))
+    }
+}
+
 /// Builds the output row of one group: each key under its projection name,
 /// then `values` (the aggregates). With slot output, an entity key leaves in
 /// the graph slot of its name; otherwise it leaves as its map.
@@ -238,16 +263,31 @@ pub(crate) fn group_output_binding(
     graph_keys: GraphGroupKeys,
     catalog: &Catalog,
 ) -> Binding {
+    let mut cache = GroupSlotKeyCache::new(if graph_keys.retains_slots() {
+        group_keys.len()
+    } else {
+        0
+    });
+    group_output_binding_cached(group_keys, key, graph_keys, catalog, &mut cache)
+}
+
+pub(crate) fn group_output_binding_cached(
+    group_keys: &[Projection],
+    key: impl IntoIterator<Item = GroupKeyValue>,
+    graph_keys: GraphGroupKeys,
+    catalog: &Catalog,
+    slot_keys: &mut GroupSlotKeyCache,
+) -> Binding {
     let mut binding = Binding::values(BTreeMap::new());
-    for (item, value) in group_keys.iter().zip(key) {
+    for (index, (item, value)) in group_keys.iter().zip(key).enumerate() {
         match value {
             GroupKeyValue::Node(node) if graph_keys.retains_slots() => {
-                binding.nodes.insert_arc(item.name.clone(), node);
+                let key = slot_keys.key_for(index, &item.name);
+                binding.nodes.insert_arc_shared(key, node);
             }
             GroupKeyValue::Relationship(relationship) if graph_keys.retains_slots() => {
-                binding
-                    .relationships
-                    .insert_arc(item.name.clone(), relationship);
+                let key = slot_keys.key_for(index, &item.name);
+                binding.relationships.insert_arc_shared(key, relationship);
             }
             value => super::insert_projected_value(
                 &mut binding.values,

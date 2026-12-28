@@ -621,6 +621,25 @@ fn finish_group(
     binding
 }
 
+fn finish_group_cached(
+    output: GroupOutput<'_>,
+    key: impl IntoIterator<Item = GroupKeyValue>,
+    states: impl IntoIterator<Item = AggregateState>,
+    slot_keys: &mut GroupSlotKeyCache,
+) -> Binding {
+    let mut binding = group_output_binding_cached(
+        output.group_keys,
+        key,
+        output.graph_keys,
+        output.catalog,
+        slot_keys,
+    );
+    for (item, state) in output.items.iter().zip(states) {
+        insert_projected_value(&mut binding.values, &item.name, state.finish());
+    }
+    binding
+}
+
 struct GroupRunRow {
     key: Vec<GroupKeyValue>,
     ordinal: u64,

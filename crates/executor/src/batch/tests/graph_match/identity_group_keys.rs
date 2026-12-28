@@ -234,6 +234,36 @@ const QUERIES: &[(&str, bool)] = &[
         "MATCH (a)-[r]->(b) WITH b, r.w AS w, count(*) AS c ORDER BY b.name, w, id(b) RETURN b.name AS bn, w, c",
         true,
     ),
+    // Paginated aggregating RETURN defers entity map materialization past
+    // Sort/TopN/Limit (#1615).
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY c DESC, id(a) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY c DESC, id(a) SKIP 2 LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY a.name, id(a) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY a LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) RETURN b, count(*) AS c ORDER BY c DESC, b IS NULL, id(b) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN count(*) AS c, a ORDER BY c DESC, id(a) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a AS x, count(*) AS c ORDER BY x.name, id(x) LIMIT 5",
+        true,
+    ),
 ];
 
 pub(super) fn memory_configs(
@@ -397,10 +427,14 @@ fn identity_grouping_matches_map_grouping_on_random_graphs() {
         }
         let _ = std::fs::remove_dir_all(&directory);
     }
-    // Every WITH grouping, WITH DISTINCT (including aggregating), and
-    // RETURN DISTINCT over a bound variable carries slots; only a plain
+    // Every WITH grouping, WITH DISTINCT (including aggregating), RETURN
+    // DISTINCT, and paginated aggregating RETURN (unless ORDER BY sorts by the
+    // bare entity column itself) carries slots; unpaginated non-DISTINCT
     // aggregating RETURN keeps map columns.
-    let map_columns = ["MATCH (a)-[]->(b) RETURN a, count(*) AS c"];
+    let map_columns = [
+        "MATCH (a)-[]->(b) RETURN a, count(*) AS c",
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY a LIMIT 5",
+    ];
     for (query, _) in QUERIES {
         assert_eq!(
             slotted_queries.contains(query),

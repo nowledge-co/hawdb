@@ -627,8 +627,9 @@ fn finish_partial_group(
     key: GroupKey,
     states: PartialStates,
     context: &AggregateExecutionContext<'_>,
+    slot_keys: &mut GroupSlotKeyCache,
 ) -> Binding {
-    finish_group(
+    finish_group_cached(
         GroupOutput {
             group_keys: context.group_keys,
             items: context.items,
@@ -637,6 +638,7 @@ fn finish_partial_group(
         },
         key,
         states,
+        slot_keys,
     )
 }
 
@@ -652,13 +654,18 @@ fn emit_partial_groups(
         context.output_memory_budget,
         context.memory_ledger,
     );
+    let mut slot_keys = GroupSlotKeyCache::new(if context.graph_keys.retains_slots() {
+        context.group_keys.len()
+    } else {
+        0
+    });
     let mut emitted = 0usize;
     let (groups, released_bytes) = groups.into_output_order(context.graph_keys);
     group_tracker.release(released_bytes);
     for (key, group) in groups {
         runtime_checkpoint(context.task_context)?;
         let group_bytes = group.memory_bytes(&key);
-        let binding = finish_partial_group(key, group.states, &context);
+        let binding = finish_partial_group(key, group.states, &context, &mut slot_keys);
         if output.transfer_from(&mut group_tracker, group_bytes, binding, emit)?
             == BatchControl::Stop
         {
@@ -995,6 +1002,11 @@ fn merge_partial_runs(
         context.output_memory_budget,
         context.memory_ledger,
     );
+    let mut slot_keys = GroupSlotKeyCache::new(if context.graph_keys.retains_slots() {
+        context.group_keys.len()
+    } else {
+        0
+    });
     let mut emitted = 0usize;
     while left.is_some() || right.is_some() {
         runtime_checkpoint(context.task_context)?;
@@ -1007,7 +1019,7 @@ fn merge_partial_runs(
             advance_right,
             released_bytes,
         } = selection;
-        let binding = finish_partial_group(row.key, row.states, &context);
+        let binding = finish_partial_group(row.key, row.states, &context, &mut slot_keys);
         if output.transfer_from(&mut tracker, released_bytes, binding, emit)? == BatchControl::Stop
         {
             return Ok(BatchControl::Stop);

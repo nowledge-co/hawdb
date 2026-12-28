@@ -374,6 +374,31 @@ impl<T: Clone> GraphSlots<T> {
             }
         }
     }
+    /// Binds a pre-shared `Arc<str>` key to a shared record without allocating
+    /// a temporary `String` or fresh `Arc<str>` header per row.
+    pub(crate) fn insert_arc_shared(&mut self, name: &Arc<str>, value: Arc<T>) {
+        let position = self.position(name.as_ref());
+        match position {
+            Ok(i) => {
+                if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
+                    unique.as_mut_slice()[i].1 = value;
+                    return;
+                }
+                let entries = self.entries();
+                let key = Arc::clone(&entries[i].0);
+                self.slots = Some(build_slot_slice(entries, Ok(i), (key, value)));
+            }
+            Err(i) => {
+                let new_slot = (Arc::clone(name), value);
+                let entries = self.entries();
+                self.slots = Some(if entries.is_empty() {
+                    Arc::new(SlotStorage::One([new_slot]))
+                } else {
+                    build_slot_slice(entries, Err(i), new_slot)
+                });
+            }
+        }
+    }
     /// Join graph slots without converting shared records back to owned values.
     pub(crate) fn extend_shared(&mut self, other: &Self) {
         let other_entries = other.entries();
@@ -763,5 +788,22 @@ mod tests {
             slots.get_shared("target").expect("inserted slot"),
             &shared
         ));
+    }
+
+    #[test]
+    fn insert_arc_shared_reuses_key_and_value_arcs_across_rows() {
+        let key: Arc<str> = Arc::from("f");
+        let v1 = Arc::new(10u64);
+        let v2 = Arc::new(20u64);
+        let mut s1 = GraphSlots::new();
+        s1.insert_arc_shared(&key, Arc::clone(&v1));
+        let mut s2 = GraphSlots::new();
+        s2.insert_arc_shared(&key, Arc::clone(&v2));
+        assert!(Arc::ptr_eq(&s1.entries()[0].0, &key));
+        assert!(Arc::ptr_eq(&s2.entries()[0].0, &key));
+        assert!(Arc::ptr_eq(s1.get_shared("f").expect("s1 f"), &v1));
+        assert!(Arc::ptr_eq(s2.get_shared("f").expect("s2 f"), &v2));
+        s1.insert_arc_shared(&key, Arc::clone(&v2));
+        assert!(Arc::ptr_eq(s1.get_shared("f").expect("replaced f"), &v2));
     }
 }
