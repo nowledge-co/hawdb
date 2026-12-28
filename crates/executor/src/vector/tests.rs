@@ -330,3 +330,94 @@ fn rejects_residual_filter_candidate_injection() {
         Err(VectorExecutionError::ResidualFilterAddedCandidate)
     );
 }
+
+#[test]
+fn validate_candidates_and_raw_scores_preserve_error_precedence_and_heap_fallback() {
+    let cand = |id: &str, score: f64| VectorCandidate {
+        id: id.to_string(),
+        score,
+    };
+    let raw = |id: &str, score: f64| VectorRawScore {
+        id: id.to_string(),
+        score,
+    };
+
+    // Duplicate before non-finite candidate still reports DuplicateCandidate.
+    assert_eq!(
+        validate_candidates::<&'static str>(&[cand("a", 0.9), cand("a", 0.8), cand("b", f64::NAN)]),
+        Err(VectorExecutionError::DuplicateCandidate)
+    );
+    // Non-finite before duplicate candidate still reports NonFiniteCandidateScore.
+    assert_eq!(
+        validate_candidates::<&'static str>(&[cand("a", f64::NAN), cand("b", 0.8), cand("b", 0.7)]),
+        Err(VectorExecutionError::NonFiniteCandidateScore)
+    );
+
+    let base = [cand("a", 0.9), cand("b", 0.8), cand("c", 0.7)];
+    assert_eq!(validate_raw_scores::<&'static str>(&base, &[]), Ok(()));
+    // Duplicate before NaN score reports DuplicateRawScore.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(
+            &base,
+            &[raw("a", 0.9), raw("a", 0.8), raw("b", f64::NAN)]
+        ),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+    // Duplicate before outside score reports DuplicateRawScore.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("a", 0.8), raw("z", 0.7)]),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+    // Non-finite checked before candidate membership.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("z", f64::INFINITY)]),
+        Err(VectorExecutionError::NonFiniteRawScore)
+    );
+    // Outside checked before later duplicate.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("z", 0.5), raw("a", 0.4)]),
+        Err(VectorExecutionError::RawScoreOutsideCandidateSet)
+    );
+    // All valid except final duplicate.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("b", 0.8), raw("a", 0.7)]),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+
+    // Exercise heap fallback (> STACK_VALIDATION_IDS).
+    let count = STACK_VALIDATION_IDS + 20;
+    let large_candidates = (0..count)
+        .rev()
+        .map(|i| cand(&format!("doc-{i:04}"), (i + 1) as f64 / count as f64))
+        .collect::<Vec<_>>();
+    let large_scores = (0..count)
+        .map(|i| raw(&format!("doc-{i:04}"), (i + 1) as f64 / count as f64))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        validate_candidates::<&'static str>(&large_candidates),
+        Ok(())
+    );
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&large_candidates, &large_scores),
+        Ok(())
+    );
+
+    let mut dup_candidates = large_candidates.clone();
+    dup_candidates[count - 1].id = dup_candidates[0].id.clone();
+    assert_eq!(
+        validate_candidates::<&'static str>(&dup_candidates),
+        Err(VectorExecutionError::DuplicateCandidate)
+    );
+    let mut dup_scores = large_scores.clone();
+    dup_scores[count - 1].id = dup_scores[0].id.clone();
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&large_candidates, &dup_scores),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+    let mut outside_scores = large_scores;
+    outside_scores[count - 1].id = "doc-missing".to_string();
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&large_candidates, &outside_scores),
+        Err(VectorExecutionError::RawScoreOutsideCandidateSet)
+    );
+}

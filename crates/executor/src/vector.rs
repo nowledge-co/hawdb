@@ -301,15 +301,70 @@ pub fn execute_vector_plan<S: VectorExecutionSource>(
     })
 }
 
+const STACK_VALIDATION_IDS: usize = 128;
+
+fn with_sorted_ids<'a, R>(
+    len: usize,
+    fill: impl FnOnce(&mut [&'a str]),
+    f: impl FnOnce(&[&'a str]) -> R,
+) -> R {
+    if len <= STACK_VALIDATION_IDS {
+        let mut stack = [""; STACK_VALIDATION_IDS];
+        let ids = &mut stack[..len];
+        fill(ids);
+        ids.sort_unstable();
+        f(ids)
+    } else {
+        let mut heap = vec![""; len];
+        fill(&mut heap);
+        heap.sort_unstable();
+        f(&heap)
+    }
+}
+
+fn has_duplicate_candidate(candidates: &[VectorCandidate]) -> bool {
+    if candidates.len() <= 1 {
+        return false;
+    }
+    with_sorted_ids(
+        candidates.len(),
+        |ids| {
+            for (slot, candidate) in ids.iter_mut().zip(candidates) {
+                *slot = candidate.id.as_str();
+            }
+        },
+        |ids| ids.windows(2).any(|pair| pair[0] == pair[1]),
+    )
+}
+
+fn has_duplicate_score(raw_scores: &[VectorRawScore]) -> bool {
+    if raw_scores.len() <= 1 {
+        return false;
+    }
+    with_sorted_ids(
+        raw_scores.len(),
+        |ids| {
+            for (slot, score) in ids.iter_mut().zip(raw_scores) {
+                *slot = score.id.as_str();
+            }
+        },
+        |ids| ids.windows(2).any(|pair| pair[0] == pair[1]),
+    )
+}
+
 fn validate_candidates<E>(candidates: &[VectorCandidate]) -> Result<(), VectorExecutionError<E>> {
-    let mut ids = BTreeSet::new();
-    for candidate in candidates {
-        if !candidate.score.is_finite() {
-            return Err(VectorExecutionError::NonFiniteCandidateScore);
-        }
-        if !ids.insert(candidate.id.as_str()) {
-            return Err(VectorExecutionError::DuplicateCandidate);
-        }
+    if let Some(index) = candidates
+        .iter()
+        .position(|candidate| !candidate.score.is_finite())
+    {
+        return if has_duplicate_candidate(&candidates[..index]) {
+            Err(VectorExecutionError::DuplicateCandidate)
+        } else {
+            Err(VectorExecutionError::NonFiniteCandidateScore)
+        };
+    }
+    if has_duplicate_candidate(candidates) {
+        return Err(VectorExecutionError::DuplicateCandidate);
     }
     Ok(())
 }
@@ -318,23 +373,39 @@ fn validate_raw_scores<E>(
     candidates: &[VectorCandidate],
     raw_scores: &[VectorRawScore],
 ) -> Result<(), VectorExecutionError<E>> {
-    let candidate_ids = candidates
-        .iter()
-        .map(|candidate| candidate.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut score_ids = BTreeSet::new();
-    for score in raw_scores {
-        if !score.score.is_finite() {
-            return Err(VectorExecutionError::NonFiniteRawScore);
-        }
-        if !candidate_ids.contains(score.id.as_str()) {
-            return Err(VectorExecutionError::RawScoreOutsideCandidateSet);
-        }
-        if !score_ids.insert(score.id.as_str()) {
-            return Err(VectorExecutionError::DuplicateRawScore);
-        }
+    if raw_scores.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    with_sorted_ids(
+        candidates.len(),
+        |ids| {
+            for (slot, candidate) in ids.iter_mut().zip(candidates) {
+                *slot = candidate.id.as_str();
+            }
+        },
+        |candidate_ids| {
+            for (index, score) in raw_scores.iter().enumerate() {
+                if !score.score.is_finite() {
+                    return if has_duplicate_score(&raw_scores[..index]) {
+                        Err(VectorExecutionError::DuplicateRawScore)
+                    } else {
+                        Err(VectorExecutionError::NonFiniteRawScore)
+                    };
+                }
+                if candidate_ids.binary_search(&score.id.as_str()).is_err() {
+                    return if has_duplicate_score(&raw_scores[..index]) {
+                        Err(VectorExecutionError::DuplicateRawScore)
+                    } else {
+                        Err(VectorExecutionError::RawScoreOutsideCandidateSet)
+                    };
+                }
+            }
+            if has_duplicate_score(raw_scores) {
+                return Err(VectorExecutionError::DuplicateRawScore);
+            }
+            Ok(())
+        },
+    )
 }
 
 fn sort_candidates(candidates: &mut [VectorCandidate]) {
