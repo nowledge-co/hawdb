@@ -529,7 +529,7 @@ fn seed_node_id(
         let empty = BTreeSet::new();
         let mut lease = None;
         let mut admit = |bytes| {
-            lease = Some(crate::store::admit_graph_read(account, work, bytes)?);
+            lease = Some(crate::store::admit_graph_read_lease(account, work, bytes)?);
             Ok(())
         };
         return Ok(store

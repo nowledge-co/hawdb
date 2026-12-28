@@ -1109,12 +1109,19 @@ impl MatchRuntime<'_> {
                             bind(node)
                         },
                     ),
-                    (None, Some(properties)) => self.store.visit_projected_nodes_with_allocation(
+                    (None, Some(properties)) => self.store.visit_projected_nodes_with_lease(
                         label,
                         properties,
-                        &mut allocator,
-                        &mut |input| {
-                            let (node, _allocation) = input.into_parts();
+                        self.context.task_context,
+                        &mut |bytes: usize| {
+                            admit_graph_read_lease(
+                                self.source_account,
+                                self.context.task_context,
+                                bytes.saturating_add(1024 + pattern.variable.len()),
+                            )
+                            .map(Some)
+                        },
+                        &mut |node, _lease| {
                             bind(NodeRecord {
                                 id: node.id,
                                 labels: node.labels,

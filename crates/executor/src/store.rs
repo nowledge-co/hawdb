@@ -507,6 +507,71 @@ pub trait GraphExecutionRead {
         ))
     }
 
+    /// Like [`Self::visit_projected_nodes_with_allocation`], keeping each
+    /// `QueryMemoryLease` on the stack without boxing
+    /// `QueryGraphReadAllocation` when the permit drops after each row.
+    fn visit_projected_nodes_with_lease(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<crate::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(
+            ProjectedNodeRecord,
+            crate::QueryMemoryLease,
+        ) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        struct FallbackLease {
+            bytes: usize,
+            slot: std::rc::Rc<std::cell::RefCell<Option<crate::QueryMemoryLease>>>,
+        }
+        impl hawdb_storage_contracts::read_view::GraphReadAllocation for FallbackLease {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                if let Some(lease) = self.slot.borrow_mut().as_mut() {
+                    lease.grow(bytes)?;
+                    self.bytes = lease.bytes();
+                }
+                Ok(())
+            }
+        }
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let mut box_admit = |bytes: usize| {
+            let Some(lease) = admit(bytes)? else {
+                return Ok(None);
+            };
+            let permit_bytes = lease.bytes();
+            *slot.borrow_mut() = Some(lease);
+            Ok(Some(Box::new(FallbackLease {
+                bytes: permit_bytes,
+                slot: std::rc::Rc::clone(&slot),
+            })
+                as Box<
+                    dyn hawdb_storage_contracts::read_view::GraphReadAllocation,
+                >))
+        };
+        let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut box_admit,
+            task_context,
+        );
+        self.visit_projected_nodes_with_allocation(
+            label_id,
+            properties,
+            &mut allocator,
+            &mut |input| {
+                let (node, _allocation) = input.into_parts();
+                let lease = slot.borrow_mut().take().ok_or_else(|| {
+                    hawdb_core::HawDBError::Execution(
+                        "projected node read returned a record without admission".into(),
+                    )
+                })?;
+                consumer(node, lease)
+            },
+        )
+    }
+
     /// Admit owned input before cloning/decoding; retain its allocation through
     /// the consumer call. An unsupported reader must refuse this contract.
     fn visit_projected_nodes_by_access_admitted(
