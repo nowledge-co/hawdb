@@ -159,7 +159,7 @@ fn assert_complete(expected: &RelationalState, actual: &RelationalState) {
         actual.materialized_index_postings_resident,
         expected.materialized_index_postings_resident
     );
-    for (name, expected) in &expected.segments {
+    for (name, expected) in expected.segments.iter() {
         let actual = &actual.segments[name];
         assert_eq!(actual.rows.len(), 1025);
         assert!(

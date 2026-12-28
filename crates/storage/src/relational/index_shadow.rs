@@ -1077,7 +1077,7 @@ impl RelationalIndexShadowWriter {
         let mut sort_spill_run_count = 0usize;
         let mut sort_spill_bytes = 0u64;
         let mut peak_sort_memory_bytes = 0usize;
-        for (table, schema) in &state.schemas {
+        for (table, schema) in state.schemas.iter() {
             let schema_digest = relational_schema_digest(schema)?;
             for definition in schema.required_index_definitions() {
                 let identity = IndexIdentity {
@@ -2806,7 +2806,7 @@ fn required_logical_roots(
 ) -> Result<Vec<RelationalIndexLogicalRoot>, RelationalIndexShadowError> {
     let expected_count = required_root_count(state, max_roots, error_class)?;
     let mut roots = Vec::with_capacity(expected_count);
-    for (table, schema) in &state.schemas {
+    for (table, schema) in state.schemas.iter() {
         let definitions = schema.required_index_definitions();
         let recorded = definitions
             .first()

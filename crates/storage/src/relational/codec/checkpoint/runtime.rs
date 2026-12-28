@@ -443,7 +443,7 @@ pub(crate) fn validate_foreign_keys(
     state: &RelationalState,
     work: &CheckpointWorkContext,
 ) -> Result<(), RelationalError> {
-    for (table, schema) in &state.schemas {
+    for (table, schema) in state.schemas.iter() {
         let unit = work.start_unit().map_err(work_error)?;
         let segment = state.segments.get(table);
         unit.finish();

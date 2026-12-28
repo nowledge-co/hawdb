@@ -41,8 +41,8 @@ use hawdb_storage::{
         RelationalRowPageProjectedRange, RelationalRowPagePublicationConfig,
         RelationalRowPageReadView, RelationalRowPageRecoveredValue, RelationalRowPageRootReader,
         RelationalRowPageSnapshotReadError, RelationalRowPageSnapshotReadLimits,
-        RelationalRowPageSnapshotReader, RelationalRowPageTableDelta, RelationalSparseLiveStage,
-        RelationalSparseRecoveryRow, RelationalState, RelationalTransaction, RelationalValue,
+        RelationalRowPageSnapshotReader, RelationalRowPageTableDelta, RelationalSparseRecoveryRow,
+        RelationalState, RelationalTransaction, RelationalValue,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -1050,6 +1050,32 @@ impl GraphStore {
         ),
         RelationalError,
     > {
+        self.stage_sparse_relational_transaction_statement_ref(
+            state,
+            rows,
+            &transaction,
+            constraint_index,
+            capture_mutation_rows,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn stage_sparse_relational_transaction_statement_ref(
+        &self,
+        state: &RelationalState,
+        rows: &RelationalTransactionRowView,
+        transaction: &RelationalTransaction,
+        constraint_index: &dyn RelationalConstraintIndex,
+        capture_mutation_rows: bool,
+    ) -> Result<
+        (
+            RelationalState,
+            RelationalIndexChangeCapture,
+            RelationalRowChangeCapture,
+            Vec<RelationalMutationOutcome>,
+        ),
+        RelationalError,
+    > {
         let index_capture_limits =
             self.relational_index_live_capture_limits().ok_or_else(|| {
                 RelationalError::Corruption(
@@ -1068,7 +1094,7 @@ impl GraphStore {
             .hydrate_sparse_relational_workspace_with_report(
                 state,
                 reader,
-                &transaction,
+                transaction,
                 index_capture_limits,
                 row_capture_limits,
                 constraint_index,
@@ -1078,16 +1104,14 @@ impl GraphStore {
             &proven_absent_primary_keys,
         );
         state
-            .stage_sparse_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
-                RelationalSparseLiveStage {
-                    transaction,
-                    hydrated_workspace,
-                    mutation_limits: self.relational_mutation_limits,
-                    overflow_config: self.relational_overflow_config,
-                    index_capture_limits,
-                    row_capture_limits,
-                    constraint_index: &proven_constraint_index,
-                },
+            .stage_sparse_transaction_with_authoritative_replay_access_outcomes_and_row_capture_ref(
+                transaction,
+                hydrated_workspace,
+                self.relational_mutation_limits,
+                self.relational_overflow_config,
+                index_capture_limits,
+                row_capture_limits,
+                &proven_constraint_index,
                 capture_mutation_rows,
             )
             .map(|(next, index_capture, row_capture, _, outcomes)| {
