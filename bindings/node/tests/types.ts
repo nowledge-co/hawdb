@@ -15,10 +15,15 @@
  */
 
 import {
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
   open,
   openInMemory,
   QueryCounters,
+  SQLStatement,
   type Count,
+  type DrizzlePgProxyBatchCallback,
+  type DrizzlePgProxyCallback,
   type HawDBValue,
   type Transaction,
 } from "../src/index.js";
@@ -41,6 +46,14 @@ const counters: QueryCounters = memory.query("CREATE (:Note)").counters;
 const created: Count = counters.nodesCreated;
 const updated: boolean = counters.containsUpdates() && created !== 0;
 void updated;
+const stmt: SQLStatement = memory.prepareSQL("SELECT $1 AS id");
+const firstRow: Record<string, HawDBValue> | undefined = stmt.get([1]);
+const allRows: Record<string, HawDBValue>[] = stmt.all([1]);
+const tupleRows: HawDBValue[][] = stmt.values([1]);
+const ids: HawDBValue[] = stmt.pluck([1]);
+const proxy: DrizzlePgProxyCallback = createDrizzlePgProxy(memory);
+const batch: DrizzlePgProxyBatchCallback = createDrizzlePgProxyBatch(memory);
+void [firstRow, allRows, tupleRows, ids, proxy, batch];
 // @ts-expect-error Counters are read-only.
 counters.propertiesSet = 1;
 // @ts-expect-error Cypher uses named parameters, not SQL positional arrays.

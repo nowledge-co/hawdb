@@ -16,6 +16,13 @@
 
 import { getNative } from "./native.js";
 import { parseLosslessJson, stringifyParameters } from "./json.js";
+import {
+  SQLStatement,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+} from "./drizzle.js";
+
+export { SQLStatement, createDrizzlePgProxy, createDrizzlePgProxyBatch };
 
 const constructorToken = Symbol("HawDB database");
 const optionKeys = {
@@ -187,6 +194,11 @@ export class Database {
   querySQL(statement, values = []) {
     return this.#query(statement, values, true);
   }
+  prepareSQL(statement) {
+    return new SQLStatement(statement, (values = []) =>
+      this.#query(statement, values, true),
+    );
+  }
   exec(statement, values = {}) {
     this.query(statement, values);
   }
@@ -203,6 +215,10 @@ export class Database {
         this.#query(statement, values, false, token),
       querySQL: (statement, values = []) =>
         this.#query(statement, values, true, token),
+      prepareSQL: (statement) =>
+        new SQLStatement(statement, (values = []) =>
+          this.#query(statement, values, true, token),
+        ),
       exec: (statement, values = {}) => {
         this.#query(statement, values, false, token);
       },

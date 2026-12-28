@@ -45,6 +45,7 @@ execFileSync(
     join(root, "node_modules/@types"),
     "--outDir",
     dist,
+    join(root, "../bun/src/drizzle.ts"),
     join(root, "../bun/src/json.ts"),
     join(root, "../bun/src/platform.ts"),
   ],

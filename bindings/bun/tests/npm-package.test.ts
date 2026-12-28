@@ -107,7 +107,16 @@ test("packed packages load HawDB without an explicit library path", () => {
       ["LICENSE", "README.md", "hawdb_ffi.h", platform.library, "package.json"].sort(),
     );
     expect(listTarball(mainSource)).toEqual(
-      ["LICENSE", "README.md", "package.json", "src/index.ts", "src/json.ts", "src/native.ts", "src/platform.ts"].sort(),
+      [
+        "LICENSE",
+        "README.md",
+        "package.json",
+        "src/drizzle.ts",
+        "src/index.ts",
+        "src/json.ts",
+        "src/native.ts",
+        "src/platform.ts",
+      ].sort(),
     );
   }
 
