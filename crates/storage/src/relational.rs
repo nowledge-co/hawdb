@@ -8776,11 +8776,11 @@ fn apply_transaction_inner_source(
     let search_index_hydration_targets = if index_mode
         == TransactionIndexMode::AuthoritativeBaseDryRun
     {
-        let changed_map = changed_keys.to_btreemap();
+        let changed_map = changed_keys.promote_to_map();
         materialized_view::collect_search_index_hydration_targets(
             state,
             &next,
-            &changed_map,
+            changed_map,
             limits,
         )?
     } else {
@@ -8876,11 +8876,11 @@ fn apply_transaction_inner_source(
         || !state.materialized_rows_resident
         || !next.materialized_rows_resident
     {
-        let changed_map = changed_keys.to_btreemap();
+        let changed_map = changed_keys.promote_to_map();
         overflow::prune_unreachable_segments_after_changes(
             state,
             &mut next,
-            &changed_map,
+            changed_map,
             !full_index_rebuild.is_empty() || !projection_rebuild_tables.is_empty(),
             checkpoint_allocations,
         )?;
@@ -8978,11 +8978,11 @@ fn apply_transaction_inner_source(
                 .as_ref()
                 .expect("authoritative constraints require index change capture")
                 .changes()?;
-            let changed_map = changed_keys.to_btreemap();
+            let changed_map = changed_keys.promote_to_map();
             constraints::validate_authoritative_constraints(
                 state,
                 &next,
-                &changed_map,
+                changed_map,
                 changes,
                 constraint_index,
             )?;
@@ -9866,10 +9866,6 @@ impl<'a> ChangedKeyView<'a> {
             Self::Set(set) => ChangedKeyIter::Set(set.iter()),
         }
     }
-
-    fn to_btreeset(self) -> BTreeSet<RelationalKey> {
-        self.iter().cloned().collect()
-    }
 }
 
 impl<'a> IntoIterator for ChangedKeyView<'a> {
@@ -10099,12 +10095,6 @@ impl ChangedKeysMap {
             Self::Map(map) => map,
             _ => unreachable!(),
         }
-    }
-
-    fn to_btreemap(&self) -> BTreeMap<String, BTreeSet<RelationalKey>> {
-        self.iter()
-            .map(|(table, keys)| (table.to_owned(), keys.to_btreeset()))
-            .collect()
     }
 }
 
@@ -10477,6 +10467,234 @@ mod changed_keys_tests {
             single_map,
             ChangedKeysMap::One(_, ChangedKeySet::One(_))
         ));
+    }
+
+    #[test]
+    fn overflow_table_with_more_than_eight_wide_keys_borrows_promoted_map_without_unaccounted_copies(
+    ) {
+        use crate::background::{CheckpointDecodeContext, CheckpointWorkContext};
+        use crate::test_allocator::AllocationObservation;
+        use hawdb_qos::{
+            IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeTaskContext,
+            RuntimeWorkRequest,
+        };
+
+        let limits = RelationalMutationLimits::default();
+        // Threshold 100 KiB: 80 KiB wide keys stay inline during Replace while
+        // exceeding AllocationObservation::start()'s 64 KiB floor, and a single
+        // 128 KiB anchor payload creates a real overflow segment.
+        let overflow_cfg = RelationalOverflowConfig {
+            threshold_bytes: 100 * 1024,
+            ..RelationalOverflowConfig::default()
+        };
+        let create = RelationalTransaction {
+            writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                name: "wide_docs".into(),
+                columns: vec![
+                    RelationalColumnSchema {
+                        name: "id".into(),
+                        scalar_type: RelationalScalarType::Text,
+                        nullable: false,
+                        default: None,
+                    },
+                    RelationalColumnSchema {
+                        name: "payload".into(),
+                        scalar_type: RelationalScalarType::Text,
+                        nullable: false,
+                        default: None,
+                    },
+                ],
+                primary_key: vec!["id".into()],
+                foreign_keys: Vec::new(),
+                unique_constraints: Vec::new(),
+                indexes: Vec::new(),
+                materialized_view: None,
+            })],
+        };
+
+        // 10 wide keys (> SMALL_CHANGED_KEYS = 8), each > 64 KiB so
+        // AllocationObservation::start() catches any unaccounted key clone.
+        let wide_ids: Vec<String> = (0..10)
+            .map(|i| format!("wide-{i:02}-{}", "k".repeat(80 * 1024)))
+            .collect();
+        let seed_rows: Vec<RelationalRow> = wide_ids
+            .iter()
+            .map(|id| {
+                RelationalRow::new(vec![
+                    RelationalValue::Text(id.clone()),
+                    RelationalValue::Text("v0".into()),
+                ])
+            })
+            .collect();
+        let overflow_anchor_row = RelationalRow::new(vec![
+            RelationalValue::Text("overflow-anchor".into()),
+            RelationalValue::Text("p".repeat(128 * 1024)),
+        ]);
+        let inline_anchor_row = RelationalRow::new(vec![
+            RelationalValue::Text("overflow-anchor".into()),
+            RelationalValue::Text("small".into()),
+        ]);
+
+        let base_with_overflow = RelationalState::default()
+            .stage_transaction(create.clone(), limits, overflow_cfg)
+            .unwrap()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "wide_docs".into(),
+                        rows: std::iter::once(overflow_anchor_row)
+                            .chain(seed_rows.clone())
+                            .collect(),
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                limits,
+                overflow_cfg,
+            )
+            .unwrap();
+        assert!(
+            !base_with_overflow.overflow_segments.is_empty(),
+            "overflow anchor row must create an overflow segment"
+        );
+
+        let base_without_overflow = RelationalState::default()
+            .stage_transaction(create, limits, overflow_cfg)
+            .unwrap()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "wide_docs".into(),
+                        rows: std::iter::once(inline_anchor_row)
+                            .chain(seed_rows)
+                            .collect(),
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                limits,
+                overflow_cfg,
+            )
+            .unwrap();
+        assert!(base_without_overflow.overflow_segments.is_empty());
+
+        let update_tx = RelationalTransaction {
+            writes: vec![RelationalWrite::Insert {
+                table: "wide_docs".into(),
+                rows: wide_ids
+                    .iter()
+                    .map(|id| {
+                        RelationalRow::new(vec![
+                            RelationalValue::Text(id.clone()),
+                            RelationalValue::Text("v1".into()),
+                        ])
+                    })
+                    .collect(),
+                mode: RelationalInsertMode::Replace,
+            }],
+        };
+
+        let run_controlled = |state: &RelationalState,
+                              overflow_cfg: RelationalOverflowConfig,
+                              ceiling: u64| {
+            let governor = RuntimeGovernor::detect(
+                RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(ceiling),
+                    ..RuntimeGovernorConfig::shared_host()
+                },
+                IoConcurrencyBudget::new(2, 1),
+            );
+            governor.pin_resources();
+            let permit = governor
+                .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+                .unwrap();
+            let work =
+                CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()));
+            let context = CheckpointDecodeContext {
+                work,
+                memory: Default::default(),
+            };
+            let obs = AllocationObservation::start();
+            let result = state.stage_materialized_recovery_with_allocations(
+                RelationalMaterializedRecoveryStage {
+                    transaction: update_tx.clone(),
+                    mutation_limits: limits,
+                    overflow_config: overflow_cfg,
+                    index_capture_limits: None,
+                    row_capture_limits: None,
+                },
+                &context,
+            );
+            let large_allocs = obs.finish();
+            let row_count = result.map(|(next, _, _)| next.row_count("wide_docs"));
+            drop(context);
+            drop(permit);
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+            (row_count, large_allocs)
+        };
+
+        // Direct promotion check: once promoted under checkpoint_allocations,
+        // promote_to_map() borrows in place with zero allocations.
+        let direct_governor = RuntimeGovernor::detect(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(32 * 1024 * 1024),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            IoConcurrencyBudget::new(2, 1),
+        );
+        direct_governor.pin_resources();
+        let direct_permit = direct_governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(32 * 1024 * 1024))
+            .unwrap();
+        let direct_ctx = CheckpointDecodeContext {
+            work: CheckpointWorkContext::new(
+                direct_permit.bind_task_context(RuntimeTaskContext::default()),
+            ),
+            memory: Default::default(),
+        };
+        let mut promoted = ChangedKeysMap::new();
+        {
+            let mut keys = changed_table_keys_small_with_allocations(
+                &mut promoted,
+                "wide_docs",
+                Some(&direct_ctx),
+            )
+            .unwrap();
+            for id in &wide_ids {
+                let key = RelationalKey(vec![RelationalValue::Text(id.clone())]);
+                insert_changed_key_small_with_allocations(&mut keys, &key, Some(&direct_ctx))
+                    .unwrap();
+            }
+        }
+        let ptr_before = match &promoted {
+            ChangedKeysMap::Map(map) => map as *const BTreeMap<String, BTreeSet<RelationalKey>>,
+            _ => panic!("checkpoint_allocations must promote ChangedKeysMap immediately"),
+        };
+        let borrow_obs = AllocationObservation::start_all();
+        let ptr_after =
+            promoted.promote_to_map() as *const BTreeMap<String, BTreeSet<RelationalKey>>;
+        assert_eq!(borrow_obs.finish(), 0);
+        assert_eq!(ptr_before, ptr_after);
+        drop(promoted);
+        drop(direct_ctx);
+        drop(direct_permit);
+        assert_eq!(direct_governor.snapshot().admitted_memory_bytes, 0);
+
+        // Tight budget still fails closed cleanly without leaking admission.
+        let (denied, _) = run_controlled(&base_with_overflow, overflow_cfg, 4096);
+        assert!(denied.is_err());
+
+        // Allocation parity: overflow-bearing table exercising overflow pruning
+        // after >8 changed wide keys performs zero extra >64 KiB clones vs the
+        // identical non-overflow table.
+        let (rows_with_overflow, allocs_with_overflow) =
+            run_controlled(&base_with_overflow, overflow_cfg, 32 * 1024 * 1024);
+        let (rows_without_overflow, allocs_without_overflow) =
+            run_controlled(&base_without_overflow, overflow_cfg, 32 * 1024 * 1024);
+        assert_eq!(rows_with_overflow.unwrap(), 11);
+        assert_eq!(rows_without_overflow.unwrap(), 11);
+        assert_eq!(
+            allocs_with_overflow, allocs_without_overflow,
+            "overflow pruning must borrow promoted changed_keys without cloning wide keys"
+        );
     }
 }
 
