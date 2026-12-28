@@ -3,14 +3,17 @@
 
 //! Verify both immutable bindings against the same bytes in one sequential pass.
 use super::AppendTableError;
-use hawdb_integrity::{IntegrityDigest, IntegrityHasher};
+use hawdb_integrity::{
+    crc32c, crc32c_combine, Crc32cHasher, IntegrityDigest, IntegrityHasher, Sha256Hasher,
+};
 use std::io::Read;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 const SERIAL_CHUNK: usize = 64 * 1024;
-// Amortize channel hand-offs while bounding the two reusable buffers to 512 KiB.
-const CHUNK: usize = 256 * 1024;
-const PARALLEL_MIN: usize = 4 * 1024 * 1024;
+// L2-friendly 128 KiB double buffers bound helper memory to 256 KiB while
+// keeping startup/tail pipeline bubbles small down to 512 KiB segments.
+const CHUNK: usize = 128 * 1024;
+const PARALLEL_MIN: usize = 512 * 1024;
 type Digests = (IntegrityDigest, IntegrityDigest);
 
 pub(super) fn stream(
@@ -18,35 +21,59 @@ pub(super) fn stream(
     header: &[u8],
     length: usize,
 ) -> Result<Digests, AppendTableError> {
+    let parallelism = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    stream_with_parallelism(file, header, length, parallelism)
+}
+
+fn stream_with_parallelism(
+    file: &mut impl Read,
+    header: &[u8],
+    length: usize,
+    parallelism: usize,
+) -> Result<Digests, AppendTableError> {
     // Concurrent opens must never queue behind a helper or spawn one per database.
     static HELPER: Mutex<()> = Mutex::new(());
     if length >= PARALLEL_MIN
         && !cfg!(target_family = "wasm")
+        && parallelism > 1
         && let Ok(_permit) = HELPER.try_lock()
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
     {
         return pipelined(file, header, length);
     }
     serial(file, header, length)
 }
 
-fn serial(
-    file: &mut impl Read,
-    header: &[u8],
-    mut remaining: usize,
-) -> Result<Digests, AppendTableError> {
-    let mut artifact = IntegrityHasher::new();
-    artifact.update(header);
-    let mut body = IntegrityHasher::new();
+fn serial(file: &mut impl Read, header: &[u8], length: usize) -> Result<Digests, AppendTableError> {
+    let header_crc = crc32c(header);
+    let mut artifact_sha = Sha256Hasher::new();
+    artifact_sha.update(header);
+    let mut body_crc = Crc32cHasher::new();
+    let mut body_sha = Sha256Hasher::new();
+    let mut remaining = length;
     let mut buffer = vec![0; remaining.min(SERIAL_CHUNK)];
     while remaining != 0 {
         let n = remaining.min(SERIAL_CHUNK);
         read(file, &mut buffer[..n])?;
-        artifact.update(&buffer[..n]);
-        body.update(&buffer[..n]);
+        let chunk = &buffer[..n];
+        body_crc.update(chunk);
+        artifact_sha.update(chunk);
+        body_sha.update(chunk);
         remaining -= n;
     }
-    Ok((artifact.finish(), body.finish()))
+    let body_crc = hawdb_integrity::Crc32c::new(body_crc.finish_u32());
+    let artifact_crc = crc32c_combine(header_crc, body_crc, length);
+    Ok((
+        IntegrityDigest {
+            crc32c: artifact_crc,
+            sha256: artifact_sha.finish(),
+        },
+        IntegrityDigest {
+            crc32c: body_crc,
+            sha256: body_sha.finish(),
+        },
+    ))
 }
 
 fn read(file: &mut impl Read, bytes: &mut [u8]) -> Result<(), AppendTableError> {
@@ -63,20 +90,27 @@ fn pipelined(
     header: &[u8],
     length: usize,
 ) -> Result<Digests, AppendTableError> {
+    let header_crc = crc32c(header);
     std::thread::scope(|scope| {
-        // One buffer per lane. The worker never touches the file, so the descriptor
-        // owner and the order of all I/O stay on the admitting thread.
-        let (send, chunks) = mpsc::sync_channel::<Vec<u8>>(2);
-        let (recycle, free) = mpsc::sync_channel(2);
+        // Two reusable buffers shared via Arc so the worker can start hashing
+        // each chunk immediately after `read_exact` completes while the admitting
+        // thread hashes the same L2/L3-hot bytes for the full-artifact SHA-256.
+        // The worker computes the single body CRC32C pass to balance the
+        // admitting thread's read syscalls; the full-artifact CRC32C is derived
+        // via `crc32c_combine(crc32c(header), body_crc, length)`.
+        let (send, chunks) = mpsc::sync_channel::<(Arc<Vec<u8>>, usize)>(2);
+        let (recycle, free) = mpsc::sync_channel::<Arc<Vec<u8>>>(2);
         for _ in 0..2 {
-            recycle.send(vec![0; CHUNK]).map_err(|_| helper_failed())?;
+            recycle
+                .send(Arc::new(vec![0; CHUNK]))
+                .map_err(|_| helper_failed())?;
         }
         let worker = std::thread::Builder::new()
             .name("hawdb-append-verify".into())
             .spawn_scoped(scope, move || {
                 let mut body = IntegrityHasher::new();
-                for bytes in chunks {
-                    body.update(&bytes);
+                for (bytes, len) in chunks {
+                    body.update(&bytes[..len]);
                     if recycle.send(bytes).is_err() {
                         break;
                     }
@@ -87,24 +121,38 @@ fn pipelined(
             // No bytes have been consumed if the host refuses another thread.
             return serial(file, header, length);
         };
-        let mut artifact = IntegrityHasher::new();
-        artifact.update(header);
+        let mut artifact_sha = Sha256Hasher::new();
+        artifact_sha.update(header);
         let mut remaining = length;
         let result = (|| {
             while remaining != 0 {
-                let mut buffer = free.recv().map_err(|_| helper_failed())?;
-                buffer.truncate(remaining.min(CHUNK));
-                read(file, &mut buffer)?;
-                artifact.update(&buffer);
-                remaining -= buffer.len();
-                send.send(buffer).map_err(|_| helper_failed())?;
+                let mut arc_buffer = free.recv().map_err(|_| helper_failed())?;
+                // Unique ownership is invariant: the admitting thread drops its
+                // previous Arc before calling `free.recv()`, and the worker
+                // moves its only Arc into `recycle` after finishing the chunk.
+                let buffer = Arc::get_mut(&mut arc_buffer).ok_or_else(helper_failed)?;
+                let n = remaining.min(CHUNK);
+                read(file, &mut buffer[..n])?;
+                let shared = Arc::clone(&arc_buffer);
+                send.send((shared, n)).map_err(|_| helper_failed())?;
+                artifact_sha.update(&arc_buffer[..n]);
+                drop(arc_buffer);
+                remaining -= n;
             }
-            Ok::<_, AppendTableError>(artifact.finish())
+            Ok::<_, AppendTableError>(artifact_sha.finish())
         })();
 
         drop(send);
         let body = worker.join().map_err(|_| helper_failed())?;
-        Ok((result?, body))
+        let artifact_sha = result?;
+        let artifact_crc = crc32c_combine(header_crc, body.crc32c, length);
+        Ok((
+            IntegrityDigest {
+                crc32c: artifact_crc,
+                sha256: artifact_sha,
+            },
+            body,
+        ))
     })
 }
 
@@ -120,6 +168,9 @@ mod tests {
         for len in [
             0,
             1,
+            SERIAL_CHUNK - 1,
+            SERIAL_CHUNK,
+            SERIAL_CHUNK + 1,
             CHUNK - 1,
             CHUNK,
             CHUNK + 1,
@@ -147,43 +198,85 @@ mod tests {
 
     #[test]
     #[cfg(not(target_family = "wasm"))]
-    fn simultaneous_opens_use_at_most_one_helper() {
+    fn deterministic_eligibility_and_single_helper_permit() {
         use std::sync::Barrier;
 
-        struct Reader<'a> {
+        struct RecordingReader<'a> {
             bytes: &'a [u8],
             first_request: Option<usize>,
-            start: &'a Barrier,
+            barrier: Option<&'a Barrier>,
         }
 
-        impl Read for Reader<'_> {
+        impl Read for RecordingReader<'_> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 if self.first_request.is_none() {
                     self.first_request = Some(buf.len());
-                    // Keep any acquired permit live until both readers chose a path.
-                    self.start.wait();
+                    if let Some(barrier) = self.barrier {
+                        // Hold any acquired permit until both readers chose a path.
+                        barrier.wait();
+                    }
                 }
                 self.bytes.read(buf)
             }
         }
 
-        let start = Barrier::new(2);
         let payload = vec![0x75; PARALLEL_MIN];
         let digest = integrity_digest(&payload);
+
+        // Below threshold stays serial even on multicore hosts.
+        let mut small = RecordingReader {
+            bytes: &payload[..PARALLEL_MIN - 1],
+            first_request: None,
+            barrier: None,
+        };
+        let expected_small = integrity_digest(&payload[..PARALLEL_MIN - 1]);
+        assert_eq!(
+            stream_with_parallelism(&mut small, &[], PARALLEL_MIN - 1, 8).unwrap(),
+            (expected_small, expected_small)
+        );
+        assert_eq!(small.first_request, Some(SERIAL_CHUNK));
+
+        // Single-core host stays serial even at/above threshold.
+        let mut single_core = RecordingReader {
+            bytes: &payload,
+            first_request: None,
+            barrier: None,
+        };
+        assert_eq!(
+            stream_with_parallelism(&mut single_core, &[], payload.len(), 1).unwrap(),
+            (digest, digest)
+        );
+        assert_eq!(single_core.first_request, Some(SERIAL_CHUNK));
+
+        // Eligible multicore call deterministically launches the pipelined path.
+        let mut multicore = RecordingReader {
+            bytes: &payload,
+            first_request: None,
+            barrier: None,
+        };
+        assert_eq!(
+            stream_with_parallelism(&mut multicore, &[], payload.len(), 2).unwrap(),
+            (digest, digest)
+        );
+        assert_eq!(multicore.first_request, Some(CHUNK));
+
+        // Simultaneous eligible calls observe exactly one pipelined and one serial reader.
+        let start = Barrier::new(2);
         let verify = || {
-            let mut reader = Reader {
+            let mut reader = RecordingReader {
                 bytes: &payload,
                 first_request: None,
-                start: &start,
+                barrier: Some(&start),
             };
-            let result = stream(&mut reader, &[], payload.len()).unwrap();
+            let result = stream_with_parallelism(&mut reader, &[], payload.len(), 2).unwrap();
             assert_eq!(result, (digest, digest));
             reader.first_request.unwrap()
         };
         std::thread::scope(|scope| {
             let other = scope.spawn(verify);
-            let sizes = [verify(), other.join().unwrap()];
-            assert!(sizes.contains(&SERIAL_CHUNK));
+            let mut sizes = [verify(), other.join().unwrap()];
+            sizes.sort_unstable();
+            assert_eq!(sizes, [SERIAL_CHUNK, CHUNK]);
         });
     }
 
