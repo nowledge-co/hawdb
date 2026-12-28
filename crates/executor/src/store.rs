@@ -92,6 +92,18 @@ impl hawdb_storage_contracts::read_view::GraphReadAllocation for QueryGraphReadA
     }
 }
 
+/// Reserve a query-ledger permit on the stack for scoped graph reads that drop
+/// admission immediately upon return without boxing `QueryGraphReadAllocation`.
+#[doc(hidden)]
+pub fn admit_graph_read_lease(
+    account: &QueryMemoryAccount,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    bytes: usize,
+) -> Result<crate::QueryMemoryLease> {
+    crate::pipeline::runtime_checkpoint(task_context)?;
+    account.reserve(bytes)
+}
+
 /// Transfer a query-ledger permit with owned graph input.
 #[doc(hidden)]
 pub fn admit_graph_read(
@@ -172,6 +184,37 @@ impl hawdb_storage_contracts::read_view::GraphReadAllocation for LocalGraphReadA
 
 impl AdjacencyReadMemory<'_> {
     /// Standalone traversal keeps its explicit local bound even without a
+    /// Like [`Self::admit_node`], returning a stack `QueryMemoryLease` when a
+    /// query account is attached so scoped reads avoid boxing
+    /// `QueryGraphReadAllocation` and cloning `RuntimeTaskContext`.
+    #[doc(hidden)]
+    pub fn admit_node_lease(
+        self,
+        bytes: usize,
+        related_bytes: usize,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Option<crate::QueryMemoryLease>> {
+        crate::pipeline::runtime_checkpoint(task_context)?;
+        let limit = self
+            .budget_bytes
+            .checked_sub(related_bytes)
+            .ok_or_else(|| {
+                hawdb_core::HawDBError::Execution(
+                    "graph read exceeds blocking_operator_bytes".into(),
+                )
+            })?;
+        if bytes > limit {
+            return Err(hawdb_core::HawDBError::Execution(format!(
+                "graph read uses {} bytes, exceeding blocking_operator_bytes {}",
+                bytes.saturating_add(related_bytes),
+                self.budget_bytes,
+            )));
+        }
+        self.account
+            .map(|account| account.reserve(bytes))
+            .transpose()
+    }
+
     /// query ledger. Query callers additionally own the admitted source lease.
     #[doc(hidden)]
     pub fn admit_node(
@@ -894,4 +937,50 @@ pub trait GraphExecutionWrite: GraphExecutionRead {
         limits: MutationLimits,
         project: &mut crate::store::MutationOutputProjector<'_>,
     ) -> Result<(Vec<crate::Row>, QueryCounters)>;
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn admit_graph_read_lease_matches_error_and_releases_ledger_on_drop() {
+        let budget = NonZeroUsize::new(64).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(crate::QueryMemoryClass::ExternalRead, "test-lease", budget);
+
+        let lease = admit_graph_read_lease(&account, None, 40).unwrap();
+        assert_eq!(lease.bytes(), 40);
+        assert_eq!(ledger.snapshot().used_bytes, 40);
+        drop(lease);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Over-budget error variant and message match `admit_graph_read`.
+        let err_lease = admit_graph_read_lease(&account, None, 65).unwrap_err();
+        let err_boxed = admit_graph_read(&account, None, 65).err().unwrap();
+        assert_eq!(
+            std::mem::discriminant(&err_lease),
+            std::mem::discriminant(&err_boxed)
+        );
+        assert_eq!(err_lease.to_string(), err_boxed.to_string());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // `AdjacencyReadMemory::admit_node_lease` enforces `related_bytes` and releases on drop.
+        let mem = AdjacencyReadMemory {
+            budget_bytes: 64,
+            account: Some(&account),
+        };
+        let node_lease = mem.admit_node_lease(32, 8, None).unwrap().unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, 32);
+        drop(node_lease);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        let err_node = mem.admit_node_lease(60, 8, None).unwrap_err();
+        let err_node_boxed = mem.admit_node(60, 8, None).err().unwrap();
+        assert_eq!(
+            std::mem::discriminant(&err_node),
+            std::mem::discriminant(&err_node_boxed)
+        );
+        assert_eq!(err_node.to_string(), err_node_boxed.to_string());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
 }

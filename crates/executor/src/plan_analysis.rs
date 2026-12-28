@@ -410,8 +410,13 @@ pub(crate) fn hydrate_deferred_batch(
                     if needed.is_empty() {
                         continue;
                     }
+                    let mut lease = None;
                     let mut admit = |bytes| {
-                        let _ = crate::store::admit_graph_read(account, task_context, bytes)?;
+                        lease = Some(crate::store::admit_graph_read_lease(
+                            account,
+                            task_context,
+                            bytes,
+                        )?);
                         Ok(())
                     };
                     let Some(projected) =
@@ -422,6 +427,7 @@ pub(crate) fn hydrate_deferred_batch(
                             node_id.0
                         )));
                     };
+                    drop(lease);
                     if let Some(target) = binding.nodes.get_mut(variable) {
                         merge_hydrated_properties(&mut target.properties, projected.properties);
                     }
