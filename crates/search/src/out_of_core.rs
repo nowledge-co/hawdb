@@ -5203,43 +5203,72 @@ impl SearchOutOfCoreReader {
         let mut matched_span_count = 0usize;
         let mut matched_span_bytes = 0u64;
         for candidate in candidates {
-            let disk_hit;
-            let (embedding, doc_for_matches, kind_opt, external_id_opt, source_id_opt) =
-                if let Some(doc) = context
-                    .overlay
-                    .and_then(|overlay| overlay.live_document(&candidate.id))
-                {
-                    (
-                        doc.embedding.as_deref(),
-                        Some(doc),
-                        doc.metadata.get("kind").map(String::as_str),
-                        doc.metadata.get("external_id").map(String::as_str),
-                        doc.metadata.get("source_id").map(String::as_str),
-                    )
-                } else {
-                    disk_hit = hydrated.remove(&candidate.id).ok_or_else(|| {
-                        HawDBError::Storage(format!(
-                            "search candidate {} was not found during late hydration",
-                            candidate.id
-                        ))
-                    })?;
-                    match &disk_hit {
-                        HydratedHit::Document(doc) => (
-                            doc.embedding.as_deref(),
-                            Some(&**doc),
-                            doc.metadata.get("kind").map(String::as_str),
-                            doc.metadata.get("external_id").map(String::as_str),
-                            doc.metadata.get("source_id").map(String::as_str),
-                        ),
-                        HydratedHit::Sidecar(hit) => (
-                            hit.embedding.as_deref(),
+            let owned_doc;
+            let owned_embedding;
+            let (
+                embedding,
+                doc_for_matches,
+                owned_id,
+                owned_kind,
+                owned_external_id,
+                owned_source_id,
+                kind_opt,
+                external_id_opt,
+                source_id_opt,
+            ) = if let Some(doc) = context
+                .overlay
+                .and_then(|overlay| overlay.live_document(&candidate.id))
+            {
+                (
+                    doc.embedding.as_deref(),
+                    Some(doc),
+                    None,
+                    None,
+                    None,
+                    None,
+                    doc.metadata.get("kind").map(String::as_str),
+                    doc.metadata.get("external_id").map(String::as_str),
+                    doc.metadata.get("source_id").map(String::as_str),
+                )
+            } else {
+                let disk_hit = hydrated.remove(&candidate.id).ok_or_else(|| {
+                    HawDBError::Storage(format!(
+                        "search candidate {} was not found during late hydration",
+                        candidate.id
+                    ))
+                })?;
+                match disk_hit {
+                    HydratedHit::Document(doc) => {
+                        owned_doc = doc;
+                        (
+                            owned_doc.embedding.as_deref(),
+                            Some(&*owned_doc),
                             None,
-                            hit.kind.as_deref(),
-                            hit.external_id.as_deref(),
-                            hit.source_id.as_deref(),
-                        ),
+                            None,
+                            None,
+                            None,
+                            owned_doc.metadata.get("kind").map(String::as_str),
+                            owned_doc.metadata.get("external_id").map(String::as_str),
+                            owned_doc.metadata.get("source_id").map(String::as_str),
+                        )
                     }
-                };
+                    HydratedHit::Sidecar(hit) => {
+                        debug_assert_eq!(hit.id, candidate.id);
+                        owned_embedding = hit.embedding;
+                        (
+                            owned_embedding.as_deref(),
+                            None,
+                            Some(hit.id),
+                            hit.kind,
+                            hit.external_id,
+                            hit.source_id,
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                }
+            };
             let vector_score = if context.mode == SearchMode::Text {
                 0.0
             } else if !candidate_needs_embedding(candidate) {
@@ -5306,7 +5335,10 @@ impl SearchOutOfCoreReader {
                     .sum::<u64>(),
             );
             hits.push(SearchHit {
-                id: context.output_memory.text(&candidate.id)?,
+                id: match owned_id {
+                    Some(id) => context.output_memory.owned_text(id)?,
+                    None => context.output_memory.text(&candidate.id)?,
+                },
                 score: candidate.score,
                 vector_score,
                 text_score: candidate.text_score,
@@ -5315,9 +5347,21 @@ impl SearchOutOfCoreReader {
                 text_rrf_score: candidate.text_rrf_score,
                 vector_rank: candidate.vector_rank,
                 text_rank: candidate.text_rank,
-                kind: context.output_memory.optional(kind_opt)?,
-                external_id: context.output_memory.optional(external_id_opt)?,
-                source_id: context.output_memory.optional(source_id_opt)?,
+                kind: if owned_kind.is_some() {
+                    context.output_memory.owned_optional(owned_kind)?
+                } else {
+                    context.output_memory.optional(kind_opt)?
+                },
+                external_id: if owned_external_id.is_some() {
+                    context.output_memory.owned_optional(owned_external_id)?
+                } else {
+                    context.output_memory.optional(external_id_opt)?
+                },
+                source_id: if owned_source_id.is_some() {
+                    context.output_memory.owned_optional(owned_source_id)?
+                } else {
+                    context.output_memory.optional(source_id_opt)?
+                },
                 matched_terms,
                 matched_spans,
                 fallback_reason_codes: context

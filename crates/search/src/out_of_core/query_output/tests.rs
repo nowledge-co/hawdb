@@ -394,3 +394,29 @@ fn matches_with_term_limit_skips_large_mixed_case_token_without_reserving_lowerc
     drop(frame);
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn owned_text_moves_exact_strings_and_enforces_budget() {
+    with_frame(|memory, _query| {
+        let exact = String::from("doc:sidecar-1");
+        assert_eq!(exact.capacity(), exact.len());
+        let ptr = exact.as_ptr();
+        let moved = memory.owned_text(exact)?;
+        assert_eq!(moved.as_ptr(), ptr);
+        assert_eq!(moved, "doc:sidecar-1");
+
+        let mut over = String::with_capacity(64);
+        over.push_str("hi");
+        let shrunk = memory.owned_text(over)?;
+        assert_eq!(shrunk, "hi");
+        assert_eq!(shrunk.capacity(), shrunk.len());
+
+        assert_eq!(memory.owned_optional(None)?, None);
+        let opt = String::from("memory");
+        let opt_ptr = opt.as_ptr();
+        let moved_opt = memory.owned_optional(Some(opt))?.unwrap();
+        assert_eq!(moved_opt.as_ptr(), opt_ptr);
+        Ok(())
+    })
+    .unwrap();
+}
