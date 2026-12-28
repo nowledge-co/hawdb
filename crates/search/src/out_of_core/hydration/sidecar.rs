@@ -13,6 +13,10 @@ use crate::build_memory::{checked_add as add, MAP_ENTRY_BYTES, SET_ENTRY_BYTES};
 use crate::lexical_projection::QueryContext;
 use hawdb_executor::QueryMemoryLease;
 
+fn is_sidecar_metadata_key(key: &str) -> bool {
+    matches!(key, "kind" | "external_id" | "source_id")
+}
+
 pub(in crate::out_of_core) struct Hits {
     pub(in crate::out_of_core) values: BTreeMap<String, SearchDocument>,
     _memory: Option<QueryMemoryLease>,
@@ -42,7 +46,7 @@ pub(in crate::out_of_core) fn load(
             .map(|candidate| candidate.id.as_str())
             .collect()
     };
-    let mut routes = BTreeMap::<(usize, u64), BTreeSet<&str>>::new();
+    let mut routes = Vec::<((usize, u64), &str)>::with_capacity(candidates.len());
     super::route_candidates(
         reader,
         candidates,
@@ -50,31 +54,39 @@ pub(in crate::out_of_core) fn load(
         metrics,
         |id, artifact_index, segment| {
             grow(&mut memory, add(MAP_ENTRY_BYTES, SET_ENTRY_BYTES)?)?;
-            routes
-                .entry((artifact_index, segment.segment_id))
-                .or_default()
-                .insert(id);
+            routes.push(((artifact_index, segment.segment_id), id));
             Ok(())
         },
     )?;
+    routes.sort_unstable();
+    routes.dedup();
     let mut values = BTreeMap::<String, SearchDocument>::new();
     let mut used = 0u64;
     let mut metadata_scratch = super::super::metadata_blocks::MetadataBlockScratch::default();
-    for ((layer, segment_id), ids) in &routes {
+    let mut segment_ids = Vec::<&str>::with_capacity(routes.len().min(16));
+    let mut route_cursor = 0usize;
+    while route_cursor < routes.len() {
         checkpoint()?;
+        let (layer, segment_id) = routes[route_cursor].0;
+        segment_ids.clear();
+        while route_cursor < routes.len() && routes[route_cursor].0 == (layer, segment_id) {
+            segment_ids.push(routes[route_cursor].1);
+            route_cursor += 1;
+        }
+        let ids = segment_ids.as_slice();
         let artifact = reader
             .segments
-            .get(*layer)
+            .get(layer)
             .ok_or_else(|| invalid("unknown hydration layer"))?;
-        let segment = usize::try_from(*segment_id)
+        let segment = usize::try_from(segment_id)
             .ok()
             .and_then(|index| artifact.descriptor.segments.get(index))
-            .filter(|segment| segment.segment_id == *segment_id)
+            .filter(|segment| segment.segment_id == segment_id)
             .ok_or_else(|| invalid("unknown hydration segment"))?;
         let mut ordinals = BTreeSet::new();
         let mut found = 0usize;
         let mut admit_owned = |document: SearchMetadataDocument| -> Result<()> {
-            if !ids.contains(document.id.as_str()) {
+            if ids.binary_search(&document.id.as_str()).is_err() {
                 return Ok(());
             }
             let hydrated = SearchDocument {
@@ -103,7 +115,7 @@ pub(in crate::out_of_core) fn load(
         if artifact.metadata_encoding == super::super::metadata_blocks::MetadataEncoding::Blocks1 {
             let layout =
                 SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)?;
-            super::super::metadata_blocks::read_owned_documents_by_ids(
+            super::super::metadata_blocks::read_owned_documents_by_sorted_ids_with_keys(
                 super::super::metadata_blocks::SegmentRef {
                     artifact,
                     segment,
@@ -111,6 +123,7 @@ pub(in crate::out_of_core) fn load(
                     max_uncompressed_bytes: reader.config.max_uncompressed_segment_bytes.get(),
                 },
                 ids,
+                super::super::metadata_blocks::KeyFilter::Pred(is_sidecar_metadata_key),
                 metrics,
                 query.map(|query| query.memory),
                 query,
@@ -119,7 +132,7 @@ pub(in crate::out_of_core) fn load(
             )?;
         } else {
             let mut admit = |document: &SearchMetadataDocument| -> Result<()> {
-                if !ids.contains(document.id.as_str()) {
+                if ids.binary_search(&document.id.as_str()).is_err() {
                     return Ok(());
                 }
                 admit_owned(SearchMetadataDocument {

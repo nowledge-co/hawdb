@@ -1147,6 +1147,34 @@ fn read_block_into<'s>(
     Ok(decoded)
 }
 
+/// Metadata key filter passed to [`parse_block_records`] without forcing
+/// static callers (such as sidecar hydration) to allocate a `MetadataKeys`.
+#[derive(Clone, Copy)]
+pub(super) enum KeyFilter<'a> {
+    All,
+    Set(&'a crate::MetadataKeys),
+    Pred(fn(&str) -> bool),
+}
+
+impl KeyFilter<'_> {
+    fn allows(self, key: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Set(allowed) => allowed.contains_plain(key),
+            Self::Pred(predicate) => predicate(key),
+        }
+    }
+}
+
+/// ID filter passed to [`parse_block_records`]. `Sorted` must be strictly
+/// ascending (deduplicated) so matching advances in one monotonic pass.
+#[derive(Clone, Copy)]
+enum WantedIds<'a> {
+    #[cfg(test)]
+    Set(&'a BTreeSet<&'a str>),
+    Sorted(&'a [&'a str]),
+}
+
 enum RecordMemory<'a> {
     Temporary(Option<&'a QueryMemoryAccount>),
     Cached(&'a mut hawdb_executor::QueryMemoryLease),
@@ -1158,9 +1186,9 @@ fn parse_block_records(
     entry: &BlockEntry,
     first_id: &str,
     last_id: &str,
-    keys: Option<&crate::MetadataKeys>,
+    keys: KeyFilter<'_>,
     selected_local: Option<&[usize]>,
-    wanted_ids: Option<&BTreeSet<&str>>,
+    wanted_ids: Option<WantedIds<'_>>,
     mut memory: RecordMemory<'_>,
     mut visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
 ) -> Result<()> {
@@ -1168,6 +1196,7 @@ fn parse_block_records(
     let mut count = 0u32;
     let mut previous_id: Option<&str> = None;
     let mut selected_pos = 0usize;
+    let mut wanted_pos = 0usize;
     while at < block.len() {
         if count == entry.document_count {
             return Err(invalid("more records than declared in block"));
@@ -1203,7 +1232,19 @@ fn parse_block_records(
                 }
                 matched
             }
-            (None, Some(wanted)) => wanted.contains(id),
+            #[cfg(test)]
+            (None, Some(WantedIds::Set(wanted))) => wanted.contains(id),
+            (None, Some(WantedIds::Sorted(wanted))) => {
+                while wanted_pos < wanted.len() && wanted[wanted_pos] < id {
+                    wanted_pos += 1;
+                }
+                if wanted.get(wanted_pos) == Some(&id) {
+                    wanted_pos += 1;
+                    true
+                } else {
+                    false
+                }
+            }
             (None, None) => true,
         };
 
@@ -1226,7 +1267,7 @@ fn parse_block_records(
             if include {
                 let key_str = std::str::from_utf8(&block[at..at + key_len])
                     .map_err(|_| invalid("metadata key is not UTF-8"))?;
-                if keys.is_none_or(|allowed| allowed.contains_plain(key_str)) {
+                if keys.allows(key_str) {
                     owned_bytes = add(owned_bytes, add(add(key_len, val_len)?, MAP_ENTRY_BYTES)?)?;
                 }
             }
@@ -1258,7 +1299,7 @@ fn parse_block_records(
                 cursor += val_len;
                 let key = std::str::from_utf8(key_bytes)
                     .map_err(|_| invalid("metadata key is not UTF-8"))?;
-                if keys.is_none_or(|allowed| allowed.contains_plain(key)) {
+                if keys.allows(key) {
                     let value = std::str::from_utf8(val_bytes)
                         .map_err(|_| invalid("metadata value is not UTF-8"))?;
                     metadata.insert(key.to_owned(), value.to_owned());
@@ -1352,7 +1393,7 @@ pub(super) fn visit_segment(
                 entry,
                 index.first_id(entry),
                 index.last_id(entry),
-                plan.keys(),
+                plan.keys().map_or(KeyFilter::All, KeyFilter::Set),
                 Some(&local),
                 None,
                 RecordMemory::Temporary(Some(context.memory)),
@@ -1380,7 +1421,7 @@ pub(super) fn visit_segment(
             entry,
             index.first_id(entry),
             index.last_id(entry),
-            plan.keys(),
+            plan.keys().map_or(KeyFilter::All, KeyFilter::Set),
             None,
             None,
             RecordMemory::Temporary(Some(context.memory)),
@@ -1428,6 +1469,7 @@ pub(super) fn read_documents_by_ids(
 /// Reads only the specific documents in `ids` from an `HDMBLK01` segment,
 /// yielding owned `SearchMetadataDocument` values so callers can move IDs and
 /// metadata maps without cloning while reusing `scratch` across blocks.
+#[cfg(test)]
 pub(super) fn read_owned_documents_by_ids(
     target: SegmentRef<'_>,
     ids: &BTreeSet<&str>,
@@ -1477,9 +1519,9 @@ pub(super) fn read_owned_documents_by_ids(
             entry,
             first_id,
             last_id,
+            KeyFilter::All,
             None,
-            None,
-            Some(ids),
+            Some(WantedIds::Set(ids)),
             RecordMemory::Temporary(memory),
             |document| {
                 matched += 1;
@@ -1519,9 +1561,9 @@ pub(super) fn read_owned_documents_by_ids(
             entry,
             index.first_id(entry),
             index.last_id(entry),
+            KeyFilter::All,
             None,
-            None,
-            Some(ids),
+            Some(WantedIds::Set(ids)),
             RecordMemory::Temporary(memory),
             |document| {
                 matched += 1;
@@ -1564,9 +1606,9 @@ pub(super) fn read_owned_documents_by_ids(
             entry,
             index.first_id(entry),
             index.last_id(entry),
+            KeyFilter::All,
             None,
-            None,
-            Some(&wanted),
+            Some(WantedIds::Set(&wanted)),
             RecordMemory::Temporary(memory),
             |document| {
                 matched += 1;
@@ -1575,6 +1617,140 @@ pub(super) fn read_owned_documents_by_ids(
             },
         )?;
         if matched != wanted.len() {
+            return Err(invalid(
+                "requested document id is missing from metadata block",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the next `(block_idx, block_ids)` run from strictly ascending `ids`
+/// starting at `cursor`, validating every ID falls within the matched block.
+fn next_block_run<'a>(
+    index: &MetadataIndex,
+    ids: &'a [&'a str],
+    cursor: &mut usize,
+) -> Result<(usize, &'a [&'a str])> {
+    let first_wanted = ids[*cursor];
+    let block_idx = index
+        .find_block_by_id(first_wanted)
+        .ok_or_else(|| invalid("requested document id is missing from metadata index"))?;
+    let entry = &index.entries[block_idx];
+    let last_id = index.last_id(entry);
+    let start = *cursor;
+    while *cursor < ids.len() && ids[*cursor] <= last_id {
+        *cursor += 1;
+    }
+    Ok((block_idx, &ids[start..*cursor]))
+}
+
+/// Reads only the specific documents in strictly ascending, deduplicated `ids`
+/// from an `HDMBLK01` segment, filtering decoded metadata pairs through `keys`
+/// and scanning multi-block ranges without allocating temporary `BTreeMap`/`BTreeSet`s.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_owned_documents_by_sorted_ids_with_keys(
+    target: SegmentRef<'_>,
+    ids: &[&str],
+    keys: KeyFilter<'_>,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    context: Option<QueryContext<'_>>,
+    scratch: &mut MetadataBlockScratch,
+    mut visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
+) -> Result<()> {
+    debug_assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    let SegmentRef {
+        artifact,
+        segment,
+        layout,
+        max_uncompressed_bytes,
+    } = target;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let range = layout.metadata;
+    let index = read_index(artifact, segment, range, metrics, memory, context)?;
+    let entries = index.entries.as_slice();
+    if entries.len() == 1 {
+        let entry = &entries[0];
+        let first_id = index.first_id(entry);
+        let last_id = index.last_id(entry);
+        if ids.iter().any(|&id| id < first_id || id > last_id) {
+            return Err(invalid(
+                "requested document id is missing from metadata index",
+            ));
+        }
+        if let Some(context) = context {
+            context.checkpoint()?;
+        }
+        let block = read_block_into(
+            artifact,
+            range,
+            entry,
+            max_uncompressed_bytes,
+            metrics,
+            memory,
+            context,
+            scratch,
+        )?;
+        let mut matched = 0usize;
+        parse_block_records(
+            block,
+            entry,
+            first_id,
+            last_id,
+            keys,
+            None,
+            Some(WantedIds::Sorted(ids)),
+            RecordMemory::Temporary(memory),
+            |document| {
+                matched += 1;
+                visit(document)?;
+                Ok(())
+            },
+        )?;
+        if matched != ids.len() {
+            return Err(invalid(
+                "requested document id is missing from metadata block",
+            ));
+        }
+        return Ok(());
+    }
+    let mut cursor = 0usize;
+    while cursor < ids.len() {
+        let (block_idx, block_ids) = next_block_run(&index, ids, &mut cursor)?;
+        if let Some(context) = context {
+            context.checkpoint()?;
+        }
+        let entry = &entries[block_idx];
+        let block = read_block_into(
+            artifact,
+            range,
+            entry,
+            max_uncompressed_bytes,
+            metrics,
+            memory,
+            context,
+            scratch,
+        )?;
+        let mut matched = 0usize;
+        parse_block_records(
+            block,
+            entry,
+            index.first_id(entry),
+            index.last_id(entry),
+            keys,
+            None,
+            Some(WantedIds::Sorted(block_ids)),
+            RecordMemory::Temporary(memory),
+            |document| {
+                matched += 1;
+                visit(document)?;
+                Ok(())
+            },
+        )?;
+        if matched != block_ids.len() {
             return Err(invalid(
                 "requested document id is missing from metadata block",
             ));
@@ -1633,7 +1809,7 @@ pub(super) fn read_block_for_id(
         entry,
         index.first_id(entry),
         index.last_id(entry),
-        None,
+        KeyFilter::All,
         None,
         None,
         RecordMemory::Cached(&mut lease),
@@ -1684,7 +1860,7 @@ pub(super) fn read_all_documents(
             entry,
             index.first_id(entry),
             index.last_id(entry),
-            keys,
+            keys.map_or(KeyFilter::All, KeyFilter::Set),
             None,
             None,
             RecordMemory::Temporary(memory),
@@ -1851,5 +2027,165 @@ mod decoder_tests {
         assert_eq!(ledger.snapshot().used_bytes, 256);
         drop(scratch);
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    fn encode_record(id: &str, pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        out.push(0); // has_vector
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+        out.extend_from_slice(id.as_bytes());
+        for (k, v) in pairs {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        out
+    }
+
+    fn make_entry(document_count: u32) -> BlockEntry {
+        BlockEntry {
+            offset: 0,
+            compressed_len: 0,
+            uncompressed_len: 0,
+            compressed_crc: 0,
+            uncompressed_crc: 0,
+            document_count,
+            first_doc_index: 0,
+            codec: CODEC_RAW,
+            first_id: IdSpan { start: 0, len: 0 },
+            last_id: IdSpan { start: 0, len: 0 },
+        }
+    }
+
+    #[test]
+    fn key_filter_pred_and_sorted_wanted_ids_match_btreeset() {
+        let mut block = Vec::new();
+        let pairs_a = [
+            ("bucket", "b1"),
+            ("external_id", "ext-a"),
+            ("kind", "memory"),
+            ("source_id", "src-a"),
+        ];
+        let pairs_b = [("bucket", "b2"), ("kind", "note")];
+        let pairs_c = [
+            ("bucket", "b3"),
+            ("external_id", "ext-c"),
+            ("kind", "memory"),
+            ("source_id", "src-c"),
+        ];
+        block.extend_from_slice(&encode_record("doc:a", &pairs_a));
+        block.extend_from_slice(&encode_record("doc:b", &pairs_b));
+        block.extend_from_slice(&encode_record("doc:c", &pairs_c));
+        let entry = make_entry(3);
+        let is_sidecar = |key: &str| matches!(key, "kind" | "external_id" | "source_id");
+
+        let sorted_wanted = ["doc:a", "doc:c"];
+        let mut from_sorted = Vec::new();
+        parse_block_records(
+            &block,
+            &entry,
+            "doc:a",
+            "doc:c",
+            KeyFilter::Pred(is_sidecar),
+            None,
+            Some(WantedIds::Sorted(&sorted_wanted)),
+            RecordMemory::Temporary(None),
+            |doc| {
+                from_sorted.push(doc);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let set_wanted = BTreeSet::from(["doc:a", "doc:c"]);
+        let mut from_set = Vec::new();
+        parse_block_records(
+            &block,
+            &entry,
+            "doc:a",
+            "doc:c",
+            KeyFilter::All,
+            None,
+            Some(WantedIds::Set(&set_wanted)),
+            RecordMemory::Temporary(None),
+            |mut doc| {
+                doc.metadata.retain(|key, _| is_sidecar(key));
+                from_set.push(doc);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(from_sorted.len(), 2);
+        assert_eq!(from_sorted[0].id, "doc:a");
+        assert_eq!(from_sorted[1].id, "doc:c");
+        assert!(!from_sorted[0].metadata.contains_key("bucket"));
+        assert!(!from_sorted[1].metadata.contains_key("bucket"));
+        let to_tuple = |docs: Vec<SearchMetadataDocument>| {
+            docs.into_iter()
+                .map(|doc| (doc.id, doc.vector_ordinal, doc.metadata))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(to_tuple(from_sorted), to_tuple(from_set));
+    }
+
+    #[test]
+    fn next_block_run_matches_btreemap_grouping_and_catches_gaps() {
+        let mut arena_bytes = Vec::new();
+        let mut push_id = |id: &str| {
+            let start = arena_bytes.len() as u32;
+            arena_bytes.extend_from_slice(id.as_bytes());
+            IdSpan {
+                start,
+                len: id.len() as u32,
+            }
+        };
+        let mut entries = Vec::new();
+        for (first, last) in [
+            ("doc:01", "doc:03"),
+            ("doc:10", "doc:12"),
+            ("doc:20", "doc:25"),
+        ] {
+            let mut entry = make_entry(1);
+            entry.first_id = push_id(first);
+            entry.last_id = push_id(last);
+            entries.push(entry);
+        }
+        let index = MetadataIndex {
+            header: Header {
+                block_count: entries.len() as u32,
+                document_count: 3,
+                index_len: 0,
+                uncompressed_len: 0,
+            },
+            entries: IndexEntries::Many(entries),
+            id_arena: IdArena::Heap(arena_bytes.into_boxed_slice()),
+            _memory: None,
+        };
+
+        let ids = ["doc:01", "doc:03", "doc:20", "doc:22", "doc:25"];
+        let mut cursor = 0usize;
+        let mut runs = Vec::new();
+        while cursor < ids.len() {
+            runs.push(next_block_run(&index, &ids, &mut cursor).unwrap());
+        }
+        assert_eq!(
+            runs,
+            vec![
+                (0, &["doc:01", "doc:03"][..]),
+                (2, &["doc:20", "doc:22", "doc:25"][..]),
+            ]
+        );
+
+        let gap_ids = ["doc:05"];
+        let mut gap_cursor = 0usize;
+        assert!(next_block_run(&index, &gap_ids, &mut gap_cursor).is_err());
+
+        let high_ids = ["doc:99"];
+        let mut high_cursor = 0usize;
+        assert!(next_block_run(&index, &high_ids, &mut high_cursor).is_err());
     }
 }
