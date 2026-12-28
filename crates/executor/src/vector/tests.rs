@@ -421,3 +421,183 @@ fn validate_candidates_and_raw_scores_preserve_error_precedence_and_heap_fallbac
         Err(VectorExecutionError::RawScoreOutsideCandidateSet)
     );
 }
+
+#[test]
+fn forwarding_rerank_moves_ids_captures_candidates_and_resorts_after_residual_filter() {
+    #[derive(Debug)]
+    struct ForwardingSource {
+        candidates: Vec<VectorCandidate>,
+        rescore_residual: bool,
+        capture_ids: bool,
+        owned_calls: usize,
+        moved_ptrs: Vec<*const u8>,
+    }
+
+    impl VectorExecutionSource for ForwardingSource {
+        type Error = &'static str;
+
+        fn scan_candidates(
+            &mut self,
+            _request: VectorCandidateScanRequest<'_>,
+        ) -> Result<VectorCandidateBatch, Self::Error> {
+            Ok(VectorCandidateBatch {
+                score_source: VectorScoreSource::AnnApproximate,
+                candidates: self.candidates.clone(),
+            })
+        }
+
+        fn filter_residual(
+            &mut self,
+            mut request: VectorResidualFilterRequest<'_>,
+        ) -> Result<Vec<VectorCandidate>, Self::Error> {
+            if self.rescore_residual {
+                request.candidates.reverse();
+                for candidate in &mut request.candidates {
+                    if candidate.id == "c" {
+                        candidate.score = 0.99;
+                    }
+                }
+            }
+            Ok(request.candidates)
+        }
+
+        fn rerank_raw(
+            &mut self,
+            _request: VectorRawRerankRequest<'_>,
+        ) -> Result<Vec<VectorRawScore>, Self::Error> {
+            panic!("forwarding source must use rerank_raw_owned");
+        }
+
+        fn forwards_validated_candidates_in_rerank(&self) -> bool {
+            true
+        }
+
+        fn rerank_raw_owned(
+            &mut self,
+            _embedding_dimension: usize,
+            candidates: Vec<VectorCandidate>,
+        ) -> Result<Vec<VectorRawScore>, Self::Error> {
+            self.owned_calls += 1;
+            let mut out = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                self.moved_ptrs.push(candidate.id.as_ptr());
+                out.push(VectorRawScore {
+                    id: candidate.id,
+                    score: candidate.score,
+                });
+            }
+            Ok(out)
+        }
+
+        fn capture_candidate_ids(&self) -> bool {
+            self.capture_ids
+        }
+    }
+
+    let plan = quantized_plan();
+    let base_candidates = vec![
+        VectorCandidate {
+            id: "a".to_string(),
+            score: 0.7,
+        },
+        VectorCandidate {
+            id: "b".to_string(),
+            score: 0.9,
+        },
+        VectorCandidate {
+            id: "c".to_string(),
+            score: 0.8,
+        },
+    ];
+    let mut source = ForwardingSource {
+        candidates: base_candidates.clone(),
+        rescore_residual: false,
+        capture_ids: true,
+        owned_calls: 0,
+        moved_ptrs: Vec::new(),
+    };
+    let output = execute_vector_plan(&plan, &mut source).unwrap();
+    assert_eq!(source.owned_calls, 1);
+    assert_eq!(output.report.reranked_candidate_count, 3);
+    assert_eq!(output.candidate_ids, vec!["b", "c", "a"]);
+    assert_eq!(
+        output
+            .scores
+            .iter()
+            .map(|score| score.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "c"]
+    );
+    // Score IDs moved directly out of `batch.candidates` (no clone).
+    assert_eq!(
+        output
+            .scores
+            .iter()
+            .map(|score| score.id.as_ptr())
+            .collect::<Vec<_>>(),
+        source.moved_ptrs[..2].to_vec()
+    );
+
+    // Residual filter may reorder/rescore candidates; forwarding path must still re-sort.
+    let residual_plan = VectorPhysicalPlan::TopK {
+        limit: 2,
+        input: Box::new(VectorPhysicalPlan::RawVectorRerank {
+            embedding_dimension: 3,
+            input: Box::new(VectorPhysicalPlan::ResidualFilter {
+                fields: vec!["bucket".to_string()],
+                initial_candidate_limit: 3,
+                input: Box::new(VectorPhysicalPlan::VectorCandidateScan {
+                    source: VectorCandidateSource::Ann,
+                    embedding_dimension: 3,
+                    candidate_limit: 3,
+                    input: Box::new(VectorPhysicalPlan::Filter { fields: Vec::new() }),
+                }),
+            }),
+        }),
+    };
+    let mut residual_source = ForwardingSource {
+        candidates: base_candidates,
+        rescore_residual: true,
+        capture_ids: false,
+        owned_calls: 0,
+        moved_ptrs: Vec::new(),
+    };
+    let residual_output = execute_vector_plan(&residual_plan, &mut residual_source).unwrap();
+    assert_eq!(residual_source.owned_calls, 1);
+    assert_eq!(residual_output.report.reranked_candidate_count, 3);
+    assert_eq!(
+        residual_output
+            .scores
+            .iter()
+            .map(|score| score.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c", "b"]
+    );
+
+    // Default `rerank_raw_owned` delegates cleanly to `rerank_raw`.
+    let mut delegating = TestSource {
+        candidate_batch: VectorCandidateBatch {
+            score_source: VectorScoreSource::AnnApproximate,
+            candidates: Vec::new(),
+        },
+        raw_scores: vec![VectorRawScore {
+            id: "x".to_string(),
+            score: 0.5,
+        }],
+        observed_filter_fields: Vec::new(),
+        residual_ids: BTreeSet::new(),
+        residual_adds_candidate: false,
+        scan_limits: Vec::new(),
+        capture_candidate_ids: false,
+    };
+    let delegated = delegating
+        .rerank_raw_owned(
+            3,
+            vec![VectorCandidate {
+                id: "x".to_string(),
+                score: 0.5,
+            }],
+        )
+        .unwrap();
+    assert_eq!(delegated, delegating.raw_scores);
+}
