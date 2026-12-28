@@ -2178,19 +2178,44 @@ fn bind_projection(
 
 /// Apply the projection collision suffixes shared by planning and result schemas.
 pub fn unique_projection_names(names: Vec<String>) -> Vec<String> {
-    let mut used = BTreeSet::new();
-    names
-        .into_iter()
-        .map(|name| {
-            let mut candidate = name.clone();
-            let mut suffix = 2;
-            while !used.insert(candidate.clone()) {
-                candidate = format!("{name}#{suffix}");
+    if names.len() <= 16 {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if !out.iter().any(|existing: &String| existing == &name) {
+                out.push(name);
+                continue;
+            }
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{name}#{suffix}");
+                if !out.iter().any(|existing: &String| existing == &candidate) {
+                    out.push(candidate);
+                    break;
+                }
                 suffix += 1;
             }
-            candidate
-        })
-        .collect()
+        }
+        return out;
+    }
+    let mut used = BTreeSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if used.insert(name.clone()) {
+            out.push(name);
+            continue;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{name}#{suffix}");
+            if !used.contains(&candidate) {
+                used.insert(candidate.clone());
+                out.push(candidate);
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    out
 }
 
 /// The semantic error for an `ORDER BY` key that reads values an aggregating
@@ -2655,5 +2680,38 @@ fn column_property(column: &str, property: &str) -> ProjectionExpression {
     ProjectionExpression::ColumnProperty {
         column: column.to_string(),
         property: property.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod unique_projection_names_tests {
+    use super::unique_projection_names;
+
+    #[test]
+    fn unique_projection_names_handles_empty_inline_heap_and_suffix_collisions() {
+        assert!(unique_projection_names(Vec::new()).is_empty());
+
+        // Inline (<= 16) path preserves exact #2/#3 collision resolution.
+        assert_eq!(
+            unique_projection_names(vec!["a".into(), "a#2".into(), "a".into(), "a".into()]),
+            vec!["a", "a#2", "a#3", "a#4"]
+        );
+        assert_eq!(
+            unique_projection_names(vec!["a".into(), "a".into(), "a#2".into()]),
+            vec!["a", "a#2", "a#2#2"]
+        );
+
+        let sixteen: Vec<String> = (0..16).map(|i| format!("c{i}")).collect();
+        assert_eq!(unique_projection_names(sixteen.clone()), sixteen);
+
+        // Heap (> 16) path matches the same collision semantics.
+        let mut seventeen: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+        seventeen[15] = "c1".into();
+        seventeen[16] = "c1#2".into();
+        seventeen.push("c1".into());
+        let resolved = unique_projection_names(seventeen);
+        assert_eq!(resolved[15], "c1#2");
+        assert_eq!(resolved[16], "c1#2#2");
+        assert_eq!(resolved[17], "c1#3");
     }
 }
