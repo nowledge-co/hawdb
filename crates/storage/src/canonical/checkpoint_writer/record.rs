@@ -101,12 +101,18 @@ pub(in crate::canonical) fn relationship_with_preparation(
     )
 }
 
+/// Upper bound on reused per-key scratch text retained across properties/records.
+pub(super) const MAX_REUSED_PROPERTY_KEY_BYTES: usize = 4 * 1024;
+/// Upper bound on reused property-id vector entries retained across records.
+pub(super) const MAX_REUSED_PROPERTY_IDS: usize = 256;
+
 pub(in crate::canonical) struct Planning {
     source: usize,
     property_count: usize,
     prefix: u64,
     length: u64,
     current_id: Option<u32>,
+    has_previous_property: bool,
     previous_property: Option<crate::background::CheckpointText>,
     current_property: Option<crate::background::CheckpointText>,
     ids: Vec<u32>,
@@ -115,6 +121,38 @@ pub(in crate::canonical) struct Planning {
     oversized_admitted: bool,
     body: body::Progress,
     allocation: crate::background::CheckpointDecodeContext,
+}
+
+impl Planning {
+    /// Clears per-record cursor state while keeping bounded admitted scratch
+    /// buffers (`previous_property`, `current_property`, `ids`) for the next
+    /// record. Oversized buffers release their backing before their permit.
+    pub(super) fn reset_for_next_record(&mut self) {
+        self.source = 0;
+        self.property_count = 0;
+        self.prefix = 0;
+        self.length = 0;
+        self.current_id = None;
+        self.has_previous_property = false;
+        if let Some(text) = self.previous_property.as_mut() {
+            text.release_if_larger_than(MAX_REUSED_PROPERTY_KEY_BYTES);
+            text.clear();
+        }
+        if let Some(text) = self.current_property.as_mut() {
+            text.release_if_larger_than(MAX_REUSED_PROPERTY_KEY_BYTES);
+            text.clear();
+        }
+        if self.ids.capacity() > MAX_REUSED_PROPERTY_IDS {
+            let ids = std::mem::take(&mut self.ids);
+            drop(ids);
+            self.allocation.memory = RefCell::default();
+        } else {
+            self.ids.clear();
+        }
+        self.complete = false;
+        self.oversized_admitted = false;
+        self.body = body::Progress::default();
+    }
 }
 
 /// A record larger than the target segment is written alone into an empty
@@ -166,11 +204,12 @@ fn length(
     let prop_count = u32_len(properties.len(), "property map")?;
     let source = properties as *const BTreeMap<String, Value> as usize;
     let state = preparation.get_or_insert_with(|| Planning {
-        source,
-        property_count: properties.len(),
-        prefix,
-        length: prefix + varint_u32_len(prop_count) as u64,
+        source: 0,
+        property_count: 0,
+        prefix: 0,
+        length: 0,
         current_id: None,
+        has_previous_property: false,
         previous_property: None,
         current_property: None,
         ids: Vec::new(),
@@ -182,7 +221,14 @@ fn length(
             memory: RefCell::default(),
         },
     });
-    if state.source != source || state.property_count != properties.len() || state.prefix != prefix
+    if state.source == 0 {
+        state.source = source;
+        state.property_count = properties.len();
+        state.prefix = prefix;
+        state.length = prefix + varint_u32_len(prop_count) as u64;
+    } else if state.source != source
+        || state.property_count != properties.len()
+        || state.prefix != prefix
     {
         return Err(CanonicalSegmentError::Corrupt(
             "retained record property source changed".into(),
@@ -190,84 +236,103 @@ fn length(
     }
     work.classify(|scoped| {
         state.allocation.work = scoped.clone();
-        if state.ids.capacity() == 0 && !properties.is_empty() {
-            let unit = scoped.start_unit()?;
-            state.ids = state
-                .allocation
-                .vector_capacity(properties.len())
-                .map_err(source_error)?;
-            unit.finish();
-        }
-        while state.ids.len() < properties.len() {
-            scoped.checkpoint()?;
-            let selected = match state.previous_property.as_deref() {
-                Some(previous) => properties
-                    .range::<str, _>((
-                        std::ops::Bound::Excluded(previous),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next(),
-                None => properties.first_key_value(),
-            };
-            let (key, value) = selected.ok_or_else(|| {
-                CanonicalSegmentError::Corrupt("captured record property disappeared".into())
-            })?;
-            let id = match state.current_id {
-                Some(id) => id,
-                None => {
-                    let id = dictionary.intern(key)?;
-                    state.current_id = Some(id);
-                    id
-                }
-            };
-            let property = state
-                .current_property
-                .get_or_insert_with(crate::background::CheckpointText::new);
-            while property.len() < key.len() {
-                let start = property.len();
-                let mut end = (start + 64 * 1024).min(key.len());
-                while !key.is_char_boundary(end) {
-                    end -= 1;
-                }
-                property
-                    .append(&key[start..end], scoped)
+        let result = (|| {
+            if state.ids.is_empty() && state.ids.capacity() < properties.len() {
+                let unit = scoped.start_unit()?;
+                // Drop the old backing before releasing its admitted inventory.
+                let old = std::mem::take(&mut state.ids);
+                drop(old);
+                state.allocation.memory = RefCell::default();
+                state.ids = state
+                    .allocation
+                    .vector_capacity(properties.len())
                     .map_err(source_error)?;
+                unit.finish();
             }
-            let value_bytes = value_size(value, scoped)?;
-            let wire = if spills.is_some_and(|spills| spills.should_spill(value_bytes)) {
-                9
-            } else {
-                value_bytes as u64
-            };
-            let length = state
-                .length
-                .checked_add(varint_u32_len(id) as u64)
-                .and_then(|length| length.checked_add(wire))
-                .ok_or_else(|| {
-                    CanonicalSegmentError::Work(scoped.record_failure(
-                        CheckpointWorkError::Allocation {
-                            bytes: u64::MAX,
-                            reason: "canonical record length overflows u64".into(),
-                        },
-                    ))
+            while state.ids.len() < properties.len() {
+                scoped.checkpoint()?;
+                let selected = if state.has_previous_property {
+                    let previous = state.previous_property.as_deref().unwrap_or("");
+                    properties
+                        .range::<str, _>((
+                            std::ops::Bound::Excluded(previous),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                } else {
+                    properties.first_key_value()
+                };
+                let (key, value) = selected.ok_or_else(|| {
+                    CanonicalSegmentError::Corrupt("captured record property disappeared".into())
                 })?;
-            let previous = state.ids.len();
-            let result = state
-                .allocation
-                .push(&mut state.ids, id)
-                .map_err(source_error);
-            // An append can complete before its cancellation is returned. Commit
-            // its logical length once, so the next ordered lookup advances.
-            if state.ids.len() > previous {
-                state.length = length;
-                state.current_id = None;
-                state.previous_property = state.current_property.take();
+                let id = match state.current_id {
+                    Some(id) => id,
+                    None => {
+                        let id = dictionary.intern(key)?;
+                        state.current_id = Some(id);
+                        id
+                    }
+                };
+                let property = state
+                    .current_property
+                    .get_or_insert_with(crate::background::CheckpointText::new);
+                while property.len() < key.len() {
+                    let start = property.len();
+                    let mut end = (start + 64 * 1024).min(key.len());
+                    while !key.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    property
+                        .append(&key[start..end], scoped)
+                        .map_err(source_error)?;
+                }
+                let value_bytes = value_size(value, scoped)?;
+                let wire = if spills.is_some_and(|spills| spills.should_spill(value_bytes)) {
+                    9
+                } else {
+                    value_bytes as u64
+                };
+                let length = state
+                    .length
+                    .checked_add(varint_u32_len(id) as u64)
+                    .and_then(|length| length.checked_add(wire))
+                    .ok_or_else(|| {
+                        CanonicalSegmentError::Work(scoped.record_failure(
+                            CheckpointWorkError::Allocation {
+                                bytes: u64::MAX,
+                                reason: "canonical record length overflows u64".into(),
+                            },
+                        ))
+                    })?;
+                let previous = state.ids.len();
+                let result = state
+                    .allocation
+                    .push(&mut state.ids, id)
+                    .map_err(source_error);
+                // An append can complete before its cancellation is returned. Commit
+                // its logical length once, so the next ordered lookup advances.
+                if state.ids.len() > previous {
+                    state.length = length;
+                    state.current_id = None;
+                    std::mem::swap(&mut state.previous_property, &mut state.current_property);
+                    state.has_previous_property = true;
+                    if let Some(reusable) = state.current_property.as_mut() {
+                        reusable.release_if_larger_than(MAX_REUSED_PROPERTY_KEY_BYTES);
+                        reusable.clear();
+                    }
+                }
+                result?;
             }
-            result?;
-        }
-        scoped.checkpoint()?;
-        state.complete = true;
-        Ok(state.length)
+            scoped.checkpoint()?;
+            state.complete = true;
+            Ok(state.length)
+        })();
+        // Detach the scoped failure handle before classify drops `scoped` so
+        // the slot can be recycled on both success and retryable error paths.
+        // Assign directly rather than calling `rebind` so same-context
+        // restoration does not count as a cross-attempt rebind.
+        state.allocation.work = work.clone();
+        result
     })
     .map_err(|error| match error {
         crate::background::CheckpointOperationError::Work(error) => {

@@ -681,3 +681,79 @@ fn retained_record_body_finishes_many_properties_for_nodes_and_relationships() {
     drop(permit);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+#[test]
+fn planning_reuses_bounded_buffers_handles_empty_key_and_releases_oversized_key() {
+    let ceiling = 16 * 1024 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = CheckpointWorkContext::new(task.clone());
+    let config = CanonicalSegmentConfig::default();
+
+    let big_key = "k".repeat(MAX_REUSED_PROPERTY_KEY_BYTES + 1024);
+    let nodes = [
+        NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([
+                (String::new(), Value::String("empty-key".into())),
+                ("alpha".into(), Value::Int(1)),
+                (big_key, Value::Int(2)),
+                ("zeta".into(), Value::Int(3)),
+            ]),
+        },
+        NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([
+                (String::new(), Value::Int(9)),
+                ("beta".into(), Value::String("ok".into())),
+            ]),
+        },
+    ];
+    let mut expected_dict = PropertyKeyDictionary::default();
+    let expected: Vec<Vec<u8>> = nodes
+        .iter()
+        .map(|node| encode_node_with_property_spills(node, None, Some(&mut expected_dict)).unwrap())
+        .collect();
+
+    let mut dictionary = PropertyKeyDictionary::with_work_context(work.clone());
+    let mut planning = None;
+    for (node, expected_bytes) in nodes.iter().zip(&expected) {
+        let encoded =
+            node_with_preparation(node, None, &mut dictionary, config, &mut planning).unwrap();
+        assert_eq!(&*encoded, expected_bytes.as_slice());
+        drop(encoded);
+        let plan = planning.as_mut().expect("retained planning");
+        plan.reset_for_next_record();
+        // Oversized key buffer must have been released; normal small buffer stays reusable.
+        for text in [&plan.previous_property, &plan.current_property]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                text.capacity() <= MAX_REUSED_PROPERTY_KEY_BYTES,
+                "retained key capacity {} exceeded cap {}",
+                text.capacity(),
+                MAX_REUSED_PROPERTY_KEY_BYTES
+            );
+            assert!(text.is_empty());
+        }
+        assert!(plan.ids.capacity() <= MAX_REUSED_PROPERTY_IDS);
+        assert!(plan.ids.is_empty());
+    }
+    assert_eq!(
+        dictionary.checkpoint.as_ref().unwrap().keys,
+        expected_dict.keys
+    );
+    drop(planning);
+    drop(dictionary);
+    assert_eq!(used(&task, ceiling), 0);
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

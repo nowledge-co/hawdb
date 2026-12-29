@@ -260,7 +260,9 @@ impl State {
             endpoints,
         )?;
         self.payload = None;
-        self.record_plan = None;
+        if let Some(plan) = self.record_plan.as_mut() {
+            plan.reset_for_next_record();
+        }
         self.record_id = None;
         self.record_phase = 0;
         Ok(())
