@@ -1363,11 +1363,15 @@ fn distinct_compact_output_matches_standard_across_limit_spill_and_tight_budget(
                 limit,
                 &mut |row| {
                     match row {
-                        crate::RowRef::Projected(_) => saw_projected += 1,
-                        crate::RowRef::Map(_) => saw_map += 1,
-                        other => panic!("unexpected row variant: {other:?}"),
+                        DistinctOutputRow::OwnedProjected { columns, values } => {
+                            saw_projected += 1;
+                            out.emit_owned_projected(columns, values)?;
+                        }
+                        DistinctOutputRow::Map(values) => {
+                            saw_map += 1;
+                            out.emit(Binding::values(values))?;
+                        }
                     }
-                    out.emit_borrowed(row)?;
                     Ok(BatchControl::Continue)
                 },
             )
@@ -1513,4 +1517,243 @@ fn distinct_compact_output_matches_standard_across_limit_spill_and_tight_budget(
         Err(HawDBError::ResourceBudgetExceeded(_))
     ));
     assert_eq!(tight_used, 0);
+}
+
+#[test]
+fn fused_distinct_project_owned_compact_preserves_order_accounting_and_spill() {
+    use hawdb_core::Catalog;
+    use hawdb_plan_cypher::ProjectionExpression;
+    use hawdb_storage_contracts::{NodeId, NodeRecord};
+
+    struct StaticBindingSource(Vec<Binding>);
+
+    impl BindingBatchSource for StaticBindingSource {
+        fn execute(
+            &mut self,
+            _plan: &PhysicalPlan,
+            _execution_limit: ExecutionLimit,
+            emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            emit(self.0.clone())
+        }
+    }
+
+    struct NoopObserver;
+    impl ExecutionObserver for NoopObserver {}
+
+    let mut cat = Catalog::default();
+    let label = cat.get_or_create_label("Item");
+    let make_binding = |id: u64, tag: &str| {
+        let mut props = BTreeMap::new();
+        props.insert("tag".to_string(), Value::String(tag.to_string()));
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.nodes.insert(
+            "p".to_string(),
+            NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: props,
+            },
+        );
+        binding
+    };
+    let bindings = vec![
+        make_binding(1, "z"),
+        make_binding(2, "a"),
+        make_binding(1, "z"),
+        make_binding(3, "m"),
+        make_binding(4, "k"),
+        make_binding(5, "b"),
+        make_binding(6, "c"),
+    ];
+    let items = vec![
+        Projection {
+            expression: ProjectionExpression::Property {
+                variable: "p".to_string(),
+                property: "tag".to_string(),
+            },
+            name: "z_tag".to_string(),
+        },
+        Projection {
+            expression: ProjectionExpression::Variable {
+                variable: "p".to_string(),
+            },
+            name: "a_node".to_string(),
+        },
+    ];
+    let dummy_inner = PhysicalPlan::NodeProjectionScanExec {
+        variable: "p".to_string(),
+        label: "Item".to_string(),
+        access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+        required_properties: vec!["tag".to_string()],
+        predicate: None,
+        items: Vec::new(),
+    };
+    let project_plan = PhysicalPlan::ProjectExec {
+        input: Box::new(dummy_inner.clone()),
+        items: items.clone(),
+    };
+    let distinct_plan = PhysicalPlan::DistinctExec {
+        input: Box::new(project_plan.clone()),
+    };
+    let directory = Directory::new();
+    let in_mem = ExecutionMemoryConfig {
+        blocking_operator_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+        spill_directory: directory.0.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+
+    // 1. Owned compact output moves `Value::Map` nodes, keeps columns sorted
+    //    ascending (`a_node`, `z_tag`), and accounts exact retained bytes.
+    let run_owned = |memory: &ExecutionMemoryConfig, limit: ExecutionLimit| {
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = NoopObserver;
+        let mut out = crate::result_delivery::QueryOutputAccumulator::new_owned(
+            crate::result_delivery::OutputLimits::default(),
+            memory.query_memory_bytes,
+            &ledger,
+        )
+        .unwrap();
+        let mut saw_owned_compact = 0usize;
+        let mut saw_map = 0usize;
+        let mut source = StaticBindingSource(bindings.clone());
+        let ctx = BlockingExecutionContext {
+            catalog: &cat,
+            memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let res = try_stream_distinct_project_compact_rows(
+            &distinct_plan,
+            &project_plan,
+            &items,
+            &mut source,
+            ctx,
+            limit,
+            &mut |row| {
+                match row {
+                    DistinctOutputRow::OwnedProjected { columns, values } => {
+                        assert_eq!(columns[0].0, "a_node");
+                        assert_eq!(columns[1].0, "z_tag");
+                        assert_eq!(columns[0].1, 0);
+                        assert_eq!(columns[1].1, 1);
+                        saw_owned_compact += 1;
+                        out.emit_owned_projected(columns, values)?;
+                    }
+                    DistinctOutputRow::Map(values) => {
+                        saw_map += 1;
+                        out.emit(Binding::values(values))?;
+                    }
+                }
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("fused distinct+project path should activate");
+        let rows = res.map(|_| out.take_owned_rows().unwrap());
+        drop(out);
+        let used = ledger.snapshot().used_bytes;
+        if let Ok(ref rows) = rows {
+            assert_eq!(used, rows.retained_memory_bytes());
+        }
+        (rows, saw_owned_compact, saw_map, used)
+    };
+
+    let (rows_res, compact_count, map_count, used) =
+        run_owned(&in_mem, ExecutionLimit::unlimited());
+    let rows = rows_res.unwrap();
+    assert_eq!(compact_count, 6);
+    assert_eq!(map_count, 0);
+    assert_eq!(
+        rows.schema().columns(),
+        &["a_node".to_string(), "z_tag".to_string()]
+    );
+    assert_eq!(used, rows.retained_memory_bytes());
+    drop(rows);
+
+    // 2. Borrowed streaming consumer (ReleasedAfterCall) supports binary search
+    //    on sorted columns without cloning row maps.
+    let ledger = QueryMemoryLedger::new(in_mem.query_memory_bytes);
+    let mut borrowed_seen = Vec::new();
+    {
+        let mut consumer = |row: crate::RowRef<'_>| {
+            let tag = row.get("z_tag").unwrap().to_owned_value();
+            let node = row.get("a_node").unwrap();
+            assert!(matches!(node, hawdb_core::ValueRef::Map(_)));
+            borrowed_seen.push(tag);
+            Ok(())
+        };
+        let mut out =
+            crate::result_delivery::QueryOutputAccumulator::new_borrowed_with_budget_option(
+                crate::result_delivery::OutputLimits::default(),
+                in_mem.query_memory_bytes,
+                &ledger,
+                hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
+                crate::result_delivery::StreamDelivery::Incremental,
+                &mut consumer,
+            )
+            .unwrap();
+        let columns = vec![("a_node".to_string(), 0), ("z_tag".to_string(), 1)];
+        let mut node_map = BTreeMap::new();
+        node_map.insert("id".to_string(), Value::Int(1));
+        out.emit_owned_projected(
+            &columns,
+            vec![Value::Map(node_map), Value::String("z".into())],
+        )
+        .unwrap();
+    }
+    assert_eq!(borrowed_seen, vec![Value::String("z".into())]);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // 3. LIMIT 0 and duplicate column names fall back (return None).
+    let observer = NoopObserver;
+    let mut source = StaticBindingSource(bindings.clone());
+    let ctx = BlockingExecutionContext {
+        catalog: &cat,
+        memory: &in_mem,
+        memory_ledger: &ledger,
+        task_context: None,
+        observer: &observer,
+        graph: None,
+    };
+    assert!(try_stream_distinct_project_compact_rows(
+        &distinct_plan,
+        &project_plan,
+        &items,
+        &mut source,
+        ctx,
+        ExecutionLimit {
+            output_rows: Some(0)
+        },
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .is_none());
+    let dup_items = vec![items[0].clone(), items[0].clone()];
+    let dup_plan = PhysicalPlan::ProjectExec {
+        input: Box::new(dummy_inner),
+        items: dup_items.clone(),
+    };
+    assert!(try_stream_distinct_project_compact_rows(
+        &distinct_plan,
+        &dup_plan,
+        &dup_items,
+        &mut source,
+        ctx,
+        ExecutionLimit::unlimited(),
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .is_none());
+
+    // 4. Forced spill falls back to `DistinctOutputRow::Map`.
+    let spill_mem = ExecutionMemoryConfig {
+        blocking_operator_bytes: NonZeroUsize::new(2048).unwrap(),
+        spill_directory: directory.0.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let (spill_res, spill_compact, spill_map, _) =
+        run_owned(&spill_mem, ExecutionLimit::unlimited());
+    assert_eq!(spill_res.unwrap().len(), 6);
+    assert_eq!(spill_compact, 0);
+    assert_eq!(spill_map, 6);
 }
