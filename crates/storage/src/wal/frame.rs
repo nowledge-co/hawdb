@@ -167,10 +167,31 @@ pub fn decode_binary_wal_header(bytes: &[u8]) -> Result<(u64, u64)> {
 /// bytes to append, including any zero-filled trailer needed to reach the
 /// next block boundary first.
 pub fn frame_binary_wal_record(generation: u64, payload: &[u8], position: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame_binary_wal_record_into(generation, payload, position, &mut out);
+    out
+}
+
+/// Frames one record payload into `out` (clearing any prior bytes first),
+/// preserving any existing capacity for reuse (#2161). Output is byte-identical
+/// to [`frame_binary_wal_record`].
+pub fn frame_binary_wal_record_into(
+    generation: u64,
+    payload: &[u8],
+    position: u64,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
     let mut block_pos = (position % WAL_BLOCK_BYTES as u64) as usize;
-    let mut out = Vec::with_capacity(
-        payload.len() + 2 * WAL_FRAGMENT_HEADER_BYTES + WAL_FRAGMENT_HEADER_BYTES,
-    );
+    let payload_per_block = WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES;
+    let max_fragments = payload.len() / payload_per_block + 2;
+    let needed = payload
+        .len()
+        .saturating_add(max_fragments.saturating_mul(WAL_FRAGMENT_HEADER_BYTES))
+        .saturating_add(WAL_FRAGMENT_HEADER_BYTES);
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
     if WAL_BLOCK_BYTES - block_pos < WAL_FRAGMENT_HEADER_BYTES {
         out.resize(out.len() + (WAL_BLOCK_BYTES - block_pos), 0);
         block_pos = 0;
@@ -194,7 +215,7 @@ pub fn frame_binary_wal_record(generation: u64, payload: &[u8], position: u64) -
         out.extend_from_slice(&generation.to_le_bytes());
         out.extend_from_slice(chunk);
         if rest.is_empty() {
-            return out;
+            return;
         }
         remaining = rest;
         first = false;
@@ -1051,5 +1072,36 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("WAL record byte limit exceeded"));
+    }
+
+    #[test]
+    fn frame_binary_wal_record_into_matches_and_reuses_capacity() {
+        let positions = [
+            0u64,
+            17,
+            (WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES) as u64,
+            (WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES + 1) as u64,
+            (WAL_BLOCK_BYTES - 1) as u64,
+            WAL_BLOCK_BYTES as u64,
+        ];
+        let payloads = [
+            vec![],
+            vec![0x11; 32],
+            vec![0x22; WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES],
+            vec![0x33; WAL_BLOCK_BYTES * 2 + 123],
+        ];
+        let mut scratch = Vec::with_capacity(WAL_BLOCK_BYTES * 4);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+        for &position in &positions {
+            for payload in &payloads {
+                scratch.extend_from_slice(&[0xff; 9]);
+                let expected = frame_binary_wal_record(42, payload, position);
+                frame_binary_wal_record_into(42, payload, position, &mut scratch);
+                assert_eq!(scratch, expected, "pos={position} len={}", payload.len());
+                assert_eq!(scratch.as_ptr(), initial_ptr);
+                assert_eq!(scratch.capacity(), initial_cap);
+            }
+        }
     }
 }
