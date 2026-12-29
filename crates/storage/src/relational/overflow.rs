@@ -39,6 +39,7 @@ pub use exact::{
     DEFAULT_RELATIONAL_OVERFLOW_REFERENCE_SORT_MEMORY_BYTES,
     DEFAULT_RELATIONAL_OVERFLOW_REFERENCE_SPILL_BYTES,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use publication::StreamingOverflowBulkWriter;
 pub use publication::{
     relational_overflow_descriptor_file, relational_overflow_extent_file,

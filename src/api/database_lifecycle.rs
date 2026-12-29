@@ -10,6 +10,7 @@ impl Database {
         Self::default()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn clone_schema_snapshot(
         &self,
     ) -> Result<(Catalog, hawdb_storage::relational::RelationalState)> {

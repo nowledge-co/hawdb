@@ -20,6 +20,7 @@ use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod bulk;
 mod inputs;
 mod manifest;
@@ -28,6 +29,7 @@ pub use inputs::{RelationalOverflowInputs, RelationalOverflowInputsIter};
 mod publisher;
 mod reader;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use bulk::StreamingOverflowBulkWriter;
 pub use publisher::RelationalOverflowPublisher;
 pub use reader::RelationalOverflowRootReader;

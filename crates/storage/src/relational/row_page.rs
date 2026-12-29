@@ -94,6 +94,7 @@ pub use publication::{
     DEFAULT_RELATIONAL_ROW_PAGE_ROOT_PAGES, DEFAULT_RELATIONAL_ROW_PAGE_TABLES,
     DEFAULT_RELATIONAL_ROW_PAGE_TARGET_BYTES, RELATIONAL_ROW_PAGE_MANIFEST_FILE,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use publication::{BulkTableRootInput, StreamingRowPageBulkWriter};
 pub use recovery::RelationalRowPageRecoveryStatus;
 pub(crate) use snapshot::ProjectedPointReadRequest as CheckpointSnapshotPointRequest;

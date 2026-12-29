@@ -31,8 +31,9 @@
 //!    HawDB database directory opened by [`crate::Database::open`] or
 //!    [`crate::EmbeddedStore::open`].
 
-use crate::{Database, HawDBError, Result, Value};
+use crate::{Database, HawDBError, Result, SchemaMigrationRegistry, SchemaMigrationReport, Value};
 use hawdb_core::Uuid;
+use hawdb_relational::system_schema::ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE;
 use hawdb_storage::relational::{RelationalScalarType, RelationalValue};
 use std::path::PathBuf;
 
@@ -123,24 +124,71 @@ impl PhysicalBulkImportBuilder {
         Ok(())
     }
 
+    /// Applies system schema migration registries (SQL tables, indexes, and
+    /// Cypher graph indexes/constraints) against the builder's schema catalog.
+    ///
+    /// Recorded migration rows in `hawdb_schema_migrations` are automatically
+    /// persisted into generation-1 relational row pages when
+    /// [`Self::into_writers`] is called, so reopening with the same registries
+    /// is idempotent and performs no schema writes.
+    pub fn apply_schema_migration_registries(
+        &mut self,
+        registries: &[SchemaMigrationRegistry],
+    ) -> Result<Vec<SchemaMigrationReport>> {
+        self.schema_db.apply_schema_migration_registries(registries)
+    }
+
     /// Freezes registered DDL schemas, creates the exclusive staging directory,
     /// and returns independent [`RelationalBulkWriter`], [`GraphBulkWriter`],
     /// and [`PhysicalBulkImportSealer`] handles.
+    ///
+    /// If [`Self::apply_schema_migration_registries`] was called, the
+    /// `hawdb_schema_migrations` table is automatically populated and finished
+    /// on the returned [`RelationalBulkWriter`].
     pub fn into_writers(
-        self,
+        mut self,
     ) -> Result<(
         RelationalBulkWriter,
         GraphBulkWriter,
         PhysicalBulkImportSealer,
     )> {
         let (catalog, relational_schemas) = self.schema_db.clone_schema_snapshot()?;
+        let migration_rows = if let Some(table_schema) =
+            relational_schemas.table_schema(ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE)
+        {
+            let output = self.schema_db.query_sql(&format!(
+                "SELECT migration_id, owner, version, name, checksum FROM {ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE}"
+            ))?;
+            let col_types: Vec<RelationalScalarType> =
+                table_schema.columns.iter().map(|c| c.scalar_type).collect();
+            let mut rows = Vec::with_capacity(output.rows.len());
+            for row in output.rows {
+                let mut values = Vec::with_capacity(table_schema.columns.len());
+                for (column, &scalar_type) in table_schema.columns.iter().zip(col_types.iter()) {
+                    let value = row.get(&column.name).cloned().unwrap_or(Value::Null);
+                    values.push(coerce_value_for_column(value, scalar_type)?);
+                }
+                rows.push(values);
+            }
+            Some(rows)
+        } else {
+            None
+        };
         let session = hawdb_storage::physical_bulk_import::PhysicalBulkImportSession::new(
             &self.target_dir,
             relational_schemas,
             catalog,
             self.options,
         )?;
-        session.into_writers()
+        let (mut relational, graph, sealer) = session.into_writers()?;
+        if let Some(rows) = migration_rows {
+            let mut table = relational.begin_table(ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE)?;
+            for row in rows {
+                table.push_row(row)?;
+            }
+            table.finish()?;
+        }
+        Ok((relational, graph, sealer))
     }
 }
 

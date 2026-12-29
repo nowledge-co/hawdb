@@ -674,3 +674,127 @@ fn parallel_three_plane_embedded_store_open_with_search_projection() {
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn apply_schema_migration_registries_and_column_defaults_reopen_idempotently() {
+    use crate::embedded_store::{EmbeddedStore, EmbeddedStoreOpenOptions, GraphMode};
+    use crate::{SchemaMigration, SchemaMigrationRegistry};
+
+    let root = unique_test_dir("registries");
+    let graph_dir = root.join("graph");
+    let sql_registry = SchemaMigrationRegistry::new(
+        "app.content",
+        [SchemaMigration::new(
+            1,
+            "content_v1",
+            [
+                "CREATE TABLE docs (doc_id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)",
+                "CREATE INDEX idx_docs_body ON docs (body)",
+            ],
+        )],
+    );
+    let graph_registry = SchemaMigrationRegistry::new(
+        "app.graph_indexes",
+        [
+            SchemaMigration::new(1, "graph_key_indexes_v1", Vec::<&str>::new())
+                .with_cypher(["CREATE INDEX ON :Memory(id)"]),
+        ],
+    );
+
+    let mut builder =
+        PhysicalBulkImportBuilder::new(&graph_dir, PhysicalBulkImportOptions::default());
+    let applied = builder
+        .apply_schema_migration_registries(&[sql_registry.clone(), graph_registry.clone()])
+        .unwrap();
+    assert_eq!(applied.len(), 2);
+    assert_eq!(applied[0].applied_versions, vec![1]);
+    assert_eq!(applied[1].applied_versions, vec![1]);
+    builder
+        .execute_cypher_ddl(
+            "CREATE PROPERTY ON NODE TABLE Memory(pagerank_score) TYPE ANY DEFAULT 0.0",
+        )
+        .unwrap();
+
+    let (mut rel_writer, mut graph_writer, sealer) = builder.into_writers().unwrap();
+    let mut docs = rel_writer.begin_table("docs").unwrap();
+    docs.push_row(vec![
+        RelationalValue::Text("d1".into()),
+        RelationalValue::Text("hello".into()),
+    ])
+    .unwrap();
+    docs.finish().unwrap();
+    let rel_out = rel_writer.finish().unwrap();
+
+    graph_writer
+        .push_node(
+            &["Memory"],
+            BTreeMap::from([
+                ("id".to_string(), Value::String("m1".into())),
+                ("pagerank_score".to_string(), Value::Float(1.5)),
+            ]),
+        )
+        .unwrap();
+    let graph_out = graph_writer.finish().unwrap();
+    sealer.seal(rel_out, graph_out).unwrap();
+
+    // Verify read-only open works immediately against freshly sealed
+    // generation-1 bulk artifacts (engine schema already seeded, empty WAL).
+    let ro_config = DatabaseConfig {
+        read_only: true,
+        recovery_mode: crate::RecoveryMode::Strict,
+        ..ooc_authoritative_config()
+    };
+    let mut ro_db = Database::open_with_config(&graph_dir, ro_config).unwrap();
+    assert_eq!(
+        sql_scalar_i64(ro_db.query_sql("SELECT COUNT(*) FROM docs").unwrap()),
+        1
+    );
+    drop(ro_db);
+
+    let options = EmbeddedStoreOpenOptions::graph_only(&graph_dir, GraphMode::WritableCutover)
+        .with_database_config(ooc_authoritative_config())
+        .with_system_schema_registry(sql_registry)
+        .with_system_schema_registry(graph_registry);
+    let (mut store, report) = EmbeddedStore::open_with_options(options).unwrap();
+    for upgrade in &report.system_schema_upgrades {
+        assert!(
+            upgrade.applied_versions.is_empty(),
+            "expected no pending migrations for {}, got {:?}",
+            upgrade.owner,
+            upgrade.applied_versions
+        );
+    }
+    assert_eq!(
+        store.graph_mut().database_mut().commit_epoch().unwrap(),
+        1,
+        "idempotent reopen with matching registries must not advance commit_epoch"
+    );
+    assert_eq!(
+        single_scalar_value(
+            store
+                .graph_mut()
+                .database_mut()
+                .query("MATCH (m:Memory {id: 'm1'}) RETURN m.pagerank_score")
+                .unwrap()
+        ),
+        Value::Float(1.5)
+    );
+    // Verify newly created Memory without pagerank_score receives the declared default 0.0.
+    store
+        .graph_mut()
+        .database_mut()
+        .query("CREATE (:Memory {id: 'm2'})")
+        .unwrap();
+    assert_eq!(
+        single_scalar_value(
+            store
+                .graph_mut()
+                .database_mut()
+                .query("MATCH (m:Memory {id: 'm2'}) RETURN m.pagerank_score")
+                .unwrap()
+        ),
+        Value::Float(0.0)
+    );
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}

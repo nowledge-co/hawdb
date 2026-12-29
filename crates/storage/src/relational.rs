@@ -37,9 +37,10 @@ mod materialized_view;
 mod numeric_expression;
 pub(crate) use index_range::EncodedRelationalIndexRange;
 pub use index_range::{RelationalIndexBound, RelationalIndexBounds};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use index_shadow::relational_schema_digest;
 pub(crate) use index_shadow::{
-    relational_schema_digest, IndexReadAdmission, IndexReadCharge, IndexReadObserver,
-    IndexReadPreflightError,
+    IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
 pub(crate) use materialized_view::{
     decode_search_document_ordinal, search_index_bounds_key, search_index_bounds_upper_key,
@@ -70,6 +71,7 @@ pub use numeric_expression::{
 };
 mod admitted_point;
 mod ordered_key;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use ordered_key::encode_ordered_relational_key;
 mod primary_key_range;
 #[doc(hidden)]
@@ -164,6 +166,7 @@ pub(crate) use index_shadow::{
     relational_index_recovery_manifest_generation_file, relational_index_recovery_prefix_file,
     schema_digest_for_binding,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use overflow::{protected_column_positions, StreamingOverflowBulkWriter};
 pub use overflow::{
     relational_overflow_descriptor_file, relational_overflow_extent_file,
@@ -189,6 +192,7 @@ pub(crate) use recovery::{PreparedRelationalRecoverySelector, RELATIONAL_RECOVER
 pub use recovery::{
     RelationalRecoveryFence, RelationalRecoverySourceBuilder, RelationalRecoverySourceIdentity,
 };
+pub(crate) use row_page::relational_row_delta_prefix_file;
 pub use row_page::{
     relational_row_delta_manifest_generation_file, relational_row_delta_run_file,
     relational_row_page_artifact_file, relational_row_page_manifest_generation_file,
@@ -239,9 +243,8 @@ pub use row_page::{
     DEFAULT_RELATIONAL_ROW_SNAPSHOT_OVERLAY_ENTRIES, RELATIONAL_ROW_DELTA_MANIFEST_FILE,
     RELATIONAL_ROW_PAGE_MANIFEST_FILE,
 };
-pub(crate) use row_page::{
-    relational_row_delta_prefix_file, BulkTableRootInput, StreamingRowPageBulkWriter,
-};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use row_page::{BulkTableRootInput, StreamingRowPageBulkWriter};
 
 pub const DEFAULT_MAX_RELATIONAL_MUTATION_ROWS: usize = 250_000;
 pub const DEFAULT_MAX_RELATIONAL_MUTATION_BYTES: usize = 64 * 1024 * 1024;
