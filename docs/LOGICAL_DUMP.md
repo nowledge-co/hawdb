@@ -209,8 +209,8 @@ take file names from the manifest, never by listing the directory.
   `[{"name": "events_text", "column": "text", "analyzer": "cjk_ngram"}]`
   (or `"unicode_fold"`, `"english"`, `"german"`, `"french"`, `"spanish"`,
   `"italian"`, `"portuguese"`, `"dutch"`, `"swedish"`, `"german_compound"`,
-  `"dutch_compound"`, `"swedish_compound"`, `"chinese"`, `"japanese"`, or
-  `"korean"`).
+  `"dutch_compound"`, `"swedish_compound"`, `"chinese"`, `"japanese"`,
+  `"korean"`, `"malayalam"`, or `"tamil"`).
   The field is omitted when a table has none. An index name shares the
   relation namespace, so it never equals a table name or another search
   index's name; `verify` refuses a dump that breaks this or names a column

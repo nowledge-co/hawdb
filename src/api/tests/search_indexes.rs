@@ -2987,3 +2987,199 @@ fn search_index_korean_jeju_bidirectional_ranking_and_reopen() {
     }
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn search_index_indic_analyzers_oracle_persistence_and_dump() {
+    let path = unique_test_dir("indic-analyzers");
+    let cases = [
+        (
+            "malayalam",
+            SearchIndexAnalyzer::Malayalam,
+            vec![
+                (1i64, "കേരളം മനോഹരമാണ്"),
+                (2, "അവന\u{0D4D}\u{200D} കൊച്ചി സന്ദർശിച്ചു"),
+                (3, "വീടുകളിൽ വിഷയങ്ങൾ"),
+            ],
+            vec![
+                ("കേരളത്തിൽ", vec![1]),
+                ("കേരളത്തിന്റെ", vec![1]),
+                ("അവൻ", vec![2]),
+                ("ക\u{0D46}\u{0D3E}ച്ചി", vec![2]),
+                ("വീട്", vec![3]),
+                ("വിഷയം", vec![3]),
+            ],
+        ),
+        (
+            "tamil",
+            SearchIndexAnalyzer::Tamil,
+            vec![
+                (1i64, "தமிழ்நாடு அழகானது"),
+                (2, "ஶ்ரீ புத்தகங்கள்"),
+                (3, "மலை மற்றும் தலை"),
+            ],
+            vec![
+                ("தமிழ்நாட்டில்", vec![1]),
+                ("ஸ்ரீ", vec![2]),
+                ("புத்தகம்", vec![2]),
+                ("மலை", vec![3]),
+                ("தலை", vec![3]),
+            ],
+        ),
+    ];
+    type QueryScores = Vec<(String, Vec<(i64, f64)>)>;
+    let expected_by_case: Vec<QueryScores> = {
+        let mut db = Database::open(&path).unwrap();
+        let mut collected = Vec::new();
+        for (lang, analyzer, docs, queries) in &cases {
+            let tbl = format!("indic_{lang}");
+            let idx = format!("idx_{lang}");
+            db.query_sql(&format!(
+                "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, body TEXT)"
+            ))
+            .unwrap();
+            db.query_sql(&format!(
+                "CREATE SEARCH INDEX {idx} ON {tbl} (body) WITH (analyzer = '{lang}')"
+            ))
+            .unwrap();
+            for (id, body) in docs {
+                db.query_sql(&format!(
+                    "INSERT INTO {tbl} (id, body) VALUES ({id}, '{body}')"
+                ))
+                .unwrap();
+            }
+            let mut per_query = Vec::new();
+            for (query, want_ids) in queries {
+                let res = db
+                    .query_sql(&format!(
+                        "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                    ))
+                    .unwrap();
+                let actual: Vec<(i64, f64)> = res
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect();
+                assert_eq!(ids(&actual), *want_ids, "lang={lang} query={query}");
+                let mut oracle = Vec::new();
+                let qterms = analyzer.query_terms(query);
+                let mut doc_terms = Vec::new();
+                let mut df = std::collections::BTreeMap::<String, usize>::new();
+                let mut total_len = 0_u64;
+                for (id, body) in docs {
+                    let (terms, len) = analyzer.document_terms::<()>(body, |_| Ok(())).unwrap();
+                    total_len += len;
+                    for term in terms.keys() {
+                        *df.entry(term.clone()).or_default() += 1;
+                    }
+                    doc_terms.push((*id, terms, len));
+                }
+                let n = docs.len() as f64;
+                let avgdl = total_len as f64 / n;
+                for (id, terms, len) in doc_terms {
+                    let mut score = 0.0;
+                    for q in &qterms {
+                        if let Some(&tf) = terms.get(q) {
+                            let d = df.get(q).copied().unwrap_or(0) as f64;
+                            let idf = ((n - d + 0.5) / (d + 0.5)).ln_1p();
+                            let tf = tf as f64;
+                            let norm = 1.2 * (1.0 - 0.75 + 0.75 * len as f64 / avgdl);
+                            score += idf * (tf * (1.2 + 1.0)) / (tf + norm);
+                        }
+                    }
+                    if score > 0.0 {
+                        oracle.push((id, score));
+                    }
+                }
+                oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                assert_eq!(ids(&actual), ids(&oracle), "lang={lang} query={query}");
+                for ((_, a), (_, e)) in actual.iter().zip(&oracle) {
+                    assert_eq!(a.to_bits(), e.to_bits(), "lang={lang} query={query}");
+                }
+                per_query.push(((*query).to_owned(), actual));
+            }
+            collected.push(per_query);
+        }
+        collected
+    };
+
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        for (case_idx, (lang, _, _, _)) in cases.iter().enumerate() {
+            let idx = format!("idx_{lang}");
+            for (query, expected) in &expected_by_case[case_idx] {
+                let res = db
+                    .query_sql(&format!(
+                        "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                    ))
+                    .unwrap();
+                let actual: Vec<(i64, f64)> = res
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect();
+                assert_eq!(
+                    &actual, expected,
+                    "checkpoint={checkpoint} lang={lang} query={query}"
+                );
+            }
+        }
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    for (case_idx, (lang, _, _, _)) in cases.iter().enumerate() {
+        let idx = format!("idx_{lang}");
+        let defs = imported
+            .query_sql(&format!(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = '{idx}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            defs.rows[0]["indexdef"],
+            Value::String(format!(
+                "CREATE SEARCH INDEX \"{idx}\" ON public.\"indic_{lang}\" (\"body\") WITH (analyzer = '{lang}')"
+            ))
+        );
+        for (query, expected) in &expected_by_case[case_idx] {
+            let res = imported
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                ))
+                .unwrap();
+            let actual: Vec<(i64, f64)> = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                        panic!("unexpected row {row:?}");
+                    };
+                    (*id, *score)
+                })
+                .collect();
+            assert_eq!(&actual, expected, "dump lang={lang} query={query}");
+        }
+    }
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}

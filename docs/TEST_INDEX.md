@@ -1670,6 +1670,7 @@ unit lane owns the `cjk_ngram`, `unicode_fold`, language stemming, and CJK analy
 `unicode_fold_streams_document_terms_and_refuses_oversized_cjk`,
 `language_analyzers_stem_multilingual_text_and_preserve_nfd_and_cjk`,
 `cjk_analyzers_round_trip_tags_and_normalize`,
+`indic_analyzers_round_trip_tags_and_normalize`,
 `analyzer_streams_document_terms_and_matches_materialized_tokens` and
 `analyzer_refuses_large_cjk_document_before_expanding_it`, which observes the
 thread's allocations with `test_allocator` and requires refusal of a
