@@ -496,6 +496,70 @@ impl KeyMemory {
         Ok(PreparedKey { values, allocation })
     }
 
+    /// Evaluates simple node-property / id / literal grouping keys straight
+    /// from a borrowed resident [`NodeRecord`] without cloning the node's
+    /// labels, property map, or property-name strings (#2341).
+    pub(crate) fn group_by_borrowed_node(
+        &self,
+        items: &[Projection],
+        node: &hawdb_storage_contracts::NodeRecord,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<PreparedKey<GroupKey>> {
+        runtime_checkpoint(task_context)?;
+        let mut allocation = self.preparation.reserve(
+            items
+                .len()
+                .saturating_mul(std::mem::size_of::<GroupKeyValue>()),
+        )?;
+        fn eval_simple<'a>(
+            expression: &'a ProjectionExpression,
+            node: &'a hawdb_storage_contracts::NodeRecord,
+        ) -> ProjectedValue<'a> {
+            match expression {
+                ProjectionExpression::Property { property, .. } => node
+                    .properties
+                    .get(property)
+                    .map(ProjectedValue::borrowed)
+                    .unwrap_or_else(|| ProjectedValue::scalar(Value::Null)),
+                ProjectionExpression::Id { .. } => {
+                    ProjectedValue::scalar(Value::Int(node.id.0 as i64))
+                }
+                ProjectionExpression::Literal(value) => ProjectedValue::borrowed(value),
+                _ => unreachable!("fused resident node-scan aggregate checks simple expressions"),
+            }
+        }
+        let values = match items {
+            [] => GroupKey::Empty,
+            [item] => {
+                runtime_checkpoint(task_context)?;
+                let value = eval_simple(&item.expression, node);
+                if value.requires_materialization_checkpoint() {
+                    runtime_checkpoint(task_context)?;
+                }
+                let key = GroupKeyValue::Value(value.into_owned_accounted(&mut allocation)?);
+                run_after_key_test_hook();
+                GroupKey::Single(key)
+            }
+            _ => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    runtime_checkpoint(task_context)?;
+                    let value = eval_simple(&item.expression, node);
+                    if value.requires_materialization_checkpoint() {
+                        runtime_checkpoint(task_context)?;
+                    }
+                    values.push(GroupKeyValue::Value(
+                        value.into_owned_accounted(&mut allocation)?,
+                    ));
+                    run_after_key_test_hook();
+                }
+                GroupKey::Many(values)
+            }
+        };
+        runtime_checkpoint(task_context)?;
+        Ok(PreparedKey { values, allocation })
+    }
+
     pub(crate) fn sort(
         &self,
         items: &[SortItem],

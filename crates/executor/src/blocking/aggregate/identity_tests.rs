@@ -298,3 +298,259 @@ fn spill_key_codec_round_trips_records_and_refuses_misplaced_slots() {
         .insert("3".to_string(), node.as_ref().clone());
     assert!(compact::decode_compact_group_binding(5, collision, 1).is_err());
 }
+
+#[test]
+fn fused_resident_node_scan_aggregate_matches_source_and_accounts_memory() {
+    use crate::batch::tests::store::ReadFixture;
+    use hawdb_storage_contracts::scan::ScanPruningReport;
+    use std::cell::Cell;
+
+    struct RecordingObserver {
+        reports: Cell<usize>,
+        last_output_count: Cell<usize>,
+    }
+    impl ExecutionObserver for RecordingObserver {
+        fn record_scan_pruning_report(&self, report: ScanPruningReport) {
+            self.reports.set(self.reports.get() + 1);
+            self.last_output_count.set(report.output_count);
+        }
+    }
+    struct PanicIfCalled;
+    impl BindingBatchSource for PanicIfCalled {
+        fn execute(
+            &mut self,
+            _: &PhysicalPlan,
+            _: ExecutionLimit,
+            _: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            panic!("fused resident node-scan aggregate must not call source.execute");
+        }
+    }
+
+    let mut cat = Catalog::default();
+    let label = cat.get_or_create_label("Person");
+    let mut nodes = Vec::new();
+    for i in 0..48u64 {
+        let mut props = BTreeMap::from([("grp".to_string(), Value::Int((i % 4) as i64))]);
+        if i % 7 == 0 {
+            props.insert("tag".to_string(), Value::Null);
+        } else if i % 9 != 0 {
+            props.insert("tag".to_string(), Value::String(format!("tag_{}", i % 5)));
+        }
+        nodes.push(NodeRecord {
+            id: NodeId(i + 1),
+            labels: [label].into_iter().collect(),
+            properties: props,
+        });
+    }
+    let fixture = ReadFixture {
+        nodes: nodes.clone(),
+        allow_borrowed_scan: true,
+        supports_projected_node_scans: true,
+        ..Default::default()
+    };
+    let group_keys = vec![Projection {
+        expression: ProjectionExpression::Property {
+            variable: "p".to_string(),
+            property: "grp".to_string(),
+        },
+        name: "g".to_string(),
+    }];
+    let items = vec![
+        Aggregation {
+            function: AggregateFunction::Count,
+            target: AggregateTarget::Property {
+                variable: "p".to_string(),
+                property: "tag".to_string(),
+            },
+            distinct: true,
+            name: "c".to_string(),
+        },
+        Aggregation {
+            function: AggregateFunction::Count,
+            target: AggregateTarget::All,
+            distinct: false,
+            name: "n".to_string(),
+        },
+        Aggregation {
+            function: AggregateFunction::Count,
+            target: AggregateTarget::Expression(ProjectionExpression::Id {
+                variable: "p".to_string(),
+            }),
+            distinct: true,
+            name: "ids".to_string(),
+        },
+        Aggregation {
+            function: AggregateFunction::Count,
+            target: AggregateTarget::Expression(ProjectionExpression::Literal(Value::Int(1))),
+            distinct: false,
+            name: "lits".to_string(),
+        },
+    ];
+    let scan_plan = PhysicalPlan::SeqNodeScan {
+        variable: "p".to_string(),
+        label: "Person".to_string(),
+    };
+
+    let run_case =
+        |fused: bool, memory: &ExecutionMemoryConfig, task_context: Option<&RuntimeTaskContext>| {
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let observer = RecordingObserver {
+                reports: Cell::new(0),
+                last_output_count: Cell::new(0),
+            };
+            let mut out = Vec::new();
+            let ctx = BlockingExecutionContext {
+                catalog: &cat,
+                memory,
+                memory_ledger: &ledger,
+                task_context,
+                observer: &observer,
+                graph: fused.then_some(&fixture as &dyn crate::store::GraphExecutionRead),
+            };
+            let result = if fused {
+                let mut source = PanicIfCalled;
+                stream_grouped_aggregate_batches(
+                    &scan_plan,
+                    &group_keys,
+                    &items,
+                    GraphGroupKeys::Values,
+                    &mut source,
+                    ctx,
+                    ExecutionLimit::unlimited(),
+                    &mut |batch| {
+                        out.extend(batch);
+                        Ok(BatchControl::Continue)
+                    },
+                )
+            } else {
+                let mut batch = BindingBatch::with_capacity(nodes.len());
+                for node in &nodes {
+                    let mut binding = Binding::values(BTreeMap::new());
+                    binding.nodes.insert("p".to_string(), node.clone());
+                    batch.push(binding);
+                }
+                let mut source = Rows(vec![batch]);
+                stream_grouped_aggregate_batches(
+                    &scan_plan,
+                    &group_keys,
+                    &items,
+                    GraphGroupKeys::Values,
+                    &mut source,
+                    ctx,
+                    ExecutionLimit::unlimited(),
+                    &mut |batch| {
+                        out.extend(batch);
+                        Ok(BatchControl::Continue)
+                    },
+                )
+            };
+            out.sort_by_key(|b| match b.values.get("g") {
+                Some(Value::Int(v)) => *v,
+                _ => i64::MIN,
+            });
+            (
+                result.map(|_| out),
+                ledger.snapshot().used_bytes,
+                observer.reports.get(),
+                observer.last_output_count.get(),
+            )
+        };
+
+    // 1. In-memory parity + ScanPruningReport + zero ledger leak.
+    let mem = ExecutionMemoryConfig::default();
+    let (fused_rows, fused_used, reports, count) = run_case(true, &mem, None);
+    let (ref_rows, ref_used, _, _) = run_case(false, &mem, None);
+    assert_eq!(fused_used, 0);
+    assert_eq!(ref_used, 0);
+    assert_eq!(reports, 1);
+    assert_eq!(count, nodes.len());
+    assert_eq!(fused_rows.unwrap(), ref_rows.unwrap());
+
+    // 2. Tight-budget spill path parity + zero ledger leak.
+    let tight = ExecutionMemoryConfig {
+        blocking_operator_bytes: NonZeroUsize::new(4096).unwrap(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let (fused_spill, fused_spill_used, _, _) = run_case(true, &tight, None);
+    let (ref_spill, ref_spill_used, _, _) = run_case(false, &tight, None);
+    assert_eq!(fused_spill_used, 0);
+    assert_eq!(ref_spill_used, 0);
+    assert_eq!(fused_spill.unwrap(), ref_spill.unwrap());
+
+    // 4. All-count-distinct duplicate-hit fast path (`contains_borrowed`) parity + zero leak.
+    let single_distinct = [items[0].clone()];
+    let run_single = |fused: bool| {
+        let ledger = QueryMemoryLedger::new(mem.query_memory_bytes);
+        let observer = RecordingObserver {
+            reports: Cell::new(0),
+            last_output_count: Cell::new(0),
+        };
+        let mut out = Vec::new();
+        let ctx = BlockingExecutionContext {
+            catalog: &cat,
+            memory: &mem,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: fused.then_some(&fixture as &dyn crate::store::GraphExecutionRead),
+        };
+        if fused {
+            let mut source = PanicIfCalled;
+            stream_grouped_aggregate_batches(
+                &scan_plan,
+                &group_keys,
+                &single_distinct,
+                GraphGroupKeys::Values,
+                &mut source,
+                ctx,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    out.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+        } else {
+            let mut batch = BindingBatch::with_capacity(nodes.len());
+            for node in &nodes {
+                let mut binding = Binding::values(BTreeMap::new());
+                binding.nodes.insert("p".to_string(), node.clone());
+                batch.push(binding);
+            }
+            let mut source = Rows(vec![batch]);
+            stream_grouped_aggregate_batches(
+                &scan_plan,
+                &group_keys,
+                &single_distinct,
+                GraphGroupKeys::Values,
+                &mut source,
+                ctx,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    out.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+        }
+        out.sort_by_key(|b| match b.values.get("g") {
+            Some(Value::Int(v)) => *v,
+            _ => i64::MIN,
+        });
+        (out, ledger.snapshot().used_bytes)
+    };
+    let (fused_d, used_fd) = run_single(true);
+    let (ref_d, used_rd) = run_single(false);
+    assert_eq!(used_fd, 0);
+    assert_eq!(used_rd, 0);
+    assert_eq!(fused_d, ref_d);
+
+    // 3. Cancelled RuntimeTaskContext stops cleanly and settles ledger to zero.
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    token.cancel();
+    let stopped = hawdb_core::RuntimeTaskContext::new(token, None);
+    let (cancel_res, cancel_used, _, _) = run_case(true, &mem, Some(&stopped));
+    assert!(matches!(cancel_res, Err(HawDBError::RuntimeTaskStopped(_))));
+    assert_eq!(cancel_used, 0);
+}

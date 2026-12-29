@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use crate::QueryMemoryLease;
+use hawdb_plan_cypher::ProjectionExpression;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum AggregateDistinctValue {
@@ -777,6 +779,19 @@ impl DistinctValueSet {
         }
     }
 
+    fn contains_borrowed(&self, input: &BorrowedAggregateInput<'_>) -> bool {
+        match input {
+            BorrowedAggregateInput::Identity(kind, id) => self.identities.contains(&(*kind, *id)),
+            BorrowedAggregateInput::Borrowed(v) if !matches!(v, Value::Null) => {
+                self.values.contains(*v)
+            }
+            BorrowedAggregateInput::Owned(v) if !matches!(v, Value::Null) => {
+                self.values.contains(v)
+            }
+            _ => false,
+        }
+    }
+
     /// Conservative single-table heap footprint for `buckets` slots in std's
     /// hashbrown `HashSet<T>`: `buckets * (size_of::<T>() + 1)` plus 64 bytes
     /// covering SIMD control-group padding (up to 32 B) and alignment rounding.
@@ -1191,6 +1206,144 @@ pub fn stream_ordered_grouped_aggregate_batches(
     output.emit(emit)
 }
 
+enum BorrowedAggregateInput<'a> {
+    Missing,
+    Present,
+    Identity(u8, u64),
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+
+impl BorrowedAggregateInput<'_> {
+    fn into_owned_input(self) -> AggregateInput {
+        match self {
+            Self::Missing => AggregateInput::Missing,
+            Self::Present => AggregateInput::Present,
+            Self::Identity(kind, id) => AggregateInput::Identity(kind, id),
+            Self::Borrowed(v) => AggregateInput::Value(v.clone()),
+            Self::Owned(v) => AggregateInput::Value(v),
+        }
+    }
+}
+
+fn is_simple_node_projection_expr(expression: &ProjectionExpression, variable: &str) -> bool {
+    match expression {
+        ProjectionExpression::Property { variable: v, .. }
+        | ProjectionExpression::Id { variable: v } => v == variable,
+        ProjectionExpression::Literal(_) => true,
+        _ => false,
+    }
+}
+
+fn fused_resident_node_scan_label(
+    input: &PhysicalPlan,
+    output: GroupOutput<'_>,
+    graph: Option<&ExpressionGraph<'_>>,
+    task_context: Option<&RuntimeTaskContext>,
+    observer: &dyn ExecutionObserver,
+    scan_budget_bytes: usize,
+) -> Option<hawdb_core::LabelId> {
+    let GroupOutput {
+        group_keys,
+        items,
+        catalog,
+        ..
+    } = output;
+    let store = graph?.store;
+    if store.is_out_of_core()
+        || !store.supports_projected_node_scans()
+        || task_context.is_some_and(RuntimeTaskContext::has_work_limit)
+        || observer.seed_graph_scoring_input().is_some()
+    {
+        return None;
+    }
+    let (variable, label) = match input {
+        PhysicalPlan::SeqNodeScan { variable, label } => (variable.as_str(), label.as_str()),
+        PhysicalPlan::NodeProjectionScanExec {
+            variable,
+            label,
+            access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+            predicate: None,
+            items: scan_items,
+            ..
+        } if scan_items.is_empty() => (variable.as_str(), label.as_str()),
+        _ => return None,
+    };
+    if label.contains(':') {
+        return None;
+    }
+    let label_id = catalog.label_id(label)?;
+    if store
+        .node_count_for_label(Some(label_id))
+        .saturating_mul(std::mem::size_of::<&hawdb_storage_contracts::NodeRecord>())
+        > scan_budget_bytes
+    {
+        return None;
+    }
+    if !group_keys
+        .iter()
+        .all(|item| is_simple_node_projection_expr(&item.expression, variable))
+    {
+        return None;
+    }
+    let items_ok = items.iter().all(|item| match &item.target {
+        AggregateTarget::All => true,
+        AggregateTarget::Property { variable: v, .. } => v == variable,
+        AggregateTarget::Expression(expr) => is_simple_node_projection_expr(expr, variable),
+        AggregateTarget::Variable(v) => v == variable && item.function == AggregateFunction::Count,
+        AggregateTarget::Ranked { .. }
+        | AggregateTarget::Column(_)
+        | AggregateTarget::ColumnProperty { .. } => false,
+    });
+    items_ok.then_some(label_id)
+}
+
+fn borrowed_node_aggregate_input<'a>(
+    item: &'a Aggregation,
+    node: &'a hawdb_storage_contracts::NodeRecord,
+) -> BorrowedAggregateInput<'a> {
+    match &item.target {
+        AggregateTarget::All => BorrowedAggregateInput::Present,
+        AggregateTarget::Variable(_) => {
+            if item.distinct {
+                BorrowedAggregateInput::Identity(0, node.id.0)
+            } else {
+                BorrowedAggregateInput::Present
+            }
+        }
+        AggregateTarget::Property { property, .. } => node
+            .properties
+            .get(property)
+            .filter(|value| !matches!(value, Value::Null))
+            .map_or(
+                BorrowedAggregateInput::Missing,
+                BorrowedAggregateInput::Borrowed,
+            ),
+        AggregateTarget::Expression(expr) => match expr {
+            ProjectionExpression::Property { property, .. } => node
+                .properties
+                .get(property)
+                .filter(|value| !matches!(value, Value::Null))
+                .map_or(
+                    BorrowedAggregateInput::Missing,
+                    BorrowedAggregateInput::Borrowed,
+                ),
+            ProjectionExpression::Id { .. } => {
+                BorrowedAggregateInput::Owned(Value::Int(node.id.0 as i64))
+            }
+            ProjectionExpression::Literal(value) => {
+                if matches!(value, Value::Null) {
+                    BorrowedAggregateInput::Missing
+                } else {
+                    BorrowedAggregateInput::Borrowed(value)
+                }
+            }
+            _ => unreachable!("fused resident node-scan aggregate checks simple expressions"),
+        },
+        _ => unreachable!("fused resident node-scan aggregate checks simple targets"),
+    }
+}
+
 /// Aggregates with `graph_keys` selecting how grouped graph variables leave.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_grouped_aggregate_batches(
@@ -1362,227 +1515,295 @@ pub fn stream_grouped_aggregate_batches(
         });
     let distinct_seen_budget = memory.blocking_operator_bytes.get() / 4;
     let mut distinct_seen_bytes = 0usize;
-    source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
-        runtime_checkpoint(task_context)?;
-        for binding in batch {
-            let PreparedKey {
-                mut allocation,
-                values: key,
-            } = key_memory.group_by_identity(
-                group_keys,
-                catalog,
-                &binding,
-                task_context,
-                graph.as_ref(),
-            )?;
-            let mut inputs = if items.len() == 1 {
-                GroupInputs::One(aggregate_input(
-                    &items[0],
-                    catalog,
-                    &binding,
-                    graph.as_ref(),
-                )?)
-            } else {
-                GroupInputs::Many(
-                    items
-                        .iter()
-                        .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            };
-            let key = HashedKey::new(key, &key_hasher);
-            if can_dedup_distinct
-                && distinct_seen_budget > 0
-                && let Some(entry) = groups.get_mut(&key)
-            {
-                // Lazily initialize per-group distinct sets on the second row
-                // of a group, admitting Vec + initial HashSet tables + seed
-                // values BEFORE allocating anything (#2341).
-                if matches!(entry.distinct_seen, GroupDistinctCache::Uninitialized) {
-                    let seed_row = entry.rows.first();
-                    let vec_bytes = items
-                        .len()
-                        .saturating_mul(std::mem::size_of::<DistinctValueSet>());
-                    let mut init_bytes = vec_bytes;
-                    if let Some(first_row) = seed_row {
-                        for (seed_input, &is_distinct) in
-                            first_row.inputs.as_slice().iter().zip(&dedup_distinct_mask)
-                        {
-                            if is_distinct {
-                                match seed_input {
-                                    AggregateInput::Identity(_, _) => {
-                                        init_bytes = init_bytes.saturating_add(
-                                            DistinctValueSet::single_table_bytes::<(u8, u64)>(4),
-                                        );
-                                    }
-                                    AggregateInput::Value(v) if !matches!(v, Value::Null) => {
-                                        init_bytes = init_bytes
+    let mut process_row = |groups: &mut BufferedGroups,
+                           ordinal: &mut u64,
+                           key: HashedKey<GroupKey>,
+                           mut allocation: QueryMemoryLease,
+                           mut inputs: GroupInputs|
+     -> Result<()> {
+        if can_dedup_distinct
+            && distinct_seen_budget > 0
+            && let Some(entry) = groups.get_mut(&key)
+        {
+            // Lazily initialize per-group distinct sets on the second row
+            // of a group, admitting Vec + initial HashSet tables + seed
+            // values BEFORE allocating anything (#2341).
+            if matches!(entry.distinct_seen, GroupDistinctCache::Uninitialized) {
+                let seed_row = entry.rows.first();
+                let vec_bytes = items
+                    .len()
+                    .saturating_mul(std::mem::size_of::<DistinctValueSet>());
+                let mut init_bytes = vec_bytes;
+                if let Some(first_row) = seed_row {
+                    for (seed_input, &is_distinct) in
+                        first_row.inputs.as_slice().iter().zip(&dedup_distinct_mask)
+                    {
+                        if is_distinct {
+                            match seed_input {
+                                AggregateInput::Identity(_, _) => {
+                                    init_bytes = init_bytes.saturating_add(
+                                        DistinctValueSet::single_table_bytes::<(u8, u64)>(4),
+                                    );
+                                }
+                                AggregateInput::Value(v) if !matches!(v, Value::Null) => {
+                                    init_bytes =
+                                        init_bytes
                                             .saturating_add(value_memory_bytes(v))
                                             .saturating_add(
                                                 DistinctValueSet::single_table_bytes::<Value>(4),
                                             );
-                                    }
-                                    _ => {}
                                 }
+                                _ => {}
                             }
                         }
-                    }
-                    if distinct_seen_bytes.saturating_add(init_bytes) <= distinct_seen_budget
-                        && !tracker.should_spill(init_bytes, task_context)
-                        && tracker.try_charge(init_bytes).is_ok()
-                    {
-                        distinct_seen_bytes = distinct_seen_bytes.saturating_add(init_bytes);
-                        let mut sets = Vec::with_capacity(items.len());
-                        for _ in 0..items.len() {
-                            sets.push(DistinctValueSet::default());
-                        }
-                        if all_dedup_count_distinct
-                            && entry.rows.len() == 1
-                            && !entry.rows[0]
-                                .inputs
-                                .as_slice()
-                                .iter()
-                                .any(|input| matches!(input, AggregateInput::Present))
-                        {
-                            let old_row_cap_bytes = entry
-                                .rows
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<BufferedGroupRow>());
-                            let seed_row = entry.rows.pop().expect("len checked == 1");
-                            let seed_payload_bytes = seed_row.payload_bytes();
-                            entry.rows = Vec::new();
-                            for (idx, seed_input) in seed_row.inputs.into_iter().enumerate() {
-                                if let Some(plan) = sets[idx].plan_insertion(&seed_input) {
-                                    debug_assert_eq!(plan.release_after_bytes, 0);
-                                    sets[idx]
-                                        .insert_owned_admitted(seed_input, plan.next_table_bytes);
-                                }
-                            }
-                            tracker.release(old_row_cap_bytes.saturating_add(seed_payload_bytes));
-                        } else if let Some(first_row) = seed_row {
-                            for (idx, (seed_input, &is_distinct)) in first_row
-                                .inputs
-                                .as_slice()
-                                .iter()
-                                .zip(&dedup_distinct_mask)
-                                .enumerate()
-                            {
-                                if is_distinct
-                                    && let Some(plan) = sets[idx].plan_insertion(seed_input)
-                                {
-                                    debug_assert_eq!(plan.release_after_bytes, 0);
-                                    sets[idx].insert_admitted(seed_input, plan.next_table_bytes);
-                                }
-                            }
-                        }
-                        entry.distinct_seen = GroupDistinctCache::Active {
-                            sets,
-                            charged_bytes: init_bytes,
-                        };
-                    } else {
-                        entry.distinct_seen = GroupDistinctCache::Disabled;
                     }
                 }
-                if let GroupDistinctCache::Active {
-                    sets,
-                    charged_bytes,
-                } = &mut entry.distinct_seen
+                if distinct_seen_bytes.saturating_add(init_bytes) <= distinct_seen_budget
+                    && !tracker.should_spill(init_bytes, task_context)
+                    && tracker.try_charge(init_bytes).is_ok()
                 {
-                    let mut any_kept = false;
-                    for (idx, (input, &is_distinct)) in inputs
-                        .as_mut_slice()
-                        .iter_mut()
-                        .zip(&dedup_distinct_mask)
-                        .enumerate()
+                    distinct_seen_bytes = distinct_seen_bytes.saturating_add(init_bytes);
+                    let mut sets = Vec::with_capacity(items.len());
+                    for _ in 0..items.len() {
+                        sets.push(DistinctValueSet::default());
+                    }
+                    if all_dedup_count_distinct
+                        && entry.rows.len() == 1
+                        && !entry.rows[0]
+                            .inputs
+                            .as_slice()
+                            .iter()
+                            .any(|input| matches!(input, AggregateInput::Present))
                     {
-                        if !is_distinct {
-                            any_kept = true;
-                            continue;
+                        let old_row_cap_bytes = entry
+                            .rows
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<BufferedGroupRow>());
+                        let seed_row = entry.rows.pop().expect("len checked == 1");
+                        let seed_payload_bytes = seed_row.payload_bytes();
+                        entry.rows = Vec::new();
+                        for (idx, seed_input) in seed_row.inputs.into_iter().enumerate() {
+                            if let Some(plan) = sets[idx].plan_insertion(&seed_input) {
+                                debug_assert_eq!(plan.release_after_bytes, 0);
+                                sets[idx].insert_owned_admitted(seed_input, plan.next_table_bytes);
+                            }
                         }
-                        if sets[idx].contains(input) {
-                            *input = AggregateInput::Missing;
-                        } else if let Some(plan) = sets[idx].plan_insertion(input) {
-                            if distinct_seen_bytes.saturating_add(plan.reserve_bytes)
-                                <= distinct_seen_budget
-                                && !tracker.should_spill(plan.reserve_bytes, task_context)
-                                && tracker.try_charge(plan.reserve_bytes).is_ok()
-                            {
-                                distinct_seen_bytes =
-                                    distinct_seen_bytes.saturating_add(plan.reserve_bytes);
-                                *charged_bytes = charged_bytes.saturating_add(plan.reserve_bytes);
-                                if all_dedup_count_distinct {
-                                    let owned = std::mem::replace(input, AggregateInput::Missing);
-                                    sets[idx].insert_owned_admitted(owned, plan.next_table_bytes);
-                                } else {
-                                    sets[idx].insert_admitted(input, plan.next_table_bytes);
-                                }
-                                if plan.release_after_bytes > 0 {
-                                    tracker.release(plan.release_after_bytes);
-                                    distinct_seen_bytes = distinct_seen_bytes
-                                        .saturating_sub(plan.release_after_bytes);
-                                    *charged_bytes =
-                                        charged_bytes.saturating_sub(plan.release_after_bytes);
-                                }
-                            }
-                            if !all_dedup_count_distinct
-                                || !matches!(input, AggregateInput::Missing)
-                            {
-                                any_kept = true;
-                            }
-                        } else if all_dedup_count_distinct
-                            && matches!(input, AggregateInput::Present)
+                        tracker.release(old_row_cap_bytes.saturating_add(seed_payload_bytes));
+                    } else if let Some(first_row) = seed_row {
+                        for (idx, (seed_input, &is_distinct)) in first_row
+                            .inputs
+                            .as_slice()
+                            .iter()
+                            .zip(&dedup_distinct_mask)
+                            .enumerate()
                         {
-                            any_kept = true;
+                            if is_distinct && let Some(plan) = sets[idx].plan_insertion(seed_input)
+                            {
+                                debug_assert_eq!(plan.release_after_bytes, 0);
+                                sets[idx].insert_admitted(seed_input, plan.next_table_bytes);
+                            }
                         }
                     }
-                    if all_dedup_distinct && !any_kept {
-                        ordinal = ordinal.saturating_add(1);
+                    entry.distinct_seen = GroupDistinctCache::Active {
+                        sets,
+                        charged_bytes: init_bytes,
+                    };
+                } else {
+                    entry.distinct_seen = GroupDistinctCache::Disabled;
+                }
+            }
+            if let GroupDistinctCache::Active {
+                sets,
+                charged_bytes,
+            } = &mut entry.distinct_seen
+            {
+                let mut any_kept = false;
+                for (idx, (input, &is_distinct)) in inputs
+                    .as_mut_slice()
+                    .iter_mut()
+                    .zip(&dedup_distinct_mask)
+                    .enumerate()
+                {
+                    if !is_distinct {
+                        any_kept = true;
                         continue;
                     }
+                    if sets[idx].contains(input) {
+                        *input = AggregateInput::Missing;
+                    } else if let Some(plan) = sets[idx].plan_insertion(input) {
+                        if distinct_seen_bytes.saturating_add(plan.reserve_bytes)
+                            <= distinct_seen_budget
+                            && !tracker.should_spill(plan.reserve_bytes, task_context)
+                            && tracker.try_charge(plan.reserve_bytes).is_ok()
+                        {
+                            distinct_seen_bytes =
+                                distinct_seen_bytes.saturating_add(plan.reserve_bytes);
+                            *charged_bytes = charged_bytes.saturating_add(plan.reserve_bytes);
+                            if all_dedup_count_distinct {
+                                let owned = std::mem::replace(input, AggregateInput::Missing);
+                                sets[idx].insert_owned_admitted(owned, plan.next_table_bytes);
+                            } else {
+                                sets[idx].insert_admitted(input, plan.next_table_bytes);
+                            }
+                            if plan.release_after_bytes > 0 {
+                                tracker.release(plan.release_after_bytes);
+                                distinct_seen_bytes =
+                                    distinct_seen_bytes.saturating_sub(plan.release_after_bytes);
+                                *charged_bytes =
+                                    charged_bytes.saturating_sub(plan.release_after_bytes);
+                            }
+                        }
+                        if !all_dedup_count_distinct || !matches!(input, AggregateInput::Missing) {
+                            any_kept = true;
+                        }
+                    } else if all_dedup_count_distinct && matches!(input, AggregateInput::Present) {
+                        any_kept = true;
+                    }
+                }
+                if all_dedup_distinct && !any_kept {
+                    *ordinal = ordinal.saturating_add(1);
+                    return Ok(());
                 }
             }
-            let row = BufferedGroupRow { ordinal, inputs };
-            let spill_bytes = std::mem::size_of::<GroupRunRow>()
-                .saturating_add(spill_key_bytes(&key.key))
-                .saturating_add(row.spill_payload_bytes());
-            ensure_operator_item_fits("AggregateExec", spill_bytes, &tracker)?;
-            let key_bytes = buffered_key_bytes(&key.key);
-            let new_group_payload = key_bytes
-                .saturating_add(std::mem::size_of::<BufferedGroupRow>())
-                .saturating_add(row.payload_bytes());
-            let insertion_bytes = if let Some(entry) = groups.get(&key) {
-                buffered_row_insertion_bytes(&entry.rows, row.payload_bytes())
+        }
+        let row = BufferedGroupRow {
+            ordinal: *ordinal,
+            inputs,
+        };
+        let spill_bytes = std::mem::size_of::<GroupRunRow>()
+            .saturating_add(spill_key_bytes(&key.key))
+            .saturating_add(row.spill_payload_bytes());
+        ensure_operator_item_fits("AggregateExec", spill_bytes, &tracker)?;
+        let key_bytes = buffered_key_bytes(&key.key);
+        let new_group_payload = key_bytes
+            .saturating_add(std::mem::size_of::<BufferedGroupRow>())
+            .saturating_add(row.payload_bytes());
+        let insertion_bytes = if let Some(entry) = groups.get(&key) {
+            buffered_row_insertion_bytes(&entry.rows, row.payload_bytes())
+        } else {
+            groups.insertion_bytes(new_group_payload)
+        };
+        if tracker.should_spill(insertion_bytes, task_context) && !groups.is_empty() {
+            runs.push(spill_group_run(
+                groups,
+                &mut spill_budget,
+                task_context,
+                all_dedup_count_distinct,
+            )?);
+            tracker.reset();
+            distinct_seen_bytes = 0;
+        }
+        if let Some(entry) = groups.get_mut(&key) {
+            push_buffered_row(&mut entry.rows, row, &mut tracker)?;
+        } else {
+            groups.insert_prepared(
+                key,
+                BufferedGroupEntry {
+                    rows: vec![row],
+                    distinct_seen: GroupDistinctCache::Uninitialized,
+                },
+                new_group_payload,
+                &mut tracker,
+                Some(&mut allocation),
+            )?;
+        }
+        *ordinal = ordinal.saturating_add(1);
+        Ok(())
+    };
+    if let Some(label_id) = fused_resident_node_scan_label(
+        input,
+        group_output,
+        graph.as_ref(),
+        task_context,
+        observer,
+        memory.query_memory_bytes.get(),
+    ) {
+        let scan_account = memory_ledger
+            .account_static_with_budget_option(
+                QueryMemoryClass::ExternalRead,
+                "NodeProjectionScanExec",
+                memory.query_memory_bytes,
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+            )
+            .with_retained_state(primary_account.clone());
+        let store = graph.as_ref().expect("checked in eligibility").store;
+        let scan = store.scan_nodes_with_filter_pruning_admitted(
+            catalog,
+            Some(label_id),
+            None,
+            &mut |bytes| crate::store::admit_graph_read(&scan_account, task_context, bytes),
+        )?;
+        observer.record_scan_pruning_report(scan.report);
+        for node in scan.nodes {
+            runtime_checkpoint(task_context)?;
+            let node = node.as_ref();
+            let PreparedKey {
+                allocation,
+                values: key,
+            } = key_memory.group_by_borrowed_node(group_keys, node, task_context)?;
+            let key = HashedKey::new(key, &key_hasher);
+            let inputs = if all_dedup_count_distinct && items.len() == 1 {
+                let borrowed = borrowed_node_aggregate_input(&items[0], node);
+                if let Some(entry) = groups.get(&key)
+                    && let GroupDistinctCache::Active { sets, .. } = &entry.distinct_seen
+                    && sets[0].contains_borrowed(&borrowed)
+                {
+                    ordinal = ordinal.saturating_add(1);
+                    continue;
+                }
+                GroupInputs::One(borrowed.into_owned_input())
+            } else if items.len() == 1 {
+                GroupInputs::One(borrowed_node_aggregate_input(&items[0], node).into_owned_input())
             } else {
-                groups.insertion_bytes(new_group_payload)
+                GroupInputs::Many(
+                    items
+                        .iter()
+                        .map(|item| borrowed_node_aggregate_input(item, node).into_owned_input())
+                        .collect(),
+                )
             };
-            if tracker.should_spill(insertion_bytes, task_context) && !groups.is_empty() {
-                runs.push(spill_group_run(
-                    &mut groups,
-                    &mut spill_budget,
+            process_row(&mut groups, &mut ordinal, key, allocation, inputs)?;
+        }
+    } else {
+        source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
+            runtime_checkpoint(task_context)?;
+            for binding in batch {
+                let PreparedKey {
+                    allocation,
+                    values: key,
+                } = key_memory.group_by_identity(
+                    group_keys,
+                    catalog,
+                    &binding,
                     task_context,
-                    all_dedup_count_distinct,
-                )?);
-                tracker.reset();
-                distinct_seen_bytes = 0;
-            }
-            if let Some(entry) = groups.get_mut(&key) {
-                push_buffered_row(&mut entry.rows, row, &mut tracker)?;
-            } else {
-                groups.insert_prepared(
-                    key,
-                    BufferedGroupEntry {
-                        rows: vec![row],
-                        distinct_seen: GroupDistinctCache::Uninitialized,
-                    },
-                    new_group_payload,
-                    &mut tracker,
-                    Some(&mut allocation),
+                    graph.as_ref(),
+                )?;
+                let inputs = if items.len() == 1 {
+                    GroupInputs::One(aggregate_input(
+                        &items[0],
+                        catalog,
+                        &binding,
+                        graph.as_ref(),
+                    )?)
+                } else {
+                    GroupInputs::Many(
+                        items
+                            .iter()
+                            .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
+                            .collect::<Result<Vec<_>>>()?,
+                    )
+                };
+                process_row(
+                    &mut groups,
+                    &mut ordinal,
+                    HashedKey::new(key, &key_hasher),
+                    allocation,
+                    inputs,
                 )?;
             }
-            ordinal = ordinal.saturating_add(1);
-        }
-        Ok(BatchControl::Continue)
-    })?;
+            Ok(BatchControl::Continue)
+        })?;
+    }
     if !all_dedup_count_distinct && distinct_seen_bytes > 0 {
         for entry in groups.values_mut() {
             entry.distinct_seen = GroupDistinctCache::Disabled;
