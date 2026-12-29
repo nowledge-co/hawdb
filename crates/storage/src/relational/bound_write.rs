@@ -1591,6 +1591,116 @@ mod tests {
         assert_eq!(fast_rebuild, replay_rebuild);
         assert!(fast_rebuild.requires_rebuild());
 
+        // Owned variant matches borrowed variant on empty, unsorted multi-table, duplicate keys,
+        // exact-boundary limits, and RequiresRebuild overflows.
+        let empty_owned = super::super::capture_primary_key_changes_from_owned_keys(
+            &base,
+            &pre,
+            Vec::new(),
+            pk_limits,
+        );
+        let empty_borrowed =
+            capture_primary_key_changes_from_keys(&base, &pre, &mut Vec::new(), pk_limits);
+        assert_eq!(empty_owned, empty_borrowed);
+        assert_eq!(empty_owned.operation_count(), 0);
+
+        let mut dup_and_reversed = keys.clone();
+        dup_and_reversed.extend(keys.clone());
+        dup_and_reversed.reverse();
+        let owned_full = super::super::capture_primary_key_changes_from_owned_keys(
+            &base,
+            &pre,
+            dup_and_reversed.clone(),
+            pk_limits,
+        );
+        let borrowed_full = capture_primary_key_changes_from_keys(
+            &base,
+            &pre,
+            &mut dup_and_reversed.clone(),
+            pk_limits,
+        );
+        assert_eq!(owned_full, borrowed_full);
+        assert_eq!(owned_full, replay_wal.primary_key_changes);
+
+        let exact_entries = NonZeroUsize::new(owned_full.operation_count()).unwrap();
+        let exact_bytes = NonZeroUsize::new(owned_full.encoded_bytes()).unwrap();
+        let exact_limits = RelationalPrimaryKeyChangeCaptureLimits {
+            max_entries: exact_entries,
+            max_bytes: exact_bytes,
+        };
+        assert_eq!(
+            super::super::capture_primary_key_changes_from_owned_keys(
+                &base,
+                &pre,
+                dup_and_reversed.clone(),
+                exact_limits,
+            ),
+            capture_primary_key_changes_from_keys(
+                &base,
+                &pre,
+                &mut dup_and_reversed.clone(),
+                exact_limits,
+            )
+        );
+
+        let tight_bytes = RelationalPrimaryKeyChangeCaptureLimits {
+            max_entries: exact_entries,
+            max_bytes: NonZeroUsize::new(exact_bytes.get() - 1).unwrap(),
+        };
+        assert_eq!(
+            super::super::capture_primary_key_changes_from_owned_keys(
+                &base,
+                &pre,
+                dup_and_reversed.clone(),
+                tight_bytes,
+            ),
+            capture_primary_key_changes_from_keys(
+                &base,
+                &pre,
+                &mut dup_and_reversed.clone(),
+                tight_bytes,
+            )
+        );
+        assert_eq!(
+            super::super::capture_primary_key_changes_from_owned_keys(
+                &base,
+                &pre,
+                dup_and_reversed.clone(),
+                tight_entries,
+            ),
+            fast_rebuild
+        );
+
+        // Reservation must remain clamped by limits even when many unchanged trailing
+        // keys and tables follow the first changed entry.
+        let mut padded_entries = dup_and_reversed;
+        for extra_id in 10_000i64..10_200i64 {
+            padded_entries.push((
+                Arc::clone(&table_arc),
+                super::super::RelationalKey(vec![RelationalValue::BigInt(extra_id)]),
+            ));
+        }
+        for extra_table in 0usize..32usize {
+            padded_entries.push((
+                Arc::from(format!("z_unchanged_{extra_table:02}")),
+                super::super::RelationalKey(vec![RelationalValue::BigInt(1)]),
+            ));
+        }
+        let bounded = super::super::capture_primary_key_changes_from_owned_keys(
+            &base,
+            &pre,
+            padded_entries,
+            exact_limits,
+        );
+        assert_eq!(bounded, owned_full);
+        let RelationalPrimaryKeyChangeCapture::Captured { tables, .. } = bounded else {
+            panic!("expected bounded capture");
+        };
+        assert!(tables.capacity() <= exact_entries.get());
+        for table in &tables {
+            assert!(table.primary_keys.capacity() <= exact_entries.get());
+        }
+
         // Multi-row UPDATE on a table with a unique secondary constraint falls back (Ok(None)).
         let multi_update = PendingRelationalWrite::Bound(BoundRelationalWrite {
             plan: Arc::new(BoundWritePlan::UpdateWhere {
