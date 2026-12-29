@@ -16,7 +16,7 @@ use super::{RelationalKey, RelationalValue, RelationalValueRef};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum OrderedRelationalKeyError {
+pub(crate) enum OrderedRelationalKeyError {
     UnsupportedOverflow,
     UnsupportedVector,
     Corrupt(String),
@@ -83,7 +83,7 @@ pub(super) fn encode_ordered_relational_key_into(
     Ok(())
 }
 
-pub(super) fn encode_ordered_relational_key(
+pub(crate) fn encode_ordered_relational_key(
     key: &RelationalKey,
 ) -> Result<Vec<u8>, OrderedRelationalKeyError> {
     let mut encoded = Vec::new();

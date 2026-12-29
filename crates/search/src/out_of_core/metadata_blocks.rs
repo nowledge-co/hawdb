@@ -58,7 +58,7 @@ const HEADER_BYTES: usize = 64;
 const ENTRY_FIXED_BYTES: usize = 36;
 const RECORD_PREFIX_BYTES: usize = 17;
 const PAIR_PREFIX_BYTES: usize = 8;
-const BLOCK_TARGET_BYTES: usize = 16 * 1024;
+pub(super) const BLOCK_TARGET_BYTES: usize = 16 * 1024;
 /// Require a worthwhile compression win before paying zstd decode cost on reads.
 const MIN_ZSTD_SAVINGS_BYTES: usize = 64;
 const INDEX_PREFETCH_BYTES: usize = 4 * 1024;
@@ -949,6 +949,55 @@ pub(super) struct MetadataBlock {
     _memory: Option<hawdb_executor::QueryMemoryLease>,
 }
 
+/// Upper bound on retained native Zstd decoder state kept in the reader-wide
+/// single-slot pool so an outlier large frame cannot pin unbounded memory.
+const MAX_POOLED_DECODER_BYTES: usize = 256 * 1024;
+
+/// Bounded single-slot pool of backend-neutral Zstd decompression contexts
+/// shared across queries on an out-of-core reader (#1918).
+///
+/// Only clean, freshly reset contexts created with no query-scoped memory
+/// context are ever returned; any error or cancellation simply drops the
+/// borrowed context instead of returning it to the pool.
+#[derive(Clone, Default)]
+pub(in crate::out_of_core) struct MetadataDecoderPool(
+    std::sync::Arc<std::sync::Mutex<Option<hawdb_storage::compression::DecompressionContext>>>,
+);
+
+impl std::fmt::Debug for MetadataDecoderPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetadataDecoderPool").finish()
+    }
+}
+
+impl MetadataDecoderPool {
+    pub(super) fn take(&self) -> Option<hawdb_storage::compression::DecompressionContext> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub(super) fn put_clean(
+        &self,
+        decoder: Option<hawdb_storage::compression::DecompressionContext>,
+    ) {
+        let Some(mut decoder) = decoder else {
+            return;
+        };
+        if decoder.sizeof() > MAX_POOLED_DECODER_BYTES || decoder.reset().is_err() {
+            return;
+        }
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(decoder);
+        }
+    }
+}
+
 /// Reusable decompression context and scratch buffers scoped to a single read
 /// traversal or query hydration call.
 #[derive(Default)]
@@ -958,6 +1007,25 @@ pub(super) struct MetadataBlockScratch {
     payload_memory: Option<hawdb_executor::QueryMemoryLease>,
     decoded: Vec<u8>,
     decoded_memory: Option<hawdb_executor::QueryMemoryLease>,
+}
+
+impl MetadataBlockScratch {
+    pub(super) fn install_decoder(
+        &mut self,
+        decoder: Option<hawdb_storage::compression::DecompressionContext>,
+    ) {
+        self.decoder = decoder;
+    }
+
+    pub(super) fn has_decoder(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    pub(super) fn take_decoder(
+        &mut self,
+    ) -> Option<hawdb_storage::compression::DecompressionContext> {
+        self.decoder.take()
+    }
 }
 
 fn prepare_buffer<'a>(
@@ -982,6 +1050,106 @@ fn prepare_buffer<'a>(
         buffer.resize(length, 0);
     }
     Ok(&mut buffer[..length])
+}
+
+/// Best-effort preallocation for unadmitted (`memory: None`) `scratch.payload`
+/// across multiple small `HDMBLK01` segments so slightly growing compressed
+/// blocks reuse one backing buffer. Bounded to `BLOCK_TARGET_BYTES`. Admitted
+/// queries (`memory: Some(_)`) must not call this helper so `scratch.payload_memory`
+/// never pins speculative bytes beyond actual block `compressed_len`.
+pub(super) fn presize_payload_hint(
+    scratch: &mut MetadataBlockScratch,
+    metadata_range_len: u64,
+    max_uncompressed_bytes: u64,
+) {
+    if metadata_range_len > BLOCK_TARGET_BYTES as u64 || metadata_range_len > max_uncompressed_bytes
+    {
+        return;
+    }
+    let hint = (metadata_range_len as usize).saturating_sub(HEADER_BYTES);
+    if hint <= scratch.payload.capacity() {
+        return;
+    }
+    let _ = prepare_buffer(
+        &mut scratch.payload,
+        &mut scratch.payload_memory,
+        hint,
+        None,
+    );
+}
+
+fn presize_for_max_lengths(
+    max_compressed: usize,
+    max_zstd_uncompressed: usize,
+    memory: Option<&QueryMemoryAccount>,
+    scratch: &mut MetadataBlockScratch,
+) {
+    if max_compressed > scratch.payload.capacity() {
+        let _ = prepare_buffer(
+            &mut scratch.payload,
+            &mut scratch.payload_memory,
+            max_compressed,
+            memory,
+        );
+    }
+    if max_zstd_uncompressed > scratch.decoded.capacity() {
+        let _ = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            max_zstd_uncompressed,
+            memory,
+        );
+    }
+}
+
+fn presize_for_entries<'a>(
+    entries: impl Iterator<Item = &'a BlockEntry>,
+    max_uncompressed_bytes: u64,
+    memory: Option<&QueryMemoryAccount>,
+    scratch: &mut MetadataBlockScratch,
+) {
+    let mut max_compressed = 0usize;
+    let mut max_zstd_uncompressed = 0usize;
+    for entry in entries {
+        if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
+            return;
+        }
+        max_compressed = max_compressed.max(entry.compressed_len as usize);
+        if entry.codec == CODEC_ZSTD {
+            max_zstd_uncompressed = max_zstd_uncompressed.max(entry.uncompressed_len as usize);
+        }
+    }
+    presize_for_max_lengths(max_compressed, max_zstd_uncompressed, memory, scratch);
+}
+
+fn presize_for_sorted_ids(
+    index: &MetadataIndex,
+    ids: &[&str],
+    max_uncompressed_bytes: u64,
+    memory: Option<&QueryMemoryAccount>,
+    scratch: &mut MetadataBlockScratch,
+) {
+    let mut scan = 0usize;
+    let mut blocks = 0usize;
+    let mut max_compressed = 0usize;
+    let mut max_zstd_uncompressed = 0usize;
+    while scan < ids.len() {
+        let Ok((block_idx, _)) = next_block_run(index, ids, &mut scan) else {
+            return;
+        };
+        let entry = &index.entries[block_idx];
+        if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
+            return;
+        }
+        blocks += 1;
+        max_compressed = max_compressed.max(entry.compressed_len as usize);
+        if entry.codec == CODEC_ZSTD {
+            max_zstd_uncompressed = max_zstd_uncompressed.max(entry.uncompressed_len as usize);
+        }
+    }
+    if blocks >= 2 {
+        presize_for_max_lengths(max_compressed, max_zstd_uncompressed, memory, scratch);
+    }
 }
 
 /// Reads, CRC-verifies, and decodes one metadata block.
@@ -1024,6 +1192,20 @@ pub(super) fn read_block(
 }
 
 fn decode_zstd_block(
+    payload: &[u8],
+    decoded: &mut [u8],
+    decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
+) -> Result<()> {
+    let result = decode_zstd_block_inner(payload, decoded, decoder);
+    if result.is_err() {
+        // Drop failed or truncated decoder state immediately so it can never be
+        // reused by a later block or returned to the reader-wide pool.
+        let _ = decoder.take();
+    }
+    result
+}
+
+fn decode_zstd_block_inner(
     payload: &[u8],
     decoded: &mut [u8],
     decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
@@ -1543,6 +1725,14 @@ pub(super) fn visit_segment(
         return Ok(());
     }
 
+    if index.entries.as_slice().len() > 1 {
+        presize_for_entries(
+            index.entries.as_slice().iter(),
+            max_uncompressed_bytes,
+            Some(context.memory),
+            &mut scratch,
+        );
+    }
     let mut vector_count = 0usize;
     for entry in &index.entries {
         context.checkpoint()?;
@@ -1845,6 +2035,9 @@ pub(super) fn read_sidecar_records_by_sorted_ids(
         }
         return Ok(());
     }
+    if ids.len() > 1 {
+        presize_for_sorted_ids(&index, ids, max_uncompressed_bytes, memory, scratch);
+    }
     let mut cursor = 0usize;
     while cursor < ids.len() {
         let (block_idx, block_ids) = next_block_run(&index, ids, &mut cursor)?;
@@ -2078,10 +2271,99 @@ mod decoder_tests {
         with_garbage.extend_from_slice(b"junk");
         assert!(decode_zstd_block(&with_garbage, &mut full, &mut decoder).is_err());
 
-        // Errors reset cleanly and the same DecompressionContext slot is reused.
+        // Errors drop the failed decoder instead of keeping potentially tainted
+        // state; the next valid decode transparently reinitializes the slot.
         decode_zstd_block(&compressed, &mut full, &mut decoder).unwrap();
         assert_eq!(&full, &samples[0]);
         assert!(std::ptr::eq(decoder.as_ref().unwrap(), ctx_ptr));
+    }
+
+    #[test]
+    fn metadata_decoder_pool_reuses_clean_and_drops_on_error() {
+        let pool = MetadataDecoderPool::default();
+        assert!(pool.take().is_none());
+
+        let sample = b"pooled metadata block payload ".repeat(32);
+        // Real Blocks1 frames pledge exact content size so Zstd decodes
+        // directly into `decoded` without allocating a 2+ MiB DStream buffer.
+        let mut frame_encoder = FrameEncoder::new(SEARCH_COMPRESSION_LEVEL).unwrap();
+        let mut compressed = Vec::new();
+        {
+            let mut writer = frame_encoder
+                .frame(Some(sample.len() as u64), &mut compressed)
+                .unwrap();
+            writer.write_all(&sample).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut decoded = vec![0u8; sample.len()];
+
+        // 1. Clean decode returns a bounded, reusable decoder into the pool.
+        let mut decoder = pool.take();
+        decode_zstd_block(&compressed, &mut decoded, &mut decoder).unwrap();
+        assert_eq!(&decoded, &sample);
+        let size = decoder.as_ref().expect("decoder created").sizeof();
+        assert!(
+            size <= MAX_POOLED_DECODER_BYTES,
+            "pledged-size Zstd DCtx sizeof ({size}) exceeds MAX_POOLED_DECODER_BYTES ({MAX_POOLED_DECODER_BYTES})"
+        );
+        pool.put_clean(decoder);
+
+        // 2. Single-slot bound: first take gets the pooled DCtx, second gets None.
+        let first = pool.take();
+        assert!(first.is_some());
+        assert!(pool.take().is_none());
+
+        // Returning two decoders retains only one slot.
+        let extra = hawdb_storage::compression::DecompressionContext::new().unwrap();
+        pool.put_clean(first);
+        pool.put_clean(Some(extra));
+        assert!(pool.take().is_some());
+        assert!(pool.take().is_none());
+
+        // 3. Unpledged streaming frame that inflates DCtx beyond the cap is
+        //    dropped instead of pinning megabytes on the reader.
+        let unpledged = compress(&sample);
+        let mut oversized = None;
+        decode_zstd_block(&unpledged, &mut decoded, &mut oversized).unwrap();
+        assert!(oversized.as_ref().unwrap().sizeof() > MAX_POOLED_DECODER_BYTES);
+        pool.put_clean(oversized);
+        assert!(pool.take().is_none());
+
+        // 4. Corrupt/truncated frame drops the decoder immediately so it is never
+        //    returned to the pool or able to taint subsequent queries.
+        let mut failing = Some(hawdb_storage::compression::DecompressionContext::new().unwrap());
+        assert!(decode_zstd_block(
+            &compressed[..compressed.len() - 2],
+            &mut decoded,
+            &mut failing
+        )
+        .is_err());
+        assert!(failing.is_none());
+        pool.put_clean(failing);
+        assert!(pool.take().is_none());
+
+        // 5. Subsequent valid decode succeeds and concurrent Send+Sync access is safe.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let pool = pool.clone();
+                    let compressed = &compressed;
+                    let sample = &sample;
+                    scope.spawn(move || {
+                        let mut buf = vec![0u8; sample.len()];
+                        let mut decoder = pool.take();
+                        decode_zstd_block(compressed, &mut buf, &mut decoder).unwrap();
+                        assert_eq!(&buf, sample);
+                        pool.put_clean(decoder);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert!(pool.take().is_some());
+        assert!(pool.take().is_none());
     }
 
     #[test]
@@ -2151,6 +2433,95 @@ mod decoder_tests {
         assert_eq!(grown.len(), 256);
         assert_eq!(scratch.decoded.capacity(), 256);
         assert_eq!(ledger.snapshot().used_bytes, 256);
+        drop(scratch);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn presize_helpers_reuse_allocations_and_respect_tight_budgets() {
+        use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+        let budget = NonZeroUsize::new(4096).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "metadata scratch", budget);
+        let mut scratch = MetadataBlockScratch::default();
+
+        // Unadmitted cross-segment hint ignores ranges past BLOCK_TARGET_BYTES
+        // and sizes `payload` to `length - HEADER_BYTES` without touching any lease.
+        let mut unadmitted = MetadataBlockScratch::default();
+        presize_payload_hint(&mut unadmitted, (BLOCK_TARGET_BYTES as u64) + 1, u64::MAX);
+        assert_eq!(unadmitted.payload.capacity(), 0);
+        presize_payload_hint(&mut unadmitted, 512, u64::MAX);
+        assert_eq!(unadmitted.payload.capacity(), 512 - HEADER_BYTES);
+        assert!(unadmitted.payload_memory.is_none());
+
+        // Admitted exact presize skips growth cleanly when budget is tight.
+        let mut raw_a = make_entry(1);
+        raw_a.codec = CODEC_RAW;
+        raw_a.compressed_len = 300;
+        raw_a.uncompressed_len = 300;
+        let mut raw_b = make_entry(1);
+        raw_b.codec = CODEC_RAW;
+        raw_b.compressed_len = 600;
+        raw_b.uncompressed_len = 600;
+        let held = account.reserve(3800).unwrap();
+        presize_for_entries(
+            [&raw_a, &raw_b].into_iter(),
+            4096,
+            Some(&account),
+            &mut scratch,
+        );
+        assert_eq!(scratch.payload.capacity(), 0);
+        assert_eq!(ledger.snapshot().used_bytes, 3800);
+        drop(held);
+
+        // Multi-block RAW entries do not reserve `decoded`, and keep one `payload` allocation.
+        presize_for_entries(
+            [&raw_a, &raw_b].into_iter(),
+            4096,
+            Some(&account),
+            &mut scratch,
+        );
+        let payload_ptr = scratch.payload.as_ptr();
+        assert_eq!(scratch.payload.capacity(), 600);
+        assert_eq!(scratch.decoded.capacity(), 0);
+        let reused = prepare_buffer(
+            &mut scratch.payload,
+            &mut scratch.payload_memory,
+            500,
+            Some(&account),
+        )
+        .unwrap()
+        .as_ptr();
+        assert_eq!(reused, payload_ptr);
+
+        // ZSTD entries reserve `decoded` once to the largest matched block.
+        let mut zstd_a = make_entry(1);
+        zstd_a.codec = CODEC_ZSTD;
+        zstd_a.compressed_len = 250;
+        zstd_a.uncompressed_len = 1000;
+        let mut zstd_b = make_entry(1);
+        zstd_b.codec = CODEC_ZSTD;
+        zstd_b.compressed_len = 400;
+        zstd_b.uncompressed_len = 1500;
+        presize_for_entries(
+            [&zstd_a, &zstd_b].into_iter(),
+            4096,
+            Some(&account),
+            &mut scratch,
+        );
+        let decoded_ptr = scratch.decoded.as_ptr();
+        assert_eq!(scratch.decoded.capacity(), 1500);
+        let decoded_reused = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            1000,
+            Some(&account),
+        )
+        .unwrap()
+        .as_ptr();
+        assert_eq!(decoded_reused, decoded_ptr);
+        assert_eq!(ledger.snapshot().used_bytes, 600 + 1500);
+
         drop(scratch);
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }

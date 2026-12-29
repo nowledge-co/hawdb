@@ -122,6 +122,8 @@ mod native_file_identity;
 #[doc(hidden)]
 pub mod ownership;
 pub mod persistent_format;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod physical_bulk_import;
 pub mod ports;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

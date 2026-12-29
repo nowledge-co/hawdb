@@ -315,6 +315,14 @@ impl ExecutionObserver for QueryExecutionObserver {
     fn record_blocking_memory_report(&self, report: crate::BlockingOperatorMemoryReport) {
         QueryExecutionObserver::record_blocking_memory_report(self, report);
     }
+
+    fn record_operator_start(&self, plan: &PhysicalPlan) {
+        QueryExecutionObserver::record_operator_start(self, plan);
+    }
+
+    fn record_operator_output(&self, plan: &PhysicalPlan, output_rows: usize) {
+        QueryExecutionObserver::record_operator_output(self, plan, output_rows);
+    }
 }
 
 pub fn blocking_operator_kinds(plan: &PhysicalPlan) -> Vec<String> {

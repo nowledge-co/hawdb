@@ -20,7 +20,7 @@ use hawdb_core::Result;
 use hawdb_integrity::checksum_u64;
 use std::path::Path;
 
-const MANIFEST_FILE: &str = "manifest.hawdb";
+pub(crate) const MANIFEST_FILE: &str = "manifest.hawdb";
 const RELATIONAL_CHECKPOINT_FILE_PREFIX: &str = "relational";
 
 pub fn checkpoint_generation_file(generation: u64) -> String {

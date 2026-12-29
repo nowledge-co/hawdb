@@ -32,9 +32,11 @@ use std::io::{BufWriter, Write};
 pub(super) mod checkpoint;
 mod codec;
 
-pub(super) use codec::{read_descriptor, read_descriptor_at, ROOT_DESCRIPTOR_BYTES};
-use codec::{validate_descriptor, WireDescriptor};
-const ROOT_DESCRIPTOR_BINDING_OFFSET: usize = 100;
+use codec::validate_descriptor;
+pub(super) use codec::{
+    read_descriptor, read_descriptor_at, WireDescriptor, ROOT_DESCRIPTOR_BYTES,
+};
+pub(super) const ROOT_DESCRIPTOR_BINDING_OFFSET: usize = 100;
 
 pub(super) struct RootBuildOutput {
     pub tables: Vec<RelationalRowPageTableRoot>,
@@ -131,7 +133,7 @@ pub(super) struct PageArtifactWriter {
 impl PageArtifactWriter {
     pub(super) fn new(file: File, limits: RelationalRowPageLimits) -> Self {
         Self {
-            writer: BufWriter::new(file),
+            writer: BufWriter::with_capacity(256 * 1024, file),
             hasher: IntegrityHasher::new(),
             page_count: 0,
             byte_count: 0,
@@ -391,14 +393,14 @@ pub(super) fn write_root_artifacts(
             (Some(base_table), Some(schema)) => {
                 let same = match &writer.work {
                     Some(work) => checkpoint::same_schema(&base_table.schema, schema, work)?,
-                    None => base_table.schema == *schema,
+                    None => checkpoint::same_incremental_schema(&base_table.schema, schema),
                 };
                 if !same {
                     return Err(RelationalRowPagePublicationError::Admission(format!(
                         "table {table_name} schema changed during incremental row-page publication"
                     )));
                 }
-                &base_table.schema
+                schema
             }
             (Some(base_table), _) => &base_table.schema,
             (None, Some(schema)) => schema,

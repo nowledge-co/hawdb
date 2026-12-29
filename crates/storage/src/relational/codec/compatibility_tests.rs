@@ -977,6 +977,58 @@ fn drop_table_and_drop_index_wal_tags_roundtrip_without_format_bump() {
 }
 
 #[test]
+fn identity_default_and_advance_identity_wal_tags_roundtrip_without_format_bump() {
+    let schema = RelationalTableSchema {
+        name: "events".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".into(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: Some(RelationalColumnDefault::Identity(
+                    crate::relational::RelationalIdentitySpec {
+                        always: true,
+                        start: 10,
+                        increment: 5,
+                        next_value: Some(25),
+                    },
+                )),
+            },
+            RelationalColumnSchema {
+                name: "body".into(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: true,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+        materialized_view: None,
+    };
+    let transaction = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::CreateTable(schema),
+            RelationalWrite::AdvanceIdentity {
+                table: "events".into(),
+                column: "id".into(),
+                next_value: Some(30),
+            },
+            RelationalWrite::AdvanceIdentity {
+                table: "events".into(),
+                column: "id".into(),
+                next_value: None,
+            },
+        ],
+    };
+    let encoded = encode_relational_wal_batch(11, &transaction).unwrap();
+    let decoded = decode_relational_wal_batch(&encoded, RelationalDecodeLimits::wal()).unwrap();
+    assert_eq!(decoded.epoch, 11);
+    assert_eq!(decoded.transaction, transaction);
+}
+
+#[test]
 fn alter_table_rename_and_drop_column_wal_tags_roundtrip_without_format_bump() {
     let transaction = RelationalTransaction {
         writes: vec![

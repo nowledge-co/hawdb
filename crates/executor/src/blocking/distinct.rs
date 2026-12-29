@@ -138,6 +138,26 @@ impl DistinctSchemaInterner {
         self.memory_bytes = self.memory_bytes.saturating_add(memory_bytes);
         schema_id
     }
+
+    fn sorted_names_memory_bytes(sorted_items: &[&Projection]) -> usize {
+        sorted_items
+            .iter()
+            .fold(std::mem::size_of::<Vec<String>>(), |total, item| {
+                total
+                    .saturating_add(std::mem::size_of::<String>())
+                    .saturating_add(item.name.len())
+            })
+    }
+
+    fn insert_sorted_names(&mut self, sorted_items: &[&Projection], memory_bytes: usize) -> usize {
+        let schema_id = self.schemas.len();
+        self.schemas
+            .push(sorted_items.iter().map(|item| item.name.clone()).collect());
+        self.graph_schemas.push(None);
+        debug_assert_eq!(self.schemas.len(), self.graph_schemas.len());
+        self.memory_bytes = self.memory_bytes.saturating_add(memory_bytes);
+        schema_id
+    }
 }
 
 enum DistinctBucket {
@@ -470,6 +490,192 @@ pub fn stream_distinct_batches<P>(
     operator.finish(execution_limit, emit)
 }
 
+const INLINE_FUSED_DISTINCT_COLS: usize = 8;
+static NULL_VALUE: Value = Value::Null;
+
+fn fused_distinct_node_scan<'a>(
+    input: &'a PhysicalPlan,
+    source: &dyn BindingBatchSource,
+    context: BlockingExecutionContext<'_>,
+) -> Option<(hawdb_core::LabelId, Vec<&'a Projection>)> {
+    if !source.allows_fused_resident_node_scan() {
+        return None;
+    }
+    let store = context.graph?;
+    if store.is_out_of_core()
+        || !store.supports_projected_node_scans()
+        || context
+            .task_context
+            .is_some_and(RuntimeTaskContext::has_work_limit)
+        || context.observer.seed_graph_scoring_input().is_some()
+    {
+        return None;
+    }
+    let (variable, label, required_properties, scan_items) = match input {
+        PhysicalPlan::NodeProjectionScanExec {
+            variable,
+            label,
+            required_properties,
+            access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+            predicate: None,
+            items,
+            ..
+        } if !items.is_empty() => (
+            variable.as_str(),
+            label.as_str(),
+            required_properties.as_slice(),
+            items.as_slice(),
+        ),
+        _ => return None,
+    };
+    if label.contains(':') {
+        return None;
+    }
+    let label_id = context.catalog.label_id(label)?;
+    if store
+        .node_count_for_label(Some(label_id))
+        .saturating_mul(std::mem::size_of::<&hawdb_storage_contracts::NodeRecord>())
+        > context.memory.query_memory_bytes.get()
+    {
+        return None;
+    }
+    // Duplicate aliases keep `insert_projected_value` suffixing on the unfused path.
+    if scan_items.iter().enumerate().any(|(index, item)| {
+        scan_items[..index]
+            .iter()
+            .any(|previous| previous.name == item.name)
+    }) {
+        return None;
+    }
+    // Validate every referenced property is present in `required_properties`.
+    if !scan_items.iter().all(|item| match &item.expression {
+        hawdb_plan_cypher::ProjectionExpression::Property {
+            variable: v,
+            property,
+        } => v == variable && required_properties.iter().any(|req| req == property),
+        hawdb_plan_cypher::ProjectionExpression::Id { variable: v } => v == variable,
+        hawdb_plan_cypher::ProjectionExpression::Literal(_) => true,
+        _ => false,
+    }) {
+        return None;
+    }
+    let mut sorted_items: Vec<&Projection> = scan_items.iter().collect();
+    sorted_items.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    Some((label_id, sorted_items))
+}
+
+fn simple_distinct_node_value<'a>(
+    node: &'a hawdb_storage_contracts::NodeRecord,
+    expression: &'a hawdb_plan_cypher::ProjectionExpression,
+) -> crate::expression::ProjectedValue<'a> {
+    match expression {
+        hawdb_plan_cypher::ProjectionExpression::Property { property, .. } => node
+            .properties
+            .get(property)
+            .map(crate::expression::ProjectedValue::borrowed)
+            .unwrap_or_else(|| crate::expression::ProjectedValue::borrowed(&NULL_VALUE)),
+        hawdb_plan_cypher::ProjectionExpression::Id { .. } => {
+            crate::expression::ProjectedValue::scalar(Value::Int(node.id.0 as i64))
+        }
+        hawdb_plan_cypher::ProjectionExpression::Literal(value) => {
+            crate::expression::ProjectedValue::borrowed(value)
+        }
+        _ => unreachable!("fused distinct eligibility checks expressions"),
+    }
+}
+
+pub(crate) fn stream_distinct_batches_plan(
+    input: &PhysicalPlan,
+    source: &mut dyn BindingBatchSource,
+    context: BlockingExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let mut operator = DistinctOperator::new(context);
+    if execution_limit.output_rows == Some(0) {
+        return operator.finish(execution_limit, emit);
+    }
+    let output_limit = execution_limit.output_rows;
+    if let Some((label_id, sorted_items)) = fused_distinct_node_scan(input, source, context) {
+        context.observer.record_operator_start(input);
+        let scanned_rows = {
+            let scan_account = context
+                .memory_ledger
+                .account_static_with_budget_option(
+                    QueryMemoryClass::ExternalRead,
+                    "NodeProjectionScanExec",
+                    context.memory.query_memory_bytes,
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+                )
+                .with_retained_state(operator.blocking_account.clone());
+            let store = context.graph.expect("checked in eligibility");
+            let scan = store.scan_nodes_with_filter_pruning_admitted(
+                context.catalog,
+                Some(label_id),
+                None,
+                &mut |bytes| {
+                    crate::store::admit_graph_read(&scan_account, context.task_context, bytes)
+                },
+            )?;
+            context.observer.record_scan_pruning_report(scan.report);
+            let mut scanned_rows = 0usize;
+            for node in scan.nodes {
+                runtime_checkpoint(context.task_context)?;
+                scanned_rows = scanned_rows.saturating_add(1);
+                let node = node.as_ref();
+                if sorted_items.len() <= INLINE_FUSED_DISTINCT_COLS {
+                    let mut slots: [Option<crate::expression::ProjectedValue<'_>>;
+                        INLINE_FUSED_DISTINCT_COLS] = std::array::from_fn(|_| None);
+                    for (slot, item) in slots.iter_mut().zip(&sorted_items) {
+                        *slot = Some(simple_distinct_node_value(node, &item.expression));
+                    }
+                    let mut refs: [&Value; INLINE_FUSED_DISTINCT_COLS] =
+                        [&NULL_VALUE; INLINE_FUSED_DISTINCT_COLS];
+                    for (target, slot) in refs.iter_mut().zip(&slots[..sorted_items.len()]) {
+                        *target = slot
+                            .as_ref()
+                            .expect("fused distinct slot initialized")
+                            .as_ref();
+                    }
+                    operator.push_borrowed(&sorted_items, &refs[..sorted_items.len()])?;
+                } else {
+                    let values: Vec<crate::expression::ProjectedValue<'_>> = sorted_items
+                        .iter()
+                        .map(|item| simple_distinct_node_value(node, &item.expression))
+                        .collect();
+                    let refs: Vec<&Value> = values.iter().map(AsRef::as_ref).collect();
+                    operator.push_borrowed(&sorted_items, &refs)?;
+                }
+                if let Some(limit) = output_limit
+                    && operator.runs.is_empty()
+                    && operator.entries.len() >= limit
+                {
+                    break;
+                }
+            }
+            scanned_rows
+        };
+        context
+            .observer
+            .record_borrowed_node_projection_rows(scanned_rows);
+        context.observer.record_operator_output(input, scanned_rows);
+        return operator.finish(execution_limit, emit);
+    }
+    source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
+        for binding in batch {
+            operator.push(binding)?;
+            if let Some(limit) = output_limit
+                && operator.runs.is_empty()
+                && operator.entries.len() >= limit
+            {
+                return Ok(BatchControl::Stop);
+            }
+        }
+        Ok(BatchControl::Continue)
+    })?;
+    operator.finish(execution_limit, emit)
+}
+
 impl<'a> DistinctOperator<'a> {
     fn new(context: BlockingExecutionContext<'a>) -> Self {
         let blocking_account = context.operator_account("DistinctExec");
@@ -648,6 +854,144 @@ impl<'a> DistinctOperator<'a> {
                     binding,
                     compact_retained_bytes,
                 )
+            }
+        };
+        let index = self.entries.len();
+        self.entries.push(entry);
+        self.insert_bucket(hash, index);
+        self.input_rows = self.input_rows.saturating_add(1);
+        Ok(())
+    }
+
+    fn hash_borrowed(&self, schema_id: usize, values: &[&Value]) -> u64 {
+        let mut hasher = self.key_hasher.build_hasher();
+        schema_id.hash(&mut hasher);
+        values.len().hash(&mut hasher);
+        for value in values {
+            value.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn contains_borrowed(&self, hash: u64, schema_id: usize, values: &[&Value]) -> bool {
+        let Some(bucket) = self.buckets.get(&hash) else {
+            return false;
+        };
+        let matches = |index: usize| {
+            let entry = &self.entries[index];
+            entry.schema_id == schema_id
+                && entry.nodes.is_empty()
+                && entry.relationships.is_empty()
+                && entry.values.values_iter().eq(values.iter().copied())
+        };
+        match bucket {
+            DistinctBucket::Single(index) => matches(*index),
+            DistinctBucket::Collisions(indices) => indices.iter().copied().any(matches),
+        }
+    }
+
+    fn push_borrowed(&mut self, sorted_items: &[&Projection], values: &[&Value]) -> Result<()> {
+        let existing_schema_id = self.last_schema_id;
+        let schema_id = existing_schema_id.unwrap_or(0);
+        debug_assert_eq!(
+            existing_schema_id.is_some(),
+            !self.schemas.schemas.is_empty()
+        );
+        let hash = self.hash_borrowed(schema_id, values);
+        if existing_schema_id.is_some() && self.contains_borrowed(hash, schema_id, values) {
+            self.input_rows = self.input_rows.saturating_add(1);
+            return Ok(());
+        }
+        let schema_bytes = if existing_schema_id.is_none() {
+            DistinctSchemaInterner::sorted_names_memory_bytes(sorted_items)
+        } else {
+            0
+        };
+        let compact_retained_bytes = std::mem::size_of::<DistinctEntry>().saturating_add(
+            values.iter().fold(0usize, |total, v| {
+                total.saturating_add(value_memory_bytes(v))
+            }),
+        );
+        let bucket_overhead = hash_entry_overhead::<u64, DistinctBucket>();
+        let compact_entry_bytes = compact_retained_bytes.saturating_add(bucket_overhead);
+        let admitted_bytes = schema_bytes.saturating_add(compact_entry_bytes);
+        ensure_operator_item_fits("DistinctExec", admitted_bytes, &self.tracker)?;
+        if self.tracker.should_spill(admitted_bytes, self.task_context) && !self.entries.is_empty()
+        {
+            self.spill_current_run()?;
+        }
+        if existing_schema_id.is_none() {
+            if let Err(error) = self.tracker.try_charge(schema_bytes) {
+                if self.blocking_account.is_elastic()
+                    && !self.entries.is_empty()
+                    && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                {
+                    self.spill_current_run()?;
+                    self.tracker.try_charge(schema_bytes)?;
+                } else {
+                    return Err(error);
+                }
+            }
+            let inserted_schema_id = self.schemas.insert_sorted_names(sorted_items, schema_bytes);
+            self.last_schema_id = Some(inserted_schema_id);
+            debug_assert_eq!(inserted_schema_id, schema_id);
+        }
+        let entry = {
+            let keep_owned = if self.runs.is_empty() {
+                let owned_retained_bytes = crate::binding::binding_memory_bytes_with_parts(
+                    sorted_items
+                        .iter()
+                        .zip(values.iter())
+                        .map(|(item, v)| (item.name.as_str(), *v)),
+                    std::iter::empty(),
+                    std::iter::empty(),
+                )
+                .saturating_sub(std::mem::size_of::<Binding>())
+                .saturating_add(std::mem::size_of::<DistinctEntry>())
+                .max(compact_retained_bytes);
+                let owned_entry_bytes = owned_retained_bytes.saturating_add(bucket_overhead);
+                (!self
+                    .tracker
+                    .should_spill(owned_entry_bytes, self.task_context)
+                    && self.tracker.try_charge(owned_entry_bytes).is_ok())
+                .then_some(owned_retained_bytes)
+            } else {
+                None
+            };
+            if let Some(owned_retained_bytes) = keep_owned {
+                let mut owned_values = BTreeMap::new();
+                for (item, value) in sorted_items.iter().zip(values.iter()) {
+                    owned_values.insert(item.name.clone(), (*value).clone());
+                }
+                DistinctEntry {
+                    ordinal: self.input_rows,
+                    schema_id,
+                    values: DistinctValues::Owned(owned_values),
+                    nodes: crate::binding::GraphSlots::default(),
+                    relationships: crate::binding::GraphSlots::default(),
+                    retained_bytes: owned_retained_bytes,
+                }
+            } else {
+                if let Err(error) = self.tracker.try_charge(compact_entry_bytes) {
+                    if self.blocking_account.is_elastic()
+                        && !self.entries.is_empty()
+                        && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                    {
+                        self.spill_current_run()?;
+                        self.tracker.try_charge(compact_entry_bytes)?;
+                    } else {
+                        return Err(error);
+                    }
+                }
+                let compact_values: Vec<Value> = values.iter().map(|v| (*v).clone()).collect();
+                DistinctEntry {
+                    ordinal: self.input_rows,
+                    schema_id,
+                    values: DistinctValues::Compact(compact_values),
+                    nodes: crate::binding::GraphSlots::default(),
+                    relationships: crate::binding::GraphSlots::default(),
+                    retained_bytes: compact_retained_bytes,
+                }
             }
         };
         let index = self.entries.len();

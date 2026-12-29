@@ -1183,11 +1183,13 @@ fn publish_staged_relational_sql_transaction(
 
 fn publish_staged_bound_relational_write(
     state: &mut DatabaseTransactionState,
-    next_state: hawdb_storage::relational::RelationalState,
+    next_state: Option<hawdb_storage::relational::RelationalState>,
     write: hawdb_storage::relational::BoundRelationalWrite,
     returning: Option<crate::relational_sql::RelationalReturningProjection>,
 ) -> Result<()> {
-    state.relational_state = next_state;
+    if let Some(next_state) = next_state {
+        state.relational_state = next_state;
+    }
     if !state.relational_transaction.writes.is_empty() {
         state
             .pending_relational
@@ -1603,12 +1605,52 @@ fn execute_database_transaction_prepared_sql_at_clock(
         )?
     {
         let pending = hawdb_storage::relational::PendingRelationalWrite::Bound(bound.write);
+        let mutation_limits = runtime.config.relational_work_policy.mutation_limits();
+        let overflow_config = hawdb_storage::relational::RelationalOverflowConfig::default();
+        if bound.returning.is_none()
+            && let Some(mutation_outcomes) = state
+                .relational_state
+                .try_stage_pending_write_in_place(
+                    &pending,
+                    mutation_limits,
+                    overflow_config,
+                    Some(runtime.config.mutation_limits.max_affected_rows),
+                    options.task_context,
+                )
+                .map_err(map_transaction_relational_error)?
+        {
+            if mutation_outcomes.len() > 1 {
+                return Err(HawDBError::StorageIntegrity(
+                    "one SQL statement produced multiple relational mutation outcomes".to_string(),
+                ));
+            }
+            let mutation = mutation_outcomes
+                .first()
+                .map(|outcome| {
+                    project_relational_mutation_outcome(
+                        outcome,
+                        None,
+                        &state.relational_state,
+                        runtime.config.mutation_limits,
+                        true,
+                    )
+                })
+                .transpose()?;
+            let hawdb_storage::relational::PendingRelationalWrite::Bound(write) = pending else {
+                unreachable!()
+            };
+            publish_staged_bound_relational_write(state, None, write, None)?;
+            return Ok(SqlStatementResult {
+                output: QueryOutput::from_query_rows(Default::default()),
+                mutation,
+            });
+        }
         let (next, mutation_outcomes) = state
             .relational_state
             .stage_pending_write_with_outcomes_row_capture_and_context(
                 &pending,
-                runtime.config.relational_work_policy.mutation_limits(),
-                hawdb_storage::relational::RelationalOverflowConfig::default(),
+                mutation_limits,
+                overflow_config,
                 bound.returning.is_some(),
                 options.task_context,
             )
@@ -1649,7 +1691,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
         let hawdb_storage::relational::PendingRelationalWrite::Bound(write) = pending else {
             unreachable!()
         };
-        publish_staged_bound_relational_write(state, next, write, bound.returning)?;
+        publish_staged_bound_relational_write(state, Some(next), write, bound.returning)?;
         let rows = mutation
             .as_ref()
             .map(|mutation| mutation.rows.clone())

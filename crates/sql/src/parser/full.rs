@@ -312,51 +312,76 @@ impl Fold<'_> {
                 "explicit INSERT columns require VALUES or SELECT".into(),
             ));
         }
-        if self.tree.nodes[source].name != Some("HawValues") {
-            return Err(semantic("INSERT supports VALUES rows only"));
-        }
-        let columns = self
-            .tree
-            .child(node, "HawNames")
-            .map(|id| self.names(id, "INSERT columns must be unqualified identifiers"))
-            .transpose()?
-            .unwrap_or_default();
-        let rows = self
-            .tree
-            .children(source)
-            .iter()
-            .map(|row| {
+        let overriding = self.tree.child(node, "HawOverriding").map(|over| {
+            if self.has(over, "HawOverridingSystem") {
+                SqlInsertOverriding::SystemValue
+            } else {
+                SqlInsertOverriding::UserValue
+            }
+        });
+        let (columns, rows) = if self.tree.nodes[source].name == Some("HawDefaultValues") {
+            if overriding.is_some() {
+                return Err(semantic(
+                    "OVERRIDING clause is not allowed with DEFAULT VALUES",
+                ));
+            }
+            (Vec::new(), Vec::new())
+        } else if self.tree.nodes[source].name == Some("HawValues") {
+            let columns = self
+                .tree
+                .child(node, "HawNames")
+                .map(|id| self.names(id, "INSERT columns must be unqualified identifiers"))
+                .transpose()?
+                .unwrap_or_default();
+            let mut rows = Vec::new();
+            for row in self.tree.children(source) {
                 if self.has(*row, "HawExplicitRow") {
                     return Err(semantic("INSERT requires the PostgreSQL VALUES form"));
                 }
-                self.children(*row, "HawInsertValue")
-                    .iter()
-                    .map(|id| self.insert_value(*id))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let arity = columns.len().max(rows.first().map_or(0, Vec::len));
-        if rows.is_empty()
-            || rows.iter().any(|row| row.len() != arity)
-            || (!columns.is_empty() && arity != columns.len())
-        {
+                let mut values = Vec::new();
+                for id in self.children(*row, "HawInsertValue") {
+                    if self.has(id, "HawDefaultKeyword") {
+                        values.push(SqlValue::Expression(Box::new(Expr::unspanned(
+                            ExprKind::Default,
+                        ))));
+                    } else {
+                        values.push(self.insert_value(id)?);
+                    }
+                }
+                rows.push(values);
+            }
+            let arity = columns.len().max(rows.first().map_or(0, Vec::len));
+            if rows.is_empty()
+                || rows.iter().any(|row| row.len() != arity)
+                || (!columns.is_empty() && arity != columns.len())
+            {
+                return Err(semantic(
+                    "INSERT VALUES rows must have equal length and match any explicit column list",
+                ));
+            }
+            (columns, rows)
+        } else {
             return Err(semantic(
-                "INSERT VALUES rows must have equal length and match any explicit column list",
+                "INSERT supports VALUES rows or DEFAULT VALUES only",
             ));
-        }
+        };
         let on_conflict = self
             .tree
             .child(node, "HawConflict")
             .map(|id| self.conflict(id))
             .transpose()?;
         let returning = self.returning(node, "INSERT")?;
-        Ok(SqlStatement::Insert(InsertStatement {
+        let insert = InsertStatement {
             table: self.table(self.child(node, "Name"))?,
             columns,
             rows,
             on_conflict,
             returning,
-        }))
+        };
+        Ok(match overriding {
+            Some(overriding) => SqlStatement::InsertOverriding { insert, overriding },
+            None => SqlStatement::Insert(insert),
+        })
     }
     fn conflict(&self, node: NodeId) -> Result<SqlOnConflict> {
         let Some(target) = self.tree.child(node, "HawNames") else {
@@ -542,6 +567,7 @@ impl Fold<'_> {
             .text(self.input)
             .to_ascii_uppercase();
         match self.tree.nodes[kind].name {
+            Some("HawSerialType") => Ok(SqlDataType::BigInt),
             Some("HawIntegerType") => {
                 if !matches!(raw.as_str(), "BIGINT" | "INT8") && self.has(kind, "Number") {
                     return Err(semantic("integer aliases do not support a display width"));
@@ -728,20 +754,39 @@ impl Fold<'_> {
             }
         }
     }
+    fn signed_i64(&self, node: NodeId, option_name: &str) -> Result<i64> {
+        let text: String = self
+            .text(node)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        text.parse::<i64>().map_err(|_| {
+            semantic(format!(
+                "IDENTITY {option_name} option must be a 64-bit integer"
+            ))
+        })
+    }
     fn column(
         &self,
         node: NodeId,
         allow_named: bool,
     ) -> Result<(SqlColumnDefinition, Vec<SqlTableConstraint>)> {
+        let type_node = self.child(node, "HawType");
+        let is_serial = self.tree.nodes[self.first(type_node)].name == Some("HawSerialType");
         let mut column = SqlColumnDefinition {
             name: self.ident(self.child(node, "Identifier")),
-            data_type: self.data_type(self.child(node, "HawType"))?,
-            nullable: true,
-            default: None,
+            data_type: self.data_type(type_node)?,
+            nullable: !is_serial,
+            default: is_serial.then_some(SqlColumnDefault::Identity(SqlIdentitySpec {
+                always: false,
+                start: 1,
+                increment: 1,
+            })),
             primary_key: false,
             unique: false,
             references: None,
         };
+        let mut explicit_null = false;
         let mut promoted = Vec::new();
         for option in self.children(node, "HawColumnOption") {
             let (constraint_name, option) = self.named_constraint(option)?;
@@ -790,9 +835,94 @@ impl Fold<'_> {
                     )));
                 }
                 Some("HawNotNull") => column.nullable = false,
-                Some("HawNull") => column.nullable = true,
+                Some("HawNull") => {
+                    if is_serial || matches!(column.default, Some(SqlColumnDefault::Identity(_))) {
+                        return Err(semantic(format!(
+                            "conflicting NULL/NOT NULL declarations for column {}",
+                            column.name
+                        )));
+                    }
+                    explicit_null = true;
+                    column.nullable = true;
+                }
                 Some("HawUnique") => column.unique = true,
+                Some("HawGeneratedIdentity") => {
+                    if column.data_type != SqlDataType::BigInt {
+                        return Err(semantic(format!(
+                            "identity column {} must have an integer type",
+                            column.name
+                        )));
+                    }
+                    if column.default.is_some() {
+                        return Err(semantic(format!(
+                            "multiple default values specified for column {}",
+                            column.name
+                        )));
+                    }
+                    if explicit_null {
+                        return Err(semantic(format!(
+                            "conflicting NULL/NOT NULL declarations for column {}",
+                            column.name
+                        )));
+                    }
+                    let always = self.has(option, "HawIdentityAlways");
+                    let mut start: Option<i64> = None;
+                    let mut increment: Option<i64> = None;
+                    for seq_opt in self.children(option, "HawIdentityOption") {
+                        let inner = self.first(seq_opt);
+                        match self.tree.nodes[inner].name {
+                            Some("HawIdentityStart") => {
+                                if start.is_some() {
+                                    return Err(semantic(
+                                        "duplicate START option on IDENTITY column",
+                                    ));
+                                }
+                                start = Some(
+                                    self.signed_i64(self.child(inner, "HawSignedInt"), "START")?,
+                                );
+                            }
+                            Some("HawIdentityIncrement") => {
+                                if increment.is_some() {
+                                    return Err(semantic(
+                                        "duplicate INCREMENT option on IDENTITY column",
+                                    ));
+                                }
+                                let value = self
+                                    .signed_i64(self.child(inner, "HawSignedInt"), "INCREMENT")?;
+                                if value == 0 {
+                                    return Err(semantic("INCREMENT must not be zero"));
+                                }
+                                increment = Some(value);
+                            }
+                            _ => return Err(semantic("unsupported IDENTITY sequence option")),
+                        }
+                    }
+                    let increment = increment.unwrap_or(1);
+                    let start = start.unwrap_or(if increment > 0 { 1 } else { -1 });
+                    if increment > 0 && start < 1 {
+                        return Err(semantic(format!(
+                            "START value ({start}) cannot be less than minimum value (1)"
+                        )));
+                    }
+                    if increment < 0 && start > -1 {
+                        return Err(semantic(format!(
+                            "START value ({start}) cannot be greater than maximum value (-1)"
+                        )));
+                    }
+                    column.nullable = false;
+                    column.default = Some(SqlColumnDefault::Identity(SqlIdentitySpec {
+                        always,
+                        start,
+                        increment,
+                    }));
+                }
                 Some("HawDefault") => {
+                    if column.default.is_some() {
+                        return Err(semantic(format!(
+                            "multiple default values specified for column {}",
+                            column.name
+                        )));
+                    }
                     let expr = self.expr(self.child(option, "Or"));
                     column.default = Some(
                         match self.lowerer.lower(&expr, ExpressionPosition::Scalar)?.kind {

@@ -523,4 +523,115 @@ fn lag_and_lead_evaluate_value_lazily_on_target_row_and_skip_on_null_offset() {
     assert!(db
         .query_sql("SELECT LEAD(x, CAST(NULL AS BIGINT), 'bad') OVER (ORDER BY x) FROM t")
         .is_err());
+
+    // Self-review regression: literal `1 / 0` in unused LAG/LEAD args or on an
+    // empty table must not fail at bind time, while unknown columns still fail.
+    let lit_lag = db
+        .query_sql("SELECT LAG(x, 0, 1 / 0) OVER (ORDER BY x) AS v FROM t ORDER BY x")
+        .unwrap();
+    assert_eq!(lit_lag.rows[0]["v"], Value::Int(1));
+    assert_eq!(lit_lag.rows[1]["v"], Value::Int(2));
+    let lit_lead = db
+        .query_sql("SELECT LEAD(x, 0, 1 / 0) OVER (ORDER BY x) AS v FROM t ORDER BY x")
+        .unwrap();
+    assert_eq!(lit_lead.rows[0]["v"], Value::Int(1));
+    assert_eq!(lit_lead.rows[1]["v"], Value::Int(2));
+    db.query_sql("CREATE TABLE empty_t (x BIGINT PRIMARY KEY)")
+        .unwrap();
+    let empty_res = db
+        .query_sql("SELECT LAG(1 / 0, 1, 1 / 0) OVER (ORDER BY x) AS v FROM empty_t")
+        .unwrap();
+    assert!(empty_res.rows.is_empty());
+    assert!(db
+        .query_sql("SELECT LAG(no_such_col, 1, 0) OVER (ORDER BY x) FROM empty_t")
+        .is_err());
+}
+
+#[test]
+fn window_wide_lag_and_lead_results_respect_tight_memory_budget_and_release_ledger() {
+    use std::num::NonZeroUsize;
+
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE wide_win (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)")
+        .unwrap();
+
+    // 1,024 rows: id=1 and id=1024 carry a 64 KiB TEXT payload, all other rows
+    // carry empty strings (~130 KiB total table payload).
+    let wide = "W".repeat(64 * 1024);
+    for batch_start in (1..=1024i64).step_by(64) {
+        let batch_end = (batch_start + 63).min(1024);
+        let mut sql = String::from("INSERT INTO wide_win (id, payload) VALUES ");
+        for id in batch_start..=batch_end {
+            if id > batch_start {
+                sql.push(',');
+            }
+            if id == 1 || id == 1024 {
+                sql.push_str(&format!("({id}, '{wide}')"));
+            } else {
+                sql.push_str(&format!("({id}, '')"));
+            }
+        }
+        db.query_sql(&sql).unwrap();
+    }
+
+    // Tight blocking budget (2 MiB): input (~500 KiB with overhead) fits easily,
+    // while every row targeting the 64 KiB payload (1,024 * 64 KiB = 64 MiB)
+    // must fail closed with a memory budget error BEFORE allocating 64 MiB.
+    let saved = db.config.execution_memory.clone();
+    db.config.execution_memory.blocking_operator_bytes =
+        NonZeroUsize::new(2 * 1024 * 1024).unwrap();
+    db.config.execution_memory.query_memory_bytes = NonZeroUsize::new(32 * 1024 * 1024).unwrap();
+
+    // 1. LAG: every row targets id = 1 (64 KiB payload) -> 64 MiB amplified output before LIMIT 1.
+    let lag_err = db
+        .query_sql("SELECT LAG(payload, id - 1) OVER (ORDER BY id) AS v FROM wide_win LIMIT 1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        lag_err.contains("WindowExec") && lag_err.contains("budget"),
+        "expected tight WindowExec budget refusal for LAG, got: {lag_err}"
+    );
+
+    // 2. LEAD: every row targets id = 1024 (64 KiB payload) -> 64 MiB amplified output before LIMIT 1.
+    let lead_err = db
+        .query_sql("SELECT LEAD(payload, 1024 - id) OVER (ORDER BY id) AS v FROM wide_win LIMIT 1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        lead_err.contains("WindowExec") && lead_err.contains("budget"),
+        "expected tight WindowExec budget refusal for LEAD, got: {lead_err}"
+    );
+
+    // 3. Control: non-amplifying LAG/LEAD (offset = 1) fits comfortably within the exact same
+    //    2 MiB budget, proving the input fits and the prior errors released all ledger memory.
+    let lag_ok = db
+        .query_sql(
+            "SELECT LAG(payload, 1) OVER (ORDER BY id) AS v FROM wide_win ORDER BY id LIMIT 2",
+        )
+        .unwrap();
+    assert_eq!(lag_ok.rows.len(), 2);
+    assert_eq!(lag_ok.rows[0]["v"], Value::Null);
+    assert_eq!(lag_ok.rows[1]["v"], Value::String(wide.clone()));
+
+    let lead_ok = db
+        .query_sql(
+            "SELECT LEAD(payload, 1) OVER (ORDER BY id) AS v FROM wide_win ORDER BY id DESC LIMIT 2",
+        )
+        .unwrap();
+    assert_eq!(lead_ok.rows.len(), 2);
+    assert_eq!(lead_ok.rows[0]["v"], Value::Null);
+    assert_eq!(lead_ok.rows[1]["v"], Value::String(wide));
+
+    // 4. Tight budget on wide PARTITION BY / ORDER BY keys also fails closed cleanly.
+    db.config.execution_memory.blocking_operator_bytes = NonZeroUsize::new(64 * 1024).unwrap();
+    let key_err = db
+        .query_sql("SELECT ROW_NUMBER() OVER (PARTITION BY payload ORDER BY payload) FROM wide_win LIMIT 1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        key_err.contains("WindowExec") && key_err.contains("budget"),
+        "expected tight WindowExec budget refusal on wide PARTITION/ORDER keys, got: {key_err}"
+    );
+
+    db.config.execution_memory = saved;
 }

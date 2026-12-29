@@ -23,7 +23,7 @@ use crate::traversal::shortest_path_bfs::{
 };
 use crate::traversal::{
     projected_node_with_lease, visit_bounded_expand_filtered_trails, visit_bounded_expand_trails,
-    visit_one_hop_adjacency_entries, visit_one_hop_relationship_records,
+    visit_one_hop_adjacency_entries, visit_one_hop_relationship_records_filtered,
     visit_zero_hop_expand_target, BoundedTrailSpec, FilteredTrailHooks, FilteredTrailOptions,
     OneHopRecordSpec,
 };
@@ -1728,8 +1728,14 @@ impl MatchRuntime<'_> {
                     }
                     _ => None,
                 };
+                let edge_var = relationship.as_deref().filter(|var| {
+                    hop_predicate.is_none()
+                        && bound_relationship.is_none()
+                        && !row.nodes.contains_key(var)
+                });
+                let deferred_before = self.deferred.get();
                 visit_step_types(rel_type_ids, &mut |rel_type_id| {
-                    visit_one_hop_relationship_records(
+                    visit_one_hop_relationship_records_filtered(
                         self.store,
                         OneHopRecordSpec {
                             source: source_id,
@@ -1742,11 +1748,44 @@ impl MatchRuntime<'_> {
                         self.context.observer,
                         self.context.task_context,
                         &mut |edge, neighbor| {
-                            if used.contains(&edge.id)
-                                || bound_relationship.is_some_and(|id| id != edge.id)
+                            if bound_relationship.is_some_and(|id| id != edge.id)
                                 || bound_target.is_some_and(|id| id != neighbor)
                                 || !properties_match(properties, &edge.properties)
                             {
+                                return Ok(false);
+                            }
+                            if !deferred_before && let Some(var) = edge_var {
+                                for conjunct in edge_conjuncts {
+                                    let Predicate::PropertyCompare {
+                                        variable: cmp_var,
+                                        property,
+                                        op,
+                                        value,
+                                    } = conjunct
+                                    else {
+                                        break;
+                                    };
+                                    if cmp_var != var
+                                        || projection
+                                            .is_some_and(|required| !required.contains(property))
+                                    {
+                                        break;
+                                    }
+                                    if !crate::expression::predicate_ordering_truth(
+                                        edge.properties.get(property),
+                                        *op,
+                                        value,
+                                    )
+                                    .is_true()
+                                    {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                            Ok(true)
+                        },
+                        &mut |edge, neighbor| {
+                            if used.contains(&edge.id) {
                                 return Ok(ScanControl::Continue);
                             }
                             let edge_bytes = relationship_memory_bytes(&edge);

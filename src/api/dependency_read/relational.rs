@@ -138,7 +138,10 @@ pub(in crate::api) fn collect_transaction(
         // database dependency until every query-body scope can emit exact
         // table/range keys; this is broad but never misses a conflict.
         SqlStatement::Query(_) => record(dependencies, VersionKey::Database),
-        SqlStatement::Insert(statement) => {
+        SqlStatement::Insert(statement)
+        | SqlStatement::InsertOverriding {
+            insert: statement, ..
+        } => {
             let key = VersionKey::ReadRelationalTableDomain(
                 transaction_schema(state, &statement.table)?.name.clone(),
             );
@@ -149,8 +152,9 @@ pub(in crate::api) fn collect_transaction(
                     Some(
                         hawdb_storage::relational::RelationalColumnDefault::UuidV7
                             | hawdb_storage::relational::RelationalColumnDefault::CurrentTimestamp(
-                                _
+                                _,
                             )
+                            | hawdb_storage::relational::RelationalColumnDefault::Identity(_),
                     )
                 ) && if statement.columns.is_empty() {
                     statement.rows.iter().any(|row| row.len() <= index)
@@ -382,7 +386,10 @@ fn qualify_expression(expression: &Expr, nodes: &mut usize, depth: usize) -> Res
         ExprKind::Value(SqlValue::Expression(expression)) => {
             qualify_expression(expression, nodes, depth + 1)
         }
-        ExprKind::Column(_) | ExprKind::Value(_) | ExprKind::CurrentTimestamp(_) => Ok(()),
+        ExprKind::Column(_)
+        | ExprKind::Value(_)
+        | ExprKind::Default
+        | ExprKind::CurrentTimestamp(_) => Ok(()),
         ExprKind::And(left, right)
         | ExprKind::Or(left, right)
         | ExprKind::Compare { left, right, .. }

@@ -88,6 +88,8 @@ pub mod mem_library_readiness;
 pub mod nowledge_fuzz;
 #[cfg(feature = "nowledge-integration")]
 pub mod nowledge_inventory;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod physical_bulk_import;
 #[cfg(feature = "nowledge-integration")]
 pub mod query_runtime_preflight;
 mod relational_sql;

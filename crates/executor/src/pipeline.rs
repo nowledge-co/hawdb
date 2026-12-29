@@ -217,6 +217,14 @@ pub trait BindingBatchSource<P = PhysicalPlan> {
         execution_limit: ExecutionLimit,
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl>;
+
+    /// Whether this source executes `input` directly against the context's
+    /// graph store and permits grouped `AggregateExec` to fuse a resident
+    /// node scan instead of materializing intermediate `BindingBatch` rows.
+    #[doc(hidden)]
+    fn allows_fused_resident_node_scan(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]

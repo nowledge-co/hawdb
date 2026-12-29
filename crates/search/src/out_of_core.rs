@@ -688,6 +688,8 @@ pub struct SearchOutOfCoreReader {
     runtime_capabilities: RuntimeCapabilities,
     /// Verified content blocks and indexes, shared across refreshes (#1917).
     content_cache: content_blocks::ContentCache,
+    /// Bounded single-slot Zstd decompression context shared across queries (#1918).
+    metadata_decoder_pool: metadata_blocks::MetadataDecoderPool,
     /// Verified lexical dictionary/posting blocks shared across queries on this
     /// immutable reader generation (#2581). Replaced on refresh, freed on Drop.
     posting_cache: crate::lexical_projection::SharedPostingBlockCache,
@@ -3287,6 +3289,7 @@ impl SearchOutOfCoreReader {
                 lexical_term_policy: reader.lexical_term_policy,
                 runtime_capabilities: reader.runtime_capabilities,
                 content_cache: reader.content_cache.clone(),
+                metadata_decoder_pool: reader.metadata_decoder_pool.clone(),
                 posting_cache: crate::lexical_projection::SharedPostingBlockCache::new(
                     posting_cache_bytes(&reader.config),
                 ),

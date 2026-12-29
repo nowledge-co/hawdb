@@ -23,7 +23,9 @@ fn mutation_scope(
     append_state: &hawdb_storage::append_table::AppendState,
 ) -> Vec<LockRequest> {
     let table = match statement {
-        SqlStatement::Insert(insert) => &insert.table,
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
+            &insert.table
+        }
         SqlStatement::Update(update) => &update.table,
         SqlStatement::Delete(delete) => &delete.table,
         _ => return vec![LockRequest::database(LockMode::Exclusive)],

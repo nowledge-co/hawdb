@@ -73,6 +73,11 @@ pub(super) fn digest_with_include_metadata(
                 output.update(&[3])?;
                 output.update(&crate::relational::clock_default_bytes(*kind))?;
             }
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                output.update(&[4, u8::from(spec.always)])?;
+                output.update(&spec.start.to_le_bytes())?;
+                output.update(&spec.increment.to_le_bytes())?;
+            }
         }
     }
     output.strings(&schema.primary_key)?;

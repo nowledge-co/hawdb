@@ -674,9 +674,15 @@ pub(crate) fn stream_projection_batches_with_slot_policy(
                         };
                         let value = match kind {
                             DeferredGraphSlotKind::Node => out_nodes
-                                .take_shared(var)
-                                .map(|node| {
-                                    crate::expression::node_value_owned(node, context.catalog)
+                                .take_shared_record(var)
+                                .map(|node| match node.try_unwrap() {
+                                    Ok(record) => crate::expression::node_value_record_owned(
+                                        record,
+                                        context.catalog,
+                                    ),
+                                    Err(shared) => {
+                                        crate::expression::node_value(&shared, context.catalog)
+                                    }
                                 })
                                 .unwrap_or(Value::Null),
                             DeferredGraphSlotKind::Relationship => out_relationships
@@ -1923,7 +1929,12 @@ mod inline_projected_values_tests {
             _ => unreachable!(),
         };
         assert_eq!(
-            map_name_ptr(&crate::expression::GroupKeyValue::Node(gn).into_value(&catalog)),
+            map_name_ptr(
+                &crate::expression::GroupKeyValue::Node(
+                    crate::binding::SharedGraphRecord::from_arc(gn)
+                )
+                .into_value(&catalog)
+            ),
             gn_ptr
         );
         let gn_shared = Arc::new(make_node(6, "group-key-shared-node"));
@@ -1933,7 +1944,12 @@ mod inline_projected_values_tests {
         };
         let _gn_hold = Arc::clone(&gn_shared);
         assert_ne!(
-            map_name_ptr(&crate::expression::GroupKeyValue::Node(gn_shared).into_value(&catalog)),
+            map_name_ptr(
+                &crate::expression::GroupKeyValue::Node(
+                    crate::binding::SharedGraphRecord::from_arc(gn_shared)
+                )
+                .into_value(&catalog)
+            ),
             gn_shared_ptr
         );
         let gr = Arc::new(make_rel(7, "group-key-rel-payload"));
@@ -1942,7 +1958,12 @@ mod inline_projected_values_tests {
             _ => unreachable!(),
         };
         assert_eq!(
-            map_tag_ptr(&crate::expression::GroupKeyValue::Relationship(gr).into_value(&catalog)),
+            map_tag_ptr(
+                &crate::expression::GroupKeyValue::Relationship(
+                    crate::binding::SharedGraphRecord::from_arc(gr)
+                )
+                .into_value(&catalog)
+            ),
             gr_ptr
         );
 

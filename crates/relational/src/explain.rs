@@ -812,6 +812,7 @@ fn explain_expression(expression: &SqlExpression) -> String {
             explain_expression(expression),
             explain_numeric_type(*target)
         ),
+        ExprKind::Default => "DEFAULT".to_string(),
         ExprKind::CurrentTimestamp(kind) => format!(
             "{}({})",
             if kind.zoned {

@@ -476,7 +476,7 @@ pub(super) fn encode<W: EncodeWork>(
 
 /// Returns the exact length `encode_row` produces for `row`, or the error it
 /// reports, without materializing the encoded row.
-pub(super) fn encoded_row_len(
+pub(crate) fn encoded_row_len(
     row: &RelationalRow,
     column_count: usize,
     limits: RelationalRowPageLimits,

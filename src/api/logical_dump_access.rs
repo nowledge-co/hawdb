@@ -73,4 +73,22 @@ impl Database {
             .collect();
         Ok((statistics.node_count, statistics.relationship_count, tables))
     }
+
+    /// Persists exhausted `IDENTITY` column states during logical dump import.
+    pub(crate) fn logical_dump_apply_relational_writes(
+        &mut self,
+        writes: Vec<hawdb_storage::relational::RelationalWrite>,
+    ) -> Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        self.ensure_writable()?;
+        let mut branch_runtime_access = self.runtime.get_mut()?;
+        let branch_runtime = &mut *branch_runtime_access;
+        branch_runtime.store.commit_relational_transaction(
+            &mut branch_runtime.catalog,
+            hawdb_storage::relational::RelationalTransaction { writes },
+        )?;
+        Ok(())
+    }
 }

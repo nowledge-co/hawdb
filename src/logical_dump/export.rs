@@ -291,6 +291,12 @@ pub(super) fn table_model(schema: &RelationalTableSchema) -> Result<Table> {
                         precision: kind.precision.get(),
                     })
                 }
+                Some(RelationalColumnDefault::Identity(spec)) => Some(ColumnDefault::Identity {
+                    always: spec.always,
+                    start: spec.start,
+                    increment: spec.increment,
+                    next_value: spec.next_value,
+                }),
             };
             Ok(Column {
                 name: column.name.clone(),

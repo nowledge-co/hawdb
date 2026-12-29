@@ -589,6 +589,7 @@ fn default_sql(column: &Column) -> Result<Option<String>> {
                 "LOCALTIMESTAMP"
             }
         )),
+        Some(ColumnDefault::Identity { .. }) => None,
         Some(ColumnDefault::Literal(literal)) => Some(match value::decode(literal)? {
             Value::Null => "NULL".to_string(),
             Value::Bool(true) => "TRUE".to_string(),
@@ -705,7 +706,19 @@ fn create_table_sql(table: &Table) -> Result<String> {
         if !column.nullable {
             part.push_str(" NOT NULL");
         }
-        if let Some(default) = default_sql(column)? {
+        if let Some(ColumnDefault::Identity {
+            always,
+            start,
+            increment,
+            next_value,
+        }) = &column.default
+        {
+            let mode = if *always { "ALWAYS" } else { "BY DEFAULT" };
+            let initial = next_value.unwrap_or(*start);
+            part.push_str(&format!(
+                " GENERATED {mode} AS IDENTITY (START WITH {initial} INCREMENT BY {increment})"
+            ));
+        } else if let Some(default) = default_sql(column)? {
             part.push_str(" DEFAULT ");
             part.push_str(&default);
         }
@@ -1036,6 +1049,25 @@ impl Target {
             }
             let sql = create_table_sql(table)?;
             self.sql(&sql, &[])?;
+            let exhausted_writes: Vec<_> = table
+                .columns
+                .iter()
+                .filter_map(|column| match &column.default {
+                    Some(ColumnDefault::Identity {
+                        next_value: None, ..
+                    }) => Some(
+                        hawdb_storage::relational::RelationalWrite::AdvanceIdentity {
+                            table: table.name.clone(),
+                            column: column.name.clone(),
+                            next_value: None,
+                        },
+                    ),
+                    _ => None,
+                })
+                .collect();
+            self.database
+                .database_mut()
+                .logical_dump_apply_relational_writes(exhausted_writes)?;
         }
         Ok(())
     }
@@ -1238,8 +1270,18 @@ impl Target {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let overriding = if table.columns.iter().any(|column| {
+            matches!(
+                column.default,
+                Some(ColumnDefault::Identity { always: true, .. })
+            )
+        }) {
+            " OVERRIDING SYSTEM VALUE"
+        } else {
+            ""
+        };
         let sql = format!(
-            "INSERT INTO {} ({columns}) VALUES {tuples}",
+            "INSERT INTO {} ({columns}){overriding} VALUES {tuples}",
             quote_identifier(&table.name)
         );
         let rows = batch.len() as u64;

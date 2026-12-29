@@ -93,6 +93,38 @@ pub(in crate::out_of_core) fn load(
     let mut values = Vec::<SidecarHit>::with_capacity(routes.len());
     let mut used = 0u64;
     let mut metadata_scratch = super::super::metadata_blocks::MetadataBlockScratch::default();
+    let mut decoder_borrowed = false;
+    if query.is_none() {
+        let mut max_small_blocks_range = 0u64;
+        let mut blocks_segments = 0usize;
+        let mut prev_segment = None;
+        for &((layer, segment_id), _) in &routes {
+            if prev_segment == Some((layer, segment_id)) {
+                continue;
+            }
+            prev_segment = Some((layer, segment_id));
+            if let Some(artifact) = reader.segments.get(layer)
+                && artifact.metadata_encoding
+                    == super::super::metadata_blocks::MetadataEncoding::Blocks1
+                && let Ok(layout) =
+                    SearchOutOfCoreReader::artifact_layout_range(artifact, segment_id)
+            {
+                blocks_segments += 1;
+                if layout.metadata.length
+                    <= super::super::metadata_blocks::BLOCK_TARGET_BYTES as u64
+                {
+                    max_small_blocks_range = max_small_blocks_range.max(layout.metadata.length);
+                }
+            }
+        }
+        if blocks_segments >= 2 && max_small_blocks_range > 0 {
+            super::super::metadata_blocks::presize_payload_hint(
+                &mut metadata_scratch,
+                max_small_blocks_range,
+                reader.config.max_uncompressed_segment_bytes.get(),
+            );
+        }
+    }
     let mut segment_ids = Vec::<&str>::with_capacity(routes.len().min(16));
     let mut route_cursor = 0usize;
     while route_cursor < routes.len() {
@@ -145,6 +177,10 @@ pub(in crate::out_of_core) fn load(
                 Ok(())
             };
         if artifact.metadata_encoding == super::super::metadata_blocks::MetadataEncoding::Blocks1 {
+            if !decoder_borrowed && !metadata_scratch.has_decoder() {
+                metadata_scratch.install_decoder(reader.metadata_decoder_pool.take());
+                decoder_borrowed = true;
+            }
             let layout =
                 SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)?;
             super::super::metadata_blocks::read_sidecar_records_by_sorted_ids(
@@ -231,6 +267,9 @@ pub(in crate::out_of_core) fn load(
     }
     metrics.hydrated_bytes = used;
     checkpoint()?;
+    reader
+        .metadata_decoder_pool
+        .put_clean(metadata_scratch.take_decoder());
     Ok(Hits {
         values,
         _memory: memory,

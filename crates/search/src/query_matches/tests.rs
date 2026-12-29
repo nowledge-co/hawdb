@@ -306,3 +306,54 @@ fn query_matches_cjk_language_analyzers_keep_exact_utf8_spans() {
         })
     );
 }
+
+#[test]
+fn query_matches_korean_jeju_bidirectional_spans() {
+    let ko = SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Korean);
+    // Frozen tag 16 / v14 particle stripping: bare "제주도" strips "-도" -> "제주"
+    // (dropping "주도"), while "제주도를" strips "-를" -> "제주도" (keeping "주도").
+    for (query, expected_terms, doc, expected_spans) in [
+        ("제주", vec!["제주"], "제주", vec![(0, 6, "제주")]),
+        ("제주", vec!["제주"], "제주도", vec![(0, 6, "제주")]),
+        ("제주", vec!["제주"], "제주도를", vec![(0, 6, "제주")]),
+        ("제주도", vec!["제주"], "제주", vec![(0, 6, "제주")]),
+        ("제주도", vec!["제주"], "제주도", vec![(0, 6, "제주")]),
+        ("제주도", vec!["제주"], "제주도를", vec![(0, 6, "제주")]),
+        (
+            "제주도를",
+            vec!["제주", "주도"],
+            "제주",
+            vec![(0, 6, "제주")],
+        ),
+        (
+            "제주도를",
+            vec!["제주", "주도"],
+            "제주도",
+            vec![(0, 6, "제주")],
+        ),
+        (
+            "제주도를",
+            vec!["제주", "주도"],
+            "제주도를",
+            vec![(0, 6, "제주"), (3, 9, "주도")],
+        ),
+    ] {
+        let qterms = crate::tokenize(query, &ko);
+        let want_terms: std::collections::BTreeSet<String> =
+            expected_terms.into_iter().map(str::to_owned).collect();
+        assert_eq!(qterms, want_terms, "query={query:?}");
+        let (_, spans) =
+            crate::query_matches_bounded(&qterms, &document(doc, ""), &ko, 8, u64::MAX, 0).unwrap();
+        let expected: Vec<crate::SearchMatchedSpan> = expected_spans
+            .into_iter()
+            .map(|(start, end, term)| crate::SearchMatchedSpan {
+                field: "title".into(),
+                start_byte: start,
+                end_byte: end,
+                text: doc[start..end].into(),
+                term: term.into(),
+            })
+            .collect();
+        assert_eq!(spans, expected, "query={query:?} doc={doc:?}");
+    }
+}

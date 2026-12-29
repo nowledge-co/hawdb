@@ -1356,6 +1356,7 @@ fn relational_default_value(default: Option<&RelationalColumnDefault>) -> Value 
                 },
             )
         }
+        Some(RelationalColumnDefault::Identity(_)) => Value::Null,
     }
 }
 
@@ -3227,7 +3228,7 @@ fn expr_references_column(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Column(col) => col.name == name,
         ExprKind::Value(SqlValue::Expression(inner)) => expr_references_column(inner, name),
-        ExprKind::Value(_) | ExprKind::CurrentTimestamp(_) => false,
+        ExprKind::Value(_) | ExprKind::Default | ExprKind::CurrentTimestamp(_) => false,
         ExprKind::Negate(inner)
         | ExprKind::Not(inner)
         | ExprKind::Cast {

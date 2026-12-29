@@ -1760,6 +1760,7 @@ pub(crate) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
         SqlStatement::Query(query) => !query.contains_locking_clause(),
         SqlStatement::Explain(explain) => sql_statement_uses_snapshot(&explain.statement),
         SqlStatement::Insert(_)
+        | SqlStatement::InsertOverriding { .. }
         | SqlStatement::CreateMaterializedView(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
@@ -1964,7 +1965,9 @@ fn sql_lock_requests(
             }
             _ => None,
         },
-        SqlStatement::Insert(insert) if append_state.schema(&insert.table.name).is_some() => {
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. }
+            if append_state.schema(&insert.table.name).is_some() =>
+        {
             Some(LockMode::Exclusive)
         }
         SqlStatement::Update(update) if append_state.schema(&update.table.name).is_some() => {
@@ -2048,7 +2051,7 @@ fn sql_lock_requests(
                 _ => Ok(Vec::new()),
             }
         }
-        SqlStatement::Insert(_) => {
+        SqlStatement::Insert(_) | SqlStatement::InsertOverriding { .. } => {
             let compiled =
                 crate::relational_sql::compile_prepared_relational_statement_with_result(
                     &prepared.template,

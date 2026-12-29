@@ -274,7 +274,10 @@ impl RelationalPlanTemplateCache {
             let mut bound_mutation = None;
             if matches!(
                 template.statement,
-                SqlStatement::Insert(_) | SqlStatement::Update(_) | SqlStatement::Delete(_)
+                SqlStatement::Insert(_)
+                    | SqlStatement::InsertOverriding { .. }
+                    | SqlStatement::Update(_)
+                    | SqlStatement::Delete(_)
             ) {
                 if let Some(charge) = mutation_retention::heap_charge(&key, &template) {
                     let slot = Arc::new(BoundRelationalPlanSlot::default());
@@ -343,6 +346,7 @@ fn is_cacheable_query(statement: &SqlStatement) -> bool {
             )
         }
         SqlStatement::Insert(_)
+        | SqlStatement::InsertOverriding { .. }
         | SqlStatement::CreateMaterializedView(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)

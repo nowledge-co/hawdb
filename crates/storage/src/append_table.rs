@@ -1053,6 +1053,12 @@ fn validate_table_schema_visiting(
                         column.name
                     )));
                 }
+                RelationalColumnDefault::Identity(_) => {
+                    return Err(AppendTableError::Schema(format!(
+                        "append table column {} does not support IDENTITY defaults",
+                        column.name
+                    )));
+                }
             }
         }
     }

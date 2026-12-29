@@ -83,6 +83,14 @@ pub fn compile_prepared_append_statement_sql(
                 }],
             }))
         }
+        SqlStatement::InsertOverriding { insert, .. }
+            if state.schema(&insert.table.name).is_some() =>
+        {
+            Err(HawDBError::Semantic(format!(
+                "strict append table {} does not support OVERRIDING clauses",
+                insert.table.name
+            )))
+        }
         SqlStatement::Insert(insert) if state.schema(&insert.table.name).is_some() => {
             reject_non_public_schema(insert.table.schema.as_deref())?;
             if !insert.returning.is_empty() {
@@ -293,6 +301,12 @@ fn compile_insert_values(
                     Some(RelationalColumnDefault::CurrentTimestamp(_)) => {
                         Err(HawDBError::Semantic(format!(
                             "append table column {} does not support clock defaults",
+                            column.name
+                        )))
+                    }
+                    Some(RelationalColumnDefault::Identity(_)) => {
+                        Err(HawDBError::Semantic(format!(
+                            "append table column {} does not support IDENTITY defaults",
                             column.name
                         )))
                     }

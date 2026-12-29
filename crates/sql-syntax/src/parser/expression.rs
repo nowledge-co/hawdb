@@ -330,13 +330,10 @@ pub(super) fn rules() -> Vec<Rule> {
             seq(vec![
                 k("OVER"),
                 t(T::LeftParen),
-                r("OverContents"),
+                opt(r("WindowPartitionBy")),
+                opt(r("WindowOrderBy")),
                 t(T::RightParen),
             ]),
-        ),
-        (
-            "OverContents",
-            seq(vec![opt(r("WindowPartitionBy")), opt(r("WindowOrderBy"))]),
         ),
         (
             "WindowPartitionBy",
@@ -350,21 +347,10 @@ pub(super) fn rules() -> Vec<Rule> {
             "WindowOrderItem",
             seq(vec![
                 r("Or"),
-                opt(choice(vec![r("WindowAscending"), r("WindowDescending")])),
-                opt(r("WindowNullOrder")),
+                opt(choice(vec![k("ASC"), k("DESC")])),
+                opt(seq(vec![k("NULLS"), choice(vec![k("FIRST"), k("LAST")])])),
             ]),
         ),
-        ("WindowAscending", k("ASC")),
-        ("WindowDescending", k("DESC")),
-        (
-            "WindowNullOrder",
-            seq(vec![
-                k("NULLS"),
-                choice(vec![r("WindowFirst"), r("WindowLast")]),
-            ]),
-        ),
-        ("WindowFirst", k("FIRST")),
-        ("WindowLast", k("LAST")),
         (
             "QualifiedWildcard",
             seq(vec![r("Name"), t(T::Dot), t(T::Star)]),
@@ -570,10 +556,9 @@ impl Fold<'_, '_> {
                     inner_end = filter_end;
                 }
                 if let Some(over) = self.tree.child(node, "Over") {
-                    let contents = self.tree.required(over, "OverContents");
                     let partition_by = self
                         .tree
-                        .child(contents, "WindowPartitionBy")
+                        .child(over, "WindowPartitionBy")
                         .map(|partition| {
                             self.tree
                                 .children(partition)
@@ -585,30 +570,54 @@ impl Fold<'_, '_> {
                         .unwrap_or_default();
                     let order_by = self
                         .tree
-                        .child(contents, "WindowOrderBy")
+                        .child(over, "WindowOrderBy")
                         .map(|order| {
                             self.tree
                                 .children(order)
                                 .iter()
                                 .filter(|id| self.tree.nodes[**id].name == Some("WindowOrderItem"))
-                                .map(|id| OrderBySyntax {
-                                    expression: self.expression(self.tree.required(*id, "Or")),
-                                    direction: if self.tree.child(*id, "WindowAscending").is_some()
-                                    {
-                                        Some(OrderDirectionSyntax::Ascending)
-                                    } else if self.tree.child(*id, "WindowDescending").is_some() {
-                                        Some(OrderDirectionSyntax::Descending)
-                                    } else {
-                                        None
-                                    },
-                                    nulls: self.tree.child(*id, "WindowNullOrder").map(|nulls| {
-                                        if self.tree.child(nulls, "WindowFirst").is_some() {
-                                            NullOrderSyntax::First
-                                        } else {
-                                            NullOrderSyntax::Last
-                                        }
-                                    }),
-                                    span: self.span(*id),
+                                .map(|id| {
+                                    let expr_node = self.tree.required(*id, "Or");
+                                    let tail = &self.tokens
+                                        [self.tree.nodes[expr_node].end..self.tree.nodes[*id].end];
+                                    let (direction, nulls) = match tail {
+                                        [] => (None, None),
+                                        [dir] => (
+                                            Some(if dir.span.len() == 3 {
+                                                OrderDirectionSyntax::Ascending
+                                            } else {
+                                                OrderDirectionSyntax::Descending
+                                            }),
+                                            None,
+                                        ),
+                                        [_nulls, pos] => (
+                                            None,
+                                            Some(if pos.span.len() == 5 {
+                                                NullOrderSyntax::First
+                                            } else {
+                                                NullOrderSyntax::Last
+                                            }),
+                                        ),
+                                        [dir, _nulls, pos] => (
+                                            Some(if dir.span.len() == 3 {
+                                                OrderDirectionSyntax::Ascending
+                                            } else {
+                                                OrderDirectionSyntax::Descending
+                                            }),
+                                            Some(if pos.span.len() == 5 {
+                                                NullOrderSyntax::First
+                                            } else {
+                                                NullOrderSyntax::Last
+                                            }),
+                                        ),
+                                        _ => unreachable!("window order item matched by grammar"),
+                                    };
+                                    OrderBySyntax {
+                                        expression: self.expression(expr_node),
+                                        direction,
+                                        nulls,
+                                        span: self.span(*id),
+                                    }
                                 })
                                 .collect()
                         })

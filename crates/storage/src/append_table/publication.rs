@@ -1734,6 +1734,52 @@ mod tests {
     }
 
     #[test]
+    fn large_segment_requires_both_canonical_and_body_bindings() {
+        let path = directory("verify-both");
+        let config = AppendSegmentConfig::default();
+        // Use deterministic, poorly compressible bytes so the on-disk body
+        // crosses the helper threshold even with overflow compression.
+        let mut state = 13_u64;
+        let payload: Vec<u8> = (0..5 * 1024 * 1024 / 8)
+            .flat_map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                state.to_le_bytes()
+            })
+            .collect();
+        let mut event = row(1);
+        event.row = RelationalRow::new(vec![
+            RelationalValue::Text("alpha".into()),
+            RelationalValue::BigInt(1),
+            RelationalValue::Bytea(payload),
+        ]);
+        let output = AppendSegmentWriter::encode(1, 1, &[event], config).unwrap();
+        assert!(output.encoded.len() > 4 * 1024 * 1024);
+        fs::write(&path, &output.encoded).unwrap();
+        AppendSegmentReader::open_bound_file(&path, output.artifact, config).unwrap();
+
+        let mut bytes = output.encoded.to_vec();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            AppendSegmentReader::open_bound_file(&path, output.artifact, config),
+            Err(AppendTableError::Corruption(message)) if message.contains("canonical binding")
+        ));
+
+        // Even a matching external binding cannot bypass the header's body check.
+        let digest = integrity_digest(&bytes);
+        let rebound = AppendSegmentArtifactMetadata {
+            encoded_len: bytes.len() as u64,
+            encoded_crc32c: digest.crc32c.get(),
+            encoded_sha256: digest.sha256,
+        };
+        assert!(matches!(
+            AppendSegmentReader::open_bound_file(&path, rebound, config),
+            Err(AppendTableError::Corruption(message)) if message.contains("checksum mismatch")
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn tampered_segment_is_rejected_during_streaming_open() {
         let directory = directory("segment-tamper");
         let schemas = BTreeMap::from([("events".to_string(), schema())]);

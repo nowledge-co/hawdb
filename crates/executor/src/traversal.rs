@@ -928,19 +928,53 @@ pub(crate) fn visit_one_hop_relationship_records(
     task_context: Option<&RuntimeTaskContext>,
     consumer: &mut dyn FnMut(RelRecord, NodeId) -> Result<ScanControl>,
 ) -> Result<ScanControl> {
+    visit_one_hop_relationship_records_filtered(
+        store,
+        spec,
+        memory,
+        observer,
+        task_context,
+        &mut |_, _| Ok(true),
+        consumer,
+    )
+}
+
+/// Like [`visit_one_hop_relationship_records`], but invokes `pre_filter` on
+/// each borrowed resident `&RelRecord` (after self-loop, direction, and
+/// `spec.rel_properties` checks) before projecting and cloning properties.
+pub(crate) fn visit_one_hop_relationship_records_filtered(
+    store: &dyn GraphExecutionRead,
+    spec: OneHopRecordSpec<'_>,
+    memory: AdjacencyReadMemory<'_>,
+    observer: &dyn ExecutionObserver,
+    task_context: Option<&RuntimeTaskContext>,
+    pre_filter: &mut dyn FnMut(&RelRecord, NodeId) -> Result<bool>,
+    consumer: &mut dyn FnMut(RelRecord, NodeId) -> Result<ScanControl>,
+) -> Result<ScanControl> {
     let relationship_filter = property_filter_from_properties(spec.rel_properties);
     let mut visit_direction = |adjacency_direction: AdjacencyDirection,
                                skip_undirected_self_loops: bool|
      -> Result<ScanControl> {
         let selection = (spec.source, spec.rel_type_id, adjacency_direction);
-        let mut visit_record = |mut relationship: RelRecord| -> Result<ScanControl> {
+        let mut accept_borrowed = |relationship: &RelRecord| -> Result<bool> {
             crate::pipeline::runtime_checkpoint(task_context)?;
             if skip_undirected_self_loops
                 && relationship.source == spec.source
                 && relationship.target == spec.source
             {
-                return Ok(ScanControl::Continue);
+                return Ok(false);
             }
+            let Some(target_id) =
+                relationship_target_for_source_direction(relationship, spec.source, spec.direction)
+            else {
+                return Ok(false);
+            };
+            if !relationship_properties_match(relationship, spec.rel_properties) {
+                return Ok(false);
+            }
+            pre_filter(relationship, target_id)
+        };
+        let mut visit_record = |mut relationship: RelRecord| -> Result<ScanControl> {
             let Some(target_id) = relationship_target_for_source_direction(
                 &relationship,
                 spec.source,
@@ -948,9 +982,6 @@ pub(crate) fn visit_one_hop_relationship_records(
             ) else {
                 return Ok(ScanControl::Continue);
             };
-            if !relationship_properties_match(&relationship, spec.rel_properties) {
-                return Ok(ScanControl::Continue);
-            }
             if let Some(projection) = spec.projection {
                 // A filtered read returns whole records; give every read the
                 // same shape.
@@ -963,21 +994,27 @@ pub(crate) fn visit_one_hop_relationship_records(
         if relationship_filter.is_none()
             && let Some(projection) = spec.projection
         {
-            return store.visit_ordered_projected_relationships_with_lease(
-                selection,
-                projection,
-                memory,
+            return store.visit_ordered_projected_relationships_filtered_with_lease(
+                crate::store::OrderedProjectedRelationshipRead {
+                    adjacency: selection,
+                    required_properties: projection,
+                    memory,
+                },
                 task_context,
                 &mut |bytes| {
                     memory
                         .admit_scoped_node_lease(bytes, 0, task_context)
                         .map(Some)
                 },
+                &mut accept_borrowed,
                 &mut visit_record,
             );
         }
         let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
             let (relationship, _allocation) = input.into_parts();
+            if !accept_borrowed(&relationship)? {
+                return Ok(ScanControl::Continue);
+            }
             visit_record(relationship)
         };
         let mut admit = |bytes| memory.admit_node(bytes, 0, task_context).map(Some);

@@ -72,6 +72,7 @@ fn rewrite_window_expression(expr: &SqlExpression, calls: &mut Vec<WindowCall>) 
         }
         ExprKind::Column(c) => ExprKind::Column(c.clone()),
         ExprKind::Value(v) => ExprKind::Value(v.clone()),
+        ExprKind::Default => ExprKind::Default,
         ExprKind::CurrentTimestamp(t) => ExprKind::CurrentTimestamp(*t),
         ExprKind::Arithmetic { left, op, right } => ExprKind::Arithmetic {
             left: Box::new(rewrite_window_expression(left, calls)),
@@ -521,6 +522,151 @@ fn table_scan_access_path(name: String, estimated_rows: usize) -> RelationalAcce
     }
 }
 
+fn row_memory_bytes(row: &Row) -> usize {
+    let mut bytes = std::mem::size_of::<Row>();
+    for (key, value) in row {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<(String, Value)>())
+            .saturating_add(key.capacity())
+            .saturating_add(hawdb_executor::binding::value_memory_bytes(value));
+    }
+    bytes
+}
+
+fn validate_column_ref(
+    col: &SqlColumnRef,
+    layouts: &[BindingLayout<'_>],
+    window_schema: Option<&RelationalTableSchema>,
+    projection_aliases: &[&str],
+) -> Result<()> {
+    if let Some(qualifier) = col.qualifier.as_deref() {
+        if qualifier == WINDOW_BINDING_NAME
+            && let Some(win) = window_schema
+            && win.column_position(&col.name).is_some()
+        {
+            return Ok(());
+        }
+        let mut matched = 0usize;
+        for layout in layouts {
+            if layout.qualifier == qualifier || layout.table == qualifier {
+                if layout.schema.column_position(&col.name).is_some() {
+                    matched += 1;
+                } else {
+                    return Err(HawDBError::Semantic(format!(
+                        "unknown column {}.{}",
+                        qualifier, col.name
+                    )));
+                }
+            }
+        }
+        if matched == 0 {
+            return Err(HawDBError::Semantic(format!(
+                "unknown qualifier {} in column reference {}.{}",
+                qualifier, qualifier, col.name
+            )));
+        }
+        if matched > 1 {
+            return Err(HawDBError::Semantic(format!(
+                "ambiguous column reference {}.{}",
+                qualifier, col.name
+            )));
+        }
+        return Ok(());
+    }
+    let mut matched = 0usize;
+    for layout in layouts {
+        if layout.schema.column_position(&col.name).is_some() {
+            matched += 1;
+        }
+    }
+    if matched == 1 {
+        return Ok(());
+    }
+    if matched > 1 {
+        return Err(HawDBError::Semantic(format!(
+            "ambiguous column reference {}",
+            col.name
+        )));
+    }
+    if projection_aliases.contains(&col.name.as_str()) {
+        return Ok(());
+    }
+    Err(HawDBError::Semantic(format!("unknown column {}", col.name)))
+}
+
+fn validate_expr_bindings(
+    expr: &SqlExpression,
+    layouts: &[BindingLayout<'_>],
+    window_schema: Option<&RelationalTableSchema>,
+    projection_aliases: &[&str],
+) -> Result<()> {
+    let mut err: Option<HawDBError> = None;
+    expr.visit(&mut |node| {
+        if err.is_some() {
+            return;
+        }
+        match &node.kind {
+            hawdb_sql::ExprKind::Column(col) => {
+                if let Err(e) = validate_column_ref(col, layouts, window_schema, projection_aliases)
+                {
+                    err = Some(e);
+                }
+            }
+            hawdb_sql::ExprKind::Default => {
+                err = Some(HawDBError::Semantic(
+                    "DEFAULT is not allowed in SELECT expressions".into(),
+                ));
+            }
+            _ => {}
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn validate_window_bindings(
+    outer_select: &SelectStatement,
+    calls: &[WindowCall],
+    layouts: &[BindingLayout<'_>],
+    window_schema: &RelationalTableSchema,
+) -> Result<()> {
+    let mut aliases: Vec<&str> = Vec::with_capacity(outer_select.projection.len());
+    for item in &outer_select.projection {
+        match item {
+            SelectProjection::Wildcard => {
+                if layouts.is_empty() {
+                    return Err(HawDBError::Semantic(
+                        "SELECT * requires a FROM table".into(),
+                    ));
+                }
+            }
+            SelectProjection::Expression { expression, alias } => {
+                validate_expr_bindings(expression, layouts, Some(window_schema), &[])?;
+                if let Some(name) = alias.as_deref() {
+                    aliases.push(name);
+                }
+            }
+        }
+    }
+    for item in &outer_select.order_by {
+        validate_expr_bindings(&item.expression, layouts, Some(window_schema), &aliases)?;
+    }
+    for call in calls {
+        for expr in &call.window.partition_by {
+            validate_expr_bindings(expr, layouts, None, &[])?;
+        }
+        for item in &call.window.order_by {
+            validate_expr_bindings(&item.expression, layouts, None, &[])?;
+        }
+        for arg in &call.arguments {
+            validate_expr_bindings(arg, layouts, None, &[])?;
+        }
+    }
+    Ok(())
+}
+
 struct WindowEvalContext<'a> {
     select: &'a SelectStatement,
     parameters: &'a [Value],
@@ -534,7 +680,7 @@ struct WindowEvalContext<'a> {
 fn evaluate_window_call(
     call: &WindowCall,
     ctx: &WindowEvalContext<'_>,
-) -> Result<Vec<RelationalValue>> {
+) -> Result<(Vec<RelationalValue>, QueryMemoryLease)> {
     let WindowEvalContext {
         select,
         parameters,
@@ -552,37 +698,59 @@ fn evaluate_window_call(
         _ => None,
     };
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), account.reserve(0)?));
     }
-    let _vec_memory = account.reserve(n.saturating_mul(128).saturating_add(1024))?;
 
-    // 1) Evaluate PARTITION BY keys
-    let mut part_keys: Vec<Vec<RelationalValue>> = Vec::with_capacity(n);
+    // Separate lifetimes:
+    // - `scratch_lease` covers temporary partition/order keys, index arrays,
+    //   and cached LAG/LEAD target values; it releases on return.
+    // - `results_lease` covers the returned `results` column (fixed slots plus
+    //   variable-width payloads) and stays alive with its owner in the caller.
+    let mut scratch_lease = account.reserve(n.saturating_mul(std::mem::size_of::<usize>() * 2))?;
+
+    // 1) Evaluate PARTITION BY keys (charging variable-width payloads before storing)
+    let mut part_keys: Vec<Vec<RelationalValue>> = if call.window.partition_by.is_empty() {
+        Vec::new()
+    } else {
+        scratch_lease.grow(n.saturating_mul(std::mem::size_of::<Vec<RelationalValue>>()))?;
+        Vec::with_capacity(n)
+    };
     if !call.window.partition_by.is_empty() {
         for row_bindings in input_rows {
             hawdb_executor::pipeline::runtime_checkpoint(task)?;
             let bound = build_bound_row(layouts, row_bindings, None, None);
             let mut key = Vec::with_capacity(call.window.partition_by.len());
             for expr in &call.window.partition_by {
-                key.push(evaluate_projection_expression(expr, &bound, parameters)?);
+                let val = evaluate_projection_expression(expr, &bound, parameters)?;
+                scratch_lease.grow(
+                    std::mem::size_of::<RelationalValue>()
+                        .saturating_add(val.estimated_payload_bytes()),
+                )?;
+                key.push(val);
             }
             part_keys.push(key);
         }
     }
 
-    // 2) Evaluate ORDER BY keys
-    let mut order_keys: Vec<Vec<RelationalValue>> = Vec::with_capacity(n);
+    // 2) Evaluate ORDER BY keys (charging variable-width payloads before storing)
+    let mut order_keys: Vec<Vec<RelationalValue>> = if call.window.order_by.is_empty() {
+        Vec::new()
+    } else {
+        scratch_lease.grow(n.saturating_mul(std::mem::size_of::<Vec<RelationalValue>>()))?;
+        Vec::with_capacity(n)
+    };
     if !call.window.order_by.is_empty() {
         for row_bindings in input_rows {
             hawdb_executor::pipeline::runtime_checkpoint(task)?;
             let bound = build_bound_row(layouts, row_bindings, None, None);
             let mut key = Vec::with_capacity(call.window.order_by.len());
             for item in &call.window.order_by {
-                key.push(evaluate_projection_expression(
-                    &item.expression,
-                    &bound,
-                    parameters,
-                )?);
+                let val = evaluate_projection_expression(&item.expression, &bound, parameters)?;
+                scratch_lease.grow(
+                    std::mem::size_of::<RelationalValue>()
+                        .saturating_add(val.estimated_payload_bytes()),
+                )?;
+                key.push(val);
             }
             order_keys.push(key);
         }
@@ -693,13 +861,17 @@ fn evaluate_window_call(
     //    NULL without evaluating value or default. Otherwise evaluate argument 0
     //    lazily on the selected target row only (cached per targeted row), and
     //    evaluate argument 2 (default) lazily only when the target falls outside
-    //    the partition (matching PostgreSQL 18).
+    //    the partition (matching PostgreSQL 18). Charge every variable-width
+    //    cached value and output slot BEFORE cloning/storing it.
+    let mut results_lease =
+        account.reserve(n.saturating_mul(std::mem::size_of::<RelationalValue>()))?;
     let mut results = vec![RelationalValue::Null; n];
     let mut observed_val_type = expected_val_type;
     let mut cached_lag_values: Vec<Option<RelationalValue>> = if matches!(
         call.function,
         SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead
     ) {
+        scratch_lease.grow(n.saturating_mul(std::mem::size_of::<Option<RelationalValue>>()))?;
         vec![None; n]
     } else {
         Vec::new()
@@ -770,6 +942,8 @@ fn evaluate_window_call(
                     {
                         let target_row_idx = part[target_pos];
                         let val = if let Some(cached) = &cached_lag_values[target_row_idx] {
+                            // Charge BEFORE cloning variable-width payload into `results`.
+                            results_lease.grow(cached.estimated_payload_bytes())?;
                             cached.clone()
                         } else {
                             let target_bound =
@@ -782,6 +956,10 @@ fn evaluate_window_call(
                             if observed_val_type.is_none() {
                                 observed_val_type = evaluated.scalar_type();
                             }
+                            let payload_bytes = evaluated.estimated_payload_bytes();
+                            // Charge both the cache copy and the output copy BEFORE cloning.
+                            scratch_lease.grow(payload_bytes)?;
+                            results_lease.grow(payload_bytes)?;
                             cached_lag_values[target_row_idx] = Some(evaluated.clone());
                             evaluated
                         };
@@ -790,13 +968,14 @@ fn evaluate_window_call(
                         let bound = build_bound_row(layouts, &input_rows[row_idx], None, None);
                         let raw_default =
                             evaluate_projection_expression(default_expr, &bound, parameters)?;
-                        if observed_val_type.is_some() {
-                            results[row_idx] =
-                                coerce_window_default(observed_val_type, raw_default)?;
+                        let resolved = if observed_val_type.is_some() {
+                            coerce_window_default(observed_val_type, raw_default)?
                         } else {
-                            results[row_idx] = raw_default;
                             pending_default_rows.push(row_idx);
-                        }
+                            raw_default
+                        };
+                        results_lease.grow(resolved.estimated_payload_bytes())?;
+                        results[row_idx] = resolved;
                     } else {
                         results[row_idx] = RelationalValue::Null;
                     }
@@ -807,14 +986,23 @@ fn evaluate_window_call(
     if let Some(ty) = observed_val_type {
         for row_idx in pending_default_rows {
             let raw = std::mem::replace(&mut results[row_idx], RelationalValue::Null);
-            results[row_idx] = coerce_window_default(Some(ty), raw)?;
+            let old_bytes = raw.estimated_payload_bytes();
+            let coerced = coerce_window_default(Some(ty), raw)?;
+            let new_bytes = coerced.estimated_payload_bytes();
+            if new_bytes > old_bytes {
+                results_lease.grow(new_bytes - old_bytes)?;
+            } else if old_bytes > new_bytes {
+                results_lease.shrink(old_bytes - new_bytes);
+            }
+            results[row_idx] = coerced;
         }
     }
-    Ok(results)
+    Ok((results, results_lease))
 }
 
 struct WindowRowsSource {
     rows: Vec<Row>,
+    memory_lease: QueryMemoryLease,
     batch_rows: usize,
     batch_payload_bytes: NonZeroUsize,
     ledger: QueryMemoryLedger,
@@ -834,10 +1022,15 @@ impl BindingBatchSource<()> for WindowRowsSource {
             &self.ledger,
         );
         for row in std::mem::take(&mut self.rows) {
-            if batch.push(ExecutorBinding::values(row), emit)? == BatchControl::Stop {
+            let row_bytes = row_memory_bytes(&row);
+            let res = batch.push(ExecutorBinding::values(row), emit);
+            self.memory_lease.shrink(row_bytes);
+            if res? == BatchControl::Stop {
+                self.memory_lease.reset();
                 return Ok(BatchControl::Stop);
             }
         }
+        self.memory_lease.reset();
         batch.emit(emit)
     }
 }
@@ -919,24 +1112,9 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
     let mut outer_select = select.clone();
     outer_select.projection = outer_projection;
 
-    // Validate all projection / order_by bindings even on empty input
-    {
-        let empty_bound = build_bound_row(&layouts, &[], Some(&window_schema), None);
-        let mut empty_proj = project_bound_row(&empty_bound, &outer_select.projection, parameters)?;
-        add_relational_order_keys(&outer_select, &empty_bound, &mut empty_proj)?;
-        for call in &calls {
-            let empty_base = build_bound_row(&layouts, &[], None, None);
-            for expr in &call.window.partition_by {
-                let _ = evaluate_projection_expression(expr, &empty_base, parameters)?;
-            }
-            for item in &call.window.order_by {
-                let _ = evaluate_projection_expression(&item.expression, &empty_base, parameters)?;
-            }
-            for arg in &call.arguments {
-                let _ = evaluate_projection_expression(arg, &empty_base, parameters)?;
-            }
-        }
-    }
+    // Validate all projection / order_by / window bindings statically even on
+    // empty input without executing runtime arithmetic (e.g., unused `1 / 0`).
+    validate_window_bindings(&outer_select, &calls, &layouts, &window_schema)?;
 
     let offset = usize::try_from(bind_bound(select.offset, parameters, "OFFSET")?.unwrap_or(0))
         .map_err(|_| HawDBError::Semantic("SQL OFFSET is too large".into()))?;
@@ -1005,7 +1183,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
             ..resources
         }
         .with_memory_ledger(&ledger);
-        let base_output = execute_select_statement_with_filter(
+        let mut base_output = execute_select_statement_with_filter(
             base_select,
             parameters,
             state,
@@ -1036,10 +1214,13 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
             input_memory.grow(row_bytes)?;
             materialized.push(per_binding);
         }
+        // Release the duplicated QueryRows buffer immediately; retain only metadata.
+        base_output.rows = QueryRows::empty();
         (materialized, Some(base_output))
     };
 
-    // Step 2: Evaluate each WindowCall across all materialized input rows
+    // Step 2: Evaluate each WindowCall across all materialized input rows,
+    // keeping each output column's memory lease alive with `per_call_results`.
     let eval_ctx = WindowEvalContext {
         select,
         parameters,
@@ -1049,25 +1230,29 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
         account: &account,
         task: resources.task_context,
     };
-    let mut per_call_results: Vec<Vec<RelationalValue>> = Vec::with_capacity(calls.len());
+    let mut per_call_results: Vec<(Vec<RelationalValue>, QueryMemoryLease)> =
+        Vec::with_capacity(calls.len());
     for call in &calls {
         let col_values = evaluate_window_call(call, &eval_ctx)?;
         per_call_results.push(col_values);
     }
 
-    // Step 3: Project outer_projection + sort keys onto rows
+    // Step 3: Project outer_projection + sort keys onto rows (charged to `projected_memory`
+    // before pushing, and kept alive inside `WindowRowsSource` until drained).
     let n = input_rows.len();
+    let mut projected_memory = account.reserve(n.saturating_mul(std::mem::size_of::<Row>()))?;
     let mut projected_rows = Vec::with_capacity(n);
     for (row_idx, row_bindings) in input_rows.iter().enumerate() {
         hawdb_executor::pipeline::runtime_checkpoint(resources.task_context)?;
         let win_values: Vec<RelationalValue> = per_call_results
             .iter()
-            .map(|col| col[row_idx].clone())
+            .map(|(col, _)| col[row_idx].clone())
             .collect();
         let win_row = make_read_row(win_values);
         let bound = build_bound_row(&layouts, row_bindings, Some(&window_schema), Some(win_row));
         let mut projected = project_bound_row(&bound, &outer_select.projection, parameters)?;
         add_relational_order_keys(&outer_select, &bound, &mut projected)?;
+        projected_memory.grow(row_memory_bytes(&projected))?;
         projected_rows.push(projected);
     }
     drop(per_call_results);
@@ -1077,6 +1262,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
     // Step 4: DISTINCT -> ORDER BY -> OFFSET / LIMIT -> Output budgets
     let mut source = WindowRowsSource {
         rows: projected_rows,
+        memory_lease: projected_memory,
         batch_rows: resources.execution_memory.batch_rows.get(),
         batch_payload_bytes: resources.execution_memory.batch_payload_bytes,
         ledger: ledger.clone(),
@@ -1099,8 +1285,10 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
     if limit != 0 {
         if select.distinct {
             let mut distinct_rows = Vec::new();
+            let mut distinct_memory = account.reserve(0)?;
             let mut collect_distinct = |batch: BindingBatch| {
                 for row in batch {
+                    distinct_memory.grow(row_memory_bytes(&row.values))?;
                     distinct_rows.push(row.values);
                 }
                 Ok(BatchControl::Continue)
@@ -1114,6 +1302,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
             )?;
             let mut distinct_source = WindowRowsSource {
                 rows: distinct_rows,
+                memory_lease: distinct_memory,
                 batch_rows: resources.execution_memory.batch_rows.get(),
                 batch_payload_bytes: resources.execution_memory.batch_payload_bytes,
                 ledger: ledger.clone(),
@@ -1284,21 +1473,7 @@ pub(super) fn explain_window_select<R: RelationalQueryStoreReader>(
         };
         let mut outer_select = select.clone();
         outer_select.projection = outer_projection;
-        let empty_bound = build_bound_row(&layouts, &[], Some(&window_schema), None);
-        let mut empty_proj = project_bound_row(&empty_bound, &outer_select.projection, parameters)?;
-        add_relational_order_keys(&outer_select, &empty_bound, &mut empty_proj)?;
-        for call in &calls {
-            let empty_base = build_bound_row(&layouts, &[], None, None);
-            for expr in &call.window.partition_by {
-                let _ = evaluate_projection_expression(expr, &empty_base, parameters)?;
-            }
-            for item in &call.window.order_by {
-                let _ = evaluate_projection_expression(&item.expression, &empty_base, parameters)?;
-            }
-            for arg in &call.arguments {
-                let _ = evaluate_projection_expression(arg, &empty_base, parameters)?;
-            }
-        }
+        validate_window_bindings(&outer_select, &calls, &layouts, &window_schema)?;
         let _ = bind_bound(select.limit, parameters, "LIMIT")?;
         let _ = bind_bound(select.offset, parameters, "OFFSET")?;
     }
@@ -1403,4 +1578,136 @@ pub(super) fn explain_window_select<R: RelationalQueryStoreReader>(
     output.rows =
         crate::explain::render_explain_rows(&nodes, analyze, statement_rows, resources.limits)?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compile_relational_statement_sql, RelationalMaterializedReader};
+    use hawdb_executor::ExecutionMemoryConfig;
+    use hawdb_storage::relational::{
+        RelationalHydrationBudget, RelationalIndexReadLimits, RelationalMutationLimits,
+        RelationalOverflowConfig, RelationalRowPageSnapshotReadLimits,
+    };
+
+    #[test]
+    fn tight_budget_refuses_amplified_lag_and_lead_and_releases_ledger() {
+        let mut state = RelationalState::default();
+        let create_tx = compile_relational_statement_sql(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)",
+            &[],
+            &state,
+        )
+        .unwrap();
+        state = state
+            .stage_transaction(
+                create_tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+        let wide = "X".repeat(64 * 1024);
+        for batch_start in (1..=1024i64).step_by(64) {
+            let batch_end = (batch_start + 63).min(1024);
+            let mut sql = String::from("INSERT INTO t (id, payload) VALUES ");
+            for id in batch_start..=batch_end {
+                if id > batch_start {
+                    sql.push(',');
+                }
+                if id == 1 || id == 1024 {
+                    sql.push_str(&format!("({id}, '{wide}')"));
+                } else {
+                    sql.push_str(&format!("({id}, '')"));
+                }
+            }
+            let tx = compile_relational_statement_sql(&sql, &[], &state).unwrap();
+            state = state
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .unwrap();
+        }
+
+        let memory = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(2 * 1024 * 1024).unwrap(),
+            query_memory_bytes: NonZeroUsize::new(32 * 1024 * 1024).unwrap(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let limits = RelationalQueryLimits {
+            max_output_rows: 4096,
+            max_intermediate_rows: 4096,
+            max_output_payload_bytes: 16 * 1024 * 1024,
+            max_candidate_work: 50_000,
+            hydration: RelationalHydrationBudget::default(),
+            index_read: RelationalIndexReadLimits::default(),
+            row_read: RelationalRowPageSnapshotReadLimits::default(),
+        };
+
+        for sql in [
+            "SELECT LAG(payload, id - 1) OVER (ORDER BY id) FROM t LIMIT 1",
+            "SELECT LEAD(payload, 1024 - id) OVER (ORDER BY id) FROM t LIMIT 1",
+        ] {
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let prepared = hawdb_sql::RelationalPlanTemplateCache::new(Some(4))
+                .prepare(sql)
+                .unwrap();
+            let err = execute_prepared_relational_query_with_resources(
+                prepared,
+                &[],
+                &state,
+                RelationalQueryReadModes::new(
+                    RelationalIndexReadMode::<RelationalMaterializedReader>::Materialized,
+                    RelationalRowReadMode::<RelationalMaterializedReader>::CanonicalMemory,
+                ),
+                RelationalQueryResourceContext::new(
+                    RelationalJoinEnumerationConfig::default(),
+                    limits,
+                    &memory,
+                    None,
+                )
+                .with_memory_ledger(&ledger),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("WindowExec") && err.contains("budget"),
+                "{sql}: expected WindowExec memory budget refusal, got: {err}"
+            );
+            assert_eq!(
+                ledger.snapshot().used_bytes,
+                0,
+                "{sql}: ledger must release all reserved bytes on budget error"
+            );
+        }
+
+        // Control: non-amplifying LAG fits inside the exact same 2 MiB budget and
+        // releases all ledger bytes on normal completion.
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let prepared = hawdb_sql::RelationalPlanTemplateCache::new(Some(4))
+            .prepare("SELECT LAG(payload, 1) OVER (ORDER BY id) AS v FROM t ORDER BY id LIMIT 2")
+            .unwrap();
+        let out = execute_prepared_relational_query_with_resources(
+            prepared,
+            &[],
+            &state,
+            RelationalQueryReadModes::new(
+                RelationalIndexReadMode::<RelationalMaterializedReader>::Materialized,
+                RelationalRowReadMode::<RelationalMaterializedReader>::CanonicalMemory,
+            ),
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                limits,
+                &memory,
+                None,
+            )
+            .with_memory_ledger(&ledger),
+        )
+        .unwrap();
+        assert_eq!(out.rows.len(), 2);
+        assert_eq!(out.rows[0]["v"], Value::Null);
+        assert_eq!(out.rows[1]["v"], Value::String(wide));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
 }

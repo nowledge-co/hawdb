@@ -1620,6 +1620,12 @@ impl Encoder {
                     self.u8(byte);
                 }
             }
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                self.u8(4);
+                for byte in super::identity_default_bytes(*spec) {
+                    self.u8(byte);
+                }
+            }
         }
         Ok(())
     }
@@ -1670,6 +1676,24 @@ impl Encoder {
                 self.u8(16);
                 self.string(table)?;
                 self.string(column)?;
+            }
+            RelationalWrite::AdvanceIdentity {
+                table,
+                column,
+                next_value,
+            } => {
+                self.u8(17);
+                self.string(table)?;
+                self.string(column)?;
+                match next_value {
+                    Some(value) => {
+                        self.u8(1);
+                        self.u64(*value as u64);
+                    }
+                    None => {
+                        self.u8(0);
+                    }
+                }
             }
             RelationalWrite::CreateTable(schema) => {
                 self.u8(1);
@@ -2924,6 +2948,13 @@ impl<I: DecodeInput> Decoder<I> {
             1 => Ok(Some(RelationalColumnDefault::Literal(self.value()?))),
             2 => Ok(Some(RelationalColumnDefault::UuidV7)),
             3 => super::decode_clock_default(self.u8()?, self.u8()?).map(Some),
+            4 => {
+                let mut bytes = [0u8; 26];
+                for byte in &mut bytes {
+                    *byte = self.u8()?;
+                }
+                super::decode_identity_default(bytes).map(Some)
+            }
             tag => Err(RelationalError::Corruption(format!(
                 "invalid column default tag {tag} (corrupt, or written by a newer HawDB)"
             ))),
@@ -2940,6 +2971,13 @@ impl<I: DecodeInput> Decoder<I> {
             ))),
             2 => Ok(Some(RelationalColumnDefault::UuidV7)),
             3 => super::decode_clock_default(self.u8()?, self.u8()?).map(Some),
+            4 => {
+                let mut bytes = [0u8; 26];
+                for byte in &mut bytes {
+                    *byte = self.u8()?;
+                }
+                super::decode_identity_default(bytes).map(Some)
+            }
             tag => Err(RelationalError::Corruption(format!(
                 "invalid column default tag {tag} (corrupt, or written by a newer HawDB)"
             ))),
@@ -3013,6 +3051,24 @@ impl<I: DecodeInput> Decoder<I> {
                 table: self.string()?,
                 column: self.string()?,
             }),
+            17 => {
+                let table = self.string()?;
+                let column = self.string()?;
+                let next_value = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.u64()? as i64),
+                    tag => {
+                        return Err(RelationalError::Corruption(format!(
+                            "invalid AdvanceIdentity state tag {tag}"
+                        )));
+                    }
+                };
+                Ok(RelationalWrite::AdvanceIdentity {
+                    table,
+                    column,
+                    next_value,
+                })
+            }
             10 => Ok(RelationalWrite::CreateSearchIndexDeferred(
                 self.table_schema()?,
             )),

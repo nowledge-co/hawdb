@@ -2614,7 +2614,7 @@ fn encode_relational_key(key: &RelationalKey) -> Result<Vec<u8>, RelationalIndex
     encode_ordered_relational_key(key).map_err(Into::into)
 }
 
-pub(super) fn relational_schema_digest(
+pub(crate) fn relational_schema_digest(
     schema: &RelationalTableSchema,
 ) -> Result<Sha256Digest, RelationalIndexShadowError> {
     digest_with_include_metadata(schema, true)
@@ -2684,6 +2684,14 @@ fn digest_with_include_metadata(
             Some(RelationalColumnDefault::CurrentTimestamp(kind)) => {
                 encoded.push(3);
                 encoded.extend_from_slice(&crate::relational::clock_default_bytes(*kind));
+            }
+            // Hash only the immutable structural identity definition so
+            // advancing `next_value` on INSERT does not invalidate index shadows.
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                encoded.push(4);
+                encoded.push(u8::from(spec.always));
+                encoded.extend_from_slice(&spec.start.to_le_bytes());
+                encoded.extend_from_slice(&spec.increment.to_le_bytes());
             }
         }
     }

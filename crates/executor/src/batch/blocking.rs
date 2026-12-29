@@ -81,6 +81,10 @@ impl BindingBatchSource for RecursiveBindingBatchSource<'_> {
     ) -> Result<BatchControl> {
         execute_binding_batches(input, self.context, execution_limit, emit)
     }
+
+    fn allows_fused_resident_node_scan(&self) -> bool {
+        true
+    }
 }
 
 pub(super) fn stream_distinct_batches(
@@ -100,7 +104,7 @@ pub(super) fn stream_distinct_batches(
             emit,
         );
     }
-    executor_blocking::stream_distinct_batches(
+    executor_blocking::stream_distinct_batches_plan(
         input,
         &mut source,
         context.kernel_context(),

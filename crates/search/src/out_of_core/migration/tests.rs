@@ -6179,3 +6179,113 @@ fn cjk_language_v14_migration_and_guards() {
         Err(HawDBError::Semantic(_))
     ));
 }
+
+#[test]
+fn korean_jeju_bidirectional_projection_ranking_and_reopen() {
+    use crate::{SearchAnalyzerLexicon, SearchLanguage};
+
+    let dir = TempDir::new("korean-jeju-v14");
+    let docs = vec![
+        SearchDocument {
+            id: "doc:jeju".into(),
+            title: "제주".into(),
+            content: String::new(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "place".into())]),
+        },
+        SearchDocument {
+            id: "doc:jejudo".into(),
+            title: "제주도".into(),
+            content: String::new(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "place".into())]),
+        },
+        SearchDocument {
+            id: "doc:jejudoreul".into(),
+            title: "제주도를".into(),
+            content: String::new(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "place".into())]),
+        },
+    ];
+    let mut writer = SearchOutOfCoreGenerationWriter::create(
+        &dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::Korean),
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    for doc in &docs {
+        writer.push(doc.clone()).unwrap();
+    }
+    writer.finish().unwrap();
+
+    #[cfg(feature = "full-text-search")]
+    {
+        let mut baseline = Vec::new();
+        let open_ko =
+            SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+                .with_analyzer_language(SearchLanguage::Korean);
+        for reopen in [false, true] {
+            let (reader, report) = open_migrated(&dir.0, &open_ko).unwrap();
+            assert!(!report.migrated, "reopen={reopen}");
+            assert_eq!(reader.analyzer_language(), Some(SearchLanguage::Korean));
+            for (q_idx, query) in ["제주", "제주도", "제주도를"].into_iter().enumerate() {
+                let hits = reader
+                    .search_hits(
+                        query,
+                        None,
+                        SearchMode::Text,
+                        query_options(10, BTreeMap::new()),
+                        SearchOutOfCoreExecutionContext::default(),
+                        SearchHitHydration::Metadata,
+                    )
+                    .unwrap();
+                let actual: Vec<(String, u64)> = hits
+                    .result
+                    .hits
+                    .iter()
+                    .map(|h| (h.id.clone(), h.score.to_bits()))
+                    .collect();
+                let ids: Vec<&str> = hits.result.hits.iter().map(|h| h.id.as_str()).collect();
+                assert_eq!(ids.len(), 3, "reopen={reopen} query={query}");
+                let score_of = |target: &str| {
+                    hits.result
+                        .hits
+                        .iter()
+                        .find(|h| h.id == target)
+                        .unwrap()
+                        .score
+                };
+                // Frozen v14 strips '-도' from bare "제주도", tying it with "제주".
+                assert_eq!(
+                    score_of("doc:jeju").to_bits(),
+                    score_of("doc:jejudo").to_bits(),
+                    "reopen={reopen} query={query}"
+                );
+                if query == "제주도를" {
+                    assert_eq!(
+                        ids,
+                        vec!["doc:jejudoreul", "doc:jeju", "doc:jejudo"],
+                        "reopen={reopen} query={query}"
+                    );
+                } else {
+                    assert_eq!(
+                        ids,
+                        vec!["doc:jeju", "doc:jejudo", "doc:jejudoreul"],
+                        "reopen={reopen} query={query}"
+                    );
+                }
+                if !reopen {
+                    baseline.push(actual);
+                } else {
+                    assert_eq!(actual, baseline[q_idx], "reopen mismatch query={query}");
+                }
+            }
+        }
+    }
+}

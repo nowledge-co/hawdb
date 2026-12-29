@@ -57,6 +57,8 @@ pub struct SqlSourceLocation {
 pub enum ExprKind {
     Column(SqlColumnRef),
     Value(SqlValue),
+    /// SQL `DEFAULT` placeholder in `INSERT ... VALUES (DEFAULT, ...)`.
+    Default,
     Arithmetic {
         left: Box<Expr>,
         op: hawdb_core::numeric::NumericBinaryOp,
@@ -189,7 +191,10 @@ impl Expr {
             ExprKind::Value(SqlValue::Expression(expression)) => {
                 expression.try_visit_mut(visitor)?
             }
-            ExprKind::Column(_) | ExprKind::Value(_) | ExprKind::CurrentTimestamp(_) => {}
+            ExprKind::Column(_)
+            | ExprKind::Value(_)
+            | ExprKind::Default
+            | ExprKind::CurrentTimestamp(_) => {}
             ExprKind::Function {
                 arguments, filter, ..
             } => {
@@ -253,7 +258,10 @@ impl Expr {
         visitor(self);
         match &self.kind {
             ExprKind::Value(SqlValue::Expression(expression)) => expression.visit(visitor),
-            ExprKind::Column(_) | ExprKind::Value(_) | ExprKind::CurrentTimestamp(_) => {}
+            ExprKind::Column(_)
+            | ExprKind::Value(_)
+            | ExprKind::Default
+            | ExprKind::CurrentTimestamp(_) => {}
             ExprKind::Function {
                 arguments, filter, ..
             } => {

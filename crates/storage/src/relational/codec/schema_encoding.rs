@@ -205,6 +205,10 @@ pub(super) fn schema_for_layout(
                 sink.raw(&[3])?;
                 sink.raw(&crate::relational::clock_default_bytes(*kind))?;
             }
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                sink.raw(&[4])?;
+                sink.raw(&crate::relational::identity_default_bytes(*spec))?;
+            }
             Some(RelationalColumnDefault::Literal(value)) => {
                 sink.raw(&[1])?;
                 sink.value(value)?;
