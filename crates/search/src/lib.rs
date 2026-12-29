@@ -59,6 +59,10 @@ use hawdb_vector_planning::{
     select_adaptive_vector_backend, AdaptiveVectorBackend, AdaptiveVectorBackendDecision,
     AdaptiveVectorBackendInput, AdaptiveVectorBackendPolicy, VectorCompressionPreference,
 };
+pub use hawdb_vector_planning::{
+    LiveBatchObservation, LocalPassRateConfig, LocalPassRateEstimate, LocalPassRateEstimator,
+    LocalPassRateFallbackReason, LocalPassRateQuery,
+};
 use hawdb_vector_planning::{VectorBackendSelectionReason, VectorCandidateSource};
 use std::borrow::Cow;
 use std::cmp::Ordering;
