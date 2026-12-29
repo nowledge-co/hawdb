@@ -600,7 +600,13 @@ pub(super) fn build() -> Result<Grammar, String> {
         ("HawOnly", k("ONLY")),
         (
             "HawAlterOperation",
-            c(vec![r("HawAddColumn"), r("HawAlterUnsupported")]),
+            c(vec![
+                r("HawAddColumn"),
+                r("HawRenameTable"),
+                r("HawRenameColumn"),
+                r("HawDropColumn"),
+                r("HawAlterUnsupported"),
+            ]),
         ),
         (
             "HawAddColumn",
@@ -610,6 +616,30 @@ pub(super) fn build() -> Result<Grammar, String> {
                 o(r("HawIfNotExists")),
                 r("HawColumn"),
                 o(r("HawColumnPosition")),
+            ]),
+        ),
+        (
+            "HawRenameTable",
+            s(vec![k("RENAME"), k("TO"), r("Identifier")]),
+        ),
+        (
+            "HawRenameColumn",
+            s(vec![
+                k("RENAME"),
+                o(k("COLUMN")),
+                r("Identifier"),
+                k("TO"),
+                r("Identifier"),
+            ]),
+        ),
+        (
+            "HawDropColumn",
+            s(vec![
+                k("DROP"),
+                o(k("COLUMN")),
+                o(r("HawIfExists")),
+                r("Identifier"),
+                o(r("HawDropOption")),
             ]),
         ),
         (

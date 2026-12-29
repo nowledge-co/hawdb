@@ -303,7 +303,7 @@ fn search_results_filter_before_top_k_and_compose_with_sql() {
         all.rows.schema().columns(),
         ["id", "stream", "seq", "text", "score"].map(String::from)
     );
-    // LIMIT/OFFSET page the top_k window; aggregation over it is refused.
+    // LIMIT/OFFSET page the top_k window; locking clauses remain refused.
     let page = db
         .query_sql_with_params(
             "SELECT id FROM text_search('events_text', 'deploy', top_k => 10) ORDER BY score DESC, id LIMIT 2 OFFSET 1",
@@ -312,15 +312,26 @@ fn search_results_filter_before_top_k_and_compose_with_sql() {
         .unwrap();
     assert_eq!(page.rows.len(), 2);
     for (sql, message) in [
-        ("SELECT id FROM text_search('events_text', 'x', top_k => 0)", "top_k"),
-        ("SELECT id FROM text_search('events_text', 'x')", "top_k"),
-        ("SELECT id FROM text_search('events_text', 1, top_k => 3)", "query must be a string"),
-        ("SELECT id FROM text_search('nope', 'x', top_k => 3)", "unknown search index"),
-        ("SELECT id FROM text_search('events', 'x', top_k => 3)", "not a search index"),
-        ("SELECT COUNT(*) FROM text_search('events_text', 'x', top_k => 3)", "single source"),
         (
-            "SELECT e.id FROM text_search('events_text', 'x', top_k => 3) AS e JOIN events o ON o.id = e.id",
-            "single source",
+            "SELECT id FROM text_search('events_text', 'x', top_k => 0)",
+            "top_k",
+        ),
+        ("SELECT id FROM text_search('events_text', 'x')", "top_k"),
+        (
+            "SELECT id FROM text_search('events_text', 1, top_k => 3)",
+            "query must be a string",
+        ),
+        (
+            "SELECT id FROM text_search('nope', 'x', top_k => 3)",
+            "unknown search index",
+        ),
+        (
+            "SELECT id FROM text_search('events', 'x', top_k => 3)",
+            "not a search index",
+        ),
+        (
+            "SELECT id FROM text_search('events_text', 'x', top_k => 3) FOR UPDATE",
+            "FOR UPDATE",
         ),
     ] {
         let error = db.query_sql(sql).unwrap_err().to_string();
@@ -2622,4 +2633,224 @@ fn search_index_cjk_analyzers_oracle_persistence_and_dump() {
     }
     drop(imported);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn text_search_supports_join_group_by_having_distinct_aggregates_and_cte() {
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    for (id, stream, text) in [
+        (1, "a", Some("deploy canary service")),
+        (2, "a", Some("deploy rollback plan")),
+        (3, "b", Some("deploy metrics dashboard")),
+        (4, "b", Some("unrelated log line")),
+    ] {
+        insert(&mut db, id, stream, text);
+    }
+    db.query_sql("CREATE SEARCH INDEX events_filtered ON events (text) INCLUDE (stream)")
+        .unwrap();
+    db.query_sql(
+        "CREATE TABLE streams (
+            name TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            active BOOLEAN NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql(
+        "INSERT INTO streams (name, owner, active) VALUES
+            ('a', 'alice', true),
+            ('b', 'bob', false)",
+    )
+    .unwrap();
+
+    // INNER JOIN + INCLUDE filter pushdown on search source + joined-table predicate
+    let joined = db
+        .query_sql(
+            "SELECT e.id, e.score, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'a' AND s.active = true \
+             ORDER BY e.score DESC, e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(joined.rows.len(), 2);
+    assert_eq!(joined.rows[0]["owner"], Value::String("alice".into()));
+    assert_eq!(joined.rows[1]["owner"], Value::String("alice".into()));
+    let joined_analyze = db
+        .query_sql(
+            "EXPLAIN ANALYZE SELECT e.id, e.score, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'a' AND s.active = true \
+             ORDER BY e.score DESC, e.id ASC",
+        )
+        .unwrap();
+    assert!(
+        joined_analyze.rows.iter().any(|row| {
+            matches!(row.get("execution info"), Some(Value::String(info)) if info.contains("pushed_filters=1"))
+        }),
+        "expected pushed INCLUDE filter in joined text_search EXPLAIN ANALYZE: {:?}",
+        joined_analyze.rows
+    );
+
+    // Self-join with underlying source table
+    let self_join = db
+        .query_sql(
+            "SELECT e.id, o.seq \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN events AS o ON o.id = e.id \
+             ORDER BY e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(self_join.rows.len(), 3);
+
+    // LEFT JOIN preserving unmatched search rows + cross-table OR predicate
+    db.query_sql(
+        "INSERT INTO events (id, stream, seq, text) VALUES (99, 'orphan', 1, 'deploy canary')",
+    )
+    .unwrap();
+    let left_join = db
+        .query_sql(
+            "SELECT e.id, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             LEFT JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'orphan' OR s.active = true \
+             ORDER BY e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(left_join.rows.len(), 3);
+    assert_eq!(left_join.rows[2]["id"], Value::Int(99));
+    assert_eq!(left_join.rows[2]["owner"], Value::Null);
+
+    // Unaliased text_search with COUNT(*), GROUP BY, HAVING, MAX(score)
+    let count_all = db
+        .query_sql(
+            "SELECT COUNT(*) AS hits FROM text_search('events_filtered', 'deploy', top_k => 10)",
+        )
+        .unwrap();
+    assert_eq!(count_all.rows.len(), 1);
+    assert_eq!(count_all.rows[0]["hits"], Value::Int(4));
+
+    let grouped = db
+        .query_sql(
+            "SELECT stream, COUNT(*) AS hits, MAX(score) AS best_score \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) \
+             GROUP BY stream \
+             HAVING COUNT(*) >= 2",
+        )
+        .unwrap();
+    assert_eq!(grouped.rows.len(), 1);
+    assert_eq!(grouped.rows[0]["stream"], Value::String("a".into()));
+    assert_eq!(grouped.rows[0]["hits"], Value::Int(2));
+
+    // JOIN + GROUP BY + LIMIT
+    let joined_grouped = db
+        .query_sql(
+            "SELECT s.owner, COUNT(*) AS hits \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             GROUP BY s.owner \
+             LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(joined_grouped.rows.len(), 1);
+    assert_eq!(
+        joined_grouped.rows[0]["owner"],
+        Value::String("alice".into())
+    );
+    assert_eq!(joined_grouped.rows[0]["hits"], Value::Int(2));
+
+    // DISTINCT over text_search
+    let distinct = db
+        .query_sql(
+            "SELECT DISTINCT stream \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) \
+             ORDER BY stream ASC",
+        )
+        .unwrap();
+    let streams: Vec<String> = distinct
+        .rows
+        .iter()
+        .map(|row| match &row["stream"] {
+            Value::String(value) => value.clone(),
+            other => panic!("expected string stream, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(streams, vec!["a", "b", "orphan"]);
+
+    // CTE over composed text_search
+    let cte = db
+        .query_sql(
+            "WITH hits AS ( \
+                SELECT e.id, e.score, s.owner \
+                FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+                JOIN streams AS s ON e.stream = s.name \
+             ) \
+             SELECT owner, COUNT(*) AS n FROM hits GROUP BY owner",
+        )
+        .unwrap();
+    assert_eq!(cte.rows.len(), 2);
+    assert_eq!(cte.rows[0]["owner"], Value::String("alice".into()));
+    assert_eq!(cte.rows[0]["n"], Value::Int(2));
+    assert_eq!(cte.rows[1]["owner"], Value::String("bob".into()));
+    assert_eq!(cte.rows[1]["n"], Value::Int(1));
+
+    // Transaction read-dependency tracking for joined text_search
+    let mut tx = db.begin_transaction().unwrap();
+    let tx_rows = tx
+        .query_sql(
+            "SELECT e.id, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE s.active = true \
+             ORDER BY e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(tx_rows.rows.len(), 2);
+    tx.commit().unwrap();
+
+    // EXPLAIN and EXPLAIN ANALYZE on composed text_search
+    let explain = db
+        .query_sql(
+            "EXPLAIN SELECT s.owner, COUNT(*) AS hits \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'a' AND s.active = true \
+             GROUP BY s.owner",
+        )
+        .unwrap();
+    assert!(explain.rows.iter().any(|row| {
+        matches!(row.get("id"), Some(Value::String(id)) if id.contains("JoinExec"))
+    }));
+    assert!(explain.rows.iter().any(|row| {
+        matches!(row.get("id"), Some(Value::String(id)) if id.contains("AggregateExec"))
+    }));
+    assert!(explain.rows.iter().any(|row| {
+        matches!(row.get("access object"), Some(Value::String(obj)) if obj.contains("events_filtered"))
+    }));
+
+    let analyze = db
+        .query_sql(
+            "EXPLAIN ANALYZE SELECT DISTINCT e.stream \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name",
+        )
+        .unwrap();
+    assert!(analyze.rows.iter().any(|row| {
+        matches!(row.get("id"), Some(Value::String(id)) if id.contains("DistinctExec"))
+    }));
+    assert!(analyze.rows.iter().any(|row| {
+        matches!(row.get("execution info"), Some(Value::String(info)) if info.contains("postings_visited="))
+    }));
+
+    // EXPLAIN still rejects unknown joined tables and unknown columns without scanning
+    let bad_table = db
+        .query_sql(
+            "EXPLAIN SELECT e.id FROM text_search('events_filtered', 'deploy', top_k => 5) AS e \
+             JOIN nonexistent AS n ON e.id = n.id",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(bad_table.contains("nonexistent"), "{bad_table}");
 }

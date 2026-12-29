@@ -246,7 +246,7 @@ fn table_guards_validate_same_value_and_absent_primary_write_intents() {
                 ]),
                 Err(GraphReadDependencyError::Conflict(VersionConflict {
                     key: VersionKey::RelationalRow { table, primary_key }, ..
-                })) if table == "rows" && primary_key == key(&[id])
+                })) if table.as_ref() == "rows" && primary_key == key(&[id])
             ));
         }
         store

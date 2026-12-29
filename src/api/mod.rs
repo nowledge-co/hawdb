@@ -690,6 +690,7 @@ pub(super) struct DatabaseTransactionState {
     read_dependencies: Option<transaction_read_dependencies::TransactionReadDependencies>,
     graph_transaction: Option<Box<GraphMutationTransaction>>,
     relational_transaction: hawdb_storage::relational::RelationalTransaction,
+    pending_relational: Vec<hawdb_storage::relational::PendingRelationalWrite>,
     relational_state: hawdb_storage::relational::RelationalState,
     append_transaction: hawdb_storage::append_table::AppendTransaction,
     append_state: hawdb_storage::append_table::AppendState,

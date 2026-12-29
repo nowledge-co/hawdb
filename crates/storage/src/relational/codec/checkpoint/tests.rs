@@ -653,9 +653,7 @@ fn checkpoint_units_relational_mount_preserves_complete_rows_schemas_and_index_m
             );
             let postings = |index: &crate::relational::RelationalIndexPages| {
                 index
-                    .pages
-                    .iter()
-                    .flat_map(|page| page.iter())
+                    .iter_entries()
                     .map(|(key, postings)| {
                         (key.clone(), postings.iter().cloned().collect::<Vec<_>>())
                     })

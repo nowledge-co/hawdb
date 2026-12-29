@@ -688,45 +688,23 @@ fn evaluate_window_call(
             partitions
         };
 
-    // 4) Evaluate LAG/LEAD value and offset arguments once per row if needed.
-    //    Default expressions are evaluated lazily in step 5 only when a row's
-    //    target index falls outside the partition (matching PostgreSQL).
-    let (lag_values, lag_offsets, observed_val_type) = match call.function {
-        SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead => {
-            let mut values = Vec::with_capacity(n);
-            let mut offsets = call.arguments.get(1).map(|_| Vec::with_capacity(n));
-            let mut observed_type = expected_val_type;
-            for row_bindings in input_rows {
-                hawdb_executor::pipeline::runtime_checkpoint(task)?;
-                let bound = build_bound_row(layouts, row_bindings, None, None);
-                let val = evaluate_projection_expression(&call.arguments[0], &bound, parameters)?;
-                if observed_type.is_none() {
-                    observed_type = val.scalar_type();
-                }
-                values.push(val);
-                if let (Some(offset_expr), Some(offsets_vec)) =
-                    (call.arguments.get(1), offsets.as_mut())
-                {
-                    let off = evaluate_projection_expression(offset_expr, &bound, parameters)?;
-                    match off {
-                        RelationalValue::BigInt(v) => offsets_vec.push(Some(v)),
-                        RelationalValue::Null => offsets_vec.push(None),
-                        _ => {
-                            return Err(HawDBError::Semantic(format!(
-                                "window function {} offset must be an integer",
-                                call.function.as_str()
-                            )));
-                        }
-                    }
-                }
-            }
-            (Some(values), offsets, observed_type)
-        }
-        _ => (None, None, expected_val_type),
-    };
-
-    // 5) Compute window output per partition
+    // 4) Compute window output per partition.
+    //    For LAG/LEAD, evaluate offset on the current row first; if NULL return
+    //    NULL without evaluating value or default. Otherwise evaluate argument 0
+    //    lazily on the selected target row only (cached per targeted row), and
+    //    evaluate argument 2 (default) lazily only when the target falls outside
+    //    the partition (matching PostgreSQL 18).
     let mut results = vec![RelationalValue::Null; n];
+    let mut observed_val_type = expected_val_type;
+    let mut cached_lag_values: Vec<Option<RelationalValue>> = if matches!(
+        call.function,
+        SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead
+    ) {
+        vec![None; n]
+    } else {
+        Vec::new()
+    };
+    let mut pending_default_rows: Vec<usize> = Vec::new();
     for part in partitions {
         hawdb_executor::pipeline::runtime_checkpoint(task)?;
         match call.function {
@@ -760,12 +738,23 @@ fn evaluate_window_call(
                 }
             }
             SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead => {
-                let values = lag_values.as_ref().expect("lag/lead values");
                 let is_lag = matches!(call.function, SqlWindowFunctionKind::Lag);
                 for (pos, &row_idx) in part.iter().enumerate() {
-                    let offset = match lag_offsets.as_ref() {
-                        Some(offsets) => offsets[row_idx],
-                        None => Some(1),
+                    hawdb_executor::pipeline::runtime_checkpoint(task)?;
+                    let offset = if let Some(offset_expr) = call.arguments.get(1) {
+                        let bound = build_bound_row(layouts, &input_rows[row_idx], None, None);
+                        match evaluate_projection_expression(offset_expr, &bound, parameters)? {
+                            RelationalValue::BigInt(v) => Some(v),
+                            RelationalValue::Null => None,
+                            _ => {
+                                return Err(HawDBError::Semantic(format!(
+                                    "window function {} offset must be an integer",
+                                    call.function.as_str()
+                                )));
+                            }
+                        }
+                    } else {
+                        Some(1)
                     };
                     let Some(offset) = offset else {
                         results[row_idx] = RelationalValue::Null;
@@ -776,18 +765,49 @@ fn evaluate_window_call(
                     } else {
                         (pos as i128).saturating_add(i128::from(offset))
                     };
-                    if target >= 0 && (target as usize) < part.len() {
-                        results[row_idx] = values[part[target as usize]].clone();
+                    if let Some(target_pos) =
+                        usize::try_from(target).ok().filter(|&t| t < part.len())
+                    {
+                        let target_row_idx = part[target_pos];
+                        let val = if let Some(cached) = &cached_lag_values[target_row_idx] {
+                            cached.clone()
+                        } else {
+                            let target_bound =
+                                build_bound_row(layouts, &input_rows[target_row_idx], None, None);
+                            let evaluated = evaluate_projection_expression(
+                                &call.arguments[0],
+                                &target_bound,
+                                parameters,
+                            )?;
+                            if observed_val_type.is_none() {
+                                observed_val_type = evaluated.scalar_type();
+                            }
+                            cached_lag_values[target_row_idx] = Some(evaluated.clone());
+                            evaluated
+                        };
+                        results[row_idx] = val;
                     } else if let Some(default_expr) = call.arguments.get(2) {
                         let bound = build_bound_row(layouts, &input_rows[row_idx], None, None);
                         let raw_default =
                             evaluate_projection_expression(default_expr, &bound, parameters)?;
-                        results[row_idx] = coerce_window_default(observed_val_type, raw_default)?;
+                        if observed_val_type.is_some() {
+                            results[row_idx] =
+                                coerce_window_default(observed_val_type, raw_default)?;
+                        } else {
+                            results[row_idx] = raw_default;
+                            pending_default_rows.push(row_idx);
+                        }
                     } else {
                         results[row_idx] = RelationalValue::Null;
                     }
                 }
             }
+        }
+    }
+    if let Some(ty) = observed_val_type {
+        for row_idx in pending_default_rows {
+            let raw = std::mem::replace(&mut results[row_idx], RelationalValue::Null);
+            results[row_idx] = coerce_window_default(Some(ty), raw)?;
         }
     }
     Ok(results)

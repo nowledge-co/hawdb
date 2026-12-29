@@ -154,6 +154,178 @@ impl RelationalNumericExpression {
     }
 }
 
+pub(super) fn compile_bound<'a>(
+    expression: &'a super::bound_write::BoundNumericExpr,
+    params: &'a super::bound_write::BoundParams,
+    schema: &RelationalTableSchema,
+) -> Result<CompiledNumericExpression<'a>, RelationalError> {
+    let nodes = expression.node_count()?;
+    if let Some(compiled) = compile_bound_inline(expression, params, schema)? {
+        return Ok(compiled);
+    }
+    let mut instructions = Vec::with_capacity(nodes);
+    let result_type = compile_bound_node(expression, params, schema, &mut instructions)?;
+    Ok(CompiledNumericExpression {
+        instructions: Instructions::Heap(instructions.into_boxed_slice()),
+        result_type,
+    })
+}
+
+fn compile_bound_inline<'a>(
+    expression: &'a super::bound_write::BoundNumericExpr,
+    params: &'a super::bound_write::BoundParams,
+    schema: &RelationalTableSchema,
+) -> Result<Option<CompiledNumericExpression<'a>>, RelationalError> {
+    use super::bound_write::BoundNumericExpr as B;
+    let compiled = match expression {
+        B::Column(name) => {
+            let (column, kind) = resolve_column(name.as_ref(), schema)?;
+            Some((Instructions::Column(column), Some(kind)))
+        }
+        B::Value(RelationalValue::BigInt(value)) => {
+            Some((Instructions::Int(*value), Some(LogicalType::Int64)))
+        }
+        B::Param(slot) => match params.get(*slot) {
+            RelationalValue::BigInt(value) => {
+                Some((Instructions::Int(*value), Some(LogicalType::Int64)))
+            }
+            _ => None,
+        },
+        B::Binary { left, op, right } => match (left.as_ref(), right.as_ref()) {
+            (B::Column(name), B::Value(RelationalValue::BigInt(value))) => {
+                let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                let result_type = common_numeric_type(Some(kind), Some(LogicalType::Int64))?;
+                Some((
+                    Instructions::BinaryColumnInt {
+                        column,
+                        value: *value,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            (B::Column(name), B::Param(slot)) => match params.get(*slot) {
+                RelationalValue::BigInt(value) => {
+                    let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                    let result_type = common_numeric_type(Some(kind), Some(LogicalType::Int64))?;
+                    Some((
+                        Instructions::BinaryColumnInt {
+                            column,
+                            value: *value,
+                            op: *op,
+                        },
+                        result_type,
+                    ))
+                }
+                _ => None,
+            },
+            (B::Value(RelationalValue::BigInt(value)), B::Column(name)) => {
+                let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                let result_type = common_numeric_type(Some(LogicalType::Int64), Some(kind))?;
+                Some((
+                    Instructions::BinaryIntColumn {
+                        value: *value,
+                        column,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            (B::Param(slot), B::Column(name)) => match params.get(*slot) {
+                RelationalValue::BigInt(value) => {
+                    let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                    let result_type = common_numeric_type(Some(LogicalType::Int64), Some(kind))?;
+                    Some((
+                        Instructions::BinaryIntColumn {
+                            value: *value,
+                            column,
+                            op: *op,
+                        },
+                        result_type,
+                    ))
+                }
+                _ => None,
+            },
+            (B::Column(left_name), B::Column(right_name)) => {
+                let (left, left_kind) = resolve_column(left_name.as_ref(), schema)?;
+                let (right, right_kind) = resolve_column(right_name.as_ref(), schema)?;
+                let result_type = common_numeric_type(Some(left_kind), Some(right_kind))?;
+                Some((
+                    Instructions::BinaryColumnColumn {
+                        left,
+                        right,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok(
+        compiled.map(|(instructions, result_type)| CompiledNumericExpression {
+            instructions,
+            result_type,
+        }),
+    )
+}
+
+fn compile_bound_node<'a>(
+    expression: &'a super::bound_write::BoundNumericExpr,
+    params: &'a super::bound_write::BoundParams,
+    schema: &RelationalTableSchema,
+    out: &mut Vec<Instruction<'a>>,
+) -> Result<Option<LogicalType>, RelationalError> {
+    use super::bound_write::BoundNumericExpr as B;
+    Ok(match expression {
+        B::Value(value) => {
+            let value = numeric_ref(value.as_ref())?;
+            let kind = (!value.is_null()).then(|| value.logical_type()).flatten();
+            out.push(Instruction::Value(value));
+            kind
+        }
+        B::Param(slot) => {
+            let value = numeric_ref(params.get(*slot).as_ref())?;
+            let kind = (!value.is_null()).then(|| value.logical_type()).flatten();
+            out.push(Instruction::Value(value));
+            kind
+        }
+        B::Column(name) => {
+            let (column, kind) = resolve_column(name.as_ref(), schema)?;
+            out.push(Instruction::Column(column));
+            Some(kind)
+        }
+        B::Binary { left, op, right } => {
+            let left = compile_bound_node(left, params, schema, out)?;
+            let right = compile_bound_node(right, params, schema, out)?;
+            let kind = common_numeric_type(left, right)?;
+            out.push(Instruction::Binary(*op));
+            return Ok(kind);
+        }
+        B::Negate(inner) => {
+            let kind = compile_bound_node(inner, params, schema, out)?;
+            if kind.is_some_and(|kind| !kind.is_numeric()) {
+                return Err(RelationalError::Schema(
+                    "numeric negation requires a numeric operand".into(),
+                ));
+            }
+            out.push(Instruction::Negate);
+            return Ok(kind);
+        }
+        B::Cast { expression, target } => {
+            let kind = compile_bound_node(expression, params, schema, out)?;
+            if kind.is_some_and(|kind| !kind.is_numeric() && !kind.is_utf8()) {
+                return Err(RelationalError::Schema(
+                    "numeric CAST requires a numeric or text operand".into(),
+                ));
+            }
+            out.push(Instruction::Cast(*target));
+            Some(target.logical_type())
+        }
+    })
+}
+
 fn admission(error: hawdb_core::HawDBError) -> RelationalError {
     RelationalError::from_admission(error)
 }

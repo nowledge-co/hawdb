@@ -423,3 +423,104 @@ fn lag_and_lead_evaluate_default_lazily_only_when_out_of_range() {
         "expected division by zero error for LEAD, got: {lead_err}"
     );
 }
+
+#[test]
+fn lag_and_lead_evaluate_value_lazily_on_target_row_and_skip_on_null_offset() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE t (x BIGINT PRIMARY KEY, z BIGINT NOT NULL)")
+        .unwrap();
+    db.query_sql("INSERT INTO t VALUES (1, 2), (2, 0)").unwrap();
+
+    // Neither query targets row (2, 0) for argument 0; PG 18 returns (99, 5) and (5, 99).
+    let lag_asc = db
+        .query_sql("SELECT LAG(10 / z, 1, 99) OVER (ORDER BY x) AS v FROM t ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        lag_asc
+            .rows
+            .iter()
+            .map(|r| r["v"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(99), Value::Int(5)]
+    );
+
+    let lead_desc = db
+        .query_sql("SELECT LEAD(10 / z, 1, 99) OVER (ORDER BY x DESC) AS v FROM t ORDER BY x DESC")
+        .unwrap();
+    assert_eq!(
+        lead_desc
+            .rows
+            .iter()
+            .map(|r| r["v"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(5), Value::Int(99)]
+    );
+
+    // Controls: ascending LEAD and descending LAG DO target row (2, 0) and must error.
+    for sql in [
+        "SELECT LEAD(10 / z, 1, 99) OVER (ORDER BY x) FROM t ORDER BY x",
+        "SELECT LAG(10 / z, 1, 99) OVER (ORDER BY x DESC) FROM t ORDER BY x DESC",
+    ] {
+        let err = db.query_sql(sql).unwrap_err().to_string();
+        assert!(
+            err.to_ascii_lowercase().contains("zero"),
+            "{sql}: expected division by zero, got: {err}"
+        );
+    }
+
+    // NULL offset evaluates neither argument 0 nor argument 2 (default).
+    for sql in [
+        "SELECT LAG(10 / z, CAST(NULL AS BIGINT), 1 / z) OVER (ORDER BY x) AS v FROM t ORDER BY x",
+        "SELECT LEAD(10 / z, CAST(NULL AS BIGINT), 1 / z) OVER (ORDER BY x) AS v FROM t ORDER BY x",
+    ] {
+        let out = db.query_sql(sql).unwrap();
+        assert_eq!(
+            out.rows.iter().map(|r| r["v"].clone()).collect::<Vec<_>>(),
+            vec![Value::Null, Value::Null],
+            "{sql}"
+        );
+    }
+
+    // Per-row dynamic NULL offset skips targeting row (2, 0) and skips evaluating default on NULL.
+    db.query_sql("CREATE TABLE dyn_off (x BIGINT PRIMARY KEY, z BIGINT NOT NULL, off BIGINT)")
+        .unwrap();
+    db.query_sql("INSERT INTO dyn_off VALUES (1, 2, NULL), (2, 0, 1)")
+        .unwrap();
+    let dyn_lead = db
+        .query_sql("SELECT LEAD(10 / z, off, 99) OVER (ORDER BY x) AS v FROM dyn_off ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        dyn_lead
+            .rows
+            .iter()
+            .map(|r| r["v"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Null, Value::Int(99)]
+    );
+
+    db.query_sql("CREATE TABLE dyn_off2 (x BIGINT PRIMARY KEY, z BIGINT NOT NULL, off BIGINT)")
+        .unwrap();
+    db.query_sql("INSERT INTO dyn_off2 VALUES (1, 2, 0), (2, 0, NULL)")
+        .unwrap();
+    let dyn_lead2 = db
+        .query_sql(
+            "SELECT LEAD(10 / z, off, 1 / z) OVER (ORDER BY x) AS v FROM dyn_off2 ORDER BY x",
+        )
+        .unwrap();
+    assert_eq!(
+        dyn_lead2
+            .rows
+            .iter()
+            .map(|r| r["v"].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(5), Value::Null]
+    );
+
+    // Static type validation is still enforced even when offset is NULL or rows are untargeted.
+    assert!(db
+        .query_sql("SELECT LAG(x, CAST(NULL AS BIGINT), 'bad') OVER (ORDER BY x) FROM t")
+        .is_err());
+    assert!(db
+        .query_sql("SELECT LEAD(x, CAST(NULL AS BIGINT), 'bad') OVER (ORDER BY x) FROM t")
+        .is_err());
+}

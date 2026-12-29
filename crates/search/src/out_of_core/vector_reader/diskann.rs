@@ -6,8 +6,9 @@
 use super::*;
 use hawdb_storage::file_io::File;
 use hawdb_vector_projection::diskann::{
-    search_diskann, DiskAnnArtifactIdentity, DiskAnnDistanceScratch, DiskAnnRaBitQView,
-    DiskAnnRead, DiskAnnScalarType, DiskAnnSearchOptions, FileDiskAnn,
+    search_diskann_with_scratch, DiskAnnArtifactIdentity, DiskAnnDistanceScratch,
+    DiskAnnRaBitQView, DiskAnnRead, DiskAnnScalarType, DiskAnnSearchOptions, DiskAnnSearchScratch,
+    FileDiskAnn,
 };
 use hawdb_vector_projection::{
     ProjectionError, ProjectionHit, ProjectionIdentity, ProjectionSearchReport,
@@ -138,6 +139,7 @@ impl<R> GraphProjection<R> {
         options: ProjectionSearchOptions<'_>,
         navigation_beam: usize,
         result_bound: Option<f64>,
+        search_scratch: &mut DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<ProjectionSearchOutput> {
         // Validate explicit ISA requests, but report the shared Float64 distance
         // kernel actually used by graph traversal rather than a RaBitQ scanner.
@@ -281,7 +283,7 @@ impl<R> GraphProjection<R> {
             #[cfg(test)]
             F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.set(count.get() + 1));
             let view = DiskAnnRaBitQView::new(&self.graph, query)?;
-            let output = search_diskann(
+            let output = search_diskann_with_scratch(
                 &view,
                 query,
                 top_k,
@@ -294,6 +296,7 @@ impl<R> GraphProjection<R> {
                     result_bound: None,
                     ..Default::default()
                 },
+                search_scratch,
             )?;
             let report = output.report;
             let payload_bytes_read = (report.visited_nodes as u64)
@@ -330,7 +333,7 @@ impl<R> GraphProjection<R> {
                 },
             });
         }
-        let output = search_diskann(
+        let output = search_diskann_with_scratch(
             &self.graph,
             query,
             top_k,
@@ -342,6 +345,7 @@ impl<R> GraphProjection<R> {
                 result_bound,
                 ..Default::default()
             },
+            search_scratch,
         )?;
         let report = output.report;
         let payload_bytes_read = (report.visited_nodes as u64)

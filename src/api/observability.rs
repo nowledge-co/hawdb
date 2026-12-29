@@ -20,7 +20,7 @@ use crate::error::{HawDBError, Result};
 use crate::executor;
 use crate::relational_sql::{
     compile_prepared_append_explain_sql, compile_prepared_append_select_sql,
-    compile_prepared_append_statement_sql, compile_prepared_relational_statement_with_result,
+    compile_prepared_append_statement_sql, compile_prepared_relational_statement_cached,
     format_append_explain, project_append_rows,
 };
 use crate::sql::{
@@ -51,6 +51,9 @@ pub(crate) fn sql_statement_kind(statement: &SqlStatement) -> &'static str {
         SqlStatement::CreateSearchIndex(_) => "create_search_index",
         SqlStatement::DropSearchIndex(_) => "drop_search_index",
         SqlStatement::AlterTableAddColumn(_) => "alter_table_add_column",
+        SqlStatement::AlterTableRenameTable(_) => "alter_table_rename_table",
+        SqlStatement::AlterTableRenameColumn(_) => "alter_table_rename_column",
+        SqlStatement::AlterTableDropColumn(_) => "alter_table_drop_column",
         SqlStatement::Explain(_) => "explain",
         SqlStatement::Branch(_) => "branch",
     }
@@ -1020,8 +1023,8 @@ impl Database {
                         create.table.name
                     )));
                 }
-                let compiled = compile_prepared_relational_statement_with_result(
-                    &prepared.template,
+                let compiled = compile_prepared_relational_statement_cached(
+                    &prepared,
                     parameters,
                     self.runtime.get()?.store.relational_state(),
                 )?;

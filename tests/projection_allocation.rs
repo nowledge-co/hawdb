@@ -5618,11 +5618,12 @@ fn distinct_aggregate_cache_admits_before_allocation_for_wide_values_and_many_gr
         let allocs = window.allocations();
         drop(window);
         assert_eq!(counts, vec![Value::Int(1)]);
-        // 8 clones in `aggregate_input` + 1 cache seed clone (from row 0 on row 1)
-        // = 9 total wide allocations (0 clones on the 7 duplicate checks!).
+        // 8 clones in `aggregate_input` + 0 cache seed clones (row 0 moves directly
+        // into `DistinctValueSet` on row 1) = 8 total wide allocations (0 clones on
+        // the 7 duplicate checks!).
         assert_eq!(
-            allocs, 9,
-            "duplicate checks in distinct cache must not clone wide values"
+            allocs, 8,
+            "duplicate checks and seed move in distinct cache must not clone wide values"
         );
         let report = observer
             .into_reports()

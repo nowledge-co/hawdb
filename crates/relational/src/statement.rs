@@ -19,7 +19,8 @@ use crate::{
 };
 use hawdb_core::{HawDBError, Result, Value};
 use hawdb_sql::{
-    AlterTableAddColumnStatement, CreateIndexStatement, CreateTableStatement, DropIndexStatement,
+    AlterTableAddColumnStatement, AlterTableDropColumnStatement, AlterTableRenameColumnStatement,
+    AlterTableRenameTableStatement, CreateIndexStatement, CreateTableStatement, DropIndexStatement,
     DropTableStatement, Expr, ExprKind, PreparedPostgresStatement, SqlArithmeticOperand,
     SqlAssignmentValue, SqlCommonTableExpression, SqlCommonTableExpressionBody, SqlComparisonOp,
     SqlConflictAction, SqlPredicate, SqlQueryStatement, SqlReferentialAction, SqlStatement,
@@ -37,7 +38,12 @@ use hawdb_storage::relational::{
 };
 use std::collections::BTreeSet;
 
+mod mutation_template;
 mod numeric;
+pub use mutation_template::{
+    compile_prepared_relational_statement_bound, compile_prepared_relational_statement_cached,
+    CompiledBoundRelationalStatement,
+};
 
 pub fn compile_relational_statement_sql(
     sql: &str,
@@ -350,7 +356,10 @@ pub fn compile_prepared_relational_statement_with_result(
         | SqlStatement::DropTable(_)
         | SqlStatement::CreateIndex(_)
         | SqlStatement::DropIndex(_)
-        | SqlStatement::AlterTableAddColumn(_)) => Ok(CompiledRelationalStatement {
+        | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_)) => Ok(CompiledRelationalStatement {
             transaction: RelationalTransaction {
                 writes: compile_schema_statement(statement, state)?,
             },
@@ -652,6 +661,9 @@ fn compile_relational_mutation(
         | SqlStatement::CreateIndex(_)
         | SqlStatement::DropIndex(_)
         | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_)
         | SqlStatement::Branch(_) => {
             return Err(HawDBError::Semantic(
                 "relational mutation entrypoint requires INSERT, UPDATE, or DELETE".to_string(),
@@ -666,7 +678,7 @@ fn compile_relational_mutation(
     })
 }
 
-fn compile_returning(
+pub(super) fn compile_returning(
     columns: &[hawdb_sql::SqlColumnRef],
     table: &str,
     alias: Option<&str>,
@@ -901,7 +913,7 @@ pub(super) fn validate_mutation_column(
     Ok(())
 }
 
-fn compile_comparison_op(op: SqlComparisonOp) -> RelationalComparisonOp {
+pub(super) fn compile_comparison_op(op: SqlComparisonOp) -> RelationalComparisonOp {
     match op {
         SqlComparisonOp::Eq => RelationalComparisonOp::Eq,
         SqlComparisonOp::NotEq => RelationalComparisonOp::NotEq,
@@ -926,6 +938,9 @@ fn compile_schema_statement(
         SqlStatement::CreateIndex(create) => Ok(vec![compile_create_index(create, state)?]),
         SqlStatement::DropIndex(drop) => compile_drop_index(drop, state),
         SqlStatement::AlterTableAddColumn(alter) => compile_add_column(alter),
+        SqlStatement::AlterTableRenameTable(alter) => compile_rename_table(alter, state),
+        SqlStatement::AlterTableRenameColumn(alter) => compile_rename_column(alter, state),
+        SqlStatement::AlterTableDropColumn(alter) => compile_drop_column(alter, state),
         _ => Err(HawDBError::Semantic(
             "content-store schema corpus contains a non-schema statement".to_string(),
         )),
@@ -1149,7 +1164,14 @@ fn compile_create_table(
 }
 
 fn materialize_column_default(column: &RelationalColumnSchema) -> Result<RelationalValue> {
-    Ok(match &column.default {
+    materialize_column_default_parts(column.scalar_type, column.default.as_ref())
+}
+
+pub(super) fn materialize_column_default_parts(
+    scalar_type: RelationalScalarType,
+    default: Option<&RelationalColumnDefault>,
+) -> Result<RelationalValue> {
+    Ok(match default {
         None => RelationalValue::Null,
         Some(RelationalColumnDefault::Literal(value)) => value.clone(),
         Some(RelationalColumnDefault::UuidV7) => {
@@ -1161,12 +1183,12 @@ fn materialize_column_default(column: &RelationalColumnSchema) -> Result<Relatio
             crate::query_value::value_to_relational(hawdb_core::sql_timestamp::current_timestamp(
                 *kind,
             )?)?,
-            column.scalar_type,
+            scalar_type,
         )?,
     })
 }
 
-fn bind_relational_value_as(
+pub(super) fn bind_relational_value_as(
     value: &SqlValue,
     parameters: &[Value],
     scalar_type: RelationalScalarType,
@@ -1396,6 +1418,90 @@ fn compile_add_column(alter: &AlterTableAddColumnStatement) -> Result<Vec<Relati
         table: alter.table.name.clone(),
         column: compile_column(alter.column.clone())?,
     }])
+}
+
+fn compile_rename_table(
+    alter: &AlterTableRenameTableStatement,
+    state: &RelationalState,
+) -> Result<Vec<RelationalWrite>> {
+    reject_non_public_schema(alter.table.schema.as_deref())?;
+    match state.table_schema(&alter.table.name) {
+        None if alter.if_exists => Ok(Vec::new()),
+        None => Err(HawDBError::Semantic(format!(
+            "unknown relational table {}",
+            alter.table.name
+        ))),
+        Some(schema) if schema.search_index().is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a search index; cannot rename with ALTER TABLE",
+            alter.table.name
+        ))),
+        Some(schema) if schema.materialized_view.is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a materialized view; cannot rename with ALTER TABLE",
+            alter.table.name
+        ))),
+        Some(_) => Ok(vec![RelationalWrite::RenameTable {
+            table: alter.table.name.clone(),
+            new_name: alter.new_name.clone(),
+        }]),
+    }
+}
+
+fn compile_rename_column(
+    alter: &AlterTableRenameColumnStatement,
+    state: &RelationalState,
+) -> Result<Vec<RelationalWrite>> {
+    reject_non_public_schema(alter.table.schema.as_deref())?;
+    match state.table_schema(&alter.table.name) {
+        None if alter.if_exists => Ok(Vec::new()),
+        None => Err(HawDBError::Semantic(format!(
+            "unknown relational table {}",
+            alter.table.name
+        ))),
+        Some(schema) if schema.search_index().is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a search index; cannot rename column",
+            alter.table.name
+        ))),
+        Some(schema) if schema.materialized_view.is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a materialized view; cannot rename column",
+            alter.table.name
+        ))),
+        Some(_) => Ok(vec![RelationalWrite::RenameColumn {
+            table: alter.table.name.clone(),
+            old_name: alter.old_column.clone(),
+            new_name: alter.new_column.clone(),
+        }]),
+    }
+}
+
+fn compile_drop_column(
+    alter: &AlterTableDropColumnStatement,
+    state: &RelationalState,
+) -> Result<Vec<RelationalWrite>> {
+    reject_non_public_schema(alter.table.schema.as_deref())?;
+    match state.table_schema(&alter.table.name) {
+        None if alter.table_if_exists => Ok(Vec::new()),
+        None => Err(HawDBError::Semantic(format!(
+            "unknown relational table {}",
+            alter.table.name
+        ))),
+        Some(schema) if schema.search_index().is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a search index; cannot drop column",
+            alter.table.name
+        ))),
+        Some(schema) if schema.materialized_view.is_some() => Err(HawDBError::Semantic(format!(
+            "{} is a materialized view; cannot drop column",
+            alter.table.name
+        ))),
+        Some(schema)
+            if schema.column_position(&alter.column).is_none() && alter.column_if_exists =>
+        {
+            Ok(Vec::new())
+        }
+        Some(_) => Ok(vec![RelationalWrite::DropColumn {
+            table: alter.table.name.clone(),
+            column: alter.column.clone(),
+        }]),
+    }
 }
 
 #[cfg(test)]

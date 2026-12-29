@@ -969,6 +969,7 @@ mod peg_baseline {
         assert_eq!(changes.len(), 6);
         let mut replacements = 0;
         let mut drop_table_upgrades = 0;
+        let mut drop_column_upgrades = 0;
         let mut count = 0;
         for line in include_str!("../../fixtures/frontend_generated_peg_baseline_v1.jsonl").lines()
         {
@@ -981,6 +982,24 @@ mod peg_baseline {
                 assert_eq!(current["previous_ast_sha256"], expected["ast_sha256"]);
                 assert_case(input, current);
                 replacements += 1;
+            } else if matches!(id, "generated-0369" | "generated-0370" | "generated-0371") {
+                // Issue #2900 intentionally accepts single-column ALTER TABLE DROP COLUMN.
+                assert_eq!(expected["kind"], "Semantic");
+                assert_eq!(
+                    parse_postgres_sql(input).unwrap(),
+                    crate::SqlStatement::AlterTableDropColumn(
+                        crate::AlterTableDropColumnStatement {
+                            table: crate::SqlTableName {
+                                schema: None,
+                                name: "t".to_string(),
+                            },
+                            table_if_exists: false,
+                            column_if_exists: false,
+                            column: "a".to_string(),
+                        }
+                    )
+                );
+                drop_column_upgrades += 1;
             } else if matches!(id, "generated-0471" | "generated-0472" | "generated-0473") {
                 // Issue #2872 intentionally accepts single-table DROP TABLE [IF EXISTS] [RESTRICT].
                 assert_eq!(expected["kind"], "Semantic");
@@ -1003,6 +1022,7 @@ mod peg_baseline {
         assert_eq!(count, 489);
         assert_eq!(replacements, 6);
         assert_eq!(drop_table_upgrades, 3);
+        assert_eq!(drop_column_upgrades, 3);
     }
 
     #[test]

@@ -57,10 +57,12 @@ pub(crate) fn own_projection_values(
     values: BTreeMap<String, ProjectedValue<'_>>,
     layout: QueryMemoryLease,
 ) -> BTreeMap<String, Value> {
-    let output = values
-        .into_iter()
-        .map(|(name, value)| (name, value.into_owned()))
-        .collect();
+    // Explicit inserts avoid `BTreeMap::from_iter`'s staging `Vec<(String, Value)>`
+    // allocation on every projected row (#2341).
+    let mut output = BTreeMap::new();
+    for (name, value) in values {
+        output.insert(name, value.into_owned());
+    }
     drop(layout);
     output
 }
@@ -229,11 +231,11 @@ impl<'plan> SmallBorrowedProjection<'plan> {
                 )
             },
             |values, layout| {
-                let owned = values
-                    .into_iter()
-                    .zip(self.items)
-                    .map(|(value, item)| (item.name.clone(), value.into_owned()))
-                    .collect();
+                // Explicit inserts avoid `BTreeMap::from_iter`'s staging `Vec`.
+                let mut owned = BTreeMap::new();
+                for (value, item) in values.into_iter().zip(self.items) {
+                    owned.insert(item.name.clone(), value.into_owned());
+                }
                 drop(layout);
                 Binding::values(owned)
             },
@@ -272,11 +274,11 @@ impl<'plan> SmallBorrowedProjection<'plan> {
                 )
             },
             |values, layout| {
-                let owned = values
-                    .into_iter()
-                    .zip(self.items)
-                    .map(|(value, item)| (item.name.clone(), value.into_owned()))
-                    .collect();
+                // Explicit inserts avoid `BTreeMap::from_iter`'s staging `Vec`.
+                let mut owned = BTreeMap::new();
+                for (value, item) in values.into_iter().zip(self.items) {
+                    owned.insert(item.name.clone(), value.into_owned());
+                }
                 drop(layout);
                 Binding::values(owned)
             },

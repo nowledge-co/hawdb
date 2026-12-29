@@ -17,6 +17,7 @@ use crate::background::CheckpointWorkContext;
 
 mod checkpoint;
 mod manifest_encoding;
+mod partition_index;
 mod retention;
 pub(crate) use retention::{AppendRetentionCursor, AppendRetentionStep};
 
@@ -557,11 +558,26 @@ impl std::ops::Deref for AppendManifestRoot {
     }
 }
 
+#[derive(Debug)]
+struct IndexedSegments {
+    items: Vec<AppendSegmentReader>,
+    index: partition_index::Index,
+}
+
+impl IndexedSegments {
+    fn new(items: Vec<AppendSegmentReader>) -> Self {
+        Self {
+            items,
+            index: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum AppendSegmentRoots {
     Empty,
     Shared {
-        readers: Arc<Vec<AppendSegmentReader>>,
+        readers: Arc<IndexedSegments>,
         _memory: crate::background::CheckpointAllocationOwner,
     },
 }
@@ -572,7 +588,7 @@ impl From<Vec<AppendSegmentReader>> for AppendSegmentRoots {
             Self::Empty
         } else {
             Self::Shared {
-                readers: readers.into(),
+                readers: Arc::new(IndexedSegments::new(readers)),
                 _memory: Default::default(),
             }
         }
@@ -584,7 +600,7 @@ impl std::ops::Deref for AppendSegmentRoots {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Empty => &[],
-            Self::Shared { readers, .. } => readers,
+            Self::Shared { readers, .. } => &readers.items,
         }
     }
 }
@@ -611,6 +627,15 @@ impl AppendGenerationReader {
         expected: AppendGenerationArtifacts,
         config: AppendPublicationConfig,
     ) -> Result<Self, AppendTableError> {
+        Self::open_with_watermarks(directory, expected, config).map(|(reader, _)| reader)
+    }
+
+    /// Recovery transfers this validated map directly into the live append state.
+    pub(crate) fn open_with_watermarks(
+        directory: &Path,
+        expected: AppendGenerationArtifacts,
+        config: AppendPublicationConfig,
+    ) -> Result<(Self, super::AppendPartitionWatermarks), AppendTableError> {
         validate_config(config)?;
         let manifest_path = directory.join(append_generation_manifest_file(expected.generation));
         let encoded = read_bounded(
@@ -686,10 +711,13 @@ impl AppendGenerationReader {
             &watermarks,
             &manifest.generated_order_watermarks,
         )?;
-        Ok(Self {
-            manifest: manifest.into(),
-            segments: readers.into(),
-        })
+        Ok((
+            Self {
+                manifest: manifest.into(),
+                segments: readers.into(),
+            },
+            watermarks,
+        ))
     }
 
     pub fn manifest(&self) -> &AppendGenerationManifest {
@@ -827,19 +855,60 @@ impl AppendGenerationReader {
         }
         let mut rows = Vec::with_capacity(max_rows);
         let mut report = AppendSegmentReadReport::default();
-        for segment in self.segments.iter() {
-            if rows.len() == max_rows {
-                break;
+        let mut probe = match &self.segments {
+            AppendSegmentRoots::Shared { readers, .. }
+                if (4..=64).contains(&readers.items.len()) && max_rows != 0 =>
+            {
+                Some(readers.index.probe(&readers.items, table, partition))
             }
-            let read = segment.read_partition_bounded(
+            _ => None,
+        };
+        if let Some(hit_mask) = probe.as_ref().and_then(partition_index::Probe::hit_mask) {
+            let mut remaining = hit_mask;
+            let mut cursor = 0usize;
+            while remaining != 0 {
+                if rows.len() == max_rows {
+                    return Ok(AppendSegmentReadOutput { rows, report });
+                }
+                let ordinal = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                report.segments_pruned += ordinal - cursor;
+                cursor = ordinal + 1;
+                let (read, _) = self.segments[ordinal].read_partition_located(
+                    table,
+                    partition,
+                    after,
+                    max_rows - rows.len(),
+                    max_payload_bytes.saturating_sub(report.output_payload_bytes),
+                )?;
+                report.merge(read.report);
+                rows.extend(read.rows);
+            }
+            if rows.len() < max_rows {
+                report.segments_pruned += self.segments.len() - cursor;
+            }
+            return Ok(AppendSegmentReadOutput { rows, report });
+        }
+        for (ordinal, segment) in self.segments.iter().enumerate() {
+            if rows.len() == max_rows {
+                // A LIMIT can stop before later segments containing this key.
+                return Ok(AppendSegmentReadOutput { rows, report });
+            }
+            let (read, anchor) = segment.read_partition_located(
                 table,
                 partition,
                 after,
                 max_rows - rows.len(),
                 max_payload_bytes.saturating_sub(report.output_payload_bytes),
             )?;
+            if let (Some(probe), Some(anchor)) = (&mut probe, anchor) {
+                probe.observe(ordinal, anchor);
+            }
             report.merge(read.report);
             rows.extend(read.rows);
+        }
+        if let Some(probe) = probe {
+            probe.complete(self.segments.len(), table, partition);
         }
         Ok(AppendSegmentReadOutput { rows, report })
     }
@@ -1324,7 +1393,7 @@ mod tests {
         }
     }
 
-    fn row(sequence: i64) -> AppendTableRow {
+    pub(super) fn row(sequence: i64) -> AppendTableRow {
         AppendTableRow {
             table: "events".to_string(),
             partition_key: RelationalKey(vec![RelationalValue::Text("alpha".to_string())]),
@@ -1334,6 +1403,91 @@ mod tests {
                 RelationalValue::BigInt(sequence),
             ]),
         }
+    }
+
+    #[test]
+    fn sparse_reads_preserve_earlier_cursors_limits_and_pinned_generations() {
+        let path = directory("partition-index");
+        let config = AppendPublicationConfig::default();
+        let schemas = BTreeMap::from([("events".to_owned(), schema())]);
+        let mut previous = None;
+        let alpha = row(1).partition_key;
+        let read = |reader: &AppendGenerationReader, after: Option<i64>, limit| {
+            reader
+                .read_partition(
+                    "events",
+                    &alpha,
+                    after
+                        .map(|v| RelationalKey(vec![RelationalValue::BigInt(v)]))
+                        .as_ref(),
+                    limit,
+                )
+                .unwrap()
+        };
+        let mut pinned = None;
+        for generation in 1..=5 {
+            let mut event = row(generation as i64);
+            if generation == 2 || generation == 4 {
+                event.partition_key = RelationalKey(vec![RelationalValue::Text("beta".into())]);
+                event.row = RelationalRow::new(vec![
+                    RelationalValue::Text("beta".into()),
+                    RelationalValue::BigInt(generation as i64),
+                ]);
+            }
+            let report = AppendPublisher::publish_candidate(
+                &path,
+                generation,
+                generation,
+                previous.as_ref(),
+                &schemas,
+                &[event],
+                config,
+            )
+            .unwrap();
+            let (reader, watermarks) = AppendGenerationReader::open_with_watermarks(
+                &path,
+                report.generation_artifacts,
+                config,
+            )
+            .unwrap();
+            assert_eq!(watermarks, reader.watermarks());
+            if generation == 4 {
+                assert_eq!(read(&reader, None, 1).rows, vec![row(1)]);
+                let tail = read(&reader, Some(1), 10);
+                assert_eq!(tail.rows, vec![row(3)]);
+                assert_eq!(tail.report.segments_examined, 4);
+                let history = read(&reader, None, 10);
+                assert_eq!(history.rows, vec![row(1), row(3)]);
+                assert_eq!(history.report.segments_examined, 2);
+                assert_eq!(history.report.segments_pruned, 2);
+                let limited_alpha = read(&reader, None, 1);
+                assert_eq!(limited_alpha.rows, vec![row(1)]);
+                assert_eq!(limited_alpha.report.segments_examined, 1);
+                // Segment 0 hits the result cache populated by the first LIMIT 1 read above.
+                assert_eq!(limited_alpha.report.segments_pruned, 1);
+                let beta = RelationalKey(vec![RelationalValue::Text("beta".into())]);
+                let beta_full = reader.read_partition("events", &beta, None, 10).unwrap();
+                assert_eq!(beta_full.rows.len(), 2);
+                let beta_limited = reader.read_partition("events", &beta, None, 1).unwrap();
+                assert_eq!(beta_limited.rows.len(), 1);
+                assert_eq!(beta_limited.report.segments_examined, 1);
+                assert_eq!(beta_limited.report.segments_pruned, 1);
+                assert!(read(&reader, Some(3), 10).rows.is_empty());
+                assert!(read(&reader, None, 0).rows.is_empty());
+                assert!(reader
+                    .read_partition_bounded("events", &alpha, None, 10, 0)
+                    .is_err());
+                pinned = Some(reader.clone());
+            }
+            previous = Some(reader);
+        }
+        let current = previous.unwrap();
+        assert_eq!(read(&current, None, 10).rows, vec![row(1), row(3), row(5)]);
+        let old = pinned.unwrap();
+        assert_eq!(read(&old, None, 10).rows, vec![row(1), row(3)]);
+        assert_eq!(read(&old, None, 10).report.segments_examined, 2);
+        drop((old, current));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

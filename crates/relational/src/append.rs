@@ -147,6 +147,29 @@ pub fn compile_prepared_append_statement_sql(
                 "strict append tables do not support ALTER TABLE".to_string(),
             ))
         }
+        SqlStatement::AlterTableRenameTable(alter) if state.schema(&alter.table.name).is_some() => {
+            Err(HawDBError::Semantic(
+                "strict append tables do not support ALTER TABLE".to_string(),
+            ))
+        }
+        SqlStatement::AlterTableRenameTable(alter) if state.schema(&alter.new_name).is_some() => {
+            Err(HawDBError::Semantic(format!(
+                "table {} already exists as a strict append table",
+                alter.new_name
+            )))
+        }
+        SqlStatement::AlterTableRenameColumn(alter)
+            if state.schema(&alter.table.name).is_some() =>
+        {
+            Err(HawDBError::Semantic(
+                "strict append tables do not support ALTER TABLE".to_string(),
+            ))
+        }
+        SqlStatement::AlterTableDropColumn(alter) if state.schema(&alter.table.name).is_some() => {
+            Err(HawDBError::Semantic(
+                "strict append tables do not support ALTER TABLE".to_string(),
+            ))
+        }
         _ => Ok(None),
     }
 }

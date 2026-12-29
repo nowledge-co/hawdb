@@ -816,6 +816,7 @@ pub fn execute_relational_query_sql_with_runtime<'a, R: RelationalQueryStoreRead
         template,
         parse_nanos: elapsed_nanos(started),
         bound_plan: None,
+        bound_mutation: None,
     };
     execute_prepared_relational_query_with_resources(
         prepared_sql,

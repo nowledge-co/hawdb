@@ -23,6 +23,8 @@ thread_local! {
     static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
     static DEALLOCATIONS: Cell<usize> = const { Cell::new(0) };
     static DEALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
+    static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+    static PEAK_LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
     static MINIMUM_ALLOCATION_BYTES: Cell<usize> = const { Cell::new(64 * 1024) };
 }
 
@@ -40,10 +42,22 @@ fn observe(size: usize, allocated: bool) {
             let _ = ALLOCATED_BYTES.try_with(|bytes| {
                 bytes.set(bytes.get().saturating_add(size));
             });
+            let _ = LIVE_BYTES.try_with(|live| {
+                let next = live.get().saturating_add(size);
+                live.set(next);
+                let _ = PEAK_LIVE_BYTES.try_with(|peak| {
+                    if next > peak.get() {
+                        peak.set(next);
+                    }
+                });
+            });
         } else if active.get() && selected {
             let _ = DEALLOCATIONS.try_with(|count| count.set(count.get().saturating_add(1)));
             let _ = DEALLOCATED_BYTES.try_with(|bytes| {
                 bytes.set(bytes.get().saturating_add(size));
+            });
+            let _ = LIVE_BYTES.try_with(|live| {
+                live.set(live.get().saturating_sub(size));
             });
         }
     });
@@ -121,6 +135,8 @@ impl AllocationObservation {
         ALLOCATED_BYTES.with(|bytes| bytes.set(0));
         DEALLOCATIONS.with(|count| count.set(0));
         DEALLOCATED_BYTES.with(|bytes| bytes.set(0));
+        LIVE_BYTES.with(|bytes| bytes.set(0));
+        PEAK_LIVE_BYTES.with(|bytes| bytes.set(0));
         MINIMUM_ALLOCATION_BYTES.with(|minimum| minimum.set(minimum_bytes));
         Self(std::marker::PhantomData)
     }
@@ -133,6 +149,12 @@ impl AllocationObservation {
 
     pub(crate) fn finish_bytes(self) -> usize {
         let result = ALLOCATED_BYTES.with(Cell::get);
+        drop(self);
+        result
+    }
+
+    pub(crate) fn finish_peak_live_bytes(self) -> usize {
+        let result = PEAK_LIVE_BYTES.with(Cell::get);
         drop(self);
         result
     }

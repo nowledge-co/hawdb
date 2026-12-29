@@ -1325,6 +1325,8 @@ impl SearchOutOfCoreReader {
         let mut candidate_scan_payload_bytes_read = 0u64;
         let mut candidate_scan_admitted_working_bytes = 0usize;
         let mut candidate_scan_kernel = None;
+        let mut diskann_scratch = hawdb_vector_projection::diskann::DiskAnnSearchScratch::default();
+        let mut diskann_scratch_memory = None;
 
         for (layer, artifact) in self.segments.iter().enumerate() {
             checkpoint_vector_task(task_context)?;
@@ -1410,6 +1412,11 @@ impl SearchOutOfCoreReader {
             if let Some(task_context) = task_context {
                 search_options = search_options.with_task_context(task_context);
             }
+            if diskann_scratch.allocated_bytes() > projection_working_bytes {
+                diskann_scratch.release();
+                drop(diskann_scratch_memory.take());
+            }
+            drop(diskann_scratch_memory.take());
             let projection_memory = policy
                 .query
                 .map(|query| query.memory.reserve(projection_working_bytes))
@@ -1428,8 +1435,27 @@ impl SearchOutOfCoreReader {
                         RESULT_BOUNDS.with_borrow_mut(|bounds| bounds.push((layer, bound)));
                         bound
                     },
+                    &mut diskann_scratch,
                 )
                 .map_err(RabitqScanError::projection)?;
+            let has_later_vector_layer = self.segments[layer + 1..]
+                .iter()
+                .any(Self::layer_has_vectors);
+            if has_later_vector_layer && diskann_scratch.allocated_bytes() > 0 {
+                let retain_bytes = diskann_scratch.allocated_bytes();
+                diskann_scratch_memory = match policy.query {
+                    Some(query) => match query.memory.reserve(retain_bytes) {
+                        Ok(lease) => Some(lease),
+                        Err(_) => {
+                            diskann_scratch.release();
+                            None
+                        }
+                    },
+                    None => None,
+                };
+            } else {
+                diskann_scratch.release();
+            }
             // Returned hits are covered by the separately retained candidate
             // envelope; scratch is released before metadata/raw hydration.
             drop(projection_memory);
@@ -1509,6 +1535,8 @@ impl SearchOutOfCoreReader {
         }
 
         // Finishing materializes the representation whose reservation these used.
+        drop(diskann_scratch);
+        drop(diskann_scratch_memory);
         drop(result_distances);
         let (mut selected, mut selected_id_memory) = selected.finish();
         let all_diskann = self.vector_layers_use_diskann();

@@ -712,51 +712,7 @@ pub(crate) fn visit_one_hop_adjacency_entries(
     }
 }
 
-/// Reads one node's identity, labels and `properties` with an admitted
-/// allocation, or `None` when it is missing or outside `label_ids`.
-pub(crate) fn projected_node_with_allocation(
-    store: &dyn GraphExecutionRead,
-    id: NodeId,
-    label_ids: Option<&[LabelId]>,
-    properties: &BTreeSet<String>,
-    admit: &mut dyn FnMut(
-        usize,
-    ) -> Result<
-        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
-    >,
-    task_context: Option<&RuntimeTaskContext>,
-) -> Result<
-    Option<(
-        NodeRecord,
-        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
-    )>,
-> {
-    if let Some(task) = task_context {
-        task.charge_work(1)?;
-    }
-    let mut allocation = None;
-    let Some(node) =
-        store.projected_node_owned_admitted(id, label_ids, properties, &mut |bytes| {
-            allocation = Some(admit(bytes)?);
-            Ok(())
-        })?
-    else {
-        return Ok(None);
-    };
-    let node = NodeRecord {
-        id: node.id,
-        labels: node.labels,
-        properties: node.properties,
-    };
-    let Some(allocation) = allocation else {
-        return Err(HawDBError::Execution(
-            "projected node read returned a record without admission".into(),
-        ));
-    };
-    Ok(Some((node, allocation)))
-}
-
-/// Like [`projected_node_with_allocation`], returning the raw stack
+/// Reads one node's identity, labels and `properties`, returning the raw stack
 /// `QueryMemoryLease` so callers that hold admission across a synchronous scope
 /// avoid boxing `QueryGraphReadAllocation` and cloning `RuntimeTaskContext`.
 pub(crate) fn projected_node_with_lease(
@@ -796,7 +752,7 @@ pub(crate) fn projected_node_with_lease(
     )))
 }
 
-/// Like [`projected_node_with_allocation`], holding any query-ledger lease on
+/// Like [`projected_node_with_lease`], holding any query-ledger lease on
 /// the stack for the duration of the read so callers that do not retain the
 /// allocation avoid boxing `QueryGraphReadAllocation` and cloning `RuntimeTaskContext`.
 pub(crate) fn projected_node_scoped(
@@ -977,9 +933,8 @@ pub(crate) fn visit_one_hop_relationship_records(
                                skip_undirected_self_loops: bool|
      -> Result<ScanControl> {
         let selection = (spec.source, spec.rel_type_id, adjacency_direction);
-        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
+        let mut visit_record = |mut relationship: RelRecord| -> Result<ScanControl> {
             crate::pipeline::runtime_checkpoint(task_context)?;
-            let (mut relationship, _allocation) = input.into_parts();
             if skip_undirected_self_loops
                 && relationship.source == spec.source
                 && relationship.target == spec.source
@@ -1005,6 +960,26 @@ pub(crate) fn visit_one_hop_relationship_records(
             }
             consumer(relationship, target_id)
         };
+        if relationship_filter.is_none()
+            && let Some(projection) = spec.projection
+        {
+            return store.visit_ordered_projected_relationships_with_lease(
+                selection,
+                projection,
+                memory,
+                task_context,
+                &mut |bytes| {
+                    memory
+                        .admit_scoped_node_lease(bytes, 0, task_context)
+                        .map(Some)
+                },
+                &mut visit_record,
+            );
+        }
+        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
+            let (relationship, _allocation) = input.into_parts();
+            visit_record(relationship)
+        };
         let mut admit = |bytes| memory.admit_node(bytes, 0, task_context).map(Some);
         let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
             &mut admit,
@@ -1022,14 +997,6 @@ pub(crate) fn visit_one_hop_relationship_records(
                 observer.record_scan_pruning_report(report);
             }
             Ok(control)
-        } else if let Some(projection) = spec.projection {
-            store.visit_ordered_projected_relationships_with_allocation(
-                selection,
-                projection,
-                memory,
-                &mut allocator,
-                &mut visit,
-            )
         } else {
             store.visit_ordered_adjacent_relationships_with_allocation(
                 spec.source,

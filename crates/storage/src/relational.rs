@@ -27,6 +27,11 @@ use std::hash::Hash;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+pub mod bound_write;
+pub use bound_write::{
+    BoundBigIntOperand, BoundNumericExpr, BoundParams, BoundPredicate, BoundRelationalWrite,
+    BoundUpdateAssignment, BoundUpdateValue, BoundWritePlan, PendingRelationalWrite,
+};
 mod codec;
 pub(crate) use codec::schema_encoding;
 mod compaction;
@@ -116,7 +121,7 @@ pub use codec::{
     decode_relational_checkpoint_with_index_load, decode_relational_wal_batch,
     encode_relational_checkpoint, encode_relational_checkpoint_to_writer,
     encode_relational_wal_batch, encode_relational_wal_batch_with_captures,
-    encode_relational_wal_batch_with_owned_captures,
+    encode_relational_wal_batch_with_owned_captures, encode_relational_wal_batch_with_pending,
     encode_relational_wal_batch_with_replay_access, EncodedRelationalWalBatch,
     RelationalCheckpoint, RelationalCheckpointIndexLoad, RelationalDecodeLimits,
     RelationalWalBatch,
@@ -1225,6 +1230,17 @@ impl RelationalPrimaryKeyChangeCapture {
             Self::RequiresRebuild { .. } => false,
         }
     }
+}
+
+#[doc(hidden)]
+pub struct RelationalPendingStageOptions<'a> {
+    pub limits: RelationalMutationLimits,
+    pub overflow_config: RelationalOverflowConfig,
+    pub index_capture_limits: Option<RelationalIndexChangeCaptureLimits>,
+    pub row_capture_limits: Option<RelationalRowChangeCaptureLimits>,
+    pub primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
+    pub constraint_index: Option<&'a dyn RelationalConstraintIndex>,
+    pub capture_mutation_rows: bool,
 }
 
 #[derive(Debug)]
@@ -2437,13 +2453,68 @@ impl RelationalKeySetPages {
     }
 }
 
+const LIVE_INDEX_SUBPAGE_MAX_KEYS: usize = 16;
+const LIVE_INDEX_BUCKET_MAX_SUBPAGES: usize =
+    RELATIONAL_INDEX_PAGE_MAX_KEYS / LIVE_INDEX_SUBPAGE_MAX_KEYS;
+
 type RelationalIndexPage =
     crate::cow::CowSegment<BTreeMap<Arc<RelationalKey>, RelationalKeySetPages>>;
 type RelationalIndexDirectory = crate::cow::CowSegment<Vec<RelationalIndexPage>>;
 
+type LiveIndexSubPage = crate::cow::CowSegment<Vec<(Arc<RelationalKey>, RelationalKeySetPages)>>;
+type LiveIndexBucket = crate::cow::CowSegment<Vec<LiveIndexSubPage>>;
+type LiveIndexDirectory = crate::cow::CowSegment<Vec<LiveIndexBucket>>;
+
 #[derive(Debug, Clone, Default)]
 struct RelationalIndexPages {
     pages: RelationalIndexDirectory,
+    /// Two-level compact sorted CoW directory used on ordinary (non-checkpoint)
+    /// mutations (#2163):
+    /// - Outer bucket directory: ~128..256 keys per bucket (matches `pages` fanout).
+    /// - Inner sub-page directory: at most 16 sorted sub-pages per bucket.
+    /// - Leaf sub-page: at most 16 sorted `(Arc<RelationalKey>, RelationalKeySetPages)` entries.
+    ///
+    /// Invariant: when `live_pages.is_some()`, `pages` is empty, and every
+    /// directory, bucket, and sub-page is non-empty and strictly sorted with
+    /// disjoint key ranges.
+    live_pages: Option<LiveIndexDirectory>,
+}
+
+fn live_bucket_first(bucket: &[LiveIndexSubPage]) -> Option<&RelationalKey> {
+    bucket
+        .first()
+        .and_then(|sub| sub.first())
+        .map(|(k, _)| k.as_ref())
+}
+
+fn live_bucket_last(bucket: &[LiveIndexSubPage]) -> Option<&RelationalKey> {
+    bucket
+        .last()
+        .and_then(|sub| sub.last())
+        .map(|(k, _)| k.as_ref())
+}
+
+fn live_bucket_index(buckets: &[LiveIndexBucket], key: &RelationalKey) -> Option<usize> {
+    if buckets.is_empty() {
+        return None;
+    }
+    let idx = buckets.partition_point(|bucket| live_bucket_last(bucket).is_some_and(|k| k < key));
+    Some(idx.min(buckets.len() - 1))
+}
+
+fn live_subpage_index(bucket: &[LiveIndexSubPage], key: &RelationalKey) -> Option<usize> {
+    if bucket.is_empty() {
+        return None;
+    }
+    let idx = bucket.partition_point(|sub| sub.last().is_some_and(|(last, _)| last.as_ref() < key));
+    Some(idx.min(bucket.len() - 1))
+}
+
+fn live_subpage_slot(
+    subpage: &[(Arc<RelationalKey>, RelationalKeySetPages)],
+    key: &RelationalKey,
+) -> Result<usize, usize> {
+    subpage.binary_search_by(|(stored, _)| stored.as_ref().cmp(key))
 }
 
 impl RelationalIndexPages {
@@ -2463,9 +2534,36 @@ impl RelationalIndexPages {
                 Vec::new(),
                 context.memory.into_inner(),
             ),
+            live_pages: None,
         };
         unit.finish();
         Ok(output)
+    }
+
+    /// Converts compact two-level `live_pages` into checkpoint-layout `pages`
+    /// so every checkpoint-accounted path retains exact `CheckpointDecodeContext`
+    /// reservations and page-boundary invariants.
+    #[cfg(test)]
+    fn materialize_checkpoint_pages(&mut self) {
+        let Some(live) = self.live_pages.take() else {
+            return;
+        };
+        let mut pages = Vec::new();
+        let mut page = BTreeMap::new();
+        for bucket in live.iter() {
+            for subpage in bucket.iter() {
+                for (key, postings) in subpage.iter() {
+                    if page.len() == RELATIONAL_INDEX_PAGE_MAX_KEYS {
+                        pages.push(std::mem::take(&mut page).into());
+                    }
+                    page.insert(Arc::clone(key), postings.clone());
+                }
+            }
+        }
+        if !page.is_empty() {
+            pages.push(page.into());
+        }
+        self.pages = pages.into();
     }
 
     fn page_index(&self, key: &RelationalKey) -> Option<usize> {
@@ -2480,11 +2578,51 @@ impl RelationalIndexPages {
     }
 
     fn get(&self, key: &RelationalKey) -> Option<&RelationalKeySetPages> {
+        if let Some(live) = &self.live_pages {
+            let b_idx = live_bucket_index(live, key)?;
+            let bucket = &live[b_idx];
+            let s_idx = live_subpage_index(bucket, key)?;
+            let subpage = &bucket[s_idx];
+            let slot = live_subpage_slot(subpage, key).ok()?;
+            return Some(&subpage[slot].1);
+        }
         self.page_index(key)
             .and_then(|index| self.pages[index].get(key))
     }
 
     fn logical_posting(&self, prefix: &RelationalKey) -> Option<RelationalIndexPosting<'_>> {
+        if let Some(live) = &self.live_pages {
+            let start_bucket = live_bucket_index(live, prefix)?;
+            let first_bucket = &live[start_bucket];
+            let first_sub_idx = live_subpage_index(first_bucket, prefix)?;
+            let first_sub = &first_bucket[first_sub_idx];
+            let first_slot = first_sub.partition_point(|(k, _)| k.as_ref() < prefix);
+            let first = first_sub.get(first_slot)?.0.as_ref();
+            if !relational_key_has_prefix(first, prefix) {
+                return None;
+            }
+            let buckets = &live[start_bucket..];
+            let end_bucket = buckets.partition_point(|bucket| {
+                live_bucket_first(bucket)
+                    .is_some_and(|key| key <= prefix || relational_key_has_prefix(key, prefix))
+            });
+            let buckets = &buckets[..end_bucket];
+            let last_bucket = buckets.last()?;
+            let last = last_bucket
+                .iter()
+                .rev()
+                .flat_map(|sub| sub.iter().rev())
+                .find(|(key, _)| key.as_ref() >= first && relational_key_has_prefix(key, prefix))?
+                .0
+                .as_ref();
+            return Some(RelationalIndexPosting(
+                RelationalIndexPostingSource::LiveLogical {
+                    buckets,
+                    first,
+                    last,
+                },
+            ));
+        }
         let start = self.page_index(prefix)?;
         let first = self.pages[start]
             .range::<RelationalKey, _>((
@@ -2559,6 +2697,29 @@ impl RelationalIndexPages {
         }
     }
 
+    #[cfg(test)]
+    fn iter_entries(&self) -> impl Iterator<Item = (&RelationalKey, &RelationalKeySetPages)> {
+        let live = self.live_pages.as_ref().map(|dir| {
+            dir.iter().flat_map(|bucket| {
+                bucket
+                    .iter()
+                    .flat_map(|sub| sub.iter().map(|(k, v)| (k.as_ref(), v)))
+            })
+        });
+        let pages = if self.live_pages.is_none() {
+            Some(
+                self.pages
+                    .iter()
+                    .flat_map(|page| page.iter().map(|(k, v)| (k.as_ref(), v))),
+            )
+        } else {
+            None
+        };
+        live.into_iter()
+            .flatten()
+            .chain(pages.into_iter().flatten())
+    }
+
     fn change_posting_with_work_context(
         &mut self,
         index_key: &RelationalKey,
@@ -2566,17 +2727,151 @@ impl RelationalIndexPages {
         insert: bool,
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<bool, RelationalError> {
-        let target = self.page_index(index_key);
-        let present = target
-            .and_then(|index| self.pages[index].get(index_key))
-            .is_some_and(|postings| {
-                postings
-                    .page_index(primary_key)
-                    .is_some_and(|index| postings.pages[index].contains(primary_key))
-            });
+        let present = self.get(index_key).is_some_and(|postings| {
+            postings
+                .page_index(primary_key)
+                .is_some_and(|index| postings.pages[index].contains(primary_key))
+        });
         if present == insert {
             return Ok(false);
         }
+        // Build the new checkpoint-layout directory without mutating `self`
+        // until `work.checkpoint()` succeeds so cancellation or admission
+        // refusal preserves `self` (and any shared `live_pages` snapshot)
+        // intact (#2163).
+        if let Some(live) = self.live_pages.as_ref().filter(|live| !live.is_empty()) {
+            let directory_context = crate::background::CheckpointDecodeContext {
+                work: work.clone(),
+                memory: Default::default(),
+            };
+            let capacity = live.len().checked_add(1).ok_or_else(|| {
+                RelationalError::Admission("index directory capacity overflow".into())
+            })?;
+            let mut directory = directory_context
+                .vector_capacity(capacity)
+                .map_err(RelationalError::from_admission)?;
+            directory_context
+                .reserve(RelationalIndexDirectory::checkpoint_ownership_bytes())
+                .map_err(RelationalError::from_admission)?;
+            let target_idx = live_bucket_index(live, index_key).unwrap_or(0);
+            for (b_idx, bucket) in live.iter().enumerate() {
+                let bucket_len: usize = bucket.iter().map(|sub| sub.len()).sum();
+                let (extra, ownership_pages) = if b_idx == target_idx { (3, 2) } else { (0, 1) };
+                let node_bytes = bucket_len
+                    .checked_add(extra)
+                    .and_then(|count| {
+                        let per_entry = crate::cow::checkpoint_tree_node_bytes::<
+                            Arc<RelationalKey>,
+                            RelationalKeySetPages,
+                        >()
+                        .checked_add(RELATIONAL_ARC_KEY_CONTROL_BYTES)?;
+                        count.checked_mul(per_entry)
+                    })
+                    .and_then(|bytes| {
+                        let ownership = RelationalIndexPage::checkpoint_ownership_bytes()
+                            .checked_mul(ownership_pages)?;
+                        bytes.checked_add(ownership)
+                    })
+                    .ok_or_else(|| {
+                        RelationalError::Admission("index page capacity overflow".into())
+                    })?;
+                if b_idx == target_idx {
+                    let page_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
+                    let split_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
+                    page_context
+                        .reserve(node_bytes)
+                        .map_err(RelationalError::from_admission)?;
+                    let mut target_page = BTreeMap::new();
+                    for sub in bucket.iter() {
+                        for (key, postings) in sub.iter() {
+                            let key = key.clone_with_allocations(&page_context)?;
+                            let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                            target_page.insert(Arc::new(key), postings.clone());
+                            unit.finish();
+                        }
+                    }
+                    if let Some(postings) = target_page.get_mut(index_key) {
+                        postings.change_with_work_context(primary_key, insert, work)?;
+                        if postings.is_empty() {
+                            target_page.remove(index_key);
+                        }
+                    } else {
+                        let postings =
+                            RelationalKeySetPages::checkpoint_singleton(primary_key, work)?;
+                        let key = index_key.clone_with_allocations(&page_context)?;
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        target_page.insert(Arc::new(key), postings);
+                        unit.finish();
+                    }
+                    let right = if target_page.len() > RELATIONAL_INDEX_PAGE_MAX_KEYS {
+                        let split = target_page
+                            .keys()
+                            .nth(target_page.len() / 2)
+                            .expect("oversized index page")
+                            .clone_with_allocations(&split_context)?;
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        let right = target_page.split_off(&split);
+                        unit.finish();
+                        Some(right)
+                    } else {
+                        None
+                    };
+                    if !target_page.is_empty() {
+                        let memory = page_context.memory.into_inner();
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        directory.push(RelationalIndexPage::from_checkpoint_value(
+                            target_page,
+                            memory.clone(),
+                        ));
+                        if let Some(right) = right {
+                            directory
+                                .push(RelationalIndexPage::from_checkpoint_value(right, memory));
+                        }
+                        unit.finish();
+                    }
+                } else {
+                    let other_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
+                    other_context
+                        .reserve(node_bytes)
+                        .map_err(RelationalError::from_admission)?;
+                    let mut other = BTreeMap::new();
+                    for sub in bucket.iter() {
+                        for (key, postings) in sub.iter() {
+                            let key = key.clone_with_allocations(&other_context)?;
+                            let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                            other.insert(Arc::new(key), postings.clone());
+                            unit.finish();
+                        }
+                    }
+                    let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                    directory.push(RelationalIndexPage::from_checkpoint_value(
+                        other,
+                        other_context.memory.into_inner(),
+                    ));
+                    unit.finish();
+                }
+            }
+            let unit = work.start_unit().map_err(RelationalError::from_work)?;
+            let output = RelationalIndexDirectory::from_checkpoint_value(
+                directory,
+                directory_context.memory.into_inner(),
+            );
+            unit.finish();
+            work.checkpoint().map_err(RelationalError::from_work)?;
+            self.pages = output;
+            self.live_pages = None;
+            return Ok(true);
+        }
+        let target = self.page_index(index_key);
         let directory_context = crate::background::CheckpointDecodeContext {
             work: work.clone(),
             memory: Default::default(),
@@ -2691,11 +2986,51 @@ impl RelationalIndexPages {
         index_key: RelationalKey,
         primary_key: RelationalKey,
     ) -> bool {
-        if self.pages.is_empty() {
+        if self.live_pages.is_none() && self.pages.is_empty() {
             let mut postings = RelationalKeySetPages::default();
             postings.insert(primary_key);
-            self.pages = vec![BTreeMap::from([(Arc::new(index_key), postings)]).into()].into();
+            let subpage = LiveIndexSubPage::from(vec![(Arc::new(index_key), postings)]);
+            let bucket = LiveIndexBucket::from(vec![subpage]);
+            self.live_pages = Some(LiveIndexDirectory::from(vec![bucket]));
             return true;
+        }
+        if let Some(live_dir) = &mut self.live_pages {
+            let b_idx = live_bucket_index(live_dir, &index_key).expect("non-empty live buckets");
+            let bucket = &live_dir[b_idx];
+            let s_idx = live_subpage_index(bucket, &index_key).expect("non-empty bucket");
+            let subpage = &bucket[s_idx];
+            let slot = live_subpage_slot(subpage, &index_key);
+            if let Ok(existing) = slot
+                && subpage[existing]
+                    .1
+                    .page_index(&primary_key)
+                    .is_some_and(|p| subpage[existing].1.pages[p].contains(&primary_key))
+            {
+                return false;
+            }
+            let live = &mut **live_dir;
+            let bucket = &mut *live[b_idx];
+            let subpage = &mut *bucket[s_idx];
+            let inserted = match slot {
+                Ok(existing) => subpage[existing].1.insert(primary_key),
+                Err(pos) => {
+                    let mut postings = RelationalKeySetPages::default();
+                    let inserted = postings.insert(primary_key);
+                    subpage.insert(pos, (Arc::new(index_key), postings));
+                    inserted
+                }
+            };
+            if subpage.len() > LIVE_INDEX_SUBPAGE_MAX_KEYS {
+                let mid = subpage.len() / 2;
+                let right = subpage.split_off(mid);
+                bucket.insert(s_idx + 1, right.into());
+                if bucket.len() > LIVE_INDEX_BUCKET_MAX_SUBPAGES {
+                    let b_mid = bucket.len() / 2;
+                    let right_bucket = bucket.split_off(b_mid);
+                    live.insert(b_idx + 1, right_bucket.into());
+                }
+            }
+            return inserted;
         }
         let index = self
             .page_index(&index_key)
@@ -2730,6 +3065,46 @@ impl RelationalIndexPages {
     }
 
     fn remove_posting_ordinary(&mut self, index_key: &RelationalKey, primary_key: &RelationalKey) {
+        if let Some(live_dir) = &mut self.live_pages {
+            let Some(b_idx) = live_bucket_index(live_dir, index_key) else {
+                return;
+            };
+            let bucket = &live_dir[b_idx];
+            let Some(s_idx) = live_subpage_index(bucket, index_key) else {
+                return;
+            };
+            let subpage = &bucket[s_idx];
+            let Ok(slot) = live_subpage_slot(subpage, index_key) else {
+                return;
+            };
+            if !subpage[slot]
+                .1
+                .page_index(primary_key)
+                .is_some_and(|p| subpage[slot].1.pages[p].contains(primary_key))
+            {
+                return;
+            }
+            let becomes_empty = {
+                let live = &mut **live_dir;
+                let bucket = &mut *live[b_idx];
+                let subpage = &mut *bucket[s_idx];
+                let remove_key = subpage[slot].1.remove(primary_key) && subpage[slot].1.is_empty();
+                if remove_key {
+                    subpage.remove(slot);
+                }
+                if subpage.is_empty() {
+                    bucket.remove(s_idx);
+                }
+                if bucket.is_empty() {
+                    live.remove(b_idx);
+                }
+                live.is_empty()
+            };
+            if becomes_empty {
+                self.live_pages = None;
+            }
+            return;
+        }
         let Some(index) = self.page_index(index_key) else {
             return;
         };
@@ -2791,6 +3166,37 @@ impl RelationalIndexPages {
         prefix: &RelationalKey,
         mut visit: impl FnMut(&'a RelationalKeySetPages) -> bool,
     ) {
+        if let Some(live) = &self.live_pages {
+            let Some(start_b) = live_bucket_index(live, prefix) else {
+                return;
+            };
+            'buckets: for (b_ord, bucket) in live[start_b..].iter().enumerate() {
+                let start_s = if b_ord == 0 {
+                    let Some(idx) = live_subpage_index(bucket, prefix) else {
+                        continue;
+                    };
+                    idx
+                } else {
+                    0
+                };
+                for (s_ord, subpage) in bucket[start_s..].iter().enumerate() {
+                    let lo = if b_ord == 0 && s_ord == 0 {
+                        subpage.partition_point(|(k, _)| k.as_ref() < prefix)
+                    } else {
+                        0
+                    };
+                    for (key, postings) in &subpage[lo..] {
+                        if !relational_key_has_prefix(key, prefix) {
+                            break 'buckets;
+                        }
+                        if !visit(postings) {
+                            break 'buckets;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some(start) = self.page_index(prefix) else {
             return;
         };
@@ -2814,6 +3220,39 @@ impl RelationalIndexPages {
         prefix: &RelationalKey,
         mut visit: impl FnMut(&'a RelationalKey, &'a RelationalKey) -> bool,
     ) {
+        if let Some(live) = &self.live_pages {
+            let Some(start_b) = live_bucket_index(live, prefix) else {
+                return;
+            };
+            'buckets: for (b_ord, bucket) in live[start_b..].iter().enumerate() {
+                let start_s = if b_ord == 0 {
+                    let Some(idx) = live_subpage_index(bucket, prefix) else {
+                        continue;
+                    };
+                    idx
+                } else {
+                    0
+                };
+                for (s_ord, subpage) in bucket[start_s..].iter().enumerate() {
+                    let lo = if b_ord == 0 && s_ord == 0 {
+                        subpage.partition_point(|(k, _)| k.as_ref() < prefix)
+                    } else {
+                        0
+                    };
+                    for (index_key, postings) in &subpage[lo..] {
+                        if !relational_key_has_prefix(index_key, prefix) {
+                            break 'buckets;
+                        }
+                        for primary_key in postings.iter() {
+                            if !visit(index_key, primary_key) {
+                                break 'buckets;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some(start) = self.page_index(prefix) else {
             return;
         };
@@ -2840,6 +3279,83 @@ impl RelationalIndexPages {
         mut visit: impl FnMut(&'a RelationalKey, &'a RelationalKey) -> bool,
     ) {
         if scan.bounds().empty {
+            return;
+        }
+        if let Some(live) = &self.live_pages {
+            match scan.direction {
+                RelationalIndexScanDirection::Forward => {
+                    let start_b = live.partition_point(|bucket| {
+                        live_bucket_last(bucket).is_some_and(|key| scan.before(key))
+                    });
+                    'buckets: for (b_ord, bucket) in live[start_b..].iter().enumerate() {
+                        let start_s = if b_ord == 0 {
+                            bucket.partition_point(|sub| {
+                                sub.last().is_some_and(|(key, _)| scan.before(key))
+                            })
+                        } else {
+                            0
+                        };
+                        for (s_ord, subpage) in bucket[start_s..].iter().enumerate() {
+                            let lo = if b_ord == 0 && s_ord == 0 {
+                                subpage.partition_point(|(k, _)| k.as_ref() < scan.lower_seek())
+                            } else {
+                                0
+                            };
+                            for (key, postings) in &subpage[lo..] {
+                                if scan.before(key) {
+                                    continue;
+                                }
+                                if scan.after(key) {
+                                    break 'buckets;
+                                }
+                                for primary in postings.iter() {
+                                    if !visit(key, primary) {
+                                        break 'buckets;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                RelationalIndexScanDirection::Backward => {
+                    let end_b = live.partition_point(|bucket| {
+                        live_bucket_first(bucket).is_none_or(|key| !scan.after(key))
+                    });
+                    'buckets: for (b_ord, bucket) in live[..end_b].iter().rev().enumerate() {
+                        let end_s = if b_ord == 0 {
+                            bucket.partition_point(|sub| {
+                                sub.first().is_none_or(|(key, _)| !scan.after(key))
+                            })
+                        } else {
+                            bucket.len()
+                        };
+                        for (s_ord, subpage) in bucket[..end_s].iter().rev().enumerate() {
+                            let hi = if b_ord == 0 && s_ord == 0 {
+                                scan.exclusive_bound
+                                    .as_ref()
+                                    .map_or(subpage.len(), |bound| {
+                                        subpage.partition_point(|(k, _)| k.as_ref() < bound)
+                                    })
+                            } else {
+                                subpage.len()
+                            };
+                            for (key, postings) in subpage[..hi].iter().rev() {
+                                if scan.after(key) {
+                                    continue;
+                                }
+                                if scan.before(key) {
+                                    break 'buckets;
+                                }
+                                for primary in postings.iter() {
+                                    if !visit(key, primary) {
+                                        break 'buckets;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return;
         }
         match scan.direction {
@@ -2913,11 +3429,49 @@ fn relational_key_has_prefix(key: &RelationalKey, prefix: &RelationalKey) -> boo
 #[derive(Debug, Clone, Copy)]
 pub struct RelationalIndexPosting<'a>(RelationalIndexPostingSource<'a>);
 
+enum IndexEitherDoubleEnded<A, B> {
+    Left(A),
+    Right(B),
+}
+
+impl<A, B> Iterator for IndexEitherDoubleEnded<A, B>
+where
+    A: Iterator,
+    B: Iterator<Item = A::Item>,
+{
+    type Item = A::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Left(iter) => iter.next(),
+            Self::Right(iter) => iter.next(),
+        }
+    }
+}
+
+impl<A, B> DoubleEndedIterator for IndexEitherDoubleEnded<A, B>
+where
+    A: DoubleEndedIterator,
+    B: DoubleEndedIterator<Item = A::Item>,
+{
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Left(iter) => iter.next_back(),
+            Self::Right(iter) => iter.next_back(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum RelationalIndexPostingSource<'a> {
     Exact(&'a RelationalKeySetPages),
     Logical {
         pages: &'a [RelationalIndexPage],
+        first: &'a RelationalKey,
+        last: &'a RelationalKey,
+    },
+    LiveLogical {
+        buckets: &'a [LiveIndexBucket],
         first: &'a RelationalKey,
         last: &'a RelationalKey,
     },
@@ -2946,6 +3500,20 @@ impl<'a> RelationalIndexPosting<'a> {
 
     fn posting_sets(self) -> impl DoubleEndedIterator<Item = &'a RelationalKeySetPages> {
         let (exact, pages, bounds) = match self.0 {
+            RelationalIndexPostingSource::LiveLogical {
+                buckets,
+                first,
+                last,
+            } => {
+                return IndexEitherDoubleEnded::Left(buckets.iter().flat_map(move |bucket| {
+                    bucket.iter().flat_map(move |subpage| {
+                        let lo = subpage.partition_point(|(k, _)| k.as_ref() < first);
+                        let hi = subpage.partition_point(|(k, _)| k.as_ref() <= last);
+                        let slice = if lo < hi { &subpage[lo..hi] } else { &[] };
+                        slice.iter().map(|(_, postings)| postings)
+                    })
+                }));
+            }
             RelationalIndexPostingSource::Exact(postings) => (Some(postings), &[][..], None),
             RelationalIndexPostingSource::Logical { pages, first, last } => (
                 None,
@@ -2956,10 +3524,10 @@ impl<'a> RelationalIndexPosting<'a> {
                 )),
             ),
         };
-        exact.into_iter().chain(pages.iter().flat_map(move |page| {
+        IndexEitherDoubleEnded::Right(exact.into_iter().chain(pages.iter().flat_map(move |page| {
             page.range::<RelationalKey, _>(bounds.expect("logical posting has bounds"))
                 .map(|(_, postings)| postings)
-        }))
+        })))
     }
 }
 
@@ -3097,6 +3665,11 @@ impl AsRef<[u8]> for RelationalOverflowRead<'_> {
 }
 
 impl RelationalState {
+    /// Returns the shared table-name handle stored in `segments`, if present.
+    pub fn table_name_arc(&self, table: &str) -> Option<&Arc<str>> {
+        self.segments.get_key_value(table).map(|(name, _)| name)
+    }
+
     /// Attaches one statement-scoped relation to a cloned query snapshot.
     ///
     /// This does not use the mutation path and must never be published, logged,
@@ -3805,6 +4378,116 @@ impl RelationalState {
             },
         )?;
         Ok((result.state, result.mutation_outcomes))
+    }
+
+    #[doc(hidden)]
+    pub fn stage_pending_write_with_outcomes_row_capture_and_context(
+        &self,
+        write: &PendingRelationalWrite,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        capture_mutation_rows: bool,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<(Self, Vec<RelationalMutationOutcome>), RelationalError> {
+        self.require_materialized_rows("relational transaction")?;
+        let writes = std::slice::from_ref(write);
+        admit_pending_writes(writes, limits)?;
+        let result = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Pending(writes),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                task_context,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok((result.state, result.mutation_outcomes))
+    }
+
+    #[doc(hidden)]
+    pub fn stage_pending_transaction_with_primary_key_changes_and_row_capture_ref(
+        &self,
+        writes: &[PendingRelationalWrite],
+        options: RelationalPendingStageOptions<'_>,
+    ) -> Result<RelationalTransactionStageResult, RelationalError> {
+        let RelationalPendingStageOptions {
+            limits,
+            overflow_config,
+            index_capture_limits,
+            row_capture_limits,
+            primary_key_capture_limits,
+            constraint_index,
+            capture_mutation_rows,
+        } = options;
+        self.require_materialized_rows("relational transaction")?;
+        admit_pending_writes(writes, limits)?;
+        let index_mode = if constraint_index.is_some() {
+            if index_capture_limits.is_none() {
+                return Err(RelationalError::Corruption(
+                    "authoritative relational constraints require index change capture".to_string(),
+                ));
+            }
+            if writes.iter().any(|entry| match entry {
+                PendingRelationalWrite::Write(write) => !matches!(
+                    write,
+                    RelationalWrite::Insert { .. }
+                        | RelationalWrite::Upsert { .. }
+                        | RelationalWrite::DeleteByPrimaryKey { .. }
+                        | RelationalWrite::DeleteWhere { .. }
+                        | RelationalWrite::UpdateWhere { .. }
+                ),
+                PendingRelationalWrite::Bound(_) => false,
+            }) {
+                return Err(RelationalError::Admission(
+                    "authoritative relational indexes reject schema-changing transactions until new canonical row and index generations are published"
+                        .to_string(),
+                ));
+            }
+            TransactionIndexMode::Authoritative
+        } else {
+            TransactionIndexMode::Materialized
+        };
+        let TransactionApplyResult {
+            state,
+            index_capture,
+            row_capture,
+            replay_access,
+            primary_key_changes,
+            mutation_outcomes,
+            ..
+        } = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Pending(writes),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                index_capture_limits,
+                row_capture_limits,
+                replay_access_limits: row_capture_limits,
+                primary_key_capture_limits: Some(primary_key_capture_limits),
+                constraint_index,
+                index_mode,
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok(RelationalTransactionStageResult {
+            state,
+            index_capture,
+            row_capture,
+            replay_access,
+            primary_key_changes: primary_key_changes
+                .expect("primary key change capture was requested for this transaction"),
+            mutation_outcomes,
+        })
     }
 
     #[doc(hidden)]
@@ -4817,6 +5500,9 @@ impl RelationalState {
                 | RelationalWrite::DeleteWhere { table, .. }
                 | RelationalWrite::UpdateWhere { table, .. }
                 | RelationalWrite::AddColumn { table, .. }
+                | RelationalWrite::RenameTable { table, .. }
+                | RelationalWrite::RenameColumn { table, .. }
+                | RelationalWrite::DropColumn { table, .. }
                 | RelationalWrite::DropTable { table }
                 | RelationalWrite::DropIndex { table, .. }
                 | RelationalWrite::DropMaterializedView { table }
@@ -4945,6 +5631,9 @@ impl RelationalState {
                 | RelationalWrite::DropIndex { .. }
                 | RelationalWrite::DropMaterializedView { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. } => {
                     unreachable!("schema-changing transactions were rejected above")
                 }
@@ -6911,6 +7600,8 @@ fn mutation_primary_key(
     .map(|values| Some(RelationalKey(values)))
 }
 
+const SMALL_PK_REF_COLS: usize = 4;
+
 fn mutation_candidate_rows<'a>(
     rows: &'a RelationalRowPages,
     schema: &RelationalTableSchema,
@@ -6919,13 +7610,45 @@ fn mutation_candidate_rows<'a>(
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<impl Iterator<Item = (&'a RelationalKey, &'a RelationalRow)> + use<'a>, RelationalError>
 {
-    let key = if primary_key_lookup {
-        mutation_primary_key(schema, predicate, allocations)?
+    let (point, scan_limit) = if primary_key_lookup {
+        if allocations.is_none()
+            && !schema.primary_key.is_empty()
+            && schema.primary_key.len() <= SMALL_PK_REF_COLS
+        {
+            let mut refs = [&RelationalValue::Null; SMALL_PK_REF_COLS];
+            let mut complete = true;
+            for (slot, column) in refs[..schema.primary_key.len()]
+                .iter_mut()
+                .zip(schema.primary_key.iter())
+            {
+                if let Some(value) = mutation_equality(predicate, column) {
+                    *slot = value;
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                match rows.get_key_value_by_refs(&refs[..schema.primary_key.len()]) {
+                    resident_rows::RowRefLookup::Found(key, row) => (Some((key, row)), 0),
+                    resident_rows::RowRefLookup::Missing => (None, 0),
+                    resident_rows::RowRefLookup::NeedsOwnedKey => {
+                        let key = mutation_primary_key(schema, predicate, allocations)?;
+                        let scan_limit = if key.is_some() { 0 } else { usize::MAX };
+                        (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+                    }
+                }
+            } else {
+                (None, usize::MAX)
+            }
+        } else {
+            let key = mutation_primary_key(schema, predicate, allocations)?;
+            let scan_limit = if key.is_some() { 0 } else { usize::MAX };
+            (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+        }
     } else {
-        None
+        (None, usize::MAX)
     };
-    let scan_limit = if key.is_some() { 0 } else { usize::MAX };
-    let point = key.and_then(|key| rows.get_key_value(&key));
     let range = if primary_key_lookup && scan_limit != 0 {
         mutation_primary_key_range(schema, predicate, allocations)?
     } else {
@@ -6934,9 +7657,9 @@ fn mutation_candidate_rows<'a>(
     Ok(point.into_iter().chain(rows.range(range).take(scan_limit)))
 }
 
-fn transaction_uses_primary_key_predicate_lookup(
+fn source_uses_primary_key_predicate_lookup(
     state: &RelationalState,
-    transaction: &RelationalTransaction,
+    source: &RelationalWriteSource<'_>,
     index_mode: TransactionIndexMode,
     checkpoint_access: Option<&RelationalReplayAccessSet>,
 ) -> bool {
@@ -6946,32 +7669,93 @@ fn transaction_uses_primary_key_predicate_lookup(
             false
         }
         TransactionIndexMode::AuthoritativeRecovery => checkpoint_access.is_some_and(|access| {
-            // Legacy scans read every original key, including keys deleted earlier
-            // in the transaction, which are retained by changed-key capture. An
-            // uncovered original key therefore identifies a bounded-access record.
-            // The executor still verifies the complete resulting access set.
             state.segments.iter().any(|(table, segment)| {
-                transaction.writes.iter().any(|write| match write {
-                    RelationalWrite::UpdateWhere { table: target, .. }
-                    | RelationalWrite::DeleteWhere { table: target, .. } => {
-                        target.as_str() == table.as_ref()
-                    }
-                    _ => false,
-                }) && segment.rows.iter().any(|(key, _)| {
-                    access
-                        .entries()
-                        .binary_search_by(|entry| {
-                            entry
-                                .table
-                                .as_str()
-                                .cmp(table.as_ref())
-                                .then_with(|| entry.primary_key.cmp(key))
-                        })
-                        .is_err()
-                })
+                source.targets_table_for_where(table.as_ref())
+                    && segment.rows.iter().any(|(key, _)| {
+                        access
+                            .entries()
+                            .binary_search_by(|entry| {
+                                entry
+                                    .table
+                                    .as_str()
+                                    .cmp(table.as_ref())
+                                    .then_with(|| entry.primary_key.cmp(key))
+                            })
+                            .is_err()
+                    })
             })
         }),
     }
+}
+
+fn bound_mutation_candidate_rows<'a>(
+    rows: &'a RelationalRowPages,
+    schema: &RelationalTableSchema,
+    predicate: &'a bound_write::BoundPredicate,
+    params: &'a bound_write::BoundParams,
+    primary_key_lookup: bool,
+) -> Result<impl Iterator<Item = (&'a RelationalKey, &'a RelationalRow)> + use<'a>, RelationalError>
+{
+    let (point, scan_limit) = if primary_key_lookup {
+        if !schema.primary_key.is_empty() && schema.primary_key.len() <= SMALL_PK_REF_COLS {
+            let mut refs = [&RelationalValue::Null; SMALL_PK_REF_COLS];
+            let mut complete = true;
+            for (slot, column) in refs[..schema.primary_key.len()]
+                .iter_mut()
+                .zip(schema.primary_key.iter())
+            {
+                if let Some(value) = bound_write::bound_mutation_equality(predicate, params, column)
+                {
+                    *slot = value;
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                match rows.get_key_value_by_refs(&refs[..schema.primary_key.len()]) {
+                    resident_rows::RowRefLookup::Found(key, row) => (Some((key, row)), 0),
+                    resident_rows::RowRefLookup::Missing => (None, 0),
+                    resident_rows::RowRefLookup::NeedsOwnedKey => {
+                        let owned = schema
+                            .primary_key
+                            .iter()
+                            .map(|column| {
+                                bound_write::bound_mutation_equality(predicate, params, column)
+                                    .expect("complete primary key checked above")
+                                    .clone()
+                            })
+                            .collect::<Vec<_>>();
+                        let key = RelationalKey(owned);
+                        (rows.get_key_value(&key), 0)
+                    }
+                }
+            } else {
+                (None, usize::MAX)
+            }
+        } else if !schema.primary_key.is_empty()
+            && schema.primary_key.iter().all(|column| {
+                bound_write::bound_mutation_equality(predicate, params, column).is_some()
+            })
+        {
+            let owned = schema
+                .primary_key
+                .iter()
+                .map(|column| {
+                    bound_write::bound_mutation_equality(predicate, params, column)
+                        .expect("complete primary key checked above")
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            let key = RelationalKey(owned);
+            (rows.get_key_value(&key), 0)
+        } else {
+            (None, usize::MAX)
+        }
+    } else {
+        (None, usize::MAX)
+    };
+    Ok(point.into_iter().chain(rows.range(None).take(scan_limit)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7045,6 +7829,19 @@ pub enum RelationalWrite {
         table: String,
         column: RelationalColumnSchema,
     },
+    RenameTable {
+        table: String,
+        new_name: String,
+    },
+    RenameColumn {
+        table: String,
+        old_name: String,
+        new_name: String,
+    },
+    DropColumn {
+        table: String,
+        column: String,
+    },
     CreateIndex {
         table: String,
         index: RelationalIndexSchema,
@@ -7105,6 +7902,9 @@ impl RelationalTransaction {
                     | RelationalWrite::DropTable { .. }
                     | RelationalWrite::DropIndex { .. }
                     | RelationalWrite::AddColumn { .. }
+                    | RelationalWrite::RenameTable { .. }
+                    | RelationalWrite::RenameColumn { .. }
+                    | RelationalWrite::DropColumn { .. }
                     | RelationalWrite::CreateIndex { .. }
             )
         })
@@ -7125,6 +7925,9 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
@@ -7156,6 +7959,9 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
@@ -7404,6 +8210,64 @@ impl RelationalError {
             None => Self::Corruption(format!("{context}: {error}")),
         }
     }
+}
+
+pub(crate) fn estimated_pending_mutation_rows(writes: &[PendingRelationalWrite]) -> usize {
+    writes
+        .iter()
+        .map(|entry| match entry {
+            PendingRelationalWrite::Write(write) => match write {
+                RelationalWrite::Insert { rows, .. } | RelationalWrite::Upsert { rows, .. } => {
+                    rows.len()
+                }
+                RelationalWrite::DeleteByPrimaryKey { keys, .. } => keys.len(),
+                _ => 0,
+            },
+            PendingRelationalWrite::Bound(bound) => bound.estimated_mutation_rows(),
+        })
+        .sum()
+}
+
+pub(crate) fn estimated_pending_payload_bytes(writes: &[PendingRelationalWrite]) -> usize {
+    writes
+        .iter()
+        .map(|entry| match entry {
+            PendingRelationalWrite::Write(write) => match write {
+                RelationalWrite::Insert { rows, .. } | RelationalWrite::Upsert { rows, .. } => rows
+                    .iter()
+                    .map(RelationalRow::estimated_payload_bytes)
+                    .sum(),
+                RelationalWrite::DeleteByPrimaryKey { keys, .. } => keys
+                    .iter()
+                    .flat_map(|key| key.0.iter())
+                    .map(RelationalValue::estimated_payload_bytes)
+                    .sum(),
+                _ => 0,
+            },
+            PendingRelationalWrite::Bound(bound) => bound.estimated_payload_bytes(),
+        })
+        .sum()
+}
+
+pub(crate) fn admit_pending_writes(
+    writes: &[PendingRelationalWrite],
+    limits: RelationalMutationLimits,
+) -> Result<(), RelationalError> {
+    let rows = estimated_pending_mutation_rows(writes);
+    if rows > limits.max_rows.get() {
+        return Err(RelationalError::Admission(format!(
+            "relational mutation contains {rows} rows, exceeding max_rows {}",
+            limits.max_rows
+        )));
+    }
+    let bytes = estimated_pending_payload_bytes(writes);
+    if bytes > limits.max_payload_bytes.get() {
+        return Err(RelationalError::Admission(format!(
+            "relational mutation contains {bytes} payload bytes, exceeding max_payload_bytes {}",
+            limits.max_payload_bytes
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn admit_transaction(
@@ -7904,39 +8768,449 @@ fn add_column_with_allocations(
     Ok(row_count)
 }
 
+fn numeric_expression_references_column(expr: &RelationalNumericExpression, column: &str) -> bool {
+    match expr {
+        RelationalNumericExpression::Value(_) => false,
+        RelationalNumericExpression::Column(name) => name == column,
+        RelationalNumericExpression::Binary { left, right, .. } => {
+            numeric_expression_references_column(left, column)
+                || numeric_expression_references_column(right, column)
+        }
+        RelationalNumericExpression::Negate(inner)
+        | RelationalNumericExpression::Cast {
+            expression: inner, ..
+        } => numeric_expression_references_column(inner, column),
+    }
+}
+
+fn predicate_references_column(predicate: &RelationalPredicate, column: &str) -> bool {
+    match predicate {
+        RelationalPredicate::NumericCompare { left, right, .. } => {
+            numeric_expression_references_column(left, column)
+                || numeric_expression_references_column(right, column)
+        }
+        RelationalPredicate::NumericIsNull { expression, .. } => {
+            numeric_expression_references_column(expression, column)
+        }
+        RelationalPredicate::RowCompare { fields, .. } => fields.iter().any(|field| {
+            predicate_references_column(&field.equality, column)
+                || field
+                    .ordering
+                    .as_ref()
+                    .is_some_and(|ord| predicate_references_column(ord, column))
+        }),
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            predicate_references_column(left, column) || predicate_references_column(right, column)
+        }
+        RelationalPredicate::Not(inner) => predicate_references_column(inner, column),
+        RelationalPredicate::Compare { column: name, .. }
+        | RelationalPredicate::IsNull { column: name, .. } => name == column,
+    }
+}
+
+fn rename_numeric_expression_column(
+    expr: &mut RelationalNumericExpression,
+    old_name: &str,
+    new_name: &str,
+) {
+    match expr {
+        RelationalNumericExpression::Value(_) => {}
+        RelationalNumericExpression::Column(name) => {
+            if name == old_name {
+                *name = new_name.to_owned();
+            }
+        }
+        RelationalNumericExpression::Binary { left, right, .. } => {
+            rename_numeric_expression_column(left, old_name, new_name);
+            rename_numeric_expression_column(right, old_name, new_name);
+        }
+        RelationalNumericExpression::Negate(inner)
+        | RelationalNumericExpression::Cast {
+            expression: inner, ..
+        } => rename_numeric_expression_column(inner, old_name, new_name),
+    }
+}
+
+fn rename_predicate_column(predicate: &mut RelationalPredicate, old_name: &str, new_name: &str) {
+    match predicate {
+        RelationalPredicate::NumericCompare { left, right, .. } => {
+            rename_numeric_expression_column(left, old_name, new_name);
+            rename_numeric_expression_column(right, old_name, new_name);
+        }
+        RelationalPredicate::NumericIsNull { expression, .. } => {
+            rename_numeric_expression_column(expression, old_name, new_name);
+        }
+        RelationalPredicate::RowCompare { fields, .. } => {
+            for field in fields {
+                rename_predicate_column(&mut field.equality, old_name, new_name);
+                if let Some(ordering) = &mut field.ordering {
+                    rename_predicate_column(ordering, old_name, new_name);
+                }
+            }
+        }
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            rename_predicate_column(left, old_name, new_name);
+            rename_predicate_column(right, old_name, new_name);
+        }
+        RelationalPredicate::Not(inner) => rename_predicate_column(inner, old_name, new_name),
+        RelationalPredicate::Compare { column, .. }
+        | RelationalPredicate::IsNull { column, .. } => {
+            if column == old_name {
+                *column = new_name.to_owned();
+            }
+        }
+    }
+}
+
+fn ensure_no_dependent_views_or_search_indexes(
+    state: &RelationalState,
+    table: &str,
+    action: &str,
+) -> Result<(), RelationalError> {
+    for (other_name, other_schema) in state.schemas.iter() {
+        if other_name == table {
+            continue;
+        }
+        if let Some(view) = &other_schema.materialized_view
+            && view.source == table
+        {
+            let kind = if view.search.is_some() {
+                "search index"
+            } else {
+                "materialized view"
+            };
+            return Err(RelationalError::Schema(format!(
+                "cannot {action} table {table} because {kind} {other_name} depends on it"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn rename_column_in_schema(
+    schema: &mut RelationalTableSchema,
+    table: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), RelationalError> {
+    let pos = schema.column_position(old_name).ok_or_else(|| {
+        RelationalError::Schema(format!("unknown column {old_name} on table {table}"))
+    })?;
+    schema.columns[pos].name = new_name.to_owned();
+    for pk in &mut schema.primary_key {
+        if pk == old_name {
+            *pk = new_name.to_owned();
+        }
+    }
+    for unique in &mut schema.unique_constraints {
+        for col in unique {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+    }
+    for index in &mut schema.indexes {
+        for col in &mut index.columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        for col in &mut index.included_columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        if let Some(predicate) = &mut index.predicate {
+            rename_predicate_column(predicate, old_name, new_name);
+        }
+    }
+    for fk in &mut schema.foreign_keys {
+        for col in &mut fk.columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        if fk.referenced_table == table {
+            for col in &mut fk.referenced_columns {
+                if col == old_name {
+                    *col = new_name.to_owned();
+                }
+            }
+        }
+    }
+    validate_table_schema(schema)
+}
+
+fn validate_drop_column(
+    state: &RelationalState,
+    table: &str,
+    column: &str,
+) -> Result<usize, RelationalError> {
+    let Some(schema) = state.table_schema(table) else {
+        return Err(RelationalError::Schema(format!("unknown table {table}")));
+    };
+    if schema.search_index().is_some() {
+        return Err(RelationalError::Schema(format!(
+            "{table} is a search index; cannot drop column"
+        )));
+    }
+    if schema.materialized_view.is_some() {
+        return Err(RelationalError::Schema(format!(
+            "{table} is a materialized view; cannot drop column"
+        )));
+    }
+    let col_pos = schema.column_position(column).ok_or_else(|| {
+        RelationalError::Schema(format!("unknown column {column} on table {table}"))
+    })?;
+    if schema.primary_key.iter().any(|pk| pk == column) {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop primary key column {column} on table {table}"
+        )));
+    }
+    if schema
+        .unique_constraints
+        .iter()
+        .any(|cols| cols.iter().any(|c| c == column))
+    {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop column {column} on table {table} because a unique constraint depends on it"
+        )));
+    }
+    for index in &schema.indexes {
+        if index.columns.iter().any(|c| c == column)
+            || index.included_columns.iter().any(|c| c == column)
+            || index
+                .predicate
+                .as_ref()
+                .is_some_and(|pred| predicate_references_column(pred, column))
+        {
+            return Err(RelationalError::Constraint(format!(
+                "cannot drop column {column} on table {table} because index {} depends on it",
+                index.name
+            )));
+        }
+    }
+    if schema
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.columns.iter().any(|c| c == column))
+    {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop column {column} on table {table} because a foreign key depends on it"
+        )));
+    }
+    for (other_name, other_schema) in state.schemas.iter() {
+        if other_schema.foreign_keys.iter().any(|fk| {
+            fk.referenced_table == table && fk.referenced_columns.iter().any(|c| c == column)
+        }) {
+            return Err(RelationalError::Constraint(format!(
+                "cannot drop column {column} on table {table} because a foreign key on table {other_name} references it"
+            )));
+        }
+    }
+    ensure_no_dependent_views_or_search_indexes(state, table, "alter")?;
+    Ok(col_pos)
+}
+
+fn drop_column_with_allocations(
+    state: &mut RelationalState,
+    table: &str,
+    column: &str,
+    limits: RelationalMutationLimits,
+    allocations: &crate::background::CheckpointDecodeContext,
+) -> Result<usize, RelationalError> {
+    let work = &allocations.work;
+    let col_pos = validate_drop_column(state, table, column)?;
+    let source_schema = state
+        .schemas
+        .get(table)
+        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+    let segment = state.segments.get(table).ok_or_else(|| {
+        RelationalError::Schema(format!(
+            "table {table} is missing its relational row segment"
+        ))
+    })?;
+    let row_count = segment.rows.len();
+    if row_count > limits.max_rows.get() {
+        return Err(RelationalError::Admission(format!(
+            "ALTER TABLE {table} rewrites {row_count} rows, exceeding max_rows {}",
+            limits.max_rows
+        )));
+    }
+    let mut rewrite_bytes = 0usize;
+    for (key, row) in segment.rows.iter() {
+        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+        rewrite_bytes = rewrite_bytes.saturating_add(relational_row_entry_bytes(key, row));
+        unit.finish();
+    }
+    if rewrite_bytes > limits.max_payload_bytes.get() {
+        return Err(RelationalError::Admission(format!(
+            "ALTER TABLE {table} rewrites {rewrite_bytes} resident bytes, exceeding max_payload_bytes {}",
+            limits.max_payload_bytes
+        )));
+    }
+    let schema = source_schema.checkpoint_edit(work, |schema, _context| {
+        schema.columns.remove(col_pos);
+        validate_table_schema(schema)
+    })?;
+    let mut rows = state.segments[table].rows.clone();
+    rows.remove_column_from_all_with_allocations(col_pos, allocations)?;
+    let segment_context = crate::background::CheckpointDecodeContext {
+        work: work.clone(),
+        memory: Default::default(),
+    };
+    segment_context
+        .reserve(std::mem::size_of::<RelationalTableSegment>() + 2 * std::mem::size_of::<usize>())
+        .map_err(RelationalError::from_admission)?;
+    let unit = work.start_unit().map_err(RelationalError::from_work)?;
+    let replacement = Arc::new(RelationalTableSegment {
+        last_row_id: state.segments[table].last_row_id,
+        rows,
+        indexes: BTreeMap::new(),
+        _memory: segment_context.memory.into_inner(),
+    });
+    unit.finish();
+    work.checkpoint().map_err(RelationalError::from_work)?;
+    *state
+        .segments
+        .get_mut(table)
+        .expect("validated alteration table") = replacement;
+    *state
+        .schemas
+        .get_mut(table)
+        .expect("validated alteration schema") = schema;
+    Ok(row_count)
+}
+
 enum RelationalWriteSource<'a> {
     Owned(RelationalTransaction),
     Borrowed(&'a RelationalTransaction),
+    Pending(&'a [PendingRelationalWrite]),
 }
 
 impl<'a> RelationalWriteSource<'a> {
-    fn as_ref(&self) -> &RelationalTransaction {
+    fn write_count(&self) -> usize {
         match self {
-            Self::Owned(transaction) => transaction,
-            Self::Borrowed(transaction) => transaction,
+            Self::Owned(transaction) => transaction.writes.len(),
+            Self::Borrowed(transaction) => transaction.writes.len(),
+            Self::Pending(writes) => writes.len(),
         }
     }
 
-    fn into_iter(self) -> RelationalWriteIter<'a> {
+    fn estimated_mutation_rows(&self) -> usize {
         match self {
-            Self::Owned(transaction) => RelationalWriteIter::Owned(transaction.writes.into_iter()),
-            Self::Borrowed(transaction) => RelationalWriteIter::Borrowed(transaction.writes.iter()),
+            Self::Owned(transaction) => transaction.estimated_mutation_rows(),
+            Self::Borrowed(transaction) => transaction.estimated_mutation_rows(),
+            Self::Pending(writes) => estimated_pending_mutation_rows(writes),
         }
     }
+
+    fn estimated_payload_bytes(&self) -> usize {
+        match self {
+            Self::Owned(transaction) => transaction.estimated_payload_bytes(),
+            Self::Borrowed(transaction) => transaction.estimated_payload_bytes(),
+            Self::Pending(writes) => estimated_pending_payload_bytes(writes),
+        }
+    }
+
+    fn has_non_search_mv_create(&self) -> bool {
+        let is_mv = |write: &RelationalWrite| matches!(write, RelationalWrite::CreateTable(schema) if schema.materialized_view.is_some() && schema.search_index().is_none());
+        match self {
+            Self::Owned(transaction) => transaction.writes.iter().any(is_mv),
+            Self::Borrowed(transaction) => transaction.writes.iter().any(is_mv),
+            Self::Pending(writes) => writes.iter().any(|entry| match entry {
+                PendingRelationalWrite::Write(write) => is_mv(write),
+                PendingRelationalWrite::Bound(_) => false,
+            }),
+        }
+    }
+
+    fn targets_table_for_where(&self, target_table: &str) -> bool {
+        let matches_write = |write: &RelationalWrite| match write {
+            RelationalWrite::UpdateWhere { table, .. }
+            | RelationalWrite::DeleteWhere { table, .. } => table.as_str() == target_table,
+            _ => false,
+        };
+        match self {
+            Self::Owned(transaction) => transaction.writes.iter().any(matches_write),
+            Self::Borrowed(transaction) => transaction.writes.iter().any(matches_write),
+            Self::Pending(writes) => writes.iter().any(|entry| match entry {
+                PendingRelationalWrite::Write(write) => matches_write(write),
+                PendingRelationalWrite::Bound(bound) => match bound.plan.as_ref() {
+                    BoundWritePlan::UpdateWhere { table, .. }
+                    | BoundWritePlan::DeleteWhere { table, .. } => table.as_ref() == target_table,
+                    BoundWritePlan::Insert { .. } => false,
+                },
+            }),
+        }
+    }
+
+    fn into_cursor(self) -> RelationalWriteCursor<'a> {
+        let iter = match self {
+            Self::Owned(transaction) => RelationalWriteIter::Owned(transaction.writes.into_iter()),
+            Self::Borrowed(transaction) => RelationalWriteIter::Borrowed(transaction.writes.iter()),
+            Self::Pending(writes) => RelationalWriteIter::Pending(writes.iter()),
+        };
+        RelationalWriteCursor {
+            iter,
+            current_owned: None,
+            current_borrowed: None,
+        }
+    }
+}
+
+enum RelationalWriteRef<'a> {
+    Write(&'a RelationalWrite),
+    Bound(&'a BoundRelationalWrite),
 }
 
 enum RelationalWriteIter<'a> {
     Owned(std::vec::IntoIter<RelationalWrite>),
     Borrowed(std::slice::Iter<'a, RelationalWrite>),
+    Pending(std::slice::Iter<'a, PendingRelationalWrite>),
 }
 
-impl<'a> Iterator for RelationalWriteIter<'a> {
-    type Item = std::borrow::Cow<'a, RelationalWrite>;
+struct RelationalWriteCursor<'a> {
+    iter: RelationalWriteIter<'a>,
+    current_owned: Option<RelationalWrite>,
+    current_borrowed: Option<&'a RelationalWrite>,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Owned(iter) => iter.next().map(std::borrow::Cow::Owned),
-            Self::Borrowed(iter) => iter.next().map(std::borrow::Cow::Borrowed),
+impl<'a> RelationalWriteCursor<'a> {
+    fn is_borrowed(&self) -> bool {
+        !matches!(self.iter, RelationalWriteIter::Owned(_))
+    }
+
+    fn next_entry(&mut self) -> Option<RelationalWriteRef<'_>> {
+        self.current_owned = None;
+        self.current_borrowed = None;
+        match &mut self.iter {
+            RelationalWriteIter::Owned(iter) => {
+                self.current_owned = iter.next();
+                self.current_owned.as_ref().map(RelationalWriteRef::Write)
+            }
+            RelationalWriteIter::Borrowed(iter) => {
+                self.current_borrowed = iter.next();
+                self.current_borrowed.map(RelationalWriteRef::Write)
+            }
+            RelationalWriteIter::Pending(iter) => iter.next().map(|entry| match entry {
+                PendingRelationalWrite::Write(write) => {
+                    self.current_borrowed = Some(write);
+                    RelationalWriteRef::Write(write)
+                }
+                PendingRelationalWrite::Bound(bound) => RelationalWriteRef::Bound(bound),
+            }),
+        }
+    }
+
+    fn take_current_write(&mut self) -> RelationalWrite {
+        if let Some(write) = self.current_owned.take() {
+            write
+        } else {
+            self.current_borrowed
+                .take()
+                .expect("current borrowed write exists")
+                .clone()
         }
     }
 }
@@ -7964,7 +9238,6 @@ fn apply_transaction_inner_source(
     overflow_config: RelationalOverflowConfig,
     options: TransactionApplyOptions<'_>,
 ) -> Result<TransactionApplyResult, RelationalError> {
-    let transaction = transaction_source.as_ref();
     let TransactionApplyOptions {
         index_capture_limits,
         row_capture_limits,
@@ -7979,9 +9252,9 @@ fn apply_transaction_inner_source(
         task_context,
     } = options;
     debug_assert!(!capture_mutation_rows || capture_mutation_outcomes);
-    let primary_key_lookup = transaction_uses_primary_key_predicate_lookup(
+    let primary_key_lookup = source_uses_primary_key_predicate_lookup(
         state,
-        transaction,
+        &transaction_source,
         index_mode,
         checkpoint_access,
     );
@@ -7994,9 +9267,7 @@ fn apply_transaction_inner_source(
     };
     if index_mode != TransactionIndexMode::Materialized
         && (state.table_schemas().any(has_non_search_mv)
-            || transaction.writes.iter().any(|write| {
-                matches!(write, RelationalWrite::CreateTable(schema) if has_non_search_mv(schema))
-            }))
+            || transaction_source.has_non_search_mv_create())
     {
         return Err(RelationalError::Admission(
             "materialized views do not support authoritative relational indexes".into(),
@@ -8038,8 +9309,8 @@ fn apply_transaction_inner_source(
                 .prepare_checkpoint_copy_for_key(&entry.primary_key, &context.work)?;
         }
     }
-    let admitted_rows = transaction.estimated_mutation_rows();
-    let admitted_payload_bytes = transaction.estimated_payload_bytes();
+    let admitted_rows = transaction_source.estimated_mutation_rows();
+    let admitted_payload_bytes = transaction_source.estimated_payload_bytes();
     let mut unbounded_delete_rows = 0usize;
     let mut unbounded_delete_payload_bytes = 0usize;
     let deletion_context =
@@ -8057,7 +9328,11 @@ fn apply_transaction_inner_source(
     let mut deferred_search_indexes = BTreeSet::new();
     let mut backfill_chunks = Vec::<(String, usize, usize)>::new();
     let mut projection_rebuild_tables = BTreeSet::new();
-    let mut mutation_outcomes = Vec::new();
+    let mut mutation_outcomes = if capture_mutation_outcomes {
+        Vec::with_capacity(transaction_source.write_count())
+    } else {
+        Vec::new()
+    };
     let mut outcome_hydration = RelationalHydrationBudget {
         max_rows: limits.max_rows.get(),
         max_compressed_bytes: limits.max_payload_bytes.get(),
@@ -8065,9 +9340,343 @@ fn apply_transaction_inner_source(
         max_memory_bytes: limits.max_payload_bytes.get(),
         ..RelationalHydrationBudget::default()
     };
-    for write_cow in transaction_source.into_iter() {
-        materialized_view::reject_write(&next, &write_cow)?;
-        match write_cow.as_ref() {
+    let mut write_cursor = transaction_source.into_cursor();
+    let write_is_borrowed = write_cursor.is_borrowed();
+    while let Some(write_entry) = write_cursor.next_entry() {
+        let write = match write_entry {
+            RelationalWriteRef::Bound(bound) => {
+                materialized_view::reject_table_write(&next, bound.table())?;
+                match bound.plan.as_ref() {
+                    BoundWritePlan::Insert { table, mode } => {
+                        let table = table.as_ref();
+                        let schema = Arc::clone(next.schemas.get(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?);
+                        let primary_key = small_column_positions_with_allocations(
+                            &schema,
+                            &schema.primary_key,
+                            None,
+                        )?;
+                        let row_ref = bound.insert_row.as_ref();
+                        let affected_rows = usize::from(row_ref.is_some());
+                        let logical_rows = if capture_mutation_rows {
+                            row_ref.cloned().into_iter().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(source_row) = row_ref {
+                            let mut row = source_row.clone();
+                            validate_row(&schema, &row)?;
+                            overflow::externalize_row_with_allocations(
+                                &mut next,
+                                &schema,
+                                &mut row,
+                                overflow_config,
+                                checkpoint_allocations,
+                            )?;
+                            let segment = next.segments.get_mut(table).ok_or_else(|| {
+                                RelationalError::Schema(format!(
+                                    "missing row segment for table {table}"
+                                ))
+                            })?;
+                            let segment =
+                                mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                            let key = segment.allocate_row_handle(
+                                &row,
+                                primary_key.as_slice(),
+                                checkpoint_allocations,
+                            )?;
+                            if *mode == RelationalInsertMode::Error
+                                && segment.rows.contains_key(&key)
+                            {
+                                return Err(RelationalError::Constraint(format!(
+                                    "duplicate primary key in table {table}"
+                                )));
+                            }
+                            let mut keys = changed_table_keys_small_with_allocations(
+                                &mut changed_keys,
+                                table,
+                                checkpoint_allocations,
+                            )?;
+                            insert_changed_key_small_with_allocations(
+                                &mut keys,
+                                &key,
+                                checkpoint_allocations,
+                            )?;
+                            segment.rows.insert_with_allocations(
+                                key,
+                                row,
+                                checkpoint_allocations,
+                            )?;
+                        }
+                        insert_touched_table_with_allocations(
+                            &mut touched,
+                            table,
+                            checkpoint_allocations,
+                        )?;
+                        if capture_mutation_outcomes {
+                            mutation_outcomes.push(RelationalMutationOutcome {
+                                table: table.to_string(),
+                                affected_rows,
+                                conflict_rows: 0,
+                                rows: logical_rows,
+                            });
+                        }
+                    }
+                    BoundWritePlan::UpdateWhere {
+                        table,
+                        assignments,
+                        predicate,
+                    } => {
+                        let table = table.as_ref();
+                        let (affected_rows, rows) = apply_update_small_source(
+                            &mut next,
+                            table,
+                            UpdateSource::Bound {
+                                assignments: assignments.as_ref(),
+                                predicate: predicate.as_ref(),
+                                params: &bound.params,
+                            },
+                            UpdateApplyContextSmall {
+                                limits,
+                                overflow_config,
+                                changed_keys: changed_table_keys_small_with_allocations(
+                                    &mut changed_keys,
+                                    table,
+                                    checkpoint_allocations,
+                                )?,
+                                replay_access_tracker: replay_access_tracker.as_mut(),
+                                primary_key_lookup,
+                                capture_mutation_outcome: capture_mutation_rows,
+                                outcome_hydration: &mut outcome_hydration,
+                                checkpoint_allocations,
+                            },
+                        )?;
+                        if capture_mutation_outcomes {
+                            mutation_outcomes.push(RelationalMutationOutcome {
+                                table: table.to_string(),
+                                affected_rows,
+                                conflict_rows: 0,
+                                rows,
+                            });
+                        }
+                        insert_touched_table_with_allocations(
+                            &mut touched,
+                            table,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    BoundWritePlan::DeleteWhere { table, predicate } => {
+                        let table = table.as_ref();
+                        let schema = next.schemas.get(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?;
+                        bound_write::validate_bound_predicate(schema, predicate, &bound.params)?;
+                        let segment = next.segments.get(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?;
+                        let mut keys = Vec::new();
+                        let mut returned_rows = Vec::new();
+                        for (key, row) in bound_mutation_candidate_rows(
+                            &segment.rows,
+                            schema,
+                            predicate,
+                            &bound.params,
+                            primary_key_lookup,
+                        )? {
+                            if let Some(tracker) = replay_access_tracker.as_mut() {
+                                tracker.record(table, key)?;
+                            }
+                            if bound_write::bound_predicate_truth(
+                                schema,
+                                row,
+                                predicate,
+                                &bound.params,
+                            )? == Some(true)
+                            {
+                                push_cloned_key_with_allocations(&mut keys, key, None)?;
+                                if capture_mutation_rows {
+                                    let logical = overflow::hydrate_row(
+                                        &next,
+                                        row,
+                                        &mut outcome_hydration,
+                                        None,
+                                    )?;
+                                    returned_rows.push(logical);
+                                }
+                                if keys.len() > limits.max_rows.get() {
+                                    break;
+                                }
+                            }
+                        }
+                        if keys.len() > limits.max_rows.get() {
+                            return Err(RelationalError::Admission(format!(
+                                "relational DELETE affects more than max_rows {}",
+                                limits.max_rows
+                            )));
+                        }
+                        unbounded_delete_rows = unbounded_delete_rows
+                            .checked_add(keys.len())
+                            .ok_or_else(|| {
+                                RelationalError::Admission(
+                                    "relational DELETE row count overflow".to_string(),
+                                )
+                            })?;
+                        if admitted_rows
+                            .checked_add(unbounded_delete_rows)
+                            .is_none_or(|rows| rows > limits.max_rows.get())
+                        {
+                            return Err(RelationalError::Admission(format!(
+                                "relational mutation affects more than max_rows {}",
+                                limits.max_rows
+                            )));
+                        }
+                        let delete_payload_bytes = keys.iter().try_fold(0usize, |bytes, key| {
+                            bytes
+                                .checked_add(relational_key_payload_bytes(key).ok_or_else(
+                                    || {
+                                        RelationalError::Admission(
+                                            "relational DELETE payload byte count overflow"
+                                                .to_string(),
+                                        )
+                                    },
+                                )?)
+                                .ok_or_else(|| {
+                                    RelationalError::Admission(
+                                        "relational DELETE payload byte count overflow".to_string(),
+                                    )
+                                })
+                        })?;
+                        unbounded_delete_payload_bytes = unbounded_delete_payload_bytes
+                            .checked_add(delete_payload_bytes)
+                            .ok_or_else(|| {
+                                RelationalError::Admission(
+                                    "relational DELETE payload byte count overflow".to_string(),
+                                )
+                            })?;
+                        if admitted_payload_bytes
+                            .checked_add(unbounded_delete_payload_bytes)
+                            .is_none_or(|bytes| bytes > limits.max_payload_bytes.get())
+                        {
+                            return Err(RelationalError::Admission(format!(
+                                "relational DELETE contains more than max_payload_bytes {}",
+                                limits.max_payload_bytes
+                            )));
+                        }
+                        let affected_rows = keys.len();
+                        let segment = next.segments.get_mut(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?;
+                        let segment =
+                            mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                        for key in keys {
+                            let mut changed = changed_table_keys_small_with_allocations(
+                                &mut changed_keys,
+                                table,
+                                checkpoint_allocations,
+                            )?;
+                            insert_changed_key_small_with_allocations(
+                                &mut changed,
+                                &key,
+                                checkpoint_allocations,
+                            )?;
+                            if let Some(row) = segment.rows.remove(&key) {
+                                push_cascade_delete_with_allocations(
+                                    &mut deleted_rows,
+                                    table,
+                                    row,
+                                    deletion_context.as_ref(),
+                                )?;
+                            }
+                        }
+                        if capture_mutation_outcomes {
+                            mutation_outcomes.push(RelationalMutationOutcome {
+                                table: table.to_string(),
+                                affected_rows,
+                                conflict_rows: 0,
+                                rows: returned_rows,
+                            });
+                        }
+                        insert_touched_table_with_allocations(
+                            &mut touched,
+                            table,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                }
+                continue;
+            }
+            RelationalWriteRef::Write(write) => write,
+        };
+        materialized_view::reject_write(&next, write)?;
+        match write {
+            RelationalWrite::Insert { table, rows, mode }
+                if write_is_borrowed && checkpoint_allocations.is_none() =>
+            {
+                // Avoid cloning `RelationalWrite::Insert` (`table` String +
+                // outer `rows` Vec) when staging a borrowed transaction (#2163).
+                let schema =
+                    Arc::clone(next.schemas.get(table.as_str()).ok_or_else(|| {
+                        RelationalError::Schema(format!("unknown table {table}"))
+                    })?);
+                let primary_key =
+                    small_column_positions_with_allocations(&schema, &schema.primary_key, None)?;
+                let affected_rows = rows.len();
+                let logical_rows = if capture_mutation_rows {
+                    rows.clone()
+                } else {
+                    Vec::new()
+                };
+                for source_row in rows {
+                    let mut row = source_row.clone();
+                    validate_row(&schema, &row)?;
+                    overflow::externalize_row_with_allocations(
+                        &mut next,
+                        &schema,
+                        &mut row,
+                        overflow_config,
+                        checkpoint_allocations,
+                    )?;
+                    let segment = next.segments.get_mut(table.as_str()).ok_or_else(|| {
+                        RelationalError::Schema(format!("missing row segment for table {table}"))
+                    })?;
+                    let segment =
+                        mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                    let key = segment.allocate_row_handle(
+                        &row,
+                        primary_key.as_slice(),
+                        checkpoint_allocations,
+                    )?;
+                    if *mode == RelationalInsertMode::Error && segment.rows.contains_key(&key) {
+                        return Err(RelationalError::Constraint(format!(
+                            "duplicate primary key in table {table}"
+                        )));
+                    }
+                    let mut keys = changed_table_keys_small_with_allocations(
+                        &mut changed_keys,
+                        table,
+                        checkpoint_allocations,
+                    )?;
+                    insert_changed_key_small_with_allocations(
+                        &mut keys,
+                        &key,
+                        checkpoint_allocations,
+                    )?;
+                    segment
+                        .rows
+                        .insert_with_allocations(key, row, checkpoint_allocations)?;
+                }
+                insert_touched_table_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                if capture_mutation_outcomes {
+                    mutation_outcomes.push(RelationalMutationOutcome {
+                        table: table.clone(),
+                        affected_rows,
+                        conflict_rows: 0,
+                        rows: logical_rows,
+                    });
+                }
+                continue;
+            }
             RelationalWrite::UpdateWhere {
                 table,
                 assignments,
@@ -8279,7 +9888,7 @@ fn apply_transaction_inner_source(
             }
             _ => {}
         }
-        match write_cow.into_owned() {
+        match write_cursor.take_current_write() {
             RelationalWrite::CreateTable(schema) => {
                 if schema
                     .search_index()
@@ -8755,6 +10364,319 @@ fn apply_transaction_inner_source(
                     checkpoint_allocations,
                 )?;
             }
+            RelationalWrite::RenameTable { table, new_name } => {
+                let Some(schema) = next.table_schema(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                if schema.search_index().is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a search index; cannot rename with ALTER TABLE"
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a materialized view; cannot rename with ALTER TABLE"
+                    )));
+                }
+                if new_name.is_empty() {
+                    return Err(RelationalError::Schema(
+                        "new table name must not be empty".to_string(),
+                    ));
+                }
+                if next.schemas.contains_key(&new_name) {
+                    return Err(RelationalError::Schema(format!(
+                        "table {new_name} already exists"
+                    )));
+                }
+                ensure_no_dependent_views_or_search_indexes(&next, &table, "rename")?;
+                let referencing_tables = next
+                    .schemas
+                    .iter()
+                    .filter(|(other_name, other_schema)| {
+                        *other_name != &table
+                            && other_schema
+                                .foreign_keys
+                                .iter()
+                                .any(|fk| fk.referenced_table == table)
+                    })
+                    .map(|(other_name, _)| other_name.clone())
+                    .collect::<Vec<_>>();
+                let old_schema = next.schemas.remove(&table).expect("validated table schema");
+                let renamed_schema = match checkpoint_allocations {
+                    Some(context) => old_schema.checkpoint_edit(&context.work, |schema, _| {
+                        schema.name = new_name.clone();
+                        for fk in &mut schema.foreign_keys {
+                            if fk.referenced_table == table {
+                                fk.referenced_table = new_name.clone();
+                            }
+                        }
+                        validate_table_schema(schema)
+                    })?,
+                    None => {
+                        let mut updated = old_schema.schema.clone();
+                        updated.name = new_name.clone();
+                        for fk in &mut updated.foreign_keys {
+                            if fk.referenced_table == table {
+                                fk.referenced_table = new_name.clone();
+                            }
+                        }
+                        validate_table_schema(&updated)?;
+                        Arc::new(updated.into())
+                    }
+                };
+                let segment = next.segments.remove(table.as_str()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "table {table} is missing its relational row segment"
+                    ))
+                })?;
+                next.schemas.insert(new_name.clone(), renamed_schema);
+                next.segments.insert(Arc::from(new_name.as_str()), segment);
+                for referencing_table in referencing_tables {
+                    let ref_schema = next
+                        .schemas
+                        .get_mut(&referencing_table)
+                        .expect("validated referencing table");
+                    match checkpoint_allocations {
+                        Some(context) => {
+                            *ref_schema =
+                                ref_schema.checkpoint_edit(&context.work, |schema, _| {
+                                    for fk in &mut schema.foreign_keys {
+                                        if fk.referenced_table == table {
+                                            fk.referenced_table = new_name.clone();
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                        None => {
+                            for fk in &mut Arc::make_mut(ref_schema).foreign_keys {
+                                if fk.referenced_table == table {
+                                    fk.referenced_table = new_name.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                changed_keys.remove(table.as_str());
+                touched.remove(table.as_str());
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut projection_rebuild_tables,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut projection_rebuild_tables,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::RenameColumn {
+                table,
+                old_name,
+                new_name,
+            } => {
+                let Some(schema) = next.table_schema(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                if schema.search_index().is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a search index; cannot rename column"
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a materialized view; cannot rename column"
+                    )));
+                }
+                if schema.column_position(&old_name).is_none() {
+                    return Err(RelationalError::Schema(format!(
+                        "unknown column {old_name} on table {table}"
+                    )));
+                }
+                if new_name.is_empty() {
+                    return Err(RelationalError::Schema(
+                        "new column name must not be empty".to_string(),
+                    ));
+                }
+                if schema.column_position(&new_name).is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "column {new_name} of relation {table} already exists"
+                    )));
+                }
+                ensure_no_dependent_views_or_search_indexes(&next, &table, "alter")?;
+                let referencing_tables = next
+                    .schemas
+                    .iter()
+                    .filter(|(other_name, other_schema)| {
+                        *other_name != &table
+                            && other_schema.foreign_keys.iter().any(|fk| {
+                                fk.referenced_table == table
+                                    && fk.referenced_columns.iter().any(|c| c == &old_name)
+                            })
+                    })
+                    .map(|(other_name, _)| other_name.clone())
+                    .collect::<Vec<_>>();
+                let target_schema = next
+                    .schemas
+                    .get_mut(&table)
+                    .expect("validated table schema");
+                match checkpoint_allocations {
+                    Some(context) => {
+                        *target_schema =
+                            target_schema.checkpoint_edit(&context.work, |schema, _| {
+                                rename_column_in_schema(schema, &table, &old_name, &new_name)
+                            })?;
+                    }
+                    None => {
+                        let mut updated = target_schema.schema.clone();
+                        rename_column_in_schema(&mut updated, &table, &old_name, &new_name)?;
+                        *target_schema = Arc::new(updated.into());
+                    }
+                }
+                for referencing_table in referencing_tables {
+                    let ref_schema = next
+                        .schemas
+                        .get_mut(&referencing_table)
+                        .expect("validated referencing table");
+                    match checkpoint_allocations {
+                        Some(context) => {
+                            *ref_schema =
+                                ref_schema.checkpoint_edit(&context.work, |schema, _| {
+                                    for fk in &mut schema.foreign_keys {
+                                        if fk.referenced_table == table {
+                                            for col in &mut fk.referenced_columns {
+                                                if col == &old_name {
+                                                    *col = new_name.clone();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                        None => {
+                            for fk in &mut Arc::make_mut(ref_schema).foreign_keys {
+                                if fk.referenced_table == table {
+                                    for col in &mut fk.referenced_columns {
+                                        if col == &old_name {
+                                            *col = new_name.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::DropColumn { table, column } => {
+                if let Some(context) = checkpoint_allocations {
+                    let row_count =
+                        drop_column_with_allocations(&mut next, &table, &column, limits, context)?;
+                    next.bump_schema_epoch();
+                    insert_table_name_with_allocations(
+                        &mut full_index_rebuild,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                    if row_count != 0 {
+                        insert_table_name_with_allocations(
+                            &mut projection_rebuild_tables,
+                            &table,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    insert_touched_table_with_allocations(
+                        &mut touched,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                    continue;
+                }
+                let col_pos = validate_drop_column(&next, &table, &column)?;
+                let mut schema = next
+                    .schemas
+                    .get(&table)
+                    .map(|schema| schema.schema.clone())
+                    .expect("validated table schema");
+                let segment = next.segments.get(table.as_str()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "table {table} is missing its relational row segment"
+                    ))
+                })?;
+                let row_count = segment.rows.len();
+                if row_count > limits.max_rows.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "ALTER TABLE {table} rewrites {row_count} rows, exceeding max_rows {}",
+                        limits.max_rows
+                    )));
+                }
+                let rewrite_bytes = segment
+                    .rows
+                    .iter()
+                    .map(|(key, row)| relational_row_entry_bytes(key, row))
+                    .fold(0usize, usize::saturating_add);
+                if rewrite_bytes > limits.max_payload_bytes.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "ALTER TABLE {table} rewrites {rewrite_bytes} resident bytes, exceeding max_payload_bytes {}",
+                        limits.max_payload_bytes
+                    )));
+                }
+                schema.columns.remove(col_pos);
+                validate_table_schema(&schema)?;
+                let segment = next
+                    .segments
+                    .get_mut(table.as_str())
+                    .expect("validated table segment");
+                Arc::make_mut(segment)
+                    .rows
+                    .remove_column_from_all(col_pos)?;
+                next.schemas.insert(table.clone(), Arc::new(schema.into()));
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                if row_count != 0 {
+                    insert_table_name_with_allocations(
+                        &mut projection_rebuild_tables,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                }
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
             RelationalWrite::CreateIndex { table, index } => {
                 let schema = next
                     .schemas
@@ -8810,45 +10732,55 @@ fn apply_transaction_inner_source(
                         memory: Default::default(),
                     }
                 });
-                let primary_key = column_positions_with_allocations(
+                let primary_key = small_column_positions_with_allocations(
                     &schema,
                     &schema.primary_key,
                     preparation_context.as_ref(),
                 )?;
                 let affected_rows = rows.len();
                 let logical_rows = capture_mutation_rows.then(|| rows.clone());
-                let mut prepared_rows = match &preparation_context {
-                    Some(context) => context
+                let prepared_rows = if let Some(context) = &preparation_context {
+                    let mut prepared = context
                         .vector_capacity(rows.len())
-                        .map_err(RelationalError::from_admission)?,
-                    None => Vec::with_capacity(rows.len()),
-                };
-                for mut row in rows {
-                    validate_row(&schema, &row)?;
-                    overflow::externalize_row_with_allocations(
-                        &mut next,
-                        &schema,
-                        &mut row,
-                        overflow_config,
-                        checkpoint_allocations,
-                    )?;
-                    let unit = preparation_context
-                        .as_ref()
-                        .map(|context| context.start_unit())
-                        .transpose()
-                        .map_err(RelationalError::from_work)?;
-                    prepared_rows.push(row);
-                    if let Some(unit) = unit {
+                        .map_err(RelationalError::from_admission)?;
+                    for mut row in rows {
+                        validate_row(&schema, &row)?;
+                        overflow::externalize_row_with_allocations(
+                            &mut next,
+                            &schema,
+                            &mut row,
+                            overflow_config,
+                            checkpoint_allocations,
+                        )?;
+                        let unit = context.start_unit().map_err(RelationalError::from_work)?;
+                        prepared.push(row);
                         unit.finish();
                     }
-                }
+                    prepared
+                } else {
+                    let mut prepared = rows;
+                    for row in &mut prepared {
+                        validate_row(&schema, row)?;
+                        overflow::externalize_row_with_allocations(
+                            &mut next,
+                            &schema,
+                            row,
+                            overflow_config,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    prepared
+                };
                 let segment = next.segments.get_mut(table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for table {table}"))
                 })?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for row in prepared_rows {
-                    let key =
-                        segment.allocate_row_handle(&row, &primary_key, checkpoint_allocations)?;
+                    let key = segment.allocate_row_handle(
+                        &row,
+                        primary_key.as_slice(),
+                        checkpoint_allocations,
+                    )?;
                     if mode == RelationalInsertMode::Error && segment.rows.contains_key(&key) {
                         return Err(RelationalError::Constraint(format!(
                             "duplicate primary key in table {table}"
@@ -9659,11 +11591,310 @@ fn apply_update(
     )
 }
 
+const SMALL_UPDATE_ASSIGNMENTS: usize = 4;
+
+struct UpdateEntry {
+    /// Set only when an assignment may change a primary-key column.
+    old_key: Option<RelationalKey>,
+    new_key: RelationalKey,
+    row: RelationalRow,
+}
+
+enum SmallUpdateItems<T> {
+    Inline {
+        items: [Option<T>; SMALL_UPDATE_ASSIGNMENTS],
+        len: usize,
+    },
+    Heap(Vec<T>),
+}
+
+impl<T> SmallUpdateItems<T> {
+    fn new(expected_len: usize) -> Self {
+        if expected_len <= SMALL_UPDATE_ASSIGNMENTS {
+            Self::Inline {
+                items: [const { None }; SMALL_UPDATE_ASSIGNMENTS],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(expected_len))
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { items, len } if *len < SMALL_UPDATE_ASSIGNMENTS => {
+                items[*len] = Some(value);
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut heap = Vec::with_capacity((*len).saturating_add(1));
+                for slot in &mut items[..*len] {
+                    if let Some(item) = slot.take() {
+                        heap.push(item);
+                    }
+                }
+                heap.push(value);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push(value),
+        }
+    }
+
+    fn as_slice_iter(&self) -> impl Iterator<Item = &T> {
+        let (inline, heap) = match self {
+            Self::Inline { items, len } => (Some(&items[..*len]), None),
+            Self::Heap(heap) => (None, Some(heap.as_slice())),
+        };
+        inline
+            .into_iter()
+            .flatten()
+            .filter_map(Option::as_ref)
+            .chain(heap.into_iter().flatten())
+    }
+}
+
+enum SmallUpdateEntries<T> {
+    Empty,
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> SmallUpdateEntries<T> {
+    fn push(&mut self, entry: T) {
+        match self {
+            Self::Empty => *self = Self::One(entry),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, entry]);
+            }
+            Self::Many(entries) => entries.push(entry),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(entry) => (Some(entry), None),
+            Self::Many(entries) => (None, Some(entries.as_slice())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    fn into_entries(self) -> impl Iterator<Item = T> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(entry) => (Some(entry), None),
+            Self::Many(entries) => (None, Some(entries.into_iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+}
+
+fn resolve_update_assignment<'a>(
+    schema: &RelationalTableSchema,
+    assignment: &'a RelationalUpdateAssignment,
+    assignment_context: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<(usize, ResolvedUpdateValue<'a>), RelationalError> {
+    let target = schema.column_position(&assignment.column).ok_or_else(|| {
+        RelationalError::Schema(format!(
+            "UPDATE assignment references unknown column {}",
+            assignment.column
+        ))
+    })?;
+    let value = match &assignment.value {
+        RelationalUpdateValue::Numeric(expression) => {
+            let expression = expression.compile(schema, assignment_context)?;
+            if !schema.columns[target]
+                .scalar_type
+                .logical_type()
+                .is_numeric()
+                || expression
+                    .result_type
+                    .is_some_and(|kind| !kind.is_numeric())
+            {
+                return Err(RelationalError::Schema(
+                    "numeric assignment requires numeric operands and target".into(),
+                ));
+            }
+            ResolvedUpdateValue::Numeric(expression)
+        }
+        RelationalUpdateValue::Column(column) => {
+            let source = schema.column_position(column).ok_or_else(|| {
+                RelationalError::Schema(format!(
+                    "UPDATE assignment references unknown source column {column}"
+                ))
+            })?;
+            if schema.columns[target].scalar_type != schema.columns[source].scalar_type {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE assignment from {column} has an incompatible type"
+                )));
+            }
+            ResolvedUpdateValue::Column(source)
+        }
+        RelationalUpdateValue::Value(value) => {
+            validate_value_type(&schema.columns[target], value)?;
+            ResolvedUpdateValue::Value(value)
+        }
+        RelationalUpdateValue::BigIntArithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            if schema.columns[target].scalar_type != RelationalScalarType::BigInt {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE arithmetic assignment target {} must be BIGINT",
+                    assignment.column
+                )));
+            }
+            ResolvedUpdateValue::BigIntArithmetic {
+                left: resolve_bigint_operand(schema, left)?,
+                operator: *operator,
+                right: resolve_bigint_operand(schema, right)?,
+            }
+        }
+    };
+    Ok((target, value))
+}
+
+enum UpdateSource<'a> {
+    Write {
+        assignments: &'a [RelationalUpdateAssignment],
+        predicate: &'a RelationalPredicate,
+    },
+    Bound {
+        assignments: &'a [bound_write::BoundUpdateAssignment],
+        predicate: &'a bound_write::BoundPredicate,
+        params: &'a bound_write::BoundParams,
+    },
+}
+
+fn resolve_bound_update_assignment<'a>(
+    schema: &RelationalTableSchema,
+    assignment: &'a bound_write::BoundUpdateAssignment,
+    params: &'a bound_write::BoundParams,
+) -> Result<(usize, ResolvedUpdateValue<'a>), RelationalError> {
+    use bound_write::{BoundBigIntOperand as B, BoundUpdateValue as V};
+    let target = schema
+        .column_position(assignment.column.as_ref())
+        .ok_or_else(|| {
+            RelationalError::Schema(format!(
+                "UPDATE assignment references unknown column {}",
+                assignment.column
+            ))
+        })?;
+    let resolve_bigint = |operand: &'a B| -> Result<ResolvedBigIntOperand, RelationalError> {
+        match operand {
+            B::Column(name) => {
+                let source = schema.column_position(name.as_ref()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "UPDATE arithmetic source column {name} does not exist"
+                    ))
+                })?;
+                if schema.columns[source].scalar_type != RelationalScalarType::BigInt {
+                    return Err(RelationalError::Schema(format!(
+                        "UPDATE arithmetic source column {name} must be BIGINT"
+                    )));
+                }
+                Ok(ResolvedBigIntOperand::Column(source))
+            }
+            B::Value(value) => match value {
+                RelationalValue::BigInt(value) => Ok(ResolvedBigIntOperand::Value(*value)),
+                _ => Err(RelationalError::Schema(
+                    "UPDATE arithmetic values must be non-null BIGINT scalars".to_string(),
+                )),
+            },
+            B::Param(slot) => match params.get(*slot) {
+                RelationalValue::BigInt(value) => Ok(ResolvedBigIntOperand::Value(*value)),
+                _ => Err(RelationalError::Schema(
+                    "UPDATE arithmetic values must be non-null BIGINT scalars".to_string(),
+                )),
+            },
+        }
+    };
+    let value = match &assignment.value {
+        V::Numeric(expression) => {
+            let expression = numeric_expression::compile_bound(expression, params, schema)?;
+            if !schema.columns[target]
+                .scalar_type
+                .logical_type()
+                .is_numeric()
+                || expression
+                    .result_type
+                    .is_some_and(|kind| !kind.is_numeric())
+            {
+                return Err(RelationalError::Schema(
+                    "numeric assignment requires numeric operands and target".into(),
+                ));
+            }
+            ResolvedUpdateValue::Numeric(expression)
+        }
+        V::Column(column) => {
+            let source = schema.column_position(column.as_ref()).ok_or_else(|| {
+                RelationalError::Schema(format!(
+                    "UPDATE assignment references unknown source column {column}"
+                ))
+            })?;
+            if schema.columns[target].scalar_type != schema.columns[source].scalar_type {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE assignment from {column} has an incompatible type"
+                )));
+            }
+            ResolvedUpdateValue::Column(source)
+        }
+        V::Value(value) => {
+            validate_value_type(&schema.columns[target], value)?;
+            ResolvedUpdateValue::Value(value)
+        }
+        V::Param(slot) => {
+            let value = params.get(*slot);
+            validate_value_type(&schema.columns[target], value)?;
+            ResolvedUpdateValue::Value(value)
+        }
+        V::BigIntArithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            if schema.columns[target].scalar_type != RelationalScalarType::BigInt {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE arithmetic assignment target {} must be BIGINT",
+                    assignment.column
+                )));
+            }
+            ResolvedUpdateValue::BigIntArithmetic {
+                left: resolve_bigint(left)?,
+                operator: *operator,
+                right: resolve_bigint(right)?,
+            }
+        }
+    };
+    Ok((target, value))
+}
+
 fn apply_update_small(
     state: &mut RelationalState,
     table: &str,
     assignments: &[RelationalUpdateAssignment],
     predicate: &RelationalPredicate,
+    context: UpdateApplyContextSmall<'_>,
+) -> Result<(usize, Vec<RelationalRow>), RelationalError> {
+    apply_update_small_source(
+        state,
+        table,
+        UpdateSource::Write {
+            assignments,
+            predicate,
+        },
+        context,
+    )
+}
+
+fn apply_update_small_source(
+    state: &mut RelationalState,
+    table: &str,
+    source: UpdateSource<'_>,
     context: UpdateApplyContextSmall<'_>,
 ) -> Result<(usize, Vec<RelationalRow>), RelationalError> {
     let UpdateApplyContextSmall {
@@ -9682,152 +11913,206 @@ fn apply_update_small(
             .get(table)
             .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?,
     );
-    if assignments.is_empty() {
+    let assignment_len = match &source {
+        UpdateSource::Write { assignments, .. } => assignments.len(),
+        UpdateSource::Bound { assignments, .. } => assignments.len(),
+    };
+    if assignment_len == 0 {
         return Err(RelationalError::Schema(
             "UPDATE requires at least one assignment".to_string(),
         ));
     }
-    validate_predicate(&schema, predicate)?;
+    match &source {
+        UpdateSource::Write { predicate, .. } => validate_predicate(&schema, predicate)?,
+        UpdateSource::Bound {
+            predicate, params, ..
+        } => bound_write::validate_bound_predicate(&schema, predicate, params)?,
+    }
     let assignment_context =
         checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
             memory: Default::default(),
         });
-    let resolved = collect_results_with_allocations(
-        assignments.iter().map(|assignment| {
-            let target = schema.column_position(&assignment.column).ok_or_else(|| {
-                RelationalError::Schema(format!(
-                    "UPDATE assignment references unknown column {}",
-                    assignment.column
-                ))
-            })?;
-            let value = match &assignment.value {
-                RelationalUpdateValue::Numeric(expression) => {
-                    let expression = expression.compile(&schema, assignment_context.as_ref())?;
-                    if !schema.columns[target]
-                        .scalar_type
-                        .logical_type()
-                        .is_numeric()
-                        || expression
-                            .result_type
-                            .is_some_and(|kind| !kind.is_numeric())
-                    {
-                        return Err(RelationalError::Schema(
-                            "numeric assignment requires numeric operands and target".into(),
-                        ));
-                    }
-                    ResolvedUpdateValue::Numeric(expression)
+    let resolved = match &source {
+        UpdateSource::Write { assignments, .. } => {
+            if assignment_context.is_some() || assignments.len() > SMALL_UPDATE_ASSIGNMENTS {
+                SmallUpdateItems::Heap(collect_results_with_allocations(
+                    assignments.iter().map(|assignment| {
+                        resolve_update_assignment(&schema, assignment, assignment_context.as_ref())
+                    }),
+                    assignments.len(),
+                    assignment_context.as_ref(),
+                )?)
+            } else {
+                let mut items = SmallUpdateItems::new(assignments.len());
+                for assignment in *assignments {
+                    items.push(resolve_update_assignment(
+                        &schema,
+                        assignment,
+                        assignment_context.as_ref(),
+                    )?);
                 }
-                RelationalUpdateValue::Column(column) => {
-                    let source = schema.column_position(column).ok_or_else(|| {
-                        RelationalError::Schema(format!(
-                            "UPDATE assignment references unknown source column {column}"
-                        ))
-                    })?;
-                    if schema.columns[target].scalar_type != schema.columns[source].scalar_type {
-                        return Err(RelationalError::Schema(format!(
-                            "UPDATE assignment from {column} has an incompatible type"
-                        )));
-                    }
-                    ResolvedUpdateValue::Column(source)
+                items
+            }
+        }
+        UpdateSource::Bound {
+            assignments,
+            params,
+            ..
+        } => {
+            if assignments.len() > SMALL_UPDATE_ASSIGNMENTS {
+                let mut items = Vec::with_capacity(assignments.len());
+                for assignment in *assignments {
+                    items.push(resolve_bound_update_assignment(
+                        &schema, assignment, params,
+                    )?);
                 }
-                RelationalUpdateValue::Value(value) => {
-                    validate_value_type(&schema.columns[target], value)?;
-                    ResolvedUpdateValue::Value(value)
+                SmallUpdateItems::Heap(items)
+            } else {
+                let mut items = SmallUpdateItems::new(assignments.len());
+                for assignment in *assignments {
+                    items.push(resolve_bound_update_assignment(
+                        &schema, assignment, params,
+                    )?);
                 }
-                RelationalUpdateValue::BigIntArithmetic {
-                    left,
-                    operator,
-                    right,
-                } => {
-                    if schema.columns[target].scalar_type != RelationalScalarType::BigInt {
-                        return Err(RelationalError::Schema(format!(
-                            "UPDATE arithmetic assignment target {} must be BIGINT",
-                            assignment.column
-                        )));
-                    }
-                    ResolvedUpdateValue::BigIntArithmetic {
-                        left: resolve_bigint_operand(&schema, left)?,
-                        operator: *operator,
-                        right: resolve_bigint_operand(&schema, right)?,
-                    }
-                }
-            };
-            Ok((target, value))
-        }),
-        assignments.len(),
-        assignment_context.as_ref(),
-    )?;
-    let segment = state
-        .segments
-        .get(table)
-        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                items
+            }
+        }
+    };
+    let touches_primary_key = !schema.primary_key.is_empty()
+        && resolved.as_slice_iter().any(|(target, _)| {
+            let target_name = &schema.columns[*target].name;
+            schema.primary_key.iter().any(|pk| pk == target_name)
+        });
+    let primary_key_positions = if touches_primary_key {
+        small_column_positions_with_allocations(
+            &schema,
+            &schema.primary_key,
+            assignment_context.as_ref(),
+        )?
+    } else {
+        SmallColumnPositions::Heap(Vec::new())
+    };
+    let resolved_len = match &resolved {
+        SmallUpdateItems::Inline { len, .. } => *len,
+        SmallUpdateItems::Heap(heap) => heap.len(),
+    };
     let match_context =
         checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
             memory: Default::default(),
         });
-    let mut matched = Vec::new();
-    for (key, row) in mutation_candidate_rows(
-        &segment.rows,
-        &schema,
-        predicate,
-        primary_key_lookup,
-        match_context.as_ref(),
-    )? {
-        if let Some(tracker) = replay_access_tracker.as_deref_mut() {
-            tracker.record(table, key)?;
+    // Borrow an independent `Arc` snapshot of the source segment so Pass 1 can
+    // enforce `max_rows` before assignment evaluation and Pass 2 can externalize
+    // each reconstructed row immediately against `&mut state` without cloning
+    // matched `RelationalRow`s or staging unbounded raw overflow payloads.
+    // Dropped before `mutable_segment_with_allocations` so refcount is restored.
+    let source_segment = Arc::clone(
+        state
+            .segments
+            .get(table)
+            .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?,
+    );
+    let mut controlled_matched: Vec<(RelationalKey, &RelationalRow)> = Vec::new();
+    let mut inline_matched = SmallUpdateEntries::Empty;
+    let mut matched_count = 0usize;
+    macro_rules! collect_update_matches {
+        ($iter:expr, $truth:expr) => {
+            for (old_key, row) in $iter {
+                if let Some(tracker) = replay_access_tracker.as_deref_mut() {
+                    tracker.record(table, old_key)?;
+                }
+                if ($truth)(row)? != Some(true) {
+                    continue;
+                }
+                matched_count += 1;
+                if matched_count > limits.max_rows.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "relational UPDATE affects more than max_rows {}",
+                        limits.max_rows
+                    )));
+                }
+                let matched_key = match &match_context {
+                    Some(context) => old_key.clone_with_allocations(context)?,
+                    None => old_key.clone(),
+                };
+                if let Some(context) = &match_context {
+                    context
+                        .push(&mut controlled_matched, (matched_key, row))
+                        .map_err(RelationalError::from_admission)?;
+                } else {
+                    inline_matched.push((matched_key, row));
+                }
+            }
+        };
+    }
+    match &source {
+        UpdateSource::Write { predicate, .. } => {
+            let iter = mutation_candidate_rows(
+                &source_segment.rows,
+                &schema,
+                predicate,
+                primary_key_lookup,
+                match_context.as_ref(),
+            )?;
+            collect_update_matches!(iter, |row: &RelationalRow| {
+                predicate_truth(&schema, row, predicate)
+            });
         }
-        if predicate_truth(&schema, row, predicate)? == Some(true) {
-            let matched_key = match &match_context {
-                Some(context) => key.clone_with_allocations(context)?,
-                None => key.clone(),
-            };
-            match &match_context {
-                Some(context) => context
-                    .push(&mut matched, (matched_key, row.clone()))
-                    .map_err(RelationalError::from_admission)?,
-                None => matched.push((matched_key, row.clone())),
-            }
-            if matched.len() > limits.max_rows.get() {
-                return Err(RelationalError::Admission(format!(
-                    "relational UPDATE affects more than max_rows {}",
-                    limits.max_rows
-                )));
-            }
+        UpdateSource::Bound {
+            predicate, params, ..
+        } => {
+            let iter = bound_mutation_candidate_rows(
+                &source_segment.rows,
+                &schema,
+                predicate,
+                params,
+                primary_key_lookup,
+            )?;
+            collect_update_matches!(iter, |row: &RelationalRow| {
+                bound_write::bound_predicate_truth(&schema, row, predicate, params)
+            });
         }
     }
-    let primary_key_positions = column_positions_with_allocations(
-        &schema,
-        &schema.primary_key,
-        assignment_context.as_ref(),
-    )?;
+    if matched_count == 0 {
+        return Ok((0, Vec::new()));
+    }
+    let matched = if match_context.is_some() {
+        SmallUpdateEntries::Many(controlled_matched)
+    } else {
+        inline_matched
+    };
     let update_context =
         checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
             memory: Default::default(),
         });
-    let mut updates = match &update_context {
+    let mut controlled_updates: Vec<UpdateEntry> = match &update_context {
         Some(context) => context
-            .vector_capacity(matched.len())
+            .vector_capacity(matched_count)
             .map_err(RelationalError::from_admission)?,
-        None => Vec::with_capacity(matched.len()),
+        None => Vec::new(),
     };
-    for (old_key, row) in &matched {
+    let mut inline_updates = SmallUpdateEntries::Empty;
+    for (old_key, row) in matched.into_entries() {
         let replacement_context =
             checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
                 work: context.work.clone(),
                 memory: Default::default(),
             });
-        let mut replacements = match &replacement_context {
-            Some(context) => context
-                .vector_capacity(resolved.len())
-                .map_err(RelationalError::from_admission)?,
-            None => Vec::with_capacity(resolved.len()),
-        };
+        let mut replacements: SmallUpdateItems<(usize, RelationalValueRef<'_>)> =
+            if let Some(context) = &replacement_context {
+                SmallUpdateItems::Heap(
+                    context
+                        .vector_capacity(resolved_len)
+                        .map_err(RelationalError::from_admission)?,
+                )
+            } else {
+                SmallUpdateItems::new(resolved_len)
+            };
         // Evaluate every assignment in source order, including one overwritten
         // later, so arithmetic errors keep the ordinary transaction contract.
-        for (target, value) in &resolved {
+        for (target, value) in resolved.as_slice_iter() {
             let value = match value {
                 ResolvedUpdateValue::Numeric(expression) => {
                     expression.assignment(row, schema.columns[*target].scalar_type)?
@@ -9854,13 +12139,18 @@ fn apply_update_small(
         }
         let mut updated =
             RelationalRow::reconstruct_with_allocations(row, checkpoint_allocations, |ordinal| {
-                Ok(replacements
-                    .iter()
-                    .rev()
-                    .find(|(target, _)| *target == ordinal)
-                    .map_or_else(|| row.values()[ordinal].as_ref(), |(_, value)| *value))
+                let mut chosen = None;
+                for (target, value) in replacements.as_slice_iter() {
+                    if *target == ordinal {
+                        chosen = Some(*value);
+                    }
+                }
+                Ok(chosen.unwrap_or_else(|| row.values()[ordinal].as_ref()))
             })?;
         validate_row(&schema, &updated)?;
+        // Externalize each reconstructed row immediately before building the
+        // next row so multi-row updates deduplicate large overflow payloads
+        // incrementally instead of staging raw copies across all matched rows.
         overflow::externalize_row_with_allocations(
             state,
             &schema,
@@ -9868,29 +12158,39 @@ fn apply_update_small(
             overflow_config,
             checkpoint_allocations,
         )?;
-        let new_key = if primary_key_positions.is_empty() {
-            clone_key_with_allocations(old_key, checkpoint_allocations)?
+        let (retained_old_key, new_key) = if touches_primary_key {
+            let new_key = row_key_with_allocations(
+                &updated,
+                primary_key_positions.as_slice(),
+                checkpoint_allocations,
+            )?;
+            (Some(old_key), new_key)
         } else {
-            row_key_with_allocations(&updated, &primary_key_positions, checkpoint_allocations)?
+            (None, old_key)
         };
-        let retained_old_key = match &update_context {
-            Some(context) => old_key.clone_with_allocations(context)?,
-            None => old_key.clone(),
+        let entry = UpdateEntry {
+            old_key: retained_old_key,
+            new_key,
+            row: updated,
         };
-        let unit = update_context
-            .as_ref()
-            .map(|context| context.start_unit())
-            .transpose()
-            .map_err(RelationalError::from_work)?;
-        updates.push((retained_old_key, new_key, updated));
-        if let Some(unit) = unit {
+        if let Some(context) = &update_context {
+            let unit = context.start_unit().map_err(RelationalError::from_work)?;
+            controlled_updates.push(entry);
             unit.finish();
+        } else {
+            inline_updates.push(entry);
         }
     }
+    drop(source_segment);
+    let updates = if update_context.is_some() {
+        SmallUpdateEntries::Many(controlled_updates)
+    } else {
+        inline_updates
+    };
     let returned_rows = if capture_mutation_outcome {
         updates
             .iter()
-            .map(|(_, _, row)| overflow::hydrate_row(state, row, outcome_hydration, None))
+            .map(|entry| overflow::hydrate_row(state, &entry.row, outcome_hydration, None))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
@@ -9900,35 +12200,41 @@ fn apply_update_small(
         .get_mut(table)
         .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
     let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-    let all_in_place = updates
-        .iter()
-        .all(|(old_key, new_key, _)| old_key == new_key);
+    let all_in_place = !touches_primary_key
+        || updates
+            .iter()
+            .all(|entry| entry.old_key.as_ref() == Some(&entry.new_key));
     if all_in_place {
         // Non-PK updates replace rows in place without a remove+insert cycle:
         // this skips one redundant CoW page clone per update and lets
         // `RelationalRowPages::insert` preserve shared pages on no-op updates (#2163).
-        for (_, new_key, row) in updates {
+        for entry in updates.into_entries() {
             insert_changed_key_small_with_allocations(
                 &mut changed_keys,
-                &new_key,
+                &entry.new_key,
                 checkpoint_allocations,
             )?;
             if let Some(context) = checkpoint_allocations {
                 segment
                     .rows
-                    .prepare_checkpoint_copy_for_key(&new_key, &context.work)?;
+                    .prepare_checkpoint_copy_for_key(&entry.new_key, &context.work)?;
             }
-            let replaced =
-                segment
-                    .rows
-                    .insert_with_allocations(new_key, row, checkpoint_allocations)?;
+            let replaced = segment.rows.insert_with_allocations(
+                entry.new_key,
+                entry.row,
+                checkpoint_allocations,
+            )?;
             debug_assert!(
                 replaced.is_some(),
                 "in-place UPDATE must replace an existing row in table {table}"
             );
         }
     } else {
-        for (old_key, _, _) in &updates {
+        for entry in updates.iter() {
+            let old_key = entry
+                .old_key
+                .as_ref()
+                .expect("PK updates retain the previous key");
             insert_changed_key_small_with_allocations(
                 &mut changed_keys,
                 old_key,
@@ -9941,15 +12247,15 @@ fn apply_update_small(
             }
             segment.rows.remove(old_key);
         }
-        for (_, new_key, row) in updates {
+        for entry in updates.into_entries() {
             insert_changed_key_small_with_allocations(
                 &mut changed_keys,
-                &new_key,
+                &entry.new_key,
                 checkpoint_allocations,
             )?;
             if segment
                 .rows
-                .insert_with_allocations(new_key, row, checkpoint_allocations)?
+                .insert_with_allocations(entry.new_key, entry.row, checkpoint_allocations)?
                 .is_some()
             {
                 return Err(RelationalError::Constraint(format!(
@@ -9958,7 +12264,7 @@ fn apply_update_small(
             }
         }
     }
-    Ok((matched.len(), returned_rows))
+    Ok((matched_count, returned_rows))
 }
 
 fn push_cloned_key_with_allocations(
@@ -10177,6 +12483,19 @@ enum ChangedKeysView<'a> {
 }
 
 impl<'a> ChangedKeysView<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Small(map) => match map {
+                ChangedKeysMap::Empty => 0,
+                ChangedKeysMap::One(_, _) => 1,
+                ChangedKeysMap::Small(entries) => entries.len(),
+                ChangedKeysMap::Map(map) => map.len(),
+            },
+            #[cfg(test)]
+            Self::Map(map) => map.len(),
+        }
+    }
+
     fn get(&self, table: &str) -> Option<ChangedKeyView<'a>> {
         match self {
             Self::Small(map) => map.get(table),
@@ -11200,28 +13519,7 @@ pub(crate) fn predicate_truth(
             Ok(predicate_truth(schema, row, predicate)?.map(|value| !value))
         }
         RelationalPredicate::Compare { column, op, value } => {
-            let position = schema
-                .column_position(column)
-                .expect("predicate schema was validated");
-            let current = &row.values()[position];
-            if matches!(current, RelationalValue::Overflow(_))
-                || matches!(value, RelationalValue::Overflow(_))
-            {
-                return Err(RelationalError::Admission(format!(
-                    "predicate on column {column} requires overflow hydration"
-                )));
-            }
-            if matches!(current, RelationalValue::Null) || matches!(value, RelationalValue::Null) {
-                return Ok(None);
-            }
-            Ok(Some(match op {
-                RelationalComparisonOp::Eq => current == value,
-                RelationalComparisonOp::NotEq => current != value,
-                RelationalComparisonOp::Lt => current < value,
-                RelationalComparisonOp::Lte => current <= value,
-                RelationalComparisonOp::Gt => current > value,
-                RelationalComparisonOp::Gte => current >= value,
-            }))
+            compare_predicate_truth(schema, row, column, *op, value)
         }
         RelationalPredicate::IsNull { column, negated } => {
             let position = schema
@@ -11232,6 +13530,37 @@ pub(crate) fn predicate_truth(
             ))
         }
     }
+}
+
+pub(super) fn compare_predicate_truth(
+    schema: &RelationalTableSchema,
+    row: &RelationalRow,
+    column: &str,
+    op: RelationalComparisonOp,
+    value: &RelationalValue,
+) -> Result<Option<bool>, RelationalError> {
+    let position = schema
+        .column_position(column)
+        .expect("predicate schema was validated");
+    let current = &row.values()[position];
+    if matches!(current, RelationalValue::Overflow(_))
+        || matches!(value, RelationalValue::Overflow(_))
+    {
+        return Err(RelationalError::Admission(format!(
+            "predicate on column {column} requires overflow hydration"
+        )));
+    }
+    if matches!(current, RelationalValue::Null) || matches!(value, RelationalValue::Null) {
+        return Ok(None);
+    }
+    Ok(Some(match op {
+        RelationalComparisonOp::Eq => current == value,
+        RelationalComparisonOp::NotEq => current != value,
+        RelationalComparisonOp::Lt => current < value,
+        RelationalComparisonOp::Lte => current <= value,
+        RelationalComparisonOp::Gt => current > value,
+        RelationalComparisonOp::Gte => current >= value,
+    }))
 }
 
 pub(crate) fn index_includes_row(
@@ -11949,25 +14278,32 @@ fn insert_secondary_index_posting(
                 work: context.work.clone(),
                 memory: Default::default(),
             });
-    let logical_key = row_key_with_allocations(row, target.positions, key_context.as_ref())?;
-    if target.enforce_unique
-        && target.role.is_unique()
-        && postings
-            .prefix_primary_keys(&logical_key, 2)
+    let unique_check = target.enforce_unique && target.role.is_unique();
+    let logical_key = if unique_check {
+        let key = row_key_with_allocations(row, target.positions, key_context.as_ref())?;
+        if postings
+            .prefix_primary_keys(&key, 2)
             .into_iter()
             .any(|existing| existing != primary_key)
-    {
-        return Err(RelationalError::Constraint(format!(
-            "unique index {} on table {} has a duplicate key",
-            target.index_name, target.table
-        )));
-    }
-    let index_key = index_storage_key_with_allocations(
-        row,
-        target.positions,
-        target.included_positions,
-        key_context.as_ref(),
-    )?;
+        {
+            return Err(RelationalError::Constraint(format!(
+                "unique index {} on table {} has a duplicate key",
+                target.index_name, target.table
+            )));
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let index_key = match logical_key {
+        Some(key) if target.included_positions.is_empty() => key,
+        _ => index_storage_key_with_allocations(
+            row,
+            target.positions,
+            target.included_positions,
+            key_context.as_ref(),
+        )?,
+    };
     let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
     postings.insert_posting_with_allocations(index_key, primary_key, target.allocations)?;
     Ok(())
@@ -12685,11 +15021,18 @@ fn capture_relational_primary_key_changes_small(
                     reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
                 };
             }
+            if primary_keys.is_empty() {
+                let remaining = limits.max_entries.get().saturating_sub(entry_count);
+                primary_keys.reserve_exact(keys.len().min(remaining));
+            }
             primary_keys.push(primary_key.clone());
             entry_count = next_entry_count;
             encoded_bytes = next_encoded_bytes;
         }
         if !primary_keys.is_empty() {
+            if tables.is_empty() {
+                tables.reserve_exact(changed_keys.len().min(limits.max_entries.get()));
+            }
             tables.push(RelationalTablePrimaryKeyChanges {
                 table: table.to_owned(),
                 primary_keys,
@@ -13248,6 +15591,46 @@ fn collect_results_with_allocations<T>(
     }
     context.checkpoint().map_err(RelationalError::from_work)?;
     Ok(values)
+}
+
+const SMALL_COLUMN_POSITIONS_INLINE: usize = 4;
+
+enum SmallColumnPositions {
+    Inline {
+        items: [usize; SMALL_COLUMN_POSITIONS_INLINE],
+        len: usize,
+    },
+    Heap(Vec<usize>),
+}
+
+impl SmallColumnPositions {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
+}
+
+fn small_column_positions_with_allocations(
+    schema: &RelationalTableSchema,
+    columns: &[String],
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<SmallColumnPositions, RelationalError> {
+    if allocations.is_some() || columns.len() > SMALL_COLUMN_POSITIONS_INLINE {
+        return column_positions_with_allocations(schema, columns, allocations)
+            .map(SmallColumnPositions::Heap);
+    }
+    let mut items = [0usize; SMALL_COLUMN_POSITIONS_INLINE];
+    for (slot, column) in items.iter_mut().zip(columns.iter()) {
+        *slot = schema.column_position(column).ok_or_else(|| {
+            RelationalError::Schema(format!("table {} has no column {column}", schema.name))
+        })?;
+    }
+    Ok(SmallColumnPositions::Inline {
+        items,
+        len: columns.len(),
+    })
 }
 
 fn column_positions_with_allocations(

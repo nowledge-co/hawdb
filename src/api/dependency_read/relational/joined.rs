@@ -207,7 +207,7 @@ fn parent_key(schema: &RelationalTableSchema, values: &[Value]) -> Result<Option
         tuple.push(value);
     }
     Ok(Some(VersionKey::RelationalRow {
-        table: schema.name.clone(),
+        table: std::sync::Arc::from(schema.name.as_str()),
         primary_key: RelationalKey(tuple),
     }))
 }

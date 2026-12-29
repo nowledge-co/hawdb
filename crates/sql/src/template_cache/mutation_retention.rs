@@ -50,6 +50,7 @@ pub(super) fn heap_charge(key: &String, template: &PreparedPostgresStatement) ->
         // identity slot + conservative QueryIdentity reservation.
         Some(
             size_of::<super::CachedMutationTemplate>()
+                + size_of::<super::BoundRelationalPlanSlot>()
                 + size_of::<PreparedPostgresStatement>()
                 + size_of::<std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>>()
                 + 4 * size_of::<usize>()

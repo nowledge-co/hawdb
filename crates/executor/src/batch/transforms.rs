@@ -347,7 +347,12 @@ pub(super) fn stream_projection_batches(
 ) -> Result<BatchControl> {
     let early_items = crate::plan_analysis::active_project_early_items(plan);
     let effective_items = early_items.as_deref().unwrap_or(items);
+    let skip_slot_values = crate::plan_analysis::active_project_skip_slot_values(plan);
+    let rewritten_items = crate::plan_analysis::active_rewrite_project_items(plan, effective_items);
+    let effective_items = rewritten_items.as_deref().unwrap_or(effective_items);
     if early_items.is_none()
+        && skip_slot_values.is_none()
+        && rewritten_items.is_none()
         && context.observer.seed_graph_scoring_input().is_none()
         && let Some(result) =
             try_stream_columnar_projection_batches(items, input, context, execution_limit, emit)
@@ -356,10 +361,13 @@ pub(super) fn stream_projection_batches(
     }
     let live_slots = crate::plan_analysis::active_project_live_slots(plan);
     let mut source = PreparedTransformSource { context };
-    executor_transform::stream_projection_batches_with_liveness(
+    executor_transform::stream_projection_batches_with_slot_policy(
         effective_items,
         input,
-        live_slots.as_ref(),
+        executor_transform::ProjectionSlotPolicy {
+            live_slots: live_slots.as_ref(),
+            skip_slot_values: skip_slot_values.as_ref(),
+        },
         &mut source,
         context.kernel_context(),
         execution_limit,

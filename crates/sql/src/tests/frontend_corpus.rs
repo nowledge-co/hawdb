@@ -191,7 +191,10 @@ fn production(sql: &str) -> Result<(Outcome, Option<&'static str>), String> {
                 SqlStatement::DropSearchIndex(_) => "drop_search_index",
                 SqlStatement::CreateIndex(_) => "create_index",
                 SqlStatement::DropIndex(_) => "drop_index",
-                SqlStatement::AlterTableAddColumn(_) => "alter_table",
+                SqlStatement::AlterTableAddColumn(_)
+                | SqlStatement::AlterTableRenameTable(_)
+                | SqlStatement::AlterTableRenameColumn(_)
+                | SqlStatement::AlterTableDropColumn(_) => "alter_table",
                 SqlStatement::Branch(_) => "branch",
             };
             Ok((

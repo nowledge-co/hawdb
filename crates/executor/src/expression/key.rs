@@ -157,8 +157,10 @@ impl GroupKeyValue {
     pub(crate) fn into_value(self, catalog: &Catalog) -> Value {
         match self {
             Self::Value(value) => value,
-            Self::Node(node) => super::node_value(&node, catalog),
-            Self::Relationship(relationship) => super::relationship_value(&relationship, catalog),
+            Self::Node(node) => super::node_value_owned(node, catalog),
+            Self::Relationship(relationship) => {
+                super::relationship_value_arc_owned(relationship, catalog)
+            }
         }
     }
 }
@@ -344,13 +346,13 @@ fn entity_group_key(expression: &ProjectionExpression, binding: &Binding) -> Opt
     }
     binding
         .nodes
-        .get_shared(variable)
-        .map(|node| GroupKeyValue::Node(Arc::clone(node)))
+        .get_shared_cloned(variable)
+        .map(GroupKeyValue::Node)
         .or_else(|| {
             binding
                 .relationships
-                .get_shared(variable)
-                .map(|relationship| GroupKeyValue::Relationship(Arc::clone(relationship)))
+                .get_shared_cloned(variable)
+                .map(GroupKeyValue::Relationship)
         })
 }
 

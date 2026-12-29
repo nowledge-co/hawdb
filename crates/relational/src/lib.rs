@@ -74,9 +74,11 @@ pub use read_profile::{
 // These are internal ownership seams. Hosts continue to use the embedded facade.
 #[doc(hidden)]
 pub use statement::{
-    compile_prepared_data_modifying_cte_query, compile_prepared_relational_statement_with_result,
-    compile_relational_statement_sql, compile_relational_statement_sql_with_result,
-    materialize_data_modifying_ctes, CompiledDataModifyingCteQuery, CompiledRelationalStatement,
+    compile_prepared_data_modifying_cte_query, compile_prepared_relational_statement_bound,
+    compile_prepared_relational_statement_cached,
+    compile_prepared_relational_statement_with_result, compile_relational_statement_sql,
+    compile_relational_statement_sql_with_result, materialize_data_modifying_ctes,
+    CompiledBoundRelationalStatement, CompiledDataModifyingCteQuery, CompiledRelationalStatement,
     RelationalDataModifyingCte, RelationalReturningProjection,
 };
 

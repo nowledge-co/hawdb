@@ -411,7 +411,7 @@ pub(super) fn predicate(
     Ok(())
 }
 
-fn comparison_tag(op: RelationalComparisonOp) -> u8 {
+pub(super) fn comparison_tag(op: RelationalComparisonOp) -> u8 {
     match op {
         RelationalComparisonOp::Eq => 0,
         RelationalComparisonOp::NotEq => 1,

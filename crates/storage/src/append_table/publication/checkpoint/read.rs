@@ -176,13 +176,12 @@ pub(in crate::append_table::publication) fn open(
         AppendSegmentRoots::Empty
     } else {
         // The decoded readers and their permits stay in the same backing array.
-        let bytes =
-            std::mem::size_of::<Vec<AppendSegmentReader>>() + 2 * std::mem::size_of::<usize>();
+        let bytes = std::mem::size_of::<IndexedSegments>() + 2 * std::mem::size_of::<usize>();
         owned
             .reserve(bytes)
             .map_err(super::super::super::binary::allocation_error)?;
         let unit = work.start_unit().map_err(work_error)?;
-        let readers = Arc::new(readers);
+        let readers = Arc::new(IndexedSegments::new(readers));
         unit.finish();
         AppendSegmentRoots::Shared {
             readers,

@@ -565,6 +565,41 @@ fn window_functions_match_pg18() {
         .query_sql("SELECT LEAD(x, 1, 1 / z) OVER (ORDER BY x) FROM lag_lazy")
         .is_err());
 
+    // Lazy argument 0 evaluation on target row only, plus NULL offset short-circuit (PG 18 parity)
+    database
+        .query_sql("CREATE TABLE lag_target (x BIGINT PRIMARY KEY, z BIGINT NOT NULL)")
+        .unwrap();
+    database
+        .query_sql("INSERT INTO lag_target VALUES (1, 2), (2, 0)")
+        .unwrap();
+    let lag_untargeted = database
+        .query_sql("SELECT LAG(10 / z, 1, 99) OVER (ORDER BY x) AS v FROM lag_target ORDER BY x")
+        .unwrap();
+    assert_eq!(lag_untargeted.rows[0]["v"], Value::Int(99));
+    assert_eq!(lag_untargeted.rows[1]["v"], Value::Int(5));
+    let lead_desc_untargeted = database
+        .query_sql(
+            "SELECT LEAD(10 / z, 1, 99) OVER (ORDER BY x DESC) AS v FROM lag_target ORDER BY x DESC",
+        )
+        .unwrap();
+    assert_eq!(lead_desc_untargeted.rows[0]["v"], Value::Int(5));
+    assert_eq!(lead_desc_untargeted.rows[1]["v"], Value::Int(99));
+    assert!(database
+        .query_sql("SELECT LEAD(10 / z, 1, 99) OVER (ORDER BY x) FROM lag_target ORDER BY x")
+        .is_err());
+    assert!(database
+        .query_sql(
+            "SELECT LAG(10 / z, 1, 99) OVER (ORDER BY x DESC) FROM lag_target ORDER BY x DESC"
+        )
+        .is_err());
+    let lag_null_off = database
+        .query_sql(
+            "SELECT LAG(10 / z, CAST(NULL AS BIGINT), 1 / z) OVER (ORDER BY x) AS v FROM lag_target ORDER BY x",
+        )
+        .unwrap();
+    assert_eq!(lag_null_off.rows[0]["v"], Value::Null);
+    assert_eq!(lag_null_off.rows[1]["v"], Value::Null);
+
     // PG 18.0 errors: missing OVER, window in WHERE, nested window
     assert!(database
         .query_sql("SELECT ROW_NUMBER() FROM empsalary")
@@ -575,4 +610,84 @@ fn window_functions_match_pg18() {
     assert!(database
         .query_sql("SELECT LAG(ROW_NUMBER() OVER ()) OVER () FROM empsalary")
         .is_err());
+}
+
+#[test]
+fn alter_table_rename_and_drop_column_match_pg18() {
+    // PostgreSQL 18.0 ALTER TABLE semantics:
+    // - RENAME TO / RENAME COLUMN update referencing foreign keys automatically
+    // - Self-rename and duplicate destination names are rejected
+    // - DROP COLUMN [IF EXISTS] [RESTRICT] removes unindexed columns and refuses PK/FK/index columns
+    // - Table-level IF EXISTS is a no-op for missing relations
+    let mut database = Database::new();
+    database
+        .query_sql("CREATE TABLE p (id BIGINT PRIMARY KEY, code TEXT NOT NULL, extra TEXT)")
+        .unwrap();
+    database
+        .query_sql("CREATE UNIQUE INDEX p_code_idx ON p (code)")
+        .unwrap();
+    database
+        .query_sql("CREATE TABLE c (id BIGINT PRIMARY KEY, p_code TEXT REFERENCES p (code))")
+        .unwrap();
+    database
+        .query_sql("INSERT INTO p (id, code, extra) VALUES (1, 'k1', 'old')")
+        .unwrap();
+    database
+        .query_sql("INSERT INTO c (id, p_code) VALUES (1, 'k1')")
+        .unwrap();
+
+    // Rename column and table, keeping FK enforcement intact.
+    database
+        .query_sql("ALTER TABLE p RENAME COLUMN code TO slug")
+        .unwrap();
+    database.query_sql("ALTER TABLE p RENAME TO p2").unwrap();
+    assert!(database.query_sql("SELECT * FROM p").is_err());
+    assert!(database
+        .query_sql("INSERT INTO c (id, p_code) VALUES (2, 'missing')")
+        .is_err());
+    database
+        .query_sql("INSERT INTO p2 (id, slug, extra) VALUES (2, 'k2', 'v2')")
+        .unwrap();
+    database
+        .query_sql("INSERT INTO c (id, p_code) VALUES (2, 'k2')")
+        .unwrap();
+
+    // Drop unindexed column, verify IF EXISTS no-op, and refuse PK/indexed/FK columns.
+    database
+        .query_sql("ALTER TABLE p2 DROP COLUMN extra RESTRICT")
+        .unwrap();
+    database
+        .query_sql("ALTER TABLE p2 DROP COLUMN IF EXISTS extra")
+        .unwrap();
+    assert!(database.query_sql("ALTER TABLE p2 DROP COLUMN id").is_err());
+    assert!(database
+        .query_sql("ALTER TABLE p2 DROP COLUMN slug")
+        .is_err());
+    assert!(database
+        .query_sql("ALTER TABLE c DROP COLUMN p_code")
+        .is_err());
+    assert!(database.query_sql("ALTER TABLE p2 RENAME TO p2").is_err());
+    assert!(database
+        .query_sql("ALTER TABLE p2 RENAME COLUMN slug TO slug")
+        .is_err());
+
+    // Table-level IF EXISTS no-ops.
+    database
+        .query_sql("ALTER TABLE IF EXISTS missing_rel RENAME TO other_rel")
+        .unwrap();
+    database
+        .query_sql("ALTER TABLE IF EXISTS missing_rel DROP COLUMN a")
+        .unwrap();
+
+    let rows = database
+        .query_sql("SELECT id, slug FROM p2 ORDER BY id")
+        .unwrap();
+    let values = rows.value_rows().map(<[_]>::to_vec).collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        vec![
+            vec![Value::Int(1), Value::String("k1".into())],
+            vec![Value::Int(2), Value::String("k2".into())],
+        ]
+    );
 }
