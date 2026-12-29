@@ -168,7 +168,6 @@ pub(super) fn null_extended_tree_row<'a>(
         match state.table_schema(&relation.table) {
             Some(schema) => bindings.push(Binding {
                 binding: relation.binding,
-                table: &relation.table,
                 qualifier: &relation.qualifier,
                 schema,
                 row: None,

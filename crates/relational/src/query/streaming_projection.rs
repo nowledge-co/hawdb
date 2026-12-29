@@ -165,7 +165,6 @@ pub(super) fn execute_ordered_index_projection<'a>(
             }
             let bound = BoundRow::single(Binding {
                 binding: BindingId::new(0),
-                table: &select.from_table().name,
                 qualifier: base_qualifier,
                 schema: base_schema,
                 row: Some(RelationalRowSource::Owned(row)),
