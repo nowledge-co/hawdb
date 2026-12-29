@@ -4341,3 +4341,166 @@ fn property_backfill_cursor_bounds_records_visited_per_batch() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn set_relationship_properties_enforces_target_filter_and_skips_wal_on_empty_match() {
+    use crate::mutation::{
+        MutationLimits, RelationshipPropertiesUpdate, RelationshipSetAssignment,
+    };
+    use crate::store::{CountedOps, apply_set_relationship_properties_mutation};
+
+    let dir = unique_test_dir("set_rel_props_target_filter");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &dir,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        WalReplayConfig::default(),
+    )
+    .unwrap();
+
+    let src = store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(1))]))
+        .unwrap();
+    let t_match = store
+        .create_node(
+            &mut catalog,
+            "Entity",
+            properties([("name", Value::String("match".to_string()))]),
+        )
+        .unwrap();
+    let t_other = store
+        .create_node(
+            &mut catalog,
+            "Entity",
+            properties([("name", Value::String("other".to_string()))]),
+        )
+        .unwrap();
+    let rel_match = store
+        .create_relationship(
+            &mut catalog,
+            src,
+            t_match,
+            "MENTIONS",
+            properties([("confidence", Value::Float(0.2))]),
+        )
+        .unwrap();
+    let rel_other = store
+        .create_relationship(
+            &mut catalog,
+            src,
+            t_other,
+            "MENTIONS",
+            properties([("confidence", Value::Float(0.2))]),
+        )
+        .unwrap();
+
+    let make_update = |target_name: &str, confidence: f64| RelationshipPropertiesUpdate {
+        source_label: "Memory".to_string(),
+        filter: None,
+        rel_type: "MENTIONS".to_string(),
+        target_label: "Entity".to_string(),
+        target_filter: Some(PropertyFilter::Eq {
+            property: "name".to_string(),
+            value: Value::String(target_name.to_string()),
+        }),
+        rel_filter: None,
+        assignments: vec![RelationshipSetAssignment {
+            property: "confidence".to_string(),
+            value: Value::Float(confidence),
+        }],
+    };
+
+    // 1. Transactional parity baseline: apply_set_relationship_properties_mutation
+    //    must select only rel_match.
+    let mut tx_ops = CountedOps::default();
+    let mut tx_rows = Vec::new();
+    apply_set_relationship_properties_mutation(
+        &store,
+        &catalog,
+        &mut tx_ops,
+        &mut tx_rows,
+        &[],
+        &mut [],
+        make_update("match", 0.9),
+        MutationLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(tx_rows.len(), 1);
+    assert_eq!(
+        tx_rows[0].get("rel_id"),
+        Some(&Value::Int(rel_match.0 as i64))
+    );
+    assert_eq!(tx_ops.len(), 1);
+
+    // 2. Non-transactional hit: updates only rel_match and leaves rel_other intact.
+    let wal_before_hit = store.durable.as_ref().unwrap().wal_bytes;
+    let updated = store
+        .set_relationship_properties(&mut catalog, make_update("match", 0.9))
+        .unwrap();
+    assert_eq!(updated, vec![rel_match]);
+    assert!(store.durable.as_ref().unwrap().wal_bytes > wal_before_hit);
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_match)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.9))
+    );
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_other)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.2))
+    );
+
+    // 3. Non-transactional miss via set_relationship_property: empty Vec,
+    //    zero WAL growth, and neither edge modified.
+    let wal_before_miss = store.durable.as_ref().unwrap().wal_bytes;
+    let missed = store
+        .set_relationship_property(
+            &mut catalog,
+            RelationshipPropertyUpdate {
+                source_label: "Memory".to_string(),
+                filter: None,
+                rel_type: "MENTIONS".to_string(),
+                target_label: "Entity".to_string(),
+                target_filter: Some(PropertyFilter::Eq {
+                    property: "name".to_string(),
+                    value: Value::String("nonexistent".to_string()),
+                }),
+                rel_filter: None,
+                property: "confidence".to_string(),
+                value: Value::Float(0.5),
+            },
+        )
+        .unwrap();
+    assert!(missed.is_empty(), "expected no matching rels, got {missed:?}");
+    assert_eq!(store.durable.as_ref().unwrap().wal_bytes, wal_before_miss);
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_match)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.9))
+    );
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_other)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.2))
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
