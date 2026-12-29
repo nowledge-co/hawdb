@@ -508,3 +508,122 @@ fn candidate_block_reads_reuse_single_buffer_across_multiple_blocks() {
         assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
     });
 }
+
+#[test]
+fn encoded_capacity_target_respects_estimate_limit_budget_and_overflow() {
+    // First entry with known count sizes once to avoid doubling reallocs.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1 << 20, Some(1 << 20)),
+        6_400
+    );
+    // Clamped to max_candidate_block_bytes.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1_000, Some(1 << 20)),
+        1_000
+    );
+    // Oversized single entry still reaches caller's block-limit refusal.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 120, 120, Some(10), 100, Some(1 << 20)),
+        120
+    );
+    // Tight budget caps overestimate to available_bytes without failing early.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1 << 20, Some(100)),
+        100
+    );
+    // When available < required, pass required so admission refuses cleanly.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1 << 20, Some(10)),
+        25
+    );
+    // Multiplication overflow falls back to doubling safely.
+    assert_eq!(
+        encoded_capacity_target(true, 32, 25, 64, Some(usize::MAX), 1 << 20, None),
+        64
+    );
+    // Non-empty buffer keeps doubling bounded by limit.
+    assert_eq!(
+        encoded_capacity_target(false, 100, 25, 110, Some(1_000), 180, Some(1 << 20)),
+        180
+    );
+    // Unadmitted query (available_bytes = None) uses exact estimate bounded by limit.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(32), 1 << 20, None),
+        800
+    );
+}
+
+#[test]
+fn encoded_candidate_block_presize_preserves_bytes_and_tight_budget_admission() {
+    let dir = Directory(crate::test_temp_dir().join(format!(
+        "candidate-presize-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let row = |id: u64| crate::SearchProjectionRow {
+        kind: crate::SearchProjectionKind::Memory,
+        external_id: format!("{id:06}"),
+        title: format!("doc {id}"),
+        body: format!("body {id}"),
+        embedding: Some(vec![(id as f32 + 1.0) / 100.0, 0.5, 0.25, 0.125]),
+        source_id: None,
+        metadata: BTreeMap::from([("bucket".to_string(), format!("b{}", id % 4))]),
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, Default::default()).unwrap();
+    for id in 0..64u64 {
+        writer.push(row(id).into_document()).unwrap();
+    }
+    writer.finish().unwrap();
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+
+    // Indexed postings path produces exact sorted entries and identical bytes.
+    let filters = BTreeMap::from([("bucket".to_string(), "b1".to_string())]);
+    let predicates =
+        hawdb_optimizer_predicate::SearchPredicateSet::from_metadata_filters(&filters).unwrap();
+    let mut report = SearchPredicatePushdownReport::default();
+    let mut metrics = SearchOutOfCoreMetrics::default();
+    let set = reader
+        .build_candidate_set(
+            CandidateFilter {
+                predicates: &predicates,
+                typed_predicates: None,
+                eligible: None,
+                overlay: None,
+            },
+            &mut report,
+            &mut metrics,
+            None,
+            None,
+            super::super::query_output::Memory(None),
+        )
+        .unwrap();
+    let entries = set.entries_for_test();
+    assert_eq!(entries.len(), 16);
+    assert_eq!(entries[0].2, "memory:000001");
+    assert_eq!(entries[15].2, "memory:000061");
+
+    // Admitted query path under tight memory settles ledger usage to 0.
+    with_query(|_, _, memory, context, scratch| {
+        let baseline = memory.ledger.snapshot().used_bytes;
+        let mut report = SearchPredicatePushdownReport::default();
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let admitted = reader
+            .build_candidate_set(
+                CandidateFilter {
+                    predicates: &predicates,
+                    typed_predicates: None,
+                    eligible: None,
+                    overlay: None,
+                },
+                &mut report,
+                &mut metrics,
+                Some(context),
+                Some(scratch),
+                super::super::query_output::Memory(None),
+            )
+            .unwrap();
+        assert_eq!(admitted.entries_for_test(), entries);
+        drop(admitted);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+    });
+}
