@@ -266,6 +266,10 @@ accumulation cap), and pre-allocation admission/checkpoints:
 - Per-language stopword lists are intentionally omitted; BM25 IDF discounts
   common terms.
 - `cjk_ngram` (`1`, default) and `unicode_fold` (`2`) remain frozen.
+- Expected dictionary-free CJK trade-offs: Japanese Katakana prolonged-sound
+  (`ー`) stemming for length >= 4 omits the trailing `"ー"` bigram (so `"バー"`
+  does not match `"サーバー"`), and the Chinese 1-to-1 Trad→Simp table has 128
+  standard many-to-one folds (for example, `髮`/`發` → `发`, `復`/`複` → `复`).
 
 Rust language projections use the same word boundaries, length limits and
 CJK query rules. For bare SQL token parity use

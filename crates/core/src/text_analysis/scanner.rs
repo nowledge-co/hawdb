@@ -727,4 +727,45 @@ mod tests {
             vec!["あい"]
         );
     }
+
+    #[test]
+    fn korean_particle_homograph_jeju_bidirectional_terms() {
+        // Frozen tag 16 / v14 particle stripping: bare "제주도" strips 1-syllable
+        // "-도" -> "제주" (dropping the "주도" bigram), while "제주도를" strips
+        // "-를" -> "제주도" (retaining "주도").
+        let cases = [
+            (
+                "제주",
+                false,
+                vec![("제", "제"), ("제주", "제주"), ("주", "주")],
+            ),
+            ("제주", true, vec![("제주", "제주")]),
+            (
+                "제주도",
+                false,
+                vec![("제", "제"), ("제주", "제주"), ("주", "주")],
+            ),
+            ("제주도", true, vec![("제주", "제주")]),
+            (
+                "제주도를",
+                false,
+                vec![
+                    ("제", "제"),
+                    ("제주", "제주"),
+                    ("주", "주"),
+                    ("주도", "주도"),
+                    ("도", "도"),
+                ],
+            ),
+            ("제주도를", true, vec![("제주", "제주"), ("주도", "주도")]),
+        ];
+        for (input, query, expected) in cases {
+            let actual = scan_tokens(SearchLanguage::Korean, input, query);
+            let want: Vec<(String, String)> = expected
+                .into_iter()
+                .map(|(s, t)| (s.to_owned(), t.to_owned()))
+                .collect();
+            assert_eq!(actual, want, "input={input:?} query={query}");
+        }
+    }
 }
