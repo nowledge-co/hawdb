@@ -863,14 +863,36 @@ impl AppendGenerationReader {
             }
             _ => None,
         };
+        if let Some(hit_mask) = probe.as_ref().and_then(partition_index::Probe::hit_mask) {
+            let mut remaining = hit_mask;
+            let mut cursor = 0usize;
+            while remaining != 0 {
+                if rows.len() == max_rows {
+                    return Ok(AppendSegmentReadOutput { rows, report });
+                }
+                let ordinal = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                report.segments_pruned += ordinal - cursor;
+                cursor = ordinal + 1;
+                let (read, _) = self.segments[ordinal].read_partition_located(
+                    table,
+                    partition,
+                    after,
+                    max_rows - rows.len(),
+                    max_payload_bytes.saturating_sub(report.output_payload_bytes),
+                )?;
+                report.merge(read.report);
+                rows.extend(read.rows);
+            }
+            if rows.len() < max_rows {
+                report.segments_pruned += self.segments.len() - cursor;
+            }
+            return Ok(AppendSegmentReadOutput { rows, report });
+        }
         for (ordinal, segment) in self.segments.iter().enumerate() {
             if rows.len() == max_rows {
                 // A LIMIT can stop before later segments containing this key.
                 return Ok(AppendSegmentReadOutput { rows, report });
-            }
-            if probe.as_ref().is_some_and(|p| p.excludes(ordinal)) {
-                report.segments_pruned += 1;
-                continue;
             }
             let (read, anchor) = segment.read_partition_located(
                 table,
@@ -886,7 +908,7 @@ impl AppendGenerationReader {
             rows.extend(read.rows);
         }
         if let Some(probe) = probe {
-            probe.complete(self.segments.len());
+            probe.complete(self.segments.len(), table, partition);
         }
         Ok(AppendSegmentReadOutput { rows, report })
     }
@@ -1438,6 +1460,18 @@ mod tests {
                 assert_eq!(history.rows, vec![row(1), row(3)]);
                 assert_eq!(history.report.segments_examined, 2);
                 assert_eq!(history.report.segments_pruned, 2);
+                let limited_alpha = read(&reader, None, 1);
+                assert_eq!(limited_alpha.rows, vec![row(1)]);
+                assert_eq!(limited_alpha.report.segments_examined, 1);
+                // Segment 0 hits the result cache populated by the first LIMIT 1 read above.
+                assert_eq!(limited_alpha.report.segments_pruned, 1);
+                let beta = RelationalKey(vec![RelationalValue::Text("beta".into())]);
+                let beta_full = reader.read_partition("events", &beta, None, 10).unwrap();
+                assert_eq!(beta_full.rows.len(), 2);
+                let beta_limited = reader.read_partition("events", &beta, None, 1).unwrap();
+                assert_eq!(beta_limited.rows.len(), 1);
+                assert_eq!(beta_limited.report.segments_examined, 1);
+                assert_eq!(beta_limited.report.segments_pruned, 1);
                 assert!(read(&reader, Some(3), 10).rows.is_empty());
                 assert!(read(&reader, None, 0).rows.is_empty());
                 assert!(reader
