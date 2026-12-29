@@ -1077,6 +1077,7 @@ fn parallel_three_plane_embedded_store_open_with_search_projection() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn apply_schema_migration_registries_and_column_defaults_reopen_idempotently() {
     use crate::embedded_store::{EmbeddedStore, EmbeddedStoreOpenOptions, GraphMode};
