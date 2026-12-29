@@ -389,15 +389,29 @@ pub fn encode_binary_wal_record(entry: &WalEntry, commit_epoch: u64) -> Result<V
 }
 
 pub(crate) fn encode_binary_wal_single(lsn: u64, op: &WalOp, commit_epoch: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_binary_wal_single_into(lsn, op, commit_epoch, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn encode_binary_wal_single_into(
+    lsn: u64,
+    op: &WalOp,
+    commit_epoch: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     validate_wal_op_values(std::slice::from_ref(op))?;
-    let mut out = Vec::with_capacity(64);
+    out.clear();
+    if out.capacity() < 64 {
+        out.reserve(64);
+    }
     out.extend_from_slice(&lsn.to_le_bytes());
     out.push(RECORD_KIND_SINGLE);
     out.extend_from_slice(&commit_epoch.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes());
     let mut buffers = MessageEncodeBuffers::default();
-    encode_op_frame(op, &mut out, &mut buffers)?;
-    Ok(out)
+    encode_op_frame(op, out, &mut buffers)?;
+    Ok(())
 }
 
 pub(crate) fn encode_binary_wal_batch(
@@ -405,19 +419,33 @@ pub(crate) fn encode_binary_wal_batch(
     ops: &[WalOp],
     commit_epoch: u64,
 ) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_binary_wal_batch_into(lsn, ops, commit_epoch, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn encode_binary_wal_batch_into(
+    lsn: u64,
+    ops: &[WalOp],
+    commit_epoch: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     validate_wal_op_values(ops)?;
     let count = u32::try_from(ops.len())
         .map_err(|_| HawDBError::Storage("WAL operation count overflows u32".into()))?;
-    let mut out = Vec::with_capacity(64);
+    out.clear();
+    if out.capacity() < 64 {
+        out.reserve(64);
+    }
     out.extend_from_slice(&lsn.to_le_bytes());
     out.push(RECORD_KIND_BATCH);
     out.extend_from_slice(&commit_epoch.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     let mut buffers = MessageEncodeBuffers::default();
     for op in ops {
-        encode_op_frame(op, &mut out, &mut buffers)?;
+        encode_op_frame(op, out, &mut buffers)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub fn decode_binary_wal_record(bytes: &[u8]) -> Result<BinaryWalRecordDecode> {
@@ -2481,5 +2509,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn encode_binary_wal_into_matches_allocating_and_clears_prior_bytes() {
+        let ops = vec![
+            WalOp::CreateNode {
+                id: NodeId(1),
+                label: "Person".into(),
+                properties: BTreeMap::from([("name".into(), Value::String("Ada".into()))]),
+            },
+            WalOp::CreateRelationship {
+                id: RelId(2),
+                source: NodeId(1),
+                target: NodeId(1),
+                rel_type: "SELF".into(),
+                properties: BTreeMap::new(),
+            },
+        ];
+        let mut scratch = vec![0xaa; 512];
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+
+        let expected_single = encode_binary_wal_single(7, &ops[0], 11).unwrap();
+        encode_binary_wal_single_into(7, &ops[0], 11, &mut scratch).unwrap();
+        assert_eq!(scratch, expected_single);
+        assert_eq!(scratch.as_ptr(), ptr_before);
+        assert_eq!(scratch.capacity(), cap_before);
+
+        let expected_batch = encode_binary_wal_batch(8, &ops, 12).unwrap();
+        encode_binary_wal_batch_into(8, &ops, 12, &mut scratch).unwrap();
+        assert_eq!(scratch, expected_batch);
+        assert_eq!(scratch.as_ptr(), ptr_before);
+        assert_eq!(scratch.capacity(), cap_before);
     }
 }
