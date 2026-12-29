@@ -278,6 +278,29 @@ impl JoinAdapter<'_, '_, '_> {
         Ok(false)
     }
 
+    /// Like [`AdmittedHashJoinAdapter::visit_candidate`] for fused resident
+    /// node-scan probes where `probe` binds only `self.key` and `build` is
+    /// right-wins on `self.key`, so no probe `Binding` or `NodeRecord` needs
+    /// to be allocated (#2341).
+    fn visit_candidate_key_only(
+        &mut self,
+        probe_id: u64,
+        build: &Binding,
+    ) -> Result<AdmittedHashJoinCandidate> {
+        runtime_checkpoint(self.runtime.context.task_context)?;
+        let build_id = build.nodes.get(self.key).map(|node| node.id.0);
+        if build_id != Some(probe_id) {
+            return Ok(AdmittedHashJoinCandidate::rejected());
+        }
+        let _lease = self.runtime.account.reserve(binding_memory_bytes(build))?;
+        let row = build.clone();
+        if !self.residual.is_empty() && !self.joined_holds(&row)? {
+            return Ok(AdmittedHashJoinCandidate::rejected());
+        }
+        let control = self.append_owned(row)?;
+        Ok(AdmittedHashJoinCandidate::matched(control))
+    }
+
     /// The input row with this program's variables NULL.
     fn pad(&mut self, probe: &Binding) -> Result<AdmittedHashJoinControl> {
         let _lease = self.runtime.account.reserve(
@@ -507,79 +530,151 @@ pub(super) fn stream_graph_match_hash_join(
         keys = None;
         keys_lease.reset();
     }
-    let source_control = source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
-        for mut probe in batch {
+    let fused_target = if !table.is_spilled()
+        && !table.should_spill_in_memory()
+        && !program.optional
+        && probe_conjuncts == 0
+        && program.imports[0].column == join.key
+        && source.allows_fused_resident_node_scan()
+        && !store.is_out_of_core()
+        && store.supports_projected_node_scans()
+        && !context
+            .task_context
+            .is_some_and(hawdb_core::RuntimeTaskContext::has_work_limit)
+        && context.observer.seed_graph_scoring_input().is_none()
+    {
+        fused_hash_join_probe_target(
+            input,
+            &join.key,
+            drop_import_column,
+            context.catalog,
+            store,
+            context.memory.query_memory_bytes.get(),
+        )
+    } else {
+        None
+    };
+    let source_control = if let Some((scan_plan, label_id)) = fused_target {
+        if !std::ptr::eq(scan_plan, input) {
+            context.observer.record_operator_start(input);
+        }
+        context.observer.record_operator_start(scan_plan);
+        let scan_account = context
+            .memory_ledger
+            .account_static_with_budget_option(
+                QueryMemoryClass::ExternalRead,
+                "NodeProjectionScanExec",
+                context.memory.query_memory_bytes,
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+            )
+            .with_retained_state(account.clone());
+        let scan = store.scan_nodes_with_filter_pruning_admitted(
+            context.catalog,
+            label_id,
+            None,
+            &mut |bytes| admit_graph_read(&scan_account, context.task_context, bytes),
+        )?;
+        context.observer.record_scan_pruning_report(scan.report);
+        let mut scanned_rows = 0usize;
+        let mut control = BatchControl::Continue;
+        for node in scan.nodes {
             runtime_checkpoint(context.task_context)?;
-            for name in &program.introduced {
-                probe.nodes.discard(name);
-                probe.relationships.discard(name);
-                probe.values.remove(name);
-            }
-            let has_build_key = |id: u64| {
-                if let Some(set) = keys.as_ref() {
-                    set.contains(&id)
-                } else if !table.is_spilled() {
-                    table.contains_in_memory_match(adapter.hash(id), |build| {
-                        build
-                            .nodes
-                            .get(&join.key)
-                            .is_some_and(|node| node.id.0 == id)
-                    })
-                } else {
-                    false
-                }
-            };
-            let control = match probe_key(&probe, adapter.import)? {
-                Some((id, _)) if has_build_key(id) => {
-                    if adapter.probe_rejected(&probe)? {
-                        adapter.visit_unmatched(&probe)?
-                    } else {
-                        table.push_probe(
-                            AdmittedHashJoinRecord {
-                                hash: adapter.hash(id),
-                                binding: probe,
-                            },
-                            &mut adapter,
-                        )?
-                    }
-                }
-                Some((id, from_column)) if keys.is_none() && table.is_spilled() => {
-                    if from_column && !node_exists(store, &runtime, NodeId(id))? {
-                        return Err(HawDBError::Execution(
-                            "bound node disappeared during MATCH".to_string(),
-                        ));
-                    }
-                    if adapter.probe_rejected(&probe)? {
-                        adapter.visit_unmatched(&probe)?
-                    } else {
-                        table.push_probe(
-                            AdmittedHashJoinRecord {
-                                hash: adapter.hash(id),
-                                binding: probe,
-                            },
-                            &mut adapter,
-                        )?
-                    }
-                }
-                Some((id, from_column)) => {
-                    // The per-row program reads every imported node first and
-                    // fails when the snapshot lacks it; the build read every
-                    // node it holds, so only a key outside it needs the check.
-                    if from_column && !node_exists(store, &runtime, NodeId(id))? {
-                        return Err(HawDBError::Execution(
-                            "bound node disappeared during MATCH".to_string(),
-                        ));
-                    }
-                    adapter.visit_unmatched(&probe)?
-                }
-                None => adapter.visit_unmatched(&probe)?,
-            };
-            if control == AdmittedHashJoinControl::Stop {
-                return Ok(BatchControl::Stop);
+            scanned_rows = scanned_rows.saturating_add(1);
+            let probe_id = node.as_ref().id.0;
+            let hash = adapter.hash(probe_id);
+            let probe_control = table.probe_in_memory_matches(hash, |build| {
+                adapter.visit_candidate_key_only(probe_id, build)
+            })?;
+            if probe_control == AdmittedHashJoinControl::Stop {
+                control = BatchControl::Stop;
+                break;
             }
         }
-        Ok(BatchControl::Continue)
-    })?;
+        context
+            .observer
+            .record_borrowed_node_projection_rows(scanned_rows);
+        context
+            .observer
+            .record_operator_output(scan_plan, scanned_rows);
+        if !std::ptr::eq(scan_plan, input) {
+            context.observer.record_operator_output(input, scanned_rows);
+        }
+        control
+    } else {
+        source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
+            for mut probe in batch {
+                runtime_checkpoint(context.task_context)?;
+                for name in &program.introduced {
+                    probe.nodes.discard(name);
+                    probe.relationships.discard(name);
+                    probe.values.remove(name);
+                }
+                let has_build_key = |id: u64| {
+                    if let Some(set) = keys.as_ref() {
+                        set.contains(&id)
+                    } else if !table.is_spilled() {
+                        table.contains_in_memory_match(adapter.hash(id), |build| {
+                            build
+                                .nodes
+                                .get(&join.key)
+                                .is_some_and(|node| node.id.0 == id)
+                        })
+                    } else {
+                        false
+                    }
+                };
+                let control = match probe_key(&probe, adapter.import)? {
+                    Some((id, _)) if has_build_key(id) => {
+                        if adapter.probe_rejected(&probe)? {
+                            adapter.visit_unmatched(&probe)?
+                        } else {
+                            table.push_probe(
+                                AdmittedHashJoinRecord {
+                                    hash: adapter.hash(id),
+                                    binding: probe,
+                                },
+                                &mut adapter,
+                            )?
+                        }
+                    }
+                    Some((id, from_column)) if keys.is_none() && table.is_spilled() => {
+                        if from_column && !node_exists(store, &runtime, NodeId(id))? {
+                            return Err(HawDBError::Execution(
+                                "bound node disappeared during MATCH".to_string(),
+                            ));
+                        }
+                        if adapter.probe_rejected(&probe)? {
+                            adapter.visit_unmatched(&probe)?
+                        } else {
+                            table.push_probe(
+                                AdmittedHashJoinRecord {
+                                    hash: adapter.hash(id),
+                                    binding: probe,
+                                },
+                                &mut adapter,
+                            )?
+                        }
+                    }
+                    Some((id, from_column)) => {
+                        // The per-row program reads every imported node first and
+                        // fails when the snapshot lacks it; the build read every
+                        // node it holds, so only a key outside it needs the check.
+                        if from_column && !node_exists(store, &runtime, NodeId(id))? {
+                            return Err(HawDBError::Execution(
+                                "bound node disappeared during MATCH".to_string(),
+                            ));
+                        }
+                        adapter.visit_unmatched(&probe)?
+                    }
+                    None => adapter.visit_unmatched(&probe)?,
+                };
+                if control == AdmittedHashJoinControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
+            }
+            Ok(BatchControl::Continue)
+        })?
+    };
     let control = if source_control == BatchControl::Stop {
         BatchControl::Stop
     } else {
@@ -595,6 +690,60 @@ pub(super) fn stream_graph_match_hash_join(
         return Ok(BatchControl::Stop);
     }
     Ok(control)
+}
+
+fn fused_hash_join_probe_target<'a>(
+    input: &'a PhysicalPlan,
+    key: &str,
+    drop_import_column: bool,
+    catalog: &hawdb_core::Catalog,
+    store: &dyn GraphExecutionRead,
+    scan_budget_bytes: usize,
+) -> Option<(&'a PhysicalPlan, Option<hawdb_core::LabelId>)> {
+    // Cypher `MATCH (f:Person) WITH f MATCH (f)-...` wraps the scan in a
+    // single pass-through `ProjectExec { items: [f -> Variable("f")] }`.
+    // Only unwrap it when `drop_import_column` is true; otherwise the unfused
+    // path keeps the projected value column `values[key]` on every output row.
+    let scan_plan = match input {
+        PhysicalPlan::ProjectExec {
+            items,
+            input: inner,
+        } if drop_import_column
+            && items.len() == 1
+            && items[0].name == key
+            && matches!(
+                &items[0].expression,
+                hawdb_plan_cypher::ProjectionExpression::Variable { variable } if variable == key
+            ) =>
+        {
+            inner.as_ref()
+        }
+        other => other,
+    };
+    let (variable, label) = match scan_plan {
+        PhysicalPlan::SeqNodeScan { variable, label } => (variable.as_str(), label.as_str()),
+        PhysicalPlan::NodeProjectionScanExec {
+            variable,
+            label,
+            access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+            predicate: None,
+            items,
+            ..
+        } if items.is_empty() => (variable.as_str(), label.as_str()),
+        _ => return None,
+    };
+    if variable != key {
+        return None;
+    }
+    let label_id = crate::scan::exact_scan_label_id(catalog, label)?;
+    if store
+        .node_count_for_label(label_id)
+        .saturating_mul(std::mem::size_of::<&NodeRecord>())
+        > scan_budget_bytes
+    {
+        return None;
+    }
+    Some((scan_plan, label_id))
 }
 
 fn binding_memory_bytes_without_value_key(binding: &Binding, skip: &str) -> usize {

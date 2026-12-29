@@ -475,6 +475,32 @@ impl<'a> AdmittedHashJoin<'a> {
         self.build_run.is_none() && self.table.hashed_values(hash).any(predicate)
     }
 
+    /// Whether the build side is still in memory and has hit the spill trigger.
+    pub(crate) fn should_spill_in_memory(&mut self) -> bool {
+        self.build_run.is_none() && self.tracker.should_spill(0, self.task_context)
+    }
+
+    /// Probes an in-memory build partition directly by key hash without
+    /// constructing a probe `Binding` or spilling (#2341).
+    pub(crate) fn probe_in_memory_matches(
+        &mut self,
+        hash: u64,
+        mut visit: impl FnMut(&Binding) -> Result<AdmittedHashJoinCandidate>,
+    ) -> Result<AdmittedHashJoinControl> {
+        debug_assert!(self.build_finished && self.build_run.is_none());
+        runtime_checkpoint(self.task_context)?;
+        self.work.input_rows = self.work.input_rows.saturating_add(1);
+        for build in self.table.hashed_values(hash) {
+            runtime_checkpoint(self.task_context)?;
+            self.work.candidate_rows = self.work.candidate_rows.saturating_add(1);
+            let candidate = visit(build)?;
+            if candidate.control == AdmittedHashJoinControl::Stop {
+                return Ok(candidate.control);
+            }
+        }
+        Ok(AdmittedHashJoinControl::Continue)
+    }
+
     /// Current live tracked bytes held by this hash join's operator account and
     /// spill staging buffer.
     pub fn current_tracked_bytes(&self) -> usize {
