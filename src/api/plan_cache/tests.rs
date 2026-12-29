@@ -1612,3 +1612,152 @@ fn cached_environment_key_reuses_arc_on_hits_and_invalidates_on_ddl_index_stats_
         after_growth.optimizer_environment
     );
 }
+
+#[test]
+fn arc_physical_plan_shares_slotless_hits_isolates_slots_explain_analyze_and_accounting() {
+    let mut db = crate::Database::new();
+    for id in 0..10_i64 {
+        db.query(&format!("CREATE (:Item {{id: {id}, score: {id}}})"))
+            .unwrap();
+    }
+
+    // 1. Slotless query shares the exact cached Arc<PhysicalPlan> on miss and hits.
+    let slotless = "MATCH (n:Item) WHERE n.score >= 5 RETURN n.id ORDER BY n.id";
+    let slotless_stmt = cypher::parse(slotless).unwrap();
+    let miss = db
+        .optimized_query_plan_with_access_control_and_trace_mode(
+            slotless,
+            &slotless_stmt,
+            &BTreeMap::new(),
+            None,
+            PlanTraceMode::Template,
+        )
+        .unwrap();
+    assert_eq!(miss.plan_cache_lookup, PlanCacheLookup::Miss);
+    let hit1 = db
+        .optimized_query_plan_with_access_control_and_trace_mode(
+            slotless,
+            &slotless_stmt,
+            &BTreeMap::new(),
+            None,
+            PlanTraceMode::Template,
+        )
+        .unwrap();
+    assert_eq!(hit1.plan_cache_lookup, PlanCacheLookup::Hit);
+    let hit2 = db
+        .optimized_query_plan_with_access_control_and_trace_mode(
+            slotless,
+            &slotless_stmt,
+            &BTreeMap::new(),
+            None,
+            PlanTraceMode::Template,
+        )
+        .unwrap();
+    assert_eq!(hit2.plan_cache_lookup, PlanCacheLookup::Hit);
+    assert!(Arc::ptr_eq(&miss.physical_plan, &hit1.physical_plan));
+    assert!(Arc::ptr_eq(&hit1.physical_plan, &hit2.physical_plan));
+
+    // 2. Concurrent read-only execution over the shared Arc<PhysicalPlan> stays isolated
+    //    (each execution builds its own QueryExecutionObserver address map).
+    let runtime = db.runtime.get().unwrap();
+    let shared_plan = Arc::clone(&hit1.physical_plan);
+    let results: Vec<Vec<usize>> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let plan = Arc::clone(&shared_plan);
+                let store = &runtime.store;
+                let catalog = &runtime.catalog;
+                let mem = &db.config.execution_memory;
+                scope.spawn(move || {
+                    let mut external = crate::executor::NoExternalReadOperator;
+                    let profiled = crate::executor::execute_with_request(
+                        crate::executor::ExecutionRequest::new(&plan, &BTreeMap::new(), mem),
+                        crate::executor::ExecutionResources::read_only(
+                            catalog,
+                            store,
+                            &mut external,
+                        ),
+                    )
+                    .unwrap();
+                    assert_eq!(profiled.rows.len(), 5);
+                    profiled
+                        .profile
+                        .operator_cardinality_profiles
+                        .iter()
+                        .filter_map(|p| p.actual_rows)
+                        .collect()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    drop(runtime);
+
+    // Serial EXPLAIN ANALYZE also stays exact across repeated hits on the shared Arc.
+    let ea1 = db.explain_analyze_query(slotless).unwrap();
+    let ea2 = db.explain_analyze_query(slotless).unwrap();
+    assert_eq!(ea1.plan_cache_lookup, PlanCacheLookup::Hit);
+    assert_eq!(ea2.plan_cache_lookup, PlanCacheLookup::Hit);
+    assert_eq!(
+        ea1.execution_profile.operator_cardinality_profiles,
+        ea2.execution_profile.operator_cardinality_profiles
+    );
+    assert_eq!(ea1.output.rows.len(), 5);
+
+    // 3. Parameterized query with slots returns distinct Arc instances without mutating template.
+    let parameterized = "MATCH (n:Item) WHERE n.score = $s RETURN n.id AS id ORDER BY n.id";
+    let param_stmt = cypher::parse(parameterized).unwrap();
+    let p_low = BTreeMap::from([("s".into(), Value::Int(2))]);
+    let p_high = BTreeMap::from([("s".into(), Value::Int(8))]);
+    let p_miss = db
+        .optimized_query_plan_with_access_control_and_trace_mode(
+            parameterized,
+            &param_stmt,
+            &p_low,
+            None,
+            PlanTraceMode::Template,
+        )
+        .unwrap();
+    let p_hit = db
+        .optimized_query_plan_with_access_control_and_trace_mode(
+            parameterized,
+            &param_stmt,
+            &p_high,
+            None,
+            PlanTraceMode::Template,
+        )
+        .unwrap();
+    assert_eq!(p_miss.plan_cache_lookup, PlanCacheLookup::Miss);
+    assert_eq!(p_hit.plan_cache_lookup, PlanCacheLookup::Hit);
+    assert!(!Arc::ptr_eq(&p_miss.physical_plan, &p_hit.physical_plan));
+    assert_eq!(
+        db.query_with_params(parameterized, &p_low)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.get("id").cloned().unwrap())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(2)]
+    );
+    assert_eq!(
+        db.query_with_params(parameterized, &p_high)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.get("id").cloned().unwrap())
+            .collect::<Vec<_>>(),
+        vec![Value::Int(8)]
+    );
+
+    // 4. PlanCache weighted accounting stays positive while populated and resets cleanly on eviction.
+    let runtime = db.runtime.get().unwrap();
+    let charged = runtime.plan_cache.borrow().charged_bytes().unwrap();
+    assert!(charged > 0);
+    assert!(runtime.plan_cache.borrow().stats().entries >= 2);
+    *runtime.plan_cache.borrow_mut() = PlanCache::with_byte_limit(Some(0), Some(0));
+    assert_eq!(runtime.plan_cache.borrow().charged_bytes().unwrap(), 0);
+    assert_eq!(runtime.plan_cache.borrow().stats().entries, 0);
+}

@@ -105,7 +105,7 @@ pub(super) struct OptimizedQueryPlan {
     // Request-owned, never retained in a shared plan-cache entry. The recorder
     // takes this after planning so cache hits preserve the current text hash.
     pub(super) query_identity: Option<hawdb_query::QueryIdentity>,
-    pub(super) physical_plan: PhysicalPlan,
+    pub(super) physical_plan: Arc<PhysicalPlan>,
     pub(super) output_columns: Option<Arc<[String]>>,
     pub(super) trace: DeferredPlanTrace,
     pub(super) cardinality_estimate_scope: PlanCardinalityEstimateScope,
@@ -213,7 +213,7 @@ impl OptimizedQueryPlan {
         &mut self,
         definition: &hawdb_core::VectorIndexDescriptor,
     ) -> Result<()> {
-        self.physical_plan.bind_vector_explain_metric(definition)?;
+        Arc::make_mut(&mut self.physical_plan).bind_vector_explain_metric(definition)?;
         if matches!(self.trace, DeferredPlanTrace::CachedHit { .. }) {
             let materialized = self.take_trace();
             self.trace = DeferredPlanTrace::Materialized(Box::new(materialized));
@@ -240,7 +240,7 @@ impl OptimizedQueryPlan {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CachedPlan {
-    physical_template: PhysicalPlan,
+    physical_template: Arc<PhysicalPlan>,
     output_columns: Option<Arc<[String]>>,
     trace: OptimizerTrace,
     has_parameter_slots: bool,
@@ -424,17 +424,25 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
             .borrow_mut()
             .get(&lookup_key as &dyn PlanCacheKeyRef);
         if let Some(cached) = cached {
-            let mut physical_plan = bind_physical_plan_parameters(
-                &cached.physical_template,
-                execution_parameters.as_ref(),
-                cached.has_parameter_slots,
-            )?;
-            if cached.has_source_regexes && !cached.has_parameter_slots {
-                prepare_physical_regexes_for_execution(&mut physical_plan)?;
-            }
-            if let Some(scoring) = context.scoring {
-                scoring.rebind(&mut physical_plan)?;
-            }
+            let can_share_template = !cached.has_parameter_slots
+                && !cached.has_source_regexes
+                && context.scoring.is_none();
+            let physical_plan = if can_share_template {
+                Arc::clone(&cached.physical_template)
+            } else {
+                let mut physical_plan = bind_physical_plan_parameters(
+                    &cached.physical_template,
+                    execution_parameters.as_ref(),
+                    cached.has_parameter_slots,
+                )?;
+                if cached.has_source_regexes && !cached.has_parameter_slots {
+                    prepare_physical_regexes_for_execution(&mut physical_plan)?;
+                }
+                if let Some(scoring) = context.scoring {
+                    scoring.rebind(&mut physical_plan)?;
+                }
+                Arc::new(physical_plan)
+            };
             let trace = match trace_mode {
                 PlanTraceMode::Template => DeferredPlanTrace::CachedHit {
                     cached: Arc::clone(&cached),
@@ -569,14 +577,22 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
         .as_ref()
         .is_some_and(|parameterized| parameterized.slot_count() > 0)
         || (cache_mode == PlanCacheMode::Use && context.access_control.is_some());
-    let mut physical_plan = bind_physical_plan_parameters(
-        &physical_template,
-        execution_parameters.as_ref(),
-        has_parameter_slots,
-    )?;
-    if let Some(scoring) = context.scoring {
-        scoring.rebind(&mut physical_plan)?;
-    }
+    let can_share_miss = physical_cache_mode == PlanCacheMode::Use
+        && !has_parameter_slots
+        && context.scoring.is_none();
+    let mut physical_plan = if can_share_miss {
+        None
+    } else {
+        let mut plan = bind_physical_plan_parameters(
+            &physical_template,
+            execution_parameters.as_ref(),
+            has_parameter_slots,
+        )?;
+        if let Some(scoring) = context.scoring {
+            scoring.rebind(&mut plan)?;
+        }
+        Some(Arc::new(plan))
+    };
     if let Some(parameterized) = &parameterized {
         trace.decisions.push(format!(
             "parameterized plan template: slots={} exact_variants={}",
@@ -589,11 +605,12 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
         refresh_materialized_plan_trace(&mut cached_trace, &physical_template);
         cached_trace
     });
+    let plan_for_trace = physical_plan.as_deref().unwrap_or(&physical_template);
     match trace_mode {
-        PlanTraceMode::Template => refresh_materialized_plan_trace(&mut trace, &physical_plan),
+        PlanTraceMode::Template => refresh_materialized_plan_trace(&mut trace, plan_for_trace),
         PlanTraceMode::Bound => query_optimizer.refresh_trace_for_physical_plan(
             &mut trace,
-            &physical_plan,
+            plan_for_trace,
             &catalog_access.catalog,
         ),
     }
@@ -614,7 +631,7 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
             statistics_values: statistics_parameters.classes,
         };
         let mut cached = Arc::new(CachedPlan {
-            physical_template,
+            physical_template: Arc::new(physical_template),
             output_columns: output_columns.clone(),
             trace: cached_trace.expect("cached trace exists in physical cache use mode"),
             has_parameter_slots,
@@ -630,12 +647,21 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
             // Keep the cached owner immutable and bounded. Regex programs belong
             // only to execution clones; their validated sources remain cacheable.
             let source_template = Arc::get_mut(&mut cached).expect("new cache owner is exclusive");
-            source_template.has_source_regexes =
-                prepare_physical_plan_for_cache(&mut source_template.physical_template)?;
+            let template_mut = Arc::get_mut(&mut source_template.physical_template)
+                .expect("new template owner is exclusive");
+            if physical_plan.is_none() {
+                // Keep compiled regex programs intact for this execution before
+                // stripping the cached template copy.
+                physical_plan = Some(Arc::new(template_mut.clone()));
+            }
+            source_template.has_source_regexes = prepare_physical_plan_for_cache(template_mut)?;
             charged = key
                 .retained_heap_bytes()
                 .and_then(|key_bytes| key_bytes.checked_add(cached.retained_heap_bytes()?));
         }
+        let shared_plan = physical_plan
+            .take()
+            .unwrap_or_else(|| Arc::clone(&cached.physical_template));
         if let Some(charged) = charged {
             let admitted = context
                 .cache
@@ -659,7 +685,7 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
         return Ok(OptimizedQueryPlan {
             query_identity: Some(query_identity),
             output_columns,
-            physical_plan,
+            physical_plan: shared_plan,
             trace: DeferredPlanTrace::Materialized(Box::new(trace)),
             cardinality_estimate_scope: match trace_mode {
                 PlanTraceMode::Template => PlanCardinalityEstimateScope::TemplatePlan,
@@ -679,7 +705,7 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
         return Ok(OptimizedQueryPlan {
             query_identity: Some(query_identity),
             output_columns,
-            physical_plan,
+            physical_plan: physical_plan.expect("bypass mode always binds an owned plan"),
             trace: DeferredPlanTrace::Materialized(Box::new(trace)),
             cardinality_estimate_scope: PlanCardinalityEstimateScope::BoundPlan,
             plan_cache_lookup: PlanCacheLookup::Bypass(reason),

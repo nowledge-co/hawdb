@@ -1364,7 +1364,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             self.optimized_explain_query_plan(cypher_text, &statement, parameters)?;
         let trace = optimized.take_trace();
         Ok(ExplainOutput {
-            physical_plan: optimized.physical_plan,
+            physical_plan: Arc::unwrap_or_clone(optimized.physical_plan),
             trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
