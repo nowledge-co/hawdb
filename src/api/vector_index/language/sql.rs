@@ -133,8 +133,14 @@ impl VectorIndexReadTransaction {
                 VectorIndexSqlExecution {
                     memory_ledger: &canonical_memory,
                     state: self.source.store.relational_state(),
-                    row_mode: hawdb_relational::row_runtime::RelationalRowReadMode::Store(
-                        &self.source.store,
+                    read_modes: hawdb_relational::query::RelationalQueryReadModes::new(
+                        crate::api::relational_index_read_mode(
+                            self.source.store.relational_index_mode(),
+                            &self.source.store,
+                        ),
+                        hawdb_relational::row_runtime::RelationalRowReadMode::Store(
+                            &self.source.store,
+                        ),
                     ),
                     resources: crate::api::relational_query_resource_context(
                         &self.source.config,
@@ -195,8 +201,12 @@ impl VectorIndexReadTransaction {
             VectorIndexSqlExecution {
                 memory_ledger: &canonical_memory,
                 state: self.source.store.relational_state(),
-                row_mode: hawdb_relational::row_runtime::RelationalRowReadMode::Store(
-                    &self.source.store,
+                read_modes: hawdb_relational::query::RelationalQueryReadModes::new(
+                    crate::api::relational_index_read_mode(
+                        self.source.store.relational_index_mode(),
+                        &self.source.store,
+                    ),
+                    hawdb_relational::row_runtime::RelationalRowReadMode::Store(&self.source.store),
                 ),
                 resources: crate::api::relational_query_resource_context(
                     &self.source.config,

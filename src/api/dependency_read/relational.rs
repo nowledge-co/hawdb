@@ -78,7 +78,21 @@ pub(in crate::api) fn collect_transaction(
                 .and_then(|schema| schema.materialized_view.as_deref())
                 .map(|definition| definition.source.clone());
             match source {
-                Some(source) => record(dependencies, VersionKey::ReadRelationalTableDomain(source)),
+                Some(source) => {
+                    record(dependencies, VersionKey::ReadRelationalTableDomain(source))?;
+                    if select.joins.len() > MAX_KEY_COLUMNS {
+                        return Err(refusal("unbounded joined text_search transaction SELECT"));
+                    }
+                    for join in &select.joins {
+                        record(
+                            dependencies,
+                            VersionKey::ReadRelationalTableDomain(
+                                transaction_schema(state, &join.table)?.name.clone(),
+                            ),
+                        )?;
+                    }
+                    Ok(())
+                }
                 None => record(dependencies, VersionKey::Database),
             }
         }

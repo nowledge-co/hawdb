@@ -968,7 +968,13 @@ fn vector_index_exact_sql_hands_one_memory_ledger_to_output() {
     let ledger = QueryMemoryLedger::new(NonZeroUsize::new(MEMORY_BYTES).unwrap());
     let execution = || VectorIndexSqlExecution {
         state: read.source.store.relational_state(),
-        row_mode: hawdb_relational::row_runtime::RelationalRowReadMode::Store(&read.source.store),
+        read_modes: hawdb_relational::query::RelationalQueryReadModes::new(
+            crate::api::relational_index_read_mode(
+                read.source.store.relational_index_mode(),
+                &read.source.store,
+            ),
+            hawdb_relational::row_runtime::RelationalRowReadMode::Store(&read.source.store),
+        ),
         resources: crate::api::relational_query_resource_context(
             &read.source.config,
             Some(10),
