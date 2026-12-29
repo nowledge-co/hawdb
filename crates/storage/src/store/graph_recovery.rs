@@ -52,7 +52,78 @@ mod checkpoint_native_decode_tests;
 #[path = "graph_recovery/checkpoint_native_decode_related_tests.rs"]
 mod checkpoint_native_decode_related_tests;
 
+/// Tracks per-batch ids without allocating a `BTreeSet` when ids arrive in
+/// strictly ascending order (#2161). On the first out-of-order id (`id < prev`),
+/// backfills every prior id from the caller's slice before inserting `id` so
+/// duplicates against earlier items are never missed.
+enum BatchIdTracker<T: Copy + Ord> {
+    Monotonic { last: Option<T> },
+    Set(BTreeSet<T>),
+}
+
+impl<T: Copy + Ord> BatchIdTracker<T> {
+    fn new() -> Self {
+        Self::Monotonic { last: None }
+    }
+
+    fn insert_with_backfill<R>(&mut self, id: T, prior_slice: &[R], id_of: fn(&R) -> T) -> bool {
+        match self {
+            Self::Monotonic { last: None } => {
+                *self = Self::Monotonic { last: Some(id) };
+                true
+            }
+            Self::Monotonic { last: Some(prev) } => match id.cmp(prev) {
+                std::cmp::Ordering::Greater => {
+                    *prev = id;
+                    true
+                }
+                std::cmp::Ordering::Equal => false,
+                std::cmp::Ordering::Less => {
+                    let mut set: BTreeSet<T> = prior_slice.iter().map(id_of).collect();
+                    let inserted = set.insert(id);
+                    *self = Self::Set(set);
+                    inserted
+                }
+            },
+            Self::Set(set) => set.insert(id),
+        }
+    }
+
+    fn contains<R>(&self, id: T, all_items: &[R], id_of: fn(&R) -> T) -> bool {
+        match self {
+            Self::Monotonic { last: None } => false,
+            Self::Monotonic { last: Some(prev) } => {
+                if id > *prev {
+                    false
+                } else {
+                    all_items.binary_search_by_key(&id, id_of).is_ok()
+                }
+            }
+            Self::Set(set) => set.contains(&id),
+        }
+    }
+}
+
 impl GraphStore {
+    fn relationship_exists(&self, id: RelId) -> Result<bool> {
+        if self.relationship_tombstones.contains(&id) {
+            return Ok(false);
+        }
+        if self.relationships.contains_key(&id) {
+            return Ok(true);
+        }
+        Ok(self
+            .canonical_base
+            .as_ref()
+            .map(|reader| {
+                reader
+                    .relationship_identity(id)
+                    .map_err(canonical_segment_error)
+            })
+            .transpose()?
+            .is_some())
+    }
+
     pub fn import_graph_snapshot_rows(
         &mut self,
         catalog: &mut Catalog,
@@ -96,40 +167,46 @@ impl GraphStore {
         relationships: Vec<GraphSnapshotRelationshipImport>,
         apply_creation_defaults: bool,
     ) -> Result<()> {
-        let mut node_ids = BTreeSet::new();
-        for (id, label, _) in &nodes {
+        let node_id_of = |row: &GraphSnapshotNodeImport| row.0;
+        let rel_id_of = |row: &GraphSnapshotRelationshipImport| row.0;
+        let mut node_ids = BatchIdTracker::new();
+        for (idx, (id, label, _)) in nodes.iter().enumerate() {
             if label.is_empty() {
                 return Err(HawDBError::Storage(
                     "HawDB Lightning initial import node label is empty".to_string(),
                 ));
             }
-            if !node_ids.insert(*id) || self.contains_node(*id)? {
+            if !node_ids.insert_with_backfill(*id, &nodes[..idx], node_id_of)
+                || self.contains_node(*id)?
+            {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import duplicate node id {}",
                     id.0
                 )));
             }
         }
-        let mut relationship_ids = BTreeSet::new();
-        for (id, source, target, rel_type, _) in &relationships {
+        let mut relationship_ids = BatchIdTracker::new();
+        for (idx, (id, source, target, rel_type, _)) in relationships.iter().enumerate() {
             if rel_type.is_empty() {
                 return Err(HawDBError::Storage(
                     "HawDB Lightning initial import relationship type is empty".to_string(),
                 ));
             }
-            if !relationship_ids.insert(*id) || self.relationship_owned(*id)?.is_some() {
+            if !relationship_ids.insert_with_backfill(*id, &relationships[..idx], rel_id_of)
+                || self.relationship_exists(*id)?
+            {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import duplicate relationship id {}",
                     id.0
                 )));
             }
-            if !node_ids.contains(source) && !self.contains_node(*source)? {
+            if !node_ids.contains(*source, &nodes, node_id_of) && !self.contains_node(*source)? {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import relationship {} references missing source node {}",
                     id.0, source.0
                 )));
             }
-            if !node_ids.contains(target) && !self.contains_node(*target)? {
+            if !node_ids.contains(*target, &nodes, node_id_of) && !self.contains_node(*target)? {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import relationship {} references missing target node {}",
                     id.0, target.0
@@ -1574,5 +1651,127 @@ fn reject_wal_source_corruption<T>(
             record_start,
             reason,
         )
+    }
+}
+
+#[cfg(test)]
+mod batch_id_tracker_tests {
+    use super::*;
+
+    fn id_of(row: &u64) -> u64 {
+        *row
+    }
+
+    #[test]
+    fn batch_id_tracker_handles_monotonic_adjacent_and_out_of_order_duplicates() {
+        // 1. Strictly ascending, no duplicates (stays Monotonic).
+        let asc = [1u64, 3, 7, 10];
+        let mut tracker = BatchIdTracker::new();
+        for (idx, &id) in asc.iter().enumerate() {
+            assert!(tracker.insert_with_backfill(id, &asc[..idx], id_of));
+        }
+        assert!(matches!(tracker, BatchIdTracker::Monotonic { .. }));
+        for &id in &asc {
+            assert!(tracker.contains(id, &asc, id_of));
+        }
+        for missing in [0u64, 2, 5, 11] {
+            assert!(!tracker.contains(missing, &asc, id_of));
+        }
+
+        // 2. Ascending with adjacent duplicate (stays Monotonic, catches duplicate).
+        let adj_dup = [1u64, 3, 3, 7];
+        let mut tracker = BatchIdTracker::new();
+        assert!(tracker.insert_with_backfill(adj_dup[0], &adj_dup[..0], id_of));
+        assert!(tracker.insert_with_backfill(adj_dup[1], &adj_dup[..1], id_of));
+        assert!(!tracker.insert_with_backfill(adj_dup[2], &adj_dup[..2], id_of));
+        assert!(matches!(tracker, BatchIdTracker::Monotonic { .. }));
+
+        // 3. Out-of-order duplicate against an earlier item (backfills before checking).
+        for ooo_dup in [[10u64, 20, 30, 10], [10u64, 20, 30, 20]] {
+            let mut tracker = BatchIdTracker::new();
+            assert!(tracker.insert_with_backfill(ooo_dup[0], &ooo_dup[..0], id_of));
+            assert!(tracker.insert_with_backfill(ooo_dup[1], &ooo_dup[..1], id_of));
+            assert!(tracker.insert_with_backfill(ooo_dup[2], &ooo_dup[..2], id_of));
+            assert!(!tracker.insert_with_backfill(ooo_dup[3], &ooo_dup[..3], id_of));
+            assert!(matches!(tracker, BatchIdTracker::Set(_)));
+        }
+
+        // 4. Out-of-order without duplicates (falls back to Set and catches later dup).
+        let ooo_ok = [10u64, 20, 5, 15, 25];
+        let mut tracker = BatchIdTracker::new();
+        for (idx, &id) in ooo_ok.iter().enumerate() {
+            assert!(tracker.insert_with_backfill(id, &ooo_ok[..idx], id_of));
+        }
+        assert!(matches!(tracker, BatchIdTracker::Set(_)));
+        for &id in &ooo_ok {
+            assert!(tracker.contains(id, &ooo_ok, id_of));
+        }
+        assert!(!tracker.contains(99, &ooo_ok, id_of));
+        assert!(!tracker.insert_with_backfill(5, &ooo_ok, id_of));
+        assert!(!tracker.insert_with_backfill(20, &ooo_ok, id_of));
+    }
+
+    #[test]
+    fn import_graph_rows_rejects_adjacent_and_out_of_order_duplicates_and_accepts_ooo_unique() {
+        let dir =
+            std::env::temp_dir().join(format!("hawdb-import-monotonic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&dir, &mut catalog).unwrap();
+
+        let node = |id: u64| (NodeId(id), "Person".to_string(), BTreeMap::new());
+        let rel = |id: u64, src: u64, dst: u64| {
+            (
+                RelId(id),
+                NodeId(src),
+                NodeId(dst),
+                "KNOWS".to_string(),
+                BTreeMap::new(),
+            )
+        };
+
+        // Adjacent duplicate node rejected without mutating store.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![node(1), node(2), node(2)], vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate node id 2"), "{err}");
+
+        // Out-of-order earlier duplicate node rejected.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![node(1), node(5), node(1)], vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate node id 1"), "{err}");
+
+        // Out-of-order unique nodes + out-of-order unique rels succeed.
+        store
+            .import_graph_rows_batch(
+                &mut catalog,
+                vec![node(10), node(20), node(5)],
+                vec![rel(100, 10, 5), rel(50, 20, 10)],
+            )
+            .unwrap();
+
+        // Duplicate existing relationship rejected via lightweight relationship_exists.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![], vec![rel(50, 10, 20)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate relationship id 50"), "{err}");
+
+        // Out-of-order duplicate relationship inside same batch rejected.
+        let err = store
+            .import_graph_rows_batch(
+                &mut catalog,
+                vec![],
+                vec![rel(200, 10, 20), rel(201, 20, 10), rel(200, 5, 10)],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate relationship id 200"), "{err}");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
