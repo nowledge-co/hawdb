@@ -110,16 +110,19 @@ pub(super) fn stream_distinct_batches(
 }
 
 pub(super) fn stream_sort_batches(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     items: &[SortItem],
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let rewritten = crate::plan_analysis::active_rewrite_sort_items(plan, items);
+    let effective_items = rewritten.as_deref().unwrap_or(items);
     let mut source = RecursiveBindingBatchSource { context };
     executor_blocking::stream_sort_batches(
         input,
-        items,
+        effective_items,
         &mut source,
         context.kernel_context(),
         execution_limit,
@@ -148,6 +151,8 @@ pub(super) fn stream_top_n_batches(
         offset,
         limit,
     } = spec;
+    let rewritten = crate::plan_analysis::active_rewrite_sort_items(plan, items);
+    let effective_items = rewritten.as_deref().unwrap_or(items);
     let mut source = RecursiveBindingBatchSource { context };
     if let Some(hydration) = crate::plan_analysis::active_deferred_hydration(plan) {
         let hydration_account = context
@@ -166,7 +171,7 @@ pub(super) fn stream_top_n_batches(
         };
         return executor_blocking::stream_top_n_batches(
             input,
-            items,
+            effective_items,
             offset,
             limit,
             &mut source,
@@ -177,7 +182,7 @@ pub(super) fn stream_top_n_batches(
     }
     executor_blocking::stream_top_n_batches(
         input,
-        items,
+        effective_items,
         offset,
         limit,
         &mut source,
