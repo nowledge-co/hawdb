@@ -207,16 +207,8 @@ pub(crate) fn node_value(node: &NodeRecord, catalog: &Catalog) -> Value {
     build_node_value(node.id, &node.labels, node.properties.clone(), catalog)
 }
 
-pub(crate) fn node_value_owned(node: std::sync::Arc<NodeRecord>, catalog: &Catalog) -> Value {
-    match std::sync::Arc::try_unwrap(node) {
-        Ok(record) => build_node_value(record.id, &record.labels, record.properties, catalog),
-        Err(shared) => build_node_value(
-            shared.id,
-            &shared.labels,
-            shared.properties.clone(),
-            catalog,
-        ),
-    }
+pub(crate) fn node_value_record_owned(record: NodeRecord, catalog: &Catalog) -> Value {
+    build_node_value(record.id, &record.labels, record.properties, catalog)
 }
 
 fn build_node_value(
@@ -259,16 +251,6 @@ pub(crate) fn relationship_value_owned(relationship: RelRecord, catalog: &Catalo
         relationship.properties,
         catalog,
     )
-}
-
-pub(crate) fn relationship_value_arc_owned(
-    relationship: std::sync::Arc<RelRecord>,
-    catalog: &Catalog,
-) -> Value {
-    match std::sync::Arc::try_unwrap(relationship) {
-        Ok(record) => relationship_value_owned(record, catalog),
-        Err(shared) => relationship_value(&shared, catalog),
-    }
 }
 
 fn build_relationship_value(

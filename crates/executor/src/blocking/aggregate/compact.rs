@@ -45,13 +45,16 @@ pub(super) fn encode_group_key(key: Vec<GroupKeyValue>, binding: &mut Binding) -
             .map(|(position, value)| match value {
                 GroupKeyValue::Value(value) => value,
                 GroupKeyValue::Node(node) => {
-                    binding.nodes.insert_arc(position.to_string(), node);
+                    binding
+                        .nodes
+                        .insert_shared_record(&std::sync::Arc::from(position.to_string()), node);
                     Value::Null
                 }
                 GroupKeyValue::Relationship(relationship) => {
-                    binding
-                        .relationships
-                        .insert_arc(position.to_string(), relationship);
+                    binding.relationships.insert_shared_record(
+                        &std::sync::Arc::from(position.to_string()),
+                        relationship,
+                    );
                     Value::Null
                 }
             })
@@ -85,14 +88,14 @@ pub(super) fn decode_group_key(
     for name in binding.nodes.keys() {
         let node = binding
             .nodes
-            .get_shared_cloned(name)
+            .get_shared_record(name)
             .expect("listed slot exists");
         place(name, GroupKeyValue::Node(node))?;
     }
     for name in binding.relationships.keys() {
         let relationship = binding
             .relationships
-            .get_shared_cloned(name)
+            .get_shared_record(name)
             .expect("listed slot exists");
         place(name, GroupKeyValue::Relationship(relationship))?;
     }
