@@ -22,8 +22,7 @@ use crate::traversal::shortest_path_bfs::{
     ShortestPathBfs, ShortestPathBfsOutcome, ShortestPathBfsSpec,
 };
 use crate::traversal::{
-    projected_node_with_allocation, projected_node_with_lease,
-    visit_bounded_expand_filtered_trails, visit_bounded_expand_trails,
+    projected_node_with_lease, visit_bounded_expand_filtered_trails, visit_bounded_expand_trails,
     visit_one_hop_adjacency_entries, visit_one_hop_relationship_records,
     visit_zero_hop_expand_target, BoundedTrailSpec, FilteredTrailHooks, FilteredTrailOptions,
     OneHopRecordSpec,
@@ -713,6 +712,30 @@ enum TargetReadLease {
     Boxed(#[allow(dead_code)] Box<dyn GraphReadAllocation>),
 }
 
+struct PreparedRowLeases {
+    row: QueryMemoryLease,
+    storage: Option<AdmittedVec<Box<dyn GraphReadAllocation>>>,
+}
+
+impl PreparedRowLeases {
+    fn push_storage(
+        &mut self,
+        account: &QueryMemoryAccount,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        allocation: Box<dyn GraphReadAllocation>,
+    ) -> Result<()> {
+        if self.storage.is_none() {
+            let mut admit = |bytes| admit_graph_read(account, task_context, bytes);
+            let admission = GraphReadAdmission::new(&mut admit);
+            self.storage = Some(AdmittedVec::new(&admission)?);
+        }
+        self.storage
+            .as_mut()
+            .expect("initialized storage lease vector")
+            .try_push(allocation)
+    }
+}
+
 impl MatchRuntime<'_> {
     fn labels_for(&self, label: &str) -> Option<Cow<'_, [hawdb_core::LabelId]>> {
         self.resolved_labels
@@ -796,16 +819,15 @@ impl MatchRuntime<'_> {
         &self,
         input: Cow<'_, Binding>,
         identities: &[ImportIdentity<'_>],
-    ) -> Result<(Binding, AdmittedVec<Box<dyn GraphReadAllocation>>)> {
-        let mut admit =
-            |bytes| admit_graph_read(self.source_account, self.context.task_context, bytes);
-        let admission = GraphReadAdmission::new(&mut admit);
-        let mut leases = AdmittedVec::new(&admission)?;
-        leases.try_push(admit_graph_read(
-            self.source_account,
-            self.context.task_context,
-            binding_memory_bytes(&input),
-        )?)?;
+    ) -> Result<(Binding, PreparedRowLeases)> {
+        let mut leases = PreparedRowLeases {
+            row: admit_graph_read_lease(
+                self.source_account,
+                self.context.task_context,
+                binding_memory_bytes(&input),
+            )?,
+            storage: None,
+        };
         let mut resolved = Vec::with_capacity(self.program.imports.len());
         for import in &self.program.imports {
             let resolution = match identities
@@ -838,28 +860,36 @@ impl MatchRuntime<'_> {
                 GraphEntityKind::Node
                     if let Some(properties) = self.projection(&import.variable) =>
                 {
-                    let node = projected_node_with_allocation(
+                    let node = projected_node_with_lease(
                         self.store,
                         NodeId(id),
                         None,
                         properties,
                         &mut |bytes| {
-                            admit_graph_read(
+                            admit_graph_read_lease(
                                 self.source_account,
                                 self.context.task_context,
                                 bytes
                                     .saturating_add(import.variable.len())
                                     .saturating_add(1024),
                             )
+                            .map(Some)
                         },
                         self.context.task_context,
                     )?;
-                    let Some((node, allocation)) = node else {
+                    let Some((node, lease)) = node else {
                         return Err(HawDBError::Execution(
                             "bound node disappeared during MATCH".to_string(),
                         ));
                     };
-                    leases.try_push(allocation)?;
+                    if let Some(lease) = lease
+                        && let Err(unabsorbed) = leases.row.absorb(lease)
+                    {
+                        drop(unabsorbed);
+                        return Err(HawDBError::Execution(
+                            "query memory lease account mismatch".to_string(),
+                        ));
+                    }
                     row.nodes.insert(import.variable.clone(), node);
                 }
                 GraphEntityKind::Node => {
@@ -887,7 +917,11 @@ impl MatchRuntime<'_> {
                         ));
                     };
                     let (node, allocation) = node.into_parts();
-                    leases.try_push(allocation)?;
+                    leases.push_storage(
+                        self.source_account,
+                        self.context.task_context,
+                        allocation,
+                    )?;
                     row.nodes.insert(import.variable.clone(), node);
                 }
                 GraphEntityKind::Relationship => {
@@ -924,7 +958,11 @@ impl MatchRuntime<'_> {
                     if relationship.source != source {
                         return Err(disappeared());
                     }
-                    leases.try_push(allocation)?;
+                    leases.push_storage(
+                        self.source_account,
+                        self.context.task_context,
+                        allocation,
+                    )?;
                     row.relationships
                         .insert(import.variable.clone(), relationship);
                 }
@@ -2866,5 +2904,133 @@ mod label_cache_tests {
         assert!(matches!(ok, Ok(ScanControl::Continue)));
         assert_eq!(used_after, 0);
         assert!(peak_ok >= node_memory_bytes(&source_node));
+    }
+
+    #[test]
+    fn prepare_holds_row_and_import_permits_in_single_lease_and_releases_on_error_or_drop() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::observer::NoopExecutionObserver;
+        use hawdb_core::Catalog;
+        use std::num::NonZeroUsize;
+
+        let mut catalog = Catalog::default();
+        let person_label = catalog.get_or_create_label("Person");
+        let node = NodeRecord {
+            id: NodeId(7),
+            labels: [person_label].into_iter().collect(),
+            properties: BTreeMap::from([("name".to_string(), Value::String("alice".into()))]),
+        };
+        let fixture = ReadFixture {
+            nodes: vec![node.clone()],
+            ..Default::default()
+        };
+        let base_program = GraphMatchProgram {
+            imports: vec![GraphBindingImport {
+                column: "p".to_string(),
+                variable: "p".to_string(),
+                kind: GraphEntityKind::Node,
+            }],
+            introduced: Vec::new(),
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: Vec::new(),
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            optional: false,
+            hash_join: None,
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        };
+        let observer = NoopExecutionObserver;
+        let run = |budget: usize,
+                   input: Binding,
+                   project: bool,
+                   task: Option<&hawdb_core::RuntimeTaskContext>| {
+            let budget_nz = NonZeroUsize::new(budget).unwrap();
+            let ledger = crate::QueryMemoryLedger::new(budget_nz);
+            let account = ledger.account(QueryMemoryClass::BlockingState, "gm", budget_nz);
+            let source_account =
+                ledger.account(QueryMemoryClass::ExternalRead, "gm_src", budget_nz);
+            let mut program = base_program.clone();
+            if project {
+                program
+                    .projected_nodes
+                    .insert("p".to_string(), BTreeSet::from(["name".to_string()]));
+            }
+            let placed = PlacedPredicate::new(&program).unwrap();
+            let runtime = MatchRuntime {
+                program: &program,
+                placed,
+                prepared_predicate: None,
+                resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                deferred: Cell::new(false),
+                store: &fixture,
+                context: MatchContext {
+                    spill: None,
+                    catalog: &catalog,
+                    observer: &observer,
+                    query_memory_bytes: budget_nz,
+                    blocking_operator_bytes: budget_nz,
+                    task_context: task,
+                },
+                account: &account,
+                source_account: &source_account,
+                indexed: indexed_node::IndexedNodeStats::default(),
+                scoring: false,
+                candidate: None,
+                memberships: membership::MembershipSets::default(),
+            };
+            let result = runtime.prepare(Cow::Owned(input), &[]);
+            let (live_used, live_row_bytes, had_storage) = match &result {
+                Ok((_, leases)) => (
+                    ledger.snapshot().used_bytes,
+                    leases.row.bytes(),
+                    leases.storage.is_some(),
+                ),
+                Err(_) => (ledger.snapshot().used_bytes, 0, false),
+            };
+            drop(result);
+            let after_used = ledger.snapshot().used_bytes;
+            (live_used, live_row_bytes, had_storage, after_used)
+        };
+
+        let mut input = Binding::values(BTreeMap::new());
+        input.nodes.insert("p".to_string(), node.clone());
+        let expected_input_bytes = binding_memory_bytes(&input);
+
+        // Projected node import absorbs directly into `leases.row` with no boxed storage Vec.
+        let (live_used, live_row, had_storage, after_used) =
+            run(128 * 1024, input.clone(), true, None);
+        assert!(!had_storage);
+        assert!(live_row > expected_input_bytes);
+        assert_eq!(live_used, live_row);
+        assert_eq!(after_used, 0);
+
+        // Full (non-projected) node import keeps its boxed storage permit alive until drop.
+        let (live_used, live_row, had_storage, after_used) =
+            run(128 * 1024, input.clone(), false, None);
+        assert!(had_storage);
+        assert_eq!(live_row, expected_input_bytes);
+        assert!(live_used > live_row);
+        assert_eq!(after_used, 0);
+
+        // Budget smaller than input row refuses cleanly and leaves ledger at 0.
+        let (live_used, _, _, after_used) = run(
+            expected_input_bytes.saturating_sub(1).max(1),
+            input.clone(),
+            true,
+            None,
+        );
+        assert_eq!(live_used, 0);
+        assert_eq!(after_used, 0);
+
+        // Cancelled task refuses before reserving and leaves ledger at 0.
+        let cancellation = hawdb_core::RuntimeCancellationToken::new();
+        cancellation.cancel();
+        let cancelled = hawdb_core::RuntimeTaskContext::without_deadline(cancellation);
+        let (live_used, _, _, after_used) = run(128 * 1024, input, true, Some(&cancelled));
+        assert_eq!(live_used, 0);
+        assert_eq!(after_used, 0);
     }
 }

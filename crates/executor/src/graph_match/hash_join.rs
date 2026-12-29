@@ -40,12 +40,12 @@ fn node_exists(
     id: NodeId,
 ) -> Result<bool> {
     let task_context = runtime.context.task_context;
-    Ok(projected_node_with_allocation(
+    Ok(projected_node_with_lease(
         store,
         id,
         None,
         &BTreeSet::new(),
-        &mut |bytes| admit_graph_read(runtime.source_account, task_context, bytes),
+        &mut |bytes| admit_graph_read_lease(runtime.source_account, task_context, bytes).map(Some),
         task_context,
     )?
     .is_some())

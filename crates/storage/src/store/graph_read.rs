@@ -3850,6 +3850,96 @@ impl GraphStore {
         )
     }
 
+    /// Like [`Self::visit_ordered_projected_relationships_with_allocation`],
+    /// keeping each concrete permit `P` on the stack across `consumer` on the
+    /// resident typed adjacency fast path so callers avoid boxing
+    /// `Box<dyn GraphReadAllocation>` per relationship (#2341).
+    pub fn visit_ordered_projected_relationships_with_permit<P: GraphReadAllocation + 'static>(
+        &self,
+        selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        required_properties: &BTreeSet<String>,
+        memory_budget_bytes: usize,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let (node_id, rel_type, direction) = selection;
+        if self.canonical_base.is_none()
+            && let Some(rel_type) = rel_type
+        {
+            record_adjacency_visit();
+            for entry in self
+                .adjacency_relationship_ids(node_id, rel_type, direction)
+                .into_iter()
+                .flat_map(AdjacencyPostingList::iter_copied)
+            {
+                if let Some(task) = task_context {
+                    task.charge_work(1)?;
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                record_read(|reads| reads.projected_relationships += 1);
+                let Some(relationship) =
+                    self.relationships.get(&entry.relationship_id).filter(|_| {
+                        !self
+                            .relationship_tombstones
+                            .contains(&entry.relationship_id)
+                    })
+                else {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "ordered adjacency references missing relationship {}",
+                        entry.relationship_id.0,
+                    )));
+                };
+                let bytes = hawdb_core::ids::projected_relationship_allocation_bytes(
+                    relationship,
+                    required_properties,
+                );
+                let Some(permit) = admit(bytes)? else {
+                    return Ok(GraphScanControl::Stop);
+                };
+                if permit.bytes() < bytes {
+                    return Err(HawDBError::Execution(
+                        "relationship admission returned an insufficient allocation permit".into(),
+                    ));
+                }
+                let record = hawdb_core::ids::project_relationship_record_ref(
+                    relationship,
+                    required_properties,
+                );
+                let (endpoint, neighbor) = match direction {
+                    AdjacencyDirection::Outgoing => (record.source, record.target),
+                    AdjacencyDirection::Incoming => (record.target, record.source),
+                };
+                if endpoint != node_id
+                    || neighbor != entry.neighbor_id
+                    || record.rel_type != rel_type
+                {
+                    return Err(HawDBError::StorageIntegrity(
+                        "ordered relationship does not match its adjacency key".into(),
+                    ));
+                }
+                if consumer(record)? == GraphScanControl::Stop {
+                    return Ok(GraphScanControl::Stop);
+                }
+            }
+            return Ok(GraphScanControl::Continue);
+        }
+        let mut boxed = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            Ok(admit(bytes)?.map(|permit| Box::new(permit) as Box<dyn GraphReadAllocation>))
+        };
+        let mut allocator = ControlledGraphReadAllocator::new(&mut boxed, task_context);
+        self.visit_ordered_projected_relationships_with_allocation(
+            selection,
+            required_properties,
+            memory_budget_bytes,
+            &mut allocator,
+            |admitted| {
+                let (record, _allocation) = admitted.into_parts();
+                consumer(record)
+            },
+        )
+    }
+
     /// Visits the entries of
     /// [`Self::visit_ordered_adjacent_relationships_with_allocation`] in the
     /// same order, with the same key admission and per-entry work, but never
