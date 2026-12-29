@@ -93,6 +93,7 @@ pub(in crate::out_of_core) fn load(
     let mut values = Vec::<SidecarHit>::with_capacity(routes.len());
     let mut used = 0u64;
     let mut metadata_scratch = super::super::metadata_blocks::MetadataBlockScratch::default();
+    let mut decoder_borrowed = false;
     if query.is_none() {
         let mut max_small_blocks_range = 0u64;
         let mut blocks_segments = 0usize;
@@ -176,6 +177,10 @@ pub(in crate::out_of_core) fn load(
                 Ok(())
             };
         if artifact.metadata_encoding == super::super::metadata_blocks::MetadataEncoding::Blocks1 {
+            if !decoder_borrowed && !metadata_scratch.has_decoder() {
+                metadata_scratch.install_decoder(reader.metadata_decoder_pool.take());
+                decoder_borrowed = true;
+            }
             let layout =
                 SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)?;
             super::super::metadata_blocks::read_sidecar_records_by_sorted_ids(
@@ -262,6 +267,9 @@ pub(in crate::out_of_core) fn load(
     }
     metrics.hydrated_bytes = used;
     checkpoint()?;
+    reader
+        .metadata_decoder_pool
+        .put_clean(metadata_scratch.take_decoder());
     Ok(Hits {
         values,
         _memory: memory,

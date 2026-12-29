@@ -504,6 +504,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             lexical_term_policy,
             runtime_capabilities: crate::compiled_runtime_capabilities(),
             content_cache: super::content_blocks::ContentCache::new(content_cache_bytes),
+            metadata_decoder_pool: super::metadata_blocks::MetadataDecoderPool::default(),
             posting_cache: crate::lexical_projection::SharedPostingBlockCache::new(
                 posting_cache_limit,
             ),
