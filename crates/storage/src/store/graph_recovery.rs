@@ -121,6 +121,7 @@ impl GraphStore {
                     .map_err(canonical_segment_error)
             })
             .transpose()?
+            .flatten()
             .is_some())
     }
 
@@ -1770,6 +1771,55 @@ mod batch_id_tracker_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("duplicate relationship id 200"), "{err}");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_graph_rows_after_out_of_core_checkpoint_accepts_new_rel_and_rejects_duplicate() {
+        let dir =
+            std::env::temp_dir().join(format!("hawdb-import-monotonic-ooc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let node = |id: u64| (NodeId(id), "Person".to_string(), BTreeMap::new());
+        let rel = |id: u64, src: u64, dst: u64| {
+            (
+                RelId(id),
+                NodeId(src),
+                NodeId(dst),
+                "KNOWS".to_string(),
+                BTreeMap::new(),
+            )
+        };
+        store
+            .import_graph_rows_batch(&mut catalog, vec![node(1), node(2)], vec![rel(10, 1, 2)])
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.canonical_base.is_some());
+
+        // New relationship id absent from canonical_base must succeed (not false-positive duplicate).
+        store
+            .import_graph_rows_batch(&mut catalog, vec![], vec![rel(20, 1, 2)])
+            .unwrap();
+
+        // Relationship id already persisted in canonical_base must still fail as duplicate.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![], vec![rel(10, 1, 2)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate relationship id 10"), "{err}");
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

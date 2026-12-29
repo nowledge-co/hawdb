@@ -1,6 +1,6 @@
 # Monotonic ID fast path in `import_graph_rows` (#2161)
 
-Owner: `store::graph_recovery::batch_id_tracker_tests::batch_id_tracker_handles_monotonic_adjacent_and_out_of_order_duplicates` (hawdb-storage); `store::graph_recovery::batch_id_tracker_tests::import_graph_rows_rejects_adjacent_and_out_of_order_duplicates_and_accepts_ooo_unique` (hawdb-storage)
+Owner: `store::graph_recovery::batch_id_tracker_tests::batch_id_tracker_handles_monotonic_adjacent_and_out_of_order_duplicates` (hawdb-storage); `store::graph_recovery::batch_id_tracker_tests::import_graph_rows_rejects_adjacent_and_out_of_order_duplicates_and_accepts_ooo_unique` (hawdb-storage); `store::graph_recovery::batch_id_tracker_tests::import_graph_rows_after_out_of_core_checkpoint_accepts_new_rel_and_rejects_duplicate` (hawdb-storage)
 Lane: `//crates/storage:hawdb_storage_tests`
 Replay: `cargo test --locked -p hawdb-storage --lib -- batch_id_tracker_tests`
 
