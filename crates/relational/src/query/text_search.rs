@@ -929,6 +929,23 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
         let index_evidence = index_runtime.evidence();
         merge_row_execution_evidence(&mut output.row_execution_evidence, &index_evidence);
         let evidence = context.evidence.into_inner();
+        let scan_memory_report = BlockingOperatorMemoryReport {
+            operator: "Bm25IndexScan".to_string(),
+            budget_bytes: resources.execution_memory.blocking_operator_bytes.get(),
+            peak_tracked_bytes: ledger.snapshot().peak_bytes,
+            input_rows: evidence.ranked_rows,
+            candidate_rows: evidence.candidates_hydrated,
+            replay_rows: 0,
+            repartitions: 0,
+            max_spill_bytes: 0,
+            max_spill_runs: 0,
+            spilled_bytes: 0,
+            spill_run_count: 0,
+            spilled_rows: 0,
+        };
+        output
+            .blocking_operator_memory_reports
+            .push(scan_memory_report);
         let saturate = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
         output.row_execution_evidence.postings_visited = output
             .row_execution_evidence
@@ -969,6 +986,20 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
         .logical_bytes
         .saturating_add(index_evidence.logical_bytes);
     let evidence = context.evidence.into_inner();
+    let scan_memory_report = BlockingOperatorMemoryReport {
+        operator: "Bm25IndexScan".to_string(),
+        budget_bytes: resources.execution_memory.blocking_operator_bytes.get(),
+        peak_tracked_bytes: ledger.snapshot().peak_bytes,
+        input_rows: evidence.ranked_rows,
+        candidate_rows: evidence.candidates_hydrated,
+        replay_rows: 0,
+        repartitions: 0,
+        max_spill_bytes: 0,
+        max_spill_runs: 0,
+        spilled_bytes: 0,
+        spill_run_count: 0,
+        spilled_rows: 0,
+    };
     let saturate = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
     row_execution.postings_visited = saturate(evidence.postings_visited);
     row_execution.posting_blocks_read = saturate(evidence.blocks_read);
@@ -988,7 +1019,7 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
         join_access_paths: Vec::new(),
         index_execution_evidence: Vec::new(),
         row_execution_evidence: row_execution,
-        blocking_operator_memory_reports: Vec::new(),
+        blocking_operator_memory_reports: vec![scan_memory_report],
         search_index_scan: Some(evidence),
     })
 }
@@ -1304,18 +1335,38 @@ pub(super) fn explain_text_search_select<R: RelationalQueryStoreReader>(
             .map(|predicate| crate::explain::explain_predicate(predicate))
             .collect::<Vec<_>>()
             .join(" AND ");
+        let direct_selection_count = !composed && select.limit.is_none() && select.offset.is_none();
         nodes.push(crate::explain::ExplainRow {
             operator: "SelectionExec",
             id: "logical_selection".into(),
             estimated_rows: Some(plan.needed),
-            actual_rows: None,
+            actual_rows: evidence
+                .as_ref()
+                .filter(|_| direct_selection_count)
+                .map(|_| statement_rows),
             access_object: String::new(),
             operator_info: format!(
                 "implementation=post_filter, residual_predicate={residual}, strategy=bounded_over_fetch, growth=4x"
             ),
-            execution_info: None,
+            execution_info: evidence.as_ref().map(|evidence| {
+                let refill_rounds = evidence.rounds.saturating_sub(1);
+                if direct_selection_count {
+                    let rejected = evidence.candidates_hydrated.saturating_sub(statement_rows);
+                    format!(
+                        "accepted_rows={statement_rows}, rejected_rows={rejected}, refill_rounds={refill_rounds}"
+                    )
+                } else {
+                    format!("refill_rounds={refill_rounds}")
+                }
+            }),
         });
     }
+    let peak_memory_bytes = output
+        .blocking_operator_memory_reports
+        .iter()
+        .map(|report| report.peak_tracked_bytes)
+        .max()
+        .unwrap_or(0);
     nodes.push(crate::explain::ExplainRow {
         operator: "SearchHydrationExec",
         id: "search_hydration".into(),
@@ -1330,8 +1381,13 @@ pub(super) fn explain_text_search_select<R: RelationalQueryStoreReader>(
         ),
         execution_info: evidence.as_ref().map(|evidence| {
             format!(
-                "candidates_hydrated={}, rows_visited={}",
-                evidence.candidates_hydrated, output.row_execution_evidence.rows_visited
+                "candidates_hydrated={}, rows_visited={}, lookup_batches={}, logical_bytes={}, file_bytes={}, peak_memory_bytes={}",
+                evidence.candidates_hydrated,
+                output.row_execution_evidence.rows_visited,
+                output.row_execution_evidence.logical_pages,
+                output.row_execution_evidence.logical_bytes,
+                output.row_execution_evidence.file_bytes,
+                peak_memory_bytes
             )
         }),
     });
