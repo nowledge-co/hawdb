@@ -616,6 +616,20 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         &mut self,
         request: &SearchCandidateRequest,
     ) -> Result<SearchCandidateOutput> {
+        self.search_candidates_with_hybrid_plan_override(
+            request,
+            hawdb_search::HybridVectorPlanOverride::Default,
+        )
+    }
+
+    /// Executes candidate retrieval under an explicit hybrid vector cost-model
+    /// plan override (`Default`, `CostBasedAuto`, or `Force(...)`) on this
+    /// pinned snapshot (#2963).
+    pub fn search_candidates_with_hybrid_plan_override(
+        &mut self,
+        request: &SearchCandidateRequest,
+        plan_override: hawdb_search::HybridVectorPlanOverride,
+    ) -> Result<SearchCandidateOutput> {
         self.task_context
             .checkpoint()
             .map_err(HawDBError::RuntimeTaskStopped)?;
@@ -626,7 +640,8 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             VectorSearchExecutionOptions::admitted(max_working_bytes, &self.task_context)
                 .with_release_mapped_pages(
                     self.transaction.config().release_mapped_pages_after_search,
-                );
+                )
+                .with_hybrid_plan_override(plan_override);
         let output = match self.external.projection {
             Some(SearchProjectionRef::Resident(projection)) => {
                 projection.try_search_candidates_with_report_context(request, execution)?

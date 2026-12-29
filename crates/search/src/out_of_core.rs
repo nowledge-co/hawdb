@@ -3985,26 +3985,28 @@ impl SearchOutOfCoreReader {
             query_memory::Working::new(execution.vector_execution_options.max_working_bytes, task)?;
         let io = crate::build_memory::read::QueryIoScope::acquire(task)?;
         let (options, typed_predicates) = options.into_parts();
-        let (mut output, typed_report) = self.search_with_materializer_and_typed_report(
-            overlay,
-            query_text,
-            query_embedding,
-            mode,
-            options,
-            query_memory::Execution {
-                base: execution,
-                query: Some(working.context(task, permit, &io)),
-                immutable_freshness: false,
-                scratch: None,
-                output: None,
-                typed_predicates: Some(&typed_predicates),
-            },
-            |candidates, context, metrics| {
-                self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
-            },
-        )?;
+        let (mut output, typed_report, hybrid_plan_decision) = self
+            .search_with_materializer_and_typed_report(
+                overlay,
+                query_text,
+                query_embedding,
+                mode,
+                options,
+                query_memory::Execution {
+                    base: execution,
+                    query: Some(working.context(task, permit, &io)),
+                    immutable_freshness: false,
+                    scratch: None,
+                    output: None,
+                    typed_predicates: Some(&typed_predicates),
+                },
+                |candidates, context, metrics| {
+                    self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+                },
+            )?;
         output.metrics.query_memory_peak_bytes = working.peak_bytes();
-        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report))
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report)
+            .with_hybrid_vector_plan_decision(hybrid_plan_decision))
     }
 
     #[doc(hidden)]
@@ -4507,7 +4509,7 @@ impl SearchOutOfCoreReader {
             &mut SearchOutOfCoreMetrics,
         ) -> Result<Vec<H>>,
     ) -> Result<SearchOutOfCoreOutput<H>> {
-        let (output, _) = self.search_with_materializer_and_typed_report(
+        let (output, _, _) = self.search_with_materializer_and_typed_report(
             overlay,
             query_text,
             query_embedding,
@@ -4534,16 +4536,18 @@ impl SearchOutOfCoreReader {
             &mut SearchOutOfCoreMetrics,
         ) -> Result<Vec<SearchHit>>,
     ) -> Result<crate::TypedSearchOutOfCoreOutput> {
-        let (output, typed_report) = self.search_with_materializer_and_typed_report(
-            overlay,
-            query_text,
-            query_embedding,
-            mode,
-            options,
-            execution,
-            materialize,
-        )?;
-        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report))
+        let (output, typed_report, hybrid_plan_decision) = self
+            .search_with_materializer_and_typed_report(
+                overlay,
+                query_text,
+                query_embedding,
+                mode,
+                options,
+                execution,
+                materialize,
+            )?;
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report)
+            .with_hybrid_vector_plan_decision(hybrid_plan_decision))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4560,7 +4564,11 @@ impl SearchOutOfCoreReader {
             HitHydrationContext<'_>,
             &mut SearchOutOfCoreMetrics,
         ) -> Result<Vec<H>>,
-    ) -> Result<(SearchOutOfCoreOutput<H>, crate::TypedSearchPredicateReport)> {
+    ) -> Result<(
+        SearchOutOfCoreOutput<H>,
+        crate::TypedSearchPredicateReport,
+        Option<crate::HybridVectorPlanDecision>,
+    )> {
         let query_memory::Execution {
             base: execution,
             query,
@@ -4878,7 +4886,9 @@ impl SearchOutOfCoreReader {
                 },
             )?,
             generated_candidate_count: vector_scan.generated_candidate_count,
-            candidate_scan_rounds: vector_scan.segment_scan_count,
+            candidate_scan_rounds: vector_scan
+                .candidate_scan_rounds
+                .max(vector_scan.segment_scan_count),
             descriptor_pruned_count: candidate_report
                 .metadata_predicate_pushdown
                 .segment_pruned_document_count,
@@ -5101,6 +5111,7 @@ impl SearchOutOfCoreReader {
         if let Some(query) = query {
             query.checkpoint()?;
         }
+        let hybrid_plan_decision = vector_scan.hybrid_plan_decision;
         Ok((
             SearchOutOfCoreOutput {
                 result: SearchResultSet {
@@ -5126,6 +5137,7 @@ impl SearchOutOfCoreReader {
                 metrics,
             },
             typed_report,
+            hybrid_plan_decision,
         ))
     }
 

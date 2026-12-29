@@ -142,6 +142,7 @@ impl SearchCandidateOutput {
             report,
             out_of_core_metrics,
             typed_predicate_report,
+            hybrid_vector_plan_decision: None,
         })
     }
 

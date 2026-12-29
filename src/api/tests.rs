@@ -99,6 +99,8 @@ mod graph_match_reads;
 mod graph_meta;
 mod graph_query_streaming_memory;
 mod hidden_row_id;
+#[cfg(feature = "vector-search")]
+mod hybrid_cost_model;
 mod identity_columns;
 mod identity_group_keys;
 #[cfg(feature = "test-support")]

@@ -710,8 +710,11 @@ pub use search::rabitq_projection::{
 #[doc(hidden)]
 pub use search::PreparedSearchPublication;
 pub use search::{
-    AdaptiveVectorSearchOptions, CompressedVectorSearchMode, GovernedSearchGenerationUpdate,
-    GovernedSearchGenerationWriter, IntervalBoundMode, LexicalQueryTermPolicy,
+    plan_hybrid_vector_search, AdaptiveVectorSearchOptions, CompressedVectorSearchMode,
+    ExcludedHybridVectorPlan, GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter,
+    HybridVectorCostInput, HybridVectorCostModel, HybridVectorPlanCostBreakdown,
+    HybridVectorPlanDecision, HybridVectorPlanError, HybridVectorPlanExclusionReason,
+    HybridVectorPlanKind, HybridVectorPlanOverride, IntervalBoundMode, LexicalQueryTermPolicy,
     MetadataRepairOptions, MetadataRepairSummary, MissingStartPolicy, SearchAccessControlContext,
     SearchAnalyzerLexicon, SearchBaselineComparisonLimits, SearchBaselineComparisonReport,
     SearchBodyReadOptions, SearchCandidateSetReport, SearchCheckpointReport,
