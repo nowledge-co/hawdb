@@ -39,7 +39,7 @@ use hawdb_storage_contracts::read_view::{
 };
 use hawdb_storage_contracts::{adjacency::AdjacencyDirection, NodeId, NodeRecord, RelId};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod hash_join;
@@ -252,6 +252,7 @@ pub(crate) fn stream_graph_match_spec(
         placed,
         prepared_predicate,
         resolved_labels,
+        variable_keys: RefCell::new(Vec::new()),
         deferred: Cell::new(false),
         store,
         context: context.into(),
@@ -441,6 +442,7 @@ pub(crate) fn visit_correlated_matches(
         placed: PlacedPredicate::new(program)?,
         prepared_predicate,
         resolved_labels,
+        variable_keys: RefCell::new(Vec::new()),
         deferred: Cell::new(false),
         store,
         context,
@@ -669,6 +671,9 @@ struct MatchRuntime<'a> {
     placed: PlacedPredicate<'a>,
     prepared_predicate: Option<crate::expression::PreparedPredicate<'a>>,
     resolved_labels: MatchLabelCache<'a>,
+    /// Bounded cache of unique variable-name keys (`<= program` variables)
+    /// reused across fanout slots and relationship bindings (#2341).
+    variable_keys: RefCell<Vec<std::sync::Arc<str>>>,
     /// Set while the current partial candidate carries an early conjunct
     /// whose evaluation failed. Its descendants then skip early filtering
     /// and evaluate the whole predicate after the last step, so a candidate
@@ -737,6 +742,16 @@ impl PreparedRowLeases {
 }
 
 impl MatchRuntime<'_> {
+    fn cached_variable_key(&self, variable: &str) -> std::sync::Arc<str> {
+        let mut keys = self.variable_keys.borrow_mut();
+        if let Some(key) = keys.iter().find(|key| key.as_ref() == variable) {
+            return std::sync::Arc::clone(key);
+        }
+        let key: std::sync::Arc<str> = std::sync::Arc::from(variable);
+        keys.push(std::sync::Arc::clone(&key));
+        key
+    }
+
     fn labels_for(&self, label: &str) -> Option<Cow<'_, [hawdb_core::LabelId]>> {
         self.resolved_labels
             .get_or_resolve(self.context.catalog, label)
@@ -1468,9 +1483,9 @@ impl MatchRuntime<'_> {
                                 prepared: None,
                             };
                             if let Some(rel_var) = self.relationship {
-                                let key = self
-                                    .relationship_key
-                                    .get_or_insert_with(|| std::sync::Arc::from(rel_var));
+                                let key = self.relationship_key.get_or_insert_with(|| {
+                                    self.runtime.cached_variable_key(rel_var)
+                                });
                                 self.row.relationships.insert_inline_shared(key, rel);
                                 let eval =
                                     crate::expression::evaluate_predicate_with_prepared_context(
@@ -1724,7 +1739,7 @@ impl MatchRuntime<'_> {
                 };
                 let relationship_key: Option<std::sync::Arc<str>> = match relationship {
                     Some(variable) if bound_relationship.is_none() => {
-                        Some(std::sync::Arc::from(variable.as_str()))
+                        Some(self.cached_variable_key(variable.as_str()))
                     }
                     _ => None,
                 };
@@ -1949,7 +1964,10 @@ impl MatchRuntime<'_> {
         let _lease = self
             .source_account
             .reserve(node_memory_bytes(&node).saturating_add(graph_slot_entry_bytes(variable)))?;
-        let next_nodes = row.nodes.with_replaced_shared(variable, None, node);
+        let mut key_cache = Some(self.cached_variable_key(variable));
+        let next_nodes = row
+            .nodes
+            .with_replaced_shared(variable, Some(&mut key_cache), node);
         let previous_nodes = std::mem::replace(&mut row.nodes, next_nodes);
         // Evaluate placed conjuncts while this candidate's slot is bound.
         let control = self.visit(index + 1, row, used, emit);
@@ -2712,6 +2730,7 @@ mod label_cache_tests {
                 placed,
                 prepared_predicate: None,
                 resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                variable_keys: RefCell::new(Vec::new()),
                 deferred: Cell::new(false),
                 store: &fixture,
                 context,
@@ -2906,6 +2925,7 @@ mod label_cache_tests {
                 placed,
                 prepared_predicate: None,
                 resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                variable_keys: RefCell::new(Vec::new()),
                 deferred: Cell::new(false),
                 store: &fixture,
                 context,
@@ -3003,6 +3023,7 @@ mod label_cache_tests {
                 placed,
                 prepared_predicate: None,
                 resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                variable_keys: RefCell::new(Vec::new()),
                 deferred: Cell::new(false),
                 store: &fixture,
                 context: MatchContext {
@@ -3071,5 +3092,112 @@ mod label_cache_tests {
         let (live_used, _, _, after_used) = run(128 * 1024, input, true, Some(&cancelled));
         assert_eq!(live_used, 0);
         assert_eq!(after_used, 0);
+    }
+
+    #[test]
+    fn cached_variable_key_reuses_arc_str_across_visit_bound_slots() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::observer::NoopExecutionObserver;
+        use hawdb_core::Catalog;
+        use std::num::NonZeroUsize;
+
+        let catalog = Catalog::default();
+        let observer = NoopExecutionObserver;
+        let budget_nz = NonZeroUsize::new(128 * 1024).expect("non-zero");
+        let ledger = crate::QueryMemoryLedger::new(budget_nz);
+        let account = ledger.account(QueryMemoryClass::BlockingState, "test", budget_nz);
+        let source_account = account.clone();
+        let fixture = ReadFixture::default();
+        let program = GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["target".to_string()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: Vec::new(),
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            id_set_conjuncts: Vec::new(),
+            hash_join: None,
+            optional: false,
+            seeded_union: Vec::new(),
+        };
+        let placed = PlacedPredicate::new(&program).expect("placed");
+        let runtime = MatchRuntime {
+            program: &program,
+            placed,
+            prepared_predicate: None,
+            resolved_labels: precompute_match_labels(&catalog, &program, &account),
+            variable_keys: RefCell::new(Vec::new()),
+            deferred: Cell::new(false),
+            store: &fixture,
+            context: MatchContext {
+                spill: None,
+                catalog: &catalog,
+                observer: &observer,
+                query_memory_bytes: budget_nz,
+                blocking_operator_bytes: budget_nz,
+                task_context: None,
+            },
+            account: &account,
+            source_account: &source_account,
+            indexed: indexed_node::IndexedNodeStats::default(),
+            scoring: false,
+            candidate: None,
+            memberships: membership::MembershipSets::default(),
+        };
+
+        let k1 = runtime.cached_variable_key("target");
+        let k2 = runtime.cached_variable_key("target");
+        assert!(std::sync::Arc::ptr_eq(&k1, &k2));
+        assert_eq!(runtime.variable_keys.borrow().len(), 1);
+
+        let k_edge = runtime.cached_variable_key("edge");
+        assert!(!std::sync::Arc::ptr_eq(&k1, &k_edge));
+        assert_eq!(runtime.variable_keys.borrow().len(), 2);
+
+        let mut row = Binding::values(BTreeMap::new());
+        row.nodes.insert(
+            "anchor".to_string(),
+            NodeRecord {
+                id: NodeId(1),
+                labels: BTreeSet::new(),
+                properties: BTreeMap::new(),
+            },
+        );
+        let mut seen_keys: Vec<std::sync::Arc<str>> = Vec::new();
+        for node_id in [2u64, 3u64] {
+            let mut used = BTreeSet::new();
+            runtime
+                .visit_bound(
+                    BoundNodeStep {
+                        index: 0,
+                        variable: "target",
+                        node: NodeRecord {
+                            id: NodeId(node_id),
+                            labels: BTreeSet::new(),
+                            properties: BTreeMap::new(),
+                        },
+                        hop: None,
+                    },
+                    &mut row,
+                    &mut used,
+                    &mut |bound| {
+                        let target_key = bound
+                            .nodes
+                            .iter_arc()
+                            .find_map(|(name, _)| (name.as_ref() == "target").then_some(name))
+                            .expect("target slot present");
+                        seen_keys.push(target_key);
+                        Ok(ScanControl::Continue)
+                    },
+                )
+                .expect("visit_bound succeeds");
+        }
+        assert_eq!(seen_keys.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&k1, &seen_keys[0]));
+        assert!(std::sync::Arc::ptr_eq(&seen_keys[0], &seen_keys[1]));
+        assert_eq!(runtime.variable_keys.borrow().len(), 2);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

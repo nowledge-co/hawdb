@@ -53,12 +53,13 @@ fn node_exists(
 
 /// The per-row program split into its build run and the conjuncts left for
 /// each joined row.
-struct SplitProgram {
+#[derive(Debug)]
+struct SplitProgram<'a> {
     build: GraphMatchProgram,
     /// Every conjunct in text order, for a deferred evaluation.
-    all: Vec<Predicate>,
+    all: &'a [Predicate],
     /// The other conjuncts in the per-row program's evaluation order.
-    residual: Vec<Predicate>,
+    residual: Vec<&'a Predicate>,
     residual_placed: usize,
     probe_conjuncts: usize,
 }
@@ -67,7 +68,10 @@ fn invalid(detail: &str) -> HawDBError {
     HawDBError::Execution(format!("invalid GraphMatchExec hash join: {detail}"))
 }
 
-fn split(program: &GraphMatchProgram, join: &GraphMatchHashJoin) -> Result<SplitProgram> {
+fn split<'a>(
+    program: &'a GraphMatchProgram,
+    join: &GraphMatchHashJoin,
+) -> Result<SplitProgram<'a>> {
     let [import] = program.imports.as_slice() else {
         return Err(invalid("the program must import only its key"));
     };
@@ -93,9 +97,22 @@ fn split(program: &GraphMatchProgram, join: &GraphMatchHashJoin) -> Result<Split
     {
         return Err(invalid("build conjuncts must be a prefix that cannot fail"));
     }
-    let mut order = join.residual_order.clone();
-    order.sort_unstable();
-    if order != (prefix..conjuncts.len()).collect::<Vec<_>>()
+    let residual_len = conjuncts.len() - prefix;
+    let residual_valid = join.residual_order.len() == residual_len
+        && (join
+            .residual_order
+            .iter()
+            .enumerate()
+            .all(|(pos, index)| *index == prefix + pos)
+            || {
+                let mut order = join.residual_order.clone();
+                order.sort_unstable();
+                order
+                    .into_iter()
+                    .enumerate()
+                    .all(|(pos, index)| index == prefix + pos)
+            });
+    if !residual_valid
         || join.residual_placed > join.residual_order.len()
         || join.probe_conjuncts > join.residual_placed
     {
@@ -128,7 +145,7 @@ fn split(program: &GraphMatchProgram, join: &GraphMatchHashJoin) -> Result<Split
     let residual = join
         .residual_order
         .iter()
-        .map(|index| conjuncts[*index].clone())
+        .map(|index| &conjuncts[*index])
         .collect::<Vec<_>>();
     build.predicate = match kept.len() {
         0 => None,
@@ -152,7 +169,7 @@ fn split(program: &GraphMatchProgram, join: &GraphMatchHashJoin) -> Result<Split
     }
     Ok(SplitProgram {
         build,
-        all: conjuncts.to_vec(),
+        all: conjuncts,
         residual,
         residual_placed: join.residual_placed,
         probe_conjuncts: join.probe_conjuncts,
@@ -182,7 +199,7 @@ struct JoinAdapter<'r, 'm, 'o> {
     key: &'r str,
     import: &'r GraphBindingImport,
     all: Vec<&'r Predicate>,
-    residual: Vec<&'r Predicate>,
+    residual: &'r [&'r Predicate],
     residual_placed: usize,
     probe_conjuncts: usize,
     introduced: &'r [String],
@@ -447,6 +464,7 @@ pub(super) fn stream_graph_match_hash_join(
         placed,
         prepared_predicate: build_prepared_predicate,
         resolved_labels: super::precompute_match_labels(context.catalog, &build, &account),
+        variable_keys: RefCell::new(Vec::new()),
         deferred: Cell::new(false),
         store,
         context: context.into(),
@@ -463,7 +481,7 @@ pub(super) fn stream_graph_match_hash_join(
         context.memory_ledger,
         context.task_context,
     );
-    let mut join_predicates = all.iter().chain(&residual);
+    let mut join_predicates = all.iter().chain(residual.iter().copied());
     let prepared_join_predicate = join_predicates.next().map(|first| {
         let mut prepared = crate::expression::PreparedPredicate::with_memory_account(
             first,
@@ -479,7 +497,7 @@ pub(super) fn stream_graph_match_hash_join(
         key: &join.key,
         import: &program.imports[0],
         all: all.iter().collect(),
-        residual: residual.iter().collect(),
+        residual: &residual,
         residual_placed,
         probe_conjuncts,
         introduced: &program.introduced,
@@ -772,5 +790,80 @@ fn clone_binding_without_value_key(binding: &Binding, skip: &str) -> Binding {
         values,
         nodes: binding.nodes.clone(),
         relationships: binding.relationships.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_program(predicate: Option<Predicate>) -> GraphMatchProgram {
+        GraphMatchProgram {
+            imports: vec![GraphBindingImport {
+                variable: "f".to_string(),
+                column: "f".to_string(),
+                kind: GraphEntityKind::Node,
+            }],
+            introduced: vec!["c".to_string()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: Vec::new(),
+            predicate,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            id_set_conjuncts: Vec::new(),
+            hash_join: None,
+            optional: false,
+            seeded_union: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn split_borrows_predicates_and_preserves_residual_order_and_validation() {
+        let p0 = Predicate::ConstantBool(true);
+        let p1 = Predicate::ConstantBool(false);
+        let p2 = Predicate::ConstantBool(true);
+        let program = sample_program(Some(Predicate::And(vec![p0, p1, p2])));
+
+        // Reordered residual conjuncts are borrowed in-place without cloning.
+        let join = GraphMatchHashJoin {
+            key: "f".to_string(),
+            build_conjuncts: vec![0],
+            residual_order: vec![2, 1],
+            residual_placed: 2,
+            probe_conjuncts: 0,
+        };
+        let split_out = split(&program, &join).expect("valid split");
+        let conjuncts = program.predicate_conjuncts();
+        assert!(std::ptr::eq(split_out.all, conjuncts));
+        assert_eq!(split_out.residual.len(), 2);
+        assert!(std::ptr::eq(split_out.residual[0], &conjuncts[2]));
+        assert!(std::ptr::eq(split_out.residual[1], &conjuncts[1]));
+
+        // Empty residual path (all conjuncts in build, or no predicates at all).
+        let empty_program = sample_program(None);
+        let empty_join = GraphMatchHashJoin {
+            key: "f".to_string(),
+            build_conjuncts: Vec::new(),
+            residual_order: Vec::new(),
+            residual_placed: 0,
+            probe_conjuncts: 0,
+        };
+        let empty_split = split(&empty_program, &empty_join).expect("empty split");
+        assert!(empty_split.all.is_empty());
+        assert!(empty_split.residual.is_empty());
+
+        // Duplicate index in residual_order must still fail closed.
+        let bad_join = GraphMatchHashJoin {
+            key: "f".to_string(),
+            build_conjuncts: vec![0],
+            residual_order: vec![1, 1],
+            residual_placed: 2,
+            probe_conjuncts: 0,
+        };
+        let err = split(&program, &bad_join).expect_err("duplicate residual index must fail");
+        assert!(err
+            .to_string()
+            .contains("residual conjuncts must follow the per-row order"));
     }
 }
