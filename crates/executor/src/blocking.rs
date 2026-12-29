@@ -18,8 +18,8 @@ use crate::binding::{binding_memory_bytes, value_memory_bytes, Binding, TopNBind
 use crate::expression::{
     binding_has_variable, binding_identity_key, binding_property, binding_value,
     evaluate_projection_in_graph, group_key_memory_bytes, group_output_binding,
-    group_output_binding_cached, insert_projected_value, ExpressionGraph, GroupKey, GroupKeyValue,
-    GroupSlotKeyCache, KeyMemory, PreparedKey,
+    group_output_binding_cached, insert_projected_value, BorrowedGroupKey, ExpressionGraph,
+    GroupKey, GroupKeyValue, GroupSlotKeyCache, KeyMemory, PreparedKey,
 };
 use crate::kernel::{ensure_operator_item_fits, OperatorMemoryTracker, SpillBudgetTracker};
 use crate::observer::ExecutionObserver;
