@@ -220,6 +220,8 @@ mod relationship_type_disjunction;
 mod relationship_value_point_reads;
 mod relationship_writes_from_rows;
 mod result_column_order;
+#[cfg(feature = "vector-search")]
+mod resumable_vector_cursor;
 mod row_bound_pattern_properties;
 mod row_goal_planning;
 mod runtime_capabilities;

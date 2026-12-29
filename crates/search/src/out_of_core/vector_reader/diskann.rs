@@ -90,6 +90,33 @@ impl<R> GraphProjection<R> {
         self.graph.read_embedding_by_id(id, out, task)
     }
 
+    pub(in crate::out_of_core) fn open_resumable_cursor(
+        &self,
+        query: &[f32],
+        allowed_ids: Option<Vec<u64>>,
+        options: hawdb_vector_projection::diskann::DiskAnnResumableCursorOptions,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnResumableCursor>
+    {
+        hawdb_vector_projection::diskann::DiskAnnResumableCursor::new(
+            &self.graph,
+            query,
+            allowed_ids,
+            options,
+            task,
+        )
+    }
+
+    pub(in crate::out_of_core) fn next_resumable_cursor_batch(
+        &self,
+        cursor: &mut hawdb_vector_projection::diskann::DiskAnnResumableCursor,
+        expected_snapshot_identity: &str,
+        batch_size: usize,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnCursorBatch> {
+        cursor.next_batch(&self.graph, expected_snapshot_identity, batch_size, task)
+    }
+
     pub(super) fn release_pages(&self) {
         self.graph.release_pages();
     }

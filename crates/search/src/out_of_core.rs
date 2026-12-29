@@ -68,6 +68,12 @@ mod query_memory;
 mod query_output;
 pub use query_output::{SearchQueryError, SearchQueryResult, SearchRetainedOutput};
 mod query_ranking;
+mod resumable_cursor;
+pub use resumable_cursor::{
+    ResumableVectorBatch, ResumableVectorCandidate, ResumableVectorCursorOptions,
+    ResumableVectorCursorStats, ResumableVectorCursorStatus, ResumableVectorFilterResult,
+    ResumableVectorScanMode, SearchOutOfCoreResumableVectorCursor,
+};
 mod score_collector;
 mod vector_query;
 use candidate_set::CandidateSet;

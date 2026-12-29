@@ -1,0 +1,840 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pull-based resumable vector scan cursor with snapshot-identity fencing and
+//! batched residual predicate evaluation (#2965).
+
+use super::*;
+#[cfg(feature = "vector-search")]
+use crate::SearchVectorScoring;
+use crate::{RuntimeTaskContext, SearchFusionWeights, DEFAULT_VECTOR_SEARCH_WORKING_BYTES};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Execution ordering semantics of a [`SearchOutOfCoreResumableVectorCursor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResumableVectorScanMode {
+    /// Exhaustively scored over the eligible domain and deterministically
+    /// ordered by `(score desc, id asc)`. Prefixes are globally exact.
+    ExactOrdered,
+    /// Best-first approximate DiskANN graph traversal resuming from retained
+    /// frontier and visited bitsets. Prefixes are heuristic and do not claim
+    /// global top-k ordering.
+    ApproximateBestFirst,
+}
+
+/// Terminal or continuation state of a resumable vector scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResumableVectorCursorStatus {
+    /// Additional candidates remain available in the cursor.
+    MoreAvailable,
+    /// The caller's `offset + limit` target was satisfied.
+    Satisfied,
+    /// The eligible candidate domain was genuinely exhausted.
+    Exhausted,
+    /// Stopped because a visit, batch, or memory budget was reached before
+    /// exhausting the domain. Distinct from [`Self::Exhausted`].
+    BudgetStopped,
+}
+
+/// One candidate emitted by a resumable vector scan cursor.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ResumableVectorCandidate {
+    pub id: String,
+    pub score: f64,
+    pub distance: f64,
+    pub layer: usize,
+    pub ordinal: Option<u64>,
+}
+
+/// Options governing a pull-based resumable vector scan cursor (#2965).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResumableVectorCursorOptions {
+    pub exact: bool,
+    pub batch_size: usize,
+    pub initial_beam_width: usize,
+    pub max_visited: usize,
+    pub max_working_bytes: usize,
+    pub max_batches: usize,
+    pub metadata_filters: BTreeMap<String, String>,
+    pub policy_epoch: Option<u64>,
+}
+
+impl Default for ResumableVectorCursorOptions {
+    fn default() -> Self {
+        Self {
+            exact: false,
+            batch_size: 32,
+            initial_beam_width: 64,
+            max_visited: 1_000_000,
+            max_working_bytes: DEFAULT_VECTOR_SEARCH_WORKING_BYTES,
+            max_batches: 256,
+            metadata_filters: BTreeMap::new(),
+            policy_epoch: None,
+        }
+    }
+}
+
+/// Cumulative work, deduplication, residual filtering, and memory statistics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResumableVectorCursorStats {
+    pub mode: ResumableVectorScanMode,
+    /// True only for [`ResumableVectorScanMode::ExactOrdered`]. Approximate
+    /// DiskANN cursors never claim globally ordered prefixes.
+    pub is_globally_ordered: bool,
+    pub batches_pulled: usize,
+    pub candidates_pulled: usize,
+    pub duplicates_skipped: usize,
+    pub residual_evaluated: usize,
+    pub residual_accepted: usize,
+    pub residual_rejected: usize,
+    pub visited_nodes: usize,
+    pub expanded_nodes: usize,
+    pub distance_comparisons: usize,
+    pub peak_working_bytes: usize,
+}
+
+/// One pulled batch from [`SearchOutOfCoreResumableVectorCursor`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ResumableVectorBatch {
+    pub candidates: Vec<ResumableVectorCandidate>,
+    pub status: ResumableVectorCursorStatus,
+    pub stats: ResumableVectorCursorStats,
+}
+
+/// Final outcome of collecting top-k hits through batched residual evaluation.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ResumableVectorFilterResult {
+    pub hits: Vec<ResumableVectorCandidate>,
+    pub status: ResumableVectorCursorStatus,
+    pub stats: ResumableVectorCursorStats,
+    pub snapshot_fingerprint: String,
+}
+
+enum CursorBackend {
+    Exact {
+        sorted: Vec<ResumableVectorCandidate>,
+        cursor: usize,
+    },
+    #[cfg(feature = "vector-search")]
+    ApproximateDiskAnn {
+        layer_cursors: Vec<LayerDiskAnnCursor>,
+        overlay_pending: Vec<ResumableVectorCandidate>,
+        overlay_emitted: bool,
+        query_embedding: Vec<f32>,
+        metric: hawdb_core::VectorDistance,
+        scoring: SearchVectorScoring,
+        max_batches: usize,
+    },
+}
+
+#[cfg(feature = "vector-search")]
+struct LayerDiskAnnCursor {
+    layer: usize,
+    cursor: hawdb_vector_projection::diskann::DiskAnnResumableCursor,
+    status: hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus,
+}
+
+/// Pull-based resumable vector cursor pinned to a specific out-of-core
+/// snapshot and overlay revision (#2965).
+pub struct SearchOutOfCoreResumableVectorCursor<'a> {
+    reader: &'a SearchOutOfCoreReader,
+    snapshot_fingerprint: String,
+    policy_epoch: Option<u64>,
+    backend: CursorBackend,
+    seen_logical_ids: BTreeSet<String>,
+    stats: ResumableVectorCursorStats,
+    default_batch_size: usize,
+    #[cfg(feature = "vector-search")]
+    max_working_bytes: usize,
+    terminal_status: Option<ResumableVectorCursorStatus>,
+}
+
+fn cursor_snapshot_fingerprint(
+    reader: &SearchOutOfCoreReader,
+    overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+    policy_epoch: Option<u64>,
+) -> String {
+    let overlay = overlay.filter(|o| !o.is_empty());
+    let overlay_rev = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::revision);
+    let overlay_entries = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::entry_count);
+    let source_epoch = overlay
+        .and_then(SearchOutOfCoreDeltaOverlay::source_graph_commit_epoch)
+        .or(reader.manifest.source_graph_commit_epoch)
+        .map_or_else(|| "none".to_string(), |e| e.to_string());
+    let policy = policy_epoch.map_or_else(|| "none".to_string(), |p| p.to_string());
+    format!(
+        "cursor:gen={}:layers={}:docs={}:src={}:ov_rev={}:ov_cnt={}:pol={}",
+        reader.manifest.generation,
+        reader.segments.len(),
+        reader.manifest.document_count,
+        source_epoch,
+        overlay_rev,
+        overlay_entries,
+        policy
+    )
+}
+
+fn distance_from_score(metric: hawdb_core::VectorDistance, score: f64) -> f64 {
+    match metric {
+        hawdb_core::VectorDistance::Cosine => (1.0 - score).max(0.0),
+        hawdb_core::VectorDistance::Euclidean => {
+            if score <= 0.0 {
+                (-score).sqrt()
+            } else {
+                ((1.0 / score) - 1.0).max(0.0)
+            }
+        }
+    }
+}
+
+impl SearchOutOfCoreReader {
+    /// Opens a pull-based resumable vector scan cursor pinned to this reader
+    /// and optional delta overlay (#2965).
+    pub fn open_resumable_vector_cursor<'a>(
+        &'a self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_embedding: &[f32],
+        options: ResumableVectorCursorOptions,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<SearchOutOfCoreResumableVectorCursor<'a>> {
+        if let Some(task) = task_context {
+            crate::build_control::checkpoint(task)?;
+        }
+        if options.batch_size == 0 {
+            return Err(HawDBError::Semantic(
+                "resumable vector cursor batch_size must be positive".into(),
+            ));
+        }
+        let overlay = overlay.filter(|o| !o.is_empty());
+        let snapshot_fingerprint = cursor_snapshot_fingerprint(self, overlay, options.policy_epoch);
+        let metric = self.vector_metric()?;
+        #[cfg(feature = "vector-search")]
+        let scoring = self.vector_scoring();
+
+        #[cfg(feature = "vector-search")]
+        let use_diskann = !options.exact
+            && !self.manifest.vector_quantization.drops_raw_vectors()
+            && self.vector_layers_use_diskann();
+        #[cfg(not(feature = "vector-search"))]
+        let use_diskann = false;
+
+        if !use_diskann {
+            // Exact mode: exhaustively score the complete eligible domain once
+            // and stream deterministically sorted `(score desc, id asc)` batches.
+            let mut search_opts = SearchQueryOptions {
+                limit: self
+                    .effective_document_count(overlay)
+                    .max(1)
+                    .min(self.config.max_score_entries.get()),
+                offset: 0,
+                rank_window: None,
+                fusion_weights: SearchFusionWeights::default(),
+                metadata_filters: options.metadata_filters.clone(),
+                policy_epoch: options.policy_epoch,
+            };
+            if search_opts.limit == 0 {
+                search_opts.limit = 1;
+            }
+            let exec = VectorSearchExecutionOptions::bounded(
+                std::num::NonZeroUsize::MIN,
+                options.max_working_bytes,
+                task_context,
+            )
+            .with_exact_search();
+            let output = self.search_with_options_compressed_overlay_execution_options(
+                overlay,
+                "",
+                Some(query_embedding),
+                SearchMode::Vector,
+                search_opts,
+                CompressedVectorSearchMode::Disabled,
+                exec,
+            )?;
+            let mut sorted: Vec<ResumableVectorCandidate> = output
+                .result
+                .hits
+                .into_iter()
+                .map(|hit| ResumableVectorCandidate {
+                    id: hit.id,
+                    score: hit.vector_score,
+                    distance: distance_from_score(metric, hit.vector_score),
+                    layer: 0,
+                    ordinal: None,
+                })
+                .collect();
+            sorted.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+            let peak_bytes = sorted
+                .iter()
+                .map(|c| c.id.len() + std::mem::size_of::<ResumableVectorCandidate>())
+                .fold(0usize, usize::saturating_add);
+            let visited = output
+                .result
+                .retrievers
+                .iter()
+                .find(|r| r.name == "vector")
+                .map_or(sorted.len(), |r| r.index_candidate_document_count);
+            let exhausted = sorted.is_empty();
+            return Ok(SearchOutOfCoreResumableVectorCursor {
+                reader: self,
+                snapshot_fingerprint,
+                policy_epoch: options.policy_epoch,
+                backend: CursorBackend::Exact { sorted, cursor: 0 },
+                seen_logical_ids: BTreeSet::new(),
+                stats: ResumableVectorCursorStats {
+                    mode: ResumableVectorScanMode::ExactOrdered,
+                    is_globally_ordered: true,
+                    batches_pulled: 0,
+                    candidates_pulled: 0,
+                    duplicates_skipped: 0,
+                    residual_evaluated: 0,
+                    residual_accepted: 0,
+                    residual_rejected: 0,
+                    visited_nodes: visited,
+                    expanded_nodes: 0,
+                    distance_comparisons: visited,
+                    peak_working_bytes: peak_bytes,
+                },
+                default_batch_size: options.batch_size,
+                #[cfg(feature = "vector-search")]
+                max_working_bytes: options.max_working_bytes,
+                terminal_status: exhausted.then_some(ResumableVectorCursorStatus::Exhausted),
+            });
+        }
+
+        #[cfg(not(feature = "vector-search"))]
+        {
+            unreachable!("exact mode returns above when vector-search is disabled")
+        }
+
+        #[cfg(feature = "vector-search")]
+        {
+            let mut predicate_pushdown =
+                query_memory::Predicates::new(&options.metadata_filters, None)?;
+            let mut typed_report = crate::TypedSearchPredicateReport::default();
+            let mut metrics = SearchOutOfCoreMetrics::default();
+            let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
+            let candidate_set = self.build_candidate_set_typed(
+                candidate_set::CandidateFilter {
+                    predicates: &predicate_pushdown.predicates,
+                    typed_predicates: Some(&empty_typed),
+                    eligible: None,
+                    overlay,
+                },
+                &mut predicate_pushdown.report,
+                &mut typed_report,
+                &mut metrics,
+                None,
+                None,
+                query_output::Memory(None),
+            )?;
+
+            let mut layer_cursors = Vec::new();
+            let mut peak_working_bytes = 0usize;
+            let mut visited_nodes = 0usize;
+            let mut distance_comparisons = 0usize;
+            let per_layer_budget = options
+                .max_working_bytes
+                .min(self.config.max_vector_search_working_bytes.get());
+
+            for (layer, artifact) in self.segments.iter().enumerate() {
+                if let Some(task) = task_context {
+                    crate::build_control::checkpoint(task)?;
+                }
+                if !Self::layer_has_vectors(artifact) {
+                    continue;
+                }
+                let Some(projection) = artifact.rabitq_projection.as_ref() else {
+                    continue;
+                };
+                let allowlist = candidate_set
+                    .vector_ordinals_for_layer(
+                        layer,
+                        per_layer_budget as u64,
+                        hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
+                        task_context,
+                        &mut metrics,
+                    )?
+                    .map(|ords| ords.to_vec());
+                let mut cursor_opts =
+                    hawdb_vector_projection::diskann::DiskAnnResumableCursorOptions::default();
+                cursor_opts.initial_beam_width = options.initial_beam_width.max(1);
+                cursor_opts.max_visited = options.max_visited.max(1);
+                cursor_opts.max_working_bytes = per_layer_budget;
+                cursor_opts.snapshot_identity = snapshot_fingerprint.clone();
+
+                let Some(cursor_res) = projection.open_diskann_resumable_cursor(
+                    query_embedding,
+                    allowlist,
+                    cursor_opts,
+                    task_context,
+                ) else {
+                    continue;
+                };
+                let cursor = cursor_res.map_err(vector_projection_error)?;
+                let st = cursor.stats();
+                peak_working_bytes = peak_working_bytes.saturating_add(st.peak_working_bytes);
+                visited_nodes = visited_nodes.saturating_add(st.visited_nodes);
+                distance_comparisons = distance_comparisons.saturating_add(st.distance_comparisons);
+                let init_status = if st.exhausted {
+                    hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::Exhausted
+                } else {
+                    hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
+                };
+                layer_cursors.push(LayerDiskAnnCursor {
+                    layer,
+                    cursor,
+                    status: init_status,
+                });
+            }
+
+            // Collect eligible overlay candidates once so they merge cleanly
+            // with disk batches (deduplicated by logical ID).
+            let mut overlay_pending = Vec::new();
+            if let Some(overlay) = overlay {
+                let mut collector = BoundedScoreCollector::with_context(
+                    None,
+                    self.config.max_score_entries.get(),
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
+                    None,
+                )?;
+                let mut ov_count = 0usize;
+                overlay.score_vectors_into(
+                    query_embedding,
+                    metric,
+                    scoring,
+                    &predicate_pushdown.predicates,
+                    &empty_typed,
+                    &mut collector,
+                    &mut ov_count,
+                    task_context,
+                )?;
+                let ov_scores = collector.finish()?;
+                for (id, raw_score) in ov_scores.values {
+                    let exposed = scoring.exposed(raw_score);
+                    overlay_pending.push(ResumableVectorCandidate {
+                        id,
+                        score: exposed,
+                        distance: distance_from_score(metric, exposed),
+                        layer: usize::MAX,
+                        ordinal: None,
+                    });
+                }
+                overlay_pending
+                    .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+            }
+
+            let all_done = layer_cursors.iter().all(|c| {
+                c.status == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::Exhausted
+            }) && overlay_pending.is_empty();
+
+            Ok(SearchOutOfCoreResumableVectorCursor {
+                reader: self,
+                snapshot_fingerprint,
+                policy_epoch: options.policy_epoch,
+                backend: CursorBackend::ApproximateDiskAnn {
+                    layer_cursors,
+                    overlay_pending,
+                    overlay_emitted: false,
+                    query_embedding: query_embedding.to_vec(),
+                    metric,
+                    scoring,
+                    max_batches: options.max_batches.max(1),
+                },
+                seen_logical_ids: BTreeSet::new(),
+                stats: ResumableVectorCursorStats {
+                    mode: ResumableVectorScanMode::ApproximateBestFirst,
+                    is_globally_ordered: false,
+                    batches_pulled: 0,
+                    candidates_pulled: 0,
+                    duplicates_skipped: 0,
+                    residual_evaluated: 0,
+                    residual_accepted: 0,
+                    residual_rejected: 0,
+                    visited_nodes,
+                    expanded_nodes: 0,
+                    distance_comparisons,
+                    peak_working_bytes,
+                },
+                default_batch_size: options.batch_size,
+                max_working_bytes: options.max_working_bytes,
+                terminal_status: all_done.then_some(ResumableVectorCursorStatus::Exhausted),
+            })
+        }
+    }
+}
+
+impl SearchOutOfCoreResumableVectorCursor<'_> {
+    pub fn snapshot_fingerprint(&self) -> &str {
+        &self.snapshot_fingerprint
+    }
+
+    pub fn stats(&self) -> &ResumableVectorCursorStats {
+        &self.stats
+    }
+
+    /// Pulls the next batch of deduplicated vector candidates without
+    /// restarting graph traversal. Fails closed if the pinned snapshot or
+    /// overlay has changed since the cursor was opened.
+    pub fn next_batch(
+        &mut self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        batch_size: usize,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<ResumableVectorBatch> {
+        if let Some(task) = task_context {
+            crate::build_control::checkpoint(task)?;
+        }
+        let actual_fp = cursor_snapshot_fingerprint(self.reader, overlay, self.policy_epoch);
+        if actual_fp != self.snapshot_fingerprint {
+            return Err(HawDBError::Execution(format!(
+                "resumable vector cursor snapshot mismatch: pinned {}, current {actual_fp}",
+                self.snapshot_fingerprint
+            )));
+        }
+        if let Some(terminal) = self.terminal_status {
+            return Ok(ResumableVectorBatch {
+                candidates: Vec::new(),
+                status: terminal,
+                stats: self.stats.clone(),
+            });
+        }
+        let batch_size = batch_size.max(1);
+        match &mut self.backend {
+            CursorBackend::Exact { sorted, cursor } => {
+                let mut out = Vec::with_capacity(batch_size);
+                while *cursor < sorted.len() && out.len() < batch_size {
+                    if let Some(task) = task_context {
+                        crate::build_control::checkpoint(task)?;
+                    }
+                    let cand = sorted[*cursor].clone();
+                    *cursor += 1;
+                    if self.seen_logical_ids.insert(cand.id.clone()) {
+                        out.push(cand);
+                    } else {
+                        self.stats.duplicates_skipped =
+                            self.stats.duplicates_skipped.saturating_add(1);
+                    }
+                }
+                self.stats.batches_pulled = self.stats.batches_pulled.saturating_add(1);
+                self.stats.candidates_pulled =
+                    self.stats.candidates_pulled.saturating_add(out.len());
+                let status = if *cursor >= sorted.len() {
+                    self.terminal_status = Some(ResumableVectorCursorStatus::Exhausted);
+                    ResumableVectorCursorStatus::Exhausted
+                } else {
+                    ResumableVectorCursorStatus::MoreAvailable
+                };
+                Ok(ResumableVectorBatch {
+                    candidates: out,
+                    status,
+                    stats: self.stats.clone(),
+                })
+            }
+            #[cfg(feature = "vector-search")]
+            CursorBackend::ApproximateDiskAnn {
+                layer_cursors,
+                overlay_pending,
+                overlay_emitted,
+                query_embedding,
+                metric,
+                scoring,
+                max_batches,
+            } => {
+                if self.stats.batches_pulled >= *max_batches {
+                    self.terminal_status = Some(ResumableVectorCursorStatus::BudgetStopped);
+                    return Ok(ResumableVectorBatch {
+                        candidates: Vec::new(),
+                        status: ResumableVectorCursorStatus::BudgetStopped,
+                        stats: self.stats.clone(),
+                    });
+                }
+                let overlay = overlay.filter(|o| !o.is_empty());
+                let mut batch = Vec::with_capacity(batch_size);
+                if !*overlay_emitted {
+                    *overlay_emitted = true;
+                    for cand in std::mem::take(overlay_pending) {
+                        if self.seen_logical_ids.insert(cand.id.clone()) {
+                            batch.push(cand);
+                        } else {
+                            self.stats.duplicates_skipped =
+                                self.stats.duplicates_skipped.saturating_add(1);
+                        }
+                    }
+                }
+
+                let query_scorer =
+                    VectorRelevanceQuery::with_work(query_embedding, *metric, || {
+                        task_context.map_or(Ok(()), crate::build_control::checkpoint)
+                    })?
+                    .with_scoring(*scoring);
+                let mut metrics = SearchOutOfCoreMetrics::default();
+                let mut embedding_buf = Vec::new();
+                let mut any_more = false;
+                let mut any_budget_stopped = false;
+                let mut total_visited = 0usize;
+                let mut total_expanded = 0usize;
+                let mut total_comparisons = 0usize;
+                let mut total_peak_bytes = 0usize;
+
+                for lc in layer_cursors.iter_mut() {
+                    if let Some(task) = task_context {
+                        crate::build_control::checkpoint(task)?;
+                    }
+                    if lc.status
+                        != hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
+                    {
+                        let st = lc.cursor.stats();
+                        total_visited = total_visited.saturating_add(st.visited_nodes);
+                        total_expanded = total_expanded.saturating_add(st.expanded_nodes);
+                        total_comparisons =
+                            total_comparisons.saturating_add(st.distance_comparisons);
+                        total_peak_bytes = total_peak_bytes.saturating_add(st.peak_working_bytes);
+                        if lc.status
+                            == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::BudgetStopped
+                        {
+                            any_budget_stopped = true;
+                        }
+                        continue;
+                    }
+                    let artifact = &self.reader.segments[lc.layer];
+                    let projection = artifact
+                        .rabitq_projection
+                        .as_ref()
+                        .expect("layer cursor requires DiskANN projection");
+                    let pulled = projection
+                        .next_diskann_resumable_batch(
+                            &mut lc.cursor,
+                            &self.snapshot_fingerprint,
+                            batch_size,
+                            task_context,
+                        )
+                        .expect("checked DiskANN projection")
+                        .map_err(vector_projection_error)?;
+                    lc.status = pulled.status;
+                    let st = &pulled.stats;
+                    total_visited = total_visited.saturating_add(st.visited_nodes);
+                    total_expanded = total_expanded.saturating_add(st.expanded_nodes);
+                    total_comparisons = total_comparisons.saturating_add(st.distance_comparisons);
+                    total_peak_bytes = total_peak_bytes.saturating_add(st.peak_working_bytes);
+                    match pulled.status {
+                        hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable => {
+                            any_more = true;
+                        }
+                        hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::BudgetStopped => {
+                            any_budget_stopped = true;
+                        }
+                        hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::Exhausted | _ => {}
+                    }
+
+                    if pulled.hits.is_empty() {
+                        continue;
+                    }
+                    let mut ordinals: Vec<u64> = pulled.hits.iter().map(|h| h.id).collect();
+                    ordinals.sort_unstable();
+                    ordinals.dedup();
+                    let mut ord_to_id: BTreeMap<u64, String> = BTreeMap::new();
+                    for (layout, segment) in artifact
+                        .layout
+                        .segments
+                        .iter()
+                        .zip(&artifact.descriptor.segments)
+                    {
+                        let end = layout
+                            .vector_ordinal_base
+                            .saturating_add(layout.vectors.entry_count as u64);
+                        let start_idx =
+                            ordinals.partition_point(|&ord| ord < layout.vector_ordinal_base);
+                        let end_idx = ordinals.partition_point(|&ord| ord < end);
+                        if start_idx == end_idx {
+                            continue;
+                        }
+                        self.reader.visit_vector_segment_selected_ids(
+                            artifact,
+                            segment,
+                            &mut metrics,
+                            None,
+                            ordinals[start_idx..end_idx].iter().copied(),
+                            |ordinal, id| {
+                                ord_to_id.insert(ordinal, id.to_string());
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    for hit in pulled.hits {
+                        let Some(id) = ord_to_id.remove(&hit.id) else {
+                            continue;
+                        };
+                        if overlay.is_some_and(|ov| ov.is_superseded(&id))
+                            || !self
+                                .reader
+                                .visibility
+                                .is_visible(artifact.content_segment_id, &id)
+                        {
+                            continue;
+                        }
+                        if !self.seen_logical_ids.insert(id.clone()) {
+                            self.stats.duplicates_skipped =
+                                self.stats.duplicates_skipped.saturating_add(1);
+                            continue;
+                        }
+                        let found = projection
+                            .read_diskann_embedding(hit.id, &mut embedding_buf, task_context)
+                            .expect("checked DiskANN projection")
+                            .map_err(vector_projection_error)?;
+                        if !found {
+                            continue;
+                        }
+                        if let Some(raw_score) = query_scorer.score(&embedding_buf)
+                            && raw_score > 0.0
+                        {
+                            let exposed = scoring.exposed(raw_score);
+                            batch.push(ResumableVectorCandidate {
+                                id,
+                                score: exposed,
+                                distance: hit.distance,
+                                layer: lc.layer,
+                                ordinal: Some(hit.id),
+                            });
+                        }
+                    }
+                }
+
+                // Order within the batch deterministically by `(score desc, id asc)`.
+                // Cross-batch global order is explicitly NOT claimed in approximate mode.
+                batch.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                let seen_bytes = self
+                    .seen_logical_ids
+                    .iter()
+                    .map(|id| id.len() + 32)
+                    .fold(0usize, usize::saturating_add);
+                self.stats.batches_pulled = self.stats.batches_pulled.saturating_add(1);
+                self.stats.candidates_pulled =
+                    self.stats.candidates_pulled.saturating_add(batch.len());
+                self.stats.visited_nodes = total_visited;
+                self.stats.expanded_nodes = total_expanded;
+                self.stats.distance_comparisons = total_comparisons;
+                self.stats.peak_working_bytes = self
+                    .stats
+                    .peak_working_bytes
+                    .max(total_peak_bytes.saturating_add(seen_bytes));
+
+                let hit_mem_budget = self.stats.peak_working_bytes > self.max_working_bytes;
+                let status = if hit_mem_budget || (any_budget_stopped && !any_more) {
+                    self.terminal_status = Some(ResumableVectorCursorStatus::BudgetStopped);
+                    ResumableVectorCursorStatus::BudgetStopped
+                } else if any_more {
+                    ResumableVectorCursorStatus::MoreAvailable
+                } else {
+                    self.terminal_status = Some(ResumableVectorCursorStatus::Exhausted);
+                    ResumableVectorCursorStatus::Exhausted
+                };
+
+                Ok(ResumableVectorBatch {
+                    candidates: batch,
+                    status,
+                    stats: self.stats.clone(),
+                })
+            }
+        }
+    }
+
+    /// Pulls batches from the cursor and evaluates a caller-supplied batched
+    /// residual predicate until `offset + limit` surviving hits are collected,
+    /// the domain is exhausted, a budget cap is hit, or the task is cancelled.
+    pub fn collect_with_batched_residual(
+        &mut self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        limit: usize,
+        offset: usize,
+        task_context: Option<&RuntimeTaskContext>,
+        mut residual_batch_eval: impl FnMut(&[ResumableVectorCandidate]) -> Result<Vec<bool>>,
+    ) -> Result<ResumableVectorFilterResult> {
+        if let Some(task) = task_context {
+            crate::build_control::checkpoint(task)?;
+        }
+        let target = offset.saturating_add(limit);
+        if target == 0 {
+            return Ok(ResumableVectorFilterResult {
+                hits: Vec::new(),
+                status: ResumableVectorCursorStatus::Satisfied,
+                stats: self.stats.clone(),
+                snapshot_fingerprint: self.snapshot_fingerprint.clone(),
+            });
+        }
+        let mut accepted = Vec::with_capacity(target);
+        let final_status;
+        loop {
+            if let Some(task) = task_context {
+                crate::build_control::checkpoint(task)?;
+            }
+            let batch = self.next_batch(overlay, self.default_batch_size, task_context)?;
+            if !batch.candidates.is_empty() {
+                let flags = residual_batch_eval(&batch.candidates)?;
+                if flags.len() != batch.candidates.len() {
+                    return Err(HawDBError::Execution(format!(
+                        "batched residual evaluator returned {} flags for {} candidates",
+                        flags.len(),
+                        batch.candidates.len()
+                    )));
+                }
+                self.stats.residual_evaluated = self
+                    .stats
+                    .residual_evaluated
+                    .saturating_add(batch.candidates.len());
+                for (cand, keep) in batch.candidates.into_iter().zip(flags) {
+                    if keep {
+                        self.stats.residual_accepted =
+                            self.stats.residual_accepted.saturating_add(1);
+                        accepted.push(cand);
+                        if accepted.len() >= target {
+                            break;
+                        }
+                    } else {
+                        self.stats.residual_rejected =
+                            self.stats.residual_rejected.saturating_add(1);
+                    }
+                }
+            }
+            if accepted.len() >= target {
+                final_status = ResumableVectorCursorStatus::Satisfied;
+                break;
+            }
+            match batch.status {
+                ResumableVectorCursorStatus::MoreAvailable => continue,
+                ResumableVectorCursorStatus::Exhausted => {
+                    final_status = ResumableVectorCursorStatus::Exhausted;
+                    break;
+                }
+                ResumableVectorCursorStatus::BudgetStopped => {
+                    final_status = ResumableVectorCursorStatus::BudgetStopped;
+                    break;
+                }
+                ResumableVectorCursorStatus::Satisfied => {
+                    final_status = ResumableVectorCursorStatus::Satisfied;
+                    break;
+                }
+            }
+        }
+        // In exact mode, `accepted` is already globally sorted. In approximate
+        // mode, re-order surviving hits by exact raw score for deterministic
+        // presentation while keeping `stats.is_globally_ordered == false`.
+        if self.stats.mode == ResumableVectorScanMode::ApproximateBestFirst {
+            accepted.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        }
+        let hits: Vec<ResumableVectorCandidate> =
+            accepted.into_iter().skip(offset).take(limit).collect();
+        Ok(ResumableVectorFilterResult {
+            hits,
+            status: final_status,
+            stats: self.stats.clone(),
+            snapshot_fingerprint: self.snapshot_fingerprint.clone(),
+        })
+    }
+}

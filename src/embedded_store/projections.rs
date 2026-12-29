@@ -205,6 +205,44 @@ impl OutOfCoreSearchProjection {
             .lookup_documents_with_overlay(self.pending_overlay.as_deref(), document_ids)
     }
 
+    /// Opens a pull-based resumable vector scan cursor pinned to this
+    /// out-of-core projection and its current delta overlay (#2965).
+    pub fn open_resumable_vector_cursor(
+        &self,
+        query_embedding: &[f32],
+        options: hawdb_search::ResumableVectorCursorOptions,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<hawdb_search::SearchOutOfCoreResumableVectorCursor<'_>> {
+        self.reader.open_resumable_vector_cursor(
+            self.pending_overlay.as_deref(),
+            query_embedding,
+            options,
+            task_context,
+        )
+    }
+
+    /// Runs a pull-based resumable vector scan with batched residual predicate
+    /// evaluation over this pinned out-of-core projection (#2965).
+    pub fn search_vector_resumable_with_residual(
+        &self,
+        query_embedding: &[f32],
+        limit: usize,
+        offset: usize,
+        options: hawdb_search::ResumableVectorCursorOptions,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        residual_batch_eval: impl FnMut(&[hawdb_search::ResumableVectorCandidate]) -> Result<Vec<bool>>,
+    ) -> Result<hawdb_search::ResumableVectorFilterResult> {
+        let mut cursor =
+            self.open_resumable_vector_cursor(query_embedding, options, task_context)?;
+        cursor.collect_with_batched_residual(
+            self.pending_overlay.as_deref(),
+            limit,
+            offset,
+            task_context,
+            residual_batch_eval,
+        )
+    }
+
     pub fn search_candidates(
         &self,
         request: &SearchCandidateRequest,

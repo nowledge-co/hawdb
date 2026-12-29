@@ -24,6 +24,7 @@ mod in_degree_tests;
 mod incremental_tests;
 #[cfg(test)]
 mod parallel_build_tests;
+mod resumable;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,10 @@ pub use artifact::{
     DiskAnnScalarType, FileDiskAnn,
 };
 pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig, MappedVectors};
+pub use resumable::{
+    DiskAnnCursorBatch, DiskAnnCursorBatchStatus, DiskAnnResumableCursor,
+    DiskAnnResumableCursorOptions, DiskAnnResumableCursorStats,
+};
 
 /// Reusable per-query scratch for providers that decode coordinates on read
 /// (such as Float16 artifacts). Starts empty and allocates lazily on first use.

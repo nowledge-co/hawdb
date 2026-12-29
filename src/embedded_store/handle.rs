@@ -610,6 +610,51 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             })
     }
 
+    /// Pulls vector candidates incrementally through a resumable cursor with
+    /// batched residual predicate evaluation on this pinned snapshot (#2965).
+    pub fn search_vector_resumable_with_residual(
+        &mut self,
+        query_embedding: &[f32],
+        limit: usize,
+        offset: usize,
+        mut options: hawdb_search::ResumableVectorCursorOptions,
+        residual_batch_eval: impl FnMut(&[hawdb_search::ResumableVectorCandidate]) -> Result<Vec<bool>>,
+    ) -> Result<hawdb_search::ResumableVectorFilterResult> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        let _ = self.statement_row_budget(limit.max(1))?;
+        let _ = self.remaining_payload_bytes()?;
+        let max_working_bytes = self.admitted_working_bytes()?;
+        options.max_working_bytes = options.max_working_bytes.min(max_working_bytes);
+        let result = match self.external.projection {
+            Some(SearchProjectionRef::OutOfCore(projection)) => projection
+                .search_vector_resumable_with_residual(
+                    query_embedding,
+                    limit,
+                    offset,
+                    options,
+                    Some(&self.task_context),
+                    residual_batch_eval,
+                )?,
+            Some(SearchProjectionRef::Resident(_)) => {
+                return Err(HawDBError::Semantic(
+                    "resumable vector cursor is currently supported on out-of-core search projections"
+                        .into(),
+                ));
+            }
+            None => return Err(missing_search_projection_error()),
+        };
+        let rows = result.hits.len();
+        let payload_bytes = result
+            .hits
+            .iter()
+            .map(|h| h.id.len() + std::mem::size_of::<hawdb_search::ResumableVectorCandidate>())
+            .fold(0usize, usize::saturating_add);
+        self.consume(rows, payload_bytes)?;
+        Ok(result)
+    }
+
     /// Equivalent to [`Self::search_candidates`] and preserves candidate,
     /// truncation, backend, and projection-freshness evidence.
     pub fn search_candidates_with_report(
