@@ -23,6 +23,10 @@ pub(in crate::canonical) struct Accumulator {
     segment: SegmentAccumulator,
     pending_push: Option<record_push::Progress>,
     pending_properties: Option<node_properties::Progress>,
+    property_scratch: (
+        Option<crate::background::CheckpointText>,
+        Option<crate::background::CheckpointText>,
+    ),
     memory: CheckpointAllocationOwner,
     work: CheckpointWorkContext,
     admitted: bool,
@@ -60,6 +64,7 @@ impl Accumulator {
             segment: SegmentAccumulator::new(kind, generation, segment_id, config),
             pending_push: None,
             pending_properties: None,
+            property_scratch: (None, None),
             memory: CheckpointAllocationOwner::default(),
             work,
             admitted,
