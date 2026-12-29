@@ -15809,6 +15809,133 @@ pub enum InPlaceChangedKey {
 }
 
 #[doc(hidden)]
+pub fn capture_primary_key_changes_from_owned_keys(
+    previous: &RelationalState,
+    next: &RelationalState,
+    mut entries: Vec<(Arc<str>, RelationalKey)>,
+    limits: RelationalPrimaryKeyChangeCaptureLimits,
+) -> RelationalPrimaryKeyChangeCapture {
+    if entries.is_empty() {
+        return RelationalPrimaryKeyChangeCapture::Captured {
+            tables: Vec::new(),
+            encoded_bytes: 0,
+        };
+    }
+    entries.sort_unstable_by(|left, right| {
+        left.0
+            .as_ref()
+            .cmp(right.0.as_ref())
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    const TABLE_FIXED_BYTES: usize = 4;
+    const KEY_FIXED_BYTES: usize = 4;
+    let mut tables = Vec::new();
+    let mut encoded_bytes = 0usize;
+    let mut entry_count = 0usize;
+    let mut cursor = 0usize;
+    while cursor < entries.len() {
+        let start = cursor;
+        let table = Arc::clone(&entries[start].0);
+        let table_name = table.as_ref();
+        let Some(table_bytes) = TABLE_FIXED_BYTES.checked_add(table_name.len()) else {
+            return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+            };
+        };
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].0.as_ref() == table_name {
+            end += 1;
+        }
+        cursor = end;
+        let mut primary_keys: Vec<RelationalKey> = Vec::new();
+        let mut prev_key: Option<(usize, bool)> = None;
+        for idx in start..end {
+            let is_duplicate = match prev_key {
+                Some((_, true)) => primary_keys.last() == Some(&entries[idx].1),
+                Some((prev_idx, false)) => entries[prev_idx].1 == entries[idx].1,
+                None => false,
+            };
+            if is_duplicate {
+                continue;
+            }
+            if previous.row(table_name, &entries[idx].1) == next.row(table_name, &entries[idx].1) {
+                prev_key = Some((idx, false));
+                continue;
+            }
+            let Ok(key_bytes) = ordered_key::encoded_ordered_relational_key_len(&entries[idx].1)
+            else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::UnsupportedKeyEncoding,
+                };
+            };
+            let Some(next_entry_count) = entry_count.checked_add(1) else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            };
+            let add_table_bytes = if primary_keys.is_empty() {
+                table_bytes
+            } else {
+                0
+            };
+            let Some(next_encoded_bytes) = encoded_bytes
+                .checked_add(add_table_bytes)
+                .and_then(|bytes| bytes.checked_add(KEY_FIXED_BYTES))
+                .and_then(|bytes| bytes.checked_add(key_bytes))
+            else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            };
+            if next_entry_count > limits.max_entries.get()
+                || next_encoded_bytes > limits.max_bytes.get()
+            {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            }
+            if primary_keys.is_empty() {
+                // Count remaining distinct positions in this run as a tight upper bound.
+                let mut cap = 1usize;
+                let mut scan_prev = idx;
+                for probe in (idx + 1)..end {
+                    if entries[probe].1 != entries[scan_prev].1 {
+                        cap += 1;
+                        scan_prev = probe;
+                    }
+                }
+                primary_keys.reserve_exact(cap);
+            }
+            primary_keys.push(RelationalKey(std::mem::take(&mut entries[idx].1 .0)));
+            prev_key = Some((idx, true));
+            entry_count = next_entry_count;
+            encoded_bytes = next_encoded_bytes;
+        }
+        if !primary_keys.is_empty() {
+            if tables.is_empty() {
+                let mut cap = 1usize;
+                let mut scan_prev = start;
+                for probe in end..entries.len() {
+                    if entries[probe].0.as_ref() != entries[scan_prev].0.as_ref() {
+                        cap += 1;
+                        scan_prev = probe;
+                    }
+                }
+                tables.reserve_exact(cap);
+            }
+            tables.push(RelationalTablePrimaryKeyChanges {
+                table: table_name.to_owned(),
+                primary_keys,
+            });
+        }
+    }
+    RelationalPrimaryKeyChangeCapture::Captured {
+        tables,
+        encoded_bytes,
+    }
+}
+
+#[doc(hidden)]
 pub fn capture_primary_key_changes_from_keys(
     previous: &RelationalState,
     next: &RelationalState,
