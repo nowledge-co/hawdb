@@ -366,17 +366,23 @@ impl PlannedReturns {
 }
 
 impl PlannedReturns {
-    pub(super) fn expressions(&self) -> Vec<&ProjectionExpression> {
-        let mut expressions = Vec::new();
+    pub(super) fn try_for_each_expression(
+        &self,
+        mut f: impl FnMut(&ProjectionExpression) -> Result<()>,
+    ) -> Result<()> {
         match self {
             PlannedReturns::Projections(items) => {
-                expressions.extend(items.iter().map(|item| &item.expression));
+                for item in items {
+                    f(&item.expression)?;
+                }
             }
             PlannedReturns::Aggregations { group_keys, items } => {
-                expressions.extend(group_keys.iter().map(|item| &item.expression));
+                for item in group_keys {
+                    f(&item.expression)?;
+                }
                 for item in items {
                     if let AggregateTarget::Expression(expr) = &item.target {
-                        expressions.push(expr);
+                        f(expr)?;
                     }
                 }
             }
@@ -385,16 +391,48 @@ impl PlannedReturns {
                 items,
                 projections,
             } => {
-                expressions.extend(group_keys.iter().map(|item| &item.expression));
+                for item in group_keys {
+                    f(&item.expression)?;
+                }
                 for item in items {
                     if let AggregateTarget::Expression(expr) = &item.target {
-                        expressions.push(expr);
+                        f(expr)?;
                     }
                 }
-                expressions.extend(projections.iter().map(|item| &item.expression));
+                for item in projections {
+                    f(&item.expression)?;
+                }
             }
         }
-        expressions
+        Ok(())
+    }
+
+    pub(super) fn names_eq(&self, names: &[String]) -> bool {
+        match self {
+            PlannedReturns::Projections(items) => {
+                items.len() == names.len()
+                    && items
+                        .iter()
+                        .zip(names)
+                        .all(|(item, name)| item.name == *name)
+            }
+            PlannedReturns::Aggregations { group_keys, items } => {
+                group_keys.len().saturating_add(items.len()) == names.len()
+                    && group_keys
+                        .iter()
+                        .map(|item| item.name.as_str())
+                        .chain(items.iter().map(|item| item.name.as_str()))
+                        .zip(names)
+                        .all(|(actual, expected)| actual == expected)
+            }
+            PlannedReturns::AggregateProjection { projections, .. } => {
+                projections.len() == names.len()
+                    && projections
+                        .iter()
+                        .zip(names)
+                        .all(|(item, name)| item.name == *name)
+            }
+        }
     }
 
     pub(super) fn names(&self) -> Vec<String> {
@@ -403,10 +441,8 @@ impl PlannedReturns {
                 items.iter().map(|item| item.name.clone()).collect()
             }
             PlannedReturns::Aggregations { group_keys, items } => {
-                let mut names = group_keys
-                    .iter()
-                    .map(|item| item.name.clone())
-                    .collect::<Vec<_>>();
+                let mut names = Vec::with_capacity(group_keys.len().saturating_add(items.len()));
+                names.extend(group_keys.iter().map(|item| item.name.clone()));
                 names.extend(items.iter().map(|item| item.name.clone()));
                 names
             }
