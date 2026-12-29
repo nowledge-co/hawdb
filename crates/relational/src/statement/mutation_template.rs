@@ -26,13 +26,14 @@ use hawdb_sql::{
     SqlAssignmentValue, SqlComparisonOp, SqlConflictAction, SqlPredicate, SqlStatement, SqlValue,
 };
 use hawdb_storage::relational::{
-    RelationalBigIntArithmeticOperator, RelationalBigIntOperand, RelationalColumnDefault,
-    RelationalComparisonOp, RelationalConflictAction, RelationalInsertMode,
-    RelationalNumericExpression, RelationalPredicate, RelationalRowComparisonField,
-    RelationalScalarType, RelationalState, RelationalTableSchema, RelationalTransaction,
-    RelationalUpdateAssignment, RelationalUpdateValue, RelationalUpsertAssignment,
-    RelationalUpsertValue, RelationalValue, RelationalWrite, MAX_NUMERIC_EXPRESSION_DEPTH,
-    MAX_NUMERIC_EXPRESSION_NODES,
+    BoundBigIntOperand, BoundNumericExpr, BoundParams, BoundPredicate, BoundRelationalWrite,
+    BoundUpdateAssignment, BoundUpdateValue, BoundWritePlan, RelationalBigIntArithmeticOperator,
+    RelationalBigIntOperand, RelationalColumnDefault, RelationalComparisonOp,
+    RelationalConflictAction, RelationalInsertMode, RelationalNumericExpression,
+    RelationalPredicate, RelationalRowComparisonField, RelationalScalarType, RelationalState,
+    RelationalTableSchema, RelationalTransaction, RelationalUpdateAssignment,
+    RelationalUpdateValue, RelationalUpsertAssignment, RelationalUpsertValue, RelationalValue,
+    RelationalWrite, MAX_NUMERIC_EXPRESSION_DEPTH, MAX_NUMERIC_EXPRESSION_NODES,
 };
 use std::sync::Arc;
 
@@ -104,9 +105,97 @@ pub fn compile_prepared_relational_statement_cached(
     Ok(compiled)
 }
 
+#[doc(hidden)]
+pub struct CompiledBoundRelationalStatement {
+    pub write: BoundRelationalWrite,
+    pub returning: Option<RelationalReturningProjection>,
+}
+
+/// Compiles or reuses a cached mutation template directly into a zero-AST-alloc
+/// [`BoundRelationalWrite`] (#2163). Returns `Ok(None)` when the statement
+/// shape must fall back to [`compile_prepared_relational_statement_cached`]
+/// (multi-row `INSERT`, `ON CONFLICT`, `RowCompare`, cross-domain `#1516`
+/// comparisons, or oversized templates).
+#[doc(hidden)]
+pub fn compile_prepared_relational_statement_bound(
+    prepared: &PreparedRelationalSql,
+    parameters: &[Value],
+    state: &RelationalState,
+) -> Result<Option<CompiledBoundRelationalStatement>> {
+    if prepared.template.parameters.len() != parameters.len() {
+        return Err(HawDBError::Semantic(format!(
+            "PostgreSQL statement requires {} parameters, but {} parameters were supplied",
+            prepared.template.parameters.len(),
+            parameters.len()
+        )));
+    }
+    let Some(slot) = prepared.bound_mutation.as_deref() else {
+        return Ok(None);
+    };
+    if !matches!(
+        &prepared.template.statement,
+        SqlStatement::Insert(_) | SqlStatement::Update(_) | SqlStatement::Delete(_)
+    ) {
+        return Ok(None);
+    }
+    let Some(param_shape) = BoundPlanParamShape::from_parameters(parameters) else {
+        return Ok(None);
+    };
+    let schema_epoch = state.schema_epoch();
+    if let Some(cached) = slot
+        .get(schema_epoch, param_shape)
+        .and_then(|any| any.downcast::<CompiledMutationTemplate>().ok())
+    {
+        return cached.instantiate_bound(parameters);
+    }
+    let Some(template) =
+        CompiledMutationTemplate::compile(&prepared.template.statement, parameters, state)?
+    else {
+        return Ok(None);
+    };
+    // Validate and bind before caching so failing parameter shapes never enter the slot.
+    let bound = template.instantiate_bound(parameters)?;
+    if bound.is_none() {
+        // Still validate via instantiate before caching the fallback template.
+        let _ = template.instantiate(parameters)?;
+    }
+    if template.estimated_bytes <= MAX_CACHED_TEMPLATE_BYTES {
+        slot.set(
+            schema_epoch,
+            param_shape,
+            Arc::new(template) as Arc<dyn std::any::Any + Send + Sync>,
+        );
+    }
+    Ok(bound)
+}
+
 struct CompiledMutationTemplate {
     kind: MutationTemplateKind,
+    bound: Option<BoundTemplateCache>,
     estimated_bytes: usize,
+}
+
+struct BoundTemplateCache {
+    plan: Arc<BoundWritePlan>,
+    slots: Vec<BoundParamSlot>,
+}
+
+enum BoundParamSlot {
+    /// Dynamic value for an `UPDATE` assignment (`SET col = $n`) coerced to `target_type`.
+    UpdateValue {
+        expr: SqlValue,
+        target_type: RelationalScalarType,
+    },
+    /// Dynamic value for a `BIGINT` arithmetic assignment operand.
+    BigIntOperand(SqlValue),
+    /// Dynamic numeric expression inside `SET col = <expr>`.
+    Numeric(NumericTemplate),
+    /// Dynamic column-free comparison RHS (`WHERE col <op> <expr>` or flipped `<expr> <op> col`).
+    /// Returns `None` (falling back to cached `RelationalWrite`) if cross-domain.
+    CompareDynamic {
+        column_type: RelationalScalarType,
+        expr: NumericTemplate,
+    },
 }
 
 enum MutationTemplateKind {
@@ -530,10 +619,106 @@ impl CompiledMutationTemplate {
             }
             _ => return Ok(None),
         };
-        let estimated_bytes = estimate_template_bytes(&kind);
+        let bound = build_bound_template(&kind);
+        let estimated_bytes = estimate_template_bytes(&kind)
+            .saturating_add(bound.as_ref().map_or(0, |b| b.plan.estimated_bytes()));
         Ok(Some(Self {
             kind,
+            bound,
             estimated_bytes,
+        }))
+    }
+
+    fn instantiate_bound(
+        &self,
+        parameters: &[Value],
+    ) -> Result<Option<CompiledBoundRelationalStatement>> {
+        let Some(bound) = self.bound.as_ref() else {
+            return Ok(None);
+        };
+        let (insert_row, returning) = match &self.kind {
+            MutationTemplateKind::Insert(insert) => {
+                if insert.rows.len() != 1 || insert.on_conflict.is_some() {
+                    return Ok(None);
+                }
+                let values = &insert.rows[0];
+                let mut row = Vec::with_capacity(insert.columns.len());
+                match &insert.positions {
+                    InsertPositionsTemplate::Positional => {
+                        for (position, value) in values.iter().enumerate() {
+                            let (column_name, scalar_type, _) = &insert.columns[position];
+                            row.push(instantiate_bound_value(
+                                value,
+                                parameters,
+                                *scalar_type,
+                                column_name,
+                            )?);
+                        }
+                        for (_, scalar_type, default) in &insert.columns[values.len()..] {
+                            row.push(materialize_column_default_parts(
+                                *scalar_type,
+                                default.as_ref(),
+                            )?);
+                        }
+                    }
+                    InsertPositionsTemplate::Named { positions } => {
+                        for (_, scalar_type, default) in &insert.columns {
+                            row.push(materialize_column_default_parts(
+                                *scalar_type,
+                                default.as_ref(),
+                            )?);
+                        }
+                        for (position, value) in positions.iter().zip(values) {
+                            let (column_name, scalar_type, _) = &insert.columns[*position];
+                            row[*position] = instantiate_bound_value(
+                                value,
+                                parameters,
+                                *scalar_type,
+                                column_name,
+                            )?;
+                        }
+                    }
+                }
+                (
+                    Some(hawdb_storage::relational::RelationalRow::new(row)),
+                    insert.returning.clone(),
+                )
+            }
+            MutationTemplateKind::Update(update) => (None, update.returning.clone()),
+            MutationTemplateKind::Delete(delete) => (None, delete.returning.clone()),
+        };
+        let params = if bound.slots.is_empty() {
+            BoundParams::empty()
+        } else if bound.slots.len() <= hawdb_storage::relational::bound_write::INLINE_BOUND_PARAMS {
+            let mut inline = [const { RelationalValue::Null };
+                hawdb_storage::relational::bound_write::INLINE_BOUND_PARAMS];
+            for (idx, slot) in bound.slots.iter().enumerate() {
+                let Some(value) = eval_bound_param_slot(slot, parameters)? else {
+                    return Ok(None);
+                };
+                inline[idx] = value;
+            }
+            BoundParams::Inline {
+                values: inline,
+                len: bound.slots.len() as u8,
+            }
+        } else {
+            let mut values = Vec::with_capacity(bound.slots.len());
+            for slot in &bound.slots {
+                let Some(value) = eval_bound_param_slot(slot, parameters)? else {
+                    return Ok(None);
+                };
+                values.push(value);
+            }
+            BoundParams::Heap(values)
+        };
+        Ok(Some(CompiledBoundRelationalStatement {
+            write: BoundRelationalWrite {
+                plan: Arc::clone(&bound.plan),
+                params,
+                insert_row,
+            },
+            returning,
         }))
     }
 
@@ -1191,6 +1376,255 @@ impl PredicateTemplate {
     }
 }
 
+fn eval_numeric_value(template: &NumericTemplate, parameters: &[Value]) -> Result<RelationalValue> {
+    match template {
+        NumericTemplate::Constant(value) => Ok(value.clone()),
+        NumericTemplate::Dynamic(expr) => bind_relational_value(expr.clone(), parameters),
+        NumericTemplate::Column(_) => Err(HawDBError::Semantic(
+            "expected column-free numeric expression".into(),
+        )),
+        NumericTemplate::Binary { left, op, right } => {
+            let left = eval_numeric_value(left, parameters)?;
+            let right = eval_numeric_value(right, parameters)?;
+            let left = crate::query_value::relational_to_value(&left)?;
+            let right = crate::query_value::relational_to_value(&right)?;
+            crate::query_value::value_to_relational(hawdb_core::numeric::evaluate_numeric(
+                left.as_ref(),
+                *op,
+                right.as_ref(),
+            )?)
+        }
+        NumericTemplate::Negate(inner) => {
+            let value = eval_numeric_value(inner, parameters)?;
+            let value = crate::query_value::relational_to_value(&value)?;
+            crate::query_value::value_to_relational(hawdb_core::numeric::negate_numeric(
+                value.as_ref(),
+            )?)
+        }
+        NumericTemplate::Cast { expression, target } => {
+            let value = eval_numeric_value(expression, parameters)?;
+            let value = crate::query_value::relational_to_value(&value)?;
+            crate::query_value::value_to_relational(hawdb_core::numeric::cast_numeric(
+                value.as_ref(),
+                *target,
+            )?)
+        }
+    }
+}
+
+fn eval_bound_param_slot(
+    slot: &BoundParamSlot,
+    parameters: &[Value],
+) -> Result<Option<RelationalValue>> {
+    match slot {
+        BoundParamSlot::UpdateValue { expr, target_type } => {
+            bind_relational_value_as(expr, parameters, *target_type).map(Some)
+        }
+        BoundParamSlot::BigIntOperand(expr) => {
+            let value = bind_relational_value_as(expr, parameters, RelationalScalarType::BigInt)?;
+            if !matches!(value, RelationalValue::BigInt(_)) {
+                return Err(HawDBError::Semantic(
+                    "UPDATE arithmetic values must be non-null BIGINT scalars".to_string(),
+                ));
+            }
+            Ok(Some(value))
+        }
+        BoundParamSlot::Numeric(template) => eval_numeric_value(template, parameters).map(Some),
+        BoundParamSlot::CompareDynamic { column_type, expr } => {
+            let raw_value = eval_numeric_value(expr, parameters)?;
+            let coerced = crate::query_value::value_to_relational_as(
+                crate::query_value::relational_to_value(&raw_value)?,
+                *column_type,
+            )?;
+            if coerced == RelationalValue::Null
+                || column_type.same_value_domain(coerced.scalar_type())
+            {
+                Ok(Some(coerced))
+            } else {
+                // Preserve #1516 cross-domain NumericCompare fallback.
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn build_bound_numeric(
+    template: &NumericTemplate,
+    slots: &mut Vec<BoundParamSlot>,
+) -> Option<BoundNumericExpr> {
+    if template.is_column_free() && !matches!(template, NumericTemplate::Constant(_)) {
+        let slot = u16::try_from(slots.len()).ok()?;
+        slots.push(BoundParamSlot::Numeric(clone_numeric_template(template)));
+        return Some(BoundNumericExpr::Param(slot));
+    }
+    Some(match template {
+        NumericTemplate::Constant(value) => BoundNumericExpr::Value(value.clone()),
+        NumericTemplate::Dynamic(_) => unreachable!("handled above as column-free"),
+        NumericTemplate::Column(name) => BoundNumericExpr::Column(Arc::from(name.as_str())),
+        NumericTemplate::Binary { left, op, right } => BoundNumericExpr::Binary {
+            left: Box::new(build_bound_numeric(left, slots)?),
+            op: *op,
+            right: Box::new(build_bound_numeric(right, slots)?),
+        },
+        NumericTemplate::Negate(inner) => {
+            BoundNumericExpr::Negate(Box::new(build_bound_numeric(inner, slots)?))
+        }
+        NumericTemplate::Cast { expression, target } => BoundNumericExpr::Cast {
+            expression: Box::new(build_bound_numeric(expression, slots)?),
+            target: *target,
+        },
+    })
+}
+
+fn clone_numeric_template(template: &NumericTemplate) -> NumericTemplate {
+    match template {
+        NumericTemplate::Constant(v) => NumericTemplate::Constant(v.clone()),
+        NumericTemplate::Dynamic(v) => NumericTemplate::Dynamic(v.clone()),
+        NumericTemplate::Column(s) => NumericTemplate::Column(s.clone()),
+        NumericTemplate::Binary { left, op, right } => NumericTemplate::Binary {
+            left: Box::new(clone_numeric_template(left)),
+            op: *op,
+            right: Box::new(clone_numeric_template(right)),
+        },
+        NumericTemplate::Negate(inner) => {
+            NumericTemplate::Negate(Box::new(clone_numeric_template(inner)))
+        }
+        NumericTemplate::Cast { expression, target } => NumericTemplate::Cast {
+            expression: Box::new(clone_numeric_template(expression)),
+            target: *target,
+        },
+    }
+}
+
+fn build_bound_predicate(
+    template: &PredicateTemplate,
+    slots: &mut Vec<BoundParamSlot>,
+) -> Option<BoundPredicate> {
+    Some(match template {
+        PredicateTemplate::CompareConst { column, op, value } => BoundPredicate::CompareConst {
+            column: Arc::from(column.as_str()),
+            op: *op,
+            value: value.clone(),
+        },
+        PredicateTemplate::CompareDynamic {
+            column,
+            column_type,
+            op,
+            expr,
+        } => {
+            let slot = u16::try_from(slots.len()).ok()?;
+            slots.push(BoundParamSlot::CompareDynamic {
+                column_type: *column_type,
+                expr: clone_numeric_template(expr),
+            });
+            BoundPredicate::CompareParam {
+                column: Arc::from(column.as_str()),
+                op: *op,
+                slot,
+            }
+        }
+        PredicateTemplate::IsNull { column, negated } => BoundPredicate::IsNull {
+            column: Arc::from(column.as_str()),
+            negated: *negated,
+        },
+        PredicateTemplate::And(left, right) => BoundPredicate::And(
+            Box::new(build_bound_predicate(left, slots)?),
+            Box::new(build_bound_predicate(right, slots)?),
+        ),
+        PredicateTemplate::Or(left, right) => BoundPredicate::Or(
+            Box::new(build_bound_predicate(left, slots)?),
+            Box::new(build_bound_predicate(right, slots)?),
+        ),
+        PredicateTemplate::Not(inner) => {
+            BoundPredicate::Not(Box::new(build_bound_predicate(inner, slots)?))
+        }
+        PredicateTemplate::NumericCompare { .. }
+        | PredicateTemplate::NumericIsNull { .. }
+        | PredicateTemplate::RowCompare { .. } => return None,
+    })
+}
+
+fn build_bound_template(kind: &MutationTemplateKind) -> Option<BoundTemplateCache> {
+    let mut slots = Vec::new();
+    let plan = match kind {
+        MutationTemplateKind::Insert(insert) => {
+            if insert.rows.len() != 1 || insert.on_conflict.is_some() {
+                return None;
+            }
+            BoundWritePlan::Insert {
+                table: Arc::from(insert.table.as_str()),
+                mode: RelationalInsertMode::Error,
+            }
+        }
+        MutationTemplateKind::Delete(delete) => BoundWritePlan::DeleteWhere {
+            table: Arc::from(delete.table.as_str()),
+            predicate: Arc::new(build_bound_predicate(&delete.predicate, &mut slots)?),
+        },
+        MutationTemplateKind::Update(update) => {
+            let mut assignments = Vec::with_capacity(update.assignments.len());
+            for assignment in &update.assignments {
+                let value = match &assignment.value {
+                    UpdateValueTemplate::Numeric(expr) => {
+                        BoundUpdateValue::Numeric(build_bound_numeric(expr, &mut slots)?)
+                    }
+                    UpdateValueTemplate::Column(name) => {
+                        BoundUpdateValue::Column(Arc::from(name.as_str()))
+                    }
+                    UpdateValueTemplate::Constant(val) => BoundUpdateValue::Value(val.clone()),
+                    UpdateValueTemplate::Dynamic(expr) => {
+                        let slot = u16::try_from(slots.len()).ok()?;
+                        slots.push(BoundParamSlot::UpdateValue {
+                            expr: expr.clone(),
+                            target_type: assignment.target_type,
+                        });
+                        BoundUpdateValue::Param(slot)
+                    }
+                    UpdateValueTemplate::BigIntArithmetic {
+                        left,
+                        operator,
+                        right,
+                    } => {
+                        let mut convert =
+                            |op: &BigIntOperandTemplate| -> Option<BoundBigIntOperand> {
+                                Some(match op {
+                                    BigIntOperandTemplate::Column(name) => {
+                                        BoundBigIntOperand::Column(Arc::from(name.as_str()))
+                                    }
+                                    BigIntOperandTemplate::Constant(val) => {
+                                        BoundBigIntOperand::Value(val.clone())
+                                    }
+                                    BigIntOperandTemplate::Dynamic(expr) => {
+                                        let slot = u16::try_from(slots.len()).ok()?;
+                                        slots.push(BoundParamSlot::BigIntOperand(expr.clone()));
+                                        BoundBigIntOperand::Param(slot)
+                                    }
+                                })
+                            };
+                        BoundUpdateValue::BigIntArithmetic {
+                            left: convert(left)?,
+                            operator: *operator,
+                            right: convert(right)?,
+                        }
+                    }
+                };
+                assignments.push(BoundUpdateAssignment {
+                    column: Arc::from(assignment.column.as_str()),
+                    value,
+                });
+            }
+            BoundWritePlan::UpdateWhere {
+                table: Arc::from(update.table.as_str()),
+                assignments: assignments.into(),
+                predicate: Arc::new(build_bound_predicate(&update.predicate, &mut slots)?),
+            }
+        }
+    };
+    Some(BoundTemplateCache {
+        plan: Arc::new(plan),
+        slots,
+    })
+}
+
 fn estimate_template_bytes(kind: &MutationTemplateKind) -> usize {
     fn rel_value(value: &RelationalValue) -> usize {
         std::mem::size_of::<RelationalValue>().saturating_add(value.estimated_payload_bytes())
@@ -1843,5 +2277,101 @@ mod tests {
             .unwrap()
             .get(state.schema_epoch(), shape)
             .is_some());
+    }
+
+    #[test]
+    fn bound_mutation_template_matches_cached_and_uncached_paths() {
+        let state = base_state();
+        let cache = RelationalPlanTemplateCache::new(Some(8));
+
+        // 1. Single-row INSERT keeps UuidV7 default dynamic per execution.
+        let p_ins = cache
+            .prepare("INSERT INTO items (id, price) VALUES ($1, $2 + 1)")
+            .unwrap();
+        let b1 = compile_prepared_relational_statement_bound(
+            &p_ins,
+            &[Value::Int(1), Value::Float(2.5)],
+            &state,
+        )
+        .unwrap()
+        .expect("single-row insert should use bound path");
+        let b2 = compile_prepared_relational_statement_bound(
+            &p_ins,
+            &[Value::Int(2), Value::Float(3.5)],
+            &state,
+        )
+        .unwrap()
+        .expect("cached hit should use bound path");
+        let w1 = b1.write.to_relational_write();
+        let w2 = b2.write.to_relational_write();
+        let (RelationalWrite::Insert { rows: r1, .. }, RelationalWrite::Insert { rows: r2, .. }) =
+            (w1, w2)
+        else {
+            panic!("expected inserts");
+        };
+        assert_ne!(r1[0].values()[2], r2[0].values()[2], "UuidV7 must be fresh");
+
+        // 2. UPDATE with numeric expression + flipped dynamic predicate matches uncached.
+        let p_upd = cache
+            .prepare("UPDATE items SET price = price + $1 WHERE ($2 + 1) = id")
+            .unwrap();
+        let params = [Value::Float(1.5), Value::Int(10)];
+        let bound = compile_prepared_relational_statement_bound(&p_upd, &params, &state)
+            .unwrap()
+            .expect("flipped numeric predicate should stay on bound path");
+        let expected =
+            compile_prepared_relational_statement_with_result(&p_upd.template, &params, &state)
+                .unwrap();
+        assert_eq!(
+            bound.write.to_relational_write(),
+            expected.transaction.writes[0]
+        );
+
+        // 3. DELETE matches uncached.
+        let p_del = cache.prepare("DELETE FROM items WHERE id = $1").unwrap();
+        let del_params = [Value::Int(7)];
+        let del_bound = compile_prepared_relational_statement_bound(&p_del, &del_params, &state)
+            .unwrap()
+            .expect("delete should use bound path");
+        let del_expected =
+            compile_prepared_relational_statement_with_result(&p_del.template, &del_params, &state)
+                .unwrap();
+        assert_eq!(
+            del_bound.write.to_relational_write(),
+            del_expected.transaction.writes[0]
+        );
+
+        // 4. Cross-domain Decimal/DoublePrecision comparison falls back cleanly (`Ok(None)`).
+        let p_cross = cache
+            .prepare("UPDATE items SET price = 1.0 WHERE id = $1")
+            .unwrap();
+        let cross_params = [Value::Decimal(hawdb_core::Decimal::new(105, 1).unwrap())];
+        let fallback =
+            compile_prepared_relational_statement_bound(&p_cross, &cross_params, &state).unwrap();
+        assert!(
+            fallback.is_none(),
+            "cross-domain comparison must fall back to cached RelationalWrite"
+        );
+        let via_cached =
+            compile_prepared_relational_statement_cached(&p_cross, &cross_params, &state).unwrap();
+        let via_uncached = compile_prepared_relational_statement_with_result(
+            &p_cross.template,
+            &cross_params,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(via_cached.transaction, via_uncached.transaction);
+
+        // 5. Multi-row INSERT falls back cleanly (`Ok(None)`).
+        let p_multi = cache
+            .prepare("INSERT INTO items (id, price) VALUES ($1, 1.0), ($2, 2.0)")
+            .unwrap();
+        assert!(compile_prepared_relational_statement_bound(
+            &p_multi,
+            &[Value::Int(1), Value::Int(2)],
+            &state
+        )
+        .unwrap()
+        .is_none());
     }
 }

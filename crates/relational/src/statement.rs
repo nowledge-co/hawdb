@@ -40,7 +40,10 @@ use std::collections::BTreeSet;
 
 mod mutation_template;
 mod numeric;
-pub use mutation_template::compile_prepared_relational_statement_cached;
+pub use mutation_template::{
+    compile_prepared_relational_statement_bound, compile_prepared_relational_statement_cached,
+    CompiledBoundRelationalStatement,
+};
 
 pub fn compile_relational_statement_sql(
     sql: &str,

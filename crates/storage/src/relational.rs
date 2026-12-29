@@ -27,6 +27,11 @@ use std::hash::Hash;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+pub mod bound_write;
+pub use bound_write::{
+    BoundBigIntOperand, BoundNumericExpr, BoundParams, BoundPredicate, BoundRelationalWrite,
+    BoundUpdateAssignment, BoundUpdateValue, BoundWritePlan, PendingRelationalWrite,
+};
 mod codec;
 pub(crate) use codec::schema_encoding;
 mod compaction;
@@ -116,7 +121,7 @@ pub use codec::{
     decode_relational_checkpoint_with_index_load, decode_relational_wal_batch,
     encode_relational_checkpoint, encode_relational_checkpoint_to_writer,
     encode_relational_wal_batch, encode_relational_wal_batch_with_captures,
-    encode_relational_wal_batch_with_owned_captures,
+    encode_relational_wal_batch_with_owned_captures, encode_relational_wal_batch_with_pending,
     encode_relational_wal_batch_with_replay_access, EncodedRelationalWalBatch,
     RelationalCheckpoint, RelationalCheckpointIndexLoad, RelationalDecodeLimits,
     RelationalWalBatch,
@@ -1225,6 +1230,17 @@ impl RelationalPrimaryKeyChangeCapture {
             Self::RequiresRebuild { .. } => false,
         }
     }
+}
+
+#[doc(hidden)]
+pub struct RelationalPendingStageOptions<'a> {
+    pub limits: RelationalMutationLimits,
+    pub overflow_config: RelationalOverflowConfig,
+    pub index_capture_limits: Option<RelationalIndexChangeCaptureLimits>,
+    pub row_capture_limits: Option<RelationalRowChangeCaptureLimits>,
+    pub primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
+    pub constraint_index: Option<&'a dyn RelationalConstraintIndex>,
+    pub capture_mutation_rows: bool,
 }
 
 #[derive(Debug)]
@@ -4362,6 +4378,116 @@ impl RelationalState {
             },
         )?;
         Ok((result.state, result.mutation_outcomes))
+    }
+
+    #[doc(hidden)]
+    pub fn stage_pending_write_with_outcomes_row_capture_and_context(
+        &self,
+        write: &PendingRelationalWrite,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        capture_mutation_rows: bool,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<(Self, Vec<RelationalMutationOutcome>), RelationalError> {
+        self.require_materialized_rows("relational transaction")?;
+        let writes = std::slice::from_ref(write);
+        admit_pending_writes(writes, limits)?;
+        let result = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Pending(writes),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                task_context,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok((result.state, result.mutation_outcomes))
+    }
+
+    #[doc(hidden)]
+    pub fn stage_pending_transaction_with_primary_key_changes_and_row_capture_ref(
+        &self,
+        writes: &[PendingRelationalWrite],
+        options: RelationalPendingStageOptions<'_>,
+    ) -> Result<RelationalTransactionStageResult, RelationalError> {
+        let RelationalPendingStageOptions {
+            limits,
+            overflow_config,
+            index_capture_limits,
+            row_capture_limits,
+            primary_key_capture_limits,
+            constraint_index,
+            capture_mutation_rows,
+        } = options;
+        self.require_materialized_rows("relational transaction")?;
+        admit_pending_writes(writes, limits)?;
+        let index_mode = if constraint_index.is_some() {
+            if index_capture_limits.is_none() {
+                return Err(RelationalError::Corruption(
+                    "authoritative relational constraints require index change capture".to_string(),
+                ));
+            }
+            if writes.iter().any(|entry| match entry {
+                PendingRelationalWrite::Write(write) => !matches!(
+                    write,
+                    RelationalWrite::Insert { .. }
+                        | RelationalWrite::Upsert { .. }
+                        | RelationalWrite::DeleteByPrimaryKey { .. }
+                        | RelationalWrite::DeleteWhere { .. }
+                        | RelationalWrite::UpdateWhere { .. }
+                ),
+                PendingRelationalWrite::Bound(_) => false,
+            }) {
+                return Err(RelationalError::Admission(
+                    "authoritative relational indexes reject schema-changing transactions until new canonical row and index generations are published"
+                        .to_string(),
+                ));
+            }
+            TransactionIndexMode::Authoritative
+        } else {
+            TransactionIndexMode::Materialized
+        };
+        let TransactionApplyResult {
+            state,
+            index_capture,
+            row_capture,
+            replay_access,
+            primary_key_changes,
+            mutation_outcomes,
+            ..
+        } = apply_transaction_inner_source(
+            self,
+            RelationalWriteSource::Pending(writes),
+            limits,
+            overflow_config,
+            TransactionApplyOptions {
+                index_capture_limits,
+                row_capture_limits,
+                replay_access_limits: row_capture_limits,
+                primary_key_capture_limits: Some(primary_key_capture_limits),
+                constraint_index,
+                index_mode,
+                capture_mutation_outcomes: true,
+                capture_mutation_rows,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+                ..TransactionApplyOptions::materialized()
+            },
+        )?;
+        Ok(RelationalTransactionStageResult {
+            state,
+            index_capture,
+            row_capture,
+            replay_access,
+            primary_key_changes: primary_key_changes
+                .expect("primary key change capture was requested for this transaction"),
+            mutation_outcomes,
+        })
     }
 
     #[doc(hidden)]
@@ -7531,9 +7657,9 @@ fn mutation_candidate_rows<'a>(
     Ok(point.into_iter().chain(rows.range(range).take(scan_limit)))
 }
 
-fn transaction_uses_primary_key_predicate_lookup(
+fn source_uses_primary_key_predicate_lookup(
     state: &RelationalState,
-    transaction: &RelationalTransaction,
+    source: &RelationalWriteSource<'_>,
     index_mode: TransactionIndexMode,
     checkpoint_access: Option<&RelationalReplayAccessSet>,
 ) -> bool {
@@ -7543,32 +7669,93 @@ fn transaction_uses_primary_key_predicate_lookup(
             false
         }
         TransactionIndexMode::AuthoritativeRecovery => checkpoint_access.is_some_and(|access| {
-            // Legacy scans read every original key, including keys deleted earlier
-            // in the transaction, which are retained by changed-key capture. An
-            // uncovered original key therefore identifies a bounded-access record.
-            // The executor still verifies the complete resulting access set.
             state.segments.iter().any(|(table, segment)| {
-                transaction.writes.iter().any(|write| match write {
-                    RelationalWrite::UpdateWhere { table: target, .. }
-                    | RelationalWrite::DeleteWhere { table: target, .. } => {
-                        target.as_str() == table.as_ref()
-                    }
-                    _ => false,
-                }) && segment.rows.iter().any(|(key, _)| {
-                    access
-                        .entries()
-                        .binary_search_by(|entry| {
-                            entry
-                                .table
-                                .as_str()
-                                .cmp(table.as_ref())
-                                .then_with(|| entry.primary_key.cmp(key))
-                        })
-                        .is_err()
-                })
+                source.targets_table_for_where(table.as_ref())
+                    && segment.rows.iter().any(|(key, _)| {
+                        access
+                            .entries()
+                            .binary_search_by(|entry| {
+                                entry
+                                    .table
+                                    .as_str()
+                                    .cmp(table.as_ref())
+                                    .then_with(|| entry.primary_key.cmp(key))
+                            })
+                            .is_err()
+                    })
             })
         }),
     }
+}
+
+fn bound_mutation_candidate_rows<'a>(
+    rows: &'a RelationalRowPages,
+    schema: &RelationalTableSchema,
+    predicate: &'a bound_write::BoundPredicate,
+    params: &'a bound_write::BoundParams,
+    primary_key_lookup: bool,
+) -> Result<impl Iterator<Item = (&'a RelationalKey, &'a RelationalRow)> + use<'a>, RelationalError>
+{
+    let (point, scan_limit) = if primary_key_lookup {
+        if !schema.primary_key.is_empty() && schema.primary_key.len() <= SMALL_PK_REF_COLS {
+            let mut refs = [&RelationalValue::Null; SMALL_PK_REF_COLS];
+            let mut complete = true;
+            for (slot, column) in refs[..schema.primary_key.len()]
+                .iter_mut()
+                .zip(schema.primary_key.iter())
+            {
+                if let Some(value) = bound_write::bound_mutation_equality(predicate, params, column)
+                {
+                    *slot = value;
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                match rows.get_key_value_by_refs(&refs[..schema.primary_key.len()]) {
+                    resident_rows::RowRefLookup::Found(key, row) => (Some((key, row)), 0),
+                    resident_rows::RowRefLookup::Missing => (None, 0),
+                    resident_rows::RowRefLookup::NeedsOwnedKey => {
+                        let owned = schema
+                            .primary_key
+                            .iter()
+                            .map(|column| {
+                                bound_write::bound_mutation_equality(predicate, params, column)
+                                    .expect("complete primary key checked above")
+                                    .clone()
+                            })
+                            .collect::<Vec<_>>();
+                        let key = RelationalKey(owned);
+                        (rows.get_key_value(&key), 0)
+                    }
+                }
+            } else {
+                (None, usize::MAX)
+            }
+        } else if !schema.primary_key.is_empty()
+            && schema.primary_key.iter().all(|column| {
+                bound_write::bound_mutation_equality(predicate, params, column).is_some()
+            })
+        {
+            let owned = schema
+                .primary_key
+                .iter()
+                .map(|column| {
+                    bound_write::bound_mutation_equality(predicate, params, column)
+                        .expect("complete primary key checked above")
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            let key = RelationalKey(owned);
+            (rows.get_key_value(&key), 0)
+        } else {
+            (None, usize::MAX)
+        }
+    } else {
+        (None, usize::MAX)
+    };
+    Ok(point.into_iter().chain(rows.range(None).take(scan_limit)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8023,6 +8210,64 @@ impl RelationalError {
             None => Self::Corruption(format!("{context}: {error}")),
         }
     }
+}
+
+pub(crate) fn estimated_pending_mutation_rows(writes: &[PendingRelationalWrite]) -> usize {
+    writes
+        .iter()
+        .map(|entry| match entry {
+            PendingRelationalWrite::Write(write) => match write {
+                RelationalWrite::Insert { rows, .. } | RelationalWrite::Upsert { rows, .. } => {
+                    rows.len()
+                }
+                RelationalWrite::DeleteByPrimaryKey { keys, .. } => keys.len(),
+                _ => 0,
+            },
+            PendingRelationalWrite::Bound(bound) => bound.estimated_mutation_rows(),
+        })
+        .sum()
+}
+
+pub(crate) fn estimated_pending_payload_bytes(writes: &[PendingRelationalWrite]) -> usize {
+    writes
+        .iter()
+        .map(|entry| match entry {
+            PendingRelationalWrite::Write(write) => match write {
+                RelationalWrite::Insert { rows, .. } | RelationalWrite::Upsert { rows, .. } => rows
+                    .iter()
+                    .map(RelationalRow::estimated_payload_bytes)
+                    .sum(),
+                RelationalWrite::DeleteByPrimaryKey { keys, .. } => keys
+                    .iter()
+                    .flat_map(|key| key.0.iter())
+                    .map(RelationalValue::estimated_payload_bytes)
+                    .sum(),
+                _ => 0,
+            },
+            PendingRelationalWrite::Bound(bound) => bound.estimated_payload_bytes(),
+        })
+        .sum()
+}
+
+pub(crate) fn admit_pending_writes(
+    writes: &[PendingRelationalWrite],
+    limits: RelationalMutationLimits,
+) -> Result<(), RelationalError> {
+    let rows = estimated_pending_mutation_rows(writes);
+    if rows > limits.max_rows.get() {
+        return Err(RelationalError::Admission(format!(
+            "relational mutation contains {rows} rows, exceeding max_rows {}",
+            limits.max_rows
+        )));
+    }
+    let bytes = estimated_pending_payload_bytes(writes);
+    if bytes > limits.max_payload_bytes.get() {
+        return Err(RelationalError::Admission(format!(
+            "relational mutation contains {bytes} payload bytes, exceeding max_payload_bytes {}",
+            limits.max_payload_bytes
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn admit_transaction(
@@ -8840,36 +9085,132 @@ fn drop_column_with_allocations(
 enum RelationalWriteSource<'a> {
     Owned(RelationalTransaction),
     Borrowed(&'a RelationalTransaction),
+    Pending(&'a [PendingRelationalWrite]),
 }
 
 impl<'a> RelationalWriteSource<'a> {
-    fn as_ref(&self) -> &RelationalTransaction {
+    fn write_count(&self) -> usize {
         match self {
-            Self::Owned(transaction) => transaction,
-            Self::Borrowed(transaction) => transaction,
+            Self::Owned(transaction) => transaction.writes.len(),
+            Self::Borrowed(transaction) => transaction.writes.len(),
+            Self::Pending(writes) => writes.len(),
         }
     }
 
-    fn into_iter(self) -> RelationalWriteIter<'a> {
+    fn estimated_mutation_rows(&self) -> usize {
         match self {
-            Self::Owned(transaction) => RelationalWriteIter::Owned(transaction.writes.into_iter()),
-            Self::Borrowed(transaction) => RelationalWriteIter::Borrowed(transaction.writes.iter()),
+            Self::Owned(transaction) => transaction.estimated_mutation_rows(),
+            Self::Borrowed(transaction) => transaction.estimated_mutation_rows(),
+            Self::Pending(writes) => estimated_pending_mutation_rows(writes),
         }
     }
+
+    fn estimated_payload_bytes(&self) -> usize {
+        match self {
+            Self::Owned(transaction) => transaction.estimated_payload_bytes(),
+            Self::Borrowed(transaction) => transaction.estimated_payload_bytes(),
+            Self::Pending(writes) => estimated_pending_payload_bytes(writes),
+        }
+    }
+
+    fn has_non_search_mv_create(&self) -> bool {
+        let is_mv = |write: &RelationalWrite| matches!(write, RelationalWrite::CreateTable(schema) if schema.materialized_view.is_some() && schema.search_index().is_none());
+        match self {
+            Self::Owned(transaction) => transaction.writes.iter().any(is_mv),
+            Self::Borrowed(transaction) => transaction.writes.iter().any(is_mv),
+            Self::Pending(writes) => writes.iter().any(|entry| match entry {
+                PendingRelationalWrite::Write(write) => is_mv(write),
+                PendingRelationalWrite::Bound(_) => false,
+            }),
+        }
+    }
+
+    fn targets_table_for_where(&self, target_table: &str) -> bool {
+        let matches_write = |write: &RelationalWrite| match write {
+            RelationalWrite::UpdateWhere { table, .. }
+            | RelationalWrite::DeleteWhere { table, .. } => table.as_str() == target_table,
+            _ => false,
+        };
+        match self {
+            Self::Owned(transaction) => transaction.writes.iter().any(matches_write),
+            Self::Borrowed(transaction) => transaction.writes.iter().any(matches_write),
+            Self::Pending(writes) => writes.iter().any(|entry| match entry {
+                PendingRelationalWrite::Write(write) => matches_write(write),
+                PendingRelationalWrite::Bound(bound) => match bound.plan.as_ref() {
+                    BoundWritePlan::UpdateWhere { table, .. }
+                    | BoundWritePlan::DeleteWhere { table, .. } => table.as_ref() == target_table,
+                    BoundWritePlan::Insert { .. } => false,
+                },
+            }),
+        }
+    }
+
+    fn into_cursor(self) -> RelationalWriteCursor<'a> {
+        let iter = match self {
+            Self::Owned(transaction) => RelationalWriteIter::Owned(transaction.writes.into_iter()),
+            Self::Borrowed(transaction) => RelationalWriteIter::Borrowed(transaction.writes.iter()),
+            Self::Pending(writes) => RelationalWriteIter::Pending(writes.iter()),
+        };
+        RelationalWriteCursor {
+            iter,
+            current_owned: None,
+            current_borrowed: None,
+        }
+    }
+}
+
+enum RelationalWriteRef<'a> {
+    Write(&'a RelationalWrite),
+    Bound(&'a BoundRelationalWrite),
 }
 
 enum RelationalWriteIter<'a> {
     Owned(std::vec::IntoIter<RelationalWrite>),
     Borrowed(std::slice::Iter<'a, RelationalWrite>),
+    Pending(std::slice::Iter<'a, PendingRelationalWrite>),
 }
 
-impl<'a> Iterator for RelationalWriteIter<'a> {
-    type Item = std::borrow::Cow<'a, RelationalWrite>;
+struct RelationalWriteCursor<'a> {
+    iter: RelationalWriteIter<'a>,
+    current_owned: Option<RelationalWrite>,
+    current_borrowed: Option<&'a RelationalWrite>,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Owned(iter) => iter.next().map(std::borrow::Cow::Owned),
-            Self::Borrowed(iter) => iter.next().map(std::borrow::Cow::Borrowed),
+impl<'a> RelationalWriteCursor<'a> {
+    fn is_borrowed(&self) -> bool {
+        !matches!(self.iter, RelationalWriteIter::Owned(_))
+    }
+
+    fn next_entry(&mut self) -> Option<RelationalWriteRef<'_>> {
+        self.current_owned = None;
+        self.current_borrowed = None;
+        match &mut self.iter {
+            RelationalWriteIter::Owned(iter) => {
+                self.current_owned = iter.next();
+                self.current_owned.as_ref().map(RelationalWriteRef::Write)
+            }
+            RelationalWriteIter::Borrowed(iter) => {
+                self.current_borrowed = iter.next();
+                self.current_borrowed.map(RelationalWriteRef::Write)
+            }
+            RelationalWriteIter::Pending(iter) => iter.next().map(|entry| match entry {
+                PendingRelationalWrite::Write(write) => {
+                    self.current_borrowed = Some(write);
+                    RelationalWriteRef::Write(write)
+                }
+                PendingRelationalWrite::Bound(bound) => RelationalWriteRef::Bound(bound),
+            }),
+        }
+    }
+
+    fn take_current_write(&mut self) -> RelationalWrite {
+        if let Some(write) = self.current_owned.take() {
+            write
+        } else {
+            self.current_borrowed
+                .take()
+                .expect("current borrowed write exists")
+                .clone()
         }
     }
 }
@@ -8897,7 +9238,6 @@ fn apply_transaction_inner_source(
     overflow_config: RelationalOverflowConfig,
     options: TransactionApplyOptions<'_>,
 ) -> Result<TransactionApplyResult, RelationalError> {
-    let transaction = transaction_source.as_ref();
     let TransactionApplyOptions {
         index_capture_limits,
         row_capture_limits,
@@ -8912,9 +9252,9 @@ fn apply_transaction_inner_source(
         task_context,
     } = options;
     debug_assert!(!capture_mutation_rows || capture_mutation_outcomes);
-    let primary_key_lookup = transaction_uses_primary_key_predicate_lookup(
+    let primary_key_lookup = source_uses_primary_key_predicate_lookup(
         state,
-        transaction,
+        &transaction_source,
         index_mode,
         checkpoint_access,
     );
@@ -8927,9 +9267,7 @@ fn apply_transaction_inner_source(
     };
     if index_mode != TransactionIndexMode::Materialized
         && (state.table_schemas().any(has_non_search_mv)
-            || transaction.writes.iter().any(|write| {
-                matches!(write, RelationalWrite::CreateTable(schema) if has_non_search_mv(schema))
-            }))
+            || transaction_source.has_non_search_mv_create())
     {
         return Err(RelationalError::Admission(
             "materialized views do not support authoritative relational indexes".into(),
@@ -8971,8 +9309,8 @@ fn apply_transaction_inner_source(
                 .prepare_checkpoint_copy_for_key(&entry.primary_key, &context.work)?;
         }
     }
-    let admitted_rows = transaction.estimated_mutation_rows();
-    let admitted_payload_bytes = transaction.estimated_payload_bytes();
+    let admitted_rows = transaction_source.estimated_mutation_rows();
+    let admitted_payload_bytes = transaction_source.estimated_payload_bytes();
     let mut unbounded_delete_rows = 0usize;
     let mut unbounded_delete_payload_bytes = 0usize;
     let deletion_context =
@@ -8991,7 +9329,7 @@ fn apply_transaction_inner_source(
     let mut backfill_chunks = Vec::<(String, usize, usize)>::new();
     let mut projection_rebuild_tables = BTreeSet::new();
     let mut mutation_outcomes = if capture_mutation_outcomes {
-        Vec::with_capacity(transaction.writes.len())
+        Vec::with_capacity(transaction_source.write_count())
     } else {
         Vec::new()
     };
@@ -9002,9 +9340,343 @@ fn apply_transaction_inner_source(
         max_memory_bytes: limits.max_payload_bytes.get(),
         ..RelationalHydrationBudget::default()
     };
-    for write_cow in transaction_source.into_iter() {
-        materialized_view::reject_write(&next, &write_cow)?;
-        match write_cow.as_ref() {
+    let mut write_cursor = transaction_source.into_cursor();
+    let write_is_borrowed = write_cursor.is_borrowed();
+    while let Some(write_entry) = write_cursor.next_entry() {
+        let write = match write_entry {
+            RelationalWriteRef::Bound(bound) => {
+                materialized_view::reject_table_write(&next, bound.table())?;
+                match bound.plan.as_ref() {
+                    BoundWritePlan::Insert { table, mode } => {
+                        let table = table.as_ref();
+                        let schema = Arc::clone(next.schemas.get(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?);
+                        let primary_key = small_column_positions_with_allocations(
+                            &schema,
+                            &schema.primary_key,
+                            None,
+                        )?;
+                        let row_ref = bound.insert_row.as_ref();
+                        let affected_rows = usize::from(row_ref.is_some());
+                        let logical_rows = if capture_mutation_rows {
+                            row_ref.cloned().into_iter().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(source_row) = row_ref {
+                            let mut row = source_row.clone();
+                            validate_row(&schema, &row)?;
+                            overflow::externalize_row_with_allocations(
+                                &mut next,
+                                &schema,
+                                &mut row,
+                                overflow_config,
+                                checkpoint_allocations,
+                            )?;
+                            let segment = next.segments.get_mut(table).ok_or_else(|| {
+                                RelationalError::Schema(format!(
+                                    "missing row segment for table {table}"
+                                ))
+                            })?;
+                            let segment =
+                                mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                            let key = segment.allocate_row_handle(
+                                &row,
+                                primary_key.as_slice(),
+                                checkpoint_allocations,
+                            )?;
+                            if *mode == RelationalInsertMode::Error
+                                && segment.rows.contains_key(&key)
+                            {
+                                return Err(RelationalError::Constraint(format!(
+                                    "duplicate primary key in table {table}"
+                                )));
+                            }
+                            let mut keys = changed_table_keys_small_with_allocations(
+                                &mut changed_keys,
+                                table,
+                                checkpoint_allocations,
+                            )?;
+                            insert_changed_key_small_with_allocations(
+                                &mut keys,
+                                &key,
+                                checkpoint_allocations,
+                            )?;
+                            segment.rows.insert_with_allocations(
+                                key,
+                                row,
+                                checkpoint_allocations,
+                            )?;
+                        }
+                        insert_touched_table_with_allocations(
+                            &mut touched,
+                            table,
+                            checkpoint_allocations,
+                        )?;
+                        if capture_mutation_outcomes {
+                            mutation_outcomes.push(RelationalMutationOutcome {
+                                table: table.to_string(),
+                                affected_rows,
+                                conflict_rows: 0,
+                                rows: logical_rows,
+                            });
+                        }
+                    }
+                    BoundWritePlan::UpdateWhere {
+                        table,
+                        assignments,
+                        predicate,
+                    } => {
+                        let table = table.as_ref();
+                        let (affected_rows, rows) = apply_update_small_source(
+                            &mut next,
+                            table,
+                            UpdateSource::Bound {
+                                assignments: assignments.as_ref(),
+                                predicate: predicate.as_ref(),
+                                params: &bound.params,
+                            },
+                            UpdateApplyContextSmall {
+                                limits,
+                                overflow_config,
+                                changed_keys: changed_table_keys_small_with_allocations(
+                                    &mut changed_keys,
+                                    table,
+                                    checkpoint_allocations,
+                                )?,
+                                replay_access_tracker: replay_access_tracker.as_mut(),
+                                primary_key_lookup,
+                                capture_mutation_outcome: capture_mutation_rows,
+                                outcome_hydration: &mut outcome_hydration,
+                                checkpoint_allocations,
+                            },
+                        )?;
+                        if capture_mutation_outcomes {
+                            mutation_outcomes.push(RelationalMutationOutcome {
+                                table: table.to_string(),
+                                affected_rows,
+                                conflict_rows: 0,
+                                rows,
+                            });
+                        }
+                        insert_touched_table_with_allocations(
+                            &mut touched,
+                            table,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    BoundWritePlan::DeleteWhere { table, predicate } => {
+                        let table = table.as_ref();
+                        let schema = next.schemas.get(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?;
+                        bound_write::validate_bound_predicate(schema, predicate, &bound.params)?;
+                        let segment = next.segments.get(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?;
+                        let mut keys = Vec::new();
+                        let mut returned_rows = Vec::new();
+                        for (key, row) in bound_mutation_candidate_rows(
+                            &segment.rows,
+                            schema,
+                            predicate,
+                            &bound.params,
+                            primary_key_lookup,
+                        )? {
+                            if let Some(tracker) = replay_access_tracker.as_mut() {
+                                tracker.record(table, key)?;
+                            }
+                            if bound_write::bound_predicate_truth(
+                                schema,
+                                row,
+                                predicate,
+                                &bound.params,
+                            )? == Some(true)
+                            {
+                                push_cloned_key_with_allocations(&mut keys, key, None)?;
+                                if capture_mutation_rows {
+                                    let logical = overflow::hydrate_row(
+                                        &next,
+                                        row,
+                                        &mut outcome_hydration,
+                                        None,
+                                    )?;
+                                    returned_rows.push(logical);
+                                }
+                                if keys.len() > limits.max_rows.get() {
+                                    break;
+                                }
+                            }
+                        }
+                        if keys.len() > limits.max_rows.get() {
+                            return Err(RelationalError::Admission(format!(
+                                "relational DELETE affects more than max_rows {}",
+                                limits.max_rows
+                            )));
+                        }
+                        unbounded_delete_rows = unbounded_delete_rows
+                            .checked_add(keys.len())
+                            .ok_or_else(|| {
+                                RelationalError::Admission(
+                                    "relational DELETE row count overflow".to_string(),
+                                )
+                            })?;
+                        if admitted_rows
+                            .checked_add(unbounded_delete_rows)
+                            .is_none_or(|rows| rows > limits.max_rows.get())
+                        {
+                            return Err(RelationalError::Admission(format!(
+                                "relational mutation affects more than max_rows {}",
+                                limits.max_rows
+                            )));
+                        }
+                        let delete_payload_bytes = keys.iter().try_fold(0usize, |bytes, key| {
+                            bytes
+                                .checked_add(relational_key_payload_bytes(key).ok_or_else(
+                                    || {
+                                        RelationalError::Admission(
+                                            "relational DELETE payload byte count overflow"
+                                                .to_string(),
+                                        )
+                                    },
+                                )?)
+                                .ok_or_else(|| {
+                                    RelationalError::Admission(
+                                        "relational DELETE payload byte count overflow".to_string(),
+                                    )
+                                })
+                        })?;
+                        unbounded_delete_payload_bytes = unbounded_delete_payload_bytes
+                            .checked_add(delete_payload_bytes)
+                            .ok_or_else(|| {
+                                RelationalError::Admission(
+                                    "relational DELETE payload byte count overflow".to_string(),
+                                )
+                            })?;
+                        if admitted_payload_bytes
+                            .checked_add(unbounded_delete_payload_bytes)
+                            .is_none_or(|bytes| bytes > limits.max_payload_bytes.get())
+                        {
+                            return Err(RelationalError::Admission(format!(
+                                "relational DELETE contains more than max_payload_bytes {}",
+                                limits.max_payload_bytes
+                            )));
+                        }
+                        let affected_rows = keys.len();
+                        let segment = next.segments.get_mut(table).ok_or_else(|| {
+                            RelationalError::Schema(format!("unknown table {table}"))
+                        })?;
+                        let segment =
+                            mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                        for key in keys {
+                            let mut changed = changed_table_keys_small_with_allocations(
+                                &mut changed_keys,
+                                table,
+                                checkpoint_allocations,
+                            )?;
+                            insert_changed_key_small_with_allocations(
+                                &mut changed,
+                                &key,
+                                checkpoint_allocations,
+                            )?;
+                            if let Some(row) = segment.rows.remove(&key) {
+                                push_cascade_delete_with_allocations(
+                                    &mut deleted_rows,
+                                    table,
+                                    row,
+                                    deletion_context.as_ref(),
+                                )?;
+                            }
+                        }
+                        if capture_mutation_outcomes {
+                            mutation_outcomes.push(RelationalMutationOutcome {
+                                table: table.to_string(),
+                                affected_rows,
+                                conflict_rows: 0,
+                                rows: returned_rows,
+                            });
+                        }
+                        insert_touched_table_with_allocations(
+                            &mut touched,
+                            table,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                }
+                continue;
+            }
+            RelationalWriteRef::Write(write) => write,
+        };
+        materialized_view::reject_write(&next, write)?;
+        match write {
+            RelationalWrite::Insert { table, rows, mode }
+                if write_is_borrowed && checkpoint_allocations.is_none() =>
+            {
+                // Avoid cloning `RelationalWrite::Insert` (`table` String +
+                // outer `rows` Vec) when staging a borrowed transaction (#2163).
+                let schema =
+                    Arc::clone(next.schemas.get(table.as_str()).ok_or_else(|| {
+                        RelationalError::Schema(format!("unknown table {table}"))
+                    })?);
+                let primary_key =
+                    small_column_positions_with_allocations(&schema, &schema.primary_key, None)?;
+                let affected_rows = rows.len();
+                let logical_rows = if capture_mutation_rows {
+                    rows.clone()
+                } else {
+                    Vec::new()
+                };
+                for source_row in rows {
+                    let mut row = source_row.clone();
+                    validate_row(&schema, &row)?;
+                    overflow::externalize_row_with_allocations(
+                        &mut next,
+                        &schema,
+                        &mut row,
+                        overflow_config,
+                        checkpoint_allocations,
+                    )?;
+                    let segment = next.segments.get_mut(table.as_str()).ok_or_else(|| {
+                        RelationalError::Schema(format!("missing row segment for table {table}"))
+                    })?;
+                    let segment =
+                        mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                    let key = segment.allocate_row_handle(
+                        &row,
+                        primary_key.as_slice(),
+                        checkpoint_allocations,
+                    )?;
+                    if *mode == RelationalInsertMode::Error && segment.rows.contains_key(&key) {
+                        return Err(RelationalError::Constraint(format!(
+                            "duplicate primary key in table {table}"
+                        )));
+                    }
+                    let mut keys = changed_table_keys_small_with_allocations(
+                        &mut changed_keys,
+                        table,
+                        checkpoint_allocations,
+                    )?;
+                    insert_changed_key_small_with_allocations(
+                        &mut keys,
+                        &key,
+                        checkpoint_allocations,
+                    )?;
+                    segment
+                        .rows
+                        .insert_with_allocations(key, row, checkpoint_allocations)?;
+                }
+                insert_touched_table_with_allocations(&mut touched, table, checkpoint_allocations)?;
+                if capture_mutation_outcomes {
+                    mutation_outcomes.push(RelationalMutationOutcome {
+                        table: table.clone(),
+                        affected_rows,
+                        conflict_rows: 0,
+                        rows: logical_rows,
+                    });
+                }
+                continue;
+            }
             RelationalWrite::UpdateWhere {
                 table,
                 assignments,
@@ -9216,7 +9888,7 @@ fn apply_transaction_inner_source(
             }
             _ => {}
         }
-        match write_cow.into_owned() {
+        match write_cursor.take_current_write() {
             RelationalWrite::CreateTable(schema) => {
                 if schema
                     .search_index()
@@ -11086,11 +11758,143 @@ fn resolve_update_assignment<'a>(
     Ok((target, value))
 }
 
+enum UpdateSource<'a> {
+    Write {
+        assignments: &'a [RelationalUpdateAssignment],
+        predicate: &'a RelationalPredicate,
+    },
+    Bound {
+        assignments: &'a [bound_write::BoundUpdateAssignment],
+        predicate: &'a bound_write::BoundPredicate,
+        params: &'a bound_write::BoundParams,
+    },
+}
+
+fn resolve_bound_update_assignment<'a>(
+    schema: &RelationalTableSchema,
+    assignment: &'a bound_write::BoundUpdateAssignment,
+    params: &'a bound_write::BoundParams,
+) -> Result<(usize, ResolvedUpdateValue<'a>), RelationalError> {
+    use bound_write::{BoundBigIntOperand as B, BoundUpdateValue as V};
+    let target = schema
+        .column_position(assignment.column.as_ref())
+        .ok_or_else(|| {
+            RelationalError::Schema(format!(
+                "UPDATE assignment references unknown column {}",
+                assignment.column
+            ))
+        })?;
+    let resolve_bigint = |operand: &'a B| -> Result<ResolvedBigIntOperand, RelationalError> {
+        match operand {
+            B::Column(name) => {
+                let source = schema.column_position(name.as_ref()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "UPDATE arithmetic source column {name} does not exist"
+                    ))
+                })?;
+                if schema.columns[source].scalar_type != RelationalScalarType::BigInt {
+                    return Err(RelationalError::Schema(format!(
+                        "UPDATE arithmetic source column {name} must be BIGINT"
+                    )));
+                }
+                Ok(ResolvedBigIntOperand::Column(source))
+            }
+            B::Value(value) => match value {
+                RelationalValue::BigInt(value) => Ok(ResolvedBigIntOperand::Value(*value)),
+                _ => Err(RelationalError::Schema(
+                    "UPDATE arithmetic values must be non-null BIGINT scalars".to_string(),
+                )),
+            },
+            B::Param(slot) => match params.get(*slot) {
+                RelationalValue::BigInt(value) => Ok(ResolvedBigIntOperand::Value(*value)),
+                _ => Err(RelationalError::Schema(
+                    "UPDATE arithmetic values must be non-null BIGINT scalars".to_string(),
+                )),
+            },
+        }
+    };
+    let value = match &assignment.value {
+        V::Numeric(expression) => {
+            let expression = numeric_expression::compile_bound(expression, params, schema)?;
+            if !schema.columns[target]
+                .scalar_type
+                .logical_type()
+                .is_numeric()
+                || expression
+                    .result_type
+                    .is_some_and(|kind| !kind.is_numeric())
+            {
+                return Err(RelationalError::Schema(
+                    "numeric assignment requires numeric operands and target".into(),
+                ));
+            }
+            ResolvedUpdateValue::Numeric(expression)
+        }
+        V::Column(column) => {
+            let source = schema.column_position(column.as_ref()).ok_or_else(|| {
+                RelationalError::Schema(format!(
+                    "UPDATE assignment references unknown source column {column}"
+                ))
+            })?;
+            if schema.columns[target].scalar_type != schema.columns[source].scalar_type {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE assignment from {column} has an incompatible type"
+                )));
+            }
+            ResolvedUpdateValue::Column(source)
+        }
+        V::Value(value) => {
+            validate_value_type(&schema.columns[target], value)?;
+            ResolvedUpdateValue::Value(value)
+        }
+        V::Param(slot) => {
+            let value = params.get(*slot);
+            validate_value_type(&schema.columns[target], value)?;
+            ResolvedUpdateValue::Value(value)
+        }
+        V::BigIntArithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            if schema.columns[target].scalar_type != RelationalScalarType::BigInt {
+                return Err(RelationalError::Schema(format!(
+                    "UPDATE arithmetic assignment target {} must be BIGINT",
+                    assignment.column
+                )));
+            }
+            ResolvedUpdateValue::BigIntArithmetic {
+                left: resolve_bigint(left)?,
+                operator: *operator,
+                right: resolve_bigint(right)?,
+            }
+        }
+    };
+    Ok((target, value))
+}
+
 fn apply_update_small(
     state: &mut RelationalState,
     table: &str,
     assignments: &[RelationalUpdateAssignment],
     predicate: &RelationalPredicate,
+    context: UpdateApplyContextSmall<'_>,
+) -> Result<(usize, Vec<RelationalRow>), RelationalError> {
+    apply_update_small_source(
+        state,
+        table,
+        UpdateSource::Write {
+            assignments,
+            predicate,
+        },
+        context,
+    )
+}
+
+fn apply_update_small_source(
+    state: &mut RelationalState,
+    table: &str,
+    source: UpdateSource<'_>,
     context: UpdateApplyContextSmall<'_>,
 ) -> Result<(usize, Vec<RelationalRow>), RelationalError> {
     let UpdateApplyContextSmall {
@@ -11109,35 +11913,71 @@ fn apply_update_small(
             .get(table)
             .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?,
     );
-    if assignments.is_empty() {
+    let assignment_len = match &source {
+        UpdateSource::Write { assignments, .. } => assignments.len(),
+        UpdateSource::Bound { assignments, .. } => assignments.len(),
+    };
+    if assignment_len == 0 {
         return Err(RelationalError::Schema(
             "UPDATE requires at least one assignment".to_string(),
         ));
     }
-    validate_predicate(&schema, predicate)?;
+    match &source {
+        UpdateSource::Write { predicate, .. } => validate_predicate(&schema, predicate)?,
+        UpdateSource::Bound {
+            predicate, params, ..
+        } => bound_write::validate_bound_predicate(&schema, predicate, params)?,
+    }
     let assignment_context =
         checkpoint_allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
             memory: Default::default(),
         });
-    let resolved = if assignment_context.is_some() || assignments.len() > SMALL_UPDATE_ASSIGNMENTS {
-        SmallUpdateItems::Heap(collect_results_with_allocations(
-            assignments.iter().map(|assignment| {
-                resolve_update_assignment(&schema, assignment, assignment_context.as_ref())
-            }),
-            assignments.len(),
-            assignment_context.as_ref(),
-        )?)
-    } else {
-        let mut items = SmallUpdateItems::new(assignments.len());
-        for assignment in assignments {
-            items.push(resolve_update_assignment(
-                &schema,
-                assignment,
-                assignment_context.as_ref(),
-            )?);
+    let resolved = match &source {
+        UpdateSource::Write { assignments, .. } => {
+            if assignment_context.is_some() || assignments.len() > SMALL_UPDATE_ASSIGNMENTS {
+                SmallUpdateItems::Heap(collect_results_with_allocations(
+                    assignments.iter().map(|assignment| {
+                        resolve_update_assignment(&schema, assignment, assignment_context.as_ref())
+                    }),
+                    assignments.len(),
+                    assignment_context.as_ref(),
+                )?)
+            } else {
+                let mut items = SmallUpdateItems::new(assignments.len());
+                for assignment in *assignments {
+                    items.push(resolve_update_assignment(
+                        &schema,
+                        assignment,
+                        assignment_context.as_ref(),
+                    )?);
+                }
+                items
+            }
         }
-        items
+        UpdateSource::Bound {
+            assignments,
+            params,
+            ..
+        } => {
+            if assignments.len() > SMALL_UPDATE_ASSIGNMENTS {
+                let mut items = Vec::with_capacity(assignments.len());
+                for assignment in *assignments {
+                    items.push(resolve_bound_update_assignment(
+                        &schema, assignment, params,
+                    )?);
+                }
+                SmallUpdateItems::Heap(items)
+            } else {
+                let mut items = SmallUpdateItems::new(assignments.len());
+                for assignment in *assignments {
+                    items.push(resolve_bound_update_assignment(
+                        &schema, assignment, params,
+                    )?);
+                }
+                items
+            }
+        }
     };
     let touches_primary_key = !schema.primary_key.is_empty()
         && resolved.as_slice_iter().any(|(target, _)| {
@@ -11176,36 +12016,62 @@ fn apply_update_small(
     let mut controlled_matched: Vec<(RelationalKey, &RelationalRow)> = Vec::new();
     let mut inline_matched = SmallUpdateEntries::Empty;
     let mut matched_count = 0usize;
-    for (old_key, row) in mutation_candidate_rows(
-        &source_segment.rows,
-        &schema,
-        predicate,
-        primary_key_lookup,
-        match_context.as_ref(),
-    )? {
-        if let Some(tracker) = replay_access_tracker.as_deref_mut() {
-            tracker.record(table, old_key)?;
-        }
-        if predicate_truth(&schema, row, predicate)? != Some(true) {
-            continue;
-        }
-        matched_count += 1;
-        if matched_count > limits.max_rows.get() {
-            return Err(RelationalError::Admission(format!(
-                "relational UPDATE affects more than max_rows {}",
-                limits.max_rows
-            )));
-        }
-        let matched_key = match &match_context {
-            Some(context) => old_key.clone_with_allocations(context)?,
-            None => old_key.clone(),
+    macro_rules! collect_update_matches {
+        ($iter:expr, $truth:expr) => {
+            for (old_key, row) in $iter {
+                if let Some(tracker) = replay_access_tracker.as_deref_mut() {
+                    tracker.record(table, old_key)?;
+                }
+                if ($truth)(row)? != Some(true) {
+                    continue;
+                }
+                matched_count += 1;
+                if matched_count > limits.max_rows.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "relational UPDATE affects more than max_rows {}",
+                        limits.max_rows
+                    )));
+                }
+                let matched_key = match &match_context {
+                    Some(context) => old_key.clone_with_allocations(context)?,
+                    None => old_key.clone(),
+                };
+                if let Some(context) = &match_context {
+                    context
+                        .push(&mut controlled_matched, (matched_key, row))
+                        .map_err(RelationalError::from_admission)?;
+                } else {
+                    inline_matched.push((matched_key, row));
+                }
+            }
         };
-        if let Some(context) = &match_context {
-            context
-                .push(&mut controlled_matched, (matched_key, row))
-                .map_err(RelationalError::from_admission)?;
-        } else {
-            inline_matched.push((matched_key, row));
+    }
+    match &source {
+        UpdateSource::Write { predicate, .. } => {
+            let iter = mutation_candidate_rows(
+                &source_segment.rows,
+                &schema,
+                predicate,
+                primary_key_lookup,
+                match_context.as_ref(),
+            )?;
+            collect_update_matches!(iter, |row: &RelationalRow| {
+                predicate_truth(&schema, row, predicate)
+            });
+        }
+        UpdateSource::Bound {
+            predicate, params, ..
+        } => {
+            let iter = bound_mutation_candidate_rows(
+                &source_segment.rows,
+                &schema,
+                predicate,
+                params,
+                primary_key_lookup,
+            )?;
+            collect_update_matches!(iter, |row: &RelationalRow| {
+                bound_write::bound_predicate_truth(&schema, row, predicate, params)
+            });
         }
     }
     if matched_count == 0 {
@@ -12653,28 +13519,7 @@ pub(crate) fn predicate_truth(
             Ok(predicate_truth(schema, row, predicate)?.map(|value| !value))
         }
         RelationalPredicate::Compare { column, op, value } => {
-            let position = schema
-                .column_position(column)
-                .expect("predicate schema was validated");
-            let current = &row.values()[position];
-            if matches!(current, RelationalValue::Overflow(_))
-                || matches!(value, RelationalValue::Overflow(_))
-            {
-                return Err(RelationalError::Admission(format!(
-                    "predicate on column {column} requires overflow hydration"
-                )));
-            }
-            if matches!(current, RelationalValue::Null) || matches!(value, RelationalValue::Null) {
-                return Ok(None);
-            }
-            Ok(Some(match op {
-                RelationalComparisonOp::Eq => current == value,
-                RelationalComparisonOp::NotEq => current != value,
-                RelationalComparisonOp::Lt => current < value,
-                RelationalComparisonOp::Lte => current <= value,
-                RelationalComparisonOp::Gt => current > value,
-                RelationalComparisonOp::Gte => current >= value,
-            }))
+            compare_predicate_truth(schema, row, column, *op, value)
         }
         RelationalPredicate::IsNull { column, negated } => {
             let position = schema
@@ -12685,6 +13530,37 @@ pub(crate) fn predicate_truth(
             ))
         }
     }
+}
+
+pub(super) fn compare_predicate_truth(
+    schema: &RelationalTableSchema,
+    row: &RelationalRow,
+    column: &str,
+    op: RelationalComparisonOp,
+    value: &RelationalValue,
+) -> Result<Option<bool>, RelationalError> {
+    let position = schema
+        .column_position(column)
+        .expect("predicate schema was validated");
+    let current = &row.values()[position];
+    if matches!(current, RelationalValue::Overflow(_))
+        || matches!(value, RelationalValue::Overflow(_))
+    {
+        return Err(RelationalError::Admission(format!(
+            "predicate on column {column} requires overflow hydration"
+        )));
+    }
+    if matches!(current, RelationalValue::Null) || matches!(value, RelationalValue::Null) {
+        return Ok(None);
+    }
+    Ok(Some(match op {
+        RelationalComparisonOp::Eq => current == value,
+        RelationalComparisonOp::NotEq => current != value,
+        RelationalComparisonOp::Lt => current < value,
+        RelationalComparisonOp::Lte => current <= value,
+        RelationalComparisonOp::Gt => current > value,
+        RelationalComparisonOp::Gte => current >= value,
+    }))
 }
 
 pub(crate) fn index_includes_row(

@@ -100,6 +100,7 @@ impl DatabaseTransactionState {
                 runtime.store.begin_mutation_transaction(&runtime.catalog),
             )),
             relational_transaction: hawdb_storage::relational::RelationalTransaction::default(),
+            pending_relational: Vec::new(),
             relational_state: runtime.store.relational_state().clone(),
             append_transaction: hawdb_storage::append_table::AppendTransaction::default(),
             append_state: runtime.store.append_state().clone(),
@@ -140,6 +141,7 @@ impl DatabaseTransactionState {
         self.read_dependencies.take();
         self.graph_transaction.take();
         self.relational_transaction.writes.clear();
+        self.pending_relational.clear();
         self.append_transaction.writes.clear();
         self.pending_generated_append_tables.clear();
         self.relational_returning.clear();
@@ -165,6 +167,7 @@ impl DatabaseTransactionState {
             snapshot_pin: self.snapshot_pin.take(),
             graph_transaction: self.graph_transaction.take(),
             relational_transaction: std::mem::take(&mut self.relational_transaction),
+            pending_relational: std::mem::take(&mut self.pending_relational),
             relational_state: std::mem::take(&mut self.relational_state),
             append_transaction: std::mem::take(&mut self.append_transaction),
             append_state: std::mem::take(&mut self.append_state),
@@ -1161,11 +1164,48 @@ fn publish_staged_relational_sql_transaction(
         state.relational_rows = Ok(Some(next_relational_rows));
     }
     state.relational_state = staged.state;
-    state
-        .relational_transaction
-        .writes
-        .extend(transaction.writes);
+    if !state.pending_relational.is_empty() {
+        state.pending_relational.extend(
+            transaction
+                .writes
+                .into_iter()
+                .map(hawdb_storage::relational::PendingRelationalWrite::Write),
+        );
+    } else {
+        state
+            .relational_transaction
+            .writes
+            .extend(transaction.writes);
+    }
     state.relational_returning.extend(returning);
+    Ok(())
+}
+
+fn publish_staged_bound_relational_write(
+    state: &mut DatabaseTransactionState,
+    next_state: hawdb_storage::relational::RelationalState,
+    write: hawdb_storage::relational::BoundRelationalWrite,
+    returning: Option<crate::relational_sql::RelationalReturningProjection>,
+) -> Result<()> {
+    state.relational_state = next_state;
+    if !state.relational_transaction.writes.is_empty() {
+        state
+            .pending_relational
+            .reserve(state.relational_transaction.writes.len().saturating_add(1));
+        state.pending_relational.extend(
+            state
+                .relational_transaction
+                .writes
+                .drain(..)
+                .map(hawdb_storage::relational::PendingRelationalWrite::Write),
+        );
+    }
+    state
+        .pending_relational
+        .push(hawdb_storage::relational::PendingRelationalWrite::Bound(
+            write,
+        ));
+    state.relational_returning.push(returning);
     Ok(())
 }
 
@@ -1552,6 +1592,73 @@ fn execute_database_transaction_prepared_sql_at_clock(
             create.table.name
         )));
     }
+    if !runtime
+        .config
+        .relational_index_mode
+        .requires_authoritative_indexes()
+        && let Some(bound) = crate::relational_sql::compile_prepared_relational_statement_bound(
+            &prepared,
+            parameters,
+            &state.relational_state,
+        )?
+    {
+        let pending = hawdb_storage::relational::PendingRelationalWrite::Bound(bound.write);
+        let (next, mutation_outcomes) = state
+            .relational_state
+            .stage_pending_write_with_outcomes_row_capture_and_context(
+                &pending,
+                runtime.config.relational_work_policy.mutation_limits(),
+                hawdb_storage::relational::RelationalOverflowConfig::default(),
+                bound.returning.is_some(),
+                options.task_context,
+            )
+            .map_err(map_transaction_relational_error)?;
+        if mutation_outcomes.len() > 1 {
+            return Err(HawDBError::StorageIntegrity(
+                "one SQL statement produced multiple relational mutation outcomes".to_string(),
+            ));
+        }
+        let mutation = mutation_outcomes
+            .first()
+            .map(|outcome| {
+                project_relational_mutation_outcome(
+                    outcome,
+                    bound.returning.as_ref(),
+                    &next,
+                    runtime.config.mutation_limits,
+                    true,
+                )
+            })
+            .transpose()?;
+        if let Some(mutation) = &mutation {
+            runtime.validate_result_rows(mutation.rows.len())?;
+            if let Some(limit) = max_rows
+                && mutation.rows.len() > limit
+            {
+                return Err(HawDBError::read_budget_exceeded(
+                    crate::ReadBudgetResource::Rows,
+                    limit,
+                    "SQL mutation result exceeds the request row ceiling",
+                ));
+            }
+            runtime.validate_result_payload(
+                mutation.rows.payload_bytes(),
+                max_read_result_payload_bytes,
+            )?;
+        }
+        let hawdb_storage::relational::PendingRelationalWrite::Bound(write) = pending else {
+            unreachable!()
+        };
+        publish_staged_bound_relational_write(state, next, write, bound.returning)?;
+        let rows = mutation
+            .as_ref()
+            .map(|mutation| mutation.rows.clone())
+            .unwrap_or_default();
+        return Ok(SqlStatementResult {
+            output: QueryOutput::from_query_rows(rows),
+            mutation,
+        });
+    }
     let compiled = crate::relational_sql::compile_prepared_relational_statement_cached(
         &prepared,
         parameters,
@@ -1853,6 +1960,7 @@ pub(crate) fn commit_database_transaction_state_with_context(
             .compact_boxed_for_commit(db.config.mutation_limits)?;
         prepared.encode_graph_wal(
             state.relational_transaction.writes.is_empty()
+                && state.pending_relational.is_empty()
                 && state.append_transaction.writes.is_empty(),
         )?;
         commit_database_transaction_state_inner(
@@ -1947,6 +2055,7 @@ pub(super) fn commit_database_transaction_state_inner(
     let returning = std::mem::take(&mut state.relational_returning);
     let capture_relational_mutation_rows = returning.iter().any(Option::is_some);
     let relational_transaction = std::mem::take(&mut state.relational_transaction);
+    let pending_relational = std::mem::take(&mut state.pending_relational);
     let append_transaction = std::mem::take(&mut state.append_transaction);
     let mutation_limits = db.config.mutation_limits;
     // A commit that fits an empty live overlay but not its remaining headroom
@@ -1955,6 +2064,7 @@ pub(super) fn commit_database_transaction_state_inner(
         crate::store::PreparedTransactionCommit {
             transaction: graph_transaction,
             relational: relational_transaction,
+            pending_relational,
             append: append_transaction,
             capture_relational_mutation_rows,
         },
@@ -1980,6 +2090,7 @@ pub(super) fn commit_database_transaction_state_inner(
         super::runtime_cell::HeadroomCommit::Yielded { shortfall, inputs } => {
             // Nothing was applied: hand the writes back for the next attempt.
             state.relational_transaction = inputs.relational;
+            state.pending_relational = inputs.pending_relational;
             state.append_transaction = inputs.append;
             state.relational_returning = returning;
             return Ok(TransactionCommitAttempt::NeedsDrain {

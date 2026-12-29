@@ -846,6 +846,7 @@ pub struct KernelWriteBatch {
 #[derive(Default)]
 struct MutationCommitOptions<'a> {
     relational: Option<RelationalTransaction>,
+    pending_relational: Option<Vec<hawdb_storage::relational::PendingRelationalWrite>>,
     capture_relational_mutation_rows: Option<bool>,
     append: Option<AppendTransaction>,
     preserve_single_create_wal: bool,
@@ -867,6 +868,7 @@ struct RetainedLiveHeadroomCommit {
     ops: Vec<WalOp>,
     rows: Vec<BTreeMap<String, Value>>,
     relational: Option<RelationalTransaction>,
+    pending_relational: Option<Vec<hawdb_storage::relational::PendingRelationalWrite>>,
     append: Option<AppendTransaction>,
 }
 
@@ -892,6 +894,7 @@ pub enum LiveHeadroomCommit<T> {
 pub struct PreparedTransactionCommit {
     pub transaction: PreparedGraphMutationTransaction,
     pub relational: RelationalTransaction,
+    pub pending_relational: Vec<hawdb_storage::relational::PendingRelationalWrite>,
     pub append: AppendTransaction,
     pub capture_relational_mutation_rows: bool,
 }
