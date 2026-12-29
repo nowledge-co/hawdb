@@ -2723,16 +2723,8 @@ impl RelationalIndexPages {
         // until `work.checkpoint()` succeeds so cancellation or admission
         // refusal preserves `self` (and any shared `live_pages` snapshot)
         // intact (#2163).
-        if let Some(live) = self.live_pages.as_ref() {
+        if let Some(live) = self.live_pages.as_ref().filter(|live| !live.is_empty()) {
             let directory_context = crate::background::CheckpointDecodeContext {
-                work: work.clone(),
-                memory: Default::default(),
-            };
-            let page_context = crate::background::CheckpointDecodeContext {
-                work: work.clone(),
-                memory: Default::default(),
-            };
-            let split_context = crate::background::CheckpointDecodeContext {
                 work: work.clone(),
                 memory: Default::default(),
             };
@@ -2746,10 +2738,9 @@ impl RelationalIndexPages {
                 .reserve(RelationalIndexDirectory::checkpoint_ownership_bytes())
                 .map_err(RelationalError::from_admission)?;
             let target_idx = live_bucket_index(live, index_key).unwrap_or(0);
-            let mut target_page = BTreeMap::new();
             for (b_idx, bucket) in live.iter().enumerate() {
                 let bucket_len: usize = bucket.iter().map(|sub| sub.len()).sum();
-                let extra = if b_idx == target_idx { 3 } else { 0 };
+                let (extra, ownership_pages) = if b_idx == target_idx { (3, 2) } else { (0, 1) };
                 let node_bytes = bucket_len
                     .checked_add(extra)
                     .and_then(|count| {
@@ -2761,15 +2752,26 @@ impl RelationalIndexPages {
                         count.checked_mul(per_entry)
                     })
                     .and_then(|bytes| {
-                        bytes.checked_add(RelationalIndexPage::checkpoint_ownership_bytes())
+                        let ownership = RelationalIndexPage::checkpoint_ownership_bytes()
+                            .checked_mul(ownership_pages)?;
+                        bytes.checked_add(ownership)
                     })
                     .ok_or_else(|| {
                         RelationalError::Admission("index page capacity overflow".into())
                     })?;
                 if b_idx == target_idx {
+                    let page_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
+                    let split_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
                     page_context
                         .reserve(node_bytes)
                         .map_err(RelationalError::from_admission)?;
+                    let mut target_page = BTreeMap::new();
                     for sub in bucket.iter() {
                         for (key, postings) in sub.iter() {
                             let key = key.clone_with_allocations(&page_context)?;
@@ -2778,7 +2780,45 @@ impl RelationalIndexPages {
                             unit.finish();
                         }
                     }
-                    directory.push(RelationalIndexPage::from(BTreeMap::new()));
+                    if let Some(postings) = target_page.get_mut(index_key) {
+                        postings.change_with_work_context(primary_key, insert, work)?;
+                        if postings.is_empty() {
+                            target_page.remove(index_key);
+                        }
+                    } else {
+                        let postings =
+                            RelationalKeySetPages::checkpoint_singleton(primary_key, work)?;
+                        let key = index_key.clone_with_allocations(&page_context)?;
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        target_page.insert(Arc::new(key), postings);
+                        unit.finish();
+                    }
+                    let right = if target_page.len() > RELATIONAL_INDEX_PAGE_MAX_KEYS {
+                        let split = target_page
+                            .keys()
+                            .nth(target_page.len() / 2)
+                            .expect("oversized index page")
+                            .clone_with_allocations(&split_context)?;
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        let right = target_page.split_off(&split);
+                        unit.finish();
+                        Some(right)
+                    } else {
+                        None
+                    };
+                    if !target_page.is_empty() {
+                        let memory = page_context.memory.into_inner();
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        directory.push(RelationalIndexPage::from_checkpoint_value(
+                            target_page,
+                            memory.clone(),
+                        ));
+                        if let Some(right) = right {
+                            directory
+                                .push(RelationalIndexPage::from_checkpoint_value(right, memory));
+                        }
+                        unit.finish();
+                    }
                 } else {
                     let other_context = crate::background::CheckpointDecodeContext {
                         work: work.clone(),
@@ -2803,46 +2843,6 @@ impl RelationalIndexPages {
                     ));
                     unit.finish();
                 }
-            }
-            if let Some(postings) = target_page.get_mut(index_key) {
-                postings.change_with_work_context(primary_key, insert, work)?;
-                if postings.is_empty() {
-                    target_page.remove(index_key);
-                }
-            } else {
-                let postings = RelationalKeySetPages::checkpoint_singleton(primary_key, work)?;
-                let key = index_key.clone_with_allocations(&page_context)?;
-                let unit = work.start_unit().map_err(RelationalError::from_work)?;
-                target_page.insert(Arc::new(key), postings);
-                unit.finish();
-            }
-            let right = if target_page.len() > RELATIONAL_INDEX_PAGE_MAX_KEYS {
-                let split = target_page
-                    .keys()
-                    .nth(target_page.len() / 2)
-                    .expect("oversized index page")
-                    .clone_with_allocations(&split_context)?;
-                let unit = work.start_unit().map_err(RelationalError::from_work)?;
-                let right = target_page.split_off(&split);
-                unit.finish();
-                Some(right)
-            } else {
-                None
-            };
-            if target_page.is_empty() {
-                directory.remove(target_idx);
-            } else {
-                let memory = page_context.memory.into_inner();
-                let unit = work.start_unit().map_err(RelationalError::from_work)?;
-                directory[target_idx] =
-                    RelationalIndexPage::from_checkpoint_value(target_page, memory.clone());
-                if let Some(right) = right {
-                    directory.insert(
-                        target_idx + 1,
-                        RelationalIndexPage::from_checkpoint_value(right, memory),
-                    );
-                }
-                unit.finish();
             }
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
             let output = RelationalIndexDirectory::from_checkpoint_value(
