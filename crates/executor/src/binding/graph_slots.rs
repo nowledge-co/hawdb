@@ -492,6 +492,25 @@ impl<T: Clone> GraphSlots<T> {
         }
         drop(self.remove_shared(name));
     }
+    /// Removes `name` and returns its shared record without bumping the inner
+    /// `Arc` count when the single-slot storage is uniquely owned.
+    pub(crate) fn take_shared(&mut self, name: &str) -> Option<Arc<T>> {
+        if let Some(SlotStorage::One([(key, _)])) = self.slots.as_deref() {
+            if key.as_ref() != name {
+                return None;
+            }
+            let storage = self.slots.take()?;
+            return match Arc::try_unwrap(storage) {
+                Ok(SlotStorage::One([(_, value)])) => Some(value),
+                Ok(_) => unreachable!("matched One"),
+                Err(shared) => match shared.as_ref() {
+                    SlotStorage::One([(_, value)]) => Some(Arc::clone(value)),
+                    _ => unreachable!("matched One"),
+                },
+            };
+        }
+        self.remove_shared(name)
+    }
     fn remove_shared(&mut self, name: &str) -> Option<Arc<T>> {
         if let Some(SlotStorage::OneInline(key, value)) = self.slots.as_deref() {
             if key.as_ref() != name {
