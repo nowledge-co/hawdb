@@ -22,12 +22,16 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod bulk;
 mod compaction;
 mod manifest;
 mod publisher;
 mod reader;
 mod root;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use bulk::{BulkTableRootInput, StreamingRowPageBulkWriter};
 pub use compaction::RelationalRowPageRewriteConfig;
 pub(crate) use publisher::acquire_publication_lock;
 pub use publisher::RelationalRowPagePublisher;

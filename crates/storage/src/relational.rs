@@ -42,6 +42,8 @@ mod materialized_view;
 mod numeric_expression;
 pub(crate) use index_range::EncodedRelationalIndexRange;
 pub use index_range::{RelationalIndexBound, RelationalIndexBounds};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use index_shadow::relational_schema_digest;
 pub(crate) use index_shadow::{
     IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
@@ -74,6 +76,8 @@ pub use numeric_expression::{
 };
 mod admitted_point;
 mod ordered_key;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use ordered_key::encode_ordered_relational_key;
 mod primary_key_range;
 #[doc(hidden)]
 pub use admitted_point::{
@@ -167,6 +171,8 @@ pub(crate) use index_shadow::{
     relational_index_recovery_manifest_generation_file, relational_index_recovery_prefix_file,
     schema_digest_for_binding,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use overflow::{protected_column_positions, StreamingOverflowBulkWriter};
 pub use overflow::{
     relational_overflow_descriptor_file, relational_overflow_extent_file,
     relational_overflow_manifest_generation_file, RelationalHydrationBudget,
@@ -192,6 +198,11 @@ pub use recovery::{
     RelationalRecoveryFence, RelationalRecoverySourceBuilder, RelationalRecoverySourceIdentity,
 };
 pub(crate) use row_page::relational_row_delta_prefix_file;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use row_page::{
+    encoded_row_len, BulkTableRootInput, StreamingRowPageBulkWriter, ROW_PAGE_HEADER_BYTES,
+    ROW_SLOT_BYTES,
+};
 pub use row_page::{
     relational_row_delta_manifest_generation_file, relational_row_delta_run_file,
     relational_row_page_artifact_file, relational_row_page_manifest_generation_file,

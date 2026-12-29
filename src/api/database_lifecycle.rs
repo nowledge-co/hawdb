@@ -10,6 +10,41 @@ impl Database {
         Self::default()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn clone_schema_snapshot(
+        &self,
+    ) -> Result<(Catalog, hawdb_storage::relational::RelationalState)> {
+        let runtime = self.runtime.get()?;
+        if !runtime.store.append_state().schemas().is_empty() {
+            return Err(HawDBError::Semantic(
+                "physical bulk import does not support strict_append tables".to_string(),
+            ));
+        }
+        if !runtime.store.projected_graph_statuses().is_empty() {
+            return Err(HawDBError::Semantic(
+                "physical bulk import does not support persisted projected graphs".to_string(),
+            ));
+        }
+        let stats = runtime.store.basic_statistics();
+        if stats.node_count != 0 || stats.relationship_count != 0 {
+            return Err(HawDBError::Semantic(
+                "physical bulk import schema staging database must contain no graph records"
+                    .to_string(),
+            ));
+        }
+        let relational = runtime.store.relational_state();
+        if relational.table_schemas().any(|schema| {
+            schema.name != hawdb_relational::system_schema::ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE
+                && relational.rows(&schema.name).next().is_some()
+        }) {
+            return Err(HawDBError::Semantic(
+                "physical bulk import schema staging database must contain no user relational rows"
+                    .to_string(),
+            ));
+        }
+        Ok((runtime.catalog.clone(), relational.clone()))
+    }
+
     /// Identifies the actual admitted selected runtime, independently of epoch.
     pub fn instance_identity(&self) -> Result<DatabaseInstanceIdentity> {
         self.runtime.get()?.store.ensure_usable()?;

@@ -234,7 +234,7 @@ pub(super) fn validate_descriptor(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct WireDescriptor {
+pub(in crate::relational::row_page::publication) struct WireDescriptor {
     pub logical_page_id: u64,
     pub physical_generation: u64,
     pub physical_offset: u64,
@@ -252,7 +252,9 @@ pub(super) struct WireDescriptor {
 }
 
 impl WireDescriptor {
-    pub(super) fn encode(self) -> [u8; ROOT_DESCRIPTOR_BYTES] {
+    pub(in crate::relational::row_page::publication) fn encode(
+        self,
+    ) -> [u8; ROOT_DESCRIPTOR_BYTES] {
         let mut encoded = [0u8; ROOT_DESCRIPTOR_BYTES];
         encoded[0..8].copy_from_slice(&self.logical_page_id.to_le_bytes());
         encoded[8..16].copy_from_slice(&self.physical_generation.to_le_bytes());

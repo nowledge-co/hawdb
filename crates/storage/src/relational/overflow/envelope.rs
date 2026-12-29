@@ -87,8 +87,9 @@ pub(crate) fn encode_overflow_envelope(
     let compressed_sample = compress(sample, config.compression_level)?;
     let should_compress = compression_is_worthwhile(sample.len(), compressed_sample.len());
     let compressed = if should_compress && sample.len() != raw.len() {
-        Some(compress(raw, config.compression_level)?)
-    } else if should_compress {
+        let full = compress(raw, config.compression_level)?;
+        (full.len() < raw.len()).then_some(full)
+    } else if should_compress && compressed_sample.len() < raw.len() {
         Some(compressed_sample)
     } else {
         None
@@ -128,6 +129,103 @@ pub(crate) fn encode_overflow_envelope(
         },
         bytes: Arc::from(encoded),
     })
+}
+
+/// Encodes one overflow envelope into caller-owned scratch buffers using a
+/// reusable Zstd [`crate::compression::FrameEncoder`], returning both the
+/// logical overflow reference and the envelope CRC32C from a single pass.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(in crate::relational::overflow) fn encode_overflow_envelope_into(
+    scalar_type: RelationalScalarType,
+    raw: &[u8],
+    config: RelationalOverflowConfig,
+    encoder: &mut crate::compression::FrameEncoder,
+    compress_scratch: &mut Vec<u8>,
+    encoded_out: &mut Vec<u8>,
+) -> Result<(RelationalOverflowRef, u32), RelationalError> {
+    use std::io::Write;
+    let scalar_tag = encode_scalar_type(scalar_type)?;
+    if raw.is_empty() {
+        return Err(RelationalError::Admission(
+            "overflow value must not be empty".to_string(),
+        ));
+    }
+    if raw.len() > config.max_value_bytes {
+        return Err(RelationalError::Admission(format!(
+            "overflow value contains {} bytes, exceeding max_value_bytes {}",
+            raw.len(),
+            config.max_value_bytes
+        )));
+    }
+
+    let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
+    compress_scratch.clear();
+    {
+        let mut frame = encoder
+            .frame(Some(sample.len() as u64), &mut *compress_scratch)
+            .map_err(|error| {
+                RelationalError::Admission(format!("overflow zstd sample init: {error}"))
+            })?;
+        frame.write_all(sample).map_err(|error| {
+            RelationalError::Admission(format!("overflow zstd sample write: {error}"))
+        })?;
+        frame.finish().map_err(|error| {
+            RelationalError::Admission(format!("overflow zstd sample finish: {error}"))
+        })?;
+    }
+    let should_compress = compression_is_worthwhile(sample.len(), compress_scratch.len());
+    let use_compressed = if should_compress && sample.len() != raw.len() {
+        compress_scratch.clear();
+        let mut frame = encoder
+            .frame(Some(raw.len() as u64), &mut *compress_scratch)
+            .map_err(|error| RelationalError::Admission(format!("overflow zstd init: {error}")))?;
+        frame
+            .write_all(raw)
+            .map_err(|error| RelationalError::Admission(format!("overflow zstd write: {error}")))?;
+        frame.finish().map_err(|error| {
+            RelationalError::Admission(format!("overflow zstd finish: {error}"))
+        })?;
+        compress_scratch.len() < raw.len()
+    } else {
+        should_compress && compress_scratch.len() < raw.len()
+    };
+
+    let (codec, payload) = if use_compressed {
+        (OVERFLOW_CODEC_ZSTD, compress_scratch.as_slice())
+    } else {
+        (OVERFLOW_CODEC_RAW, raw)
+    };
+    let encoded_len = OVERFLOW_HEADER_BYTES
+        .checked_add(payload.len())
+        .ok_or_else(|| RelationalError::Admission("overflow envelope size overflow".to_string()))?;
+    let uncompressed_bytes = u64::try_from(raw.len()).map_err(|_| {
+        RelationalError::Admission("overflow value length does not fit u64".to_string())
+    })?;
+    let compressed_bytes = u64::try_from(payload.len()).map_err(|_| {
+        RelationalError::Admission("overflow payload length does not fit u64".to_string())
+    })?;
+    encoded_out.clear();
+    encoded_out.reserve(encoded_len);
+    encoded_out.extend_from_slice(&encode_header(
+        codec,
+        scalar_tag,
+        uncompressed_bytes,
+        compressed_bytes,
+        crc32c(raw).get(),
+    ));
+    encoded_out.extend_from_slice(payload);
+    debug_assert_eq!(encoded_out.len(), encoded_len);
+
+    let envelope_digest = integrity_digest(encoded_out);
+    Ok((
+        RelationalOverflowRef {
+            digest: envelope_digest.sha256,
+            scalar_type,
+            compressed_bytes,
+            uncompressed_bytes,
+        },
+        envelope_digest.crc32c.get(),
+    ))
 }
 
 pub(crate) fn decode_overflow_envelope(
