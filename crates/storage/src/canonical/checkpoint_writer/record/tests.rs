@@ -757,3 +757,73 @@ fn planning_reuses_bounded_buffers_handles_empty_key_and_releases_oversized_key(
     drop(permit);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+#[test]
+fn relationship_header_stack_buffer_matches_reference_across_varint_bounds() {
+    let ceiling = 16 * 1024 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = CheckpointWorkContext::new(task.clone());
+    let config = CanonicalSegmentConfig::default();
+
+    let cases = [
+        (0u64, 0u64, 0u32),
+        (0x7f, 0x80, 0x7f),
+        (0x80, 0x3fff, 0x80),
+        (u64::MAX, u64::MAX, u32::MAX),
+    ];
+    let relationships: Vec<RelRecord> = cases
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (source, target, rel_type))| RelRecord {
+            id: RelId(idx as u64 + 1),
+            source: NodeId(source),
+            target: NodeId(target),
+            rel_type: RelTypeId(rel_type),
+            properties: BTreeMap::from([("w".into(), Value::Int(idx as i64))]),
+        })
+        .collect();
+
+    let mut expected_dict = PropertyKeyDictionary::default();
+    let expected: Vec<Vec<u8>> = relationships
+        .iter()
+        .map(|rel| {
+            encode_relationship_with_property_spills(rel, None, Some(&mut expected_dict)).unwrap()
+        })
+        .collect();
+
+    let mut dictionary = PropertyKeyDictionary::with_work_context(work.clone());
+    let mut planning = None;
+    for (rel, expected_bytes) in relationships.iter().zip(&expected) {
+        let encoded =
+            relationship_with_preparation(rel, None, &mut dictionary, config, &mut planning)
+                .unwrap();
+        assert_eq!(&*encoded, expected_bytes.as_slice());
+        drop(encoded);
+        planning
+            .as_mut()
+            .expect("retained planning")
+            .reset_for_next_record();
+    }
+    // Verify the final (max, max, max) record produced the full 25-byte header + properties.
+    let (s_len, t_len, r_len) = (
+        encode_varint_u64_array(u64::MAX).1,
+        encode_varint_u64_array(u64::MAX).1,
+        encode_varint_u32_array(u32::MAX).1,
+    );
+    assert_eq!(s_len + t_len + r_len, 25);
+    assert_eq!(
+        dictionary.checkpoint.as_ref().unwrap().keys,
+        expected_dict.keys
+    );
+    drop(planning);
+    drop(dictionary);
+    assert_eq!(used(&task, ceiling), 0);
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
