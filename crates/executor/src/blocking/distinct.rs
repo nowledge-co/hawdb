@@ -656,13 +656,204 @@ fn run_fused_distinct_node_scan(
     Ok(())
 }
 
+/// Row yielded by terminal compact `DistinctExec` streaming.
+///
+/// Compact in-memory entries move their `Vec<Value>` directly into the output
+/// sink without cloning nested maps, strings, lists, or binaries. Spilled runs
+/// fall back to owned row maps via [`Self::Map`].
+pub enum DistinctOutputRow<'a> {
+    OwnedProjected {
+        columns: &'a [(String, usize)],
+        values: Vec<Value>,
+    },
+    Map(BTreeMap<String, Value>),
+}
+
+struct FusedDistinctProject<'a> {
+    plan: &'a PhysicalPlan,
+    items: &'a [Projection],
+    inner: &'a PhysicalPlan,
+    sorted_items: Vec<&'a Projection>,
+    dest_slot: Vec<usize>,
+}
+
+fn fused_distinct_project<'a>(
+    input: &'a PhysicalPlan,
+    effective_items: &'a [Projection],
+    context: BlockingExecutionContext<'_>,
+) -> Option<FusedDistinctProject<'a>> {
+    if context.observer.seed_graph_scoring_input().is_some() {
+        return None;
+    }
+    let PhysicalPlan::ProjectExec { input: inner, .. } = input else {
+        return None;
+    };
+    if effective_items.is_empty()
+        || effective_items.iter().enumerate().any(|(index, item)| {
+            effective_items[..index]
+                .iter()
+                .any(|previous| previous.name == item.name)
+        })
+    {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..effective_items.len()).collect();
+    order.sort_unstable_by(|&left, &right| {
+        effective_items[left].name.cmp(&effective_items[right].name)
+    });
+    let mut sorted_items = Vec::with_capacity(effective_items.len());
+    let mut dest_slot = vec![0usize; effective_items.len()];
+    for (sorted_idx, &orig_idx) in order.iter().enumerate() {
+        sorted_items.push(&effective_items[orig_idx]);
+        dest_slot[orig_idx] = sorted_idx;
+    }
+    Some(FusedDistinctProject {
+        plan: input,
+        items: effective_items,
+        inner: inner.as_ref(),
+        sorted_items,
+        dest_slot,
+    })
+}
+
+fn run_fused_distinct_project(
+    fused: &FusedDistinctProject<'_>,
+    source: &mut dyn BindingBatchSource,
+    operator: &mut DistinctOperator<'_>,
+    context: BlockingExecutionContext<'_>,
+    output_limit: Option<usize>,
+) -> Result<()> {
+    let project_plan = fused.plan;
+    let items = fused.items;
+    let inner = fused.inner;
+    let sorted_items = fused.sorted_items.as_slice();
+    let dest_slot = fused.dest_slot.as_slice();
+    let prepared_account = context.source_account("ProjectExec CASE dispatch");
+    let prepared = crate::expression::PreparedProjectionExpressions::new(
+        items,
+        &prepared_account,
+        context.task_context,
+        context.observer,
+    )?;
+    let working = context.source_account("ProjectExec expressions");
+    let prep_bytes = crate::expression::projection_preparation_bytes(items, None);
+    let graph = context.expression_graph();
+    context.observer.record_operator_start(project_plan);
+    let mut projected_rows = 0usize;
+    source.execute(inner, ExecutionLimit::unlimited(), &mut |batch| {
+        for mut binding in batch {
+            runtime_checkpoint(context.task_context)?;
+            let layout = working.reserve(prep_bytes)?;
+            let mut owned_values = vec![Value::Null; items.len()];
+            // Evaluate strictly left-to-right in original `items` order so
+            // error precedence is unchanged, then place each value into its
+            // sorted `Compact` column slot.
+            for (orig_idx, item) in items.iter().enumerate() {
+                let value = if orig_idx + 1 == items.len()
+                    && let hawdb_plan_cypher::ProjectionExpression::Variable { variable } =
+                        &item.expression
+                {
+                    if let Some(node) = binding.nodes.take_shared_record(variable) {
+                        let _value_lease = working
+                            .reserve(crate::expression::node_value_bytes(&node, context.catalog))?;
+                        match node.try_unwrap() {
+                            Ok(record) => {
+                                crate::expression::node_value_record_owned(record, context.catalog)
+                            }
+                            Err(shared) => crate::expression::node_value(&shared, context.catalog),
+                        }
+                    } else if let Some(rel) = binding.relationships.remove(variable) {
+                        let _value_lease = working.reserve(
+                            crate::expression::relationship_value_bytes(&rel, context.catalog),
+                        )?;
+                        crate::expression::relationship_value_owned(rel, context.catalog)
+                    } else {
+                        prepared
+                            .evaluate_in_graph(
+                                &item.expression,
+                                context.catalog,
+                                &binding,
+                                Some(&working),
+                                context.observer,
+                                graph.as_ref(),
+                            )?
+                            .into_owned()
+                    }
+                } else {
+                    prepared
+                        .evaluate_in_graph(
+                            &item.expression,
+                            context.catalog,
+                            &binding,
+                            Some(&working),
+                            context.observer,
+                            graph.as_ref(),
+                        )?
+                        .into_owned()
+                };
+                owned_values[dest_slot[orig_idx]] = value;
+            }
+            drop(layout);
+            drop(binding);
+            projected_rows = projected_rows.saturating_add(1);
+            operator.push_owned(sorted_items, owned_values)?;
+            if let Some(limit) = output_limit
+                && operator.runs.is_empty()
+                && operator.entries.len() >= limit
+            {
+                return Ok(BatchControl::Stop);
+            }
+        }
+        Ok(BatchControl::Continue)
+    })?;
+    context
+        .observer
+        .record_operator_output(project_plan, projected_rows);
+    Ok(())
+}
+
+pub(crate) fn try_stream_distinct_project_compact_rows(
+    plan: &PhysicalPlan,
+    input: &PhysicalPlan,
+    effective_items: &[Projection],
+    source: &mut dyn BindingBatchSource,
+    context: BlockingExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(DistinctOutputRow<'_>) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    if execution_limit.output_rows == Some(0) {
+        return None;
+    }
+    let fused = fused_distinct_project(input, effective_items, context)?;
+    let mut operator = DistinctOperator::new_with_compact(context, true);
+    context.observer.record_operator_start(plan);
+    if let Err(err) = run_fused_distinct_project(
+        &fused,
+        source,
+        &mut operator,
+        context,
+        execution_limit.output_rows,
+    ) {
+        return Some(Err(err));
+    }
+    let mut emitted_rows = 0usize;
+    let result = operator.finish_compact(execution_limit, &mut |row| {
+        emitted_rows = emitted_rows.saturating_add(1);
+        emit(row)
+    });
+    if result.is_ok() {
+        context.observer.record_operator_output(plan, emitted_rows);
+    }
+    Some(result)
+}
+
 pub(crate) fn try_stream_distinct_compact_rows(
     plan: &PhysicalPlan,
     input: &PhysicalPlan,
     source: &mut dyn BindingBatchSource,
     context: BlockingExecutionContext<'_>,
     execution_limit: ExecutionLimit,
-    emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+    emit: &mut dyn FnMut(DistinctOutputRow<'_>) -> Result<BatchControl>,
 ) -> Option<Result<BatchControl>> {
     let (label_id, sorted_items) = fused_distinct_node_scan(input, source, context)?;
     let mut operator = DistinctOperator::new_with_compact(context, true);
@@ -952,6 +1143,103 @@ impl<'a> DistinctOperator<'a> {
         }
     }
 
+    fn contains_owned_slice(&self, hash: u64, schema_id: usize, values: &[Value]) -> bool {
+        let Some(bucket) = self.buckets.get(&hash) else {
+            return false;
+        };
+        let matches = |index: usize| {
+            let entry = &self.entries[index];
+            entry.schema_id == schema_id
+                && entry.nodes.is_empty()
+                && entry.relationships.is_empty()
+                && entry.values.values_iter().eq(values.iter())
+        };
+        match bucket {
+            DistinctBucket::Single(index) => matches(*index),
+            DistinctBucket::Collisions(indices) => indices.iter().copied().any(matches),
+        }
+    }
+
+    fn push_owned(&mut self, sorted_items: &[&Projection], values: Vec<Value>) -> Result<()> {
+        let existing_schema_id = self.last_schema_id;
+        let schema_id = existing_schema_id.unwrap_or(0);
+        debug_assert_eq!(
+            existing_schema_id.is_some(),
+            !self.schemas.schemas.is_empty()
+        );
+        let hash = {
+            let mut hasher = self.key_hasher.build_hasher();
+            schema_id.hash(&mut hasher);
+            values.len().hash(&mut hasher);
+            for value in &values {
+                value.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        if existing_schema_id.is_some() && self.contains_owned_slice(hash, schema_id, &values) {
+            self.input_rows = self.input_rows.saturating_add(1);
+            return Ok(());
+        }
+        let schema_bytes = if existing_schema_id.is_none() {
+            DistinctSchemaInterner::sorted_names_memory_bytes(sorted_items)
+        } else {
+            0
+        };
+        let compact_retained_bytes = std::mem::size_of::<DistinctEntry>().saturating_add(
+            values.iter().fold(0usize, |total, v| {
+                total.saturating_add(value_memory_bytes(v))
+            }),
+        );
+        let bucket_overhead = hash_entry_overhead::<u64, DistinctBucket>();
+        let compact_entry_bytes = compact_retained_bytes.saturating_add(bucket_overhead);
+        let admitted_bytes = schema_bytes.saturating_add(compact_entry_bytes);
+        ensure_operator_item_fits("DistinctExec", admitted_bytes, &self.tracker)?;
+        if self.tracker.should_spill(admitted_bytes, self.task_context) && !self.entries.is_empty()
+        {
+            self.spill_current_run()?;
+        }
+        if existing_schema_id.is_none() {
+            if let Err(error) = self.tracker.try_charge(schema_bytes) {
+                if self.blocking_account.is_elastic()
+                    && !self.entries.is_empty()
+                    && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                {
+                    self.spill_current_run()?;
+                    self.tracker.try_charge(schema_bytes)?;
+                } else {
+                    return Err(error);
+                }
+            }
+            let inserted_schema_id = self.schemas.insert_sorted_names(sorted_items, schema_bytes);
+            self.last_schema_id = Some(inserted_schema_id);
+            debug_assert_eq!(inserted_schema_id, schema_id);
+        }
+        if let Err(error) = self.tracker.try_charge(compact_entry_bytes) {
+            if self.blocking_account.is_elastic()
+                && !self.entries.is_empty()
+                && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+            {
+                self.spill_current_run()?;
+                self.tracker.try_charge(compact_entry_bytes)?;
+            } else {
+                return Err(error);
+            }
+        }
+        let entry = DistinctEntry {
+            ordinal: self.input_rows,
+            schema_id,
+            values: DistinctValues::Compact(values),
+            nodes: crate::binding::GraphSlots::default(),
+            relationships: crate::binding::GraphSlots::default(),
+            retained_bytes: compact_retained_bytes,
+        };
+        let index = self.entries.len();
+        self.entries.push(entry);
+        self.insert_bucket(hash, index);
+        self.input_rows = self.input_rows.saturating_add(1);
+        Ok(())
+    }
+
     fn push_borrowed(&mut self, sorted_items: &[&Projection], values: &[&Value]) -> Result<()> {
         let existing_schema_id = self.last_schema_id;
         let schema_id = existing_schema_id.unwrap_or(0);
@@ -1121,7 +1409,7 @@ impl<'a> DistinctOperator<'a> {
     fn finish_compact(
         mut self,
         execution_limit: ExecutionLimit,
-        emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+        emit: &mut dyn FnMut(DistinctOutputRow<'_>) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         runtime_checkpoint(self.task_context)?;
         if execution_limit.output_rows == Some(0)
@@ -1141,7 +1429,7 @@ impl<'a> DistinctOperator<'a> {
             let control = self.finish(execution_limit, &mut |batch| {
                 for binding in batch {
                     runtime_checkpoint(task_context)?;
-                    if emit(crate::RowRef::Map(&binding.values))? == BatchControl::Stop {
+                    if emit(DistinctOutputRow::Map(binding.values))? == BatchControl::Stop {
                         stopped = true;
                         return Ok(BatchControl::Stop);
                     }
@@ -1180,17 +1468,13 @@ impl<'a> DistinctOperator<'a> {
             debug_assert!(entry.nodes.is_empty() && entry.relationships.is_empty());
             debug_assert_eq!(entry.schema_id, 0);
             let source_bytes = entry.retained_bytes;
-            let step = match &entry.values {
-                DistinctValues::Compact(values) => {
-                    let getter = |index: usize| values[index].as_ref();
-                    emit(crate::RowRef::Projected(crate::profile::ProjectedRowRef {
-                        columns: &columns,
-                        value: &getter,
-                    }))?
-                }
-                DistinctValues::Owned(values) => emit(crate::RowRef::Map(values))?,
+            let step = match entry.values {
+                DistinctValues::Compact(values) => emit(DistinctOutputRow::OwnedProjected {
+                    columns: &columns,
+                    values,
+                })?,
+                DistinctValues::Owned(values) => emit(DistinctOutputRow::Map(values))?,
             };
-            drop(entry);
             self.tracker.release(source_bytes);
             if step == BatchControl::Stop {
                 control = BatchControl::Stop;

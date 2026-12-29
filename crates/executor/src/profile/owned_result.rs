@@ -91,6 +91,33 @@ impl QueryRowsBuilder {
         Ok(())
     }
 
+    pub(crate) fn push_budgeted_compact_row(
+        &mut self,
+        columns: &[(String, usize)],
+        values: Vec<Value>,
+        account: &QueryMemoryAccount,
+        retained: &mut QueryMemoryLease,
+    ) -> Result<()> {
+        debug_assert_eq!(columns.len(), values.len());
+        debug_assert!(columns
+            .iter()
+            .enumerate()
+            .all(|(index, (_, slot))| *slot == index));
+        let heap_bytes = values.iter().try_fold(0usize, |total, value| {
+            checked_result_add(total, retained_value_heap_bytes(value)?)
+        })?;
+        let (next_count, reorder) = self.prepare_budgeted_row(
+            columns.iter().map(|(name, _)| name.as_str()),
+            values.len(),
+            heap_bytes,
+            account,
+            retained,
+        )?;
+        self.append_budgeted_values(values.into_iter(), reorder);
+        self.row_count = next_count;
+        Ok(())
+    }
+
     pub(crate) fn bind_budgeted_schema<'name>(
         &mut self,
         names: impl Iterator<Item = &'name str> + Clone,

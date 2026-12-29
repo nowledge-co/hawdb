@@ -287,7 +287,15 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
                 batch_context,
                 execution_limit,
                 &mut |row| {
-                    output.emit_borrowed(row)?;
+                    match row {
+                        hawdb_executor::batch::DistinctOutputRow::OwnedProjected {
+                            columns,
+                            values,
+                        } => output.emit_owned_projected(columns, values)?,
+                        hawdb_executor::batch::DistinctOutputRow::Map(values) => {
+                            output.emit(hawdb_executor::binding::Binding::values(values))?
+                        }
+                    }
                     Ok(BatchControl::Continue)
                 },
             )
