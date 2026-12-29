@@ -1214,6 +1214,9 @@ impl GraphStore {
             }
             if self.node_owned(relationship.target)?.is_some_and(|target| {
                 target_label_id.is_none_or(|label| target.labels.contains(&label))
+                    && update.target_filter.as_ref().is_none_or(|filter| {
+                        property_filter_matches(filter, target.id.0, &target.properties)
+                    })
             }) {
                 ids.push(relationship.id);
             }
