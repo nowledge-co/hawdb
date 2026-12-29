@@ -577,3 +577,28 @@ fn anonymous_and_variable_length_steps_bind_no_edge_conjunct() {
     );
     assert!(program.edge_predicates.is_empty());
 }
+
+#[test]
+fn large_import_list_spills_and_preserves_single_conjunct_placement() {
+    let imports: Vec<String> = (0..10).map(|i| format!("imp{i}")).collect();
+    let import_refs: Vec<&str> = imports.iter().map(String::as_str).collect();
+    let mut introduced = imports.clone();
+    introduced.extend(["a", "r", "b"].into_iter().map(String::from));
+    let introduced_refs: Vec<&str> = introduced.iter().map(String::as_str).collect();
+    let base = program(
+        &import_refs,
+        &introduced_refs,
+        vec![
+            GraphMatchStep::Node(node("a")),
+            expand("a", Some("r"), "b", (1, 1)),
+        ],
+    );
+    // Imported variable conjunct runs before step 0.
+    let (placed, _) = place(base.clone(), property_eq("imp9", 7));
+    assert_eq!(placed.predicate_steps, vec![0]);
+    assert!(placed.edge_predicates.is_empty());
+    // Single introduced relationship conjunct still pushes onto step 1 edge.
+    let (placed, _) = place(base, property_eq("r", 3));
+    assert_eq!(placed.predicate_steps, vec![2]);
+    assert_eq!(placed.edge_predicates, vec![0]);
+}
