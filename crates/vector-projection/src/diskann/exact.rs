@@ -56,6 +56,13 @@ impl SpreadProbe {
         self
     }
 
+    /// Accounts conservatively for scanning all graph ordinals when an
+    /// exclusion bitmap skips retracted vertices without an allowlist.
+    pub(super) fn with_excluded(mut self, total_nodes: usize) -> Self {
+        self.filtered_work = Some(total_nodes);
+        self
+    }
+
     pub(super) fn should_scan(
         &self,
         eligible_expansions: usize,
@@ -108,6 +115,7 @@ pub(super) fn complete(
     query: &hawdb_core::vector::PreparedVectorQuery<'_>,
     top_k: usize,
     filter: Option<(CandidateSet<'_>, bool)>,
+    excluded: Option<&[bool]>,
     scratch: &mut Scratch,
     distance_scratch: &mut DiskAnnDistanceScratch,
     options: DiskAnnSearchOptions<'_>,
@@ -157,7 +165,9 @@ pub(super) fn complete(
         }
     } else {
         for ordinal in 0..graph.len() as u32 {
-            if scratch.seen.state(ordinal) == 0 {
+            if scratch.seen.state(ordinal) == 0
+                && excluded.is_none_or(|mask| !mask[ordinal as usize])
+            {
                 evaluate(ordinal, report)?;
             }
         }

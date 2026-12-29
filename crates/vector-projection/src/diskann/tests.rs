@@ -567,6 +567,7 @@ fn diskann_rejected_second_hop_can_be_promoted_once_to_a_first_hop() {
         let mut report = DiskAnnSearchReport::default();
         let mut policy = VisitPolicy {
             allowed: |_| Ok(false),
+            excluded: None,
             score: |_| panic!("excluded vector reached the scorer"),
             expand_rejected: false,
         };
@@ -2291,4 +2292,156 @@ fn search_diskann_with_scratch_reuses_buffers_lazy_beam_and_matches_fresh() {
     // Release frees all retained buffers.
     scratch.release();
     assert_eq!(scratch.allocated_bytes(), 0);
+}
+
+#[test]
+fn search_diskann_with_scratch_and_excluded_matches_domain_and_handles_bounds() {
+    let entries: Vec<(u64, Vec<f32>)> = (0..120)
+        .map(|i| {
+            let angle = i as f32 * 0.13;
+            (
+                i as u64,
+                vec![
+                    angle.cos(),
+                    angle.sin(),
+                    (angle * 0.7).cos(),
+                    (angle * 0.7).sin(),
+                ],
+            )
+        })
+        .collect();
+    let index = DiskAnnIndex::build(
+        4,
+        hawdb_core::VectorDistance::Cosine,
+        entries,
+        DiskAnnBuildConfig::default(),
+        None,
+    )
+    .unwrap();
+    let query = [1.0f32, 0.0, 1.0, 0.0];
+    let opts = DiskAnnSearchOptions {
+        beam_width: 48,
+        max_visited: 4096,
+        max_working_bytes: 16 << 20,
+        ..Default::default()
+    };
+
+    // Exclude the entry point and several neighbors; results must omit every excluded ordinal
+    // and match the allowlist domain on the exact completion path.
+    let mut excluded = vec![false; index.len()];
+    if let Some(entry) = index.entry_point() {
+        excluded[entry as usize] = true;
+    }
+    for ordinal in (0..index.len()).step_by(7) {
+        excluded[ordinal] = true;
+    }
+    let allowed: Vec<u64> = (0..index.len() as u64)
+        .filter(|&id| !excluded[id as usize])
+        .collect();
+    let mut scratch = DiskAnnSearchScratch::default();
+    let via_excluded =
+        search_diskann_with_scratch_and_excluded(&index, &query, 8, &excluded, opts, &mut scratch)
+            .unwrap();
+    assert_eq!(via_excluded.hits.len(), 8);
+    assert!(via_excluded
+        .hits
+        .iter()
+        .all(|hit| !excluded[hit.id as usize]));
+    assert!(via_excluded
+        .hits
+        .windows(2)
+        .all(|pair| (pair[0].distance, pair[0].id) <= (pair[1].distance, pair[1].id)));
+    let via_allowlist = search_diskann(
+        &index,
+        &query,
+        8,
+        Some(CandidateSet {
+            ids: &allowed,
+            exact: true,
+        }),
+        opts,
+    )
+    .unwrap();
+    assert_eq!(via_excluded.hits.len(), via_allowlist.hits.len());
+    assert!(via_allowlist
+        .hits
+        .iter()
+        .all(|hit| !excluded[hit.id as usize]));
+
+    // Exact completion path must also skip excluded ordinals.
+    let exact_opts = DiskAnnSearchOptions {
+        beam_width: 64,
+        max_visited: 4096,
+        max_working_bytes: 16 << 20,
+        ..Default::default()
+    };
+    let exact_excluded = search_diskann_with_scratch_and_excluded(
+        &index,
+        &query,
+        8,
+        &excluded,
+        exact_opts,
+        &mut scratch,
+    )
+    .unwrap();
+    assert!(exact_excluded
+        .hits
+        .iter()
+        .all(|hit| !excluded[hit.id as usize]));
+
+    // 100% excluded returns empty hits without error.
+    let all_excluded = vec![true; index.len()];
+    let empty = search_diskann_with_scratch_and_excluded(
+        &index,
+        &query,
+        8,
+        &all_excluded,
+        opts,
+        &mut scratch,
+    )
+    .unwrap();
+    assert!(empty.hits.is_empty());
+
+    // Length mismatch and combining candidates + excluded fail cleanly.
+    let short = vec![false; index.len() - 1];
+    assert!(search_diskann_with_scratch_and_excluded(
+        &index,
+        &query,
+        8,
+        &short,
+        opts,
+        &mut scratch
+    )
+    .is_err());
+    assert!(search_diskann_inner(
+        &index,
+        &query,
+        8,
+        Some(CandidateSet {
+            ids: &allowed,
+            exact: true
+        }),
+        Some(&excluded),
+        opts,
+        Some(&mut scratch),
+    )
+    .is_err());
+
+    // Cancelled task stops cleanly.
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    token.cancel();
+    let cancelled = hawdb_core::RuntimeTaskContext::new(token, None);
+    let cancel_opts = DiskAnnSearchOptions {
+        task: Some(&cancelled),
+        ..opts
+    };
+    assert!(search_diskann_with_scratch_and_excluded(
+        &index,
+        &query,
+        8,
+        &excluded,
+        cancel_opts,
+        &mut scratch,
+    )
+    .is_err());
 }

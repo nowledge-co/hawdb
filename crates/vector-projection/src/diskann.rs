@@ -258,7 +258,7 @@ pub fn search_diskann(
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<DiskAnnSearchOutput> {
-    search_diskann_inner(graph, query, top_k, candidates, options, None)
+    search_diskann_inner(graph, query, top_k, candidates, None, options, None)
         .map(|(output, _, _)| output)
 }
 
@@ -274,8 +274,40 @@ pub fn search_diskann_with_scratch(
     options: DiskAnnSearchOptions<'_>,
     scratch: &mut DiskAnnSearchScratch,
 ) -> Result<DiskAnnSearchOutput> {
-    search_diskann_inner(graph, query, top_k, candidates, options, Some(scratch))
-        .map(|(output, _, _)| output)
+    search_diskann_inner(
+        graph,
+        query,
+        top_k,
+        candidates,
+        None,
+        options,
+        Some(scratch),
+    )
+    .map(|(output, _, _)| output)
+}
+
+/// Like [`search_diskann_with_scratch`], retracting graph ordinals marked `true`
+/// in `excluded` without materializing a sorted allowlist. Retracted vertices
+/// still act as traversal bridges so graph connectivity is preserved.
+#[doc(hidden)]
+pub fn search_diskann_with_scratch_and_excluded(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    excluded: &[bool],
+    options: DiskAnnSearchOptions<'_>,
+    scratch: &mut DiskAnnSearchScratch,
+) -> Result<DiskAnnSearchOutput> {
+    search_diskann_inner(
+        graph,
+        query,
+        top_k,
+        None,
+        Some(excluded),
+        options,
+        Some(scratch),
+    )
+    .map(|(output, _, _)| output)
 }
 
 #[cfg(test)]
@@ -286,7 +318,7 @@ pub(super) fn search_diskann_with_scratch_stats(
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<(DiskAnnSearchOutput, usize, bool)> {
-    search_diskann_inner(graph, query, top_k, candidates, options, None)
+    search_diskann_inner(graph, query, top_k, candidates, None, options, None)
 }
 
 fn search_diskann_inner(
@@ -294,6 +326,7 @@ fn search_diskann_inner(
     query: &[f32],
     top_k: usize,
     candidates: Option<CandidateSet<'_>>,
+    excluded: Option<&[bool]>,
     options: DiskAnnSearchOptions<'_>,
     reusable: Option<&mut DiskAnnSearchScratch>,
 ) -> Result<(DiskAnnSearchOutput, usize, bool)> {
@@ -330,7 +363,29 @@ fn search_diskann_inner(
             previous = chunk.last().copied();
         }
     }
-    if top_k == 0 || graph.is_empty() || candidates.is_some_and(|set| set.ids.is_empty()) {
+    if candidates.is_some() && excluded.is_some() {
+        return Err(configuration(
+            "DiskANN cannot combine an allowlist and an exclusion mask",
+        ));
+    }
+    let mut excluded_count = 0usize;
+    if let Some(excluded) = excluded {
+        if excluded.len() != graph.len() {
+            return Err(configuration(
+                "DiskANN exclusion mask length must match graph node count",
+            ));
+        }
+        for chunk in excluded.chunks(4096) {
+            checkpoint(options.task)?;
+            excluded_count += chunk.iter().filter(|&&flag| flag).count();
+        }
+    }
+    let eligible_count = graph.len().saturating_sub(excluded_count);
+    if top_k == 0
+        || graph.is_empty()
+        || eligible_count == 0
+        || candidates.is_some_and(|set| set.ids.is_empty())
+    {
         return Ok((
             DiskAnnSearchOutput {
                 hits: Vec::new(),
@@ -403,25 +458,41 @@ fn search_diskann_inner(
         let filter = candidates.map_or(CandidateFilter::All, |set| {
             CandidateFilter::from_candidates(set, false)
         });
-        let mut report = traverse(
+        let probe = candidates
+            .is_none()
+            .then(|| {
+                exact::SpreadProbe::new(graph, eligible_count, 0, options).map(|probe| {
+                    if excluded.is_some() {
+                        probe.with_excluded(graph.len())
+                    } else {
+                        probe
+                    }
+                })
+            })
+            .flatten();
+        let allows_bound = candidates.is_none()
+            && (excluded.is_none()
+                || (graph.ids_are_sorted()
+                    && bound::allows_filtered_domain(eligible_count, graph.len())));
+        let bound = allows_bound
+            .then(|| bound::ResultBound::new(graph, top_k, options))
+            .flatten();
+        let mut report = traverse_with_policy(
             graph,
             scratch,
             options,
-            // Without sorted IDs, eligible vertices cannot be looked up directly.
-            candidates
-                .is_none()
-                .then(|| exact::SpreadProbe::new(graph, graph.len(), 0, options))
-                .flatten(),
-            candidates
-                .is_none()
-                .then(|| bound::ResultBound::new(graph, top_k, options))
-                .flatten(),
-            |id| Ok(filter.contains(id)),
-            QueryScorer {
-                graph,
-                query: &query,
-                scratch: distance_scratch,
-                task: options.task,
+            probe,
+            bound,
+            VisitPolicy {
+                allowed: |id| Ok(filter.contains(id)),
+                excluded,
+                score: QueryScorer {
+                    graph,
+                    query: &query,
+                    scratch: distance_scratch,
+                    task: options.task,
+                },
+                expand_rejected: true,
             },
         )?;
         if report.adaptive_exact_scan {
@@ -430,6 +501,7 @@ fn search_diskann_inner(
                 &query,
                 top_k,
                 None,
+                excluded,
                 scratch,
                 distance_scratch,
                 options,
@@ -1306,6 +1378,29 @@ fn traverse(
     allowed: impl FnMut(u64) -> Result<bool>,
     score: impl Scorer,
 ) -> Result<DiskAnnSearchReport> {
+    traverse_with_policy(
+        graph,
+        scratch,
+        options,
+        probe,
+        bound,
+        VisitPolicy {
+            allowed,
+            excluded: None,
+            score,
+            expand_rejected: true,
+        },
+    )
+}
+
+fn traverse_with_policy<'a>(
+    graph: &impl DiskAnnRead,
+    scratch: &mut Scratch,
+    options: DiskAnnSearchOptions<'_>,
+    probe: Option<exact::SpreadProbe>,
+    bound: Option<bound::ResultBound>,
+    mut policy: VisitPolicy<'a, impl FnMut(u64) -> Result<bool>, impl Scorer>,
+) -> Result<DiskAnnSearchReport> {
     scratch.reset(options.task)?;
     let mut report = DiskAnnSearchReport::default();
     let Some(entry) = graph.entry_point() else {
@@ -1313,11 +1408,6 @@ fn traverse(
             return Err(corrupt("nonempty DiskANN graph has no entry point"));
         }
         return Ok(report);
-    };
-    let mut policy = VisitPolicy {
-        allowed,
-        score,
-        expand_rejected: true,
     };
     discover(graph, entry, scratch, options, &mut report, &mut policy)?;
     let decisions = Decisions {
@@ -1349,6 +1439,7 @@ fn traverse_filtered(
     let filter = CandidateFilter::from_candidates(candidates, complete_domain);
     let mut policy = VisitPolicy {
         allowed: |id| Ok(filter.contains(id)),
+        excluded: None,
         score: QueryScorer {
             graph,
             query,
@@ -1445,6 +1536,7 @@ fn traverse_filtered(
             query,
             top_k,
             domain,
+            None,
             scratch,
             distance_scratch,
             options,
@@ -1705,8 +1797,9 @@ impl<'a> CandidateFilter<'a> {
     }
 }
 
-struct VisitPolicy<F, S> {
+struct VisitPolicy<'a, F, S> {
     allowed: F,
+    excluded: Option<&'a [bool]>,
     score: S,
     expand_rejected: bool,
 }
@@ -1739,7 +1832,10 @@ fn admit(
         }
         charge_query_work_after_checkpoint(options, report)?;
         let id = graph.id(ordinal)?;
-        let allowed = (policy.allowed)(id)?;
+        let allowed = match policy.excluded {
+            Some(excluded) => !excluded[ordinal as usize],
+            None => (policy.allowed)(id)?,
+        };
         *slot = if allowed {
             1
         } else if policy.expand_rejected {
@@ -1771,7 +1867,10 @@ fn admit(
     }
     charge_query_work_after_checkpoint(options, report)?;
     let id = graph.id(ordinal)?;
-    let allowed = (policy.allowed)(id)?;
+    let allowed = match policy.excluded {
+        Some(excluded) => !excluded[ordinal as usize],
+        None => (policy.allowed)(id)?,
+    };
     let initial_state = if allowed {
         1
     } else if policy.expand_rejected {
