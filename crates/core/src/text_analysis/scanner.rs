@@ -8,8 +8,9 @@ use super::cjk::{
     MIN_KATAKANA_PROLONGED_STEM_LEN,
 };
 use super::{
-    fold_char_into, fold_fullwidth, is_ideographic, is_word_combining_mark, split_compound_word,
-    stem_lowercased_word_into, SearchLanguage,
+    fold_char_into, fold_fullwidth, is_ideographic, is_indic_joiner, is_indic_script_char,
+    is_indic_word_mark, is_word_combining_mark, split_compound_word, stem_lowercased_word_into,
+    SearchLanguage,
 };
 use std::ops::Range;
 
@@ -166,6 +167,19 @@ impl TokenScanner {
         Ok(())
     }
 
+    fn raw_word_cap(&self) -> usize {
+        if let Some(language) = self.language {
+            // Indic legacy C+്+ZWJ chillu sequences contract 3:1 during canonicalization.
+            if language.is_indic() {
+                MAX_TOKEN_BYTES * 3
+            } else {
+                MAX_TOKEN_BYTES * 2
+            }
+        } else {
+            MAX_TOKEN_BYTES
+        }
+    }
+
     fn push_word_char(&mut self, ch: char) {
         if !self.oversized {
             if self.word.is_empty() {
@@ -177,14 +191,9 @@ impl TokenScanner {
                 self.word.extend(ch.to_lowercase());
             }
         }
-        // Allow decomposed input before normalization, then enforce the
-        // same final byte limit. Never index a truncated prefix.
-        let cap = if self.language.is_some() {
-            MAX_TOKEN_BYTES * 2
-        } else {
-            MAX_TOKEN_BYTES
-        };
-        if self.word.len() > cap {
+        // Allow decomposed / legacy-chillu input before normalization, then enforce
+        // the same final byte limit. Never index a truncated prefix.
+        if self.word.len() > self.raw_word_cap() {
             self.word.clear();
             self.oversized = true;
         }
@@ -422,23 +431,56 @@ impl TokenScanner {
             self.push_ideograph_char(self.offset, end, normalized, emit)?;
         } else {
             self.flush_run(emit)?;
+            let is_indic = self.language.is_some_and(SearchLanguage::is_indic);
+            // Never let a trailing Indic joiner glue a following non-Indic word.
+            // The trailing joiner stays inside the emitted UTF-8 source span
+            // (so chillu spans like `"അവന\u{0D4D}\u{200D}foo"` stay intact)
+            // and is stripped during canonicalization.
+            if is_indic
+                && self.word.ends_with(['\u{200C}', '\u{200D}'])
+                && !is_indic_script_char(ch)
+                && !is_indic_joiner(ch)
+            {
+                self.flush_word(emit)?;
+            }
             if self.fold && is_word_combining_mark(ch) {
                 if self.language.is_some() && !self.word.is_empty() {
                     self.word.push(ch);
+                }
+            } else if is_indic && is_indic_word_mark(ch) {
+                // Joiners are only pushed after an Indic script char, so
+                // accepting a mark after either keeps joiner-split vowel signs
+                // and virama sequences intact (e.g. `ஶ\u{200C}்\u{200D}ர\u{200C}ீ`).
+                if !self.oversized
+                    && self
+                        .word
+                        .chars()
+                        .next_back()
+                        .is_some_and(|prev| is_indic_script_char(prev) || is_indic_joiner(prev))
+                {
+                    self.word.push(ch);
+                }
+            } else if is_indic && is_indic_joiner(ch) {
+                if self.oversized {
+                    // Stay in discard state across intra-word joiners until a real boundary.
+                } else if self
+                    .word
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_indic_script_char)
+                {
+                    self.word.push(ch);
+                } else {
+                    self.flush_word(emit)?;
                 }
             } else if ch.is_alphanumeric() {
                 self.push_word_char(ch);
             } else {
                 self.flush_word(emit)?;
             }
-            // Allow decomposed input before normalization, then enforce the
-            // same final byte limit. Never index a truncated prefix.
-            let cap = if self.language.is_some() {
-                MAX_TOKEN_BYTES * 2
-            } else {
-                MAX_TOKEN_BYTES
-            };
-            if self.word.len() > cap {
+            // Allow decomposed / legacy-chillu input before normalization, then enforce
+            // the same final byte limit. Never index a truncated prefix.
+            if self.word.len() > self.raw_word_cap() {
                 self.word.clear();
                 self.oversized = true;
             }
@@ -773,6 +815,314 @@ mod tests {
                 .map(|(s, t)| (s.to_owned(), t.to_owned()))
                 .collect();
             assert_eq!(actual, want, "input={input:?} query={query}");
+        }
+    }
+
+    #[test]
+    fn indic_preserves_marks_joiner_boundaries_and_token_limits() {
+        // Single-token preservation (no splitting on matras or virama/pulli).
+        for (lang, word) in [
+            (SearchLanguage::Malayalam, "കേരളം"),
+            (SearchLanguage::Malayalam, "മലയാളം"),
+            (SearchLanguage::Tamil, "தமிழ்நாடு"),
+        ] {
+            let tokens = scan_tokens(lang, word, true);
+            assert_eq!(
+                tokens.len(),
+                1,
+                "lang={lang:?} word={word:?} got {tokens:?}"
+            );
+            assert_eq!(tokens[0].0, word, "lang={lang:?} span mismatch");
+        }
+
+        // Canonical equivalence.
+        for (lang, a, b) in [
+            (SearchLanguage::Malayalam, "അവൻ", "അവന\u{0D4D}\u{200D}"),
+            (SearchLanguage::Malayalam, "കൊച്ചി", "ക\u{0D46}\u{0D3E}ച്ചി"),
+            (
+                SearchLanguage::Malayalam,
+                "കൊച്ചി",
+                "ക\u{0D46}\u{200C}\u{0D3E}ച്ചി",
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "കൊച്ചി",
+                "ക\u{0D46}\u{200D}\u{0D3E}ച്ചി",
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "പൗരൻ",
+                "പ\u{0D4C}രന\u{0D4D}\u{200D}",
+            ),
+            (SearchLanguage::Tamil, "ஸ்ரீ", "ஶ்ரீ"),
+            (SearchLanguage::Tamil, "ஸ்ரீ", "ஶ்\u{200D}ரீ"),
+            (SearchLanguage::Tamil, "ஸ்ரீ", "ஶ\u{200C}்\u{200D}ர\u{200C}ீ"),
+            (SearchLanguage::Tamil, "கொ", "க\u{0BC6}\u{0BBE}"),
+            (SearchLanguage::Tamil, "கொ", "க\u{0BC6}\u{200D}\u{0BBE}"),
+            (SearchLanguage::Tamil, "கோ", "க\u{0BC7}\u{200C}\u{0BBE}"),
+            (SearchLanguage::Tamil, "கௌ", "க\u{0BC6}\u{200D}\u{0BD7}"),
+            (SearchLanguage::Tamil, "ஔ", "ஒ\u{200C}\u{0BD7}"),
+        ] {
+            let ta: Vec<String> = scan_tokens(lang, a, true)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect();
+            let tb: Vec<String> = scan_tokens(lang, b, true)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect();
+            assert_eq!(ta, tb, "lang={lang:?} canonical mismatch {a:?} vs {b:?}");
+            assert_eq!(ta.len(), 1);
+        }
+
+        // Bidirectional doc/query parity and original UTF-8 span for Tamil ZWJ Sri.
+        let ta_zwj_sri = "ஶ்\u{200D}ரீ";
+        assert_eq!(ta_zwj_sri.len(), 15);
+        assert_eq!("ஸ்ரீ".len(), 12);
+        assert_eq!(
+            scan_tokens(SearchLanguage::Tamil, ta_zwj_sri, false),
+            vec![(ta_zwj_sri.to_owned(), "ஸ்ரீ".to_owned())]
+        );
+        assert_eq!(
+            scan_tokens(SearchLanguage::Tamil, "ஸ்ரீ", true),
+            vec![("ஸ்ரீ".to_owned(), "ஸ்ரீ".to_owned())]
+        );
+        assert_eq!(
+            scan_tokens(SearchLanguage::Tamil, "ஸ்ரீ", false),
+            vec![("ஸ்ரீ".to_owned(), "ஸ்ரீ".to_owned())]
+        );
+        assert_eq!(
+            scan_tokens(SearchLanguage::Tamil, ta_zwj_sri, true),
+            vec![(ta_zwj_sri.to_owned(), "ஸ்ரீ".to_owned())]
+        );
+        // Multiple joiners before combining marks retain the full original UTF-8 span.
+        let ta_multi_joiner_sri = "ஶ\u{200C}்\u{200D}ர\u{200C}ீ";
+        assert_eq!(ta_multi_joiner_sri.len(), 21);
+        assert_eq!(
+            scan_tokens(SearchLanguage::Tamil, ta_multi_joiner_sri, false),
+            vec![(ta_multi_joiner_sri.to_owned(), "ஸ்ரீ".to_owned())]
+        );
+        assert_eq!(
+            scan_tokens(SearchLanguage::Tamil, ta_multi_joiner_sri, true),
+            vec![(ta_multi_joiner_sri.to_owned(), "ஸ்ரீ".to_owned())]
+        );
+
+        // Context-sensitive ZWJ/ZWNJ isolation across script and emoji boundaries.
+        for (lang, text, expected) in [
+            (
+                SearchLanguage::Malayalam,
+                "കേരളം\u{200D}foo",
+                vec!["കേരളം", "foo"],
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "foo\u{200D}കേരളം",
+                vec!["foo", "കേരളം"],
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "അവന\u{0D4D}\u{200D}foo",
+                vec!["അവൻ", "foo"],
+            ),
+            (SearchLanguage::Malayalam, "👨‍👩‍👧 കേരളം", vec!["കേരളം"]),
+            (
+                SearchLanguage::Tamil,
+                "தமிழ்நாடு\u{200C}bar",
+                vec!["தமிழ்நாடு", "bar"],
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "foo\u{0D4D}\u{200D}bar",
+                vec!["foo", "bar"],
+            ),
+            (SearchLanguage::Tamil, "foo\u{200D}\u{0BBE}", vec!["foo"]),
+            (
+                SearchLanguage::Tamil,
+                "க\u{0BC6}\u{200D}\u{200C}\u{0BBE}",
+                vec!["கெ"],
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "\u{200D}കേരളം\u{200D}",
+                vec!["കേരളം"],
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "കേരളം\u{200D}\u{200D}മലയാളം",
+                vec!["കേരളം", "മലയാളം"],
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "കേരളം\u{200D}\u{200C}മലയാളം",
+                vec!["കേരളം", "മലയാളം"],
+            ),
+            (
+                SearchLanguage::Malayalam,
+                "കേരളം\u{200D}മലയാളം",
+                vec!["കേരളംമലയാളം"],
+            ),
+        ] {
+            let actual: Vec<String> = scan_tokens(lang, text, true)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect();
+            assert_eq!(actual, expected, "lang={lang:?} text={text:?}");
+        }
+
+        // Inflected queries match bare documents.
+        for (lang, doc, query) in [
+            (SearchLanguage::Malayalam, "കേരളം", "കേരളത്തിൽ"),
+            (SearchLanguage::Malayalam, "കേരളം", "കേരളത്തിന്റെ"),
+            (SearchLanguage::Malayalam, "വീട്", "വീടുകളിൽ"),
+            (SearchLanguage::Malayalam, "വിഷയം", "വിഷയങ്ങൾ"),
+            (SearchLanguage::Tamil, "தமிழ்நாடு", "தமிழ்நாட்டில்"),
+            (SearchLanguage::Tamil, "புத்தகம்", "புத்தகங்கள்"),
+        ] {
+            let doc_toks: Vec<String> = scan_tokens(lang, doc, false)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect();
+            let qry_toks: Vec<String> = scan_tokens(lang, query, true)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect();
+            assert_eq!(
+                doc_toks, qry_toks,
+                "lang={lang:?} doc={doc:?} query={query:?}"
+            );
+            assert_eq!(doc_toks.len(), 1);
+        }
+
+        // MAX_TOKEN_BYTES = 128 boundary: 42-scalar word (126B) kept; 43-scalar word (129B) dropped.
+        let kept_ml = "ക".repeat(42);
+        let dropped_ml = "ക".repeat(43);
+        assert_eq!(kept_ml.len(), 126);
+        assert_eq!(dropped_ml.len(), 129);
+        assert_eq!(
+            scan_tokens(SearchLanguage::Malayalam, &kept_ml, true).len(),
+            1
+        );
+        assert!(scan_tokens(SearchLanguage::Malayalam, &dropped_ml, true).is_empty());
+
+        // Raw >128B shrinking via 3:1 chillu canonicalization (up to 42 repeats:
+        // 378B -> 126B) keeps exact parity with atomic chillu and preserves original
+        // UTF-8 spans in both document and query modes. Truly over-limit inputs
+        // (43+ repeats) stay discarded across intra-word marks and joiners without
+        // emitting spurious suffix tokens, then recover on the next separate word.
+        let scan_spans = |text: &str, query: bool| -> Vec<(Range<usize>, String)> {
+            let mut out = Vec::new();
+            let Ok(()) = TokenScanner::new(Some(SearchLanguage::Malayalam), true, query)
+                .scan::<std::convert::Infallible>(text, |span, tok| {
+                out.push((span, tok.to_owned()));
+                Ok(())
+            });
+            out
+        };
+        for repeats in [16usize, 29, 30, 42] {
+            let atomic = "ൻ".repeat(repeats);
+            let legacy = "ന\u{0D4D}\u{200D}".repeat(repeats);
+            assert_eq!(atomic.len(), repeats * 3);
+            assert_eq!(legacy.len(), repeats * 9);
+            for query in [false, true] {
+                assert_eq!(
+                    scan_spans(&atomic, query),
+                    vec![(0..atomic.len(), atomic.clone())],
+                    "atomic repeats={repeats} query={query}"
+                );
+                assert_eq!(
+                    scan_spans(&legacy, query),
+                    vec![(0..legacy.len(), atomic.clone())],
+                    "legacy repeats={repeats} query={query}"
+                );
+            }
+        }
+        let atomic_43 = "ൻ".repeat(43);
+        let legacy_43 = "ന\u{0D4D}\u{200D}".repeat(43);
+        let legacy_45 = "ന\u{0D4D}\u{200D}".repeat(45);
+        assert_eq!(atomic_43.len(), 129);
+        assert_eq!(legacy_43.len(), 387);
+        assert_eq!(legacy_45.len(), 405);
+        for over in [&atomic_43, &legacy_43, &legacy_45] {
+            for query in [false, true] {
+                assert!(
+                    scan_spans(over, query).is_empty(),
+                    "oversized standalone len={} query={query}",
+                    over.len()
+                );
+            }
+        }
+        let oversized_with_marks = format!("{}\u{0D4D}\u{0D3E}", "ക".repeat(130));
+        let oversized_with_consecutive_joiners = format!(
+            "{}\u{200D}\u{200C}ന\u{0D4D}\u{200D}",
+            "ന\u{0D4D}\u{200D}".repeat(45)
+        );
+        for over in [
+            atomic_43.as_str(),
+            legacy_43.as_str(),
+            legacy_45.as_str(),
+            oversized_with_marks.as_str(),
+            oversized_with_consecutive_joiners.as_str(),
+        ] {
+            let text = format!("{over} കേരളം");
+            let expected_span = (over.len() + 1)..text.len();
+            for query in [false, true] {
+                assert_eq!(
+                    scan_spans(&text, query),
+                    vec![(expected_span.clone(), "കേരളം".to_owned())],
+                    "oversized+next len={} query={query}",
+                    over.len()
+                );
+            }
+        }
+
+        // Char-by-char push() parity with exact original UTF-8 spans.
+        for (lang, text) in [
+            (
+                SearchLanguage::Malayalam,
+                "കേരളത്തിൽ അവന\u{0D4D}\u{200D}foo മലയാളം!",
+            ),
+            (SearchLanguage::Tamil, "தமிழ்நாட்டில் ஶ்ரீ புத்தகங்கள்!"),
+        ] {
+            let expected = scan_tokens(lang, text, true);
+            let mut stepped = Vec::new();
+            let mut scanner = TokenScanner::new(Some(lang), true, true);
+            for ch in text.chars() {
+                let Ok(()) = scanner.push::<std::convert::Infallible>(
+                    ch,
+                    &mut |span: Range<usize>, tok: &str| {
+                        stepped.push((text[span].to_owned(), tok.to_owned()));
+                        Ok(())
+                    },
+                );
+            }
+            let Ok(()) =
+                scanner.finish::<std::convert::Infallible>(|span: Range<usize>, tok: &str| {
+                    stepped.push((text[span].to_owned(), tok.to_owned()));
+                    Ok(())
+                });
+            assert_eq!(stepped, expected, "lang={lang:?} text={text:?}");
+        }
+
+        // Frozen cjk_ngram, unicode_fold, German, and Chinese paths remain untouched.
+        for (language, fold) in [
+            (None, false),
+            (None, true),
+            (Some(SearchLanguage::German), true),
+            (Some(SearchLanguage::Chinese), true),
+        ] {
+            let mut out = Vec::new();
+            let Ok(()) = TokenScanner::new(language, fold, true).scan::<std::convert::Infallible>(
+                "தமிழ்நாடு",
+                |_, tok| {
+                    out.push(tok.to_owned());
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                out,
+                vec!["தமிழ", "ந\u{bbe}டு"],
+                "frozen path changed for ({language:?}, fold={fold})"
+            );
         }
     }
 }

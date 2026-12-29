@@ -15,9 +15,11 @@ mod english;
 mod french;
 mod german;
 mod italian;
+mod malayalam;
 mod portuguese;
 mod spanish;
 mod swedish;
+mod tamil;
 
 /// Tight upper bound on UTF-8 bytes emitted by [`stem_lowercased_word_into`]
 /// per UTF-8 input byte, verified exhaustively across `0..=0x10FFFF` and all
@@ -26,14 +28,21 @@ pub const MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE: usize = 1;
 
 /// Conservative upper bound on UTF-8 byte shrinkage caused purely by Snowball
 /// suffix removal and undoubling on already-folded bytes (`<= 32` for all 8
-/// languages). German's 2:1 `ae`/`oe`/`ue` orthographic folding shrinks
-/// proportionally to word length and is accounted for by
+/// European languages; Indic scripts use 3-byte UTF-8 scalars and longer
+/// agglutinative suffixes, bounded by [`INDIC_MAX_STEM_SHRINK_BYTES`]).
+/// German's 2:1 `ae`/`oe`/`ue` orthographic folding shrinks proportionally to
+/// word length and is accounted for by
 /// [`SearchLanguage::max_folded_bytes_for_stem_limit`]; combining-mark
 /// shrinkage is bounded independently by `FoldSource::folded_len_up_to`.
 pub const MAX_STEM_SHRINK_BYTES: usize = 32;
 
+/// Upper bound on UTF-8 byte shrinkage for Indic agglutinative stemmers
+/// (Malayalam and Tamil), where each scalar is 3 UTF-8 bytes.
+pub const INDIC_MAX_STEM_SHRINK_BYTES: usize = 64;
+
 /// Deterministic per-language text analyzer profile (European Snowball
-/// stemmers plus dictionary-free CJK analyzers).
+/// stemmers, dictionary-free CJK analyzers, and dictionary-free Indic
+/// analyzers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchLanguage {
     English,
@@ -47,10 +56,12 @@ pub enum SearchLanguage {
     Chinese,
     Japanese,
     Korean,
+    Malayalam,
+    Tamil,
 }
 
 impl SearchLanguage {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 13] = [
         Self::English,
         Self::German,
         Self::French,
@@ -62,6 +73,8 @@ impl SearchLanguage {
         Self::Chinese,
         Self::Japanese,
         Self::Korean,
+        Self::Malayalam,
+        Self::Tamil,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -77,6 +90,8 @@ impl SearchLanguage {
             Self::Chinese => "chinese",
             Self::Japanese => "japanese",
             Self::Korean => "korean",
+            Self::Malayalam => "malayalam",
+            Self::Tamil => "tamil",
         }
     }
 
@@ -84,6 +99,13 @@ impl SearchLanguage {
     /// (`chinese`, `japanese`, or `korean`).
     pub const fn is_cjk(self) -> bool {
         matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
+    }
+
+    /// Whether this profile selects a dictionary-free Indic analyzer
+    /// (`malayalam` or `tamil`) whose word tokenizer retains Indic vowel signs,
+    /// virama, and intra-word joiners.
+    pub const fn is_indic(self) -> bool {
+        matches!(self, Self::Malayalam | Self::Tamil)
     }
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -109,6 +131,10 @@ impl SearchLanguage {
             Some(Self::Japanese)
         } else if name.eq_ignore_ascii_case("korean") {
             Some(Self::Korean)
+        } else if name.eq_ignore_ascii_case("malayalam") {
+            Some(Self::Malayalam)
+        } else if name.eq_ignore_ascii_case("tamil") {
+            Some(Self::Tamil)
         } else {
             None
         }
@@ -127,6 +153,8 @@ impl SearchLanguage {
             "chinese" => Some(Self::Chinese),
             "japanese" => Some(Self::Japanese),
             "korean" => Some(Self::Korean),
+            "malayalam" => Some(Self::Malayalam),
+            "tamil" => Some(Self::Tamil),
             _ => None,
         }
     }
@@ -140,12 +168,20 @@ impl SearchLanguage {
     ///
     /// German folds `ae`/`oe`/`ue` 2:1 to single umlaut letters before post-fold
     /// stripping, so its pre-stem folded length can be up to `2 * limit` plus
-    /// suffix shrinkage.
+    /// suffix shrinkage. Indic canonicalizers fold valid orthographic
+    /// `C + ് + ZWJ` chillu sequences 3:1 (9 B → 3 B) after `TokenScanner`
+    /// splits on consecutive and non-Indic joiners, before suffix stripping
+    /// removes up to [`INDIC_MAX_STEM_SHRINK_BYTES`] (max 57 B across Tamil's
+    /// mutually exclusive stages). Pathological repeated `െ^k + ൗ` runs can
+    /// collapse further in `canonicalize_malayalam`'s left-peephole pass.
     pub const fn max_folded_bytes_for_stem_limit(self, limit: u64) -> u64 {
         match self {
             Self::German => limit
                 .saturating_mul(2)
                 .saturating_add(MAX_STEM_SHRINK_BYTES as u64),
+            Self::Malayalam | Self::Tamil => limit
+                .saturating_add(INDIC_MAX_STEM_SHRINK_BYTES as u64)
+                .saturating_mul(3),
             _ => limit.saturating_add(MAX_STEM_SHRINK_BYTES as u64),
         }
     }
@@ -162,6 +198,8 @@ fn stem_buf(language: SearchLanguage, buf: &mut SnowballBuf) {
         SearchLanguage::Dutch => dutch::stem(buf),
         SearchLanguage::Swedish => swedish::stem(buf),
         SearchLanguage::Chinese | SearchLanguage::Japanese | SearchLanguage::Korean => {}
+        SearchLanguage::Malayalam => malayalam::stem(buf),
+        SearchLanguage::Tamil => tamil::stem(buf),
     }
 }
 
@@ -512,7 +550,7 @@ mod tests {
 
     #[test]
     fn language_parsing_and_names() {
-        assert_eq!(SearchLanguage::all().len(), 11);
+        assert_eq!(SearchLanguage::all().len(), 13);
         for &lang in SearchLanguage::all() {
             let name = lang.as_str();
             assert_eq!(SearchLanguage::parse(name), Some(lang));
@@ -530,8 +568,132 @@ mod tests {
         assert!(SearchLanguage::Japanese.is_cjk());
         assert!(SearchLanguage::Korean.is_cjk());
         assert!(!SearchLanguage::German.is_cjk());
+        assert!(SearchLanguage::Malayalam.is_indic());
+        assert!(SearchLanguage::Tamil.is_indic());
+        assert!(!SearchLanguage::Malayalam.is_cjk());
+        assert!(!SearchLanguage::Tamil.is_cjk());
+        assert!(!SearchLanguage::Chinese.is_indic());
         assert_eq!(SearchLanguage::parse("porter"), None);
         assert_eq!(SearchLanguage::parse("unknown"), None);
+    }
+
+    #[test]
+    fn indic_stemmers_preserve_short_nouns_and_bounds() {
+        // Malayalam inflection and short-noun protection.
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "കേരളത്തിൽ"),
+            stem_text(SearchLanguage::Malayalam, "കേരളം")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "കേരളത്തിന്റെ"),
+            stem_text(SearchLanguage::Malayalam, "കേരളം")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "വിഷയങ്ങൾ"),
+            stem_text(SearchLanguage::Malayalam, "വിഷയം")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "വീടുകളിൽ"),
+            stem_text(SearchLanguage::Malayalam, "വീട്")
+        );
+        for short in ["മരം", "വീട്", "കഥ", "നദി", "പൂവ്", "മല", "കുട്ടി"]
+        {
+            assert_eq!(
+                stem_text(SearchLanguage::Malayalam, short),
+                short,
+                "ml short noun {short:?} over-stripped"
+            );
+        }
+        // Malayalam locative+clitic, chillu normalization, and -നിന്നും paths.
+        for (input, expected) in [
+            ("കേരളത്തിലും", "കേരളം"),
+            ("വിഷയങ്ങളിലും", "വിഷയം"),
+            ("വീടുകളിലും", "വീട്"),
+            ("സ്കൂളുകളിൽ", "സ്കൂൾ"),
+            ("സ്കൂളുകളിലും", "സ്കൂൾ"),
+            ("അവനിൽ", "അവൻ"),
+            ("അവനിലും", "അവൻ"),
+            ("കേരളത്തിൽനിന്നും", "കേരളം"),
+            ("വിഷയങ്ങളിൽനിന്നും", "വിഷയം"),
+            ("നിന്ന്", "നിന്ന്"),
+        ] {
+            assert_eq!(
+                stem_text(SearchLanguage::Malayalam, input),
+                expected,
+                "ml {input:?}"
+            );
+        }
+        // Tamil inflection, verb/plural+case ordering, sandhi, and short-noun protection.
+        for (input, expected) in [
+            ("தமிழ்நாட்டில்", "தமிழ்நாடு"),
+            ("புத்தகங்கள்", "புத்தகம்"),
+            ("புத்தகங்களில்", "புத்தகம்"),
+            ("வீடுகளில்", "வீடு"),
+            ("சொற்களில்", "சொல்"),
+            ("தமிழர்களின்", "தமிழர்"),
+            ("நாடுகளுக்கு", "நாடு"),
+            ("மாணவர்களுக்கு", "மாணவர்"),
+            ("படிக்கின்றார்கள்", "படிக்"),
+            ("படிக்கிறார்கள்", "படிக்"),
+            ("படித்தார்கள்", "படி"),
+            ("ஆற்றில்", "ஆறு"),
+            ("கல்லில்", "கல்"),
+            ("மரத்தில்", "மரம்"),
+            ("குழந்தை", "குழந்தை"),
+            ("ஶ்ரீ", "ஸ்ரீ"),
+        ] {
+            assert_eq!(
+                stem_text(SearchLanguage::Tamil, input),
+                expected,
+                "ta {input:?}"
+            );
+        }
+        for short in ["மலை", "தலை", "வீடு", "நதி"] {
+            assert_eq!(
+                stem_text(SearchLanguage::Tamil, short),
+                short,
+                "ta short noun {short:?} over-stripped"
+            );
+        }
+        // Shrink bound check: pure suffix shrink <= INDIC_MAX_STEM_SHRINK_BYTES (64 B),
+        // and canonicalized chillu 3:1 shrink stays within max_folded_bytes_for_stem_limit.
+        for (lang, word) in [
+            (SearchLanguage::Malayalam, "കേരളത്തിൽനിന്നും"),
+            (SearchLanguage::Malayalam, "വിഷയങ്ങളിൽനിന്നും"),
+            (SearchLanguage::Malayalam, "കേരളക്കളിൽനിന്ന്വും"),
+            (SearchLanguage::Tamil, "படிக்கின்றார்கள்"),
+            (SearchLanguage::Tamil, "தமிழ்நாட்டிலிருந்து"),
+            (SearchLanguage::Tamil, "அகத்த்கின்றார்கள்\u{0BC1}\u{0BAE}\u{0BCD}"),
+            (
+                SearchLanguage::Tamil,
+                "அகத்த்க்கள்இலிருந்து\u{0BC1}\u{0BAE}\u{0BCD}",
+            ),
+        ] {
+            let stemmed = stem_text(lang, word);
+            let shrink = word.len().saturating_sub(stemmed.len()) as u64;
+            assert!(
+                shrink <= INDIC_MAX_STEM_SHRINK_BYTES as u64,
+                "lang={lang:?} word={word:?} ({}B) -> {stemmed:?} ({}B), shrink={shrink}B > {INDIC_MAX_STEM_SHRINK_BYTES}B",
+                word.len(),
+                stemmed.len()
+            );
+            assert!(
+                word.len() as u64 <= lang.max_folded_bytes_for_stem_limit(stemmed.len() as u64),
+                "lang={lang:?} word={word:?} ({}B) -> {stemmed:?} ({}B), shrink={shrink}B",
+                word.len(),
+                stemmed.len()
+            );
+        }
+        // Legacy C+്+ZWJ chillu sequence shrinks 3:1 (90 B -> 30 B).
+        let chillu_word = "ന\u{0D4D}\u{200D}".repeat(10);
+        let chillu_stem = stem_text(SearchLanguage::Malayalam, &chillu_word);
+        assert_eq!(chillu_word.len(), 90);
+        assert_eq!(chillu_stem.len(), 30);
+        assert!(
+            chillu_word.len() as u64
+                <= SearchLanguage::Malayalam
+                    .max_folded_bytes_for_stem_limit(chillu_stem.len() as u64)
+        );
     }
 
     #[test]
