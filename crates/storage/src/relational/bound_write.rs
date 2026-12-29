@@ -1065,4 +1065,303 @@ mod tests {
         // External snapshot still contains only row 1.
         assert_eq!(snapshot.segments.get("accounts").unwrap().rows.len(), 1);
     }
+
+    #[test]
+    fn in_place_bound_staging_handles_unique_null_exclusion_and_overflow_fallback() {
+        use super::super::{
+            relational_unique_index_name, RelationalColumnSchema, RelationalError,
+            RelationalIndexSchema, RelationalKey, RelationalMutationLimits,
+            RelationalOverflowConfig, RelationalScalarType, RelationalState, RelationalTableSchema,
+        };
+
+        let schema = RelationalTableSchema {
+            name: "profiles".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "code".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "email".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "bio".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "notes".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: vec![vec!["code".to_string()]],
+            foreign_keys: vec![],
+            indexes: vec![
+                RelationalIndexSchema {
+                    name: "idx_profiles_email_uniq".to_string(),
+                    columns: vec!["email".to_string()],
+                    included_columns: vec!["bio".to_string()],
+                    unique: true,
+                    predicate: None,
+                },
+                RelationalIndexSchema {
+                    name: "idx_profiles_bio".to_string(),
+                    columns: vec!["bio".to_string()],
+                    included_columns: vec![],
+                    unique: false,
+                    predicate: None,
+                },
+            ],
+            materialized_view: None,
+        };
+        let limits = RelationalMutationLimits::default();
+        let overflow = RelationalOverflowConfig::default();
+        let mut tx = RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::CreateTable(schema)],
+                },
+                limits,
+                overflow,
+            )
+            .unwrap();
+
+        let make_insert =
+            |id: i64, code: RelationalValue, email: RelationalValue, bio: RelationalValue| {
+                PendingRelationalWrite::Bound(BoundRelationalWrite {
+                    plan: Arc::new(BoundWritePlan::Insert {
+                        table: Arc::from("profiles"),
+                        mode: RelationalInsertMode::Error,
+                    }),
+                    params: BoundParams::empty(),
+                    insert_row: Some(RelationalRow::new(vec![
+                        RelationalValue::BigInt(id),
+                        code,
+                        email,
+                        bio,
+                        RelationalValue::Null,
+                    ])),
+                })
+            };
+        let make_update_col = |id: i64, col: &str, val: RelationalValue| {
+            PendingRelationalWrite::Bound(BoundRelationalWrite {
+                plan: Arc::new(BoundWritePlan::UpdateWhere {
+                    table: Arc::from("profiles"),
+                    assignments: Arc::from(vec![BoundUpdateAssignment {
+                        column: Arc::from(col),
+                        value: BoundUpdateValue::Param(0),
+                    }]),
+                    predicate: Arc::new(BoundPredicate::CompareParam {
+                        column: Arc::from("id"),
+                        op: RelationalComparisonOp::Eq,
+                        slot: 1,
+                    }),
+                }),
+                params: BoundParams::from_vec(vec![val, RelationalValue::BigInt(id)]),
+                insert_row: None,
+            })
+        };
+
+        // Multiple NULLs are allowed in both unique_constraints and unique secondary indexes,
+        // and must NOT insert phantom [Null] postings into unique indexes.
+        assert!(tx
+            .try_stage_pending_write_in_place(
+                &make_insert(
+                    1,
+                    RelationalValue::Null,
+                    RelationalValue::Null,
+                    RelationalValue::Null,
+                ),
+                limits,
+                overflow,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some());
+        assert!(tx
+            .try_stage_pending_write_in_place(
+                &make_insert(
+                    2,
+                    RelationalValue::Null,
+                    RelationalValue::Null,
+                    RelationalValue::Text("b2".into()),
+                ),
+                limits,
+                overflow,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some());
+        let unique_constraint_name = relational_unique_index_name(0);
+        {
+            let seg = tx.segments.get("profiles").unwrap();
+            assert!(seg
+                .indexes
+                .get(&unique_constraint_name)
+                .unwrap()
+                .prefix_primary_keys(&RelationalKey(vec![RelationalValue::Null]), 2)
+                .is_empty());
+            assert!(seg
+                .indexes
+                .get("idx_profiles_email_uniq")
+                .unwrap()
+                .prefix_primary_keys(&RelationalKey(vec![RelationalValue::Null]), 2)
+                .is_empty());
+            // Non-unique index still indexes NULL.
+            assert_eq!(
+                seg.indexes
+                    .get("idx_profiles_bio")
+                    .unwrap()
+                    .prefix_primary_keys(&RelationalKey(vec![RelationalValue::Null]), 2)
+                    .len(),
+                1
+            );
+        }
+
+        // Updating an included column while the unique key column is NULL must not insert [Null].
+        assert!(tx
+            .try_stage_pending_write_in_place(
+                &make_update_col(1, "bio", RelationalValue::Text("b1".into())),
+                limits,
+                overflow,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some());
+        assert!(tx
+            .segments
+            .get("profiles")
+            .unwrap()
+            .indexes
+            .get("idx_profiles_email_uniq")
+            .unwrap()
+            .prefix_primary_keys(&RelationalKey(vec![RelationalValue::Null]), 2)
+            .is_empty());
+
+        // NULL -> non-NULL transition populates the unique index and enforces uniqueness.
+        assert!(tx
+            .try_stage_pending_write_in_place(
+                &make_update_col(1, "email", RelationalValue::Text("u@example.com".into())),
+                limits,
+                overflow,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            tx.try_stage_pending_write_in_place(
+                &make_update_col(2, "email", RelationalValue::Text("u@example.com".into())),
+                limits,
+                overflow,
+                None,
+                None,
+            ),
+            Err(RelationalError::Constraint(_))
+        ));
+
+        // non-NULL -> NULL removes the posting so row 2 can now claim the value without error.
+        assert!(tx
+            .try_stage_pending_write_in_place(
+                &make_update_col(1, "email", RelationalValue::Null),
+                limits,
+                overflow,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some());
+        assert!(tx
+            .segments
+            .get("profiles")
+            .unwrap()
+            .indexes
+            .get("idx_profiles_email_uniq")
+            .unwrap()
+            .prefix_primary_keys(&RelationalKey(vec![RelationalValue::Null]), 2)
+            .is_empty());
+        assert!(tx
+            .try_stage_pending_write_in_place(
+                &make_update_col(2, "email", RelationalValue::Text("u@example.com".into())),
+                limits,
+                overflow,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some());
+
+        // Overflow fallback parity: once an overflow segment exists, in-place UPDATE
+        // shrinking that column to a short inline value must return Ok(None) so the
+        // fallback path prunes unreachable overflow_segments cleanly.
+        let big = "x".repeat(overflow.threshold_bytes + 64);
+        let with_overflow = tx
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "profiles".to_string(),
+                        mode: RelationalInsertMode::Error,
+                        rows: vec![RelationalRow::new(vec![
+                            RelationalValue::BigInt(3),
+                            RelationalValue::Text("c3".into()),
+                            RelationalValue::Text("c3@example.com".into()),
+                            RelationalValue::Text("b3".into()),
+                            RelationalValue::Text(big),
+                        ])],
+                    }],
+                },
+                limits,
+                overflow,
+            )
+            .unwrap();
+        assert!(!with_overflow.overflow_segments.is_empty());
+        let mut overflow_tx = with_overflow;
+        let shrink_notes = make_update_col(3, "notes", RelationalValue::Text("short".into()));
+        assert!(overflow_tx
+            .try_stage_pending_write_in_place(&shrink_notes, limits, overflow, None, None)
+            .unwrap()
+            .is_none());
+        // Fallback path prunes overflow_segments cleanly and a follow-up write stays valid.
+        let pruned = overflow_tx
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![shrink_notes.into_relational_write()],
+                },
+                limits,
+                overflow,
+            )
+            .unwrap();
+        assert!(pruned.overflow_segments.is_empty());
+        let follow_up = pruned
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![
+                        make_update_col(3, "notes", RelationalValue::Text("done".into()))
+                            .into_relational_write(),
+                    ],
+                },
+                limits,
+                overflow,
+            )
+            .unwrap();
+        assert!(follow_up.overflow_segments.is_empty());
+    }
 }

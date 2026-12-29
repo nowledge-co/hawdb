@@ -4594,9 +4594,18 @@ impl RelationalState {
         if schema.indexes.iter().any(|index| index.predicate.is_some()) {
             return Ok(None);
         }
+        if !self.overflow_segments.is_empty() {
+            return Ok(None);
+        }
         let value_needs_overflow = |value: &RelationalValue| {
-            matches!(value, RelationalValue::Text(t) if t.len() >= overflow_config.threshold_bytes)
+            matches!(value, RelationalValue::Overflow(_))
+                || matches!(value, RelationalValue::Text(t) if t.len() >= overflow_config.threshold_bytes)
                 || matches!(value, RelationalValue::Bytea(b) if b.len() >= overflow_config.threshold_bytes)
+        };
+        let unique_row_included = |row: &RelationalRow, positions: &[usize]| {
+            !positions
+                .iter()
+                .any(|&pos| matches!(row.values().get(pos), Some(RelationalValue::Null)))
         };
         let has_secondary_indexes =
             !schema.unique_constraints.is_empty() || !schema.indexes.is_empty();
@@ -4639,12 +4648,15 @@ impl RelationalState {
                             let name = relational_unique_index_name(ordinal);
                             let positions =
                                 column_positions_with_allocations(&schema, columns, None)?;
-                            let index_key = row_key_with_allocations(&row, &positions, None)?;
                             let postings = segment.indexes.get(&name).ok_or_else(|| {
                                 RelationalError::Corruption(format!(
                                     "table {table} is missing materialized index {name}"
                                 ))
                             })?;
+                            if !unique_row_included(&row, &positions) {
+                                continue;
+                            }
+                            let index_key = row_key_with_allocations(&row, &positions, None)?;
                             if postings
                                 .prefix_primary_keys(&index_key, 2)
                                 .into_iter()
@@ -4671,6 +4683,9 @@ impl RelationalState {
                                 ))
                             })?;
                             if index.unique {
+                                if !unique_row_included(&row, &positions) {
+                                    continue;
+                                }
                                 let logical_key = row_key_with_allocations(&row, &positions, None)?;
                                 if postings
                                     .prefix_primary_keys(&logical_key, 2)
@@ -4798,10 +4813,15 @@ impl RelationalState {
                     TransactionIndexMode::Materialized,
                     None,
                 );
+                type InPlaceIndexOp = (
+                    String,
+                    Option<RelationalKey>,
+                    Option<RelationalKey>,
+                    RelationalKey,
+                );
                 let mut updates = SmallUpdateEntries::Empty;
                 let mut matched_count = 0usize;
-                let mut index_ops: Vec<(String, RelationalKey, RelationalKey, RelationalKey)> =
-                    Vec::new();
+                let mut index_ops: Vec<InPlaceIndexOp> = Vec::new();
                 {
                     let segment = self
                         .segments
@@ -4900,71 +4920,80 @@ impl RelationalState {
                             }
                             if has_secondary_indexes {
                                 let check_index = |name: &str,
-                                               columns: &[String],
-                                               included: &[String],
-                                               unique: bool,
-                                               index_ops: &mut Vec<(
-                                String,
-                                RelationalKey,
-                                RelationalKey,
-                                RelationalKey,
-                            )>|
-                             -> Result<(), RelationalError> {
-                                let positions =
-                                    column_positions_with_allocations(&schema, columns, None)?;
-                                let included_positions =
-                                    column_positions_with_allocations(&schema, included, None)?;
-                                let unchanged = positions
-                                    .iter()
-                                    .chain(included_positions.iter())
-                                    .all(|&pos| {
-                                        matches!(
-                                            (row.values().get(pos), updated.values().get(pos)),
-                                            (Some(prev_val), Some(next_val))
-                                                if resident_rows::values_bit_identical(prev_val, next_val)
-                                        )
-                                    });
-                                if unchanged {
-                                    return Ok(());
-                                }
-                                let postings = segment.indexes.get(name).ok_or_else(|| {
-                                    RelationalError::Corruption(format!(
-                                        "table {table} is missing materialized index {name}"
-                                    ))
-                                })?;
-                                if unique {
-                                    let logical_key =
-                                        row_key_with_allocations(&updated, &positions, None)?;
-                                    if postings
-                                        .prefix_primary_keys(&logical_key, 2)
-                                        .into_iter()
-                                        .any(|existing| existing != &old_key)
-                                    {
-                                        return Err(RelationalError::Constraint(format!(
-                                            "unique index {name} on table {table} has a duplicate key"
-                                        )));
+                                                   columns: &[String],
+                                                   included: &[String],
+                                                   unique: bool,
+                                                   index_ops: &mut Vec<InPlaceIndexOp>|
+                                 -> Result<(), RelationalError> {
+                                    let positions =
+                                        column_positions_with_allocations(&schema, columns, None)?;
+                                    let included_positions =
+                                        column_positions_with_allocations(&schema, included, None)?;
+                                    let old_included = !unique || unique_row_included(row, &positions);
+                                    let new_included =
+                                        !unique || unique_row_included(&updated, &positions);
+                                    if !old_included && !new_included {
+                                        return Ok(());
                                     }
-                                }
-                                let old_idx_key = index_storage_key_with_allocations(
-                                    row,
-                                    &positions,
-                                    &included_positions,
-                                    None,
-                                )?;
-                                let new_idx_key = index_storage_key_with_allocations(
-                                    &updated,
-                                    &positions,
-                                    &included_positions,
-                                    None,
-                                )?;
-                                index_ops.push((
-                                    name.to_string(),
-                                    old_idx_key,
-                                    new_idx_key,
-                                    old_key.clone(),
-                                ));
-                                Ok(())
-                            };
+                                    let unchanged = positions
+                                        .iter()
+                                        .chain(included_positions.iter())
+                                        .all(|&pos| {
+                                            matches!(
+                                                (row.values().get(pos), updated.values().get(pos)),
+                                                (Some(prev_val), Some(next_val))
+                                                    if resident_rows::values_bit_identical(prev_val, next_val)
+                                            )
+                                        });
+                                    if old_included && new_included && unchanged {
+                                        return Ok(());
+                                    }
+                                    let postings = segment.indexes.get(name).ok_or_else(|| {
+                                        RelationalError::Corruption(format!(
+                                            "table {table} is missing materialized index {name}"
+                                        ))
+                                    })?;
+                                    if unique && new_included {
+                                        let logical_key =
+                                            row_key_with_allocations(&updated, &positions, None)?;
+                                        if postings
+                                            .prefix_primary_keys(&logical_key, 2)
+                                            .into_iter()
+                                            .any(|existing| existing != &old_key)
+                                        {
+                                            return Err(RelationalError::Constraint(format!(
+                                                "unique index {name} on table {table} has a duplicate key"
+                                            )));
+                                        }
+                                    }
+                                    let old_idx_key = if old_included {
+                                        Some(index_storage_key_with_allocations(
+                                            row,
+                                            &positions,
+                                            &included_positions,
+                                            None,
+                                        )?)
+                                    } else {
+                                        None
+                                    };
+                                    let new_idx_key = if new_included {
+                                        Some(index_storage_key_with_allocations(
+                                            &updated,
+                                            &positions,
+                                            &included_positions,
+                                            None,
+                                        )?)
+                                    } else {
+                                        None
+                                    };
+                                    index_ops.push((
+                                        name.to_string(),
+                                        old_idx_key,
+                                        new_idx_key,
+                                        old_key.clone(),
+                                    ));
+                                    Ok(())
+                                };
                                 for (ordinal, columns) in
                                     schema.unique_constraints.iter().enumerate()
                                 {
@@ -5031,17 +5060,23 @@ impl RelationalState {
                             )));
                             break;
                         };
-                        postings.remove_posting(old_idx_key, pk);
-                        if let Err(err) = postings.insert_posting_with_allocations(
-                            new_idx_key.clone(),
-                            pk.clone(),
-                            None,
-                        ) {
-                            let _ = postings.insert_posting_with_allocations(
-                                old_idx_key.clone(),
+                        if let Some(old_key) = old_idx_key {
+                            postings.remove_posting(old_key, pk);
+                        }
+                        if let Some(new_key) = new_idx_key
+                            && let Err(err) = postings.insert_posting_with_allocations(
+                                new_key.clone(),
                                 pk.clone(),
                                 None,
-                            );
+                            )
+                        {
+                            if let Some(old_key) = old_idx_key {
+                                let _ = postings.insert_posting_with_allocations(
+                                    old_key.clone(),
+                                    pk.clone(),
+                                    None,
+                                );
+                            }
                             index_err = Some(err);
                             break;
                         }
@@ -5050,12 +5085,16 @@ impl RelationalState {
                     if let Some(err) = index_err {
                         for (name, old_idx_key, new_idx_key, pk) in &index_ops[..applied_count] {
                             if let Some(postings) = segment.indexes.get_mut(name) {
-                                postings.remove_posting(new_idx_key, pk);
-                                let _ = postings.insert_posting_with_allocations(
-                                    old_idx_key.clone(),
-                                    pk.clone(),
-                                    None,
-                                );
+                                if let Some(new_key) = new_idx_key {
+                                    postings.remove_posting(new_key, pk);
+                                }
+                                if let Some(old_key) = old_idx_key {
+                                    let _ = postings.insert_posting_with_allocations(
+                                        old_key.clone(),
+                                        pk.clone(),
+                                        None,
+                                    );
+                                }
                             }
                         }
                         for (k, prev) in old_rows {
