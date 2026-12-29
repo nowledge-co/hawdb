@@ -4,9 +4,9 @@
 //! Admit scalar working memory and retain owned keys until operator handoff.
 
 use super::{
-    binding_id, binding_property, evaluate_projection_in_graph, Binding, Catalog, ExpressionGraph,
-    ProjectedValue, Projection, Result, RuntimeTaskContext, SortDirection, SortItem, SortKey,
-    Value,
+    binding_has_variable, binding_id, binding_property, evaluate_projection_in_graph, Binding,
+    Catalog, ExpressionGraph, ProjectedValue, Projection, Result, RuntimeTaskContext,
+    SortDirection, SortItem, SortKey, Value,
 };
 use crate::binding::{
     node_memory_bytes, relationship_memory_bytes, value_memory_bytes, SharedGraphRecord,
@@ -717,26 +717,35 @@ impl KeyMemory {
                                 }
                             })
                         }),
-                    ProjectionExpression::Column(name) => Some(
-                        binding
-                            .values
-                            .get(name)
-                            .map(BorrowedGroupKeyValue::Value)
-                            .unwrap_or(BorrowedGroupKeyValue::Value(&Value::Null)),
-                    ),
-                    ProjectionExpression::Property { variable, property } => Some(
-                        binding_property(binding, variable, property)
-                            .map(BorrowedGroupKeyValue::Value)
-                            .unwrap_or(BorrowedGroupKeyValue::Value(&Value::Null)),
-                    ),
-                    ProjectionExpression::Id { variable } => {
-                        let value = binding_id(binding, variable);
-                        Some(match value {
-                            Some(Value::Int(id)) => BorrowedGroupKeyValue::Int(id),
-                            None => BorrowedGroupKeyValue::Value(&Value::Null),
-                            _ => return None,
-                        })
+                    ProjectionExpression::Column(name) => {
+                        binding.values.get(name).map(BorrowedGroupKeyValue::Value)
                     }
+                    ProjectionExpression::Property { variable, property } => {
+                        // Mirror evaluate_scoped's require_variable(binding, variable)?
+                        // (binding_declares_variable) so undeclared variables fall back
+                        // and raise the exact execution error instead of returning Null.
+                        if !binding_has_variable(binding, variable)
+                            && binding.values.get(variable) != Some(&Value::Null)
+                        {
+                            return None;
+                        }
+                        Some(
+                            binding_property(binding, variable, property)
+                                .map(BorrowedGroupKeyValue::Value)
+                                .unwrap_or(BorrowedGroupKeyValue::Value(&Value::Null)),
+                        )
+                    }
+                    ProjectionExpression::Id { variable } => match binding_id(binding, variable) {
+                        Some(Value::Int(id)) => Some(BorrowedGroupKeyValue::Int(id)),
+                        // OPTIONAL MATCH binds an unmatched entity variable to Value::Null
+                        // in binding.values without adding it to nodes/relationships.
+                        None if binding.values.get(variable) == Some(&Value::Null)
+                            && !binding_has_variable(binding, variable) =>
+                        {
+                            Some(BorrowedGroupKeyValue::Value(&Value::Null))
+                        }
+                        _ => None,
+                    },
                     ProjectionExpression::Literal(value) => {
                         Some(BorrowedGroupKeyValue::Value(value))
                     }
@@ -1427,5 +1436,106 @@ mod tests {
             hasher.hash_one(&five_borrowed),
             hasher.hash_one(&five_owned)
         );
+    }
+
+    #[test]
+    fn borrowed_group_key_matches_missing_column_variable_and_optional_null_id_semantics() {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let budget = NonZeroUsize::new(4096).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let retained = ledger.account(QueryMemoryClass::BlockingState, "retained", budget);
+        let memory = KeyMemory::new(
+            &retained,
+            budget,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+            "evaluation",
+            "keys",
+        );
+        let catalog = Catalog::default();
+        let empty_binding = Binding::values(Default::default());
+        let non_null_scalar_binding =
+            Binding::values(std::iter::once(("n".to_string(), Value::Int(1))).collect());
+        let optional_null_binding =
+            Binding::values(std::iter::once(("n".to_string(), Value::Null)).collect());
+
+        let missing_col = [Projection {
+            expression: ProjectionExpression::Column("missing".into()),
+            name: "c".into(),
+        }];
+        assert!(memory
+            .try_borrowed_group_by_identity(&missing_col, &empty_binding, None)
+            .unwrap()
+            .is_none());
+        let col_err = memory
+            .group_by_identity(&missing_col, &catalog, &empty_binding, None, None)
+            .err()
+            .expect("expected missing column error")
+            .to_string();
+        assert!(
+            col_err.contains("missing column 'missing' during projection"),
+            "unexpected error: {col_err}"
+        );
+
+        let missing_prop = [Projection {
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "p".into(),
+            },
+            name: "p".into(),
+        }];
+        for binding in [&empty_binding, &non_null_scalar_binding] {
+            assert!(memory
+                .try_borrowed_group_by_identity(&missing_prop, binding, None)
+                .unwrap()
+                .is_none());
+            let prop_err = memory
+                .group_by_identity(&missing_prop, &catalog, binding, None, None)
+                .err()
+                .expect("expected missing variable error")
+                .to_string();
+            assert!(
+                prop_err.contains("missing variable 'n' during projection"),
+                "unexpected error: {prop_err}"
+            );
+        }
+
+        let missing_id = [Projection {
+            expression: ProjectionExpression::Id {
+                variable: "n".into(),
+            },
+            name: "id".into(),
+        }];
+        for binding in [&empty_binding, &non_null_scalar_binding] {
+            assert!(memory
+                .try_borrowed_group_by_identity(&missing_id, binding, None)
+                .unwrap()
+                .is_none());
+            let id_err = memory
+                .group_by_identity(&missing_id, &catalog, binding, None, None)
+                .err()
+                .expect("expected missing variable error")
+                .to_string();
+            assert!(
+                id_err.contains("missing variable 'n' during projection"),
+                "unexpected error: {id_err}"
+            );
+        }
+
+        let hasher = RandomState::new();
+        for items in [&missing_id[..], &missing_prop[..]] {
+            let borrowed = memory
+                .try_borrowed_group_by_identity(items, &optional_null_binding, None)
+                .unwrap()
+                .expect("OPTIONAL MATCH Value::Null binding must take borrowed fast path");
+            let owned = memory
+                .group_by_identity(items, &catalog, &optional_null_binding, None, None)
+                .unwrap();
+            assert!(borrowed.matches(&owned.values));
+            assert_eq!(hasher.hash_one(&borrowed), hasher.hash_one(&owned.values));
+            drop(owned);
+        }
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
