@@ -460,7 +460,7 @@ fn primary_key(
         values.push(value);
     }
     Ok(VersionKey::RelationalRow {
-        table: schema.name.clone(),
+        table: std::sync::Arc::from(schema.name.as_str()),
         primary_key: RelationalKey(values),
     })
 }

@@ -3649,6 +3649,11 @@ impl AsRef<[u8]> for RelationalOverflowRead<'_> {
 }
 
 impl RelationalState {
+    /// Returns the shared table-name handle stored in `segments`, if present.
+    pub fn table_name_arc(&self, table: &str) -> Option<&Arc<str>> {
+        self.segments.get_key_value(table).map(|(name, _)| name)
+    }
+
     /// Attaches one statement-scoped relation to a cloned query snapshot.
     ///
     /// This does not use the mutation path and must never be published, logged,
