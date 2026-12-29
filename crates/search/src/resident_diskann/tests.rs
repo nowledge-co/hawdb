@@ -1842,3 +1842,213 @@ fn materialize_limit_preserves_counts_tie_breaks_filtered_dirty_and_full_window_
     index.upsert(updated).unwrap();
     assert_direct_parity(&index, CandidateDocuments::All(&index.documents), "dirty");
 }
+
+#[test]
+fn search_scratch_is_reused_bounded_and_isolated_on_error_cancel_capture_and_poison() {
+    let mut index = SearchIndex::in_memory();
+    for i in 0..48usize {
+        let mut doc = document(i, Some(vec![1.0, (i % 6) as f32 * 0.1]));
+        doc.metadata.insert("bucket".into(), format!("b{}", i % 3));
+        index.upsert(doc).unwrap();
+    }
+    let query = [1.0, 0.25];
+    let exec_opts = VectorSearchExecutionOptions::default();
+
+    // Cold pool starts empty.
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Repeated unfiltered queries populate and reuse the single scratch slot
+    // with bit-identical results and bytes strictly within the pool cap.
+    let first = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    let pooled_bytes = index
+        .resident_diskann
+        .scratch
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("successful search returns scratch to pool")
+        .allocated_bytes();
+    assert!(pooled_bytes > 0 && pooled_bytes <= MAX_POOLED_SCRATCH_BYTES);
+
+    let second = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(second.batch.candidates, first.batch.candidates);
+    assert_eq!(
+        index
+            .resident_diskann
+            .scratch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("reused scratch stays pooled")
+            .allocated_bytes(),
+        pooled_bytes
+    );
+
+    // Filtered path matches unpooled search and keeps scratch bounded.
+    let filtered: Vec<&SearchDocument> = index
+        .documents
+        .values()
+        .filter(|doc| doc.metadata.get("bucket").map(String::as_str) == Some("b1"))
+        .collect();
+    let unpooled_filtered = index.resident_diskann.capture();
+    let expected_filtered = unpooled_filtered
+        .search(
+            &index,
+            CandidateDocuments::Filtered(&filtered),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    let actual_filtered = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::Filtered(&filtered),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        actual_filtered.batch.candidates,
+        expected_filtered.batch.candidates
+    );
+
+    // capture() never shares or retains the live index's pooled scratch.
+    let captured = index.resident_diskann.capture();
+    assert!(captured.scratch.lock().unwrap().is_none());
+    let _ = captured
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(captured.scratch.lock().unwrap().is_some());
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_some());
+
+    // return_scratch enforces both the 4 MiB cap and max_working_bytes.
+    let mut oversized = index.resident_diskann.take_scratch();
+    let oversized_bytes = oversized.allocated_bytes();
+    assert!(oversized_bytes > 0);
+    index
+        .resident_diskann
+        .return_scratch(oversized, oversized_bytes.saturating_sub(1));
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+    oversized = DiskAnnSearchScratch::default();
+    index.resident_diskann.return_scratch(oversized, usize::MAX);
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Cancelled / failing searches never retain scratch.
+    let cancellation = hawdb_core::RuntimeCancellationToken::new();
+    cancellation.cancel();
+    let cancelled = hawdb_core::RuntimeTaskContext::without_deadline(cancellation);
+    let cancel_opts = VectorSearchExecutionOptions::admitted(CACHE_BYTES, &cancelled);
+    assert!(index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            cancel_opts,
+        )
+        .is_err());
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    let exhausted = hawdb_core::RuntimeTaskContext::default().with_work_limit(1);
+    let exhausted_opts = VectorSearchExecutionOptions::admitted(CACHE_BYTES, &exhausted);
+    assert!(index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exhausted_opts,
+        )
+        .is_err());
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Dirty overlay path matches fresh snapshot.
+    let mut updated = document(1, Some(vec![1.0, 0.25]));
+    updated.metadata.insert("bucket".into(), "b1".into());
+    index.upsert(updated).unwrap();
+    let dirty_fresh = index.resident_diskann.capture();
+    let expected_dirty = dirty_fresh
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    let actual_dirty = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        actual_dirty.batch.candidates,
+        expected_dirty.batch.candidates
+    );
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_some());
+
+    // reset() clears pooled scratch immediately.
+    index.resident_diskann.reset();
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Poisoned scratch mutex degrades cleanly without panicking.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = index.resident_diskann.scratch.lock().unwrap();
+        panic!("poison scratch mutex");
+    }));
+    let degraded = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(!degraded.batch.candidates.is_empty());
+}

@@ -10,8 +10,8 @@ use hawdb_executor::{
     VectorCandidate, VectorCandidateBatch, VectorCandidateScanMetrics, VectorScoreSource,
 };
 use hawdb_vector_projection::diskann::{
-    search_diskann, DiskAnnBuildConfig, DiskAnnIndex, DiskAnnRead, DiskAnnSearchOptions,
-    DiskAnnSearchOutput, FileDiskAnn,
+    search_diskann_with_scratch, DiskAnnBuildConfig, DiskAnnIndex, DiskAnnRead,
+    DiskAnnSearchOptions, DiskAnnSearchOutput, DiskAnnSearchScratch, FileDiskAnn,
 };
 use hawdb_vector_projection::{CandidateSet, ProjectionError};
 #[cfg(test)]
@@ -19,10 +19,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 const CACHE_BYTES: usize = 64 << 20;
+const MAX_POOLED_SCRATCH_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Default)]
 pub(super) struct ResidentDiskAnn {
     projection: Mutex<Option<Arc<Projection>>>,
+    scratch: Mutex<Option<DiskAnnSearchScratch>>,
 }
 
 #[derive(Debug)]
@@ -79,12 +81,25 @@ impl Graph {
         limit: usize,
         candidates: Option<CandidateSet<'_>>,
         options: DiskAnnSearchOptions<'_>,
+        scratch: &mut DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
         match self {
-            Self::Memory(graph) => {
-                search_diskann(graph.as_ref(), query, limit, candidates, options)
-            }
-            Self::File(graph) => search_diskann(graph.as_ref(), query, limit, candidates, options),
+            Self::Memory(graph) => search_diskann_with_scratch(
+                graph.as_ref(),
+                query,
+                limit,
+                candidates,
+                options,
+                scratch,
+            ),
+            Self::File(graph) => search_diskann_with_scratch(
+                graph.as_ref(),
+                query,
+                limit,
+                candidates,
+                options,
+                scratch,
+            ),
         }
     }
 
@@ -128,6 +143,30 @@ impl ResidentDiskAnn {
     pub(super) fn capture(&self) -> Self {
         Self {
             projection: Mutex::new(self.lock(None).expect("unpoisoned cache").clone()),
+            // Captured snapshots never share or retain the live index's scratch.
+            scratch: Mutex::new(None),
+        }
+    }
+
+    fn take_scratch(&self) -> DiskAnnSearchScratch {
+        self.scratch
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_default()
+    }
+
+    fn return_scratch(&self, mut scratch: DiskAnnSearchScratch, max_working_bytes: usize) {
+        let cap = MAX_POOLED_SCRATCH_BYTES.min(max_working_bytes);
+        let bytes = scratch.allocated_bytes();
+        if bytes == 0 || bytes > cap {
+            scratch.release();
+            return;
+        }
+        if let Ok(mut slot) = self.scratch.try_lock()
+            && slot.is_none()
+        {
+            *slot = Some(scratch);
         }
     }
 
@@ -237,6 +276,9 @@ impl ResidentDiskAnn {
             .projection
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        if let Ok(mut slot) = self.scratch.lock() {
+            *slot = None;
+        }
     }
 
     pub(super) fn record_change(&mut self, id: &str) {
@@ -529,9 +571,16 @@ impl ResidentDiskAnn {
             }
         }
         let _release_guard = ReleaseGuard(&projection.graph, options.releases_mapped_pages());
+        let mut search_scratch = self.take_scratch();
         let output = projection
             .graph
-            .search(query, limit, candidate_set, graph_options)
+            .search(
+                query,
+                limit,
+                candidate_set,
+                graph_options,
+                &mut search_scratch,
+            )
             .map_err(projection_error)?;
         let query_scorer =
             crate::VectorRelevanceQuery::with_work(query, index.vector_metric(), checkpoint)?
@@ -605,6 +654,7 @@ impl ResidentDiskAnn {
                 score,
             })
             .collect();
+        self.return_scratch(search_scratch, graph_options.max_working_bytes);
         let report = output.report;
         Ok(Output {
             batch: VectorCandidateBatch {
