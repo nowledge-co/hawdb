@@ -4529,6 +4529,552 @@ impl RelationalState {
         Ok((result.state, result.mutation_outcomes))
     }
 
+    /// Attempts to stage one simple resident `BoundRelationalWrite` directly
+    /// onto `&mut self` without cloning `RelationalState` on every statement
+    /// in a multi-statement transaction (#2163).
+    ///
+    /// Keeps full snapshot isolation: `Arc::make_mut` automatically CoW-detaches
+    /// `segments` and each touched table segment the first time this transaction
+    /// writes them, leaving any external snapshot or savepoint untouched. All
+    /// schema, row, primary-key, unique-constraint/unique-index, overflow,
+    /// `max_rows`, and cancellation checks execute read-only before mutating
+    /// `&mut self`, with explicit undo rollback if a secondary index update
+    /// fails unexpectedly.
+    ///
+    /// Returns `Ok(None)` when the write requires the general clone-based
+    /// staging path (e.g., `RETURNING`, non-resident rows, foreign keys,
+    /// materialized views, overflow externalization, PK updates, `DELETE`, or
+    /// multi-row updates on tables with unique constraints).
+    #[doc(hidden)]
+    pub fn try_stage_pending_write_in_place(
+        &mut self,
+        write: &PendingRelationalWrite,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        max_affected_rows: Option<NonZeroUsize>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Option<Vec<RelationalMutationOutcome>>, RelationalError> {
+        if !self.materialized_rows_resident
+            || !self.materialized_index_postings_resident
+            || self.canonical_row_metadata_only
+        {
+            return Ok(None);
+        }
+        let PendingRelationalWrite::Bound(bound) = write else {
+            return Ok(None);
+        };
+        if let Some(context) = task_context {
+            context.checkpoint().map_err(RelationalError::Stopped)?;
+        }
+        let writes = std::slice::from_ref(write);
+        admit_pending_writes(writes, limits)?;
+        let table = bound.table();
+        if self
+            .schemas
+            .values()
+            .any(|s| s.schema.materialized_view.is_some())
+        {
+            return Ok(None);
+        }
+        let Some(schema_data) = self.schemas.get(table) else {
+            return Err(RelationalError::Schema(format!("unknown table {table}")));
+        };
+        let schema = Arc::clone(schema_data);
+        if schema.primary_key.is_empty()
+            || !schema.foreign_keys.is_empty()
+            || self.schemas.values().any(|s| {
+                s.schema
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.referenced_table == table)
+            })
+        {
+            return Ok(None);
+        }
+        if schema.indexes.iter().any(|index| index.predicate.is_some()) {
+            return Ok(None);
+        }
+        let value_needs_overflow = |value: &RelationalValue| {
+            matches!(value, RelationalValue::Text(t) if t.len() >= overflow_config.threshold_bytes)
+                || matches!(value, RelationalValue::Bytea(b) if b.len() >= overflow_config.threshold_bytes)
+        };
+        let has_secondary_indexes =
+            !schema.unique_constraints.is_empty() || !schema.indexes.is_empty();
+        let has_unique_secondary =
+            !schema.unique_constraints.is_empty() || schema.indexes.iter().any(|idx| idx.unique);
+
+        match bound.plan.as_ref() {
+            BoundWritePlan::Insert {
+                mode: RelationalInsertMode::Error,
+                ..
+            } => {
+                let Some(source_row) = bound.insert_row.as_ref() else {
+                    return Ok(Some(vec![RelationalMutationOutcome {
+                        table: table.to_string(),
+                        affected_rows: 0,
+                        conflict_rows: 0,
+                        rows: Vec::new(),
+                    }]));
+                };
+                if source_row.values().iter().any(value_needs_overflow) {
+                    return Ok(None);
+                }
+                let row = source_row.clone();
+                validate_row(&schema, &row)?;
+                let primary_key =
+                    small_column_positions_with_allocations(&schema, &schema.primary_key, None)?;
+                let key = row_key_with_allocations(&row, primary_key.as_slice(), None)?;
+                let mut prepared_index_inserts: Vec<(String, RelationalKey)> = Vec::new();
+                {
+                    let segment = self.segments.get(table).ok_or_else(|| {
+                        RelationalError::Schema(format!("missing row segment for table {table}"))
+                    })?;
+                    if segment.rows.contains_key(&key) {
+                        return Err(RelationalError::Constraint(format!(
+                            "duplicate primary key in table {table}"
+                        )));
+                    }
+                    if has_secondary_indexes {
+                        for (ordinal, columns) in schema.unique_constraints.iter().enumerate() {
+                            let name = relational_unique_index_name(ordinal);
+                            let positions =
+                                column_positions_with_allocations(&schema, columns, None)?;
+                            let index_key = row_key_with_allocations(&row, &positions, None)?;
+                            let postings = segment.indexes.get(&name).ok_or_else(|| {
+                                RelationalError::Corruption(format!(
+                                    "table {table} is missing materialized index {name}"
+                                ))
+                            })?;
+                            if postings
+                                .prefix_primary_keys(&index_key, 2)
+                                .into_iter()
+                                .any(|existing| existing != &key)
+                            {
+                                return Err(RelationalError::Constraint(format!(
+                                    "unique index {name} on table {table} has a duplicate key"
+                                )));
+                            }
+                            prepared_index_inserts.push((name, index_key));
+                        }
+                        for index in &schema.indexes {
+                            let positions =
+                                column_positions_with_allocations(&schema, &index.columns, None)?;
+                            let included_positions = column_positions_with_allocations(
+                                &schema,
+                                &index.included_columns,
+                                None,
+                            )?;
+                            let postings = segment.indexes.get(&index.name).ok_or_else(|| {
+                                RelationalError::Corruption(format!(
+                                    "table {table} is missing materialized index {}",
+                                    index.name
+                                ))
+                            })?;
+                            if index.unique {
+                                let logical_key = row_key_with_allocations(&row, &positions, None)?;
+                                if postings
+                                    .prefix_primary_keys(&logical_key, 2)
+                                    .into_iter()
+                                    .any(|existing| existing != &key)
+                                {
+                                    return Err(RelationalError::Constraint(format!(
+                                        "unique index {} on table {table} has a duplicate key",
+                                        index.name
+                                    )));
+                                }
+                                let index_key = if included_positions.is_empty() {
+                                    logical_key
+                                } else {
+                                    index_storage_key_with_allocations(
+                                        &row,
+                                        &positions,
+                                        &included_positions,
+                                        None,
+                                    )?
+                                };
+                                prepared_index_inserts.push((index.name.clone(), index_key));
+                            } else {
+                                let index_key = index_storage_key_with_allocations(
+                                    &row,
+                                    &positions,
+                                    &included_positions,
+                                    None,
+                                )?;
+                                prepared_index_inserts.push((index.name.clone(), index_key));
+                            }
+                        }
+                    }
+                }
+                if let Some(context) = task_context {
+                    context.checkpoint().map_err(RelationalError::Stopped)?;
+                }
+                let segment = self.segments.get_mut(table).ok_or_else(|| {
+                    RelationalError::Schema(format!("missing row segment for table {table}"))
+                })?;
+                let segment = Arc::make_mut(segment);
+                if prepared_index_inserts.is_empty() {
+                    segment.rows.insert(key, row);
+                } else {
+                    let row_key = key.clone();
+                    segment.rows.insert(row_key, row);
+                    let mut applied_count = 0usize;
+                    let mut index_err = None;
+                    for (name, index_key) in &prepared_index_inserts {
+                        let Some(postings) = segment.indexes.get_mut(name) else {
+                            index_err = Some(RelationalError::Corruption(format!(
+                                "table {table} is missing materialized index {name}"
+                            )));
+                            break;
+                        };
+                        if let Err(err) = postings.insert_posting_with_allocations(
+                            index_key.clone(),
+                            key.clone(),
+                            None,
+                        ) {
+                            index_err = Some(err);
+                            break;
+                        }
+                        applied_count += 1;
+                    }
+                    if let Some(err) = index_err {
+                        for (name, index_key) in &prepared_index_inserts[..applied_count] {
+                            if let Some(postings) = segment.indexes.get_mut(name) {
+                                postings.remove_posting(index_key, &key);
+                            }
+                        }
+                        segment.rows.remove(&key);
+                        return Err(err);
+                    }
+                }
+                Ok(Some(vec![RelationalMutationOutcome {
+                    table: table.to_string(),
+                    affected_rows: 1,
+                    conflict_rows: 0,
+                    rows: Vec::new(),
+                }]))
+            }
+            BoundWritePlan::UpdateWhere {
+                assignments,
+                predicate,
+                ..
+            } => {
+                if assignments.is_empty() {
+                    return Err(RelationalError::Schema(
+                        "UPDATE requires at least one assignment".to_string(),
+                    ));
+                }
+                bound_write::validate_bound_predicate(&schema, predicate, &bound.params)?;
+                let resolved = if assignments.len() > SMALL_UPDATE_ASSIGNMENTS {
+                    let mut items = Vec::with_capacity(assignments.len());
+                    for assignment in assignments.iter() {
+                        items.push(resolve_bound_update_assignment(
+                            &schema,
+                            assignment,
+                            &bound.params,
+                        )?);
+                    }
+                    SmallUpdateItems::Heap(items)
+                } else {
+                    let mut items = SmallUpdateItems::new(assignments.len());
+                    for assignment in assignments.iter() {
+                        items.push(resolve_bound_update_assignment(
+                            &schema,
+                            assignment,
+                            &bound.params,
+                        )?);
+                    }
+                    items
+                };
+                let touches_primary_key = resolved.as_slice_iter().any(|(target, _)| {
+                    let target_name = &schema.columns[*target].name;
+                    schema.primary_key.iter().any(|pk| pk == target_name)
+                });
+                if touches_primary_key {
+                    return Ok(None);
+                }
+                let primary_key_lookup = source_uses_primary_key_predicate_lookup(
+                    self,
+                    &RelationalWriteSource::Pending(writes),
+                    TransactionIndexMode::Materialized,
+                    None,
+                );
+                let mut updates = SmallUpdateEntries::Empty;
+                let mut matched_count = 0usize;
+                let mut index_ops: Vec<(String, RelationalKey, RelationalKey, RelationalKey)> =
+                    Vec::new();
+                {
+                    let segment = self
+                        .segments
+                        .get(table)
+                        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                    let mut matched_rows: Vec<(RelationalKey, &RelationalRow)> = Vec::new();
+                    let mut matched_inline: Option<(RelationalKey, &RelationalRow)> = None;
+                    for (old_key, row) in bound_mutation_candidate_rows(
+                        &segment.rows,
+                        &schema,
+                        predicate,
+                        &bound.params,
+                        primary_key_lookup,
+                    )? {
+                        if bound_write::bound_predicate_truth(
+                            &schema,
+                            row,
+                            predicate,
+                            &bound.params,
+                        )? != Some(true)
+                        {
+                            continue;
+                        }
+                        matched_count += 1;
+                        if matched_count > limits.max_rows.get() {
+                            return Err(RelationalError::Admission(format!(
+                                "relational UPDATE affects more than max_rows {}",
+                                limits.max_rows
+                            )));
+                        }
+                        if max_affected_rows.is_some_and(|limit| matched_count > limit.get()) {
+                            return Ok(None);
+                        }
+                        if has_unique_secondary && matched_count > 1 {
+                            return Ok(None);
+                        }
+                        if matched_count == 1 {
+                            matched_inline = Some((old_key.clone(), row));
+                        } else {
+                            if let Some(first) = matched_inline.take() {
+                                matched_rows.push(first);
+                            }
+                            matched_rows.push((old_key.clone(), row));
+                        }
+                    }
+                    if matched_count == 0 {
+                        return Ok(Some(vec![RelationalMutationOutcome {
+                            table: table.to_string(),
+                            affected_rows: 0,
+                            conflict_rows: 0,
+                            rows: Vec::new(),
+                        }]));
+                    }
+                    let mut build_updated =
+                        |old_key: RelationalKey,
+                         row: &RelationalRow|
+                         -> Result<Option<UpdateEntry>, RelationalError> {
+                            let mut replacements: SmallUpdateItems<(
+                                usize,
+                                RelationalValueRef<'_>,
+                            )> = SmallUpdateItems::new(assignments.len());
+                            for (target, value) in resolved.as_slice_iter() {
+                                let evaluated = match value {
+                                    ResolvedUpdateValue::Numeric(expression) => expression
+                                        .assignment(row, schema.columns[*target].scalar_type)?,
+                                    ResolvedUpdateValue::Column(source) => {
+                                        row.values()[*source].as_ref()
+                                    }
+                                    ResolvedUpdateValue::Value(value) => value.as_ref(),
+                                    ResolvedUpdateValue::BigIntArithmetic {
+                                        left,
+                                        operator,
+                                        right,
+                                    } => RelationalValueRef::BigInt(evaluate_bigint_arithmetic(
+                                        row, left, *operator, right,
+                                    )?),
+                                };
+                                replacements.push((*target, evaluated));
+                            }
+                            let updated = RelationalRow::reconstruct_with_allocations(
+                                row,
+                                None,
+                                |ordinal| {
+                                    let mut chosen = None;
+                                    for (target, value) in replacements.as_slice_iter() {
+                                        if *target == ordinal {
+                                            chosen = Some(*value);
+                                        }
+                                    }
+                                    Ok(chosen.unwrap_or_else(|| row.values()[ordinal].as_ref()))
+                                },
+                            )?;
+                            validate_row(&schema, &updated)?;
+                            if updated.values().iter().any(value_needs_overflow) {
+                                return Ok(None);
+                            }
+                            if has_secondary_indexes {
+                                let check_index = |name: &str,
+                                               columns: &[String],
+                                               included: &[String],
+                                               unique: bool,
+                                               index_ops: &mut Vec<(
+                                String,
+                                RelationalKey,
+                                RelationalKey,
+                                RelationalKey,
+                            )>|
+                             -> Result<(), RelationalError> {
+                                let positions =
+                                    column_positions_with_allocations(&schema, columns, None)?;
+                                let included_positions =
+                                    column_positions_with_allocations(&schema, included, None)?;
+                                let unchanged = positions
+                                    .iter()
+                                    .chain(included_positions.iter())
+                                    .all(|&pos| {
+                                        matches!(
+                                            (row.values().get(pos), updated.values().get(pos)),
+                                            (Some(prev_val), Some(next_val))
+                                                if resident_rows::values_bit_identical(prev_val, next_val)
+                                        )
+                                    });
+                                if unchanged {
+                                    return Ok(());
+                                }
+                                let postings = segment.indexes.get(name).ok_or_else(|| {
+                                    RelationalError::Corruption(format!(
+                                        "table {table} is missing materialized index {name}"
+                                    ))
+                                })?;
+                                if unique {
+                                    let logical_key =
+                                        row_key_with_allocations(&updated, &positions, None)?;
+                                    if postings
+                                        .prefix_primary_keys(&logical_key, 2)
+                                        .into_iter()
+                                        .any(|existing| existing != &old_key)
+                                    {
+                                        return Err(RelationalError::Constraint(format!(
+                                            "unique index {name} on table {table} has a duplicate key"
+                                        )));
+                                    }
+                                }
+                                let old_idx_key = index_storage_key_with_allocations(
+                                    row,
+                                    &positions,
+                                    &included_positions,
+                                    None,
+                                )?;
+                                let new_idx_key = index_storage_key_with_allocations(
+                                    &updated,
+                                    &positions,
+                                    &included_positions,
+                                    None,
+                                )?;
+                                index_ops.push((
+                                    name.to_string(),
+                                    old_idx_key,
+                                    new_idx_key,
+                                    old_key.clone(),
+                                ));
+                                Ok(())
+                            };
+                                for (ordinal, columns) in
+                                    schema.unique_constraints.iter().enumerate()
+                                {
+                                    let name = relational_unique_index_name(ordinal);
+                                    check_index(&name, columns, &[], true, &mut index_ops)?;
+                                }
+                                for index in &schema.indexes {
+                                    check_index(
+                                        &index.name,
+                                        &index.columns,
+                                        &index.included_columns,
+                                        index.unique,
+                                        &mut index_ops,
+                                    )?;
+                                }
+                            }
+                            Ok(Some(UpdateEntry {
+                                old_key: None,
+                                new_key: old_key,
+                                row: updated,
+                            }))
+                        };
+                    if let Some((old_key, row)) = matched_inline {
+                        let Some(entry) = build_updated(old_key, row)? else {
+                            return Ok(None);
+                        };
+                        updates.push(entry);
+                    } else {
+                        for (old_key, row) in matched_rows {
+                            let Some(entry) = build_updated(old_key, row)? else {
+                                return Ok(None);
+                            };
+                            updates.push(entry);
+                        }
+                    }
+                }
+                if let Some(context) = task_context {
+                    context.checkpoint().map_err(RelationalError::Stopped)?;
+                }
+                let segment = self
+                    .segments
+                    .get_mut(table)
+                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                let segment = Arc::make_mut(segment);
+                if index_ops.is_empty() {
+                    for entry in updates.into_entries() {
+                        segment.rows.insert(entry.new_key, entry.row);
+                    }
+                } else {
+                    let mut old_rows: Vec<(RelationalKey, RelationalRow)> =
+                        Vec::with_capacity(matched_count);
+                    for entry in updates.into_entries() {
+                        let k = entry.new_key.clone();
+                        if let Some(prev) = segment.rows.insert(entry.new_key, entry.row) {
+                            old_rows.push((k, prev));
+                        }
+                    }
+                    let mut applied_count = 0usize;
+                    let mut index_err = None;
+                    for (name, old_idx_key, new_idx_key, pk) in &index_ops {
+                        let Some(postings) = segment.indexes.get_mut(name) else {
+                            index_err = Some(RelationalError::Corruption(format!(
+                                "table {table} is missing materialized index {name}"
+                            )));
+                            break;
+                        };
+                        postings.remove_posting(old_idx_key, pk);
+                        if let Err(err) = postings.insert_posting_with_allocations(
+                            new_idx_key.clone(),
+                            pk.clone(),
+                            None,
+                        ) {
+                            let _ = postings.insert_posting_with_allocations(
+                                old_idx_key.clone(),
+                                pk.clone(),
+                                None,
+                            );
+                            index_err = Some(err);
+                            break;
+                        }
+                        applied_count += 1;
+                    }
+                    if let Some(err) = index_err {
+                        for (name, old_idx_key, new_idx_key, pk) in &index_ops[..applied_count] {
+                            if let Some(postings) = segment.indexes.get_mut(name) {
+                                postings.remove_posting(new_idx_key, pk);
+                                let _ = postings.insert_posting_with_allocations(
+                                    old_idx_key.clone(),
+                                    pk.clone(),
+                                    None,
+                                );
+                            }
+                        }
+                        for (k, prev) in old_rows {
+                            segment.rows.insert(k, prev);
+                        }
+                        return Err(err);
+                    }
+                }
+                Ok(Some(vec![RelationalMutationOutcome {
+                    table: table.to_string(),
+                    affected_rows: matched_count,
+                    conflict_rows: 0,
+                    rows: Vec::new(),
+                }]))
+            }
+            BoundWritePlan::DeleteWhere { .. } | BoundWritePlan::Insert { .. } => Ok(None),
+        }
+    }
+
     #[doc(hidden)]
     pub fn stage_pending_transaction_with_primary_key_changes_and_row_capture_ref(
         &self,
