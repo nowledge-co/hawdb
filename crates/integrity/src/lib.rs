@@ -14,7 +14,7 @@
 
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
-use crc32c::crc32c_append;
+use crc32c::{crc32c_append, crc32c_combine as raw_crc32c_combine};
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Display, Formatter};
 use std::hash::Hasher;
@@ -201,9 +201,39 @@ impl Hasher for Crc32cHasher {
     }
 }
 
+#[derive(Clone)]
+pub struct Sha256Hasher(Sha256);
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> Sha256Digest {
+        let bytes: [u8; SHA256_BYTES] = self.0.finalize().into();
+        Sha256Digest(bytes)
+    }
+}
+
 #[inline]
 pub fn crc32c(bytes: &[u8]) -> Crc32c {
     Crc32c(::crc32c::crc32c(bytes))
+}
+
+#[inline]
+pub fn crc32c_combine(first: Crc32c, second: Crc32c, second_len: usize) -> Crc32c {
+    Crc32c(raw_crc32c_combine(first.0, second.0, second_len))
 }
 
 #[inline]
@@ -237,6 +267,23 @@ mod tests {
         hasher.update(b"1234");
         hasher.update(b"56789");
         assert_eq!(hasher.finish_u32(), crc32c(b"123456789").get());
+    }
+
+    #[test]
+    fn crc32c_combine_matches_concatenated_digest() {
+        let first = b"hawdb-header-bytes";
+        let second = b"hawdb-body-payload-0123456789";
+        let combined = crc32c_combine(crc32c(first), crc32c(second), second.len());
+        assert_eq!(combined, crc32c(&[first.as_slice(), second].concat()));
+        assert_eq!(crc32c_combine(crc32c(first), crc32c(b""), 0), crc32c(first));
+    }
+
+    #[test]
+    fn sha256_hasher_matches_one_shot() {
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(b"ab");
+        hasher.update(b"c");
+        assert_eq!(hasher.finish(), sha256(b"abc"));
     }
 
     #[test]
