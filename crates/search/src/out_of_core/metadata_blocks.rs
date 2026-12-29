@@ -58,7 +58,7 @@ const HEADER_BYTES: usize = 64;
 const ENTRY_FIXED_BYTES: usize = 36;
 const RECORD_PREFIX_BYTES: usize = 17;
 const PAIR_PREFIX_BYTES: usize = 8;
-const BLOCK_TARGET_BYTES: usize = 16 * 1024;
+pub(super) const BLOCK_TARGET_BYTES: usize = 16 * 1024;
 /// Require a worthwhile compression win before paying zstd decode cost on reads.
 const MIN_ZSTD_SAVINGS_BYTES: usize = 64;
 const INDEX_PREFETCH_BYTES: usize = 4 * 1024;
@@ -984,6 +984,107 @@ fn prepare_buffer<'a>(
     Ok(&mut buffer[..length])
 }
 
+/// Best-effort preallocation for `scratch.payload` across multiple small
+/// `HDMBLK01` segments so slightly growing compressed blocks reuse one
+/// backing buffer. Bounded to `BLOCK_TARGET_BYTES` and ignores tight-budget
+/// refusals so per-block `read_block_into` remains the authoritative error
+/// site without changing error order or over-reserving.
+pub(super) fn presize_payload_hint(
+    scratch: &mut MetadataBlockScratch,
+    metadata_range_len: u64,
+    max_uncompressed_bytes: u64,
+    memory: Option<&QueryMemoryAccount>,
+) {
+    if metadata_range_len > BLOCK_TARGET_BYTES as u64 || metadata_range_len > max_uncompressed_bytes
+    {
+        return;
+    }
+    let hint = (metadata_range_len as usize).saturating_sub(HEADER_BYTES);
+    if hint <= scratch.payload.capacity() {
+        return;
+    }
+    let _ = prepare_buffer(
+        &mut scratch.payload,
+        &mut scratch.payload_memory,
+        hint,
+        memory,
+    );
+}
+
+fn presize_for_max_lengths(
+    max_compressed: usize,
+    max_zstd_uncompressed: usize,
+    memory: Option<&QueryMemoryAccount>,
+    scratch: &mut MetadataBlockScratch,
+) {
+    if max_compressed > scratch.payload.capacity() {
+        let _ = prepare_buffer(
+            &mut scratch.payload,
+            &mut scratch.payload_memory,
+            max_compressed,
+            memory,
+        );
+    }
+    if max_zstd_uncompressed > scratch.decoded.capacity() {
+        let _ = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            max_zstd_uncompressed,
+            memory,
+        );
+    }
+}
+
+fn presize_for_entries<'a>(
+    entries: impl Iterator<Item = &'a BlockEntry>,
+    max_uncompressed_bytes: u64,
+    memory: Option<&QueryMemoryAccount>,
+    scratch: &mut MetadataBlockScratch,
+) {
+    let mut max_compressed = 0usize;
+    let mut max_zstd_uncompressed = 0usize;
+    for entry in entries {
+        if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
+            return;
+        }
+        max_compressed = max_compressed.max(entry.compressed_len as usize);
+        if entry.codec == CODEC_ZSTD {
+            max_zstd_uncompressed = max_zstd_uncompressed.max(entry.uncompressed_len as usize);
+        }
+    }
+    presize_for_max_lengths(max_compressed, max_zstd_uncompressed, memory, scratch);
+}
+
+fn presize_for_sorted_ids(
+    index: &MetadataIndex,
+    ids: &[&str],
+    max_uncompressed_bytes: u64,
+    memory: Option<&QueryMemoryAccount>,
+    scratch: &mut MetadataBlockScratch,
+) {
+    let mut scan = 0usize;
+    let mut blocks = 0usize;
+    let mut max_compressed = 0usize;
+    let mut max_zstd_uncompressed = 0usize;
+    while scan < ids.len() {
+        let Ok((block_idx, _)) = next_block_run(index, ids, &mut scan) else {
+            return;
+        };
+        let entry = &index.entries[block_idx];
+        if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
+            return;
+        }
+        blocks += 1;
+        max_compressed = max_compressed.max(entry.compressed_len as usize);
+        if entry.codec == CODEC_ZSTD {
+            max_zstd_uncompressed = max_zstd_uncompressed.max(entry.uncompressed_len as usize);
+        }
+    }
+    if blocks >= 2 {
+        presize_for_max_lengths(max_compressed, max_zstd_uncompressed, memory, scratch);
+    }
+}
+
 /// Reads, CRC-verifies, and decodes one metadata block.
 pub(super) fn read_block(
     artifact: &SearchOutOfCoreSegmentReader,
@@ -1543,6 +1644,14 @@ pub(super) fn visit_segment(
         return Ok(());
     }
 
+    if index.entries.as_slice().len() > 1 {
+        presize_for_entries(
+            index.entries.as_slice().iter(),
+            max_uncompressed_bytes,
+            Some(context.memory),
+            &mut scratch,
+        );
+    }
     let mut vector_count = 0usize;
     for entry in &index.entries {
         context.checkpoint()?;
@@ -1844,6 +1953,9 @@ pub(super) fn read_sidecar_records_by_sorted_ids(
             ));
         }
         return Ok(());
+    }
+    if ids.len() > 1 {
+        presize_for_sorted_ids(&index, ids, max_uncompressed_bytes, memory, scratch);
     }
     let mut cursor = 0usize;
     while cursor < ids.len() {
@@ -2151,6 +2263,96 @@ mod decoder_tests {
         assert_eq!(grown.len(), 256);
         assert_eq!(scratch.decoded.capacity(), 256);
         assert_eq!(ledger.snapshot().used_bytes, 256);
+        drop(scratch);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn presize_helpers_reuse_allocations_and_respect_tight_budgets() {
+        use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+        let budget = NonZeroUsize::new(4096).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "metadata scratch", budget);
+        let mut scratch = MetadataBlockScratch::default();
+
+        // Cross-segment hint ignores ranges past BLOCK_TARGET_BYTES.
+        presize_payload_hint(
+            &mut scratch,
+            (BLOCK_TARGET_BYTES as u64) + 1,
+            u64::MAX,
+            Some(&account),
+        );
+        assert_eq!(scratch.payload.capacity(), 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Best-effort hint skips growth cleanly when budget is tight.
+        let held = account.reserve(4000).unwrap();
+        presize_payload_hint(&mut scratch, 1024, u64::MAX, Some(&account));
+        assert_eq!(scratch.payload.capacity(), 0);
+        drop(held);
+
+        // Small range reserves exact payload upper bound (`length - HEADER_BYTES`).
+        presize_payload_hint(&mut scratch, 512, u64::MAX, Some(&account));
+        let expected_hint = 512 - HEADER_BYTES;
+        assert_eq!(scratch.payload.capacity(), expected_hint);
+        assert_eq!(ledger.snapshot().used_bytes, expected_hint);
+
+        // Multi-block RAW entries do not reserve `decoded`, and keep one `payload` allocation.
+        let mut raw_a = make_entry(1);
+        raw_a.codec = CODEC_RAW;
+        raw_a.compressed_len = 300;
+        raw_a.uncompressed_len = 300;
+        let mut raw_b = make_entry(1);
+        raw_b.codec = CODEC_RAW;
+        raw_b.compressed_len = 600;
+        raw_b.uncompressed_len = 600;
+        presize_for_entries(
+            [&raw_a, &raw_b].into_iter(),
+            4096,
+            Some(&account),
+            &mut scratch,
+        );
+        let payload_ptr = scratch.payload.as_ptr();
+        assert_eq!(scratch.payload.capacity(), 600);
+        assert_eq!(scratch.decoded.capacity(), 0);
+        let reused = prepare_buffer(
+            &mut scratch.payload,
+            &mut scratch.payload_memory,
+            500,
+            Some(&account),
+        )
+        .unwrap()
+        .as_ptr();
+        assert_eq!(reused, payload_ptr);
+
+        // ZSTD entries reserve `decoded` once to the largest matched block.
+        let mut zstd_a = make_entry(1);
+        zstd_a.codec = CODEC_ZSTD;
+        zstd_a.compressed_len = 250;
+        zstd_a.uncompressed_len = 1000;
+        let mut zstd_b = make_entry(1);
+        zstd_b.codec = CODEC_ZSTD;
+        zstd_b.compressed_len = 400;
+        zstd_b.uncompressed_len = 1500;
+        presize_for_entries(
+            [&zstd_a, &zstd_b].into_iter(),
+            4096,
+            Some(&account),
+            &mut scratch,
+        );
+        let decoded_ptr = scratch.decoded.as_ptr();
+        assert_eq!(scratch.decoded.capacity(), 1500);
+        let decoded_reused = prepare_buffer(
+            &mut scratch.decoded,
+            &mut scratch.decoded_memory,
+            1000,
+            Some(&account),
+        )
+        .unwrap()
+        .as_ptr();
+        assert_eq!(decoded_reused, decoded_ptr);
+        assert_eq!(ledger.snapshot().used_bytes, 600 + 1500);
+
         drop(scratch);
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }

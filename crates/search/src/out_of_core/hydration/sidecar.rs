@@ -93,6 +93,33 @@ pub(in crate::out_of_core) fn load(
     let mut values = Vec::<SidecarHit>::with_capacity(routes.len());
     let mut used = 0u64;
     let mut metadata_scratch = super::super::metadata_blocks::MetadataBlockScratch::default();
+    let mut max_small_blocks_range = 0u64;
+    let mut blocks_segments = 0usize;
+    let mut prev_segment = None;
+    for &((layer, segment_id), _) in &routes {
+        if prev_segment == Some((layer, segment_id)) {
+            continue;
+        }
+        prev_segment = Some((layer, segment_id));
+        if let Some(artifact) = reader.segments.get(layer)
+            && artifact.metadata_encoding
+                == super::super::metadata_blocks::MetadataEncoding::Blocks1
+            && let Ok(layout) = SearchOutOfCoreReader::artifact_layout_range(artifact, segment_id)
+        {
+            blocks_segments += 1;
+            if layout.metadata.length <= super::super::metadata_blocks::BLOCK_TARGET_BYTES as u64 {
+                max_small_blocks_range = max_small_blocks_range.max(layout.metadata.length);
+            }
+        }
+    }
+    if blocks_segments >= 2 && max_small_blocks_range > 0 {
+        super::super::metadata_blocks::presize_payload_hint(
+            &mut metadata_scratch,
+            max_small_blocks_range,
+            reader.config.max_uncompressed_segment_bytes.get(),
+            query.map(|query| query.memory),
+        );
+    }
     let mut segment_ids = Vec::<&str>::with_capacity(routes.len().min(16));
     let mut route_cursor = 0usize;
     while route_cursor < routes.len() {
