@@ -73,10 +73,18 @@ pub(in crate::canonical) fn relationship_with_preparation(
         .checkpoint_work()
         .expect("checkpoint dictionary")
         .clone();
-    let mut header = Vec::with_capacity(25);
-    encode_varint_u64(relationship.source.0, &mut header);
-    encode_varint_u64(relationship.target.0, &mut header);
-    encode_varint_u32(relationship.rel_type.0, &mut header);
+    let (source_buf, source_len) = encode_varint_u64_array(relationship.source.0);
+    let (target_buf, target_len) = encode_varint_u64_array(relationship.target.0);
+    let (rel_type_buf, rel_type_len) = encode_varint_u32_array(relationship.rel_type.0);
+    let mut header = [0u8; 25];
+    let mut header_len = 0;
+    header[..source_len].copy_from_slice(&source_buf[..source_len]);
+    header_len += source_len;
+    header[header_len..header_len + target_len].copy_from_slice(&target_buf[..target_len]);
+    header_len += target_len;
+    header[header_len..header_len + rel_type_len].copy_from_slice(&rel_type_buf[..rel_type_len]);
+    header_len += rel_type_len;
+    let header = &header[..header_len];
     length(
         header.len() as u64,
         &relationship.properties,
@@ -91,7 +99,7 @@ pub(in crate::canonical) fn relationship_with_preparation(
         plan,
         config,
         body::Source {
-            header: &header,
+            header,
             labels: None,
             properties: &relationship.properties,
         },
