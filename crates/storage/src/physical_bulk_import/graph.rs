@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! Streaming graph physical bulk writer: canonical segments, property spill,
-//! streaming stable-ID pages, canonical adjacency, persistent property
-//! projections, schema/constraint validation, and basic statistics.
+//! streaming stable-ID pages, bounded-memory spill/merge unique-constraint
+//! verification, canonical adjacency, persistent property projections,
+//! schema/constraint validation, and basic statistics.
 
 use super::{
     OrderIndependentDigest, PhysicalBulkImportStage, PhysicalGraphImportSummary,
@@ -40,7 +41,7 @@ use crate::canonical_adjacency::{
 };
 use crate::derived_repair::DerivedArtifactBuildConfig;
 use crate::durability::durable_replace_file_retrying;
-use crate::file_io::{self as fs, OpenOptions};
+use crate::file_io::{self as fs, File, OpenOptions};
 use crate::graph_constraints::{
     validate_node_record_constraints, validate_relationship_record_constraints,
 };
@@ -69,11 +70,18 @@ use hawdb_core::{
     LabelId, PropertyDefault, RelTypeId, Result, TableKind, Value,
 };
 use hawdb_integrity::IntegrityHasher;
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const GRAPH_UNIQUE_SUBDIR_NAME: &str = ".bulk-graph-unique";
+const GRAPH_UNIQUE_RUN_HEADER: &[u8; 8] = b"HWBGU001";
+const GRAPH_UNIQUE_IO_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_GRAPH_UNIQUE_MERGE_FAN_IN: usize = 32;
+const MAX_GRAPH_UNIQUE_KEY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Completed graph generation-1 physical artifacts ready for manifest sealing.
 #[derive(Debug)]
@@ -90,11 +98,23 @@ pub struct GraphBulkOutput {
     pub(crate) summary: PhysicalGraphImportSummary,
 }
 
+struct NodeUniqueSlot {
+    ordinal: u32,
+    label_id: LabelId,
+    property: String,
+}
+
+struct RelUniqueSlot {
+    ordinal: u32,
+    rel_type_id: RelTypeId,
+    property: String,
+}
+
 /// Streams nodes and relationships directly into generation-1 canonical
-/// segments, streaming stable-ID pages, adjacency lists, and persistent
-/// property projections without WAL or Graph Delta accumulation.
+/// segments, streaming stable-ID pages, bounded-memory unique-constraint runs,
+/// adjacency lists, and persistent property projections without WAL or Graph
+/// Delta accumulation.
 pub struct GraphBulkWriter {
-    stage: Arc<PhysicalBulkImportStage>,
     directory: PathBuf,
     catalog: Catalog,
     canonical: CanonicalPreparation,
@@ -109,9 +129,13 @@ pub struct GraphBulkWriter {
     rel_digest: OrderIndependentDigest,
     relationship_property_indexes: BTreeSet<(RelTypeId, String)>,
     stable_id_writer: StableIdentityBulkStreamWriter,
-    unique_node_values: BTreeMap<(LabelId, String), BTreeSet<Value>>,
-    unique_rel_values: BTreeMap<(RelTypeId, String), BTreeSet<Value>>,
+    node_unique_slots: Vec<NodeUniqueSlot>,
+    rel_unique_slots: Vec<RelUniqueSlot>,
+    unique_checker: BoundedGraphUniqueChecker,
     poisoned: bool,
+    // Declared last so `canonical`, `stable_id_writer`, and `unique_checker`
+    // close handles and delete spill files before `PhysicalBulkImportStage::drop`.
+    stage: Arc<PhysicalBulkImportStage>,
 }
 
 impl GraphBulkWriter {
@@ -119,9 +143,9 @@ impl GraphBulkWriter {
         stage: Arc<PhysicalBulkImportStage>,
         catalog: Catalog,
         derived_config: DerivedArtifactBuildConfig,
+        graph_unique_memory_bytes: usize,
     ) -> Result<Self> {
         let directory = stage.staging_dir().to_path_buf();
-        fs::create_dir_all(&directory)?;
         let canonical_path =
             directory.join(canonical_artifact_generation_file(BULK_IMPORT_GENERATION));
         let spill_path = directory.join(property_spill_artifact_generation_file(
@@ -151,22 +175,47 @@ impl GraphBulkWriter {
         )
         .map_err(HawDBError::from_storage_error)?;
 
-        let mut unique_node_values = BTreeMap::new();
+        let mut node_unique_slots = Vec::new();
+        let mut rel_unique_slots = Vec::new();
+        let mut unique_descriptions = Vec::new();
         for constraint in catalog.unique_constraints() {
             if let ConstraintSubject::Node(label_id) = constraint.subject {
-                unique_node_values.insert((label_id, constraint.property.clone()), BTreeSet::new());
+                let ordinal = u32::try_from(unique_descriptions.len()).map_err(|_| {
+                    HawDBError::Storage("unique constraint count exceeds u32".to_string())
+                })?;
+                let label_name = catalog.label_name(label_id).unwrap_or("<unknown>");
+                unique_descriptions.push(format!(":{label_name}({})", constraint.property));
+                node_unique_slots.push(NodeUniqueSlot {
+                    ordinal,
+                    label_id,
+                    property: constraint.property.clone(),
+                });
             }
         }
-        let mut unique_rel_values = BTreeMap::new();
         for constraint in catalog.relationship_unique_constraints() {
             if let ConstraintSubject::Relationship(rel_type_id) = constraint.subject {
-                unique_rel_values
-                    .insert((rel_type_id, constraint.property.clone()), BTreeSet::new());
+                let ordinal = u32::try_from(unique_descriptions.len()).map_err(|_| {
+                    HawDBError::Storage("unique constraint count exceeds u32".to_string())
+                })?;
+                let rel_type_name = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+                unique_descriptions.push(format!(
+                    "relationship :{rel_type_name}({})",
+                    constraint.property
+                ));
+                rel_unique_slots.push(RelUniqueSlot {
+                    ordinal,
+                    rel_type_id,
+                    property: constraint.property.clone(),
+                });
             }
         }
+        let unique_checker = BoundedGraphUniqueChecker::new(
+            Arc::clone(&stage),
+            graph_unique_memory_bytes,
+            unique_descriptions,
+        );
 
         Ok(Self {
-            stage,
             directory,
             catalog,
             canonical,
@@ -181,9 +230,11 @@ impl GraphBulkWriter {
             rel_digest: OrderIndependentDigest::default(),
             relationship_property_indexes: BTreeSet::new(),
             stable_id_writer,
-            unique_node_values,
-            unique_rel_values,
+            node_unique_slots,
+            rel_unique_slots,
+            unique_checker,
             poisoned: false,
+            stage,
         })
     }
 
@@ -282,29 +333,22 @@ impl GraphBulkWriter {
         };
         validate_node_record_constraints(&self.catalog, &node)?;
 
-        // Check all declared unique constraints BEFORE appending to canonical storage.
-        let mut unique_inserts: Vec<((LabelId, String), Value)> = Vec::new();
-        if !self.unique_node_values.is_empty() {
-            for &lid in &node.labels {
-                for ((constraint_lid, prop), seen) in &self.unique_node_values {
-                    if *constraint_lid != lid {
-                        continue;
-                    }
-                    let Some(value) = node.properties.get(prop) else {
-                        continue;
-                    };
-                    if value == &Value::Null {
-                        continue;
-                    }
-                    if seen.contains(value) {
-                        let label_name = self.catalog.label_name(lid).unwrap_or("<unknown>");
-                        return Err(HawDBError::Storage(format!(
-                            "unique constraint violation on :{label_name}({prop}) for node {}",
-                            id.0
-                        )));
-                    }
-                    unique_inserts.push(((lid, prop.clone()), value.clone()));
+        // Encode & pre-check active in-memory unique chunk BEFORE appending.
+        let mut unique_keys = Vec::new();
+        if !self.node_unique_slots.is_empty() {
+            for slot in &self.node_unique_slots {
+                if !node.labels.contains(&slot.label_id) {
+                    continue;
                 }
+                let Some(value) = node.properties.get(&slot.property) else {
+                    continue;
+                };
+                if value == &Value::Null {
+                    continue;
+                }
+                let key = encode_unique_constraint_key(slot.ordinal, value)?;
+                self.unique_checker.check_in_active_chunk(&key)?;
+                unique_keys.push(key);
             }
         }
 
@@ -321,17 +365,17 @@ impl GraphBulkWriter {
             self.poisoned = true;
             return Err(HawDBError::from_storage_error(error));
         }
+        if !unique_keys.is_empty()
+            && let Err(error) = self.unique_checker.insert_keys(unique_keys)
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
 
-        // Commit in-memory counters, uniqueness tracking, and digest ONLY after
-        // physical appends succeed.
+        // Commit in-memory counters and digest ONLY after physical appends succeed.
         self.next_node_id = next_node_id;
         for &lid in &node.labels {
             *self.label_counts.entry(lid).or_insert(0) += 1;
-        }
-        for (key, value) in unique_inserts {
-            if let Some(seen) = self.unique_node_values.get_mut(&key) {
-                seen.insert(value);
-            }
         }
         self.node_digest.add_digest(digest);
         Ok(id)
@@ -415,25 +459,21 @@ impl GraphBulkWriter {
         };
         validate_relationship_record_constraints(&self.catalog, &relationship)?;
 
-        let mut unique_inserts: Vec<((RelTypeId, String), Value)> = Vec::new();
-        if !self.unique_rel_values.is_empty() {
-            for ((constraint_tid, prop), seen) in &self.unique_rel_values {
-                if *constraint_tid != rel_type_id {
+        let mut unique_keys = Vec::new();
+        if !self.rel_unique_slots.is_empty() {
+            for slot in &self.rel_unique_slots {
+                if slot.rel_type_id != rel_type_id {
                     continue;
                 }
-                let Some(value) = relationship.properties.get(prop) else {
+                let Some(value) = relationship.properties.get(&slot.property) else {
                     continue;
                 };
                 if value == &Value::Null {
                     continue;
                 }
-                if seen.contains(value) {
-                    return Err(HawDBError::Storage(format!(
-                        "relationship unique constraint violation on :{rel_type}({prop}) for relationship {}",
-                        id.0
-                    )));
-                }
-                unique_inserts.push(((rel_type_id, prop.clone()), value.clone()));
+                let key = encode_unique_constraint_key(slot.ordinal, value)?;
+                self.unique_checker.check_in_active_chunk(&key)?;
+                unique_keys.push(key);
             }
         }
 
@@ -453,25 +493,31 @@ impl GraphBulkWriter {
             self.poisoned = true;
             return Err(HawDBError::from_storage_error(error));
         }
+        if !unique_keys.is_empty()
+            && let Err(error) = self.unique_checker.insert_keys(unique_keys)
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
 
-        // Commit in-memory counters, uniqueness tracking, and digest ONLY after
-        // physical appends succeed.
+        // Commit in-memory counters and digest ONLY after physical appends succeed.
         self.next_rel_id = next_rel_id;
         *self.rel_type_counts.entry(rel_type_id).or_insert(0) += 1;
-        for (key, value) in unique_inserts {
-            if let Some(seen) = self.unique_rel_values.get_mut(&key) {
-                seen.insert(value);
-            }
-        }
         self.rel_digest.add_digest(digest);
         Ok(id)
     }
 
-    /// Finishes canonical segments, streamed stable-ID pages, canonical
-    /// adjacency, and persistent property projections in bounded RAM.
+    /// Finishes canonical segments, verifies bounded-memory unique constraints
+    /// across spill runs, finalizes streamed stable-ID pages, and builds
+    /// canonical adjacency and persistent property projections in bounded RAM.
     pub fn finish(mut self) -> Result<GraphBulkOutput> {
         self.ensure_not_poisoned()?;
         self.finish_nodes()?;
+
+        // Verify all declared node and relationship UNIQUE constraints across
+        // all spill runs before finalizing downstream derived artifacts.
+        self.unique_checker.finish()?;
+
         let (canonical_manifest, spill_output) = self
             .canonical
             .finish(&self.work)
@@ -839,6 +885,481 @@ impl GraphBulkWriter {
             property_projection_manifest,
             summary,
         })
+    }
+}
+
+/// Bounded-memory external spill/merge verifier for graph `UNIQUE` constraints
+/// across nodes and relationships.
+struct BoundedGraphUniqueChecker {
+    stage: Arc<PhysicalBulkImportStage>,
+    memory_budget_bytes: usize,
+    descriptions: Vec<String>,
+    chunk: BTreeSet<Vec<u8>>,
+    chunk_bytes: usize,
+    spill_runs: Vec<PathBuf>,
+    run_seq: usize,
+}
+
+impl BoundedGraphUniqueChecker {
+    fn new(
+        stage: Arc<PhysicalBulkImportStage>,
+        memory_budget_bytes: usize,
+        descriptions: Vec<String>,
+    ) -> Self {
+        Self {
+            stage,
+            memory_budget_bytes,
+            descriptions,
+            chunk: BTreeSet::new(),
+            chunk_bytes: 0,
+            spill_runs: Vec::new(),
+            run_seq: 0,
+        }
+    }
+
+    fn duplicate_error(&self, key: &[u8]) -> HawDBError {
+        let desc = key
+            .get(..4)
+            .and_then(|prefix| <[u8; 4]>::try_from(prefix).ok())
+            .map(u32::from_be_bytes)
+            .and_then(|ordinal| self.descriptions.get(ordinal as usize))
+            .map(String::as_str)
+            .unwrap_or("<unknown>");
+        HawDBError::Storage(format!("unique constraint violation on {desc}"))
+    }
+
+    fn check_in_active_chunk(&self, key: &[u8]) -> Result<()> {
+        if self.chunk.contains(key) {
+            return Err(self.duplicate_error(key));
+        }
+        Ok(())
+    }
+
+    fn insert_keys(&mut self, keys: Vec<Vec<u8>>) -> Result<()> {
+        for key in keys {
+            if self.chunk.contains(&key) {
+                return Err(self.duplicate_error(&key));
+            }
+            let entry_bytes = key
+                .len()
+                .saturating_add(std::mem::size_of::<Vec<u8>>())
+                .saturating_add(64);
+            if !self.chunk.is_empty()
+                && self.chunk_bytes.saturating_add(entry_bytes) > self.memory_budget_bytes
+            {
+                self.spill_chunk()?;
+            }
+            self.chunk_bytes = self.chunk_bytes.saturating_add(entry_bytes);
+            self.chunk.insert(key);
+        }
+        Ok(())
+    }
+
+    fn spill_chunk(&mut self) -> Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let spill_dir = self.stage.ensure_session_subdir(GRAPH_UNIQUE_SUBDIR_NAME)?;
+        let run_path = spill_dir.join(format!("unique_run_{}.hawdb", self.run_seq));
+        self.run_seq += 1;
+        let mut writer = UniqueSpillRunWriter::create(run_path.clone())?;
+        // `BTreeSet` yields keys in strictly ascending byte order.
+        for key in std::mem::take(&mut self.chunk) {
+            writer.push(&key)?;
+        }
+        writer.finish()?;
+        self.spill_runs.push(run_path);
+        self.chunk_bytes = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if self.spill_runs.is_empty() {
+            self.chunk.clear();
+            self.chunk_bytes = 0;
+            return Ok(());
+        }
+        if !self.chunk.is_empty() {
+            self.spill_chunk()?;
+        }
+        let mut run_guard = UniqueSpillListGuard {
+            paths: std::mem::take(&mut self.spill_runs),
+        };
+        let fan_in = unique_merge_fan_in_budget(self.memory_budget_bytes);
+        let mut pass = 0usize;
+        while run_guard.paths.len() > fan_in {
+            let mut next_pass_runs = Vec::with_capacity(run_guard.paths.len().div_ceil(fan_in));
+            let mut chunk_idx = 0usize;
+            while !run_guard.paths.is_empty() {
+                let take = run_guard.paths.len().min(fan_in);
+                let batch_paths: Vec<PathBuf> = run_guard.paths.drain(..take).collect();
+                let batch_guard = UniqueSpillListGuard { paths: batch_paths };
+                if batch_guard.paths.len() == 1 {
+                    next_pass_runs.push(batch_guard.into_single());
+                    continue;
+                }
+                let spill_dir = self.stage.ensure_session_subdir(GRAPH_UNIQUE_SUBDIR_NAME)?;
+                let merged_path = spill_dir.join(format!("unique_merge_{pass}_{chunk_idx}.hawdb"));
+                chunk_idx += 1;
+                self.merge_runs_to_file(&batch_guard.paths, merged_path.clone())?;
+                drop(batch_guard);
+                next_pass_runs.push(merged_path);
+            }
+            run_guard.paths = next_pass_runs;
+            pass += 1;
+        }
+
+        // Final k-way merge detecting any cross-run duplicates.
+        let mut readers = Vec::with_capacity(run_guard.paths.len());
+        for path in &run_guard.paths {
+            readers.push(UniqueSpillRunReader::open(path)?);
+        }
+        let mut heap: BinaryHeap<Reverse<UniqueMergeHeapItem>> = BinaryHeap::new();
+        for (run_idx, reader) in readers.iter_mut().enumerate() {
+            if let Some(key) = reader.next_key()? {
+                heap.push(Reverse(UniqueMergeHeapItem { key, run_idx }));
+            }
+        }
+        let mut prev_key: Option<Vec<u8>> = None;
+        while let Some(Reverse(item)) = heap.pop() {
+            if prev_key.as_deref() == Some(item.key.as_slice()) {
+                return Err(self.duplicate_error(&item.key));
+            }
+            if let Some(next_key) = readers[item.run_idx].next_key()? {
+                heap.push(Reverse(UniqueMergeHeapItem {
+                    key: next_key,
+                    run_idx: item.run_idx,
+                }));
+            }
+            prev_key = Some(item.key);
+        }
+        drop(readers);
+        drop(run_guard);
+        self.stage.remove_session_subdir(GRAPH_UNIQUE_SUBDIR_NAME)?;
+        Ok(())
+    }
+
+    fn merge_runs_to_file(&self, input_paths: &[PathBuf], output_path: PathBuf) -> Result<()> {
+        let mut readers = Vec::with_capacity(input_paths.len());
+        for path in input_paths {
+            readers.push(UniqueSpillRunReader::open(path)?);
+        }
+        let mut heap: BinaryHeap<Reverse<UniqueMergeHeapItem>> = BinaryHeap::new();
+        for (run_idx, reader) in readers.iter_mut().enumerate() {
+            if let Some(key) = reader.next_key()? {
+                heap.push(Reverse(UniqueMergeHeapItem { key, run_idx }));
+            }
+        }
+        let mut writer = UniqueSpillRunWriter::create(output_path)?;
+        let mut prev_key: Option<Vec<u8>> = None;
+        while let Some(Reverse(item)) = heap.pop() {
+            if prev_key.as_deref() == Some(item.key.as_slice()) {
+                return Err(self.duplicate_error(&item.key));
+            }
+            if let Some(next_key) = readers[item.run_idx].next_key()? {
+                heap.push(Reverse(UniqueMergeHeapItem {
+                    key: next_key,
+                    run_idx: item.run_idx,
+                }));
+            }
+            writer.push(&item.key)?;
+            prev_key = Some(item.key);
+        }
+        writer.finish()
+    }
+}
+
+impl Drop for BoundedGraphUniqueChecker {
+    fn drop(&mut self) {
+        for path in self.spill_runs.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn unique_merge_fan_in_budget(memory_budget_bytes: usize) -> usize {
+    let per_reader = GRAPH_UNIQUE_IO_BUFFER_BYTES.saturating_mul(2);
+    (memory_budget_bytes / per_reader).clamp(2, MAX_GRAPH_UNIQUE_MERGE_FAN_IN)
+}
+
+struct UniqueSpillListGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl UniqueSpillListGuard {
+    fn into_single(mut self) -> PathBuf {
+        self.paths.pop().expect("single unique spill run path")
+    }
+}
+
+impl Drop for UniqueSpillListGuard {
+    fn drop(&mut self) {
+        for path in self.paths.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct UniqueMergeHeapItem {
+    key: Vec<u8>,
+    run_idx: usize,
+}
+
+impl PartialEq for UniqueMergeHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.run_idx == other.run_idx
+    }
+}
+
+impl Eq for UniqueMergeHeapItem {}
+
+impl PartialOrd for UniqueMergeHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UniqueMergeHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.run_idx.cmp(&other.run_idx))
+    }
+}
+
+struct UniqueSpillRunWriter {
+    path: PathBuf,
+    out: Option<BufWriter<File>>,
+    count: u64,
+    completed: bool,
+}
+
+impl UniqueSpillRunWriter {
+    fn create(path: PathBuf) -> Result<Self> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut out = BufWriter::with_capacity(GRAPH_UNIQUE_IO_BUFFER_BYTES, file);
+        let mut writer = Self {
+            path,
+            out: None,
+            count: 0,
+            completed: false,
+        };
+        out.write_all(GRAPH_UNIQUE_RUN_HEADER)?;
+        writer.out = Some(out);
+        Ok(writer)
+    }
+
+    fn push(&mut self, key: &[u8]) -> Result<()> {
+        let len = u32::try_from(key.len()).map_err(|_| {
+            HawDBError::Storage("graph unique constraint key length exceeds u32".to_string())
+        })?;
+        if len == 0 || key.len() > MAX_GRAPH_UNIQUE_KEY_BYTES {
+            return Err(HawDBError::Storage(format!(
+                "graph unique constraint key length {} outside valid bounds",
+                key.len()
+            )));
+        }
+        let out = self.out.as_mut().expect("unique spill writer open");
+        out.write_all(&len.to_le_bytes())?;
+        out.write_all(key)?;
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("graph unique spill count overflow".to_string()))?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        let mut out = self.out.take().expect("unique spill writer open");
+        out.write_all(&0u32.to_le_bytes())?;
+        out.write_all(&self.count.to_le_bytes())?;
+        out.flush()?;
+        drop(out);
+        self.completed = true;
+        Ok(())
+    }
+}
+
+impl Drop for UniqueSpillRunWriter {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.out.take();
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct UniqueSpillRunReader {
+    reader: BufReader<File>,
+    keys_read: u64,
+    eof: bool,
+}
+
+impl UniqueSpillRunReader {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let mut reader = BufReader::with_capacity(GRAPH_UNIQUE_IO_BUFFER_BYTES, file);
+        let mut header = [0u8; 8];
+        reader.read_exact(&mut header)?;
+        if &header != GRAPH_UNIQUE_RUN_HEADER {
+            return Err(HawDBError::Storage(
+                "corrupt bulk graph unique spill run header".to_string(),
+            ));
+        }
+        Ok(Self {
+            reader,
+            keys_read: 0,
+            eof: false,
+        })
+    }
+
+    fn next_key(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.eof {
+            return Ok(None);
+        }
+        let mut len_bytes = [0u8; 4];
+        self.reader.read_exact(&mut len_bytes).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Storage(format!(
+                    "truncated bulk graph unique spill key length: {error}"
+                ))
+            })
+        })?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        if len == 0 {
+            let mut count_bytes = [0u8; 8];
+            self.reader.read_exact(&mut count_bytes).map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "truncated bulk graph unique spill trailer: {error}"
+                    ))
+                })
+            })?;
+            let expected = u64::from_le_bytes(count_bytes);
+            if expected != self.keys_read {
+                return Err(HawDBError::Storage(format!(
+                    "corrupt bulk graph unique spill count: expected {expected}, read {}",
+                    self.keys_read
+                )));
+            }
+            let mut trailing = [0u8; 1];
+            if self.reader.read(&mut trailing)? != 0 {
+                return Err(HawDBError::Storage(
+                    "corrupt bulk graph unique spill has trailing bytes after EOF trailer"
+                        .to_string(),
+                ));
+            }
+            self.eof = true;
+            return Ok(None);
+        }
+        if len > MAX_GRAPH_UNIQUE_KEY_BYTES {
+            return Err(HawDBError::Storage(format!(
+                "corrupt bulk graph unique spill key length {len} exceeds maximum {MAX_GRAPH_UNIQUE_KEY_BYTES}"
+            )));
+        }
+        let mut key = vec![0u8; len];
+        self.reader.read_exact(&mut key)?;
+        self.keys_read = self.keys_read.checked_add(1).ok_or_else(|| {
+            HawDBError::Storage("graph unique spill read count overflow".to_string())
+        })?;
+        Ok(Some(key))
+    }
+}
+
+/// Lossless canonical key encoding whose byte equality matches `Value::PartialEq`
+/// (`Value::Ord` / `f64::total_cmp` / `Decimal::cmp` / `temporal::datetime_cmp`).
+fn encode_unique_constraint_key(ordinal: u32, value: &Value) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&ordinal.to_be_bytes());
+    encode_canonical_unique_value(&mut out, value);
+    if out.len() > MAX_GRAPH_UNIQUE_KEY_BYTES {
+        return Err(HawDBError::Storage(format!(
+            "unique constraint value encodes to {} bytes, exceeding limit {MAX_GRAPH_UNIQUE_KEY_BYTES}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn encode_canonical_unique_value(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => out.push(0),
+        Value::Bool(v) => {
+            out.push(1);
+            out.push(u8::from(*v));
+        }
+        Value::Int(v) => {
+            out.push(2);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Float(v) => {
+            // `Value::Ord` compares `Float` with `f64::total_cmp`, which
+            // distinguishes `-0.0` from `+0.0` and distinct NaN bit patterns.
+            out.push(3);
+            out.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        Value::Decimal(v) => {
+            out.push(4);
+            out.extend_from_slice(&v.to_ordered_bytes());
+        }
+        Value::String(s) => {
+            out.push(5);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::Binary(b) => {
+            out.push(6);
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        Value::Vector(v) => {
+            let encoded = v.encoded();
+            out.push(7);
+            out.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+            out.extend_from_slice(encoded);
+        }
+        Value::Uuid(u) => {
+            out.push(8);
+            out.extend_from_slice(u.as_bytes());
+        }
+        Value::List(items) => {
+            out.push(9);
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                encode_canonical_unique_value(out, item);
+            }
+        }
+        Value::Map(map) => {
+            out.push(10);
+            out.extend_from_slice(&(map.len() as u64).to_le_bytes());
+            for (k, v) in map {
+                out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                encode_canonical_unique_value(out, v);
+            }
+        }
+        Value::Date(_)
+        | Value::LocalTime(_)
+        | Value::LocalDateTime(_)
+        | Value::DateTime(_)
+        | Value::Duration(_) => {
+            let kind = hawdb_core::temporal::codec::TemporalValueKind::of(value)
+                .expect("temporal values have a kind");
+            let tag = match kind {
+                hawdb_core::temporal::codec::TemporalValueKind::Date => 11u8,
+                hawdb_core::temporal::codec::TemporalValueKind::LocalTime => 12u8,
+                hawdb_core::temporal::codec::TemporalValueKind::LocalDateTime => 13u8,
+                hawdb_core::temporal::codec::TemporalValueKind::DateTime => 14u8,
+                hawdb_core::temporal::codec::TemporalValueKind::Duration => 15u8,
+            };
+            out.push(tag);
+            out.extend_from_slice(&(kind.payload_len() as u64).to_le_bytes());
+            hawdb_core::temporal::codec::encode_payload(value, out)
+                .expect("temporal values encode");
+        }
     }
 }
 

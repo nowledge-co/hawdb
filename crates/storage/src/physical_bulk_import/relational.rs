@@ -46,6 +46,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const SORT_RUN_SUBDIR_NAME: &str = ".bulk-sort-runs";
 const SORT_RUN_IO_BUFFER_BYTES: usize = 64 * 1024;
 const SORT_RUN_PAGE_TARGET_BYTES: usize = 64 * 1024;
 const SORT_RUN_HEADER: &[u8; 8] = b"HWBSR002";
@@ -145,9 +146,7 @@ impl PendingBulkPageSize {
 /// Streams relational tables directly into generation-1 overflow, row-page, and
 /// index artifacts with bounded memory and zero WAL / live-overlay overhead.
 pub struct RelationalBulkWriter {
-    stage: Arc<PhysicalBulkImportStage>,
     directory: PathBuf,
-    spill_dir: PathBuf,
     tables: BTreeMap<String, RegisteredTableState>,
     overflow_writer: StreamingOverflowBulkWriter,
     page_writer: StreamingRowPageBulkWriter,
@@ -159,6 +158,9 @@ pub struct RelationalBulkWriter {
     validate_foreign_keys: bool,
     table_ordinal: usize,
     poisoned: bool,
+    // Declared last so `overflow_writer` and `page_writer` close their open
+    // file handles before `PhysicalBulkImportStage::drop` runs on abort.
+    stage: Arc<PhysicalBulkImportStage>,
 }
 
 impl RelationalBulkWriter {
@@ -248,12 +250,8 @@ impl RelationalBulkWriter {
             options.row_page_config,
         )
         .map_err(HawDBError::from_storage_error)?;
-        let spill_dir = directory.join(".bulk-sort-runs");
-
         Ok(Self {
-            stage,
             directory,
-            spill_dir,
             tables,
             overflow_writer,
             page_writer,
@@ -265,6 +263,7 @@ impl RelationalBulkWriter {
             validate_foreign_keys: options.validate_foreign_keys,
             table_ordinal: 0,
             poisoned: false,
+            stage,
         })
     }
 
@@ -349,7 +348,6 @@ impl RelationalBulkWriter {
         self.ensure_not_poisoned()?;
         let stage = self.stage;
         let directory = self.directory;
-        let spill_dir = self.spill_dir;
         let overflow_pub_config = self.overflow_publication_config;
         let row_page_config = self.row_page_config;
         let index_shadow_config = self.index_shadow_config;
@@ -449,16 +447,7 @@ impl RelationalBulkWriter {
             )?;
         }
 
-        match fs::remove_dir_all(&spill_dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(HawDBError::Storage(format!(
-                    "failed to remove bulk sort spill directory {}: {error}",
-                    spill_dir.display()
-                )));
-            }
-        }
+        stage.remove_session_subdir(SORT_RUN_SUBDIR_NAME)?;
 
         Ok(RelationalBulkOutput {
             stage,
@@ -827,8 +816,11 @@ impl UnorderedTableBulkWriter<'_> {
                 )));
             }
         }
-        fs::create_dir_all(&self.writer.spill_dir)?;
-        let run_path = self.writer.spill_dir.join(format!(
+        let spill_dir = self
+            .writer
+            .stage
+            .ensure_session_subdir(SORT_RUN_SUBDIR_NAME)?;
+        let run_path = spill_dir.join(format!(
             "table_{}_run_{}.hawdb",
             self.table_ordinal,
             self.spill_runs.len()
@@ -944,7 +936,11 @@ impl UnorderedTableBulkWriter<'_> {
                         next_pass_runs.push(batch_guard.into_single());
                         continue;
                     }
-                    let merged_path = self.writer.spill_dir.join(format!(
+                    let spill_dir = self
+                        .writer
+                        .stage
+                        .ensure_session_subdir(SORT_RUN_SUBDIR_NAME)?;
+                    let merged_path = spill_dir.join(format!(
                         "table_{}_merge_{pass}_{chunk_idx}.hawdb",
                         self.table_ordinal
                     ));

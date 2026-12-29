@@ -44,7 +44,8 @@ pub use hawdb_storage::physical_bulk_import::{
     GraphBulkOutput, GraphBulkWriter, OrderIndependentDigest, PhysicalBulkImportOptions,
     PhysicalBulkImportReport, PhysicalBulkImportSealer, PhysicalGraphImportSummary,
     PhysicalTableImportSummary, PresortedTableBulkWriter, RelationalBulkOutput,
-    RelationalBulkWriter, UnorderedTableBulkWriter, DEFAULT_RELATIONAL_SORT_MEMORY_BYTES,
+    RelationalBulkWriter, UnorderedTableBulkWriter, DEFAULT_GRAPH_UNIQUE_MEMORY_BYTES,
+    DEFAULT_RELATIONAL_SORT_MEMORY_BYTES,
 };
 
 /// Builder that collects relational/graph DDL schemas and starts a concurrent

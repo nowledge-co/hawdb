@@ -689,6 +689,104 @@ fn hardening_empty_existing_dir_symlinks_session_mismatch_and_reopen_modes() {
     }
     std::fs::remove_dir_all(&retry_dir).unwrap();
 
+    // 2b. Abort on existing empty dir preserves an unrelated sentinel created
+    //     after `into_writers()`, cleans only session-owned artifacts, and
+    //     refuses retry on the now non-empty target.
+    let sentinel_dir = unique_test_dir("empty-existing-sentinel");
+    std::fs::create_dir_all(&sentinel_dir).unwrap();
+    let sentinel_sub = sentinel_dir.join("external_app_data");
+    let sentinel_file = sentinel_sub.join("sentinel.txt");
+    {
+        let mut builder =
+            PhysicalBulkImportBuilder::new(&sentinel_dir, PhysicalBulkImportOptions::default());
+        builder
+            .execute_sql_ddl("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL, v TEXT)")
+            .unwrap();
+        let (mut rel, _graph, _sealer) = builder.into_writers().unwrap();
+        let mut t = rel.begin_table_presorted("t").unwrap();
+        t.push_row(vec![
+            RelationalValue::BigInt(1),
+            RelationalValue::Text("A".repeat(6_000)),
+        ])
+        .unwrap();
+        // Unrelated component creates a file in a subdirectory after lease acquisition.
+        std::fs::create_dir_all(&sentinel_sub).unwrap();
+        std::fs::write(&sentinel_file, b"must-survive-abort").unwrap();
+        // Abort by dropping without finish/seal.
+    }
+    assert_eq!(
+        std::fs::read(&sentinel_file).unwrap(),
+        b"must-survive-abort",
+        "abort cleanup must never remove unrelated files or subdirectories"
+    );
+    assert!(
+        !sentinel_dir
+            .join("relational-overflow-1.extents.hawdb")
+            .exists(),
+        "session-owned overflow artifact must be cleaned on abort"
+    );
+    assert!(
+        !sentinel_dir
+            .join("relational-overflow-1.extents.hawdb.tmp")
+            .exists(),
+        "session-owned overflow tmp must be cleaned on abort"
+    );
+    // Retrying on the non-empty directory must fail closed and preserve sentinel.
+    assert!(
+        PhysicalBulkImportBuilder::new(&sentinel_dir, PhysicalBulkImportOptions::default())
+            .into_writers()
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(&sentinel_file).unwrap(),
+        b"must-survive-abort"
+    );
+    std::fs::remove_dir_all(&sentinel_dir).unwrap();
+
+    // 2c. Directory replacement after `into_writers()`: abort cleanup detects
+    //     changed native directory identity, retains evidence, and never deletes
+    //     the replacement directory or its contents; sealing also fails closed.
+    #[cfg(unix)]
+    {
+        let target_dir = unique_test_dir("empty-existing-replaced");
+        let moved_dir = unique_test_dir("empty-existing-moved");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let replacement_sub = target_dir.join("replacement_sub");
+        let replacement_sentinel = replacement_sub.join("keep.txt");
+        {
+            let mut builder =
+                PhysicalBulkImportBuilder::new(&target_dir, PhysicalBulkImportOptions::default());
+            builder
+                .execute_sql_ddl("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL)")
+                .unwrap();
+            let (mut rel, graph, sealer) = builder.into_writers().unwrap();
+            let mut t = rel.begin_table_presorted("t").unwrap();
+            t.push_row(vec![RelationalValue::BigInt(1)]).unwrap();
+            t.finish().unwrap();
+            let rel_out = rel.finish().unwrap();
+            let graph_out = graph.finish().unwrap();
+
+            // Replace `target_dir` at the saved pathname before seal/drop.
+            std::fs::rename(&target_dir, &moved_dir).unwrap();
+            std::fs::create_dir_all(&replacement_sub).unwrap();
+            std::fs::write(&replacement_sentinel, b"replacement-data").unwrap();
+
+            // Sealing into the replaced directory must fail closed.
+            assert!(sealer.seal(rel_out, graph_out).is_err());
+        }
+        assert_eq!(
+            std::fs::read(&replacement_sentinel).unwrap(),
+            b"replacement-data",
+            "abort cleanup must never touch a replacement directory at the saved path"
+        );
+        assert!(
+            !target_dir.join("manifest.hawdb").exists(),
+            "seal must not write manifest into replacement directory"
+        );
+        std::fs::remove_dir_all(&target_dir).unwrap();
+        std::fs::remove_dir_all(&moved_dir).unwrap();
+    }
+
     // 3. Symlink to empty dir is refused on Unix.
     #[cfg(unix)]
     {
@@ -1077,10 +1175,148 @@ fn parallel_three_plane_embedded_store_open_with_search_projection() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-#[cfg(feature = "nowledge-integration")]
+#[test]
+fn graph_unique_constraints_spill_and_detect_duplicates_across_runs_for_nodes_and_relationships() {
+    // 1. Node UNIQUE duplicate separated across >60 spill runs under a tiny 4 KiB budget.
+    {
+        let dir = unique_test_dir("graph-unique-node-dup");
+        let opts = PhysicalBulkImportOptions {
+            graph_unique_memory_bytes: NonZeroUsize::new(4 * 1024).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let mut builder = PhysicalBulkImportBuilder::new(&dir, opts);
+        builder
+            .execute_cypher_ddl("CREATE NODE TABLE Doc (id STRING NOT NULL, PRIMARY KEY (id))")
+            .unwrap();
+        let (rel, mut graph, sealer) = builder.into_writers().unwrap();
+        let pad = "P".repeat(1000);
+        for i in 0..250usize {
+            graph
+                .push_node(
+                    &["Doc"],
+                    BTreeMap::from([("id".into(), Value::String(format!("doc-{i:06}-{pad}")))]),
+                )
+                .unwrap();
+        }
+        // Duplicate of node #0 pushed after node #0 has long been spilled to disk.
+        graph
+            .push_node(
+                &["Doc"],
+                BTreeMap::from([("id".into(), Value::String(format!("doc-000000-{pad}")))]),
+            )
+            .unwrap();
+        let err = graph.finish().unwrap_err().to_string();
+        assert!(
+            err.to_ascii_lowercase().contains("unique"),
+            "expected cross-run node unique violation, got: {err}"
+        );
+        drop(rel);
+        drop(sealer);
+        assert!(!dir.exists());
+    }
+
+    // 2. Relationship UNIQUE duplicate separated across >60 spill runs under a tiny 4 KiB budget.
+    {
+        let dir = unique_test_dir("graph-unique-rel-dup");
+        let opts = PhysicalBulkImportOptions {
+            graph_unique_memory_bytes: NonZeroUsize::new(4 * 1024).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let mut builder = PhysicalBulkImportBuilder::new(&dir, opts);
+        builder
+            .execute_cypher_ddl("CREATE CONSTRAINT ON -[:TAGGED(token)]-> ASSERT UNIQUE")
+            .unwrap();
+        let (rel, mut graph, sealer) = builder.into_writers().unwrap();
+        let n1 = graph.push_node(&["Item"], BTreeMap::new()).unwrap();
+        let n2 = graph.push_node(&["Item"], BTreeMap::new()).unwrap();
+        let pad = "R".repeat(1000);
+        for i in 0..250usize {
+            graph
+                .push_relationship(
+                    n1,
+                    n2,
+                    "TAGGED",
+                    BTreeMap::from([("token".into(), Value::String(format!("tok-{i:06}-{pad}")))]),
+                )
+                .unwrap();
+        }
+        // Duplicate of relationship #0 pushed after spill.
+        graph
+            .push_relationship(
+                n1,
+                n2,
+                "TAGGED",
+                BTreeMap::from([("token".into(), Value::String(format!("tok-000000-{pad}")))]),
+            )
+            .unwrap();
+        let err = graph.finish().unwrap_err().to_string();
+        assert!(
+            err.to_ascii_lowercase().contains("unique"),
+            "expected cross-run relationship unique violation, got: {err}"
+        );
+        drop(rel);
+        drop(sealer);
+        assert!(!dir.exists());
+    }
+
+    // 3. Valid distinct nodes + relationships across multi-pass spill/merge under 8 KiB budget.
+    {
+        let dir = unique_test_dir("graph-unique-valid-multipass");
+        let opts = PhysicalBulkImportOptions {
+            graph_unique_memory_bytes: NonZeroUsize::new(8 * 1024).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let mut builder = PhysicalBulkImportBuilder::new(&dir, opts);
+        builder
+            .execute_cypher_ddl("CREATE NODE TABLE Doc (id STRING NOT NULL, PRIMARY KEY (id))")
+            .unwrap();
+        builder
+            .execute_cypher_ddl("CREATE CONSTRAINT ON -[:TAGGED(token)]-> ASSERT UNIQUE")
+            .unwrap();
+        let (rel, mut graph, sealer) = builder.into_writers().unwrap();
+        let pad = "U".repeat(1000);
+        let mut ids = Vec::with_capacity(300);
+        for step in 0..300usize {
+            let i = (step * 173) % 300;
+            let nid = graph
+                .push_node(
+                    &["Doc"],
+                    BTreeMap::from([("id".into(), Value::String(format!("doc-{i:06}-{pad}")))]),
+                )
+                .unwrap();
+            ids.push(nid);
+        }
+        for step in 0..300usize {
+            let i = (step * 197) % 300;
+            graph
+                .push_relationship(
+                    ids[step],
+                    ids[(step + 1) % ids.len()],
+                    "TAGGED",
+                    BTreeMap::from([("token".into(), Value::String(format!("tok-{i:06}-{pad}")))]),
+                )
+                .unwrap();
+        }
+        sealer
+            .seal(rel.finish().unwrap(), graph.finish().unwrap())
+            .unwrap();
+        assert!(!dir.join(".bulk-graph-unique").exists());
+
+        let mut db = Database::open(&dir).unwrap();
+        assert_eq!(
+            sql_scalar_i64(db.query("MATCH (d:Doc) RETURN count(d)").unwrap()),
+            300
+        );
+        assert_eq!(
+            sql_scalar_i64(db.query("MATCH ()-[r:TAGGED]->() RETURN count(r)").unwrap()),
+            300
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[test]
 fn apply_schema_migration_registries_and_column_defaults_reopen_idempotently() {
-    use crate::embedded_store::{EmbeddedStore, EmbeddedStoreOpenOptions, GraphMode};
     use crate::{SchemaMigration, SchemaMigrationRegistry};
 
     let root = unique_test_dir("registries");
@@ -1154,50 +1390,92 @@ fn apply_schema_migration_registries_and_column_defaults_reopen_idempotently() {
     );
     drop(ro_db);
 
-    let options = EmbeddedStoreOpenOptions::graph_only(&graph_dir, GraphMode::WritableCutover)
-        .with_database_config(ooc_authoritative_config())
-        .with_system_schema_registry(sql_registry)
-        .with_system_schema_registry(graph_registry);
-    let (mut store, report) = EmbeddedStore::open_with_options(options).unwrap();
-    for upgrade in &report.system_schema_upgrades {
-        assert!(
-            upgrade.applied_versions.is_empty(),
-            "expected no pending migrations for {}, got {:?}",
-            upgrade.owner,
-            upgrade.applied_versions
+    // Feature-independent idempotent registry + property default check on `Database`.
+    #[cfg(not(feature = "nowledge-integration"))]
+    {
+        let mut db = Database::open_with_config(&graph_dir, ooc_authoritative_config()).unwrap();
+        let reports = db
+            .apply_schema_migration_registries(&[sql_registry.clone(), graph_registry.clone()])
+            .unwrap();
+        for report in &reports {
+            assert!(
+                report.applied_versions.is_empty(),
+                "expected no pending migrations for {}, got {:?}",
+                report.owner,
+                report.applied_versions
+            );
+        }
+        assert_eq!(
+            db.commit_epoch().unwrap(),
+            1,
+            "idempotent reopen with matching registries must not advance commit_epoch"
+        );
+        assert_eq!(
+            single_scalar_value(
+                db.query("MATCH (m:Memory {id: 'm1'}) RETURN m.pagerank_score")
+                    .unwrap()
+            ),
+            Value::Float(1.5)
+        );
+        db.query("CREATE (:Memory {id: 'm2'})").unwrap();
+        assert_eq!(
+            single_scalar_value(
+                db.query("MATCH (m:Memory {id: 'm2'}) RETURN m.pagerank_score")
+                    .unwrap()
+            ),
+            Value::Float(0.0)
         );
     }
-    assert_eq!(
-        store.graph_mut().database_mut().commit_epoch().unwrap(),
-        1,
-        "idempotent reopen with matching registries must not advance commit_epoch"
-    );
-    assert_eq!(
-        single_scalar_value(
-            store
-                .graph_mut()
-                .database_mut()
-                .query("MATCH (m:Memory {id: 'm1'}) RETURN m.pagerank_score")
-                .unwrap()
-        ),
-        Value::Float(1.5)
-    );
-    // Verify newly created Memory without pagerank_score receives the declared default 0.0.
-    store
-        .graph_mut()
-        .database_mut()
-        .query("CREATE (:Memory {id: 'm2'})")
-        .unwrap();
-    assert_eq!(
-        single_scalar_value(
-            store
-                .graph_mut()
-                .database_mut()
-                .query("MATCH (m:Memory {id: 'm2'}) RETURN m.pagerank_score")
-                .unwrap()
-        ),
-        Value::Float(0.0)
-    );
-    drop(store);
+
+    // Integration-enabled `EmbeddedStore` idempotency check.
+    #[cfg(feature = "nowledge-integration")]
+    {
+        use crate::embedded_store::{EmbeddedStore, EmbeddedStoreOpenOptions, GraphMode};
+        let options = EmbeddedStoreOpenOptions::graph_only(&graph_dir, GraphMode::WritableCutover)
+            .with_database_config(ooc_authoritative_config())
+            .with_system_schema_registry(sql_registry)
+            .with_system_schema_registry(graph_registry);
+        let (mut store, report) = EmbeddedStore::open_with_options(options).unwrap();
+        for upgrade in &report.system_schema_upgrades {
+            assert!(
+                upgrade.applied_versions.is_empty(),
+                "expected no pending migrations for {}, got {:?}",
+                upgrade.owner,
+                upgrade.applied_versions
+            );
+        }
+        assert_eq!(
+            store.graph_mut().database_mut().commit_epoch().unwrap(),
+            1,
+            "idempotent reopen with matching registries must not advance commit_epoch"
+        );
+        assert_eq!(
+            single_scalar_value(
+                store
+                    .graph_mut()
+                    .database_mut()
+                    .query("MATCH (m:Memory {id: 'm1'}) RETURN m.pagerank_score")
+                    .unwrap()
+            ),
+            Value::Float(1.5)
+        );
+        // Verify newly created Memory without pagerank_score receives the declared default 0.0.
+        store
+            .graph_mut()
+            .database_mut()
+            .query("CREATE (:Memory {id: 'm2'})")
+            .unwrap();
+        assert_eq!(
+            single_scalar_value(
+                store
+                    .graph_mut()
+                    .database_mut()
+                    .query("MATCH (m:Memory {id: 'm2'}) RETURN m.pagerank_score")
+                    .unwrap()
+            ),
+            Value::Float(0.0)
+        );
+        drop(store);
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }
