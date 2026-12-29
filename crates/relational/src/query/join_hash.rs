@@ -229,7 +229,7 @@ fn bound_row_memory_bytes(row: &BoundRow<'_>) -> usize {
         |acc, binding| {
             acc.saturating_add(binding.row.as_ref().map_or(
                 0,
-                crate::row_runtime::RelationalReadRow::estimated_memory_bytes,
+                crate::row_runtime::RelationalRowSource::estimated_memory_bytes,
             ))
         },
     )

@@ -452,7 +452,7 @@ pub fn collect_vector_eligible_domain<'query, R: RelationalQueryStoreReader>(
             table,
             qualifier,
             schema,
-            row: Some(row),
+            row: Some(RelationalRowSource::Owned(row)),
         });
         let _scratch = source_selection
             .as_ref()
@@ -784,7 +784,7 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
                 table,
                 qualifier,
                 schema: &ephemeral_schema,
-                row: Some(row),
+                row: Some(RelationalRowSource::Owned(row)),
             });
             let _scratch = projection_memory::admit_predicate(
                 predicate,
@@ -800,6 +800,7 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
                 .into_iter()
                 .next()
                 .and_then(|binding| binding.row)
+                .map(RelationalRowSource::into_owned)
                 .expect("hydrated candidate row");
             ephemeral_memory.grow(row_bytes)?;
             hydrated_rows.push(row.into_relational_row(ephemeral_schema.columns.len())?);
@@ -1085,7 +1086,7 @@ impl BindingBatchSource<()> for CandidateRows<'_> {
                 table: self.table,
                 qualifier: self.qualifier,
                 schema: self.schema,
-                row: Some(row),
+                row: Some(RelationalRowSource::Owned(row)),
             });
             let _projection_memory =
                 projection_memory::admit(self.select, &binding, self.parameters, &account)?;

@@ -20,8 +20,8 @@ use super::{
     QueryMemoryClass, QueryMemoryLedger, QueryRows, QueryRowsBuilder, QuerySchema,
     RelationalBaseAccess, RelationalOperatorId, RelationalPhysicalJoinExecution,
     RelationalPipelineState, RelationalQueryLimits, RelationalRowLocator, RelationalRowRuntime,
-    RelationalState, RelationalTableSchema, Result, SelectStatement, StreamingProjectionOutput,
-    Value, RELATIONAL_ROW_LOCATOR_SLOT,
+    RelationalRowSource, RelationalState, RelationalTableSchema, Result, SelectStatement,
+    StreamingProjectionOutput, Value, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
 use std::borrow::Cow;
@@ -168,7 +168,7 @@ pub(super) fn execute_ordered_index_projection<'a>(
                 table: &select.from_table().name,
                 qualifier: base_qualifier,
                 schema: base_schema,
-                row: Some(row),
+                row: Some(RelationalRowSource::Owned(row)),
             });
             let _copies = super::projection_memory::admit_ordinary(
                 select,

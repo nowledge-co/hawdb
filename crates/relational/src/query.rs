@@ -22,7 +22,7 @@ use crate::index_runtime::{
 };
 use crate::row_runtime::{
     RelationalReadRow, RelationalRowExecutionEvidence, RelationalRowReadMode, RelationalRowRuntime,
-    RelationalRowStoreReader,
+    RelationalRowSource, RelationalRowStoreReader,
 };
 use hawdb_core::time::Instant;
 use hawdb_core::{Catalog, HawDBError, Result, Value};
@@ -806,12 +806,12 @@ pub(super) struct Binding<'a> {
     table: &'a str,
     qualifier: &'a str,
     schema: &'a RelationalTableSchema,
-    row: Option<RelationalReadRow>,
+    row: Option<RelationalRowSource<'a>>,
 }
 
 impl Binding<'_> {
     fn primary_key(&self) -> Option<&RelationalKey> {
-        self.row.as_ref().map(RelationalReadRow::primary_key)
+        self.row.as_ref().map(RelationalRowSource::primary_key)
     }
 
     fn value(&self, ordinal: usize) -> Result<&RelationalValue> {
