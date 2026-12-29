@@ -87,13 +87,21 @@ pub(crate) const COMPOUND_SPLITTING_VERSION: u16 = 13;
 /// stay at version 12 and compound-splitting analyzers stay at version 13.
 pub(crate) const CJK_LANGUAGE_ANALYZER_VERSION: u16 = 14;
 
+/// Version 15 gates opt-in Indic language analyzers (`"malayalam"`, `"tamil"`)
+/// on the selector manifest (#2826). European language analyzers stay at
+/// version 12, compound-splitting analyzers stay at version 13, and CJK
+/// analyzers stay at version 14.
+pub(crate) const INDIC_LANGUAGE_ANALYZER_VERSION: u16 = 15;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = CJK_LANGUAGE_ANALYZER_VERSION;
+pub(super) const READER_VERSION: u16 = INDIC_LANGUAGE_ANALYZER_VERSION;
 
 /// Returns the minimum selector version required for `language`.
 pub(crate) const fn analyzer_language_min_version(language: crate::SearchLanguage) -> u16 {
-    if language.is_cjk() {
+    if language.is_indic() {
+        INDIC_LANGUAGE_ANALYZER_VERSION
+    } else if language.is_cjk() {
         CJK_LANGUAGE_ANALYZER_VERSION
     } else {
         LANGUAGE_ANALYZER_VERSION

@@ -970,3 +970,85 @@ fn cjk_language_analyzers_match_sql_tokens_and_release_memory() {
         }
     }
 }
+
+#[test]
+fn indic_language_analyzers_match_sql_tokens_and_release_memory() {
+    let budget = std::num::NonZeroUsize::new(1 << 20).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "indic tokens",
+        budget,
+    );
+    let ml_legacy_42 = "ന\u{0D4D}\u{200D}".repeat(42);
+    let ml_legacy_45_and_word = format!("{} കേരളം", "ന\u{0D4D}\u{200D}".repeat(45));
+    assert_eq!(ml_legacy_42.len(), 378);
+    for (lang, sql, texts) in [
+        (
+            crate::SearchLanguage::Malayalam,
+            hawdb_storage::relational::SearchIndexAnalyzer::Malayalam,
+            vec![
+                "കേരളത്തിൽ അവന\u{0D4D}\u{200D}foo",
+                "കൊച്ചി ക\u{0D46}\u{0D3E}ച്ചി വിഷയങ്ങൾ",
+                ml_legacy_42.as_str(),
+                ml_legacy_45_and_word.as_str(),
+            ],
+        ),
+        (
+            crate::SearchLanguage::Tamil,
+            hawdb_storage::relational::SearchIndexAnalyzer::Tamil,
+            vec!["தமிழ்நாட்டில் ஶ்ரீ", "புத்தகங்கள் மலை"],
+        ),
+    ] {
+        let analyzer = SearchAnalyzerLexicon::empty().with_analyzer_language(lang);
+        for text in texts {
+            let expected = sql.index_tokens(text);
+            assert_eq!(
+                collect_token_list(text, &analyzer),
+                expected,
+                "{lang:?} {text:?}"
+            );
+            let mut admitted = Vec::new();
+            visit_admitted_token_list(
+                text,
+                &analyzer,
+                Control {
+                    memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+                    ..Default::default()
+                },
+                |term, _| {
+                    admitted.push(term.as_str().to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(admitted, expected, "{lang:?} admitted {text:?}");
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert_eq!(
+                crate::tokenize(text, &analyzer),
+                sql.query_terms(text).into_iter().collect(),
+                "{lang:?} query {text:?}"
+            );
+        }
+    }
+
+    // Verify skip_term_bytes_above preserves Indic words that shrink below the limit after stemming.
+    let ml =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Malayalam);
+    let limit = std::num::NonZeroU64::new(24).unwrap();
+    let mut kept = Vec::new();
+    visit_admitted_token_list(
+        "കേരളത്തിൽനിന്നും",
+        &ml,
+        Control {
+            skip_term_bytes_above: Some(limit),
+            ..Default::default()
+        },
+        |term, _| {
+            kept.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(kept, vec!["കേരളം"]);
+}

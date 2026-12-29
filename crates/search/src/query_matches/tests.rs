@@ -357,3 +357,69 @@ fn query_matches_korean_jeju_bidirectional_spans() {
         assert_eq!(spans, expected, "query={query:?} doc={doc:?}");
     }
 }
+
+#[test]
+fn query_matches_indic_language_analyzers_keep_exact_utf8_spans() {
+    let ml =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Malayalam);
+    let ml_text = "കേരളത്തിൽ അവന\u{0D4D}\u{200D}foo";
+    let ml_terms = crate::tokenize("കേരളം അവൻ", &ml);
+    let ml_word1_end = "കേരളത്തിൽ".len();
+    let ml_word2_start = ml_word1_end + 1;
+    let ml_word2_end = ml_word2_start + "അവന\u{0D4D}\u{200D}".len();
+    let (_, ml_spans) =
+        crate::query_matches_bounded(&ml_terms, &document(ml_text, ""), &ml, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        ml_spans,
+        [
+            (0, ml_word1_end, "കേരളം"),
+            (ml_word2_start, ml_word2_end, "അവൻ"),
+        ]
+        .map(|(start, end, term)| crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: start,
+            end_byte: end,
+            text: ml_text[start..end].into(),
+            term: term.into(),
+        })
+    );
+
+    let ta = SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Tamil);
+    let ta_text = "தமிழ்நாட்டில் ஶ்\u{200D}ரீ";
+    let ta_terms = crate::tokenize("தமிழ்நாடு ஸ்ரீ", &ta);
+    let ta_word1_end = "தமிழ்நாட்டில்".len();
+    assert_eq!(ta_text.len() - (ta_word1_end + 1), 15);
+    let (_, ta_spans) =
+        crate::query_matches_bounded(&ta_terms, &document(ta_text, ""), &ta, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        ta_spans,
+        [
+            (0, ta_word1_end, "தமிழ்நாடு"),
+            (ta_word1_end + 1, ta_text.len(), "ஸ்ரீ"),
+        ]
+        .map(|(start, end, term)| crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: start,
+            end_byte: end,
+            text: ta_text[start..end].into(),
+            term: term.into(),
+        })
+    );
+    // Reverse direction: ZWJ-bearing query matches canonical document.
+    let ta_zwj_terms = crate::tokenize("ஶ்\u{200D}ரீ", &ta);
+    let (_, rev_spans) =
+        crate::query_matches_bounded(&ta_zwj_terms, &document("ஸ்ரீ", ""), &ta, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        rev_spans,
+        [crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: 0,
+            end_byte: "ஸ்ரீ".len(),
+            text: "ஸ்ரீ".into(),
+            term: "ஸ்ரீ".into(),
+        }]
+    );
+}
