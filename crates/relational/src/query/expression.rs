@@ -427,7 +427,7 @@ pub(super) fn resolve_column_with_type<'a>(
         if column
             .qualifier
             .as_deref()
-            .is_some_and(|qualifier| qualifier != binding.qualifier && qualifier != binding.table)
+            .is_some_and(|qualifier| qualifier != binding.qualifier && qualifier != binding.table())
         {
             continue;
         }
@@ -776,7 +776,7 @@ pub(super) fn resolve_binding<'a>(
         .enumerate()
         .filter_map(|(index, binding)| {
             let qualifier_matches = column.qualifier.as_deref().is_none_or(|qualifier| {
-                qualifier == binding.qualifier || qualifier == binding.table
+                qualifier == binding.qualifier || qualifier == binding.table()
             });
             qualifier_matches
                 .then(|| binding.schema.column_position(&column.name))

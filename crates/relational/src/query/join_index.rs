@@ -472,7 +472,6 @@ fn flush_batched_index_join_rows<'a>(
                 }
                 let bound = BoundRow::single(Binding {
                     binding: right_relation.binding,
-                    table: &right_relation.table,
                     qualifier: &right_relation.qualifier,
                     schema,
                     row: Some(RelationalRowSource::Owned(row)),
@@ -541,7 +540,6 @@ fn flush_batched_index_join_rows<'a>(
                 }
                 let bound = BoundRow::single(Binding {
                     binding: right_relation.binding,
-                    table: &right_relation.table,
                     qualifier: &right_relation.qualifier,
                     schema,
                     row: Some(RelationalRowSource::Owned(row)),
@@ -1205,7 +1203,6 @@ mod tests {
         let dummy_data = RelationalRow::new(vec![int_dec.clone(), dec_val]);
         let dummy_row = BoundRow::single(Binding {
             binding: BindingId::new(0),
-            table: "src",
             qualifier: "src",
             schema: dec_schema,
             row: Some(RelationalRowSource::BorrowedMemory {
@@ -1289,7 +1286,6 @@ mod tests {
         let int_data = RelationalRow::new(vec![RelationalValue::BigInt(7), RelationalValue::Null]);
         let int_row = BoundRow::single(Binding {
             binding: BindingId::new(0),
-            table: "src",
             qualifier: "src",
             schema: dec_schema,
             row: Some(RelationalRowSource::BorrowedMemory {

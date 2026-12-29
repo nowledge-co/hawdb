@@ -1403,14 +1403,12 @@ fn physical_schema_adapter_keeps_null_extended_binding_identity_without_hydratio
     let mut bindings = BoundRowBindings::new();
     bindings.push(Binding {
         binding: BindingId::new(0),
-        table: "batch_outer",
         qualifier: "o",
         schema: state.table_schema("batch_outer").unwrap(),
         row: None,
     });
     bindings.push(Binding {
         binding: BindingId::new(1),
-        table: "batch_inner",
         qualifier: "i",
         schema: state.table_schema("batch_inner").unwrap(),
         row: None,
@@ -1749,14 +1747,15 @@ fn inline_bound_row_bindings_preserve_overflow_order_accounting_and_three_way_jo
     ];
     let make_binding = |idx: usize| Binding {
         binding: BindingId::new(idx as u32),
-        table: ["t0", "t1", "t2"][idx % 3],
-        qualifier: ["a", "b", "c", "d"][idx],
+        qualifier: ["a", "b", "c", "d"][idx % 4],
         schema: schemas[idx % 3],
         row: None,
     };
 
     // 1. Overflow boundary for 0 / 1 / 2 / 3 / 4 bindings: exact order, ExactSizeIterator,
     //    reverse/pop, zero heap spill for 0..=2, heap accounting for 3..=4.
+    assert!(std::mem::size_of::<Binding<'_>>() <= 72);
+    assert!(std::mem::size_of::<BoundRowBindings<'_>>() <= 168);
     assert_eq!(
         std::mem::size_of::<BoundRow<'_>>(),
         2 * std::mem::size_of::<Option<Binding<'_>>>() + std::mem::size_of::<Vec<Binding<'_>>>()

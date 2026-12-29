@@ -802,13 +802,17 @@ pub fn execute_relational_query_sql_with_runtime<'a, R: RelationalQueryStoreRead
 #[derive(Clone)]
 pub(super) struct Binding<'a> {
     binding: BindingId,
-    table: &'a str,
     qualifier: &'a str,
     schema: &'a RelationalTableSchema,
     row: Option<RelationalRowSource<'a>>,
 }
 
-impl Binding<'_> {
+impl<'a> Binding<'a> {
+    #[inline]
+    pub(super) fn table(&self) -> &'a str {
+        self.schema.name.as_str()
+    }
+
     fn primary_key(&self) -> Option<&RelationalKey> {
         self.row.as_ref().map(RelationalRowSource::primary_key)
     }
@@ -828,6 +832,14 @@ pub(super) struct BoundRowBindings<'a> {
     inline: [Option<Binding<'a>>; INLINE_BOUND_ROW_BINDINGS],
     extra: Vec<Binding<'a>>,
 }
+
+// Keep `Binding` compact (`<= 72 B`) by deriving `table()` from `schema.name`,
+// shrinking `BoundRowBindings` (`inline-2`, `<= 168 B`) across 1/2/3-table joins (#2163).
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Binding<'_>>() <= 72);
+    assert!(std::mem::size_of::<BoundRowBindings<'_>>() <= 168);
+};
 
 impl<'a> BoundRowBindings<'a> {
     pub(super) fn new() -> Self {
@@ -1109,7 +1121,7 @@ impl BoundRow<'_> {
         self.bindings.iter().map(|binding| {
             crate::physical_plan::RelationalPhysicalOutputBindingRef {
                 binding: binding.binding,
-                table: binding.table,
+                table: binding.table(),
                 qualifier: binding.qualifier,
             }
         })

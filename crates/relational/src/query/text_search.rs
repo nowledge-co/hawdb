@@ -1068,7 +1068,6 @@ fn validate_output_bindings(
     let qualifier = select.from_alias.as_deref().unwrap_or("text_search");
     let empty = BoundRow::single(Binding {
         binding: BindingId::new(0),
-        table: &source.name,
         qualifier,
         schema: &schema,
         row: None,

@@ -424,7 +424,6 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     }
                     let bound = BoundRow::single(Binding {
                         binding: relation.binding,
-                        table: &relation.table,
                         qualifier: &relation.qualifier,
                         schema,
                         row: Some(row),
@@ -728,7 +727,6 @@ pub(super) fn visit_relational_rows<'a>(
                 0,
                 BoundRow::single(Binding {
                     binding: BindingId::new(0),
-                    table: &select.from_table().name,
                     qualifier: base_qualifier,
                     schema: base_schema,
                     row: Some(row),
@@ -795,7 +793,6 @@ pub(super) fn visit_joined_row<'a>(
             let mut combined = row.clone();
             combined.bindings.push(Binding {
                 binding: planned.binding,
-                table: &planned.join.table.name,
                 qualifier: &planned.qualifier,
                 schema: planned.schema,
                 row: Some(RelationalRowSource::Owned(candidate)),
@@ -817,7 +814,6 @@ pub(super) fn visit_joined_row<'a>(
         let mut combined = row;
         combined.bindings.push(Binding {
             binding: planned.binding,
-            table: &planned.join.table.name,
             qualifier: &planned.qualifier,
             schema: planned.schema,
             row: None,
@@ -964,7 +960,6 @@ pub(super) fn with_typed_locator_bound_row_mode<'a, T>(
         };
         bound.bindings.push(Binding {
             binding: binding.binding,
-            table: binding.table,
             qualifier: binding.qualifier,
             schema: binding.schema,
             row: row.map(RelationalRowSource::Owned),

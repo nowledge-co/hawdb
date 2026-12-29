@@ -885,7 +885,7 @@ fn bind_outer_expression(
             .iter()
             .filter(|binding| {
                 column.qualifier.as_deref().is_none_or(|qualifier| {
-                    qualifier == binding.qualifier || qualifier == binding.table
+                    qualifier == binding.qualifier || qualifier == binding.table()
                 }) && binding.schema.column_position(&column.name).is_some()
             })
             .collect::<Vec<_>>();
