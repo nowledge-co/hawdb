@@ -193,6 +193,11 @@ pub use recovery::{
     RelationalRecoveryFence, RelationalRecoverySourceBuilder, RelationalRecoverySourceIdentity,
 };
 pub(crate) use row_page::relational_row_delta_prefix_file;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use row_page::{
+    encoded_row_len, BulkTableRootInput, StreamingRowPageBulkWriter, ROW_PAGE_HEADER_BYTES,
+    ROW_SLOT_BYTES,
+};
 pub use row_page::{
     relational_row_delta_manifest_generation_file, relational_row_delta_run_file,
     relational_row_page_artifact_file, relational_row_page_manifest_generation_file,
@@ -243,8 +248,6 @@ pub use row_page::{
     DEFAULT_RELATIONAL_ROW_SNAPSHOT_OVERLAY_ENTRIES, RELATIONAL_ROW_DELTA_MANIFEST_FILE,
     RELATIONAL_ROW_PAGE_MANIFEST_FILE,
 };
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use row_page::{BulkTableRootInput, StreamingRowPageBulkWriter};
 
 pub const DEFAULT_MAX_RELATIONAL_MUTATION_ROWS: usize = 250_000;
 pub const DEFAULT_MAX_RELATIONAL_MUTATION_BYTES: usize = 64 * 1024 * 1024;
@@ -257,7 +260,7 @@ pub const DEFAULT_MAX_RELATIONAL_ROW_CHANGE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_RELATIONAL_PRIMARY_KEY_CHANGES: usize = 4_096;
 pub const DEFAULT_MAX_RELATIONAL_PRIMARY_KEY_CHANGE_BYTES: usize = 256 * 1024;
 pub const RELATIONAL_PRIMARY_INDEX_NAME: &str = "__primary__";
-pub(crate) const RELATIONAL_UNIQUE_INDEX_PREFIX: &str = "__unique_";
+const RELATIONAL_UNIQUE_INDEX_PREFIX: &str = "__unique_";
 const RELATIONAL_FOREIGN_KEY_INDEX_PREFIX: &str = "__foreign_key_";
 
 /// Typed foreground relational-work policy shared by database configuration,

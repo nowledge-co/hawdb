@@ -69,6 +69,8 @@ pub use demand::{
     DEFAULT_RELATIONAL_ROW_PAGE_READ_PAGES, DEFAULT_RELATIONAL_ROW_PAGE_READ_PINS,
     DEFAULT_RELATIONAL_ROW_PAGE_READ_ROWS, DEFAULT_RELATIONAL_ROW_PAGE_READ_TREE_HEIGHT,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use encoding::encoded_row_len;
 pub use live::{
     RelationalLiveOverlayKind, RelationalLiveOverlayLimitRefusal, RelationalLiveOverlayShortfall,
     RelationalRowPageCheckpointError, RelationalRowPageLiveError, RelationalRowPageReadView,
@@ -149,8 +151,8 @@ use value::{decode_row_field_refs, decode_row_fields, validate_requested_fields}
 const ROW_PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKINROW";
 const ROW_PAGE_MAGIC: &[u8; 8] = b"SKINROW1";
 const ROW_PAGE_VERSION: u16 = 1;
-const ROW_PAGE_HEADER_BYTES: usize = 140;
-const ROW_SLOT_BYTES: usize = 16;
+pub(crate) const ROW_PAGE_HEADER_BYTES: usize = 140;
+pub(crate) const ROW_SLOT_BYTES: usize = 16;
 const VALUE_SLOT_BYTES: usize = 8;
 const INTEGRITY_PREFIX_BYTES: usize = 104;
 

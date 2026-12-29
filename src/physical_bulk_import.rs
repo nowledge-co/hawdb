@@ -87,37 +87,91 @@ impl PhysicalBulkImportBuilder {
 
     /// Executes a SQL DDL statement (`CREATE TABLE`, `CREATE INDEX`,
     /// `CREATE UNIQUE INDEX`, `ALTER TABLE`) against the builder's schema
-    /// catalog using HawDB's native SQL parser. Refuses DML/queries so the
-    /// schema staging database remains empty.
+    /// catalog using HawDB's native SQL parser. Refuses DML, queries,
+    /// `strict_append` tables, materialized views, and search indexes so the
+    /// schema staging database remains empty and fully representable.
     pub fn execute_sql_ddl(&mut self, sql: &str) -> Result<()> {
-        let trimmed = sql.trim_start();
-        let upper_prefix: String = trimmed
-            .chars()
-            .take(16)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if !(upper_prefix.starts_with("CREATE ") || upper_prefix.starts_with("ALTER ")) {
-            return Err(HawDBError::Semantic(
-                "execute_sql_ddl accepts only CREATE/ALTER DDL statements".to_string(),
-            ));
+        let parsed = hawdb_sql::parse_postgres_sql(sql)?;
+        match parsed {
+            hawdb_sql::SqlStatement::CreateTable(create) => {
+                if !matches!(create.storage, hawdb_sql::SqlTableStorage::RowPage) {
+                    return Err(HawDBError::Semantic(
+                        "execute_sql_ddl does not support strict_append tables in physical bulk import"
+                            .to_string(),
+                    ));
+                }
+            }
+            hawdb_sql::SqlStatement::CreateIndex(_)
+            | hawdb_sql::SqlStatement::AlterTableAddColumn(_)
+            | hawdb_sql::SqlStatement::AlterTableRenameTable(_)
+            | hawdb_sql::SqlStatement::AlterTableRenameColumn(_)
+            | hawdb_sql::SqlStatement::AlterTableDropColumn(_) => {}
+            hawdb_sql::SqlStatement::CreateMaterializedView(_) => {
+                return Err(HawDBError::Semantic(
+                    "execute_sql_ddl does not support CREATE MATERIALIZED VIEW in physical bulk import"
+                        .to_string(),
+                ));
+            }
+            hawdb_sql::SqlStatement::CreateSearchIndex(_) => {
+                return Err(HawDBError::Semantic(
+                    "execute_sql_ddl does not support CREATE SEARCH INDEX in physical bulk import"
+                        .to_string(),
+                ));
+            }
+            _ => {
+                return Err(HawDBError::Semantic(
+                    "execute_sql_ddl accepts only CREATE TABLE, CREATE INDEX, and ALTER TABLE DDL statements"
+                        .to_string(),
+                ));
+            }
         }
         self.schema_db.query_sql(sql)?;
         Ok(())
     }
 
-    /// Executes a Cypher schema DDL statement (such as `CREATE INDEX ON
-    /// :Label(prop)` or composite/full-text index definitions) against the
-    /// builder's graph catalog.
+    /// Executes a Cypher schema DDL statement (such as `CREATE NODE TABLE`,
+    /// `CREATE RELATIONSHIP TABLE`, `CREATE PROPERTY`, `ALTER NODE/PROPERTY`,
+    /// `CREATE INDEX`, or `CREATE CONSTRAINT`) against the builder's graph
+    /// catalog. Refuses graph data mutations (`CREATE (n)`, `MERGE`, etc.) and
+    /// queries.
     pub fn execute_cypher_ddl(&mut self, cypher: &str) -> Result<()> {
-        let trimmed = cypher.trim_start();
-        let upper_prefix: String = trimmed
-            .chars()
-            .take(16)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if !upper_prefix.starts_with("CREATE ") {
+        let parsed = hawdb_cypher::parse(cypher)?;
+        let statement = match &parsed {
+            hawdb_cypher::Statement::CypherQuery(query) => {
+                if !query.system_variables.is_empty() {
+                    return Err(HawDBError::Semantic(
+                        "execute_cypher_ddl does not accept system variable assignments"
+                            .to_string(),
+                    ));
+                }
+                &query.statement
+            }
+            other => other,
+        };
+        let is_schema_ddl = matches!(
+            statement,
+            hawdb_cypher::Statement::CreateNodeLabel(_)
+                | hawdb_cypher::Statement::CreateRelationshipType(_)
+                | hawdb_cypher::Statement::CreateNodeTable(_)
+                | hawdb_cypher::Statement::CreateNodeTableWithSchema(_)
+                | hawdb_cypher::Statement::CreateRelationshipTable(_)
+                | hawdb_cypher::Statement::CreateProperty(_)
+                | hawdb_cypher::Statement::AlterTableState(_)
+                | hawdb_cypher::Statement::AlterPropertyState(_)
+                | hawdb_cypher::Statement::AlterPropertyDefault(_)
+                | hawdb_cypher::Statement::CreateIndex(_)
+                | hawdb_cypher::Statement::CreateCompositeIndex(_)
+                | hawdb_cypher::Statement::CreateRangeIndex(_)
+                | hawdb_cypher::Statement::CreateFullTextIndex(_)
+                | hawdb_cypher::Statement::CreateUniqueConstraint(_)
+                | hawdb_cypher::Statement::CreateNodePropertyExistsConstraint(_)
+                | hawdb_cypher::Statement::CreateRelationshipUniqueConstraint(_)
+                | hawdb_cypher::Statement::CreateRelationshipPropertyExistsConstraint(_)
+        );
+        if !is_schema_ddl {
             return Err(HawDBError::Semantic(
-                "execute_cypher_ddl accepts only CREATE schema DDL statements".to_string(),
+                "execute_cypher_ddl accepts only Cypher schema/index/constraint DDL statements"
+                    .to_string(),
             ));
         }
         self.schema_db.query(cypher)?;
@@ -202,23 +256,25 @@ pub fn coerce_value_for_column(
 }
 
 fn generate_database_identity() -> Uuid {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |duration| duration.as_nanos());
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let mut hasher = hawdb_integrity::IntegrityHasher::new();
-    hasher.update(b"HAWDB_FACADE_BULK_DB_ID_V1");
-    hasher.update(&nanos.to_le_bytes());
-    hasher.update(&seq.to_le_bytes());
-    hasher.update(&pid.to_le_bytes());
-    let digest = hasher.finish().sha256;
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.as_bytes()[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
+    hawdb_core::generate_uuidv7().unwrap_or_else(|_| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |duration| duration.as_nanos());
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut hasher = hawdb_integrity::IntegrityHasher::new();
+        hasher.update(b"HAWDB_FACADE_BULK_DB_ID_V1");
+        hasher.update(&nanos.to_le_bytes());
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&pid.to_le_bytes());
+        let digest = hasher.finish().sha256;
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest.as_bytes()[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes)
+    })
 }

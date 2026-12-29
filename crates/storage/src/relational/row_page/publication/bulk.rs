@@ -15,8 +15,9 @@
 //! Streaming generation-1 row-page writer for offline physical bulk import.
 //!
 //! Appends packed immutable row pages sequentially to the page artifact as
-//! tables stream in, retaining only compact descriptors in memory and emitting
-//! the root descriptor/key files and manifest once at seal.
+//! tables stream in, enforcing root page/key budgets upfront, retaining only
+//! compact descriptors in memory, and emitting the root descriptor/key files
+//! and manifest once at seal.
 
 use super::{
     durability, manifest, relational_row_page_artifact_file,
@@ -27,7 +28,7 @@ use super::{
     RelationalRowPagePublicationReport, RelationalRowPageRootDescriptor,
     RelationalRowPageRootManifest, RelationalRowPageTableRoot,
 };
-use crate::durability::durable_replace_file;
+use crate::durability::replace_file_without_dir_sync;
 use crate::file_io::{self as fs, OpenOptions};
 use crate::relational::{
     ImmutableRelationalRowPage, RelationalOverflowRootReader, RelationalTableSchema,
@@ -61,7 +62,10 @@ pub(crate) struct StreamingRowPageBulkWriter {
     key_path: PathBuf,
     manifest_tmp_path: PathBuf,
     manifest_path: PathBuf,
-    page_writer: root::PageArtifactWriter,
+    page_writer: Option<root::PageArtifactWriter>,
+    written_root_pages: u64,
+    written_root_key_bytes: u64,
+    published: bool,
 }
 
 impl StreamingRowPageBulkWriter {
@@ -106,7 +110,10 @@ impl StreamingRowPageBulkWriter {
             key_path,
             manifest_tmp_path,
             manifest_path,
-            page_writer,
+            page_writer: Some(page_writer),
+            written_root_pages: 0,
+            written_root_key_bytes: 0,
+            published: false,
         })
     }
 
@@ -114,13 +121,41 @@ impl StreamingRowPageBulkWriter {
         &mut self,
         page: ImmutableRelationalRowPage,
     ) -> Result<RelationalRowPageRootDescriptor, RelationalRowPagePublicationError> {
+        if self.written_root_pages >= self.config.max_root_pages.get() {
+            return Err(RelationalRowPagePublicationError::Admission(format!(
+                "row-page root exceeds page limit {}",
+                self.config.max_root_pages
+            )));
+        }
         let mut prepared = root::prepare_dirty_page(page, self.config.page_limits)?;
-        self.page_writer.write(&mut prepared)?;
+        let next_key_bytes = self
+            .written_root_key_bytes
+            .checked_add(prepared.descriptor.lower_bound.len() as u64)
+            .and_then(|bytes| bytes.checked_add(prepared.descriptor.upper_bound.len() as u64))
+            .ok_or_else(|| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page root key byte count overflow".to_string(),
+                )
+            })?;
+        if next_key_bytes > self.config.max_root_key_bytes.get() {
+            return Err(RelationalRowPagePublicationError::Admission(format!(
+                "row-page root keys contain {next_key_bytes} bytes, exceeding limit {}",
+                self.config.max_root_key_bytes
+            )));
+        }
+        let page_writer = self.page_writer.as_mut().ok_or_else(|| {
+            RelationalRowPagePublicationError::Admission(
+                "row-page bulk writer already finished".to_string(),
+            )
+        })?;
+        page_writer.write(&mut prepared)?;
+        self.written_root_pages += 1;
+        self.written_root_key_bytes = next_key_bytes;
         Ok(prepared.descriptor)
     }
 
     pub(crate) fn finish(
-        self,
+        mut self,
         tables: BTreeMap<String, BulkTableRootInput>,
         overflow_root: &RelationalOverflowRootReader,
     ) -> Result<RelationalRowPagePublicationReport, RelationalRowPagePublicationError> {
@@ -131,7 +166,12 @@ impl StreamingRowPageBulkWriter {
                 self.config.max_tables
             )));
         }
-        let (page_artifact, written_pages) = self.page_writer.finish()?;
+        let page_writer = self.page_writer.take().ok_or_else(|| {
+            RelationalRowPagePublicationError::Admission(
+                "row-page bulk writer already finished".to_string(),
+            )
+        })?;
+        let (page_artifact, written_pages) = page_writer.finish()?;
 
         let descriptor_file = OpenOptions::new()
             .write(true)
@@ -173,10 +213,20 @@ impl StreamingRowPageBulkWriter {
                         self.config.max_root_pages
                     )));
                 }
+                let lower_len = u32::try_from(descriptor.lower_bound.len()).map_err(|_| {
+                    RelationalRowPagePublicationError::Admission(
+                        "row-page lower bound length exceeds u32".to_string(),
+                    )
+                })?;
+                let upper_len = u32::try_from(descriptor.upper_bound.len()).map_err(|_| {
+                    RelationalRowPagePublicationError::Admission(
+                        "row-page upper bound length exceeds u32".to_string(),
+                    )
+                })?;
                 let lower_offset = key_bytes;
                 let next_key_bytes = key_bytes
-                    .checked_add(descriptor.lower_bound.len() as u64)
-                    .and_then(|bytes| bytes.checked_add(descriptor.upper_bound.len() as u64))
+                    .checked_add(u64::from(lower_len))
+                    .and_then(|bytes| bytes.checked_add(u64::from(upper_len)))
                     .ok_or_else(|| {
                         RelationalRowPagePublicationError::Admission(
                             "row-page root key byte count overflow".to_string(),
@@ -192,7 +242,7 @@ impl StreamingRowPageBulkWriter {
                     .write_all(&descriptor.lower_bound)
                     .map_err(durability("write row-page root key"))?;
                 key_hasher.update(&descriptor.lower_bound);
-                let upper_offset = lower_offset + descriptor.lower_bound.len() as u64;
+                let upper_offset = lower_offset + u64::from(lower_len);
                 key_writer
                     .write_all(&descriptor.upper_bound)
                     .map_err(durability("write row-page root key"))?;
@@ -207,9 +257,9 @@ impl StreamingRowPageBulkWriter {
                     row_count: descriptor.row_count,
                     encoded_len: descriptor.page_integrity.encoded_len,
                     lower_offset,
-                    lower_len: descriptor.lower_bound.len() as u32,
+                    lower_len,
                     upper_offset,
-                    upper_len: descriptor.upper_bound.len() as u32,
+                    upper_len,
                     page_crc32c: descriptor.page_integrity.page_crc32c,
                     page_sha256: descriptor.page_integrity.page_sha256,
                     binding_crc32c: 0,
@@ -346,14 +396,17 @@ impl StreamingRowPageBulkWriter {
                 .map_err(durability("sync row-page manifest candidate"))?;
         }
 
-        durable_replace_file(&self.page_tmp_path, &self.page_path)
+        // Staging directory barrier runs once in `PhysicalBulkImportStage::publish_manifest`
+        // before `manifest.hawdb` is installed.
+        replace_file_without_dir_sync(&self.page_tmp_path, &self.page_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
-        durable_replace_file(&self.descriptor_tmp_path, &self.descriptor_path)
+        replace_file_without_dir_sync(&self.descriptor_tmp_path, &self.descriptor_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
-        durable_replace_file(&self.key_tmp_path, &self.key_path)
+        replace_file_without_dir_sync(&self.key_tmp_path, &self.key_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
-        durable_replace_file(&self.manifest_tmp_path, &self.manifest_path)
+        replace_file_without_dir_sync(&self.manifest_tmp_path, &self.manifest_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
+        self.published = true;
 
         let manifest_digest = integrity_digest(&encoded_manifest);
         Ok(RelationalRowPagePublicationReport {
@@ -379,5 +432,17 @@ impl StreamingRowPageBulkWriter {
             },
             events: super::CANDIDATE_PUBLICATION_TRACE,
         })
+    }
+}
+
+impl Drop for StreamingRowPageBulkWriter {
+    fn drop(&mut self) {
+        if !self.published {
+            self.page_writer.take();
+            let _ = fs::remove_file(&self.page_tmp_path);
+            let _ = fs::remove_file(&self.descriptor_tmp_path);
+            let _ = fs::remove_file(&self.key_tmp_path);
+            let _ = fs::remove_file(&self.manifest_tmp_path);
+        }
     }
 }

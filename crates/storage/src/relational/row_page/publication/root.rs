@@ -133,7 +133,7 @@ pub(super) struct PageArtifactWriter {
 impl PageArtifactWriter {
     pub(super) fn new(file: File, limits: RelationalRowPageLimits) -> Self {
         Self {
-            writer: BufWriter::new(file),
+            writer: BufWriter::with_capacity(256 * 1024, file),
             hasher: IntegrityHasher::new(),
             page_count: 0,
             byte_count: 0,

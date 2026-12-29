@@ -385,6 +385,153 @@ impl StableIdentityMappingWriter {
     }
 }
 
+/// Streaming generation-1 stable-ID writer for offline physical bulk import.
+///
+/// Writes sorted `(StableIdentityKey, Value)` pages directly to disk in O(1)
+/// memory without buffering a full `StoreStableIdMapping` in RAM.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct StableIdentityBulkStreamWriter {
+    selector_path: PathBuf,
+    artifact_path: PathBuf,
+    temporary_path: PathBuf,
+    selector_tmp_path: PathBuf,
+    covered_commit_epoch: u64,
+    config: StableIdentityMappingConfig,
+    pages: Option<StableIdentityPageWriter<File>>,
+    published: bool,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl StableIdentityBulkStreamWriter {
+    pub(crate) fn new(
+        selector_path: PathBuf,
+        covered_commit_epoch: u64,
+        config: StableIdentityMappingConfig,
+    ) -> Result<Self, StableIdentityMappingError> {
+        validate_config(config)?;
+        let generation = 1;
+        let artifact_path = stable_identity_generation_artifact_path(&selector_path, generation)?;
+        let artifact_tmp_path = temporary_path(&artifact_path, ".tmp")?;
+        let selector_tmp_path = temporary_path(&selector_path, ".selector.tmp")?;
+        Ok(Self {
+            selector_path,
+            artifact_path,
+            temporary_path: artifact_tmp_path,
+            selector_tmp_path,
+            covered_commit_epoch,
+            config,
+            pages: None,
+            published: false,
+        })
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        key: StableIdentityKey,
+        value: &Value,
+    ) -> Result<(), StableIdentityMappingError> {
+        if self.pages.is_none() {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&self.temporary_path)
+                .map_err(durability("create stable identity bulk candidate"))?;
+            file.write_all(&[0; FILE_HEADER_BYTES])
+                .map_err(durability("reserve stable identity bulk header"))?;
+            self.pages = Some(StableIdentityPageWriter::new(file, 1, self.config));
+        }
+        self.pages
+            .as_mut()
+            .expect("stable identity bulk writer initialized")
+            .push(key, value)
+    }
+
+    pub(crate) fn finish(
+        mut self,
+    ) -> Result<Option<StableIdentityMappingWriteOutput>, StableIdentityMappingError> {
+        let Some(pages) = self.pages.take() else {
+            self.published = true;
+            return Ok(None);
+        };
+        let (mut file, summary) = pages.finish_into_inner()?;
+        let header = StableIdentityMappingHeader {
+            generation: 1,
+            covered_commit_epoch: self.covered_commit_epoch,
+            page_bytes: self.config.page_bytes.get() as u64,
+            page_count: summary.page_count,
+            node_count: summary.node_count,
+            relationship_count: summary.relationship_count,
+        };
+        file.seek(SeekFrom::Start(0))
+            .map_err(durability("seek stable identity bulk header"))?;
+        file.write_all(&encode_header(header))
+            .map_err(durability("write stable identity bulk header"))?;
+        file.sync_all()
+            .map_err(durability("sync stable identity bulk candidate"))?;
+        let encoded_len = expected_file_len(header)?;
+        let actual_len = file
+            .metadata()
+            .map_err(durability("inspect stable identity bulk candidate"))?
+            .len();
+        if actual_len != encoded_len {
+            return Err(StableIdentityMappingError::Corrupt(format!(
+                "candidate length mismatch: expected {encoded_len}, got {actual_len}"
+            )));
+        }
+        drop(file);
+
+        crate::durability::replace_file_without_dir_sync(&self.temporary_path, &self.artifact_path)
+            .map_err(|error| {
+                StableIdentityMappingError::Durability(format!(
+                    "publish stable identity generation artifact: {error}"
+                ))
+            })?;
+        let selector = StableIdentitySelector {
+            header,
+            encoded_len,
+        };
+        {
+            let mut selector_file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&self.selector_tmp_path)
+                .map_err(durability("create stable identity selector candidate"))?;
+            selector_file
+                .write_all(&encode_selector(selector))
+                .map_err(durability("write stable identity selector candidate"))?;
+            selector_file
+                .sync_all()
+                .map_err(durability("sync stable identity selector candidate"))?;
+        }
+        crate::durability::replace_file_without_dir_sync(
+            &self.selector_tmp_path,
+            &self.selector_path,
+        )
+        .map_err(|error| {
+            StableIdentityMappingError::Durability(format!(
+                "publish stable identity selector: {error}"
+            ))
+        })?;
+        self.published = true;
+        Ok(Some(StableIdentityMappingWriteOutput {
+            header,
+            encoded_len,
+        }))
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Drop for StableIdentityBulkStreamWriter {
+    fn drop(&mut self) {
+        if !self.published {
+            self.pages.take();
+            let _ = fs::remove_file(&self.temporary_path);
+            let _ = fs::remove_file(&self.selector_tmp_path);
+        }
+    }
+}
+
 pub struct StableIdentityMappingReader {
     selector_path: PathBuf,
     artifact_path: PathBuf,
@@ -876,8 +1023,8 @@ enum PageLookup {
     Found(Option<Value>),
 }
 
-struct StableIdentityPageWriter<'a> {
-    file: &'a mut File,
+struct StableIdentityPageWriter<W: Write> {
+    file: W,
     generation: u64,
     config: StableIdentityMappingConfig,
     payload: Vec<u8>,
@@ -896,8 +1043,8 @@ struct StableIdentityPageSummary {
     relationship_count: u64,
 }
 
-impl<'a> StableIdentityPageWriter<'a> {
-    fn new(file: &'a mut File, generation: u64, config: StableIdentityMappingConfig) -> Self {
+impl<W: Write> StableIdentityPageWriter<W> {
+    fn new(file: W, generation: u64, config: StableIdentityMappingConfig) -> Self {
         Self {
             file,
             generation,
@@ -992,15 +1139,24 @@ impl<'a> StableIdentityPageWriter<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<StableIdentityPageSummary, StableIdentityMappingError> {
+    fn finish(self) -> Result<StableIdentityPageSummary, StableIdentityMappingError> {
+        self.finish_into_inner().map(|(_, summary)| summary)
+    }
+
+    fn finish_into_inner(
+        mut self,
+    ) -> Result<(W, StableIdentityPageSummary), StableIdentityMappingError> {
         if self.entry_count > 0 {
             self.flush()?;
         }
-        Ok(StableIdentityPageSummary {
-            page_count: self.page_count,
-            node_count: self.node_count,
-            relationship_count: self.relationship_count,
-        })
+        Ok((
+            self.file,
+            StableIdentityPageSummary {
+                page_count: self.page_count,
+                node_count: self.node_count,
+                relationship_count: self.relationship_count,
+            },
+        ))
     }
 
     fn flush(&mut self) -> Result<(), StableIdentityMappingError> {

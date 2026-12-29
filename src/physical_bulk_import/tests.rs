@@ -520,14 +520,416 @@ fn fail_closed_on_duplicate_pk_unique_fk_dangling_edge_and_unsealed_abort() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // 6. Non-DDL statement rejected by execute_sql_ddl.
+    // 6. Non-DDL, Cypher DML, and unsupported SQL DDL rejected by AST guard;
+    //    commented/multiline DDL accepted.
     {
         let dir = unique_test_dir("non-ddl");
         let mut builder =
             PhysicalBulkImportBuilder::new(&dir, PhysicalBulkImportOptions::default());
         assert!(builder.execute_sql_ddl("INSERT INTO t VALUES (1)").is_err());
         assert!(builder.execute_cypher_ddl("MATCH (n) RETURN n").is_err());
+        assert!(builder
+            .execute_cypher_ddl("CREATE (n:Person {id: 'bypass'})")
+            .is_err());
+        assert!(builder
+            .execute_sql_ddl(
+                "CREATE TABLE ev (k TEXT NOT NULL, s BIGINT NOT NULL) \
+                 WITH (storage_mode = 'strict_append', partition_key = 'k', order_key = 's')"
+            )
+            .is_err());
+        builder
+            .execute_sql_ddl(
+                "-- leading comment\nCREATE TABLE\n  valid_tbl (id BIGINT PRIMARY KEY, body TEXT)",
+            )
+            .unwrap();
+        assert!(builder
+            .execute_sql_ddl("CREATE MATERIALIZED VIEW mv AS SELECT id FROM valid_tbl")
+            .is_err());
+        assert!(builder
+            .execute_sql_ddl("CREATE SEARCH INDEX s_idx ON valid_tbl (body)")
+            .is_err());
     }
+}
+
+#[test]
+fn hardening_empty_existing_dir_symlinks_session_mismatch_and_reopen_modes() {
+    // 1. Existing empty directory: publish works, then reopen in FullResidency AND read-only!
+    let empty_dir = unique_test_dir("empty-existing-ok");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    {
+        let mut builder =
+            PhysicalBulkImportBuilder::new(&empty_dir, PhysicalBulkImportOptions::default());
+        builder
+            .execute_sql_ddl("CREATE TABLE kv (k TEXT PRIMARY KEY NOT NULL, v TEXT NOT NULL)")
+            .unwrap();
+        let (mut rel, mut graph, sealer) = builder.into_writers().unwrap();
+        // Concurrent import into the same locked empty dir fails closed.
+        let concurrent =
+            PhysicalBulkImportBuilder::new(&empty_dir, PhysicalBulkImportOptions::default());
+        assert!(concurrent.into_writers().is_err());
+
+        let mut kv = rel.begin_table_presorted("kv").unwrap();
+        kv.push_row(vec![
+            RelationalValue::Text("a".into()),
+            RelationalValue::Text("V".repeat(6_000)),
+        ])
+        .unwrap();
+        kv.finish().unwrap();
+
+        let n1 = graph
+            .push_node_with_stable_id(
+                &["Doc", "Item"],
+                BTreeMap::from([("id".into(), Value::String("doc-1".into()))]),
+                Some(Value::String("stable:doc-1".into())),
+            )
+            .unwrap();
+        graph
+            .push_relationship_with_stable_id(
+                n1,
+                n1,
+                "SELF_LINK",
+                BTreeMap::from([("w".into(), Value::Int(7))]),
+                Some(Value::String("stable:rel-1".into())),
+            )
+            .unwrap();
+        sealer
+            .seal(rel.finish().unwrap(), graph.finish().unwrap())
+            .unwrap();
+    }
+    // Reopen with default FullResidency config AND read-only.
+    {
+        let mut db = Database::open(&empty_dir).unwrap();
+        assert_eq!(
+            single_scalar_value(db.query_sql("SELECT v FROM kv WHERE k = 'a'").unwrap()),
+            Value::String("V".repeat(6_000))
+        );
+        assert_eq!(
+            sql_scalar_i64(
+                db.query("MATCH (d:Doc)-[r:SELF_LINK]->(d) RETURN r.w")
+                    .unwrap()
+            ),
+            7
+        );
+    }
+    {
+        let mut ro = Database::open_with_config(
+            &empty_dir,
+            DatabaseConfig {
+                read_only: true,
+                recovery_mode: crate::RecoveryMode::Strict,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sql_scalar_i64(ro.query_sql("SELECT COUNT(*) FROM kv").unwrap()),
+            1
+        );
+    }
+    // Verify streamed stable_ids.hawdb survived reopen.
+    {
+        let reader = hawdb_storage::stable_identity::StableIdentityMappingReader::open(
+            &empty_dir.join("stable_ids.hawdb"),
+            hawdb_storage::stable_identity::StableIdentityMappingConfig::default(),
+        )
+        .unwrap();
+        let read_limits = hawdb_storage::stable_identity::StableIdentityReadLimits::default();
+        assert_eq!(
+            reader
+                .lookup(
+                    hawdb_storage::stable_identity::StableIdentityKey::node(1),
+                    read_limits
+                )
+                .unwrap()
+                .0,
+            Some(Value::String("stable:doc-1".into()))
+        );
+        assert_eq!(
+            reader
+                .lookup(
+                    hawdb_storage::stable_identity::StableIdentityKey::relationship(1),
+                    read_limits
+                )
+                .unwrap()
+                .0,
+            Some(Value::String("stable:rel-1".into()))
+        );
+    }
+    std::fs::remove_dir_all(&empty_dir).unwrap();
+
+    // 2. Abort on existing empty dir cleans artifacts (keeping dir) and permits retry;
+    //    natural reverse drop order (`sealer` dropped first) does not leak staging files.
+    let retry_dir = unique_test_dir("empty-existing-retry");
+    std::fs::create_dir_all(&retry_dir).unwrap();
+    {
+        let mut builder =
+            PhysicalBulkImportBuilder::new(&retry_dir, PhysicalBulkImportOptions::default());
+        builder
+            .execute_sql_ddl("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL)")
+            .unwrap();
+        let (mut rel, _graph, _sealer) = builder.into_writers().unwrap();
+        let mut t = rel.begin_table_presorted("t").unwrap();
+        t.push_row(vec![RelationalValue::BigInt(1)]).unwrap();
+        // Drop `t` without finish -> poisons `rel`; reverse drop cleans staging safely.
+    }
+    assert!(retry_dir.is_dir());
+    {
+        let mut builder =
+            PhysicalBulkImportBuilder::new(&retry_dir, PhysicalBulkImportOptions::default());
+        builder
+            .execute_sql_ddl("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL)")
+            .unwrap();
+        let (mut rel, graph, sealer) = builder.into_writers().unwrap();
+        let mut t = rel.begin_table_presorted("t").unwrap();
+        t.push_row(vec![RelationalValue::BigInt(42)]).unwrap();
+        t.finish().unwrap();
+        sealer
+            .seal(rel.finish().unwrap(), graph.finish().unwrap())
+            .unwrap();
+    }
+    std::fs::remove_dir_all(&retry_dir).unwrap();
+
+    // 3. Symlink to empty dir is refused on Unix.
+    #[cfg(unix)]
+    {
+        let real_empty = unique_test_dir("symlink-real");
+        let link_path = unique_test_dir("symlink-link");
+        std::fs::create_dir_all(&real_empty).unwrap();
+        std::os::unix::fs::symlink(&real_empty, &link_path).unwrap();
+        let builder =
+            PhysicalBulkImportBuilder::new(&link_path, PhysicalBulkImportOptions::default());
+        assert!(builder.into_writers().is_err());
+        std::fs::remove_file(&link_path).unwrap();
+        std::fs::remove_dir_all(&real_empty).unwrap();
+    }
+
+    // 4. Cross-session outputs rejected by sealer.seal().
+    {
+        let dir_a = unique_test_dir("session-a");
+        let dir_b = unique_test_dir("session-b");
+        let (rel_a, _graph_a, sealer_a) =
+            PhysicalBulkImportBuilder::new(&dir_a, PhysicalBulkImportOptions::default())
+                .into_writers()
+                .unwrap();
+        let (_rel_b, graph_b, _sealer_b) =
+            PhysicalBulkImportBuilder::new(&dir_b, PhysicalBulkImportOptions::default())
+                .into_writers()
+                .unwrap();
+        let rel_out_a = rel_a.finish().unwrap();
+        let graph_out_b = graph_b.finish().unwrap();
+        assert!(sealer_a.seal(rel_out_a, graph_out_b).is_err());
+        assert!(!dir_a.exists());
+        assert!(!dir_b.exists());
+    }
+}
+
+#[test]
+fn graph_constraints_defaults_empty_names_and_relational_overflow_digest_invariance() {
+    // 1. Graph schema defaults, NOT NULL, UNIQUE, EXISTS, and empty label/rel-type rejection.
+    let dir = unique_test_dir("graph-constraints");
+    let mut builder = PhysicalBulkImportBuilder::new(&dir, PhysicalBulkImportOptions::default());
+    builder
+        .execute_cypher_ddl(
+            "CREATE NODE TABLE Person (id STRING NOT NULL, role STRING DEFAULT 'member', PRIMARY KEY (id))",
+        )
+        .unwrap();
+    let (rel, mut graph, sealer) = builder.into_writers().unwrap();
+    // Empty label / empty rel type rejected.
+    assert!(graph.push_node(&[""], BTreeMap::new()).is_err());
+    // Missing NOT NULL property rejected.
+    assert!(graph.push_node(&["Person"], BTreeMap::new()).is_err());
+    // Wrong property type rejected.
+    assert!(graph
+        .push_node(&["Person"], BTreeMap::from([("id".into(), Value::Int(1))]))
+        .is_err());
+    // Valid node receives declared default `'member'`.
+    let p1 = graph
+        .push_node(
+            &["Person"],
+            BTreeMap::from([("id".into(), Value::String("u1".into()))]),
+        )
+        .unwrap();
+    // Duplicate PRIMARY KEY (UNIQUE constraint) rejected.
+    assert!(graph
+        .push_node(
+            &["Person"],
+            BTreeMap::from([("id".into(), Value::String("u1".into()))]),
+        )
+        .is_err());
+    // Empty relationship type rejected.
+    assert!(graph
+        .push_relationship(p1, p1, "", BTreeMap::new())
+        .is_err());
+    sealer
+        .seal(rel.finish().unwrap(), graph.finish().unwrap())
+        .unwrap();
+    {
+        let mut db = Database::open(&dir).unwrap();
+        assert_eq!(
+            single_scalar_value(
+                db.query("MATCH (p:Person {id: 'u1'}) RETURN p.role")
+                    .unwrap()
+            ),
+            Value::String("member".into())
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // 2. Caller-supplied RelationalValue::Overflow is rejected upfront, and
+    //    OrderIndependentDigest is invariant across overflow thresholds & PK-less row order.
+    let dir_a = unique_test_dir("digest-a");
+    let dir_b = unique_test_dir("digest-b");
+    let mut opts_a = PhysicalBulkImportOptions::default();
+    opts_a.overflow_config.threshold_bytes = 512;
+    let mut opts_b = PhysicalBulkImportOptions::default();
+    opts_b.overflow_config.threshold_bytes = 32_768;
+
+    let mut b_a = PhysicalBulkImportBuilder::new(&dir_a, opts_a);
+    b_a.execute_sql_ddl("CREATE TABLE docs (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)")
+        .unwrap();
+    b_a.execute_sql_ddl("CREATE TABLE logs (msg TEXT NOT NULL)")
+        .unwrap();
+    let (mut rel_a, graph_a, sealer_a) = b_a.into_writers().unwrap();
+    {
+        let mut docs = rel_a.begin_table_presorted("docs").unwrap();
+        // Pre-encoded Overflow ref must fail closed.
+        let fake_ref = hawdb_storage::relational::RelationalOverflowRef {
+            digest: hawdb_integrity::Sha256Digest::from_bytes([7; 32]),
+            scalar_type: hawdb_storage::relational::RelationalScalarType::Text,
+            compressed_bytes: 16,
+            uncompressed_bytes: 16,
+        };
+        assert!(docs
+            .push_row(vec![
+                RelationalValue::Text("bad".into()),
+                RelationalValue::Overflow(fake_ref),
+            ])
+            .is_err());
+    }
+    // `rel_a` is now poisoned because `docs` failed & was dropped without finish.
+    assert!(rel_a.finish().is_err());
+    drop(graph_a);
+    drop(sealer_a);
+    assert!(!dir_a.exists());
+
+    // Now compare identical logical data across different overflow thresholds & reversed PK-less order.
+    let mut b_a = PhysicalBulkImportBuilder::new(
+        &dir_a,
+        PhysicalBulkImportOptions {
+            overflow_config: hawdb_storage::relational::RelationalOverflowConfig {
+                threshold_bytes: 512,
+                ..hawdb_storage::relational::RelationalOverflowConfig::default()
+            },
+            ..PhysicalBulkImportOptions::default()
+        },
+    );
+    b_a.execute_sql_ddl("CREATE TABLE docs (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)")
+        .unwrap();
+    b_a.execute_sql_ddl("CREATE TABLE logs (msg TEXT NOT NULL)")
+        .unwrap();
+    let (mut rel_a, graph_a, sealer_a) = b_a.into_writers().unwrap();
+    let mut docs_a = rel_a.begin_table_presorted("docs").unwrap();
+    docs_a
+        .push_row(vec![
+            RelationalValue::Text("d1".into()),
+            RelationalValue::Text("A".repeat(2_000)),
+        ])
+        .unwrap();
+    docs_a.finish().unwrap();
+    let mut logs_a = rel_a.begin_table("logs").unwrap();
+    logs_a
+        .push_row(vec![RelationalValue::Text("m1".into())])
+        .unwrap();
+    logs_a
+        .push_row(vec![RelationalValue::Text("m2".into())])
+        .unwrap();
+    logs_a.finish().unwrap();
+    let rep_a = sealer_a
+        .seal(rel_a.finish().unwrap(), graph_a.finish().unwrap())
+        .unwrap();
+
+    let mut b_b = PhysicalBulkImportBuilder::new(&dir_b, opts_b);
+    b_b.execute_sql_ddl("CREATE TABLE docs (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)")
+        .unwrap();
+    b_b.execute_sql_ddl("CREATE TABLE logs (msg TEXT NOT NULL)")
+        .unwrap();
+    let (mut rel_b, graph_b, sealer_b) = b_b.into_writers().unwrap();
+    let mut docs_b = rel_b.begin_table_presorted("docs").unwrap();
+    docs_b
+        .push_row(vec![
+            RelationalValue::Text("d1".into()),
+            RelationalValue::Text("A".repeat(2_000)),
+        ])
+        .unwrap();
+    docs_b.finish().unwrap();
+    let mut logs_b = rel_b.begin_table("logs").unwrap();
+    logs_b
+        .push_row(vec![RelationalValue::Text("m2".into())])
+        .unwrap();
+    logs_b
+        .push_row(vec![RelationalValue::Text("m1".into())])
+        .unwrap();
+    logs_b.finish().unwrap();
+    let rep_b = sealer_b
+        .seal(rel_b.finish().unwrap(), graph_b.finish().unwrap())
+        .unwrap();
+
+    assert_eq!(
+        rep_a.relational_tables["docs"].order_independent_digest,
+        rep_b.relational_tables["docs"].order_independent_digest
+    );
+    assert_eq!(
+        rep_a.relational_tables["logs"].order_independent_digest,
+        rep_b.relational_tables["logs"].order_independent_digest
+    );
+    std::fs::remove_dir_all(&dir_a).unwrap();
+    std::fs::remove_dir_all(&dir_b).unwrap();
+}
+
+#[test]
+fn multi_pass_bounded_fan_in_external_merge_sort_handles_many_spill_runs() {
+    let dir = unique_test_dir("multipass-merge");
+    // Tiny 2 KiB sort budget over 400 rows forces >50 spill runs, exercising
+    // multi-pass bounded-fan-in k-way merge and spill EOF trailer checks.
+    let opts = PhysicalBulkImportOptions {
+        relational_sort_memory_bytes: NonZeroUsize::new(2 * 1024).unwrap(),
+        ..PhysicalBulkImportOptions::default()
+    };
+    let mut builder = PhysicalBulkImportBuilder::new(&dir, opts);
+    builder
+        .execute_sql_ddl("CREATE TABLE many (id BIGINT PRIMARY KEY NOT NULL, v TEXT NOT NULL)")
+        .unwrap();
+    let (mut rel, graph, sealer) = builder.into_writers().unwrap();
+    let mut t = rel.begin_table("many").unwrap();
+    for step in 0..400usize {
+        let id = ((step * 199) % 400) as i64;
+        t.push_row(vec![
+            RelationalValue::BigInt(id),
+            RelationalValue::Text(format!("row-{id:04}-{}", "x".repeat(48))),
+        ])
+        .unwrap();
+    }
+    let summary = t.finish().unwrap();
+    assert_eq!(summary.row_count, 400);
+    sealer
+        .seal(rel.finish().unwrap(), graph.finish().unwrap())
+        .unwrap();
+
+    // Ensure `.bulk-sort-runs` was removed before publication.
+    assert!(!dir.join(".bulk-sort-runs").exists());
+    let mut db = Database::open(&dir).unwrap();
+    assert_eq!(
+        sql_scalar_i64(db.query_sql("SELECT COUNT(*) FROM many").unwrap()),
+        400
+    );
+    assert_eq!(
+        sql_scalar_i64(
+            db.query_sql("SELECT COUNT(*) FROM many WHERE id >= 100 AND id < 200")
+                .unwrap()
+        ),
+        100
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "nowledge-integration")]

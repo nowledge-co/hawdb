@@ -14,11 +14,13 @@
 
 //! Streaming generation-1 overflow extent writer for offline physical bulk import.
 //!
-//! Writes unique overflow extents sequentially to disk as rows stream in,
-//! retaining only fixed-size descriptors in memory (never overflow payloads)
-//! and emitting the sorted descriptor file and manifest once at seal.
+//! Writes unique overflow extents sequentially to disk as rows stream in using a
+//! reusable Zstd `FrameEncoder` and scratch buffers, retaining only fixed-size
+//! descriptors in memory and emitting the sorted descriptor file and manifest
+//! once at seal.
 
-use super::super::{encode_overflow_envelope, RelationalOverflowConfig, RelationalOverflowRef};
+use super::super::envelope::encode_overflow_envelope_into;
+use super::super::{RelationalOverflowConfig, RelationalOverflowRef};
 use super::{
     durability, manifest, reader, relational_overflow_descriptor_file,
     relational_overflow_extent_file, relational_overflow_manifest_generation_file,
@@ -27,7 +29,8 @@ use super::{
     RelationalOverflowPublicationError, RelationalOverflowPublicationReport,
     RelationalOverflowRootManifest,
 };
-use crate::durability::durable_replace_file;
+use crate::compression::FrameEncoder;
+use crate::durability::replace_file_without_dir_sync;
 use crate::file_io::{self as fs, File, OpenOptions};
 use crate::relational::RelationalScalarType;
 use hawdb_integrity::{integrity_digest, IntegrityHasher, Sha256Digest};
@@ -39,21 +42,25 @@ use std::path::{Path, PathBuf};
 const STREAMING_IO_BUFFER_BYTES: usize = 256 * 1024;
 
 pub(crate) struct StreamingOverflowBulkWriter {
-    directory: PathBuf,
     generation: u64,
     source_commit_epoch: u64,
     config: RelationalOverflowPublicationConfig,
     overflow_config: RelationalOverflowConfig,
+    max_extents_effective: u64,
     extent_tmp_path: PathBuf,
     extent_path: PathBuf,
     descriptor_tmp_path: PathBuf,
     descriptor_path: PathBuf,
     manifest_tmp_path: PathBuf,
     manifest_path: PathBuf,
-    extent_writer: BufWriter<File>,
+    extent_writer: Option<BufWriter<File>>,
     extent_hasher: IntegrityHasher,
     extent_bytes: u64,
     descriptors: BTreeMap<Sha256Digest, RelationalOverflowExtentDescriptor>,
+    encoder: Option<FrameEncoder>,
+    compress_scratch: Vec<u8>,
+    encoded_scratch: Vec<u8>,
+    published: bool,
 }
 
 impl StreamingOverflowBulkWriter {
@@ -69,6 +76,15 @@ impl StreamingOverflowBulkWriter {
                 "overflow bulk generation must be non-zero".to_string(),
             ));
         }
+        if overflow_config.max_value_bytes > config.max_value_bytes.get() {
+            return Err(RelationalOverflowPublicationError::Admission(format!(
+                "overflow config max_value_bytes {} exceeds publication limit {}",
+                overflow_config.max_value_bytes, config.max_value_bytes
+            )));
+        }
+        let max_by_descriptor_bytes =
+            config.max_descriptor_bytes.get() / reader::DESCRIPTOR_BYTES as u64;
+        let max_extents_effective = config.max_extents.get().min(max_by_descriptor_bytes);
         fs::create_dir_all(directory).map_err(durability("create overflow directory"))?;
         let extent_path = directory.join(relational_overflow_extent_file(generation));
         let descriptor_path = directory.join(relational_overflow_descriptor_file(generation));
@@ -78,6 +94,8 @@ impl StreamingOverflowBulkWriter {
         let descriptor_tmp_path = descriptor_path.with_extension("hawdb.tmp");
         let manifest_tmp_path = manifest_path.with_extension("hawdb.tmp");
 
+        let encoder = FrameEncoder::new(overflow_config.compression_level)
+            .map_err(durability("initialize overflow zstd encoder"))?;
         let extent_file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -85,21 +103,28 @@ impl StreamingOverflowBulkWriter {
             .map_err(durability("create overflow extent candidate"))?;
 
         Ok(Self {
-            directory: directory.to_path_buf(),
             generation,
             source_commit_epoch,
             config,
             overflow_config,
+            max_extents_effective,
             extent_tmp_path,
             extent_path,
             descriptor_tmp_path,
             descriptor_path,
             manifest_tmp_path,
             manifest_path,
-            extent_writer: BufWriter::with_capacity(STREAMING_IO_BUFFER_BYTES, extent_file),
+            extent_writer: Some(BufWriter::with_capacity(
+                STREAMING_IO_BUFFER_BYTES,
+                extent_file,
+            )),
             extent_hasher: IntegrityHasher::new(),
             extent_bytes: 0,
             descriptors: BTreeMap::new(),
+            encoder: Some(encoder),
+            compress_scratch: Vec::new(),
+            encoded_scratch: Vec::new(),
+            published: false,
         })
     }
 
@@ -108,9 +133,21 @@ impl StreamingOverflowBulkWriter {
         scalar_type: RelationalScalarType,
         raw: &[u8],
     ) -> Result<RelationalOverflowRef, RelationalOverflowPublicationError> {
-        let encoded = encode_overflow_envelope(scalar_type, raw, self.overflow_config)
-            .map_err(|error| RelationalOverflowPublicationError::Admission(error.to_string()))?;
-        let reference = encoded.reference;
+        let encoder = self.encoder.as_mut().ok_or_else(|| {
+            RelationalOverflowPublicationError::Admission(
+                "overflow bulk encoder already closed".to_string(),
+            )
+        })?;
+        let (reference, envelope_crc32c) = encode_overflow_envelope_into(
+            scalar_type,
+            raw,
+            self.overflow_config,
+            encoder,
+            &mut self.compress_scratch,
+            &mut self.encoded_scratch,
+        )
+        .map_err(|error| RelationalOverflowPublicationError::Admission(error.to_string()))?;
+
         if let Some(existing) = self.descriptors.get(&reference.digest) {
             if existing.reference != reference {
                 return Err(RelationalOverflowPublicationError::Corrupt(format!(
@@ -120,13 +157,13 @@ impl StreamingOverflowBulkWriter {
             }
             return Ok(reference);
         }
-        if self.descriptors.len() as u64 >= self.config.max_extents.get() {
+        if self.descriptors.len() as u64 >= self.max_extents_effective {
             return Err(RelationalOverflowPublicationError::Admission(format!(
                 "overflow extent count exceeds limit {}",
-                self.config.max_extents
+                self.max_extents_effective
             )));
         }
-        let encoded_len = u64::try_from(encoded.bytes.len()).map_err(|_| {
+        let encoded_len = u64::try_from(self.encoded_scratch.len()).map_err(|_| {
             RelationalOverflowPublicationError::Admission(
                 "overflow envelope length does not fit u64".to_string(),
             )
@@ -136,17 +173,21 @@ impl StreamingOverflowBulkWriter {
                 "overflow extent artifact length overflow".to_string(),
             )
         })?;
-        self.extent_writer
-            .write_all(&encoded.bytes)
+        let extent_writer = self.extent_writer.as_mut().ok_or_else(|| {
+            RelationalOverflowPublicationError::Admission(
+                "overflow bulk extent writer already closed".to_string(),
+            )
+        })?;
+        extent_writer
+            .write_all(&self.encoded_scratch)
             .map_err(durability("write overflow extent candidate"))?;
-        self.extent_hasher.update(&encoded.bytes);
-        let envelope_digest = integrity_digest(&encoded.bytes);
+        self.extent_hasher.update(&self.encoded_scratch);
         let descriptor = RelationalOverflowExtentDescriptor {
             reference,
             physical_generation: self.generation,
             physical_offset: self.extent_bytes,
             envelope_bytes: encoded_len,
-            envelope_crc32c: envelope_digest.crc32c.get(),
+            envelope_crc32c,
         };
         self.extent_bytes = next_extent_bytes;
         self.descriptors.insert(reference.digest, descriptor);
@@ -156,16 +197,26 @@ impl StreamingOverflowBulkWriter {
     pub(crate) fn finish(
         mut self,
     ) -> Result<RelationalOverflowPublicationReport, RelationalOverflowPublicationError> {
-        self.extent_writer
+        if let Some(encoder) = self.encoder.take() {
+            encoder
+                .close()
+                .map_err(durability("close overflow zstd encoder"))?;
+        }
+        let mut extent_writer = self.extent_writer.take().ok_or_else(|| {
+            RelationalOverflowPublicationError::Admission(
+                "overflow bulk extent writer already finished".to_string(),
+            )
+        })?;
+        extent_writer
             .flush()
             .map_err(durability("flush overflow extent candidate"))?;
-        self.extent_writer
+        extent_writer
             .get_ref()
             .sync_all()
             .map_err(durability("sync overflow extent candidate"))?;
-        drop(self.extent_writer);
+        drop(extent_writer);
 
-        let extent_digest = self.extent_hasher.finish();
+        let extent_digest = std::mem::take(&mut self.extent_hasher).finish();
         let extent_artifact = RelationalOverflowArtifactMetadata {
             encoded_len: self.extent_bytes,
             encoded_crc32c: extent_digest.crc32c.get(),
@@ -250,15 +301,17 @@ impl StreamingOverflowBulkWriter {
             file.sync_all()
                 .map_err(durability("sync overflow manifest candidate"))?;
         }
-        durable_replace_file(&self.extent_tmp_path, &self.extent_path)
+        // Staging directory barrier runs once in `PhysicalBulkImportStage::publish_manifest`
+        // before `manifest.hawdb` is installed.
+        replace_file_without_dir_sync(&self.extent_tmp_path, &self.extent_path)
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
-        durable_replace_file(&self.descriptor_tmp_path, &self.descriptor_path)
+        replace_file_without_dir_sync(&self.descriptor_tmp_path, &self.descriptor_path)
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
-        durable_replace_file(&self.manifest_tmp_path, &self.manifest_path)
+        replace_file_without_dir_sync(&self.manifest_tmp_path, &self.manifest_path)
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
+        self.published = true;
 
         let manifest_digest = integrity_digest(&encoded_manifest);
-        let _ = &self.directory;
         Ok(RelationalOverflowPublicationReport {
             generation: self.generation,
             source_commit_epoch: self.source_commit_epoch,
@@ -280,5 +333,17 @@ impl StreamingOverflowBulkWriter {
             },
             events: super::CANDIDATE_PUBLICATION_TRACE,
         })
+    }
+}
+
+impl Drop for StreamingOverflowBulkWriter {
+    fn drop(&mut self) {
+        if !self.published {
+            self.extent_writer.take();
+            self.encoder.take();
+            let _ = fs::remove_file(&self.extent_tmp_path);
+            let _ = fs::remove_file(&self.descriptor_tmp_path);
+            let _ = fs::remove_file(&self.manifest_tmp_path);
+        }
     }
 }

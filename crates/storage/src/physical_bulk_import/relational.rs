@@ -13,27 +13,29 @@
 // limitations under the License.
 
 //! Streaming relational physical bulk writer: overflow extents, packed row
-//! pages, external PK merge-sort, bottom-up B-tree indexes, and FK validation.
+//! pages, bounded-fan-in external PK merge-sort, bottom-up B-tree indexes, and
+//! cached foreign-key validation.
 
 use super::{
-    OrderIndependentDigest, PhysicalBulkImportOptions, PhysicalTableImportSummary,
-    BULK_IMPORT_COMMIT_EPOCH, BULK_IMPORT_GENERATION,
+    OrderIndependentDigest, PhysicalBulkImportOptions, PhysicalBulkImportStage,
+    PhysicalTableImportSummary, BULK_IMPORT_COMMIT_EPOCH, BULK_IMPORT_GENERATION,
 };
+use crate::cache::{SegmentCache, StoreId};
 use crate::file_io::{self as fs, File, OpenOptions};
 use crate::io::read_exact_at;
 use crate::relational::{
-    encode_ordered_relational_key, protected_column_positions, relational_row_page_artifact_file,
-    relational_schema_digest, validate_row, BulkTableRootInput, ImmutableRelationalRowPage,
-    RelationalIndexGenerationArtifacts, RelationalIndexReadLimits, RelationalIndexRowSource,
-    RelationalIndexShadowConfig, RelationalIndexShadowError, RelationalIndexShadowReader,
-    RelationalIndexShadowWriter, RelationalKey, RelationalOverflowConfig,
-    RelationalOverflowGenerationArtifacts, RelationalOverflowPublicationConfig,
-    RelationalOverflowRootReader, RelationalRow, RelationalRowPageEntry,
-    RelationalRowPageGenerationArtifacts, RelationalRowPageId, RelationalRowPageLimits,
-    RelationalRowPagePublicationConfig, RelationalRowPageRootDescriptor,
+    encode_ordered_relational_key, encoded_row_len, protected_column_positions,
+    relational_row_page_artifact_file, relational_schema_digest, validate_row, BulkTableRootInput,
+    ImmutableRelationalRowPage, RelationalIndexGenerationArtifacts, RelationalIndexReadLimits,
+    RelationalIndexRowSource, RelationalIndexShadowConfig, RelationalIndexShadowError,
+    RelationalIndexShadowReader, RelationalIndexShadowWriter, RelationalKey,
+    RelationalOverflowConfig, RelationalOverflowGenerationArtifacts,
+    RelationalOverflowPublicationConfig, RelationalOverflowRootReader, RelationalRow,
+    RelationalRowPageEntry, RelationalRowPageGenerationArtifacts, RelationalRowPageId,
+    RelationalRowPageLimits, RelationalRowPagePublicationConfig, RelationalRowPageRootDescriptor,
     RelationalRowPageRootReader, RelationalScalarType, RelationalState, RelationalTableSchema,
     RelationalValue, StreamingOverflowBulkWriter, StreamingRowPageBulkWriter,
-    RELATIONAL_PRIMARY_INDEX_NAME, RELATIONAL_UNIQUE_INDEX_PREFIX,
+    ROW_PAGE_HEADER_BYTES, ROW_SLOT_BYTES,
 };
 use hawdb_core::{HawDBError, Result};
 use hawdb_integrity::{IntegrityHasher, Sha256Digest};
@@ -42,14 +44,18 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const SORT_RUN_IO_BUFFER_BYTES: usize = 64 * 1024;
 const SORT_RUN_PAGE_TARGET_BYTES: usize = 64 * 1024;
-const SORT_RUN_HEADER: &[u8; 8] = b"HWBSR001";
+const SORT_RUN_HEADER: &[u8; 8] = b"HWBSR002";
+const MAX_SORT_MERGE_FAN_IN: usize = 32;
+const FK_VALIDATION_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Completed relational generation-1 physical artifacts ready for manifest sealing.
 #[derive(Debug)]
 pub struct RelationalBulkOutput {
+    pub(crate) stage: Arc<PhysicalBulkImportStage>,
     pub(crate) overflow_artifacts: RelationalOverflowGenerationArtifacts,
     pub(crate) row_artifacts: RelationalRowPageGenerationArtifacts,
     pub(crate) index_artifacts: RelationalIndexGenerationArtifacts,
@@ -73,9 +79,73 @@ struct RegisteredTableState {
     written: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PendingBulkPageSize {
+    lower_key_bytes: usize,
+    key_bytes: usize,
+    row_bytes: usize,
+    max_row_extent: usize,
+}
+
+impl PendingBulkPageSize {
+    /// Exact encoded-page size check matching `ImmutableRelationalRowPage::encode`.
+    /// Returns `None` when appending this row would violate codec/page limits or
+    /// push a multi-row page past `target_page_bytes`.
+    fn with_row(
+        self,
+        rows: usize,
+        key_len: usize,
+        row_len: usize,
+        limits: RelationalRowPageLimits,
+        target_page_bytes: usize,
+    ) -> Option<Self> {
+        if rows > limits.max_rows.get()
+            || key_len > limits.max_key_bytes.get()
+            || row_len > limits.max_row_bytes.get()
+            || u32::try_from(rows).is_err()
+            || u32::try_from(self.key_bytes).is_err()
+            || u32::try_from(key_len).is_err()
+            || u32::try_from(self.row_bytes).is_err()
+            || u32::try_from(row_len).is_err()
+            || limits.max_page_bytes.get() < ROW_PAGE_HEADER_BYTES
+        {
+            return None;
+        }
+        let lower_key_bytes = if rows == 1 {
+            key_len
+        } else {
+            self.lower_key_bytes
+        };
+        let key_bytes = self.key_bytes.checked_add(key_len)?;
+        let row_bytes = self.row_bytes.checked_add(row_len)?;
+        let row_extent = key_len.checked_add(key_bytes)?.checked_add(row_bytes)?;
+        let max_row_extent = self.max_row_extent.max(row_extent);
+        let directory_bytes = rows.checked_mul(ROW_SLOT_BYTES)?;
+        u32::try_from(directory_bytes).ok()?;
+        let page_bytes = ROW_PAGE_HEADER_BYTES
+            .checked_add(lower_key_bytes)?
+            .checked_add(directory_bytes)?
+            .checked_add(max_row_extent)?;
+        let encoded_bytes = ROW_PAGE_HEADER_BYTES
+            .checked_add(lower_key_bytes)?
+            .checked_add(directory_bytes)?
+            .checked_add(row_extent)?;
+        if rows > 1 && encoded_bytes > target_page_bytes {
+            return None;
+        }
+        (page_bytes <= limits.max_page_bytes.get()).then_some(Self {
+            lower_key_bytes,
+            key_bytes,
+            row_bytes,
+            max_row_extent,
+        })
+    }
+}
+
 /// Streams relational tables directly into generation-1 overflow, row-page, and
 /// index artifacts with bounded memory and zero WAL / live-overlay overhead.
 pub struct RelationalBulkWriter {
+    stage: Arc<PhysicalBulkImportStage>,
     directory: PathBuf,
     spill_dir: PathBuf,
     tables: BTreeMap<String, RegisteredTableState>,
@@ -88,16 +158,32 @@ pub struct RelationalBulkWriter {
     sort_memory_bytes: usize,
     validate_foreign_keys: bool,
     table_ordinal: usize,
+    poisoned: bool,
 }
 
 impl RelationalBulkWriter {
     pub(crate) fn create(
-        directory: PathBuf,
+        stage: Arc<PhysicalBulkImportStage>,
         schemas: &RelationalState,
         options: &PhysicalBulkImportOptions,
     ) -> Result<Self> {
+        let directory = stage.staging_dir().to_path_buf();
         let mut tables = BTreeMap::new();
         for schema in schemas.table_schemas() {
+            if schema.materialized_view.is_some() {
+                return Err(HawDBError::Semantic(format!(
+                    "physical bulk import does not support materialized view or search index table {}",
+                    schema.name
+                )));
+            }
+            if schema.name != "hawdb_schema_migrations"
+                && schemas.rows(&schema.name).next().is_some()
+            {
+                return Err(HawDBError::Storage(format!(
+                    "physical bulk import schema table {} must be empty",
+                    schema.name
+                )));
+            }
             let schema_digest =
                 relational_schema_digest(schema).map_err(HawDBError::from_storage_error)?;
             let column_count =
@@ -139,6 +225,14 @@ impl RelationalBulkWriter {
             );
         }
 
+        // Validate foreign-key schema shapes upfront so invalid DDL fails before
+        // streaming rows.
+        for schema in schemas.table_schemas() {
+            for foreign in &schema.foreign_keys {
+                validate_foreign_key_schema(schemas, schema, foreign)?;
+            }
+        }
+
         let overflow_writer = StreamingOverflowBulkWriter::create(
             &directory,
             BULK_IMPORT_GENERATION,
@@ -157,6 +251,7 @@ impl RelationalBulkWriter {
         let spill_dir = directory.join(".bulk-sort-runs");
 
         Ok(Self {
+            stage,
             directory,
             spill_dir,
             tables,
@@ -169,12 +264,23 @@ impl RelationalBulkWriter {
             sort_memory_bytes: options.relational_sort_memory_bytes.get(),
             validate_foreign_keys: options.validate_foreign_keys,
             table_ordinal: 0,
+            poisoned: false,
         })
     }
 
     /// Returns the registered schema for `table`, if present.
     pub fn table_schema(&self, table: &str) -> Option<&RelationalTableSchema> {
         self.tables.get(table).map(|state| &state.schema)
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(HawDBError::Storage(
+                "relational bulk writer was poisoned by a prior error or aborted table stream"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Begins streaming a table whose rows arrive in strictly ascending
@@ -184,6 +290,7 @@ impl RelationalBulkWriter {
         &'a mut self,
         table: &str,
     ) -> Result<PresortedTableBulkWriter<'a>> {
+        self.ensure_not_poisoned()?;
         let table_state = self.tables.get_mut(table).ok_or_else(|| {
             HawDBError::Storage(format!("unknown relational table {table} in bulk import"))
         })?;
@@ -198,7 +305,7 @@ impl RelationalBulkWriter {
             table: table.to_string(),
             prev_ordered_pk: None,
             current_rows: Vec::new(),
-            current_estimated_bytes: 0,
+            current_page_size: PendingBulkPageSize::default(),
             finished: false,
         })
     }
@@ -206,8 +313,10 @@ impl RelationalBulkWriter {
     /// Begins streaming a table whose rows may arrive in arbitrary order.
     /// Large values are externalized immediately to overflow extents before
     /// sorting; rows exceeding `relational_sort_memory_bytes` are externally
-    /// merge-sorted with bounded RAM. Duplicate primary keys fail closed.
+    /// merge-sorted with bounded RAM and bounded file descriptors. Duplicate
+    /// primary keys fail closed.
     pub fn begin_table<'a>(&'a mut self, table: &str) -> Result<UnorderedTableBulkWriter<'a>> {
+        self.ensure_not_poisoned()?;
         let table_state = self.tables.get_mut(table).ok_or_else(|| {
             HawDBError::Storage(format!("unknown relational table {table} in bulk import"))
         })?;
@@ -217,12 +326,16 @@ impl RelationalBulkWriter {
             )));
         }
         table_state.written = true;
+        let hidden_rowid_only = table_state.primary_key_positions.is_empty();
         let ordinal = self.table_ordinal;
         self.table_ordinal += 1;
         Ok(UnorderedTableBulkWriter {
             writer: self,
             table: table.to_string(),
             table_ordinal: ordinal,
+            hidden_rowid_only,
+            direct_rows: Vec::new(),
+            direct_page_size: PendingBulkPageSize::default(),
             chunk: Vec::new(),
             chunk_bytes: 0,
             spill_runs: Vec::new(),
@@ -233,6 +346,8 @@ impl RelationalBulkWriter {
     /// Seals overflow extents, row-page roots, bottom-up B-tree indexes, and
     /// optional foreign-key validation.
     pub fn finish(self) -> Result<RelationalBulkOutput> {
+        self.ensure_not_poisoned()?;
+        let stage = self.stage;
         let directory = self.directory;
         let spill_dir = self.spill_dir;
         let overflow_pub_config = self.overflow_publication_config;
@@ -253,7 +368,7 @@ impl RelationalBulkWriter {
 
         let mut table_inputs = BTreeMap::new();
         let mut table_summaries = BTreeMap::new();
-        let mut raw_descriptors = BTreeMap::new();
+        let mut raw_extents = BTreeMap::new();
         for (name, state) in self.tables {
             let page_count = state.descriptors.len() as u64;
             table_summaries.insert(
@@ -264,7 +379,18 @@ impl RelationalBulkWriter {
                     order_independent_digest: state.digest.finish(),
                 },
             );
-            raw_descriptors.insert(name.clone(), state.descriptors.clone());
+            raw_extents.insert(
+                name.clone(),
+                state
+                    .descriptors
+                    .iter()
+                    .map(|descriptor| PageExtent {
+                        logical_page_id: descriptor.logical_page_id.get(),
+                        physical_offset: descriptor.physical_offset,
+                        encoded_len: descriptor.page_integrity.encoded_len,
+                    })
+                    .collect(),
+            );
             table_inputs.insert(
                 name,
                 BulkTableRootInput {
@@ -300,7 +426,7 @@ impl RelationalBulkWriter {
             directory.join(relational_row_page_artifact_file(BULK_IMPORT_GENERATION));
         let raw_source = RawRowPageIndexRowSource {
             page_file: File::open(&page_file_path)?,
-            descriptors: raw_descriptors,
+            extents: raw_extents,
             page_limits: row_page_config.page_limits,
         };
         let index_report = RelationalIndexShadowWriter::new(index_shadow_config)
@@ -323,9 +449,19 @@ impl RelationalBulkWriter {
             )?;
         }
 
-        let _ = fs::remove_dir_all(&spill_dir);
+        match fs::remove_dir_all(&spill_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(HawDBError::Storage(format!(
+                    "failed to remove bulk sort spill directory {}: {error}",
+                    spill_dir.display()
+                )));
+            }
+        }
 
         Ok(RelationalBulkOutput {
+            stage,
             overflow_artifacts: overflow_report.generation_artifacts,
             row_artifacts: row_report.generation_artifacts,
             index_artifacts: index_report.generation_artifacts,
@@ -336,34 +472,97 @@ impl RelationalBulkWriter {
         })
     }
 
+    /// Validates row schema, primary key non-nullability, and optional
+    /// presorted PK ordering BEFORE writing any overflow extents or mutating
+    /// table counters/digests.
     fn prepare_row(
         &mut self,
         table: &str,
-        mut values: Vec<RelationalValue>,
-    ) -> Result<(Vec<u8>, RelationalKey, RelationalRow)> {
+        values: Vec<RelationalValue>,
+        prev_ordered_pk: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, RelationalKey, RelationalRow, usize)> {
+        self.ensure_not_poisoned()?;
+        if values
+            .iter()
+            .any(|value| matches!(value, RelationalValue::Overflow(_)))
+        {
+            return Err(HawDBError::Storage(format!(
+                "table {table} bulk import row must not contain pre-encoded Overflow references"
+            )));
+        }
         let state = self
             .tables
-            .get_mut(table)
+            .get(table)
             .expect("table writer references registered table");
-        // Validate schema shape & types before writing any overflow extent.
-        let threshold = self.overflow_config.threshold_bytes;
-        let has_overflow = values.iter().enumerate().any(|(pos, value)| {
-            !state.protected_columns.contains(&pos)
-                && match value {
-                    RelationalValue::Text(text) => text.len() >= threshold,
-                    RelationalValue::Bytea(bytes) => bytes.len() >= threshold,
-                    _ => false,
+        let unexternalized_row = RelationalRow::new(values);
+        validate_row(&state.schema, &unexternalized_row).map_err(HawDBError::from_storage_error)?;
+
+        let (next_last_row_id, primary_key, has_explicit_pk) =
+            if state.primary_key_positions.is_empty() {
+                let next_id = state.last_row_id.checked_add(1).ok_or_else(|| {
+                    HawDBError::Storage(format!("table {table} hidden row id overflow"))
+                })?;
+                (
+                    Some(next_id),
+                    RelationalKey(vec![RelationalValue::BigInt(next_id)]),
+                    false,
+                )
+            } else {
+                let mut key_values = Vec::with_capacity(state.primary_key_positions.len());
+                for &pos in &state.primary_key_positions {
+                    let value = unexternalized_row.values()[pos].clone();
+                    if matches!(value, RelationalValue::Null) {
+                        return Err(HawDBError::Storage(format!(
+                            "table {table} primary key contains NULL"
+                        )));
+                    }
+                    key_values.push(value);
                 }
-        });
-        let row = if has_overflow {
-            // Quick pre-validation of column count, nullability, and scalar types.
-            if values.len() != state.schema.columns.len() {
-                return Err(HawDBError::Storage(format!(
-                    "table {table} expects {} columns, got {}",
-                    state.schema.columns.len(),
-                    values.len()
-                )));
+                (None, RelationalKey(key_values), true)
+            };
+        let ordered_pk =
+            encode_ordered_relational_key(&primary_key).map_err(HawDBError::from_storage_error)?;
+        if let Some(prev) = prev_ordered_pk {
+            match ordered_pk.as_slice().cmp(prev) {
+                Ordering::Equal => {
+                    return Err(HawDBError::Storage(format!(
+                        "duplicate primary key in table {table}"
+                    )));
+                }
+                Ordering::Less => {
+                    return Err(HawDBError::Storage(format!(
+                        "out-of-order primary key in presorted table {table}"
+                    )));
+                }
+                Ordering::Greater => {}
             }
+        }
+
+        // Compute the logical order-independent digest BEFORE overflow
+        // externalization so the digest is independent of overflow threshold or
+        // compression configuration (and independent of synthetic hidden rowid).
+        let row_digest = hash_relational_row(
+            has_explicit_pk.then_some(ordered_pk.as_slice()),
+            &unexternalized_row,
+        );
+
+        let threshold = self.overflow_config.threshold_bytes;
+        let has_overflow = unexternalized_row
+            .values()
+            .iter()
+            .enumerate()
+            .any(|(pos, value)| {
+                !state.protected_columns.contains(&pos)
+                    && match value {
+                        RelationalValue::Text(text) => text.len() >= threshold,
+                        RelationalValue::Bytea(bytes) => bytes.len() >= threshold,
+                        _ => false,
+                    }
+            });
+        let column_count = state.column_count.get() as usize;
+        let row = if has_overflow {
+            let mut values = unexternalized_row.values().to_vec();
+            let state = &self.tables[table];
             for (pos, (value, col)) in values.iter_mut().zip(&state.schema.columns).enumerate() {
                 if state.protected_columns.contains(&pos) {
                     continue;
@@ -387,44 +586,39 @@ impl RelationalBulkWriter {
                     .map_err(HawDBError::from_storage_error)?;
                 *value = RelationalValue::Overflow(reference);
             }
-            let row = RelationalRow::new(values);
-            validate_row(&state.schema, &row).map_err(HawDBError::from_storage_error)?;
-            row
+            RelationalRow::new(values)
         } else {
-            let row = RelationalRow::new(values);
-            validate_row(&state.schema, &row).map_err(HawDBError::from_storage_error)?;
-            row
+            unexternalized_row
         };
 
-        let primary_key = if state.primary_key_positions.is_empty() {
-            state.last_row_id = state.last_row_id.checked_add(1).ok_or_else(|| {
-                HawDBError::Storage(format!("table {table} hidden row id overflow"))
-            })?;
-            RelationalKey(vec![RelationalValue::BigInt(state.last_row_id)])
-        } else {
-            let mut key_values = Vec::with_capacity(state.primary_key_positions.len());
-            for &pos in &state.primary_key_positions {
-                let value = row.values()[pos].clone();
-                if matches!(value, RelationalValue::Null) {
-                    return Err(HawDBError::Storage(format!(
-                        "table {table} primary key contains NULL"
-                    )));
-                }
-                key_values.push(value);
-            }
-            RelationalKey(key_values)
-        };
-        let ordered_pk =
-            encode_ordered_relational_key(&primary_key).map_err(HawDBError::from_storage_error)?;
+        let limits = self.row_page_config.page_limits;
+        let encoded_len =
+            encoded_row_len(&row, column_count, limits).map_err(HawDBError::from_storage_error)?;
+        // Verify this row can fit in a single-row page before committing state.
+        if PendingBulkPageSize::default()
+            .with_row(1, ordered_pk.len(), encoded_len, limits, usize::MAX)
+            .is_none()
+        {
+            return Err(HawDBError::Storage(format!(
+                "table {table} row exceeds relational row page byte limits"
+            )));
+        }
 
-        let row_digest = hash_relational_row(&ordered_pk, &row);
-        state.digest.add_digest(row_digest);
-        state.row_count = state
+        let state = self
+            .tables
+            .get_mut(table)
+            .expect("table writer references registered table");
+        let next_row_count = state
             .row_count
             .checked_add(1)
             .ok_or_else(|| HawDBError::Storage(format!("table {table} row count overflow")))?;
+        if let Some(next_id) = next_last_row_id {
+            state.last_row_id = next_id;
+        }
+        state.row_count = next_row_count;
+        state.digest.add_digest(row_digest);
 
-        Ok((ordered_pk, primary_key, row))
+        Ok((ordered_pk, primary_key, row, encoded_len))
     }
 
     fn flush_page(&mut self, table: &str, rows: Vec<RelationalRowPageEntry>) -> Result<()> {
@@ -466,52 +660,61 @@ pub struct PresortedTableBulkWriter<'a> {
     table: String,
     prev_ordered_pk: Option<Vec<u8>>,
     current_rows: Vec<RelationalRowPageEntry>,
-    current_estimated_bytes: usize,
+    current_page_size: PendingBulkPageSize,
     finished: bool,
 }
 
 impl PresortedTableBulkWriter<'_> {
     pub fn push_row(&mut self, values: Vec<RelationalValue>) -> Result<()> {
-        let (ordered_pk, primary_key, row) = self.writer.prepare_row(&self.table, values)?;
-        if let Some(prev) = self.prev_ordered_pk.as_ref() {
-            match ordered_pk.cmp(prev) {
-                Ordering::Equal => {
-                    return Err(HawDBError::Storage(format!(
-                        "duplicate primary key in table {}",
-                        self.table
-                    )));
+        let result = (|| -> Result<()> {
+            let (ordered_pk, primary_key, row, row_len) =
+                self.writer
+                    .prepare_row(&self.table, values, self.prev_ordered_pk.as_deref())?;
+            let target_bytes = self.writer.row_page_config.target_page_bytes.get();
+            let limits = self.writer.row_page_config.page_limits;
+            let next_rows = self.current_rows.len() + 1;
+            let next_size = match self.current_page_size.with_row(
+                next_rows,
+                ordered_pk.len(),
+                row_len,
+                limits,
+                target_bytes,
+            ) {
+                Some(size) => size,
+                None => {
+                    let batch = std::mem::take(&mut self.current_rows);
+                    self.current_page_size = PendingBulkPageSize::default();
+                    self.writer.flush_page(&self.table, batch)?;
+                    PendingBulkPageSize::default()
+                        .with_row(1, ordered_pk.len(), row_len, limits, target_bytes)
+                        .ok_or_else(|| {
+                            HawDBError::Storage(format!(
+                                "table {} row exceeds relational row page byte limits",
+                                self.table
+                            ))
+                        })?
                 }
-                Ordering::Less => {
-                    return Err(HawDBError::Storage(format!(
-                        "out-of-order primary key in presorted table {}",
-                        self.table
-                    )));
-                }
-                Ordering::Greater => {}
-            }
+            };
+            self.prev_ordered_pk = Some(ordered_pk);
+            self.current_page_size = next_size;
+            self.current_rows
+                .push(RelationalRowPageEntry { primary_key, row });
+            Ok(())
+        })();
+        if result.is_err() {
+            self.writer.poisoned = true;
         }
-        let entry_bytes = estimate_entry_bytes(&ordered_pk, &row);
-        let target_bytes = self.writer.row_page_config.target_page_bytes.get();
-        let max_rows = self.writer.row_page_config.page_limits.max_rows.get();
-        if !self.current_rows.is_empty()
-            && (self.current_estimated_bytes.saturating_add(entry_bytes) > target_bytes
-                || self.current_rows.len() >= max_rows)
-        {
-            let batch = std::mem::take(&mut self.current_rows);
-            self.current_estimated_bytes = 0;
-            self.writer.flush_page(&self.table, batch)?;
-        }
-        self.prev_ordered_pk = Some(ordered_pk);
-        self.current_estimated_bytes = self.current_estimated_bytes.saturating_add(entry_bytes);
-        self.current_rows
-            .push(RelationalRowPageEntry { primary_key, row });
-        Ok(())
+        result
     }
 
     pub fn finish(mut self) -> Result<PhysicalTableImportSummary> {
         self.finished = true;
+        self.writer.ensure_not_poisoned()?;
         let batch = std::mem::take(&mut self.current_rows);
-        self.writer.flush_page(&self.table, batch)?;
+        if let Err(error) = self.writer.flush_page(&self.table, batch) {
+            self.writer.poisoned = true;
+            return Err(error);
+        }
         let state = &self.writer.tables[&self.table];
         Ok(PhysicalTableImportSummary {
             row_count: state.row_count,
@@ -523,23 +726,28 @@ impl PresortedTableBulkWriter<'_> {
 
 impl Drop for PresortedTableBulkWriter<'_> {
     fn drop(&mut self) {
-        if !self.finished && !self.current_rows.is_empty() {
-            let batch = std::mem::take(&mut self.current_rows);
-            let _ = self.writer.flush_page(&self.table, batch);
+        if !self.finished {
+            self.writer.poisoned = true;
         }
     }
 }
 
 struct SortBufferEntry {
     ordered_pk: Vec<u8>,
+    row_len: usize,
     entry: RelationalRowPageEntry,
 }
 
 /// Streaming writer for a table whose rows may arrive in any order.
+/// Tables without an explicit primary key assign monotonic hidden row IDs and
+/// stream directly to row pages with zero sorting or spilling.
 pub struct UnorderedTableBulkWriter<'a> {
     writer: &'a mut RelationalBulkWriter,
     table: String,
     table_ordinal: usize,
+    hidden_rowid_only: bool,
+    direct_rows: Vec<RelationalRowPageEntry>,
+    direct_page_size: PendingBulkPageSize,
     chunk: Vec<SortBufferEntry>,
     chunk_bytes: usize,
     spill_runs: Vec<PathBuf>,
@@ -548,20 +756,61 @@ pub struct UnorderedTableBulkWriter<'a> {
 
 impl UnorderedTableBulkWriter<'_> {
     pub fn push_row(&mut self, values: Vec<RelationalValue>) -> Result<()> {
-        let (ordered_pk, primary_key, row) = self.writer.prepare_row(&self.table, values)?;
-        let entry_bytes =
-            estimate_entry_bytes(&ordered_pk, &row) + std::mem::size_of::<SortBufferEntry>();
-        if !self.chunk.is_empty()
-            && self.chunk_bytes.saturating_add(entry_bytes) > self.writer.sort_memory_bytes
-        {
-            self.spill_chunk()?;
+        let result = (|| -> Result<()> {
+            let (ordered_pk, primary_key, row, row_len) =
+                self.writer.prepare_row(&self.table, values, None)?;
+            if self.hidden_rowid_only {
+                let target_bytes = self.writer.row_page_config.target_page_bytes.get();
+                let limits = self.writer.row_page_config.page_limits;
+                let next_size = match self.direct_page_size.with_row(
+                    self.direct_rows.len() + 1,
+                    ordered_pk.len(),
+                    row_len,
+                    limits,
+                    target_bytes,
+                ) {
+                    Some(size) => size,
+                    None => {
+                        let batch = std::mem::take(&mut self.direct_rows);
+                        self.direct_page_size = PendingBulkPageSize::default();
+                        self.writer.flush_page(&self.table, batch)?;
+                        PendingBulkPageSize::default()
+                            .with_row(1, ordered_pk.len(), row_len, limits, target_bytes)
+                            .ok_or_else(|| {
+                                HawDBError::Storage(format!(
+                                    "table {} row exceeds relational row page byte limits",
+                                    self.table
+                                ))
+                            })?
+                    }
+                };
+                self.direct_page_size = next_size;
+                self.direct_rows
+                    .push(RelationalRowPageEntry { primary_key, row });
+                return Ok(());
+            }
+            let entry_bytes = ordered_pk
+                .len()
+                .saturating_add(row_len)
+                .saturating_add(std::mem::size_of::<SortBufferEntry>())
+                .saturating_add(64);
+            if !self.chunk.is_empty()
+                && self.chunk_bytes.saturating_add(entry_bytes) > self.writer.sort_memory_bytes
+            {
+                self.spill_chunk()?;
+            }
+            self.chunk_bytes = self.chunk_bytes.saturating_add(entry_bytes);
+            self.chunk.push(SortBufferEntry {
+                ordered_pk,
+                row_len,
+                entry: RelationalRowPageEntry { primary_key, row },
+            });
+            Ok(())
+        })();
+        if result.is_err() {
+            self.writer.poisoned = true;
         }
-        self.chunk_bytes = self.chunk_bytes.saturating_add(entry_bytes);
-        self.chunk.push(SortBufferEntry {
-            ordered_pk,
-            entry: RelationalRowPageEntry { primary_key, row },
-        });
-        Ok(())
+        result
     }
 
     fn spill_chunk(&mut self) -> Result<()> {
@@ -589,46 +838,12 @@ impl UnorderedTableBulkWriter<'_> {
         let column_count = state.column_count.get() as usize;
         let limits = self.writer.row_page_config.page_limits;
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&run_path)?;
-        let mut out = BufWriter::with_capacity(SORT_RUN_IO_BUFFER_BYTES, file);
-        out.write_all(SORT_RUN_HEADER)?;
-        let mut page_rows = Vec::new();
-        let mut page_bytes = 0usize;
-        let mut run_page_id = 1u64;
+        let mut spill_writer =
+            SpillRunWriter::create(run_path.clone(), schema_digest, column_count, limits)?;
         for item in self.chunk.drain(..) {
-            let est = estimate_entry_bytes(&item.ordered_pk, &item.entry.row);
-            if !page_rows.is_empty()
-                && (page_bytes.saturating_add(est) > SORT_RUN_PAGE_TARGET_BYTES
-                    || page_rows.len() >= limits.max_rows.get())
-            {
-                write_spill_page(
-                    &mut out,
-                    run_page_id,
-                    schema_digest,
-                    column_count,
-                    std::mem::take(&mut page_rows),
-                    limits,
-                )?;
-                run_page_id += 1;
-                page_bytes = 0;
-            }
-            page_bytes = page_bytes.saturating_add(est);
-            page_rows.push(item.entry);
+            spill_writer.push(item.ordered_pk.len(), item.row_len, item.entry)?;
         }
-        if !page_rows.is_empty() {
-            write_spill_page(
-                &mut out,
-                run_page_id,
-                schema_digest,
-                column_count,
-                page_rows,
-                limits,
-            )?;
-        }
-        out.flush()?;
+        spill_writer.finish()?;
         self.spill_runs.push(run_path);
         self.chunk_bytes = 0;
         Ok(())
@@ -636,9 +851,30 @@ impl UnorderedTableBulkWriter<'_> {
 
     pub fn finish(mut self) -> Result<PhysicalTableImportSummary> {
         self.finished = true;
+        let result = self.finish_inner();
+        if result.is_err() {
+            self.writer.poisoned = true;
+        }
+        result
+    }
+
+    fn finish_inner(&mut self) -> Result<PhysicalTableImportSummary> {
+        self.writer.ensure_not_poisoned()?;
+        if self.hidden_rowid_only {
+            let batch = std::mem::take(&mut self.direct_rows);
+            self.writer.flush_page(&self.table, batch)?;
+            let state = &self.writer.tables[&self.table];
+            return Ok(PhysicalTableImportSummary {
+                row_count: state.row_count,
+                page_count: state.descriptors.len() as u64,
+                order_independent_digest: state.digest.finish(),
+            });
+        }
         let target_bytes = self.writer.row_page_config.target_page_bytes.get();
-        let max_rows = self.writer.row_page_config.page_limits.max_rows.get();
         let limits = self.writer.row_page_config.page_limits;
+        let state = &self.writer.tables[&self.table];
+        let schema_digest = state.schema_digest;
+        let column_count = state.column_count.get() as usize;
 
         if self.spill_runs.is_empty() {
             // Fast path: entire table fit in sort memory, zero disk spill!
@@ -646,7 +882,7 @@ impl UnorderedTableBulkWriter<'_> {
                 .sort_unstable_by(|a, b| a.ordered_pk.cmp(&b.ordered_pk));
             let mut prev_pk: Option<Vec<u8>> = None;
             let mut page_rows = Vec::new();
-            let mut page_bytes = 0usize;
+            let mut page_size = PendingBulkPageSize::default();
             for item in self.chunk.drain(..) {
                 if prev_pk.as_deref() == Some(item.ordered_pk.as_slice()) {
                     return Err(HawDBError::Storage(format!(
@@ -654,17 +890,29 @@ impl UnorderedTableBulkWriter<'_> {
                         self.table
                     )));
                 }
-                let est = estimate_entry_bytes(&item.ordered_pk, &item.entry.row);
-                if !page_rows.is_empty()
-                    && (page_bytes.saturating_add(est) > target_bytes
-                        || page_rows.len() >= max_rows)
-                {
-                    let batch = std::mem::take(&mut page_rows);
-                    page_bytes = 0;
-                    self.writer.flush_page(&self.table, batch)?;
-                }
+                let next_size = match page_size.with_row(
+                    page_rows.len() + 1,
+                    item.ordered_pk.len(),
+                    item.row_len,
+                    limits,
+                    target_bytes,
+                ) {
+                    Some(size) => size,
+                    None => {
+                        let batch = std::mem::take(&mut page_rows);
+                        self.writer.flush_page(&self.table, batch)?;
+                        PendingBulkPageSize::default()
+                            .with_row(1, item.ordered_pk.len(), item.row_len, limits, target_bytes)
+                            .ok_or_else(|| {
+                                HawDBError::Storage(format!(
+                                    "table {} row exceeds relational row page byte limits",
+                                    self.table
+                                ))
+                            })?
+                    }
+                };
                 prev_pk = Some(item.ordered_pk);
-                page_bytes = page_bytes.saturating_add(est);
+                page_size = next_size;
                 page_rows.push(item.entry);
             }
             if !page_rows.is_empty() {
@@ -674,16 +922,60 @@ impl UnorderedTableBulkWriter<'_> {
             if !self.chunk.is_empty() {
                 self.spill_chunk()?;
             }
-            let run_paths = std::mem::take(&mut self.spill_runs);
-            let mut readers = Vec::with_capacity(run_paths.len());
-            for path in &run_paths {
-                readers.push(SpillRunReader::open(path, limits)?);
+            // Guard every run path with RAII cleanup so any merge error or
+            // duplicate PK removes all temporary spill files.
+            let mut run_guard = SpillRunListGuard {
+                paths: std::mem::take(&mut self.spill_runs),
+            };
+
+            // Bounded-fan-in multi-pass merge prevents FD exhaustion (`EMFILE`)
+            // and bounds reader RAM on large tables with many spill runs.
+            let max_fan_in = merge_fan_in_budget(self.writer.sort_memory_bytes);
+            let mut pass = 0usize;
+            while run_guard.paths.len() > max_fan_in {
+                let mut next_pass_runs =
+                    Vec::with_capacity(run_guard.paths.len().div_ceil(max_fan_in));
+                let mut chunk_idx = 0usize;
+                while !run_guard.paths.is_empty() {
+                    let take = run_guard.paths.len().min(max_fan_in);
+                    let batch_paths: Vec<PathBuf> = run_guard.paths.drain(..take).collect();
+                    let batch_guard = SpillRunListGuard { paths: batch_paths };
+                    if batch_guard.paths.len() == 1 {
+                        next_pass_runs.push(batch_guard.into_single());
+                        continue;
+                    }
+                    let merged_path = self.writer.spill_dir.join(format!(
+                        "table_{}_merge_{pass}_{chunk_idx}.hawdb",
+                        self.table_ordinal
+                    ));
+                    chunk_idx += 1;
+                    merge_runs_to_file(
+                        &self.table,
+                        &batch_guard.paths,
+                        merged_path.clone(),
+                        schema_digest,
+                        column_count,
+                        limits,
+                    )?;
+                    // `batch_guard` drops here, immediately deleting consumed input runs.
+                    drop(batch_guard);
+                    next_pass_runs.push(merged_path);
+                }
+                run_guard.paths = next_pass_runs;
+                pass += 1;
+            }
+
+            // Final k-way merge directly into generation-1 row pages.
+            let mut readers = Vec::with_capacity(run_guard.paths.len());
+            for path in &run_guard.paths {
+                readers.push(SpillRunReader::open(path, column_count, limits)?);
             }
             let mut heap: BinaryHeap<Reverse<MergeHeapItem>> = BinaryHeap::new();
             for (run_idx, reader) in readers.iter_mut().enumerate() {
-                if let Some((ordered_pk, entry)) = reader.next_entry()? {
+                if let Some((ordered_pk, row_len, entry)) = reader.next_entry()? {
                     heap.push(Reverse(MergeHeapItem {
                         ordered_pk,
+                        row_len,
                         run_idx,
                         entry,
                     }));
@@ -691,7 +983,7 @@ impl UnorderedTableBulkWriter<'_> {
             }
             let mut prev_pk: Option<Vec<u8>> = None;
             let mut page_rows = Vec::new();
-            let mut page_bytes = 0usize;
+            let mut page_size = PendingBulkPageSize::default();
             while let Some(Reverse(item)) = heap.pop() {
                 if prev_pk.as_deref() == Some(item.ordered_pk.as_slice()) {
                     return Err(HawDBError::Storage(format!(
@@ -699,33 +991,46 @@ impl UnorderedTableBulkWriter<'_> {
                         self.table
                     )));
                 }
-                if let Some((next_pk, next_entry)) = readers[item.run_idx].next_entry()? {
+                if let Some((next_pk, next_row_len, next_entry)) =
+                    readers[item.run_idx].next_entry()?
+                {
                     heap.push(Reverse(MergeHeapItem {
                         ordered_pk: next_pk,
+                        row_len: next_row_len,
                         run_idx: item.run_idx,
                         entry: next_entry,
                     }));
                 }
-                let est = estimate_entry_bytes(&item.ordered_pk, &item.entry.row);
-                if !page_rows.is_empty()
-                    && (page_bytes.saturating_add(est) > target_bytes
-                        || page_rows.len() >= max_rows)
-                {
-                    let batch = std::mem::take(&mut page_rows);
-                    page_bytes = 0;
-                    self.writer.flush_page(&self.table, batch)?;
-                }
+                let next_size = match page_size.with_row(
+                    page_rows.len() + 1,
+                    item.ordered_pk.len(),
+                    item.row_len,
+                    limits,
+                    target_bytes,
+                ) {
+                    Some(size) => size,
+                    None => {
+                        let batch = std::mem::take(&mut page_rows);
+                        self.writer.flush_page(&self.table, batch)?;
+                        PendingBulkPageSize::default()
+                            .with_row(1, item.ordered_pk.len(), item.row_len, limits, target_bytes)
+                            .ok_or_else(|| {
+                                HawDBError::Storage(format!(
+                                    "table {} row exceeds relational row page byte limits",
+                                    self.table
+                                ))
+                            })?
+                    }
+                };
                 prev_pk = Some(item.ordered_pk);
-                page_bytes = page_bytes.saturating_add(est);
+                page_size = next_size;
                 page_rows.push(item.entry);
             }
             if !page_rows.is_empty() {
                 self.writer.flush_page(&self.table, page_rows)?;
             }
             drop(readers);
-            for path in run_paths {
-                let _ = fs::remove_file(path);
-            }
+            drop(run_guard);
         }
 
         let state = &self.writer.tables[&self.table];
@@ -739,14 +1044,210 @@ impl UnorderedTableBulkWriter<'_> {
 
 impl Drop for UnorderedTableBulkWriter<'_> {
     fn drop(&mut self) {
+        if !self.finished {
+            self.writer.poisoned = true;
+        }
         for path in self.spill_runs.drain(..) {
             let _ = fs::remove_file(path);
         }
     }
 }
 
+struct SpillRunListGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl SpillRunListGuard {
+    fn into_single(mut self) -> PathBuf {
+        self.paths.pop().expect("single spill run path")
+    }
+}
+
+impl Drop for SpillRunListGuard {
+    fn drop(&mut self) {
+        for path in self.paths.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn merge_fan_in_budget(sort_memory_bytes: usize) -> usize {
+    // Each open spill reader holds a 64 KiB BufReader plus one decoded page.
+    let per_reader = SORT_RUN_IO_BUFFER_BYTES.saturating_mul(2);
+    (sort_memory_bytes / per_reader).clamp(2, MAX_SORT_MERGE_FAN_IN)
+}
+
+fn merge_runs_to_file(
+    table: &str,
+    input_paths: &[PathBuf],
+    output_path: PathBuf,
+    schema_digest: Sha256Digest,
+    column_count: usize,
+    limits: RelationalRowPageLimits,
+) -> Result<()> {
+    let mut readers = Vec::with_capacity(input_paths.len());
+    for path in input_paths {
+        readers.push(SpillRunReader::open(path, column_count, limits)?);
+    }
+    let mut heap: BinaryHeap<Reverse<MergeHeapItem>> = BinaryHeap::new();
+    for (run_idx, reader) in readers.iter_mut().enumerate() {
+        if let Some((ordered_pk, row_len, entry)) = reader.next_entry()? {
+            heap.push(Reverse(MergeHeapItem {
+                ordered_pk,
+                row_len,
+                run_idx,
+                entry,
+            }));
+        }
+    }
+    let mut writer = SpillRunWriter::create(output_path, schema_digest, column_count, limits)?;
+    let mut prev_pk: Option<Vec<u8>> = None;
+    while let Some(Reverse(item)) = heap.pop() {
+        if prev_pk.as_deref() == Some(item.ordered_pk.as_slice()) {
+            return Err(HawDBError::Storage(format!(
+                "duplicate primary key in table {table}"
+            )));
+        }
+        if let Some((next_pk, next_row_len, next_entry)) = readers[item.run_idx].next_entry()? {
+            heap.push(Reverse(MergeHeapItem {
+                ordered_pk: next_pk,
+                row_len: next_row_len,
+                run_idx: item.run_idx,
+                entry: next_entry,
+            }));
+        }
+        writer.push(item.ordered_pk.len(), item.row_len, item.entry)?;
+        prev_pk = Some(item.ordered_pk);
+    }
+    writer.finish()
+}
+
+struct SpillRunWriter {
+    path: PathBuf,
+    out: Option<BufWriter<File>>,
+    schema_digest: Sha256Digest,
+    column_count: usize,
+    limits: RelationalRowPageLimits,
+    target_page_bytes: usize,
+    page_rows: Vec<RelationalRowPageEntry>,
+    page_size: PendingBulkPageSize,
+    next_page_id: u64,
+    total_rows: u64,
+    completed: bool,
+}
+
+impl SpillRunWriter {
+    fn create(
+        path: PathBuf,
+        schema_digest: Sha256Digest,
+        column_count: usize,
+        limits: RelationalRowPageLimits,
+    ) -> Result<Self> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut out = BufWriter::with_capacity(SORT_RUN_IO_BUFFER_BYTES, file);
+        let mut writer = Self {
+            path,
+            out: None,
+            schema_digest,
+            column_count,
+            limits,
+            target_page_bytes: SORT_RUN_PAGE_TARGET_BYTES.min(limits.max_page_bytes.get()),
+            page_rows: Vec::new(),
+            page_size: PendingBulkPageSize::default(),
+            next_page_id: 1,
+            total_rows: 0,
+            completed: false,
+        };
+        out.write_all(SORT_RUN_HEADER)?;
+        writer.out = Some(out);
+        Ok(writer)
+    }
+
+    fn push(
+        &mut self,
+        key_len: usize,
+        row_len: usize,
+        entry: RelationalRowPageEntry,
+    ) -> Result<()> {
+        let next_size = match self.page_size.with_row(
+            self.page_rows.len() + 1,
+            key_len,
+            row_len,
+            self.limits,
+            self.target_page_bytes,
+        ) {
+            Some(size) => size,
+            None => {
+                self.flush_page()?;
+                PendingBulkPageSize::default()
+                    .with_row(1, key_len, row_len, self.limits, self.target_page_bytes)
+                    .ok_or_else(|| {
+                        HawDBError::Storage(
+                            "bulk sort spill row exceeds relational row page limits".to_string(),
+                        )
+                    })?
+            }
+        };
+        self.page_size = next_size;
+        self.page_rows.push(entry);
+        self.total_rows = self
+            .total_rows
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("spill run row count overflow".to_string()))?;
+        Ok(())
+    }
+
+    fn flush_page(&mut self) -> Result<()> {
+        if self.page_rows.is_empty() {
+            return Ok(());
+        }
+        let rows = std::mem::take(&mut self.page_rows);
+        self.page_size = PendingBulkPageSize::default();
+        let page_id = self.next_page_id;
+        self.next_page_id = self
+            .next_page_id
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("spill run page id overflow".to_string()))?;
+        let out = self.out.as_mut().expect("spill run writer open");
+        write_spill_page(
+            out,
+            page_id,
+            self.schema_digest,
+            self.column_count,
+            rows,
+            self.limits,
+        )
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.flush_page()?;
+        let mut out = self.out.take().expect("spill run writer open");
+        // Write explicit EOF sentinel (0u32) + total_rows (u64) so torn or
+        // truncated spill runs fail closed instead of dropping rows silently.
+        out.write_all(&0u32.to_le_bytes())?;
+        out.write_all(&self.total_rows.to_le_bytes())?;
+        out.flush()?;
+        drop(out);
+        self.completed = true;
+        Ok(())
+    }
+}
+
+impl Drop for SpillRunWriter {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.out.take();
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 struct MergeHeapItem {
     ordered_pk: Vec<u8>,
+    row_len: usize,
     run_idx: usize,
     entry: RelationalRowPageEntry,
 }
@@ -794,6 +1295,11 @@ fn write_spill_page(
         .map_err(HawDBError::from_storage_error)?;
     let len = u32::try_from(encoded.len())
         .map_err(|_| HawDBError::Storage("spill page length exceeds u32".to_string()))?;
+    if len == 0 {
+        return Err(HawDBError::Storage(
+            "encoded spill page length must be non-zero".to_string(),
+        ));
+    }
     out.write_all(&len.to_le_bytes())?;
     out.write_all(&encoded)?;
     Ok(())
@@ -801,13 +1307,15 @@ fn write_spill_page(
 
 struct SpillRunReader {
     reader: BufReader<File>,
+    column_count: usize,
     limits: RelationalRowPageLimits,
     current_page: std::vec::IntoIter<RelationalRowPageEntry>,
+    rows_read: u64,
     eof: bool,
 }
 
 impl SpillRunReader {
-    fn open(path: &Path, limits: RelationalRowPageLimits) -> Result<Self> {
+    fn open(path: &Path, column_count: usize, limits: RelationalRowPageLimits) -> Result<Self> {
         let file = File::open(path)?;
         let mut reader = BufReader::with_capacity(SORT_RUN_IO_BUFFER_BYTES, file);
         let mut header = [0u8; 8];
@@ -819,32 +1327,70 @@ impl SpillRunReader {
         }
         Ok(Self {
             reader,
+            column_count,
             limits,
             current_page: Vec::new().into_iter(),
+            rows_read: 0,
             eof: false,
         })
     }
 
-    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, RelationalRowPageEntry)>> {
+    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, usize, RelationalRowPageEntry)>> {
         loop {
             if let Some(entry) = self.current_page.next() {
                 let ordered_pk = encode_ordered_relational_key(&entry.primary_key)
                     .map_err(HawDBError::from_storage_error)?;
-                return Ok(Some((ordered_pk, entry)));
+                let row_len = encoded_row_len(&entry.row, self.column_count, self.limits)
+                    .map_err(HawDBError::from_storage_error)?;
+                self.rows_read = self.rows_read.checked_add(1).ok_or_else(|| {
+                    HawDBError::Storage("spill run read row count overflow".to_string())
+                })?;
+                return Ok(Some((ordered_pk, row_len, entry)));
             }
             if self.eof {
                 return Ok(None);
             }
             let mut len_bytes = [0u8; 4];
-            match self.reader.read_exact(&mut len_bytes) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    self.eof = true;
-                    return Ok(None);
-                }
-                Err(error) => return Err(error.into()),
-            }
+            self.reader.read_exact(&mut len_bytes).map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "truncated bulk import sort run page length: {error}"
+                    ))
+                })
+            })?;
             let len = u32::from_le_bytes(len_bytes) as usize;
+            if len == 0 {
+                let mut total_bytes = [0u8; 8];
+                self.reader.read_exact(&mut total_bytes).map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Storage(format!(
+                            "truncated bulk import sort run trailer: {error}"
+                        ))
+                    })
+                })?;
+                let expected_rows = u64::from_le_bytes(total_bytes);
+                if expected_rows != self.rows_read {
+                    return Err(HawDBError::Storage(format!(
+                        "corrupt bulk import sort run row count: expected {expected_rows}, read {}",
+                        self.rows_read
+                    )));
+                }
+                let mut trailing = [0u8; 1];
+                if self.reader.read(&mut trailing)? != 0 {
+                    return Err(HawDBError::Storage(
+                        "corrupt bulk import sort run has trailing bytes after EOF trailer"
+                            .to_string(),
+                    ));
+                }
+                self.eof = true;
+                return Ok(None);
+            }
+            if len > self.limits.max_page_bytes.get() {
+                return Err(HawDBError::Storage(format!(
+                    "corrupt bulk import sort run page length {len} exceeds max_page_bytes {}",
+                    self.limits.max_page_bytes
+                )));
+            }
             let mut buf = vec![0u8; len];
             self.reader.read_exact(&mut buf)?;
             let page = ImmutableRelationalRowPage::decode(&buf, self.limits)
@@ -854,13 +1400,20 @@ impl SpillRunReader {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PageExtent {
+    logical_page_id: u64,
+    physical_offset: u64,
+    encoded_len: u32,
+}
+
 /// Zero-overflow-hydration sequential reader over freshly written generation-1
 /// row pages. Because all indexed, unique, FK, predicate, and INCLUDE columns
 /// are protected from overflow externalization, `RelationalIndexShadowWriter`
 /// never needs to read or decompress overflow extents during index building.
 struct RawRowPageIndexRowSource {
     page_file: File,
-    descriptors: BTreeMap<String, Vec<RelationalRowPageRootDescriptor>>,
+    extents: BTreeMap<String, Vec<PageExtent>>,
     page_limits: RelationalRowPageLimits,
 }
 
@@ -873,23 +1426,21 @@ impl RelationalIndexRowSource for RawRowPageIndexRowSource {
             &RelationalRow,
         ) -> std::result::Result<(), RelationalIndexShadowError>,
     ) -> std::result::Result<(), RelationalIndexShadowError> {
-        let Some(descriptors) = self.descriptors.get(table) else {
+        let Some(extents) = self.extents.get(table) else {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "bulk index row source is missing table {table}"
             )));
         };
         let mut buf = Vec::new();
-        for descriptor in descriptors {
-            let len = descriptor.page_integrity.encoded_len as usize;
+        for extent in extents {
+            let len = extent.encoded_len as usize;
             buf.resize(len, 0);
-            read_exact_at(&self.page_file, &mut buf, descriptor.physical_offset).map_err(
-                |error| {
-                    RelationalIndexShadowError::Durability(format!(
-                        "read bulk row page {}: {error}",
-                        descriptor.logical_page_id.get()
-                    ))
-                },
-            )?;
+            read_exact_at(&self.page_file, &mut buf, extent.physical_offset).map_err(|error| {
+                RelationalIndexShadowError::Durability(format!(
+                    "read bulk row page {}: {error}",
+                    extent.logical_page_id
+                ))
+            })?;
             let page = ImmutableRelationalRowPage::decode(&buf, self.page_limits)
                 .map_err(|error| RelationalIndexShadowError::Corrupt(error.to_string()))?;
             for entry in &page.rows {
@@ -898,6 +1449,60 @@ impl RelationalIndexRowSource for RawRowPageIndexRowSource {
         }
         Ok(())
     }
+}
+
+fn validate_foreign_key_schema(
+    state: &RelationalState,
+    schema: &RelationalTableSchema,
+    foreign: &crate::relational::RelationalForeignKeySchema,
+) -> Result<(Vec<usize>, String)> {
+    if foreign.columns.is_empty() || foreign.columns.len() != foreign.referenced_columns.len() {
+        return Err(HawDBError::Storage(format!(
+            "foreign key on {} has mismatched column count",
+            schema.name
+        )));
+    }
+    let parent_schema = state
+        .table_schema(&foreign.referenced_table)
+        .ok_or_else(|| {
+            HawDBError::Storage(format!(
+                "foreign key on {} references unknown table {}",
+                schema.name, foreign.referenced_table
+            ))
+        })?;
+    let mut local_positions = Vec::with_capacity(foreign.columns.len());
+    for (local_name, referenced_name) in foreign.columns.iter().zip(&foreign.referenced_columns) {
+        let local_pos = schema.column_position(local_name).ok_or_else(|| {
+            HawDBError::Storage(format!(
+                "foreign key on {} references unknown column {local_name}",
+                schema.name
+            ))
+        })?;
+        let parent_pos = parent_schema
+            .column_position(referenced_name)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "foreign key on {} references unknown column {}.{}",
+                    schema.name, foreign.referenced_table, referenced_name
+                ))
+            })?;
+        if schema.columns[local_pos].scalar_type != parent_schema.columns[parent_pos].scalar_type {
+            return Err(HawDBError::Storage(format!(
+                "foreign key on {}.{} has incompatible type for {}.{}",
+                schema.name, local_name, foreign.referenced_table, referenced_name
+            )));
+        }
+        local_positions.push(local_pos);
+    }
+    let parent_index_name = parent_schema
+        .unique_index_name(&foreign.referenced_columns)
+        .ok_or_else(|| {
+            HawDBError::Storage(format!(
+                "foreign key from {} must reference a primary or unique key on {}",
+                schema.name, foreign.referenced_table
+            ))
+        })?;
+    Ok((local_positions, parent_index_name))
 }
 
 fn validate_bulk_foreign_keys(
@@ -913,127 +1518,78 @@ fn validate_bulk_foreign_keys(
     if !has_fks {
         return Ok(());
     }
-    let index_reader = RelationalIndexShadowReader::open_bound_generation(
+    // Use a bounded page cache and lift `max_file_bytes` so bulk index files
+    // larger than the 16 MiB default OLTP read cap do not fail admission or
+    // trigger uncached N+1 `pread` + SHA-256 verification storms.
+    let cache = Arc::new(SegmentCache::new(FK_VALIDATION_CACHE_BYTES));
+    let index_reader = RelationalIndexShadowReader::open_bound_generation_with_cache(
         directory,
         index_artifacts,
         index_config,
+        cache,
+        StoreId(1),
     )
     .map_err(HawDBError::from_storage_error)?;
-    let read_limits = RelationalIndexReadLimits::default();
+    let read_limits = RelationalIndexReadLimits {
+        max_file_bytes: usize::MAX,
+        ..RelationalIndexReadLimits::default()
+    };
 
     for schema in state.table_schemas() {
         for foreign in &schema.foreign_keys {
-            let local_positions = foreign
-                .columns
-                .iter()
-                .map(|name| {
-                    schema.column_position(name).ok_or_else(|| {
-                        HawDBError::Storage(format!(
-                            "foreign key on {} references unknown column {name}",
-                            schema.name
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let parent_schema = state
-                .table_schema(&foreign.referenced_table)
-                .ok_or_else(|| {
-                    HawDBError::Storage(format!(
-                        "foreign key on {} references unknown table {}",
-                        schema.name, foreign.referenced_table
-                    ))
-                })?;
-            let parent_index_name =
-                find_parent_unique_index_name(parent_schema, &foreign.referenced_columns)
-                    .ok_or_else(|| {
-                        HawDBError::Storage(format!(
-                            "foreign key from {} must reference a primary or unique key on {}",
-                            schema.name, foreign.referenced_table
-                        ))
-                    })?;
-
+            let (local_positions, parent_index_name) =
+                validate_foreign_key_schema(state, schema, foreign)?;
+            let mut last_verified_key: Option<RelationalKey> = None;
             let mut validation_error: Option<HawDBError> = None;
-            raw_source
-                .visit_rows(&schema.name, &mut |_pk, row| {
-                    if validation_error.is_some() {
+            let visit_result = raw_source.visit_rows(&schema.name, &mut |_pk, row| {
+                let mut fk_values = Vec::with_capacity(local_positions.len());
+                for &pos in &local_positions {
+                    let value = row.values()[pos].clone();
+                    if matches!(value, RelationalValue::Null) {
                         return Ok(());
                     }
-                    let mut fk_values = Vec::with_capacity(local_positions.len());
-                    for &pos in &local_positions {
-                        let value = row.values()[pos].clone();
-                        if matches!(value, RelationalValue::Null) {
-                            return Ok(());
-                        }
-                        fk_values.push(value);
-                    }
-                    let key = RelationalKey(fk_values);
-                    let (count, _) = index_reader.count_exact_postings(
-                        &foreign.referenced_table,
-                        &parent_index_name,
-                        &key,
-                        read_limits,
-                    )?;
-                    if count == 0 {
-                        validation_error = Some(HawDBError::Storage(format!(
-                            "foreign key from {} to {} has no visible target",
-                            schema.name, foreign.referenced_table
-                        )));
-                    }
-                    Ok(())
-                })
-                .map_err(HawDBError::from_storage_error)?;
+                    fk_values.push(value);
+                }
+                let key = RelationalKey(fk_values);
+                if last_verified_key.as_ref() == Some(&key) {
+                    return Ok(());
+                }
+                let (count, _) = index_reader.count_exact_postings(
+                    &foreign.referenced_table,
+                    &parent_index_name,
+                    &key,
+                    read_limits,
+                )?;
+                if count == 0 {
+                    let message = format!(
+                        "foreign key from {} to {} has no visible target",
+                        schema.name, foreign.referenced_table
+                    );
+                    validation_error = Some(HawDBError::Storage(message.clone()));
+                    return Err(RelationalIndexShadowError::Corrupt(message));
+                }
+                last_verified_key = Some(key);
+                Ok(())
+            });
             if let Some(error) = validation_error {
                 return Err(error);
             }
+            visit_result.map_err(HawDBError::from_storage_error)?;
         }
     }
     Ok(())
 }
 
-fn find_parent_unique_index_name(
-    parent_schema: &RelationalTableSchema,
-    referenced_columns: &[String],
-) -> Option<String> {
-    if parent_schema.primary_key == referenced_columns {
-        return Some(RELATIONAL_PRIMARY_INDEX_NAME.to_string());
-    }
-    for (ordinal, columns) in parent_schema.unique_constraints.iter().enumerate() {
-        if columns == referenced_columns {
-            return Some(format!("{RELATIONAL_UNIQUE_INDEX_PREFIX}{ordinal}"));
-        }
-    }
-    for index in &parent_schema.indexes {
-        if index.unique && index.predicate.is_none() && index.columns == referenced_columns {
-            return Some(index.name.clone());
-        }
-    }
-    None
-}
-
-fn estimate_entry_bytes(ordered_pk: &[u8], row: &RelationalRow) -> usize {
-    let mut bytes = 64 + ordered_pk.len() + row.values().len() * 16;
-    for value in row.values() {
-        bytes = bytes.saturating_add(match value {
-            RelationalValue::Null => 1,
-            RelationalValue::Boolean(_) => 2,
-            RelationalValue::BigInt(_)
-            | RelationalValue::DoublePrecision(_)
-            | RelationalValue::Timestamp(_)
-            | RelationalValue::TimestampTz(_) => 9,
-            RelationalValue::Decimal(_) | RelationalValue::Uuid(_) => 17,
-            RelationalValue::Text(text) => 8 + text.len(),
-            RelationalValue::Bytea(raw) => 8 + raw.len(),
-            RelationalValue::Vector(vec) => 8 + vec.encoded().len(),
-            RelationalValue::Overflow(_) => 56,
-        });
-    }
-    bytes
-}
-
-fn hash_relational_row(ordered_pk: &[u8], row: &RelationalRow) -> Sha256Digest {
+fn hash_relational_row(ordered_pk: Option<&[u8]>, row: &RelationalRow) -> Sha256Digest {
     let mut hasher = IntegrityHasher::new();
-    hasher.update(&(ordered_pk.len() as u64).to_le_bytes());
-    hasher.update(ordered_pk);
+    match ordered_pk {
+        Some(pk) => {
+            hasher.update(&[1]);
+            hasher.update(&(pk.len() as u64).to_le_bytes());
+            hasher.update(pk);
+        }
+        None => hasher.update(&[0]),
+    }
     hasher.update(&(row.values().len() as u64).to_le_bytes());
     for value in row.values() {
         match value {
@@ -1049,7 +1605,7 @@ fn hash_relational_row(ordered_pk: &[u8], row: &RelationalRow) -> Sha256Digest {
             }
             RelationalValue::Decimal(v) => {
                 hasher.update(&[4]);
-                hasher.update(&v.to_le_bytes());
+                hasher.update(&v.to_ordered_bytes());
             }
             RelationalValue::Text(v) => {
                 hasher.update(&[5]);
