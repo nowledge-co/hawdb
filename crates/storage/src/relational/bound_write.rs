@@ -1364,4 +1364,338 @@ mod tests {
             .unwrap();
         assert!(follow_up.overflow_segments.is_empty());
     }
+
+    #[test]
+    fn capture_primary_key_changes_from_keys_matches_replay_and_enforces_limits() {
+        use super::super::{
+            capture_primary_key_changes_from_keys, InPlaceChangedKey, RelationalColumnSchema,
+            RelationalIndexSchema, RelationalMutationLimits, RelationalOverflowConfig,
+            RelationalPendingStageOptions, RelationalPrimaryKeyChangeCaptureLimits,
+            RelationalScalarType, RelationalState, RelationalTableSchema,
+        };
+        use std::num::NonZeroUsize;
+
+        let schema = RelationalTableSchema {
+            name: "profiles".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "code".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "email".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "bio".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "notes".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: vec![vec!["code".to_string()]],
+            foreign_keys: vec![],
+            indexes: vec![RelationalIndexSchema {
+                name: "idx_profiles_bio".to_string(),
+                columns: vec!["bio".to_string()],
+                included_columns: vec![],
+                unique: false,
+                predicate: None,
+            }],
+            materialized_view: None,
+        };
+        let limits = RelationalMutationLimits::default();
+        let overflow = RelationalOverflowConfig::default();
+        let pk_limits = RelationalPrimaryKeyChangeCaptureLimits::default();
+        let table_arc: Arc<str> = Arc::from("profiles");
+        let base = RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::CreateTable(schema)],
+                },
+                limits,
+                overflow,
+            )
+            .unwrap();
+
+        let make_insert =
+            |id: i64, code: RelationalValue, email: RelationalValue, bio: RelationalValue| {
+                PendingRelationalWrite::Bound(BoundRelationalWrite {
+                    plan: Arc::new(BoundWritePlan::Insert {
+                        table: Arc::clone(&table_arc),
+                        mode: RelationalInsertMode::Error,
+                    }),
+                    params: BoundParams::empty(),
+                    insert_row: Some(RelationalRow::new(vec![
+                        RelationalValue::BigInt(id),
+                        code,
+                        email,
+                        bio,
+                        RelationalValue::Null,
+                    ])),
+                })
+            };
+        let make_update_col = |id: i64, col: &str, val: RelationalValue| {
+            PendingRelationalWrite::Bound(BoundRelationalWrite {
+                plan: Arc::new(BoundWritePlan::UpdateWhere {
+                    table: Arc::clone(&table_arc),
+                    assignments: Arc::from(vec![BoundUpdateAssignment {
+                        column: Arc::from(col),
+                        value: BoundUpdateValue::Param(0),
+                    }]),
+                    predicate: Arc::new(BoundPredicate::CompareParam {
+                        column: Arc::from("id"),
+                        op: RelationalComparisonOp::Eq,
+                        slot: 1,
+                    }),
+                }),
+                params: BoundParams::from_vec(vec![val, RelationalValue::BigInt(id)]),
+                insert_row: None,
+            })
+        };
+
+        let w1 = make_insert(
+            1,
+            RelationalValue::Text("c1".into()),
+            RelationalValue::Text("a@example.com".into()),
+            RelationalValue::Text("bio-1".into()),
+        );
+        let w2 = make_insert(
+            2,
+            RelationalValue::Text("c2".into()),
+            RelationalValue::Text("b@example.com".into()),
+            RelationalValue::Text("bio-2".into()),
+        );
+        // Update row 1 twice (second reverts bio back to original "bio-1" to verify dedup).
+        let w3 = make_update_col(1, "bio", RelationalValue::Text("bio-1-temp".into()));
+        let w4 = make_update_col(1, "bio", RelationalValue::Text("bio-1".into()));
+        let w5 = make_update_col(2, "bio", RelationalValue::Text("bio-2-updated".into()));
+
+        // Duplicate PK error must not emit a changed key or mutate state.
+        let mut pre = base.clone();
+        let mut keys = Vec::new();
+        let mut outcomes = Vec::new();
+        for w in [&w1, &w2] {
+            let (out, k) = pre
+                .try_stage_pending_write_in_place_with_changed_key(
+                    w, limits, overflow, None, None, true,
+                )
+                .unwrap()
+                .expect("in-place write");
+            outcomes.extend(out);
+            if let InPlaceChangedKey::One(pk) = k {
+                keys.push((Arc::clone(&table_arc), pk));
+            }
+        }
+        let snapshot_rows = |state: &RelationalState| {
+            state
+                .segments
+                .get("profiles")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|(k, r)| (k.clone(), r.clone()))
+                .collect::<Vec<_>>()
+        };
+        let before_err = snapshot_rows(&pre);
+        let dup_err = pre.try_stage_pending_write_in_place_with_changed_key(
+            &w1, limits, overflow, None, None, true,
+        );
+        assert!(dup_err.is_err());
+        assert_eq!(snapshot_rows(&pre), before_err);
+        for w in [&w3, &w4, &w5] {
+            let (out, k) = pre
+                .try_stage_pending_write_in_place_with_changed_key(
+                    w, limits, overflow, None, None, true,
+                )
+                .unwrap()
+                .expect("in-place update");
+            outcomes.extend(out);
+            if let InPlaceChangedKey::One(pk) = k {
+                keys.push((Arc::clone(&table_arc), pk));
+            }
+        }
+
+        // Compare against full replay staging across state, PK changes, outcomes, and WAL bytes.
+        let pending = vec![w1, w2, w3, w4, w5];
+        let replayed = base
+            .stage_pending_transaction_with_primary_key_changes_and_row_capture_ref(
+                &pending,
+                RelationalPendingStageOptions {
+                    limits,
+                    overflow_config: overflow,
+                    index_capture_limits: None,
+                    row_capture_limits: None,
+                    primary_key_capture_limits: pk_limits,
+                    constraint_index: None,
+                    capture_mutation_rows: false,
+                },
+            )
+            .unwrap();
+        let fast_pk =
+            capture_primary_key_changes_from_keys(&base, &pre, &mut keys.clone(), pk_limits);
+        assert_eq!(snapshot_rows(&pre), snapshot_rows(&replayed.state));
+        assert_eq!(fast_pk, replayed.primary_key_changes);
+        assert_eq!(outcomes, replayed.mutation_outcomes);
+        let fast_wal =
+            encode_relational_wal_batch_with_pending(7, &pending, None, fast_pk).unwrap();
+        let replay_wal = encode_relational_wal_batch_with_pending(
+            7,
+            &pending,
+            None,
+            replayed.primary_key_changes,
+        )
+        .unwrap();
+        assert_eq!(fast_wal.record, replay_wal.record);
+        assert_eq!(fast_wal.primary_key_changes, replay_wal.primary_key_changes);
+
+        // Tight max_entries forces RequiresRebuild identically to replay.
+        let tight_entries = RelationalPrimaryKeyChangeCaptureLimits {
+            max_entries: NonZeroUsize::new(1).unwrap(),
+            ..pk_limits
+        };
+        let fast_rebuild =
+            capture_primary_key_changes_from_keys(&base, &pre, &mut keys, tight_entries);
+        let replay_rebuild = base
+            .stage_pending_transaction_with_primary_key_changes_and_row_capture_ref(
+                &pending,
+                RelationalPendingStageOptions {
+                    limits,
+                    overflow_config: overflow,
+                    index_capture_limits: None,
+                    row_capture_limits: None,
+                    primary_key_capture_limits: tight_entries,
+                    constraint_index: None,
+                    capture_mutation_rows: false,
+                },
+            )
+            .unwrap()
+            .primary_key_changes;
+        assert_eq!(fast_rebuild, replay_rebuild);
+        assert!(fast_rebuild.requires_rebuild());
+
+        // Multi-row UPDATE on a table with a unique secondary constraint falls back (Ok(None)).
+        let multi_update = PendingRelationalWrite::Bound(BoundRelationalWrite {
+            plan: Arc::new(BoundWritePlan::UpdateWhere {
+                table: Arc::clone(&table_arc),
+                assignments: Arc::from(vec![BoundUpdateAssignment {
+                    column: Arc::from("bio"),
+                    value: BoundUpdateValue::Param(0),
+                }]),
+                predicate: Arc::new(BoundPredicate::IsNull {
+                    column: Arc::from("notes"),
+                    negated: false,
+                }),
+            }),
+            params: BoundParams::from_vec(vec![RelationalValue::Text("bulk".into())]),
+            insert_row: None,
+        });
+        assert!(pre
+            .try_stage_pending_write_in_place_with_changed_key(
+                &multi_update,
+                limits,
+                overflow,
+                None,
+                None,
+                true,
+            )
+            .unwrap()
+            .is_none());
+
+        // Multi-row UPDATE on a table without unique secondary indexes reports Multiple.
+        let plain_schema = RelationalTableSchema {
+            name: "plain".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "bio".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: vec![],
+            foreign_keys: vec![],
+            indexes: vec![],
+            materialized_view: None,
+        };
+        let mut plain = RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::CreateTable(plain_schema)],
+                },
+                limits,
+                overflow,
+            )
+            .unwrap();
+        for id in [1i64, 2i64] {
+            let ins = PendingRelationalWrite::Bound(BoundRelationalWrite {
+                plan: Arc::new(BoundWritePlan::Insert {
+                    table: Arc::from("plain"),
+                    mode: RelationalInsertMode::Error,
+                }),
+                params: BoundParams::empty(),
+                insert_row: Some(RelationalRow::new(vec![
+                    RelationalValue::BigInt(id),
+                    RelationalValue::Text("x".into()),
+                ])),
+            });
+            plain
+                .try_stage_pending_write_in_place_with_changed_key(
+                    &ins, limits, overflow, None, None, true,
+                )
+                .unwrap()
+                .expect("plain insert");
+        }
+        let plain_multi = PendingRelationalWrite::Bound(BoundRelationalWrite {
+            plan: Arc::new(BoundWritePlan::UpdateWhere {
+                table: Arc::from("plain"),
+                assignments: Arc::from(vec![BoundUpdateAssignment {
+                    column: Arc::from("bio"),
+                    value: BoundUpdateValue::Param(0),
+                }]),
+                predicate: Arc::new(BoundPredicate::IsNull {
+                    column: Arc::from("bio"),
+                    negated: true,
+                }),
+            }),
+            params: BoundParams::from_vec(vec![RelationalValue::Text("bulk".into())]),
+            insert_row: None,
+        });
+        let (_, multi_key) = plain
+            .try_stage_pending_write_in_place_with_changed_key(
+                &plain_multi,
+                limits,
+                overflow,
+                None,
+                None,
+                true,
+            )
+            .unwrap()
+            .expect("plain multi-row update");
+        assert_eq!(multi_key, InPlaceChangedKey::Multiple);
+    }
 }
