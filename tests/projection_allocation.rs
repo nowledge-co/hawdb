@@ -3856,8 +3856,18 @@ fn run_expand_output_admission(persisted: bool, owner: ExpandOutputOwner) {
     );
     assert_eq!(emitted.get(), 0);
     assert_eq!(ledger.snapshot().used_bytes, 0);
-    assert_eq!(copies, if matches!(owner, ExpandOutputOwner::ZeroHop) { 2 } else { 1 },
-        "{owner:?}, cold={persisted}: only admitted input/source copies may occur; no retained output copy before refusal");
+    let expected_copies = match owner {
+        // `OneHop` places the large payload on `target` (expanded copy), while
+        // `Typed`/`Optional`/`ZeroHop` place it on `source`, whose resident
+        // `SeqNodeScan` shares `CowSegment<NodeRecord>` with zero copy (#2341).
+        ExpandOutputOwner::OneHop => 1,
+        ExpandOutputOwner::ZeroHop => usize::from(persisted) + 1,
+        ExpandOutputOwner::Typed | ExpandOutputOwner::Optional => usize::from(persisted),
+    };
+    assert_eq!(
+        copies, expected_copies,
+        "{owner:?}, cold={persisted}: only admitted input/source copies may occur; no retained output copy before refusal"
+    );
     assert_eq!(store.node_owned(source).unwrap().unwrap().id, source);
 
     // Recover through the same actual query owner with sufficient budgets.
@@ -3909,12 +3919,7 @@ fn run_expand_output_admission(persisted: bool, owner: ExpandOutputOwner) {
     assert_eq!(admitted_rows.get(), 1);
     assert_eq!(admitted_ledger.snapshot().used_bytes, 0);
     assert_eq!(
-        copies,
-        match owner {
-            ExpandOutputOwner::OneHop => 1,
-            ExpandOutputOwner::ZeroHop => 2,
-            ExpandOutputOwner::Typed | ExpandOutputOwner::Optional => 1,
-        },
+        copies, expected_copies,
         "{owner:?}, cold={persisted}: recovery copied an overwritten or moved record"
     );
 }

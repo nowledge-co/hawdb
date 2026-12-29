@@ -48,6 +48,14 @@ pub struct PrunedNodeScan<'a> {
     pub report: ScanPruningReport,
 }
 
+/// Resident scan yielding immutable snapshot-backed node handles so full-node
+/// consumers avoid cloning `NodeRecord` payloads (#2341).
+#[doc(hidden)]
+pub struct SharedPrunedNodeScan<'a> {
+    pub nodes: Box<dyn Iterator<Item = hawdb_core::ids::SharedNodeRecord> + 'a>,
+    pub report: ScanPruningReport,
+}
+
 impl hawdb_storage_contracts::read_view::GraphReadAllocation for crate::QueryMemoryLease {
     fn bytes(&self) -> usize {
         self.bytes()
@@ -1172,6 +1180,23 @@ pub trait GraphExecutionRead {
         Err(hawdb_core::HawDBError::Execution(
             "graph store does not support admitted pruning reads".into(),
         ))
+    }
+
+    /// Optional zero-copy variant of [`Self::scan_nodes_with_filter_pruning_admitted`]
+    /// returning immutable snapshot-backed node handles when supported (#2341).
+    #[doc(hidden)]
+    fn scan_shared_nodes_with_filter_pruning_admitted<'a>(
+        &'a self,
+        _catalog: &Catalog,
+        _label_id: Option<LabelId>,
+        _filter: Option<&PropertyFilter>,
+        _admit: &mut dyn FnMut(
+            usize,
+        ) -> Result<
+            Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
+        >,
+    ) -> Result<Option<SharedPrunedNodeScan<'a>>> {
+        Ok(None)
     }
 }
 

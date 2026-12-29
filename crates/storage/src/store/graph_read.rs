@@ -1705,6 +1705,89 @@ impl GraphStore {
         ))
     }
 
+    /// Like [`Self::scan_nodes_with_filter_pruning_admitted`], borrowing the
+    /// per-row [`crate::cow::CowSegment<NodeRecord>`] owners so resident full-node
+    /// scans can share immutable snapshot records without cloning payloads (#2341).
+    #[doc(hidden)]
+    pub fn scan_shared_nodes_with_filter_pruning_admitted<'a>(
+        &'a self,
+        catalog: &Catalog,
+        label_id: Option<LabelId>,
+        filter: Option<&PropertyFilter>,
+        admit: &mut dyn FnMut(usize) -> Result<Box<dyn crate::read_view::GraphReadAllocation>>,
+    ) -> Result<(
+        crate::scan::ScanSharedPrunedNodeScan<'a>,
+        Box<dyn crate::read_view::GraphReadAllocation>,
+    )> {
+        let admission = crate::read_view::GraphReadAdmission::new(admit);
+        let candidate = filter
+            .map(|filter| self.prune_node_candidates(catalog, label_id, filter, &admission))
+            .transpose()?
+            .flatten();
+        let candidate_count_before_pruning = self.node_count_for_label(label_id);
+        let mut nodes = crate::read_view::AdmittedVec::new(&admission)?;
+        let (strategy, pruned, exact_empty, candidate_count_before_filter) =
+            if let Some(candidate) = candidate {
+                for id in candidate.node_ids.iter() {
+                    if let Some(segment) = self.nodes.get_segment(id)
+                        && self.node_matches_label(segment, label_id)
+                        && filter.is_none_or(|filter| {
+                            property_filter_matches(filter, segment.id.0, &segment.properties)
+                        })
+                    {
+                        nodes.try_push(segment)?;
+                    }
+                }
+                (
+                    candidate.strategy,
+                    true,
+                    candidate.exact_empty,
+                    candidate.node_ids.len(),
+                )
+            } else {
+                for segment in self.nodes.segment_values() {
+                    if label_id.is_none_or(|id| segment.labels.contains(&id))
+                        && filter.is_none_or(|filter| {
+                            property_filter_matches(filter, segment.id.0, &segment.properties)
+                        })
+                    {
+                        nodes.try_push(segment)?;
+                    }
+                }
+                (
+                    ScanPruningStrategy::FullLabelScan,
+                    false,
+                    false,
+                    candidate_count_before_pruning,
+                )
+            };
+        let (nodes, allocation) = nodes.into_parts();
+        let output_count = nodes.len();
+        Ok((
+            crate::scan::ScanSharedPrunedNodeScan {
+                nodes,
+                report: ScanPruningReport {
+                    target_kind: ScanPruningTargetKind::Node,
+                    label_id,
+                    rel_type_id: None,
+                    strategy,
+                    pruned,
+                    exact_empty,
+                    candidate_count_before_pruning,
+                    pruned_candidate_count: if pruned {
+                        candidate_count_before_pruning.saturating_sub(candidate_count_before_filter)
+                    } else {
+                        0
+                    },
+                    candidate_count_before_filter,
+                    output_count,
+                    filtered_out_count: candidate_count_before_filter.saturating_sub(output_count),
+                },
+            },
+            allocation,
+        ))
+    }
+
     pub fn node_count_for_label(&self, label_id: Option<LabelId>) -> usize {
         let count = label_id.map_or(self.basic_statistics.node_count, |label_id| {
             self.basic_statistics
