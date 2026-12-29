@@ -2854,3 +2854,136 @@ fn text_search_supports_join_group_by_having_distinct_aggregates_and_cte() {
         .to_string();
     assert!(bad_table.contains("nonexistent"), "{bad_table}");
 }
+
+#[test]
+fn search_index_korean_jeju_bidirectional_ranking_and_reopen() {
+    let path = unique_test_dir("search-index-korean-jeju");
+    let analyzer = SearchIndexAnalyzer::Korean;
+    let docs = [(1i64, "제주"), (2, "제주도"), (3, "제주도를")];
+    let queries = ["제주", "제주도", "제주도를"];
+
+    type QueryScores = Vec<(String, Vec<(i64, f64)>)>;
+    let expected: QueryScores = {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql("CREATE TABLE kr_jeju (id BIGINT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        db.query_sql(
+            "CREATE SEARCH INDEX idx_kr_jeju ON kr_jeju (body) WITH (analyzer = 'korean')",
+        )
+        .unwrap();
+        for (id, body) in docs {
+            db.query_sql(&format!(
+                "INSERT INTO kr_jeju (id, body) VALUES ({id}, '{body}')"
+            ))
+            .unwrap();
+        }
+        let mut collected = Vec::new();
+        for query in queries {
+            let res = db
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('idx_kr_jeju', '{query}', top_k => 10)"
+                ))
+                .unwrap();
+            let actual: Vec<(i64, f64)> = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                        panic!("unexpected row {row:?}");
+                    };
+                    (*id, *score)
+                })
+                .collect();
+
+            // Exact BM25 oracle for frozen tag 16 Korean analyzer.
+            let qterms = analyzer.query_terms(query);
+            let mut doc_terms = Vec::new();
+            let mut df = std::collections::BTreeMap::<String, usize>::new();
+            let mut total_len = 0_u64;
+            for (id, body) in docs {
+                let (terms, len) = analyzer.document_terms::<()>(body, |_| Ok(())).unwrap();
+                total_len += len;
+                for term in terms.keys() {
+                    *df.entry(term.clone()).or_default() += 1;
+                }
+                doc_terms.push((id, terms, len));
+            }
+            let n = docs.len() as f64;
+            let avgdl = total_len as f64 / n;
+            let mut oracle = Vec::new();
+            for (id, terms, len) in doc_terms {
+                let mut score = 0.0;
+                for q in &qterms {
+                    if let Some(&tf) = terms.get(q) {
+                        let d = df.get(q).copied().unwrap_or(0) as f64;
+                        let idf = ((n - d + 0.5) / (d + 0.5)).ln_1p();
+                        let tf = tf as f64;
+                        let norm = 1.2 * (1.0 - 0.75 + 0.75 * len as f64 / avgdl);
+                        score += idf * (tf * (1.2 + 1.0)) / (tf + norm);
+                    }
+                }
+                if score > 0.0 {
+                    oracle.push((id, score));
+                }
+            }
+            oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            assert_eq!(ids(&actual), ids(&oracle), "query={query}");
+            for ((_, a), (_, e)) in actual.iter().zip(&oracle) {
+                assert_eq!(a.to_bits(), e.to_bits(), "query={query}");
+            }
+
+            // Lock frozen v14 asymmetry: bare "제주도" (doc 2) drops "주도", so it ties
+            // control "제주" (doc 1) on every query while "제주도를" (doc 3) leads on "제주도를".
+            let score_of = |target: i64| actual.iter().find(|(id, _)| *id == target).unwrap().1;
+            assert_eq!(
+                score_of(1).to_bits(),
+                score_of(2).to_bits(),
+                "frozen v14 strips '-도' from bare '제주도'; query={query}"
+            );
+            if query == "제주도를" {
+                assert_eq!(ids(&actual), vec![3, 1, 2], "query={query}");
+            } else {
+                assert_eq!(ids(&actual), vec![1, 2, 3], "query={query}");
+            }
+            collected.push((query.to_owned(), actual));
+        }
+        collected
+    };
+
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        for (query, want) in &expected {
+            let res = db
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('idx_kr_jeju', '{query}', top_k => 10)"
+                ))
+                .unwrap();
+            let actual: Vec<(i64, f64)> = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                        panic!("unexpected row {row:?}");
+                    };
+                    (*id, *score)
+                })
+                .collect();
+            assert_eq!(
+                ids(&actual),
+                ids(want),
+                "checkpoint={checkpoint} query={query}"
+            );
+            for ((_, a), (_, e)) in actual.iter().zip(want) {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "checkpoint={checkpoint} query={query}"
+                );
+            }
+        }
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}

@@ -288,6 +288,9 @@ impl TokenScanner {
             {
                 self.jp_pending = Some((s, end, combined, script));
             } else {
+                // Intentionally flush only `self.word` (not `self.jp_pending`) so
+                // duplicate/uncombinable voicing marks such as `"か\u{3099}\u{3099}き"`
+                // keep the Kana run connected under frozen tag 15 / v14.
                 self.flush_word(emit)?;
             }
             return Ok(());
@@ -312,7 +315,7 @@ impl TokenScanner {
             }
         } else {
             self.flush_japanese_run(emit)?;
-            if is_word_combining_mark(ch) {
+            if self.fold && is_word_combining_mark(ch) {
                 if !self.word.is_empty() {
                     self.word.push(ch);
                 }
@@ -370,7 +373,7 @@ impl TokenScanner {
             self.push_ideograph_char(self.offset, end, canonicalize_cjk_compat(ch), emit)?;
         } else {
             self.flush_run(emit)?;
-            if is_word_combining_mark(ch) {
+            if self.fold && is_word_combining_mark(ch) {
                 if !self.word.is_empty() {
                     self.word.push(ch);
                 }
@@ -677,6 +680,92 @@ mod tests {
                 });
                 assert_eq!(stepped, whole, "lang={lang:?} query={query}");
             }
+        }
+    }
+
+    #[test]
+    fn cjk_combining_mark_respects_fold_flag_and_locks_stray_voice_mark() {
+        // Guard consistency with the general branch: when `self.fold` is false,
+        // `push_japanese` and `push_korean` do not attach combining marks.
+        // (`TokenScanner::new` always sets `fold = fold || language.is_some()`.)
+        for lang in [SearchLanguage::Japanese, SearchLanguage::Korean] {
+            let mut scanner = TokenScanner::new(Some(lang), false, true);
+            assert!(scanner.fold, "new() enables fold when language is Some");
+            scanner.fold = false;
+            let mut out = Vec::new();
+            for ch in "verla\u{0308}ngern".chars() {
+                let Ok(()) = scanner.push::<std::convert::Infallible>(ch, &mut |_, tok| {
+                    out.push(tok.to_owned());
+                    Ok(())
+                });
+            }
+            let Ok(()) = scanner.finish::<std::convert::Infallible>(|_, tok| {
+                out.push(tok.to_owned());
+                Ok(())
+            });
+            assert_eq!(
+                out,
+                vec!["verla", "ngern"],
+                "lang={lang:?} self.fold=false must not attach combining mark"
+            );
+        }
+
+        // Frozen v14 Japanese tag 15 behavior: uncombinable voicing marks while
+        // `jp_pending` is Some keep the surrounding Kana run connected.
+        assert_eq!(
+            scan_tokens(SearchLanguage::Japanese, "か\u{3099}\u{3099}き", true)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>(),
+            vec!["がき"]
+        );
+        assert_eq!(
+            scan_tokens(SearchLanguage::Japanese, "あ\u{3099}い", true)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>(),
+            vec!["あい"]
+        );
+    }
+
+    #[test]
+    fn korean_particle_homograph_jeju_bidirectional_terms() {
+        // Frozen tag 16 / v14 particle stripping: bare "제주도" strips 1-syllable
+        // "-도" -> "제주" (dropping the "주도" bigram), while "제주도를" strips
+        // "-를" -> "제주도" (retaining "주도").
+        let cases = [
+            (
+                "제주",
+                false,
+                vec![("제", "제"), ("제주", "제주"), ("주", "주")],
+            ),
+            ("제주", true, vec![("제주", "제주")]),
+            (
+                "제주도",
+                false,
+                vec![("제", "제"), ("제주", "제주"), ("주", "주")],
+            ),
+            ("제주도", true, vec![("제주", "제주")]),
+            (
+                "제주도를",
+                false,
+                vec![
+                    ("제", "제"),
+                    ("제주", "제주"),
+                    ("주", "주"),
+                    ("주도", "주도"),
+                    ("도", "도"),
+                ],
+            ),
+            ("제주도를", true, vec![("제주", "제주"), ("주도", "주도")]),
+        ];
+        for (input, query, expected) in cases {
+            let actual = scan_tokens(SearchLanguage::Korean, input, query);
+            let want: Vec<(String, String)> = expected
+                .into_iter()
+                .map(|(s, t)| (s.to_owned(), t.to_owned()))
+                .collect();
+            assert_eq!(actual, want, "input={input:?} query={query}");
         }
     }
 }
