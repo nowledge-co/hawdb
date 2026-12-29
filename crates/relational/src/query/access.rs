@@ -85,8 +85,9 @@ use super::{
     RelationalAccessPathKind, RelationalBaseAccess, RelationalIndexRangeScan,
     RelationalIndexReadMode, RelationalIndexRuntime, RelationalIndexScanDirection,
     RelationalJoinAccess, RelationalJoinAccessCandidate, RelationalKey, RelationalReadRow,
-    RelationalRowReadMode, RelationalRowRuntime, RelationalState, RelationalTableSchema,
-    RelationalValue, Result, SqlColumnRef, SqlNullOrder, SqlOrderDirection, SqlPredicate, Value,
+    RelationalRowReadMode, RelationalRowRuntime, RelationalRowSource, RelationalState,
+    RelationalTableSchema, RelationalValue, Result, SqlColumnRef, SqlNullOrder, SqlOrderDirection,
+    SqlPredicate, Value,
 };
 use hawdb_optimizer::RelationalAccessCostContext;
 use hawdb_storage::relational::{RelationalPredicate, RelationalScalarType};
@@ -1712,11 +1713,11 @@ pub(super) fn visit_base_entries<'a>(
     table: &str,
     access: &RelationalBaseAccess,
     descriptor: Option<&RelationalAccessPathDescriptor>,
-    visit: &mut dyn FnMut(RelationalReadRow) -> Result<bool>,
+    visit: &mut dyn FnMut(RelationalRowSource<'a>) -> Result<bool>,
 ) -> Result<bool> {
     match access {
         RelationalBaseAccess::PrimaryKey(key) => match row_runtime.read_point(table, key)? {
-            Some(row) => visit(row),
+            Some(row) => visit(RelationalRowSource::Owned(row)),
             None => Ok(true),
         },
         RelationalBaseAccess::PrimaryKeyIn(keys) => {
@@ -1727,7 +1728,7 @@ pub(super) fn visit_base_entries<'a>(
                 let rows = row_runtime.read_points(table, chunk)?;
                 for key in chunk {
                     if let Some(row) = rows.get(key).cloned()
-                        && !visit(row)?
+                        && !visit(RelationalRowSource::Owned(row))?
                     {
                         return Ok(false);
                     }
@@ -1736,7 +1737,7 @@ pub(super) fn visit_base_entries<'a>(
             Ok(true)
         }
         RelationalBaseAccess::PrimaryKeyRange(range) => {
-            row_runtime.visit_primary_key_range(table, range, visit)
+            row_runtime.visit_primary_key_range_source(table, range, visit)
         }
         RelationalBaseAccess::Index { name, scan } => {
             let covered_columns = descriptor
@@ -1749,7 +1750,7 @@ pub(super) fn visit_base_entries<'a>(
                     None => row_runtime.read_point(table, key)?,
                 };
                 match row {
-                    Some(row) => visit(row),
+                    Some(row) => visit(RelationalRowSource::Owned(row)),
                     None => Err(HawDBError::StorageIntegrity(format!(
                         "relational index {name} on table {table} points to missing or non-coverable row {key:?}"
                     ))),
@@ -1782,14 +1783,14 @@ pub(super) fn visit_base_entries<'a>(
                                 "relational index {name} on table {table} points to missing or non-coverable row {key:?}"
                             )));
                         };
-                        visit(row)
+                        visit(RelationalRowSource::Owned(row))
                     },
                 );
             }
             let mut batch_pks = Vec::with_capacity(IN_LIST_ROW_BATCH_SIZE);
             let mut stopped = false;
             let flush_batch = |pks: &mut Vec<RelationalKey>,
-                               visit: &mut dyn FnMut(RelationalReadRow) -> Result<bool>|
+                               visit: &mut dyn FnMut(RelationalRowSource<'a>) -> Result<bool>|
              -> Result<bool> {
                 if pks.is_empty() {
                     return Ok(true);
@@ -1801,7 +1802,7 @@ pub(super) fn visit_base_entries<'a>(
                             "relational index {name} on table {table} points to missing or non-coverable row {pk:?}"
                         )));
                     };
-                    if !visit(row)? {
+                    if !visit(RelationalRowSource::Owned(row))? {
                         return Ok(false);
                     }
                 }
@@ -1831,7 +1832,7 @@ pub(super) fn visit_base_entries<'a>(
             }
             Ok(fully_consumed)
         }
-        RelationalBaseAccess::FullScan => row_runtime.visit_all(table, visit),
+        RelationalBaseAccess::FullScan => row_runtime.visit_all_source(table, visit),
     }
 }
 

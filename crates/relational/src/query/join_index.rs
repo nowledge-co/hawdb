@@ -17,7 +17,7 @@ use super::{
     relational_key_resident_bytes, visit_prepared_physical_join_plan_node, BTreeMap, BTreeSet,
     Binding, BoundRow, HawDBError, OperatorMemoryTracker, QueryMemoryClass, RelationalJoinAccess,
     RelationalKey, RelationalOperatorId, RelationalPhysicalAccess, RelationalPhysicalJoinNode,
-    RelationalPhysicalOutputSchema, Result, SqlJoinKind, SqlPredicate,
+    RelationalPhysicalOutputSchema, RelationalRowSource, Result, SqlJoinKind, SqlPredicate,
 };
 
 pub(super) const BATCHED_INDEX_JOIN_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
@@ -259,7 +259,7 @@ fn flush_batched_index_join_rows<'a>(
                 table: &right_relation.table,
                 qualifier: &right_relation.qualifier,
                 schema,
-                row: Some(row),
+                row: Some(RelationalRowSource::Owned(row)),
             });
             if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
                 let mut keep = true;

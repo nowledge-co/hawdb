@@ -22,9 +22,9 @@ use super::{
     RelationalLocatorLayout, RelationalOperatorCardinalityProfile, RelationalOperatorId,
     RelationalPhysicalAccess, RelationalPhysicalJoinAlgorithm, RelationalPhysicalJoinExecution,
     RelationalPhysicalJoinNode, RelationalPhysicalJoinPlan, RelationalQueryLimits,
-    RelationalRowLocator, RelationalRowRuntime, RelationalRowSetLocator, RelationalState,
-    RelationalTableSchema, Result, Row, SelectStatement, SlotDescriptor, SlotId, SlotType,
-    SqlJoinKind, Value,
+    RelationalRowLocator, RelationalRowRuntime, RelationalRowSetLocator, RelationalRowSource,
+    RelationalState, RelationalTableSchema, Result, Row, SelectStatement, SlotDescriptor, SlotId,
+    SlotType, SqlJoinKind, Value,
 };
 
 pub(super) struct PlannedJoin<'a> {
@@ -798,7 +798,7 @@ pub(super) fn visit_joined_row<'a>(
                 table: &planned.join.table.name,
                 qualifier: &planned.qualifier,
                 schema: planned.schema,
-                row: Some(candidate),
+                row: Some(RelationalRowSource::Owned(candidate)),
             });
             if predicate_truth(&planned.join.on, &combined, parameters)? != Some(true) {
                 return Ok(true);
@@ -967,7 +967,7 @@ pub(super) fn with_typed_locator_bound_row_mode<'a, T>(
             table: binding.table,
             qualifier: binding.qualifier,
             schema: binding.schema,
-            row,
+            row: row.map(RelationalRowSource::Owned),
         });
     }
     visit(&bound)

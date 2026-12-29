@@ -16,8 +16,8 @@ use super::{
     bound_join_key, visit_base_entries, Binding, BlockingOperatorMemoryReport, BoundRow,
     HawDBError, QueryMemoryLedger, RefCell, RelationalEquiJoinKeys, RelationalIndexRuntime,
     RelationalJoinAccess, RelationalKey, RelationalPhysicalAccess, RelationalPhysicalJoinNode,
-    RelationalPhysicalJoinPlan, RelationalPhysicalRelation, RelationalReadRow,
-    RelationalRowRuntime, RelationalState, RelationalValue, Result,
+    RelationalPhysicalJoinPlan, RelationalPhysicalRelation, RelationalRowRuntime,
+    RelationalRowSource, RelationalState, RelationalValue, Result,
 };
 
 pub(super) struct RelationalPhysicalJoinExecution<'a> {
@@ -44,7 +44,7 @@ pub(super) fn bound_row_resident_bytes(row: &BoundRow<'_>) -> usize {
             row.bindings
                 .iter()
                 .filter_map(|binding| binding.row.as_ref())
-                .map(RelationalReadRow::resident_bytes)
+                .map(RelationalRowSource::resident_bytes)
                 .sum::<usize>(),
         )
 }
@@ -78,7 +78,7 @@ pub(super) fn visit_tree_relation_entries<'a>(
     row_runtime: &RelationalRowRuntime<'a>,
     relation: &'a RelationalPhysicalRelation,
     outer: Option<&BoundRow<'a>>,
-    visit: &mut dyn FnMut(RelationalReadRow) -> Result<bool>,
+    visit: &mut dyn FnMut(RelationalRowSource<'a>) -> Result<bool>,
 ) -> Result<bool> {
     match &relation.access {
         RelationalPhysicalAccess::Base(access) => visit_base_entries(
@@ -106,7 +106,7 @@ pub(super) fn visit_tree_relation_entries<'a>(
                         return Ok(true);
                     };
                     match row_runtime.read_point(&relation.table, &key)? {
-                        Some(row) => visit(row),
+                        Some(row) => visit(RelationalRowSource::Owned(row)),
                         None => Ok(true),
                     }
                 }
@@ -138,7 +138,7 @@ pub(super) fn visit_tree_relation_entries<'a>(
                                 None => row_runtime.read_point(&relation.table, key)?,
                             };
                             match row {
-                            Some(row) => visit(row),
+                            Some(row) => visit(RelationalRowSource::Owned(row)),
                             None => Err(HawDBError::StorageIntegrity(format!(
                                 "relational index {name} on table {} points to missing or non-coverable row {key:?}",
                                 relation.table
@@ -147,7 +147,9 @@ pub(super) fn visit_tree_relation_entries<'a>(
                         },
                     )
                 }
-                RelationalJoinAccess::FullScan => row_runtime.visit_all(&relation.table, visit),
+                RelationalJoinAccess::FullScan => {
+                    row_runtime.visit_all_source(&relation.table, visit)
+                }
             }
         }
     }
