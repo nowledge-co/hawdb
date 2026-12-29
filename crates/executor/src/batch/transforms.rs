@@ -337,6 +337,50 @@ pub(super) fn stream_filter_batches(
     )
 }
 
+pub fn try_stream_projection_output_rows(
+    plan: BatchPlanRef<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    let operator = plan.plan();
+    let PhysicalPlan::ProjectExec { items, .. } = operator else {
+        return None;
+    };
+    if execution_limit.output_rows == Some(0)
+        || context.observer.seed_graph_scoring_input().is_some()
+    {
+        return None;
+    }
+    let memory_ledger = context
+        .memory_ledger
+        .clone()
+        .with_file_descriptors(context.store.file_descriptor_context());
+    let context = BatchReadContext {
+        memory_ledger: &memory_ledger,
+        ..context
+    };
+    if let Err(err) = runtime_checkpoint(context.task_context) {
+        return Some(Err(err));
+    }
+    let _plan_annotations =
+        crate::plan_analysis::enter_plan_annotations(operator, context.catalog, context.store);
+    if crate::plan_analysis::active_project_early_items(operator).is_some()
+        || crate::plan_analysis::active_project_skip_slot_values(operator).is_some()
+        || crate::plan_analysis::active_rewrite_project_items(operator, items).is_some()
+    {
+        return None;
+    }
+    let mut source = PreparedTransformSource { context };
+    executor_transform::try_stream_projection_output_rows(
+        operator,
+        &mut source,
+        context.kernel_context(),
+        execution_limit,
+        emit,
+    )
+}
+
 pub(super) fn stream_projection_batches(
     plan: &PhysicalPlan,
     items: &[Projection],
