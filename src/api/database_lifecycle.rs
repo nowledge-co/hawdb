@@ -10,6 +10,16 @@ impl Database {
         Self::default()
     }
 
+    pub(crate) fn clone_schema_snapshot(
+        &self,
+    ) -> Result<(Catalog, hawdb_storage::relational::RelationalState)> {
+        let runtime = self.runtime.get()?;
+        Ok((
+            runtime.catalog.clone(),
+            runtime.store.relational_state().clone(),
+        ))
+    }
+
     /// Identifies the actual admitted selected runtime, independently of epoch.
     pub fn instance_identity(&self) -> Result<DatabaseInstanceIdentity> {
         self.runtime.get()?.store.ensure_usable()?;

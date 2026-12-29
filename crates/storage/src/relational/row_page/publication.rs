@@ -22,12 +22,14 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
+mod bulk;
 mod compaction;
 mod manifest;
 mod publisher;
 mod reader;
 mod root;
 
+pub(crate) use bulk::{BulkTableRootInput, StreamingRowPageBulkWriter};
 pub use compaction::RelationalRowPageRewriteConfig;
 pub(crate) use publisher::acquire_publication_lock;
 pub use publisher::RelationalRowPagePublisher;

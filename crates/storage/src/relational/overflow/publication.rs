@@ -20,6 +20,7 @@ use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+mod bulk;
 mod inputs;
 mod manifest;
 #[doc(hidden)]
@@ -27,6 +28,7 @@ pub use inputs::{RelationalOverflowInputs, RelationalOverflowInputsIter};
 mod publisher;
 mod reader;
 
+pub(crate) use bulk::StreamingOverflowBulkWriter;
 pub use publisher::RelationalOverflowPublisher;
 pub use reader::RelationalOverflowRootReader;
 

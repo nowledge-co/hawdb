@@ -39,6 +39,7 @@ pub use exact::{
     DEFAULT_RELATIONAL_OVERFLOW_REFERENCE_SORT_MEMORY_BYTES,
     DEFAULT_RELATIONAL_OVERFLOW_REFERENCE_SPILL_BYTES,
 };
+pub(crate) use publication::StreamingOverflowBulkWriter;
 pub use publication::{
     relational_overflow_descriptor_file, relational_overflow_extent_file,
     relational_overflow_manifest_generation_file, RelationalOverflowArtifactMetadata,
@@ -812,7 +813,7 @@ pub(super) fn prune_unreachable_segments_with_allocations(
     Ok(())
 }
 
-fn protected_column_positions(
+pub(crate) fn protected_column_positions(
     schema: &RelationalTableSchema,
 ) -> Result<BTreeSet<usize>, RelationalError> {
     let mut positions = schema
