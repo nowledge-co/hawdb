@@ -14,6 +14,9 @@
 
 use crate::{LabelId, RelTypeId, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u64);
@@ -23,6 +26,58 @@ pub struct NodeRecord {
     pub id: NodeId,
     pub labels: BTreeSet<LabelId>,
     pub properties: BTreeMap<String, Value>,
+}
+
+/// Opaque shared handle to an immutable resident [`NodeRecord`] owned by
+/// snapshot storage (for example `CowSegment<NodeRecord>`). Cloning increments
+/// the backing atomic reference count without copying the record, and writers
+/// detach via copy-on-write before mutating (#2341).
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct SharedNodeRecord(Arc<dyn AsRef<NodeRecord> + Send + Sync>);
+
+impl SharedNodeRecord {
+    #[inline]
+    pub fn from_shared<T: AsRef<NodeRecord> + Send + Sync + 'static>(handle: Arc<T>) -> Self {
+        Self(handle)
+    }
+
+    #[inline]
+    pub fn as_record(&self) -> &NodeRecord {
+        (*self.0).as_ref()
+    }
+
+    #[inline]
+    pub fn into_raw_arc(self) -> Arc<dyn AsRef<NodeRecord> + Send + Sync> {
+        self.0
+    }
+
+    #[inline]
+    pub fn ptr_eq(left: &Self, right: &Self) -> bool {
+        std::ptr::eq(left.as_record(), right.as_record())
+    }
+}
+
+impl Deref for SharedNodeRecord {
+    type Target = NodeRecord;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_record()
+    }
+}
+
+impl AsRef<NodeRecord> for SharedNodeRecord {
+    #[inline]
+    fn as_ref(&self) -> &NodeRecord {
+        self.as_record()
+    }
+}
+
+impl fmt::Debug for SharedNodeRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_record(), f)
+    }
 }
 
 /// A node identity with an explicitly selected property set.
