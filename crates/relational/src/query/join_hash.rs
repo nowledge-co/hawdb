@@ -18,9 +18,10 @@ use super::access::{
 };
 use super::{
     null_extended_tree_row, predicate_truth, typed_row_set_locator,
-    visit_prepared_physical_join_plan_node, with_typed_locator_bound_row_for_scan, BoundRow,
-    DefaultHasher, ExecutorBinding, Hash, Hasher, HawDBError, RefCell, RelationalEquiJoinKeys,
-    RelationalKey, RelationalLocatorLayout, RelationalOperatorId, RelationalPhysicalJoinNode,
+    visit_prepared_physical_join_plan_node, with_typed_locator_bound_row_for_scan,
+    with_typed_locator_bound_row_for_scan_with_metas, BindingMetaTable, BoundRow, DefaultHasher,
+    ExecutorBinding, Hash, Hasher, HawDBError, RefCell, RelationalEquiJoinKeys, RelationalKey,
+    RelationalLocatorLayout, RelationalOperatorId, RelationalPhysicalJoinNode,
     RelationalPhysicalOutputSchema, RelationalPhysicalRelation, RelationalPipelineState,
     RelationalRowRuntime, RelationalRowSetLocator, RelationalState, RelationalTableSchema, Result,
     SqlJoinKind, SqlPredicate, Value,
@@ -276,7 +277,7 @@ fn resolve_build_join_key<'a>(
     let binding = row
         .bindings
         .iter()
-        .find(|binding| binding.binding == relation.binding)
+        .find(|binding| binding.binding() == relation.binding)
         .ok_or_else(|| {
             HawDBError::Execution(format!(
                 "equi-join relation {} is missing from its row",
@@ -335,7 +336,7 @@ fn bound_relation_join_key_with_positions(
     let binding = row
         .bindings
         .iter()
-        .find(|binding| binding.binding == relation.binding)
+        .find(|binding| binding.binding() == relation.binding)
         .ok_or_else(|| {
             HawDBError::Execution(format!(
                 "equi-join relation {} is missing from its row",
@@ -932,6 +933,7 @@ struct RelationalHashJoinAdapter<'state, 'context, 'runtime, 'pipeline> {
     right_locator_layout: &'context RelationalLocatorLayout<'state>,
     parameters: &'context [Value],
     row_runtime: &'context RelationalRowRuntime<'state>,
+    binding_metas: &'state BindingMetaTable<'state>,
     pipeline: &'context RefCell<&'pipeline mut RelationalPipelineState<'runtime>>,
     visit: &'context mut dyn FnMut(BoundRow<'state>) -> Result<bool>,
     null_right: Option<BoundRow<'state>>,
@@ -1146,10 +1148,11 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
     ) -> Result<AdmittedHashJoinCandidate> {
         let probe_locator = self.locator(probe)?;
         let build_locator = self.locator(build)?;
-        with_typed_locator_bound_row_for_scan(
+        with_typed_locator_bound_row_for_scan_with_metas(
             &probe_locator,
             self.left_locator_layout,
             self.row_runtime,
+            self.binding_metas,
             |left_row| {
                 let left_key =
                     resolve_probe_join_key(left_row, self.probe_columns, &self.right_schema.name)?
@@ -1158,10 +1161,11 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
                                 "hash join spill probe row has a null join key".to_string(),
                             )
                         })?;
-                with_typed_locator_bound_row_for_scan(
+                with_typed_locator_bound_row_for_scan_with_metas(
                     &build_locator,
                     self.right_locator_layout,
                     self.row_runtime,
+                    self.binding_metas,
                     |right_row| {
                         let right_key = bound_relation_join_key_with_positions(
                             right_row,
@@ -1206,10 +1210,11 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
 
     fn visit_unmatched(&mut self, probe: &ExecutorBinding) -> Result<AdmittedHashJoinControl> {
         let locator = self.locator(probe)?;
-        let keep_going = with_typed_locator_bound_row_for_scan(
+        let keep_going = with_typed_locator_bound_row_for_scan_with_metas(
             &locator,
             self.left_locator_layout,
             self.row_runtime,
+            self.binding_metas,
             |left_row| self.visit_unmatched_row(left_row),
         )?;
         Ok(if keep_going {
@@ -1258,6 +1263,7 @@ pub(super) fn visit_hash_join<'a>(
         parameters,
         state,
         execution,
+        binding_metas,
         pipeline,
         row_runtime,
         ..
@@ -1291,7 +1297,7 @@ pub(super) fn visit_hash_join<'a>(
     let right_locator_layout = relational_physical_relation_locator_layout(state, right_relation)?;
     let task_context = pipeline.borrow().task_context;
     let null_right = (kind == SqlJoinKind::Left)
-        .then(|| null_extended_tree_row(right, state))
+        .then(|| null_extended_tree_row(right, state, binding_metas))
         .transpose()?;
 
     let probe_columns = resolve_probe_join_columns(right_schema, &equi_join_keys.columns);
@@ -1309,6 +1315,7 @@ pub(super) fn visit_hash_join<'a>(
         right_locator_layout: &right_locator_layout,
         parameters,
         row_runtime,
+        binding_metas,
         pipeline,
         visit,
         null_right,

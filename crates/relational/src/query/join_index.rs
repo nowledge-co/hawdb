@@ -312,6 +312,7 @@ fn flush_batched_index_join_rows<'a>(
         parameters,
         state,
         execution,
+        binding_metas,
         pipeline,
         index_runtime,
         row_runtime,
@@ -439,6 +440,12 @@ fn flush_batched_index_join_rows<'a>(
         })
         .collect::<Result<Vec<_>>>()
         .ok();
+    let right_meta = binding_metas.get(right_relation.binding).ok_or_else(|| {
+        HawDBError::Execution(format!(
+            "binding metadata missing for relation {}",
+            right_relation.qualifier
+        ))
+    })?;
     let mut candidates: Vec<Vec<BoundRow<'a>>> =
         (0..unique_keys.len()).map(|_| Vec::new()).collect();
     let mut locators_iter = locators_by_key_id.into_iter();
@@ -470,12 +477,10 @@ fn flush_batched_index_join_rows<'a>(
                         continue;
                     }
                 }
-                let bound = BoundRow::single(Binding {
-                    binding: right_relation.binding,
-                    qualifier: &right_relation.qualifier,
-                    schema,
-                    row: Some(RelationalRowSource::Owned(row)),
-                });
+                let bound = BoundRow::single(Binding::new(
+                    right_meta,
+                    Some(RelationalRowSource::Owned(row)),
+                ));
                 if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
                     let mut keep = true;
                     for predicate in &right_relation.pushed_predicates {
@@ -538,12 +543,10 @@ fn flush_batched_index_join_rows<'a>(
                         continue;
                     }
                 }
-                let bound = BoundRow::single(Binding {
-                    binding: right_relation.binding,
-                    qualifier: &right_relation.qualifier,
-                    schema,
-                    row: Some(RelationalRowSource::Owned(row)),
-                });
+                let bound = BoundRow::single(Binding::new(
+                    right_meta,
+                    Some(RelationalRowSource::Owned(row)),
+                ));
                 if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
                     let mut keep = true;
                     for predicate in &right_relation.pushed_predicates {
@@ -655,7 +658,10 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
         output_schema,
     } = spec;
     let super::PhysicalJoinTreeContext {
-        state, execution, ..
+        state,
+        execution,
+        binding_metas,
+        ..
     } = context;
     let RelationalPhysicalJoinNode::Relation(right_relation) = right else {
         return Err(HawDBError::Execution(
@@ -664,7 +670,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
     };
     let probe_columns = PreparedProbeColumns::new(state, right_relation)?;
     let null_right = (kind == SqlJoinKind::Left)
-        .then(|| null_extended_tree_row(right, state))
+        .then(|| null_extended_tree_row(right, state, binding_metas))
         .transpose()?;
     let flush_spec = BatchedIndexFlushSpec {
         operator_id,
@@ -1201,16 +1207,19 @@ mod tests {
         let txt_schema = dec_schema_state.table_schema("txt_tgt").expect("txt_tgt");
         let empty_pk = RelationalKey(Vec::new());
         let dummy_data = RelationalRow::new(vec![int_dec.clone(), dec_val]);
-        let dummy_row = BoundRow::single(Binding {
+        let dummy_meta = super::super::BindingMeta {
             binding: BindingId::new(0),
             qualifier: "src",
             schema: dec_schema,
-            row: Some(RelationalRowSource::BorrowedMemory {
+        };
+        let dummy_row = BoundRow::single(Binding::new(
+            &dummy_meta,
+            Some(RelationalRowSource::BorrowedMemory {
                 primary_key: &empty_pk,
                 row: &dummy_data,
                 fields: MemoryFieldSet::Prefix(2),
             }),
-        });
+        ));
         let cols_exact = [(
             "id".to_string(),
             SqlColumnRef {
@@ -1284,16 +1293,19 @@ mod tests {
 
         // BigInt -> Decimal coercion keeps exact owned value and ordering.
         let int_data = RelationalRow::new(vec![RelationalValue::BigInt(7), RelationalValue::Null]);
-        let int_row = BoundRow::single(Binding {
+        let int_meta = super::super::BindingMeta {
             binding: BindingId::new(0),
             qualifier: "src",
             schema: dec_schema,
-            row: Some(RelationalRowSource::BorrowedMemory {
+        };
+        let int_row = BoundRow::single(Binding::new(
+            &int_meta,
+            Some(RelationalRowSource::BorrowedMemory {
                 primary_key: &empty_pk,
                 row: &int_data,
                 fields: MemoryFieldSet::Prefix(2),
             }),
-        });
+        ));
         let dec_col_state = exec_ddl(
             RelationalState::default(),
             &["CREATE TABLE dec_key_tgt (id DECIMAL(10, 2) PRIMARY KEY)"],
