@@ -2991,6 +2991,7 @@ fn controlled_index_page_split_and_incremental_removal_match_ordinary() {
             RelationalKey(vec![RelationalValue::BigInt(id)]),
         );
     }
+    source.materialize_checkpoint_pages();
     let mut ordinary = source.clone();
     let mut controlled = source.clone();
     let context = CheckpointDecodeContext {
@@ -3046,6 +3047,7 @@ fn controlled_index_page_cancellation_keeps_original_directory_and_retries() {
     let mut source = RelationalIndexPages::default();
     let original = RelationalKey(vec![RelationalValue::BigInt(0)]);
     source.insert_posting(original.clone(), original.clone());
+    source.materialize_checkpoint_pages();
     let mut target = source.clone();
     let probe = Arc::new(CheckpointWorkProbe::default());
     probe
@@ -3093,6 +3095,7 @@ fn controlled_index_page_wide_copy_refusal_preserves_unmodified_postings() {
     let added = RelationalKey(vec![RelationalValue::BigInt(1)]);
     let mut source = RelationalIndexPages::default();
     source.insert_posting(wide.clone(), existing.clone());
+    source.materialize_checkpoint_pages();
     for (ceiling, succeeds) in [(16 * 1024, false), (16 * 1024 * 1024, true)] {
         let governor = RuntimeGovernor::detect(
             RuntimeGovernorConfig {
@@ -4138,15 +4141,11 @@ fn controlled_materialized_schema_recovery_matches_all_capture_combinations_and_
                 let actual_postings = &actual.segments["content_anchors"].indexes[name];
                 assert_eq!(
                     actual_postings
-                        .pages
-                        .iter()
-                        .flat_map(|page| page.iter())
+                        .iter_entries()
                         .map(|(key, set)| (key, set.iter().collect::<Vec<_>>()))
                         .collect::<Vec<_>>(),
                     postings
-                        .pages
-                        .iter()
-                        .flat_map(|page| page.iter())
+                        .iter_entries()
                         .map(|(key, set)| (key, set.iter().collect::<Vec<_>>()))
                         .collect::<Vec<_>>()
                 );
