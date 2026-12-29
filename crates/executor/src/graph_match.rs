@@ -1396,6 +1396,7 @@ impl MatchRuntime<'_> {
                         used: &'u mut BTreeSet<RelId>,
                         index: usize,
                         relationship: Option<&'a str>,
+                        relationship_key: Option<std::sync::Arc<str>>,
                         target: &'a GraphMatchNode,
                         bound_target: Option<NodeId>,
                         hop_predicate: Option<&'a Predicate>,
@@ -1429,7 +1430,10 @@ impl MatchRuntime<'_> {
                                 prepared: None,
                             };
                             if let Some(rel_var) = self.relationship {
-                                self.row.relationships.insert(rel_var.to_string(), rel);
+                                let key = self
+                                    .relationship_key
+                                    .get_or_insert_with(|| std::sync::Arc::from(rel_var));
+                                self.row.relationships.insert_inline_shared(key, rel);
                                 let eval =
                                     crate::expression::evaluate_predicate_with_prepared_context(
                                         hp,
@@ -1567,6 +1571,7 @@ impl MatchRuntime<'_> {
                         used,
                         index,
                         relationship: relationship.as_deref(),
+                        relationship_key: None,
                         target,
                         bound_target,
                         hop_predicate: hop_predicate.as_deref(),
@@ -1679,6 +1684,12 @@ impl MatchRuntime<'_> {
                     }
                     _ => None,
                 };
+                let relationship_key: Option<std::sync::Arc<str>> = match relationship {
+                    Some(variable) if bound_relationship.is_none() => {
+                        Some(std::sync::Arc::from(variable.as_str()))
+                    }
+                    _ => None,
+                };
                 visit_step_types(rel_type_ids, &mut |rel_type_id| {
                     visit_one_hop_relationship_records(
                         self.store,
@@ -1712,12 +1723,12 @@ impl MatchRuntime<'_> {
                             let edge_id = edge.id;
                             used.insert(edge_id);
                             // A bound relationship keeps its record: the ids match.
-                            let inserted = match relationship {
-                                Some(variable) if bound_relationship.is_none() => {
-                                    row.relationships.insert(variable.clone(), edge);
-                                    Some(variable)
+                            let inserted = match relationship_key.as_ref() {
+                                Some(key) => {
+                                    row.relationships.insert_inline_shared(key, edge);
+                                    Some(key.as_ref())
                                 }
-                                _ => None,
+                                None => None,
                             };
                             let hop_passed = match hop_predicate {
                                 Some(hp) => {

@@ -295,21 +295,18 @@ pub(crate) fn binding_memory_bytes_with_parts<'a>(
         }))
 }
 
-pub(crate) fn graph_slot_memory_bytes(entries: usize) -> usize {
+pub(crate) const fn graph_slot_memory_bytes(entries: usize) -> usize {
     if entries == 0 {
         return 0;
     }
     // A Vec grown one slot at a time has capacity at most max(4, 2*len).
     // Each `(Arc<str>, Arc<T>)` slot is 3 words; each entry holds two 2-word
     // Arc headers plus up to 1 word of alignment rounding for `Arc<str>`.
+    let doubled = entries.saturating_mul(2);
+    let capacity = if doubled > 4 { doubled } else { 4 };
     std::mem::size_of::<Vec<usize>>()
         .saturating_add(2 * std::mem::size_of::<usize>())
-        .saturating_add(
-            entries
-                .saturating_mul(2)
-                .max(4)
-                .saturating_mul(3 * std::mem::size_of::<usize>()),
-        )
+        .saturating_add(capacity.saturating_mul(3 * std::mem::size_of::<usize>()))
         .saturating_add(entries.saturating_mul(5 * std::mem::size_of::<usize>()))
 }
 

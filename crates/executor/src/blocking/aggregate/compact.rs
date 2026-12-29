@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use std::sync::Arc;
 
 const COMPACT_AGGREGATE_ROW: &str = "__hawdb_compact_aggregate";
 
@@ -84,15 +83,18 @@ pub(super) fn decode_group_key(
         Ok(())
     };
     for name in binding.nodes.keys() {
-        let node = binding.nodes.get_shared(name).expect("listed slot exists");
-        place(name, GroupKeyValue::Node(Arc::clone(node)))?;
+        let node = binding
+            .nodes
+            .get_shared_cloned(name)
+            .expect("listed slot exists");
+        place(name, GroupKeyValue::Node(node))?;
     }
     for name in binding.relationships.keys() {
         let relationship = binding
             .relationships
-            .get_shared(name)
+            .get_shared_cloned(name)
             .expect("listed slot exists");
-        place(name, GroupKeyValue::Relationship(Arc::clone(relationship)))?;
+        place(name, GroupKeyValue::Relationship(relationship))?;
     }
     Ok(decoded)
 }

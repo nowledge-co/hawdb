@@ -143,6 +143,7 @@ fn record_fallback(
 
 struct OwnedNodeBatch<'plan, 'context, 'consumer> {
     spec: NodeScanSpec<'plan>,
+    variable_key: std::sync::Arc<str>,
     label_ids: Option<Vec<hawdb_core::LabelId>>,
     context: NodeScanContext<'context>,
     predicate: &'consumer mut dyn FnMut(&Binding) -> Result<bool>,
@@ -206,7 +207,7 @@ impl OwnedNodeBatch<'_, '_, '_> {
         if !matches_scan(self.spec, self.label_ids.as_deref(), &node) {
             return Ok(ScanControl::Continue);
         }
-        let binding = node_binding(self.spec.variable, node);
+        let binding = node_binding_shared(&self.variable_key, node);
         if !(self.predicate)(&binding)? {
             return Ok(ScanControl::Continue);
         }
@@ -246,6 +247,7 @@ pub(super) fn stream(
     let label_ids = label_ids_for_pattern(context.catalog, spec.label);
     let state = RefCell::new(OwnedNodeBatch {
         spec,
+        variable_key: std::sync::Arc::from(spec.variable),
         label_ids,
         context,
         predicate,
@@ -290,6 +292,7 @@ pub(super) fn materialize(
     let mut output = Vec::new();
     let mut allocations = allocation_vector(context)?;
     let label_ids = label_ids_for_pattern(context.catalog, spec.label);
+    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(spec.variable);
     // The source permits account for the actual retained nodes, binding maps
     // and row slots. The logical operator limit still bounds the returned set.
     let mut tracker = OperatorMemoryTracker::new(context.memory_account.budget_bytes());
@@ -313,7 +316,7 @@ pub(super) fn materialize(
             if !matches_scan(spec, label_ids.as_deref(), &node) {
                 return Ok(ScanControl::Continue);
             }
-            let binding = node_binding(spec.variable, node);
+            let binding = node_binding_shared(&variable_key, node);
             if !predicate(&binding)? {
                 return Ok(ScanControl::Continue);
             }
@@ -351,6 +354,7 @@ pub(super) fn stream_visited(
     let label_ids = label_ids_for_pattern(context.catalog, spec.label);
     let state = RefCell::new(OwnedNodeBatch {
         spec,
+        variable_key: std::sync::Arc::from(spec.variable),
         context,
         label_ids,
         predicate,
