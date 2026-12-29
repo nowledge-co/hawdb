@@ -648,26 +648,17 @@ fn evaluate_scoped<'a>(
             )))
         }
         ProjectionExpression::Variable { variable } => {
-            let entry_bytes = std::mem::size_of::<(String, Value)>() * 3;
             if let Some(node) = binding.nodes.get(variable) {
                 return allocated(node_value_bytes(node, catalog), account, || {
                     node_value(node, catalog)
                 });
             }
             if let Some(relationship) = binding.relationships.get(variable) {
-                let bytes = map_memory_bytes(&relationship.properties)
-                    .saturating_add(entry_bytes * 4)
-                    .saturating_add(
-                        "_id".len() + "source_id".len() + "target_id".len() + "type".len(),
-                    )
-                    .saturating_add(std::mem::size_of::<i64>() * 3)
-                    .saturating_add(
-                        catalog
-                            .rel_type_name(relationship.rel_type)
-                            .map(str::len)
-                            .unwrap_or(0),
-                    );
-                return allocated(bytes, account, || relationship_value(relationship, catalog));
+                return allocated(
+                    relationship_value_bytes(relationship, catalog),
+                    account,
+                    || relationship_value(relationship, catalog),
+                );
             }
             if binding.values.get(variable) == Some(&Value::Null) {
                 return Ok(ProjectedValue::scalar(Value::Null));
@@ -1664,7 +1655,7 @@ fn entity_label<'a>(
 }
 
 /// The bytes [`node_value`] materializes for `node`.
-fn node_value_bytes(node: &NodeRecord, catalog: &Catalog) -> usize {
+pub(crate) fn node_value_bytes(node: &NodeRecord, catalog: &Catalog) -> usize {
     let entry_bytes = std::mem::size_of::<(String, Value)>() * 3;
     map_memory_bytes(&node.properties)
         .saturating_add(entry_bytes * 2)
@@ -1677,6 +1668,21 @@ fn node_value_bytes(node: &NodeRecord, catalog: &Catalog) -> usize {
                     .unwrap_or(0),
             )
         }))
+}
+
+/// The bytes [`relationship_value`] materializes for `relationship`.
+pub(crate) fn relationship_value_bytes(relationship: &RelRecord, catalog: &Catalog) -> usize {
+    let entry_bytes = std::mem::size_of::<(String, Value)>() * 3;
+    map_memory_bytes(&relationship.properties)
+        .saturating_add(entry_bytes * 4)
+        .saturating_add("_id".len() + "source_id".len() + "target_id".len() + "type".len())
+        .saturating_add(std::mem::size_of::<i64>() * 3)
+        .saturating_add(
+            catalog
+                .rel_type_name(relationship.rel_type)
+                .map(str::len)
+                .unwrap_or(0),
+        )
 }
 
 fn path_function<'a>(

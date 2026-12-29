@@ -18,7 +18,8 @@ use hawdb_plan_cypher::ScalarBinaryOp;
 
 mod borrowed;
 pub(crate) use borrowed::{
-    evaluate_projection_borrowed, evaluate_projection_in_graph, ExpressionGraph, ProjectedValue,
+    evaluate_projection_borrowed, evaluate_projection_in_graph, node_value_bytes,
+    relationship_value_bytes, ExpressionGraph, ProjectedValue,
 };
 pub(super) use borrowed::{evaluate_projection_in_graph_with_work, ListWork};
 
@@ -203,12 +204,32 @@ pub(crate) fn path_nodes_value(length: usize, nodes: Vec<Value>) -> Value {
 }
 
 pub(crate) fn node_value(node: &NodeRecord, catalog: &Catalog) -> Value {
-    let mut values = node.properties.clone();
-    values.insert("_id".to_string(), Value::Int(node.id.0 as i64));
+    build_node_value(node.id, &node.labels, node.properties.clone(), catalog)
+}
+
+pub(crate) fn node_value_owned(node: std::sync::Arc<NodeRecord>, catalog: &Catalog) -> Value {
+    match std::sync::Arc::try_unwrap(node) {
+        Ok(record) => build_node_value(record.id, &record.labels, record.properties, catalog),
+        Err(shared) => build_node_value(
+            shared.id,
+            &shared.labels,
+            shared.properties.clone(),
+            catalog,
+        ),
+    }
+}
+
+fn build_node_value(
+    id: hawdb_storage_contracts::NodeId,
+    labels: &std::collections::BTreeSet<hawdb_core::LabelId>,
+    mut values: BTreeMap<String, Value>,
+    catalog: &Catalog,
+) -> Value {
+    values.insert("_id".to_string(), Value::Int(id.0 as i64));
     values.insert(
         "labels".to_string(),
         Value::List(
-            node.labels
+            labels
                 .iter()
                 .filter_map(|label_id| catalog.label_name(*label_id))
                 .map(|label| Value::String(label.to_string()))
@@ -219,20 +240,52 @@ pub(crate) fn node_value(node: &NodeRecord, catalog: &Catalog) -> Value {
 }
 
 pub(crate) fn relationship_value(relationship: &RelRecord, catalog: &Catalog) -> Value {
-    let mut values = relationship.properties.clone();
-    values.insert("_id".to_string(), Value::Int(relationship.id.0 as i64));
-    values.insert(
-        "source_id".to_string(),
-        Value::Int(relationship.source.0 as i64),
-    );
-    values.insert(
-        "target_id".to_string(),
-        Value::Int(relationship.target.0 as i64),
-    );
+    build_relationship_value(
+        relationship.id,
+        relationship.source,
+        relationship.target,
+        relationship.rel_type,
+        relationship.properties.clone(),
+        catalog,
+    )
+}
+
+pub(crate) fn relationship_value_owned(relationship: RelRecord, catalog: &Catalog) -> Value {
+    build_relationship_value(
+        relationship.id,
+        relationship.source,
+        relationship.target,
+        relationship.rel_type,
+        relationship.properties,
+        catalog,
+    )
+}
+
+pub(crate) fn relationship_value_arc_owned(
+    relationship: std::sync::Arc<RelRecord>,
+    catalog: &Catalog,
+) -> Value {
+    match std::sync::Arc::try_unwrap(relationship) {
+        Ok(record) => relationship_value_owned(record, catalog),
+        Err(shared) => relationship_value(&shared, catalog),
+    }
+}
+
+fn build_relationship_value(
+    id: hawdb_storage_contracts::RelId,
+    source: hawdb_storage_contracts::NodeId,
+    target: hawdb_storage_contracts::NodeId,
+    rel_type: hawdb_core::RelTypeId,
+    mut values: BTreeMap<String, Value>,
+    catalog: &Catalog,
+) -> Value {
+    values.insert("_id".to_string(), Value::Int(id.0 as i64));
+    values.insert("source_id".to_string(), Value::Int(source.0 as i64));
+    values.insert("target_id".to_string(), Value::Int(target.0 as i64));
     values.insert(
         "type".to_string(),
         catalog
-            .rel_type_name(relationship.rel_type)
+            .rel_type_name(rel_type)
             .map(|rel_type| Value::String(rel_type.to_string()))
             .unwrap_or(Value::Null),
     );
