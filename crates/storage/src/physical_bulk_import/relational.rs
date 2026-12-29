@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 
 const SORT_RUN_IO_BUFFER_BYTES: usize = 64 * 1024;
 const SORT_RUN_PAGE_TARGET_BYTES: usize = 64 * 1024;
-const SORT_RUN_MAGIC: &[u8; 8] = b"HWBSR001";
+const SORT_RUN_HEADER: &[u8; 8] = b"HWBSR001";
 
 /// Completed relational generation-1 physical artifacts ready for manifest sealing.
 #[derive(Debug)]
@@ -594,7 +594,7 @@ impl UnorderedTableBulkWriter<'_> {
             .create_new(true)
             .open(&run_path)?;
         let mut out = BufWriter::with_capacity(SORT_RUN_IO_BUFFER_BYTES, file);
-        out.write_all(SORT_RUN_MAGIC)?;
+        out.write_all(SORT_RUN_HEADER)?;
         let mut page_rows = Vec::new();
         let mut page_bytes = 0usize;
         let mut run_page_id = 1u64;
@@ -810,9 +810,9 @@ impl SpillRunReader {
     fn open(path: &Path, limits: RelationalRowPageLimits) -> Result<Self> {
         let file = File::open(path)?;
         let mut reader = BufReader::with_capacity(SORT_RUN_IO_BUFFER_BYTES, file);
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic)?;
-        if &magic != SORT_RUN_MAGIC {
+        let mut header = [0u8; 8];
+        reader.read_exact(&mut header)?;
+        if &header != SORT_RUN_HEADER {
             return Err(HawDBError::Storage(
                 "corrupt bulk import sort run header".to_string(),
             ));
