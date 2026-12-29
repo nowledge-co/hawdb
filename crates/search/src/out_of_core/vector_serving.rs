@@ -875,16 +875,31 @@ impl SearchOutOfCoreReader {
         cost_input.uses_external_direct_ordinals = uses_external_direct_ordinals;
         cost_input.zero_query_vector = zero_query_vector;
         cost_input.plan_override = vector_execution_options.hybrid_plan_override();
-        let plan_decision =
-            crate::plan_hybrid_vector_search(&cost_input, &crate::HybridVectorCostModel::default())
-                .map_err(|error| HawDBError::Semantic(error.to_string()))?;
+        let plan_decision = match crate::plan_hybrid_vector_search(
+            &cost_input,
+            &crate::HybridVectorCostModel::default(),
+        ) {
+            Ok(decision) => Some(decision),
+            Err(_)
+                if vector_execution_options.hybrid_plan_override()
+                    == crate::HybridVectorPlanOverride::Default
+                    && drops_raw =>
+            {
+                // Pure quantized-only layers without raw vectors or a DiskANN
+                // graph continue using the existing RaBitQ serving and
+                // precision fail-closed guards in Default mode.
+                None
+            }
+            Err(error) => return Err(HawDBError::Semantic(error.to_string())),
+        };
 
         // When the caller enabled cost-based automatic selection or forced a
         // specific legal plan, execute the chosen physical strategy directly.
         if vector_execution_options.hybrid_plan_override()
             != crate::HybridVectorPlanOverride::Default
+            && let Some(decision) = plan_decision.as_ref()
         {
-            match plan_decision.selected_plan {
+            match decision.selected_plan {
                 crate::HybridVectorPlanKind::ExactPrefilter => {
                     let mut scan = self.scan_scalar_vector_scores(
                         query_embedding,
@@ -897,7 +912,7 @@ impl SearchOutOfCoreReader {
                         options.predicates,
                         options.typed_predicates,
                     )?;
-                    scan.hybrid_plan_decision = Some(plan_decision);
+                    scan.hybrid_plan_decision = plan_decision;
                     return Ok(scan);
                 }
                 crate::HybridVectorPlanKind::VectorFirstBatchedMembership => {
@@ -908,12 +923,12 @@ impl SearchOutOfCoreReader {
                                 query_embedding,
                                 candidate_set,
                                 retained_limit,
-                                &plan_decision,
+                                decision,
                                 &options,
                                 metrics,
                             )
                             .map_err(RabitqScanError::into_error)?;
-                        scan.hybrid_plan_decision = Some(plan_decision);
+                        scan.hybrid_plan_decision = plan_decision;
                         return Ok(scan);
                     }
                     #[cfg(not(feature = "vector-search"))]
@@ -938,7 +953,7 @@ impl SearchOutOfCoreReader {
             if zero_query_vector {
                 if drops_raw {
                     return Ok(VectorScoreScan {
-                        hybrid_plan_decision: Some(plan_decision),
+                        hybrid_plan_decision: plan_decision,
                         ..VectorScoreScan::default()
                     });
                 }
@@ -955,7 +970,7 @@ impl SearchOutOfCoreReader {
                     options.predicates,
                     options.typed_predicates,
                 )?;
-                scan.hybrid_plan_decision = Some(plan_decision);
+                scan.hybrid_plan_decision = plan_decision;
                 return Ok(scan);
             }
             // A per-query window replaces the default navigation window; the
@@ -1011,7 +1026,7 @@ impl SearchOutOfCoreReader {
                     },
                 )
                 .map_err(RabitqScanError::into_error)?;
-            scan.hybrid_plan_decision = Some(plan_decision);
+            scan.hybrid_plan_decision = plan_decision;
             return Ok(scan);
         }
         match options.compressed {
@@ -1039,7 +1054,7 @@ impl SearchOutOfCoreReader {
                             .to_string(),
                     );
                 }
-                scan.hybrid_plan_decision = Some(plan_decision);
+                scan.hybrid_plan_decision = plan_decision;
                 Ok(scan)
             }
             CompressedVectorSearchMode::Preferred => {
