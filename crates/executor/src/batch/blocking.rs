@@ -104,7 +104,7 @@ pub(super) fn stream_distinct_batches(
             emit,
         );
     }
-    executor_blocking::stream_distinct_batches(
+    executor_blocking::stream_distinct_batches_plan(
         input,
         &mut source,
         context.kernel_context(),
