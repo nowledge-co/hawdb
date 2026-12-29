@@ -21,6 +21,7 @@ use hawdb_optimizer::relational_sargability::{
     predicate_is_covered_by_equalities, predicate_is_covered_by_range,
     visit_conjunctive_equalities,
 };
+use std::hash::{Hash, Hasher};
 
 const INLINE_EQUALITIES: usize = 4;
 
@@ -1396,6 +1397,226 @@ fn index_prefix_covers_matches(
                 .column_position(name)
                 .is_some_and(|position| !schema.columns[position].nullable)
         })
+}
+
+pub(super) struct ResolvedProbeJoinColumn<'a> {
+    pub(super) join_column: &'a str,
+    pub(super) outer_column: &'a SqlColumnRef,
+    pub(super) target_type: Option<RelationalScalarType>,
+}
+
+pub(super) fn resolve_probe_join_columns<'a>(
+    schema: &RelationalTableSchema,
+    columns: &'a [(String, SqlColumnRef)],
+) -> Vec<ResolvedProbeJoinColumn<'a>> {
+    columns
+        .iter()
+        .map(|(join_column, outer_column)| ResolvedProbeJoinColumn {
+            join_column: join_column.as_str(),
+            outer_column,
+            target_type: schema
+                .column_position(join_column)
+                .map(|position| schema.columns[position].scalar_type),
+        })
+        .collect()
+}
+
+const INLINE_PROBE_JOIN_COLUMNS: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(super) enum ProbeValue<'a> {
+    Ref(hawdb_storage::relational::RelationalValueRef<'a>),
+    Decimal(hawdb_core::Decimal),
+    BigInt(i64),
+}
+
+impl<'a> ProbeValue<'a> {
+    #[inline]
+    fn as_ref(&self) -> hawdb_storage::relational::RelationalValueRef<'a> {
+        match self {
+            Self::Ref(value) => *value,
+            Self::Decimal(value) => hawdb_storage::relational::RelationalValueRef::Decimal(*value),
+            Self::BigInt(value) => hawdb_storage::relational::RelationalValueRef::BigInt(*value),
+        }
+    }
+
+    #[inline]
+    fn hash_into(self, state: &mut impl Hasher) {
+        use hawdb_storage::relational::RelationalValueRef as V;
+        match self.as_ref() {
+            V::Null => 0u8.hash(state),
+            V::Boolean(value) => {
+                1u8.hash(state);
+                value.hash(state);
+            }
+            V::BigInt(value) => {
+                2u8.hash(state);
+                value.hash(state);
+            }
+            V::DoublePrecision(value) => {
+                3u8.hash(state);
+                value.to_bits().hash(state);
+            }
+            V::Text(value) => {
+                4u8.hash(state);
+                value.hash(state);
+            }
+            V::Bytea(value) => {
+                5u8.hash(state);
+                value.hash(state);
+            }
+            V::Uuid(value) => {
+                6u8.hash(state);
+                value.hash(state);
+            }
+            V::Overflow(reference) => {
+                7u8.hash(state);
+                reference.hash(state);
+            }
+            V::Vector(value) => {
+                8u8.hash(state);
+                value.hash(state);
+            }
+            V::Decimal(value) => {
+                9u8.hash(state);
+                value.hash(state);
+            }
+            V::Timestamp(value) => {
+                10u8.hash(state);
+                value.hash(state);
+            }
+            V::TimestampTz(value) => {
+                11u8.hash(state);
+                value.hash(state);
+            }
+        }
+    }
+
+    #[inline]
+    fn eq_owned(self, other: &RelationalValue) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+pub(super) struct ProbeJoinKey<'a> {
+    inline: [ProbeValue<'a>; INLINE_PROBE_JOIN_COLUMNS],
+    heap: Vec<ProbeValue<'a>>,
+    len: usize,
+}
+
+impl<'a> ProbeJoinKey<'a> {
+    #[inline]
+    pub(super) fn from_inline(
+        values: [ProbeValue<'a>; INLINE_PROBE_JOIN_COLUMNS],
+        len: usize,
+    ) -> Self {
+        Self {
+            inline: values,
+            heap: Vec::new(),
+            len,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[ProbeValue<'a>] {
+        if self.len <= INLINE_PROBE_JOIN_COLUMNS {
+            &self.inline[..self.len]
+        } else {
+            self.heap.as_slice()
+        }
+    }
+
+    #[inline]
+    pub(super) fn hash_into(&self, state: &mut impl Hasher) {
+        let slice = self.as_slice();
+        slice.len().hash(state);
+        for value in slice {
+            value.hash_into(state);
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches_owned(&self, key: &RelationalKey) -> bool {
+        let slice = self.as_slice();
+        slice.len() == key.0.len()
+            && slice
+                .iter()
+                .zip(key.0.iter())
+                .all(|(left, right)| left.eq_owned(right))
+    }
+}
+
+pub(super) fn hash_relational_key_for_probe(key: &RelationalKey, state: &mut impl Hasher) {
+    key.0.len().hash(state);
+    for value in &key.0 {
+        ProbeValue::Ref(value.as_ref()).hash_into(state);
+    }
+}
+
+pub(super) fn resolve_probe_join_key<'a>(
+    row: &'a BoundRow<'a>,
+    columns: &[ResolvedProbeJoinColumn<'_>],
+    schema_name: &str,
+) -> Result<Option<ProbeJoinKey<'a>>> {
+    let mut inline = [ProbeValue::Ref(hawdb_storage::relational::RelationalValueRef::Null);
+        INLINE_PROBE_JOIN_COLUMNS];
+    let use_inline = columns.len() <= INLINE_PROBE_JOIN_COLUMNS;
+    let mut heap = if use_inline {
+        Vec::new()
+    } else {
+        Vec::with_capacity(columns.len())
+    };
+    for (index, column) in columns.iter().enumerate() {
+        let borrowed = resolve_column(row, column.outer_column)?;
+        if matches!(borrowed, RelationalValue::Null) {
+            return Ok(None);
+        }
+        let target_type = column.target_type.ok_or_else(|| {
+            HawDBError::Semantic(format!(
+                "relational join table {schema_name} has no column {}",
+                column.join_column
+            ))
+        })?;
+        let (coerced, coerced_type) = match (target_type, borrowed) {
+            (RelationalScalarType::Decimal(_), RelationalValue::BigInt(value)) => {
+                let decimal: hawdb_core::Decimal = (*value).into();
+                let scalar_type = Some(RelationalScalarType::Decimal(decimal.decimal_type()));
+                (ProbeValue::Decimal(decimal), scalar_type)
+            }
+            (RelationalScalarType::BigInt, RelationalValue::Decimal(value)) => {
+                // A fractional or out-of-range Decimal cannot equal any BIGINT
+                // index key. Assignment rounding must never affect a join.
+                let Ok(value) = value.to_i64() else {
+                    return Ok(None);
+                };
+                (
+                    ProbeValue::BigInt(value),
+                    Some(RelationalScalarType::BigInt),
+                )
+            }
+            (_, value) => (ProbeValue::Ref(value.as_ref()), value.scalar_type()),
+        };
+        if !target_type.same_value_domain(coerced_type) {
+            return Err(HawDBError::Semantic(format!(
+                "relational join comparison on {} has an incompatible scalar type",
+                column.join_column
+            )));
+        }
+        if use_inline {
+            inline[index] = coerced;
+        } else {
+            heap.push(coerced);
+        }
+    }
+    Ok(Some(if use_inline {
+        ProbeJoinKey::from_inline(inline, columns.len())
+    } else {
+        ProbeJoinKey {
+            inline,
+            heap,
+            len: columns.len(),
+        }
+    }))
 }
 
 pub(super) fn bound_join_key(

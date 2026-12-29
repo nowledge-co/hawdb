@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::access::{
+    hash_relational_key_for_probe, resolve_probe_join_columns, resolve_probe_join_key,
+    ProbeJoinKey, ProbeValue, ResolvedProbeJoinColumn,
+};
 use super::{
-    bound_join_key, bound_relation_join_key, null_extended_tree_row, predicate_truth,
-    typed_row_set_locator, visit_prepared_physical_join_plan_node,
-    with_typed_locator_bound_row_for_scan, BoundRow, DefaultHasher, ExecutorBinding, Hash, Hasher,
-    HawDBError, RefCell, RelationalEquiJoinKeys, RelationalKey, RelationalLocatorLayout,
-    RelationalOperatorId, RelationalPhysicalJoinNode, RelationalPhysicalOutputSchema,
-    RelationalPhysicalRelation, RelationalPipelineState, RelationalRowRuntime,
-    RelationalRowSetLocator, RelationalState, RelationalTableSchema, Result, SqlJoinKind,
-    SqlPredicate, Value,
+    null_extended_tree_row, predicate_truth, typed_row_set_locator,
+    visit_prepared_physical_join_plan_node, with_typed_locator_bound_row_for_scan, BoundRow,
+    DefaultHasher, ExecutorBinding, Hash, Hasher, HawDBError, RefCell, RelationalEquiJoinKeys,
+    RelationalKey, RelationalLocatorLayout, RelationalOperatorId, RelationalPhysicalJoinNode,
+    RelationalPhysicalOutputSchema, RelationalPhysicalRelation, RelationalPipelineState,
+    RelationalRowRuntime, RelationalRowSetLocator, RelationalState, RelationalTableSchema, Result,
+    SqlJoinKind, SqlPredicate, Value,
 };
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::blocking::{
@@ -33,7 +36,9 @@ use hawdb_executor::{
     BlockingOperatorMemoryReport, ExecutionMemoryConfig, QueryMemoryAccount, QueryMemoryClass,
     QueryMemoryLedger,
 };
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 pub(super) const HASH_JOIN_SPILL_BINDING_NAME: &str = "__hawdb_relational_hash_locator";
 const HASH_JOIN_OPERATOR_NAME: &str = "RelationalHashJoin";
@@ -122,6 +127,91 @@ fn relational_hash_join_hash(key: &RelationalKey) -> u64 {
     hasher.finish()
 }
 
+fn relational_hash_join_hash_probe(key: &ProbeJoinKey<'_>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash_into(&mut hasher);
+    hasher.finish()
+}
+
+// Only the outer bucket index uses this identity hasher; keys are pre-hashed
+// with a per-join `RandomState` and full key equality guards every lookup.
+#[derive(Default)]
+struct U64IdentityHasher(u64);
+
+impl Hasher for U64IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+#[derive(Default)]
+struct U64IdentityBuildHasher;
+
+impl BuildHasher for U64IdentityBuildHasher {
+    type Hasher = U64IdentityHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        U64IdentityHasher::default()
+    }
+}
+
+fn resolve_build_join_positions(
+    schema: &RelationalTableSchema,
+    keys: &RelationalEquiJoinKeys,
+) -> Vec<Option<usize>> {
+    keys.columns
+        .iter()
+        .map(|(column, _)| schema.column_position(column))
+        .collect()
+}
+
+fn bound_relation_join_key_with_positions(
+    row: &BoundRow<'_>,
+    relation: &RelationalPhysicalRelation,
+    keys: &RelationalEquiJoinKeys,
+    positions: &[Option<usize>],
+) -> Result<Option<RelationalKey>> {
+    let binding = row
+        .bindings
+        .iter()
+        .find(|binding| binding.binding == relation.binding)
+        .ok_or_else(|| {
+            HawDBError::Execution(format!(
+                "equi-join relation {} is missing from its row",
+                relation.qualifier
+            ))
+        })?;
+    let mut values = Vec::with_capacity(keys.columns.len());
+    for ((column, _), position) in keys.columns.iter().zip(positions.iter().copied()) {
+        let position = position.ok_or_else(|| {
+            HawDBError::Semantic(format!(
+                "equi-join relation {} has no column {column}",
+                relation.table
+            ))
+        })?;
+        let value = binding.value(position)?.clone();
+        if matches!(value, hawdb_storage::relational::RelationalValue::Null) {
+            return Ok(None);
+        }
+        values.push(value);
+    }
+    Ok(Some(RelationalKey(values)))
+}
+
 fn relational_key_memory_bytes(key: &RelationalKey) -> usize {
     key.0.iter().fold(
         std::mem::size_of::<RelationalKey>().saturating_add(key.0.len().saturating_mul(
@@ -148,10 +238,11 @@ fn bound_row_memory_bytes(row: &BoundRow<'_>) -> usize {
 }
 
 const BUCKET_ROW_SLOT_BYTES: usize = std::mem::size_of::<(BoundRow<'static>, usize)>();
+const COLLISION_BUCKET_SLOT_BYTES: usize = std::mem::size_of::<KeyedBuildBucket<'static>>();
 // Conservative per-slot allowance covering `(K, V)` storage plus HashMap
 // control metadata and alignment overhead.
 const HASH_MAP_SLOT_BYTES: usize =
-    std::mem::size_of::<(RelationalKey, InMemoryBuildBucket<'static>)>().saturating_add(16);
+    std::mem::size_of::<(u64, HashJoinSlot<'static>)>().saturating_add(16);
 
 fn next_vec_capacity(current: usize) -> usize {
     if current == 0 {
@@ -165,16 +256,68 @@ fn next_hash_map_capacity(current: usize) -> usize {
     current.saturating_mul(2).saturating_add(1).max(7)
 }
 
+struct EntryCharges {
+    key: usize,
+    table_growth: usize,
+    vec_growth: usize,
+    collision_growth: usize,
+    row_payload: usize,
+}
+
+impl EntryCharges {
+    fn total(&self) -> usize {
+        self.key
+            .saturating_add(self.table_growth)
+            .saturating_add(self.vec_growth)
+            .saturating_add(self.collision_growth)
+            .saturating_add(self.row_payload)
+    }
+}
+
 /// Native in-memory build table bucket storing projected `BoundRow`s directly
 /// keyed by `RelationalKey` within the admitted `blocking_operator_bytes` budget.
 ///
 /// Row heap payloads (`rows[i].1`) and the `Vec` backing allocation
 /// (`vec_capacity_charge`) are tracked separately so container capacity remains
 /// charged until `drop(bucket.rows)` actually frees the buffer.
-struct InMemoryBuildBucket<'a> {
+struct KeyedBuildBucket<'a> {
+    key: RelationalKey,
     key_charge: usize,
     vec_capacity_charge: usize,
     rows: Vec<(BoundRow<'a>, usize)>,
+}
+
+enum HashJoinSlot<'a> {
+    Single(KeyedBuildBucket<'a>),
+    Collided {
+        buckets: Vec<KeyedBuildBucket<'a>>,
+        capacity_charge: usize,
+    },
+}
+
+impl<'a> HashJoinSlot<'a> {
+    fn find(&self, key: &RelationalKey) -> Option<&KeyedBuildBucket<'a>> {
+        match self {
+            Self::Single(bucket) => (&bucket.key == key).then_some(bucket),
+            Self::Collided { buckets, .. } => buckets.iter().find(|bucket| &bucket.key == key),
+        }
+    }
+
+    fn find_probe(&self, key: &ProbeJoinKey<'_>) -> Option<&KeyedBuildBucket<'a>> {
+        match self {
+            Self::Single(bucket) => key.matches_owned(&bucket.key).then_some(bucket),
+            Self::Collided { buckets, .. } => {
+                buckets.iter().find(|bucket| key.matches_owned(&bucket.key))
+            }
+        }
+    }
+
+    fn find_mut(&mut self, key: &RelationalKey) -> Option<&mut KeyedBuildBucket<'a>> {
+        match self {
+            Self::Single(bucket) => (&bucket.key == key).then_some(bucket),
+            Self::Collided { buckets, .. } => buckets.iter_mut().find(|bucket| &bucket.key == key),
+        }
+    }
 }
 
 /// In-memory build-side hash table that retains `BoundRow` values directly
@@ -183,7 +326,8 @@ struct InMemoryBuildBucket<'a> {
 /// keeping every un-spilled key, row payload, `Vec` buffer, and the `HashMap`
 /// backing table admitted until their respective allocations are dropped.
 struct InMemoryHashJoinBuild<'a> {
-    table: HashMap<RelationalKey, InMemoryBuildBucket<'a>>,
+    hasher: RandomState,
+    table: HashMap<u64, HashJoinSlot<'a>, U64IdentityBuildHasher>,
     table_capacity_charge: usize,
     tracker: OperatorMemoryTracker,
     account: QueryMemoryAccount,
@@ -204,7 +348,8 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         );
         let tracker = OperatorMemoryTracker::with_account(in_memory_budget, account.clone());
         Self {
-            table: HashMap::new(),
+            hasher: RandomState::new(),
+            table: HashMap::with_hasher(U64IdentityBuildHasher),
             table_capacity_charge: 0,
             tracker,
             account,
@@ -216,37 +361,82 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         }
     }
 
+    #[inline]
+    fn hash_owned_key(&self, key: &RelationalKey) -> u64 {
+        let mut state = self.hasher.build_hasher();
+        hash_relational_key_for_probe(key, &mut state);
+        state.finish()
+    }
+
+    #[inline]
+    fn get_probe(&self, key: &ProbeJoinKey<'_>) -> Option<&KeyedBuildBucket<'a>> {
+        let mut state = self.hasher.build_hasher();
+        key.hash_into(&mut state);
+        let hash = state.finish();
+        self.table.get(&hash)?.find_probe(key)
+    }
+
     fn entry_charges(
         &self,
+        key_hash: u64,
         key: &RelationalKey,
         row: &BoundRow<'a>,
-    ) -> (usize, usize, usize, usize) {
-        let row_payload_charge = bound_row_memory_bytes(row);
-        if let Some(bucket) = self.table.get(key) {
-            let vec_growth_charge = if bucket.rows.len() == bucket.rows.capacity() {
-                next_vec_capacity(bucket.rows.capacity())
-                    .saturating_sub(bucket.rows.capacity())
-                    .saturating_mul(BUCKET_ROW_SLOT_BYTES)
-            } else {
-                0
-            };
-            (0, 0, vec_growth_charge, row_payload_charge)
-        } else {
+    ) -> EntryCharges {
+        let row_payload = bound_row_memory_bytes(row);
+        if let Some(slot) = self.table.get(&key_hash) {
+            if let Some(bucket) = slot.find(key) {
+                let vec_growth = if bucket.rows.len() == bucket.rows.capacity() {
+                    next_vec_capacity(bucket.rows.capacity())
+                        .saturating_sub(bucket.rows.capacity())
+                        .saturating_mul(BUCKET_ROW_SLOT_BYTES)
+                } else {
+                    0
+                };
+                return EntryCharges {
+                    key: 0,
+                    table_growth: 0,
+                    vec_growth,
+                    collision_growth: 0,
+                    row_payload,
+                };
+            }
             let key_charge = relational_key_memory_bytes(key);
-            let table_growth_charge = if self.table.len() == self.table.capacity() {
-                next_hash_map_capacity(self.table.capacity())
-                    .saturating_mul(HASH_MAP_SLOT_BYTES)
-                    .saturating_sub(self.table_capacity_charge)
-            } else {
-                0
+            let collision_growth = match slot {
+                HashJoinSlot::Single(_) => 2usize.saturating_mul(COLLISION_BUCKET_SLOT_BYTES),
+                HashJoinSlot::Collided { buckets, .. } => {
+                    if buckets.len() == buckets.capacity() {
+                        next_vec_capacity(buckets.capacity())
+                            .saturating_sub(buckets.capacity())
+                            .saturating_mul(COLLISION_BUCKET_SLOT_BYTES)
+                    } else {
+                        0
+                    }
+                }
             };
-            let vec_growth_charge = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
-            (
-                key_charge,
-                table_growth_charge,
-                vec_growth_charge,
-                row_payload_charge,
-            )
+            let vec_growth = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
+            return EntryCharges {
+                key: key_charge,
+                table_growth: 0,
+                vec_growth,
+                collision_growth,
+                row_payload,
+            };
+        }
+        let key_charge = relational_key_memory_bytes(key);
+        let table_growth = if self.table.len() == self.table.capacity() {
+            next_hash_map_capacity(self.table.capacity())
+                .saturating_mul(HASH_MAP_SLOT_BYTES)
+                .saturating_sub(self.table_capacity_charge)
+        } else {
+            0
+        };
+        let vec_growth = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
+        EntryCharges {
+            key: key_charge,
+            table_growth,
+            vec_growth,
+            collision_growth: 0,
+            row_payload,
         }
     }
 
@@ -260,40 +450,92 @@ impl<'a> InMemoryHashJoinBuild<'a> {
 
     fn insert(
         &mut self,
+        key_hash: u64,
         key: RelationalKey,
         row: BoundRow<'a>,
-        key_charge: usize,
-        table_growth_charge: usize,
-        vec_growth_charge: usize,
-        row_payload_charge: usize,
+        charges: EntryCharges,
     ) -> Result<()> {
-        let total = key_charge
-            .saturating_add(table_growth_charge)
-            .saturating_add(vec_growth_charge)
-            .saturating_add(row_payload_charge);
-        self.tracker.try_charge(total)?;
+        self.tracker.try_charge(charges.total())?;
         self.table_capacity_charge = self
             .table_capacity_charge
-            .saturating_add(table_growth_charge);
-        let bucket = self
-            .table
-            .entry(key)
-            .or_insert_with(|| InMemoryBuildBucket {
-                key_charge,
-                vec_capacity_charge: 0,
-                rows: Vec::new(),
-            });
+            .saturating_add(charges.table_growth);
+        let bucket = match self.table.entry(key_hash) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let slot = entry.insert(HashJoinSlot::Single(KeyedBuildBucket {
+                    key,
+                    key_charge: charges.key,
+                    vec_capacity_charge: 0,
+                    rows: Vec::new(),
+                }));
+                let HashJoinSlot::Single(bucket) = slot else {
+                    unreachable!()
+                };
+                bucket
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let slot = entry.into_mut();
+                if slot.find(&key).is_some() {
+                    slot.find_mut(&key).expect("matched bucket exists")
+                } else {
+                    match slot {
+                        HashJoinSlot::Single(_) => {
+                            let placeholder = HashJoinSlot::Collided {
+                                buckets: Vec::with_capacity(2),
+                                capacity_charge: charges.collision_growth,
+                            };
+                            let HashJoinSlot::Single(existing) =
+                                std::mem::replace(slot, placeholder)
+                            else {
+                                unreachable!()
+                            };
+                            let HashJoinSlot::Collided { buckets, .. } = slot else {
+                                unreachable!()
+                            };
+                            buckets.push(existing);
+                            buckets.push(KeyedBuildBucket {
+                                key,
+                                key_charge: charges.key,
+                                vec_capacity_charge: 0,
+                                rows: Vec::new(),
+                            });
+                            buckets.last_mut().expect("pushed collision bucket")
+                        }
+                        HashJoinSlot::Collided {
+                            buckets,
+                            capacity_charge,
+                        } => {
+                            if buckets.len() == buckets.capacity() {
+                                let additional = next_vec_capacity(buckets.capacity())
+                                    .saturating_sub(buckets.capacity());
+                                buckets.reserve_exact(additional);
+                            }
+                            *capacity_charge =
+                                capacity_charge.saturating_add(charges.collision_growth);
+                            buckets.push(KeyedBuildBucket {
+                                key,
+                                key_charge: charges.key,
+                                vec_capacity_charge: 0,
+                                rows: Vec::new(),
+                            });
+                            buckets.last_mut().expect("pushed collision bucket")
+                        }
+                    }
+                }
+            }
+        };
         if bucket.rows.len() == bucket.rows.capacity() {
             let additional =
                 next_vec_capacity(bucket.rows.capacity()).saturating_sub(bucket.rows.capacity());
             bucket.rows.reserve_exact(additional);
         }
-        bucket.vec_capacity_charge = bucket.vec_capacity_charge.saturating_add(vec_growth_charge);
+        bucket.vec_capacity_charge = bucket
+            .vec_capacity_charge
+            .saturating_add(charges.vec_growth);
         debug_assert!(
             bucket.vec_capacity_charge
                 >= bucket.rows.capacity().saturating_mul(BUCKET_ROW_SLOT_BYTES)
         );
-        bucket.rows.push((row, row_payload_charge));
+        bucket.rows.push((row, charges.row_payload));
         debug_assert!(
             self.table_capacity_charge >= self.table.capacity().saturating_mul(HASH_MAP_SLOT_BYTES)
         );
@@ -324,6 +566,8 @@ struct RelationalHashJoinAdapter<'state, 'context, 'runtime, 'pipeline> {
     kind: SqlJoinKind,
     predicates: &'context [SqlPredicate],
     equi_join_keys: &'context RelationalEquiJoinKeys,
+    probe_columns: &'context [ResolvedProbeJoinColumn<'context>],
+    build_positions: &'context [Option<usize>],
     right_relation: &'context RelationalPhysicalRelation,
     right_schema: &'state RelationalTableSchema,
     left_locator_layout: &'context RelationalLocatorLayout<'state>,
@@ -340,11 +584,13 @@ impl<'state, 'context, 'runtime, 'pipeline>
 {
     fn record_for_probe(&self, row: &BoundRow<'state>) -> Result<Option<AdmittedHashJoinRecord>> {
         self.pipeline.borrow_mut().account_candidate_work()?;
-        let Some(key) = bound_join_key(row, self.right_schema, &self.equi_join_keys.columns)?
+        let Some(key) = resolve_probe_join_key(row, self.probe_columns, &self.right_schema.name)?
         else {
             return Ok(None);
         };
-        self.record(key, typed_row_set_locator(row)?)
+        let hash = relational_hash_join_hash_probe(&key);
+        drop(key);
+        self.record_with_hash(hash, typed_row_set_locator(row)?)
     }
 
     fn record(
@@ -384,12 +630,17 @@ impl<'state, 'context, 'runtime, 'pipeline>
                 self.right_locator_layout,
                 self.row_runtime,
                 |row| {
-                    bound_relation_join_key(row, self.right_relation, self.equi_join_keys)?
-                        .ok_or_else(|| {
-                            HawDBError::StorageIntegrity(
-                                "hash join spill build row has a null join key".to_string(),
-                            )
-                        })
+                    bound_relation_join_key_with_positions(
+                        row,
+                        self.right_relation,
+                        self.equi_join_keys,
+                        self.build_positions,
+                    )?
+                    .ok_or_else(|| {
+                        HawDBError::StorageIntegrity(
+                            "hash join spill build row has a null join key".to_string(),
+                        )
+                    })
                 },
             ),
             AdmittedHashJoinSide::Probe => with_typed_locator_bound_row_for_scan(
@@ -397,12 +648,27 @@ impl<'state, 'context, 'runtime, 'pipeline>
                 self.left_locator_layout,
                 self.row_runtime,
                 |row| {
-                    bound_join_key(row, self.right_schema, &self.equi_join_keys.columns)?
-                        .ok_or_else(|| {
+                    let key =
+                        resolve_probe_join_key(row, self.probe_columns, &self.right_schema.name)?
+                            .ok_or_else(|| {
                             HawDBError::StorageIntegrity(
                                 "hash join spill probe row has a null join key".to_string(),
                             )
-                        })
+                        })?;
+                    Ok(RelationalKey(
+                        key.as_slice()
+                            .iter()
+                            .map(|value| match value {
+                                ProbeValue::Ref(borrowed) => borrowed.to_owned_value(),
+                                ProbeValue::Decimal(value) => {
+                                    hawdb_storage::relational::RelationalValue::Decimal(*value)
+                                }
+                                ProbeValue::BigInt(value) => {
+                                    hawdb_storage::relational::RelationalValue::BigInt(*value)
+                                }
+                            })
+                            .collect(),
+                    ))
                 },
             ),
         }
@@ -443,14 +709,13 @@ impl<'state, 'context, 'runtime, 'pipeline>
         // Vec and HashMap capacity charges until each backing allocation is
         // actually dropped.
         join.begin_build_spill()?;
-        let mut record_combined_peak = |build_used: usize, join: &AdmittedHashJoin<'_>| {
-            transition_peak_bytes =
-                transition_peak_bytes.max(build_used.saturating_add(join.current_tracked_bytes()));
-        };
-        record_combined_peak(tracker.used_bytes, &join);
-        for (key, mut bucket) in table.drain() {
-            let hash = relational_hash_join_hash(&key);
-            drop(key);
+        let drain_bucket = |mut bucket: KeyedBuildBucket<'state>,
+                            tracker: &mut OperatorMemoryTracker,
+                            join: &mut AdmittedHashJoin<'mem>,
+                            peak: &mut usize|
+         -> Result<()> {
+            let hash = relational_hash_join_hash(&bucket.key);
+            drop(bucket.key);
             tracker.release(bucket.key_charge);
             for (row, row_payload_charge) in bucket.rows.drain(..) {
                 let locator = typed_row_set_locator(&row)?;
@@ -461,11 +726,43 @@ impl<'state, 'context, 'runtime, 'pipeline>
                 if let Some(record) = self.record_with_hash(hash, locator)? {
                     join.push_build(record)?;
                 }
-                record_combined_peak(tracker.used_bytes, &join);
+                *peak = (*peak).max(
+                    tracker
+                        .used_bytes
+                        .saturating_add(join.current_tracked_bytes()),
+                );
             }
             drop(bucket.rows);
             tracker.release(bucket.vec_capacity_charge);
-            record_combined_peak(tracker.used_bytes, &join);
+            *peak = (*peak).max(
+                tracker
+                    .used_bytes
+                    .saturating_add(join.current_tracked_bytes()),
+            );
+            Ok(())
+        };
+        let record_combined_peak =
+            |peak: &mut usize, build_used: usize, join: &AdmittedHashJoin<'_>| {
+                *peak = (*peak).max(build_used.saturating_add(join.current_tracked_bytes()));
+            };
+        record_combined_peak(&mut transition_peak_bytes, tracker.used_bytes, &join);
+        for (_, slot) in table.drain() {
+            match slot {
+                HashJoinSlot::Single(bucket) => {
+                    drain_bucket(bucket, &mut tracker, &mut join, &mut transition_peak_bytes)?
+                }
+                HashJoinSlot::Collided {
+                    mut buckets,
+                    capacity_charge,
+                } => {
+                    for bucket in buckets.drain(..) {
+                        drain_bucket(bucket, &mut tracker, &mut join, &mut transition_peak_bytes)?;
+                    }
+                    drop(buckets);
+                    tracker.release(capacity_charge);
+                    record_combined_peak(&mut transition_peak_bytes, tracker.used_bytes, &join);
+                }
+            }
         }
         // `table.drain()` retains the HashMap allocation until `table` itself
         // is dropped; keep `table_capacity_charge` live until after `drop(table)`.
@@ -473,7 +770,7 @@ impl<'state, 'context, 'runtime, 'pipeline>
         drop(table);
         tracker.release(table_capacity_charge);
         debug_assert_eq!(tracker.used_bytes, 0);
-        record_combined_peak(tracker.used_bytes, &join);
+        record_combined_peak(&mut transition_peak_bytes, tracker.used_bytes, &join);
         drop(tracker);
         if let Some((key, row)) = pending {
             let hash = relational_hash_join_hash(&key);
@@ -483,7 +780,7 @@ impl<'state, 'context, 'runtime, 'pipeline>
             if let Some(record) = self.record_with_hash(hash, locator)? {
                 join.push_build(record)?;
             }
-            record_combined_peak(0, &join);
+            record_combined_peak(&mut transition_peak_bytes, 0, &join);
         }
         Ok((join, transition_peak_bytes))
     }
@@ -518,7 +815,7 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
             self.row_runtime,
             |left_row| {
                 let left_key =
-                    bound_join_key(left_row, self.right_schema, &self.equi_join_keys.columns)?
+                    resolve_probe_join_key(left_row, self.probe_columns, &self.right_schema.name)?
                         .ok_or_else(|| {
                             HawDBError::StorageIntegrity(
                                 "hash join spill probe row has a null join key".to_string(),
@@ -529,17 +826,18 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
                     self.right_locator_layout,
                     self.row_runtime,
                     |right_row| {
-                        let right_key = bound_relation_join_key(
+                        let right_key = bound_relation_join_key_with_positions(
                             right_row,
                             self.right_relation,
                             self.equi_join_keys,
+                            self.build_positions,
                         )?
                         .ok_or_else(|| {
                             HawDBError::StorageIntegrity(
                                 "hash join spill build row has a null join key".to_string(),
                             )
                         })?;
-                        if right_key != left_key {
+                        if !left_key.matches_owned(&right_key) {
                             return Ok(AdmittedHashJoinCandidate::rejected());
                         }
                         let mut matched = false;
@@ -659,11 +957,15 @@ pub(super) fn visit_hash_join<'a>(
         .then(|| null_extended_tree_row(right, state))
         .transpose()?;
 
+    let probe_columns = resolve_probe_join_columns(right_schema, &equi_join_keys.columns);
+    let build_positions = resolve_build_join_positions(right_schema, equi_join_keys);
     let mut adapter = RelationalHashJoinAdapter {
         operator_id,
         kind,
         predicates,
         equi_join_keys,
+        probe_columns: &probe_columns,
+        build_positions: &build_positions,
         right_relation,
         right_schema,
         left_locator_layout: &left_locator_layout,
@@ -683,26 +985,21 @@ pub(super) fn visit_hash_join<'a>(
     let mut transition_peak_bytes = 0usize;
 
     visit_prepared_physical_join_plan_node(right, None, context, &mut |row| {
-        let Some(key) = bound_relation_join_key(&row, right_relation, equi_join_keys)? else {
+        let Some(key) = bound_relation_join_key_with_positions(
+            &row,
+            right_relation,
+            equi_join_keys,
+            &build_positions,
+        )?
+        else {
             return Ok(true);
         };
         if let Some(mem) = in_memory.as_mut() {
             runtime_checkpoint(task_context)?;
-            let (key_charge, table_growth_charge, vec_growth_charge, row_payload_charge) =
-                mem.entry_charges(&key, &row);
-            let needed = key_charge
-                .saturating_add(table_growth_charge)
-                .saturating_add(vec_growth_charge)
-                .saturating_add(row_payload_charge);
-            if mem.can_insert(needed, task_context) {
-                mem.insert(
-                    key,
-                    row,
-                    key_charge,
-                    table_growth_charge,
-                    vec_growth_charge,
-                    row_payload_charge,
-                )?;
+            let key_hash = mem.hash_owned_key(&key);
+            let charges = mem.entry_charges(key_hash, &key, &row);
+            if mem.can_insert(charges.total(), task_context) {
+                mem.insert(key_hash, key, row, charges)?;
                 return Ok(true);
             }
             let mem = in_memory
@@ -754,28 +1051,34 @@ pub(super) fn visit_hash_join<'a>(
                 runtime_checkpoint(task_context)?;
                 pipeline.borrow_mut().account_candidate_work()?;
                 mem.input_rows = mem.input_rows.saturating_add(1);
-                let Some(left_key) =
-                    bound_join_key(&left_row, right_schema, &equi_join_keys.columns)?
-                else {
-                    return adapter.visit_unmatched_row(&left_row);
-                };
                 let mut matched = false;
-                if let Some(bucket) = mem.table.get(&left_key) {
-                    for (right_row, _) in &bucket.rows {
-                        runtime_checkpoint(task_context)?;
-                        mem.candidate_rows = mem.candidate_rows.saturating_add(1);
-                        let keep_going = visit_hash_join_candidate(
-                            &candidate_context,
-                            adapter.pipeline,
-                            &left_row,
-                            right_row,
-                            &mut matched,
-                            adapter.visit,
-                        )?;
-                        if !keep_going {
-                            return Ok(false);
+                {
+                    let Some(left_key) =
+                        resolve_probe_join_key(&left_row, &probe_columns, &right_schema.name)?
+                    else {
+                        return adapter.visit_unmatched_row(&left_row);
+                    };
+                    let mut local_candidates = 0usize;
+                    if let Some(bucket) = mem.get_probe(&left_key) {
+                        for (right_row, _) in &bucket.rows {
+                            runtime_checkpoint(task_context)?;
+                            local_candidates = local_candidates.saturating_add(1);
+                            let keep_going = visit_hash_join_candidate(
+                                &candidate_context,
+                                adapter.pipeline,
+                                &left_row,
+                                right_row,
+                                &mut matched,
+                                adapter.visit,
+                            )?;
+                            if !keep_going {
+                                mem.candidate_rows =
+                                    mem.candidate_rows.saturating_add(local_candidates);
+                                return Ok(false);
+                            }
                         }
                     }
+                    mem.candidate_rows = mem.candidate_rows.saturating_add(local_candidates);
                 }
                 if !matched {
                     return adapter.visit_unmatched_row(&left_row);
