@@ -969,6 +969,42 @@ pub trait GraphExecutionRead {
         )
     }
 
+    /// Like [`Self::visit_ordered_projected_relationships_with_allocation`],
+    /// keeping each permit in a stack [`ScopedNodeLease`] across `consumer` so
+    /// query-backed reads avoid boxing `QueryGraphReadAllocation` per
+    /// relationship (#2341).
+    fn visit_ordered_projected_relationships_with_lease(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        required_properties: &BTreeSet<String>,
+        memory: AdjacencyReadMemory<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<ScopedNodeLease>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        let mut boxed = |bytes: usize| -> Result<
+            Option<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>>,
+        > {
+            Ok(admit(bytes)?.map(|lease| {
+                Box::new(lease) as Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>
+            }))
+        };
+        let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut boxed,
+            task_context,
+        );
+        self.visit_ordered_projected_relationships_with_allocation(
+            adjacency,
+            required_properties,
+            memory,
+            &mut allocator,
+            &mut |input| {
+                let (relationship, _allocation) = input.into_parts();
+                consumer(relationship)
+            },
+        )
+    }
+
     /// The `(neighbor, relationship)` entries of
     /// [`Self::visit_ordered_adjacent_relationships_with_allocation`], in the
     /// same order, for callers that need no relationship record. Readers that
