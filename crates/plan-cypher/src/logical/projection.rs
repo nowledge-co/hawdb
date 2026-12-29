@@ -588,6 +588,7 @@ pub(super) fn plan_projection_with_columns(
             ))
         }
     };
+    let need_name = item.alias.is_none();
     let (expression, default_name) = match &value.kind {
         ScalarExpressionKind::Path(path) => plan_path_function(column_scope, path)?,
         ScalarExpressionKind::Variable(variable) => {
@@ -606,7 +607,11 @@ pub(super) fn plan_projection_with_columns(
                 ProjectionExpression::Variable {
                     variable: variable.clone(),
                 },
-                variable.clone(),
+                if need_name {
+                    variable.clone()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::Property { variable, property } => {
@@ -632,7 +637,11 @@ pub(super) fn plan_projection_with_columns(
                     variable: variable.clone(),
                     property: property.clone(),
                 },
-                format!("{variable}.{property}"),
+                if need_name {
+                    format!("{variable}.{property}")
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::Id(variable) => {
@@ -645,7 +654,11 @@ pub(super) fn plan_projection_with_columns(
                 ProjectionExpression::Id {
                     variable: variable.clone(),
                 },
-                format!("id({variable})"),
+                if need_name {
+                    format!("id({variable})")
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::RelationshipType(variable) => {
@@ -658,16 +671,28 @@ pub(super) fn plan_projection_with_columns(
                 ProjectionExpression::RelationshipType {
                     variable: variable.clone(),
                 },
-                format!("label({variable})"),
+                if need_name {
+                    format!("label({variable})")
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::Label { function, variable } => (
             plan_label(scope, *function, variable)?,
-            format!("{}({variable})", function.function_name()),
+            if need_name {
+                format!("{}({variable})", function.function_name())
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::Value(value) => (
             ProjectionExpression::Literal(bind_value(value, parameters)?),
-            "literal".to_string(),
+            if need_name {
+                "literal".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::Coalesce(expressions) => (
             ProjectionExpression::Coalesce(
@@ -683,7 +708,11 @@ pub(super) fn plan_projection_with_columns(
                     })
                     .collect::<Result<Vec<_>>>()?,
             ),
-            "coalesce".to_string(),
+            if need_name {
+                "coalesce".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::JsonString {
             expression,
@@ -706,7 +735,11 @@ pub(super) fn plan_projection_with_columns(
                     path: bind_json_value_path(path, parameters, label)?,
                     null_on_error: *null_on_error,
                 },
-                name.to_string(),
+                if need_name {
+                    name.to_string()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::JsonValue {
@@ -732,7 +765,11 @@ pub(super) fn plan_projection_with_columns(
                     null_on_non_scalar: *null_on_non_scalar,
                     null_on_error: *null_on_error,
                 },
-                name.to_string(),
+                if need_name {
+                    name.to_string()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::Left { expression, length } => (
@@ -745,7 +782,11 @@ pub(super) fn plan_projection_with_columns(
                 )?),
                 length: bind_non_negative_usize(length, parameters, "LEFT length")?,
             },
-            "left".to_string(),
+            if need_name {
+                "left".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::VectorDistance {
             metric,
@@ -767,7 +808,11 @@ pub(super) fn plan_projection_with_columns(
                     parameters,
                 )?),
             },
-            metric.function_name().to_owned(),
+            if need_name {
+                metric.function_name().to_owned()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::Lower(expression) => (
             ProjectionExpression::Lower(Box::new(plan_scalar_expression_with_columns(
@@ -776,7 +821,11 @@ pub(super) fn plan_projection_with_columns(
                 expression,
                 parameters,
             )?)),
-            "lower".to_string(),
+            if need_name {
+                "lower".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::DatePart {
             part,
@@ -794,7 +843,11 @@ pub(super) fn plan_projection_with_columns(
                     variable: variable.clone(),
                     property: property.clone(),
                 },
-                format!("date_part({part}, {variable}.{property})"),
+                if need_name {
+                    format!("date_part({part}, {variable}.{property})")
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::DefaultIfNullOrEq {
@@ -826,7 +879,11 @@ pub(super) fn plan_projection_with_columns(
                     empty: bind_value(empty, parameters)?,
                     default: bind_value(default, parameters)?,
                 },
-                property.clone(),
+                if need_name {
+                    property.clone()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::DefaultIfNull {
@@ -845,7 +902,11 @@ pub(super) fn plan_projection_with_columns(
                     property: property.clone(),
                     default: bind_value(default, parameters)?,
                 },
-                property.clone(),
+                if need_name {
+                    property.clone()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::CasePropertyNotNullOrEq {
@@ -868,7 +929,11 @@ pub(super) fn plan_projection_with_columns(
                     non_empty: bind_value(non_empty, parameters)?,
                     null_or_empty: bind_value(null_or_empty, parameters)?,
                 },
-                "case".to_string(),
+                if need_name {
+                    "case".to_string()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::CasePropertyEqualsRank {
@@ -889,7 +954,11 @@ pub(super) fn plan_projection_with_columns(
                     branches: bind_value_pairs(branches, parameters)?,
                     default: bind_value(default, parameters)?,
                 },
-                "case".to_string(),
+                if need_name {
+                    "case".to_string()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::CaseLowerPropertyDefault {
@@ -908,7 +977,11 @@ pub(super) fn plan_projection_with_columns(
                     property: property.clone(),
                     default: bind_value(default, parameters)?,
                 },
-                "case".to_string(),
+                if need_name {
+                    "case".to_string()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::CaseCoalesceDifferenceFloorZero { variable, terms } => {
@@ -922,7 +995,11 @@ pub(super) fn plan_projection_with_columns(
                     variable: variable.clone(),
                     terms: bind_coalesce_difference_terms(terms, parameters)?,
                 },
-                "case".to_string(),
+                if need_name {
+                    "case".to_string()
+                } else {
+                    String::new()
+                },
             )
         }
         ScalarExpressionKind::Case { .. }
@@ -930,71 +1007,139 @@ pub(super) fn plan_projection_with_columns(
         | ScalarExpressionKind::Not(_)
         | ScalarExpressionKind::IsNull { .. } => (
             plan_case_scalar(scope, column_scope, value, parameters, true)?,
-            "case".to_string(),
+            if need_name {
+                "case".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::ListFunction { function, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            function.function_name().to_string(),
+            if need_name {
+                function.function_name().to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::StringFunction { function, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            function.function_name().to_string(),
+            if need_name {
+                function.function_name().to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::List(_) => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "list".to_string(),
+            if need_name {
+                "list".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::ListComprehension { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "list_comprehension".to_string(),
+            if need_name {
+                "list_comprehension".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::ListQuantifier { quantifier, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            quantifier.function_name().to_string(),
+            if need_name {
+                quantifier.function_name().to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::NumericFunction { function, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            function.function_name().to_string(),
+            if need_name {
+                function.function_name().to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::Reduce { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "reduce".to_string(),
+            if need_name {
+                "reduce".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::RelationshipEndpoint { endpoint, variable } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            format!("{}({variable})", endpoint.function_name()),
+            if need_name {
+                format!("{}({variable})", endpoint.function_name())
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::ListIndex { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "list_index".to_string(),
+            if need_name {
+                "list_index".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::Conversion { function, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            function.function_name().to_string(),
+            if need_name {
+                function.function_name().to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::ListSlice { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "list_slice".to_string(),
+            if need_name {
+                "list_slice".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::TemporalFunction { function, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            function.function_name(),
+            if need_name {
+                function.function_name()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::PropertyAccess { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            property_access_name(value),
+            if need_name {
+                property_access_name(value)
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::MapLiteral(_) => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "map".to_string(),
+            if need_name {
+                "map".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::PatternPredicate(_) => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "pattern".to_string(),
+            if need_name {
+                "pattern".to_string()
+            } else {
+                String::new()
+            },
         ),
         ScalarExpressionKind::PatternComprehension { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
-            "pattern_comprehension".to_string(),
+            if need_name {
+                "pattern_comprehension".to_string()
+            } else {
+                String::new()
+            },
         ),
     };
     Ok(Projection {
@@ -2409,5 +2554,94 @@ mod name_lookup_tests {
         assert!(!base.contains("x"));
         assert!(!base.contains("y"));
         assert!(!base.contains("z"));
+    }
+
+    #[test]
+    fn plan_projection_preserves_aliased_and_default_names_and_errors() {
+        let scope = BTreeSet::from(["p".to_string(), "r".to_string()]);
+        let columns = BTreeSet::new();
+        let params = BTreeMap::new();
+        let make_item = |kind: ScalarExpressionKind, alias: Option<&str>| {
+            AstNode::synthetic(ReturnItemKind {
+                expression: AstNode::synthetic(ReturnExpressionKind::Value(AstNode::synthetic(
+                    kind,
+                ))),
+                alias: alias.map(str::to_string),
+            })
+        };
+
+        // Default names remain byte-identical when alias is None.
+        let unaliased_cases = [
+            (ScalarExpressionKind::Variable("p".into()), "p"),
+            (
+                ScalarExpressionKind::Property {
+                    variable: "p".into(),
+                    property: "name".into(),
+                },
+                "p.name",
+            ),
+            (ScalarExpressionKind::Id("p".into()), "id(p)"),
+            (
+                ScalarExpressionKind::RelationshipType("r".into()),
+                "label(r)",
+            ),
+            (
+                ScalarExpressionKind::Value(AstNode::synthetic(
+                    hawdb_cypher::ValueExpressionKind::Literal(Value::Null),
+                )),
+                "literal",
+            ),
+            (ScalarExpressionKind::Coalesce(Vec::new()), "coalesce"),
+        ];
+        for (kind, expected_name) in unaliased_cases {
+            let item = make_item(kind, None);
+            let planned = plan_projection_with_columns(&scope, &columns, &item, &params)
+                .expect("unaliased projection succeeds");
+            assert_eq!(planned.name, expected_name);
+        }
+
+        // Aliased items skip default_name allocation and preserve exact alias.
+        let aliased_cases = [
+            (ScalarExpressionKind::Variable("p".into()), "pv"),
+            (
+                ScalarExpressionKind::Property {
+                    variable: "p".into(),
+                    property: "name".into(),
+                },
+                "pn",
+            ),
+            (ScalarExpressionKind::Id("p".into()), "pid"),
+            (ScalarExpressionKind::RelationshipType("r".into()), "rtype"),
+            (
+                ScalarExpressionKind::Value(AstNode::synthetic(
+                    hawdb_cypher::ValueExpressionKind::Literal(Value::Null),
+                )),
+                "lit",
+            ),
+            (ScalarExpressionKind::Coalesce(Vec::new()), "cval"),
+        ];
+        for (kind, alias) in aliased_cases {
+            let item = make_item(kind, Some(alias));
+            let planned = plan_projection_with_columns(&scope, &columns, &item, &params)
+                .expect("aliased projection succeeds");
+            assert_eq!(planned.name, alias);
+        }
+
+        // Unknown variable errors remain unchanged with or without alias.
+        for alias in [None, Some("out")] {
+            let missing = make_item(
+                ScalarExpressionKind::Property {
+                    variable: "ghost".into(),
+                    property: "id".into(),
+                },
+                alias,
+            );
+            let err = plan_projection_with_columns(&scope, &columns, &missing, &params)
+                .expect_err("unknown variable must fail");
+            assert_eq!(
+                err.to_string(),
+                "semantic error: unknown variable 'ghost' in return item"
+            );
+        }
     }
 }
