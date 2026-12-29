@@ -21,10 +21,15 @@ pub(super) fn stream(
     header: &[u8],
     length: usize,
 ) -> Result<Digests, AppendTableError> {
+    if length < PARALLEL_MIN || cfg!(target_family = "wasm") {
+        return serial(file, header, length);
+    }
+    // Concurrent opens must never queue behind a helper or spawn one per database.
+    static HELPER: Mutex<()> = Mutex::new(());
     let parallelism = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    stream_with_parallelism(file, header, length, parallelism)
+    stream_with_parallelism(file, header, length, parallelism, &HELPER)
 }
 
 fn stream_with_parallelism(
@@ -32,13 +37,12 @@ fn stream_with_parallelism(
     header: &[u8],
     length: usize,
     parallelism: usize,
+    helper_permit: &Mutex<()>,
 ) -> Result<Digests, AppendTableError> {
-    // Concurrent opens must never queue behind a helper or spawn one per database.
-    static HELPER: Mutex<()> = Mutex::new(());
     if length >= PARALLEL_MIN
         && !cfg!(target_family = "wasm")
         && parallelism > 1
-        && let Ok(_permit) = HELPER.try_lock()
+        && let Ok(_permit) = helper_permit.try_lock()
     {
         return pipelined(file, header, length);
     }
@@ -222,6 +226,7 @@ mod tests {
 
         let payload = vec![0x75; PARALLEL_MIN];
         let digest = integrity_digest(&payload);
+        let permit = Mutex::new(());
 
         // Below threshold stays serial even on multicore hosts.
         let mut small = RecordingReader {
@@ -231,7 +236,7 @@ mod tests {
         };
         let expected_small = integrity_digest(&payload[..PARALLEL_MIN - 1]);
         assert_eq!(
-            stream_with_parallelism(&mut small, &[], PARALLEL_MIN - 1, 8).unwrap(),
+            stream_with_parallelism(&mut small, &[], PARALLEL_MIN - 1, 8, &permit).unwrap(),
             (expected_small, expected_small)
         );
         assert_eq!(small.first_request, Some(SERIAL_CHUNK));
@@ -243,7 +248,7 @@ mod tests {
             barrier: None,
         };
         assert_eq!(
-            stream_with_parallelism(&mut single_core, &[], payload.len(), 1).unwrap(),
+            stream_with_parallelism(&mut single_core, &[], payload.len(), 1, &permit).unwrap(),
             (digest, digest)
         );
         assert_eq!(single_core.first_request, Some(SERIAL_CHUNK));
@@ -255,7 +260,7 @@ mod tests {
             barrier: None,
         };
         assert_eq!(
-            stream_with_parallelism(&mut multicore, &[], payload.len(), 2).unwrap(),
+            stream_with_parallelism(&mut multicore, &[], payload.len(), 2, &permit).unwrap(),
             (digest, digest)
         );
         assert_eq!(multicore.first_request, Some(CHUNK));
@@ -268,7 +273,8 @@ mod tests {
                 first_request: None,
                 barrier: Some(&start),
             };
-            let result = stream_with_parallelism(&mut reader, &[], payload.len(), 2).unwrap();
+            let result =
+                stream_with_parallelism(&mut reader, &[], payload.len(), 2, &permit).unwrap();
             assert_eq!(result, (digest, digest));
             reader.first_request.unwrap()
         };
