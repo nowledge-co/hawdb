@@ -2519,13 +2519,15 @@ mod tests {
             spill_key_bytes(&single_string_key),
             value_memory_bytes(&Value::String("hello".to_string()))
         );
-        let single_node_key = GroupKey::Single(GroupKeyValue::Node(std::sync::Arc::new(
-            hawdb_storage_contracts::NodeRecord {
-                id: hawdb_storage_contracts::NodeId(7),
-                labels: std::collections::BTreeSet::new(),
-                properties: BTreeMap::new(),
-            },
-        )));
+        let single_node_key = GroupKey::Single(GroupKeyValue::Node(
+            crate::binding::SharedGraphRecord::from_arc(std::sync::Arc::new(
+                hawdb_storage_contracts::NodeRecord {
+                    id: hawdb_storage_contracts::NodeId(7),
+                    labels: std::collections::BTreeSet::new(),
+                    properties: BTreeMap::new(),
+                },
+            )),
+        ));
         assert_eq!(
             buffered_key_bytes(&single_node_key)
                 .saturating_add(std::mem::size_of::<GroupKeyValue>()),

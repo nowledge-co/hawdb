@@ -8,7 +8,9 @@ use super::{
     ProjectedValue, Projection, Result, RuntimeTaskContext, SortDirection, SortItem, SortKey,
     Value,
 };
-use crate::binding::{node_memory_bytes, relationship_memory_bytes, value_memory_bytes};
+use crate::binding::{
+    node_memory_bytes, relationship_memory_bytes, value_memory_bytes, SharedGraphRecord,
+};
 use crate::pipeline::runtime_checkpoint;
 use crate::{QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease};
 use hawdb_plan_cypher::{GraphGroupKeys, ProjectionExpression};
@@ -27,8 +29,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub(crate) enum GroupKeyValue {
     Value(Value),
-    Node(Arc<NodeRecord>),
-    Relationship(Arc<RelRecord>),
+    Node(SharedGraphRecord<NodeRecord>),
+    Relationship(SharedGraphRecord<RelRecord>),
 }
 
 /// Inline storage for grouping keys: zero heap allocation for 0- or 1-column
@@ -157,10 +159,14 @@ impl GroupKeyValue {
     pub(crate) fn into_value(self, catalog: &Catalog) -> Value {
         match self {
             Self::Value(value) => value,
-            Self::Node(node) => super::node_value_owned(node, catalog),
-            Self::Relationship(relationship) => {
-                super::relationship_value_arc_owned(relationship, catalog)
-            }
+            Self::Node(node) => match node.try_unwrap() {
+                Ok(record) => super::value::node_value_record_owned(record, catalog),
+                Err(shared) => super::node_value(&shared, catalog),
+            },
+            Self::Relationship(relationship) => match relationship.try_unwrap() {
+                Ok(record) => super::relationship_value_owned(record, catalog),
+                Err(shared) => super::relationship_value(&shared, catalog),
+            },
         }
     }
 }
@@ -285,11 +291,13 @@ pub(crate) fn group_output_binding_cached(
         match value {
             GroupKeyValue::Node(node) if graph_keys.retains_slots() => {
                 let key = slot_keys.key_for(index, &item.name);
-                binding.nodes.insert_arc_shared(key, node);
+                binding.nodes.insert_shared_record(key, node);
             }
             GroupKeyValue::Relationship(relationship) if graph_keys.retains_slots() => {
                 let key = slot_keys.key_for(index, &item.name);
-                binding.relationships.insert_arc_shared(key, relationship);
+                binding
+                    .relationships
+                    .insert_shared_record(key, relationship);
             }
             value => super::insert_projected_value(
                 &mut binding.values,
@@ -346,12 +354,12 @@ fn entity_group_key(expression: &ProjectionExpression, binding: &Binding) -> Opt
     }
     binding
         .nodes
-        .get_shared_cloned(variable)
+        .get_shared_record(variable)
         .map(GroupKeyValue::Node)
         .or_else(|| {
             binding
                 .relationships
-                .get_shared_cloned(variable)
+                .get_shared_record(variable)
                 .map(GroupKeyValue::Relationship)
         })
 }

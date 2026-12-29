@@ -6,7 +6,7 @@
 //! that record, preserving the owned Binding contract used by spill and writes.
 
 use std::collections::BTreeMap;
-use std::ops::Index;
+use std::ops::{Deref, Index};
 use std::sync::Arc;
 
 type Slot<T> = (Arc<str>, Arc<T>);
@@ -17,17 +17,459 @@ enum SlotStorage<T> {
     /// `(Arc<str>, T)` is 72 B for `NodeRecord` and `RelRecord`, matching
     /// `Three([Slot<T>; 3])` so multi-slot storage does not grow.
     OneInline(Arc<str>, T),
+    /// Single inline-backed slot exposed under a different `Arc<str>` key
+    /// (e.g. aliased `GROUP BY` output or spill slot) with zero `T` clone.
+    AliasedInline(Arc<str>, Arc<SlotStorage<T>>),
+    /// Two `OneInline` bases in sorted key order, avoiding both `Arc<T>`
+    /// allocation and `T` clone on joins like `gm_hash_join_basic`.
+    PairInline([Arc<SlotStorage<T>>; 2]),
+    /// Two slots combining one `OneInline` base (at `inline_index`) with one
+    /// `Slot<T>` entry in sorted key order (zero `T` clone on 1-hop fanout).
+    OneInlinePlus1 {
+        inline_index: u8,
+        base: Arc<SlotStorage<T>>,
+        extra: [Slot<T>; 1],
+    },
+    /// Three slots combining one `OneInline` base (at `inline_index`) with two
+    /// `Slot<T>` entries in sorted key order (zero `T` clone on 2-hop fanout).
+    OneInlinePlus2 {
+        inline_index: u8,
+        base: Arc<SlotStorage<T>>,
+        extra: [Slot<T>; 2],
+    },
+    /// Three slots combining a `PairInline` (two `OneInline` bases in sorted
+    /// order) with one `Slot<T>` entry placed at `extra_index` (0, 1, or 2).
+    PairInlinePlus1 {
+        extra_index: u8,
+        pair: [Arc<SlotStorage<T>>; 2],
+        extra: Slot<T>,
+    },
+    /// Four slots combining a `PairInline` (two `OneInline` bases in sorted
+    /// order) with two `Slot<T>` entries (in sorted order) placed at
+    /// `extra_indices` (0..=3, strictly ascending).
+    PairInlinePlus2 {
+        extra_indices: [u8; 2],
+        pair: [Arc<SlotStorage<T>>; 2],
+        extra: [Slot<T>; 2],
+    },
+    /// Four or more slots combining one `OneInline` base (at `inline_index`)
+    /// with heap-allocated `Slot<T>` entries in sorted key order (zero `T` clone).
+    OneInlinePlusHeap {
+        inline_index: usize,
+        base: Arc<SlotStorage<T>>,
+        extra: Box<[Slot<T>]>,
+    },
     One([Slot<T>; 1]),
     Two([Slot<T>; 2]),
     Three([Slot<T>; 3]),
     Heap(Box<[Slot<T>]>),
 }
 
+#[inline]
+fn inline_parts<T>(storage: &Arc<SlotStorage<T>>) -> (&Arc<str>, &T) {
+    match storage.as_ref() {
+        SlotStorage::OneInline(key, value) => (key, value),
+        _ => unreachable!("inline base must be SlotStorage::OneInline"),
+    }
+}
+
+#[derive(Debug)]
+enum SharedGraphRecordInner<T> {
+    Shared(Arc<T>),
+    /// Invariant: always `SlotStorage::OneInline(_, _)`.
+    Inline(Arc<SlotStorage<T>>),
+}
+
+/// Shared immutable handle to a graph record (`NodeRecord` or `RelRecord`),
+/// avoiding an extra `Arc<T>` allocation or `T::clone` when backed by
+/// `SlotStorage::OneInline` (#2341).
+#[derive(Debug)]
+pub(crate) struct SharedGraphRecord<T>(SharedGraphRecordInner<T>);
+
+impl<T> Clone for SharedGraphRecord<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match &self.0 {
+            SharedGraphRecordInner::Shared(arc) => {
+                Self(SharedGraphRecordInner::Shared(Arc::clone(arc)))
+            }
+            SharedGraphRecordInner::Inline(base) => {
+                Self(SharedGraphRecordInner::Inline(Arc::clone(base)))
+            }
+        }
+    }
+}
+
+impl<T> Deref for SharedGraphRecord<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            SharedGraphRecordInner::Shared(arc) => arc.as_ref(),
+            SharedGraphRecordInner::Inline(base) => inline_parts(base).1,
+        }
+    }
+}
+
+impl<T> AsRef<T> for SharedGraphRecord<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        self.deref()
+    }
+}
+
+impl<T> SharedGraphRecord<T> {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn from_arc(arc: Arc<T>) -> Self {
+        Self(SharedGraphRecordInner::Shared(arc))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn ptr_eq(left: &Self, right: &Self) -> bool {
+        std::ptr::eq(left.deref(), right.deref())
+    }
+
+    #[inline]
+    pub(crate) fn try_unwrap(self) -> Result<T, Self> {
+        match self.0 {
+            SharedGraphRecordInner::Shared(arc) => {
+                Arc::try_unwrap(arc).map_err(|arc| Self(SharedGraphRecordInner::Shared(arc)))
+            }
+            SharedGraphRecordInner::Inline(base) => Arc::try_unwrap(base)
+                .map(|storage| match storage {
+                    SlotStorage::OneInline(_, value) => value,
+                    _ => unreachable!("inline base must be SlotStorage::OneInline"),
+                })
+                .map_err(|base| Self(SharedGraphRecordInner::Inline(base))),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn into_arc(self) -> Arc<T>
+    where
+        T: Clone,
+    {
+        match self.0 {
+            SharedGraphRecordInner::Shared(arc) => arc,
+            SharedGraphRecordInner::Inline(base) => Arc::new(inline_parts(&base).1.clone()),
+        }
+    }
+}
+
+#[inline]
+fn make_one_inline_plus1<T>(base: Arc<SlotStorage<T>>, other: Slot<T>) -> Arc<SlotStorage<T>> {
+    let inline_index = u8::from(inline_parts(&base).0.as_ref() > other.0.as_ref());
+    Arc::new(SlotStorage::OneInlinePlus1 {
+        inline_index,
+        base,
+        extra: [other],
+    })
+}
+
+#[inline]
+fn make_one_inline_plus2<T>(
+    base: Arc<SlotStorage<T>>,
+    first: Slot<T>,
+    second: Slot<T>,
+) -> Arc<SlotStorage<T>> {
+    let (a, b) = if first.0.as_ref() <= second.0.as_ref() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let inline_key = inline_parts(&base).0.as_ref();
+    let inline_index = if inline_key < a.0.as_ref() {
+        0
+    } else if inline_key < b.0.as_ref() {
+        1
+    } else {
+        2
+    };
+    Arc::new(SlotStorage::OneInlinePlus2 {
+        inline_index,
+        base,
+        extra: [a, b],
+    })
+}
+
+#[inline]
+fn make_pair_inline_plus1<T>(
+    pair: [Arc<SlotStorage<T>>; 2],
+    extra: Slot<T>,
+) -> Arc<SlotStorage<T>> {
+    let k0 = inline_parts(&pair[0]).0.as_ref();
+    let k1 = inline_parts(&pair[1]).0.as_ref();
+    let extra_index = if extra.0.as_ref() < k0 {
+        0
+    } else if extra.0.as_ref() < k1 {
+        1
+    } else {
+        2
+    };
+    Arc::new(SlotStorage::PairInlinePlus1 {
+        extra_index,
+        pair,
+        extra,
+    })
+}
+
+#[inline]
+fn make_pair_inline_plus2<T>(
+    pair: [Arc<SlotStorage<T>>; 2],
+    first: Slot<T>,
+    second: Slot<T>,
+) -> Arc<SlotStorage<T>> {
+    let (e0, e1) = if first.0.as_ref() <= second.0.as_ref() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let k0 = inline_parts(&pair[0]).0.as_ref();
+    let k1 = inline_parts(&pair[1]).0.as_ref();
+    let i0 = if e0.0.as_ref() < k0 {
+        0
+    } else if e0.0.as_ref() < k1 {
+        1
+    } else {
+        2
+    };
+    let i1 = if e1.0.as_ref() < k0 {
+        1
+    } else if e1.0.as_ref() < k1 {
+        2
+    } else {
+        3
+    };
+    Arc::new(SlotStorage::PairInlinePlus2 {
+        extra_indices: [i0, i1],
+        pair,
+        extra: [e0, e1],
+    })
+}
+
+fn make_one_inline_plus_heap<T>(
+    base: Arc<SlotStorage<T>>,
+    extra: Vec<Slot<T>>,
+) -> Arc<SlotStorage<T>> {
+    let inline_key = inline_parts(&base).0.as_ref();
+    let inline_index = extra
+        .iter()
+        .position(|(k, _)| k.as_ref() > inline_key)
+        .unwrap_or(extra.len());
+    Arc::new(SlotStorage::OneInlinePlusHeap {
+        inline_index,
+        base,
+        extra: extra.into_boxed_slice(),
+    })
+}
+
 impl<T> SlotStorage<T> {
+    #[inline]
+    fn is_inline_backed(&self) -> bool {
+        matches!(
+            self,
+            Self::OneInline(..)
+                | Self::AliasedInline(..)
+                | Self::PairInline(..)
+                | Self::OneInlinePlus1 { .. }
+                | Self::OneInlinePlus2 { .. }
+                | Self::PairInlinePlus1 { .. }
+                | Self::PairInlinePlus2 { .. }
+                | Self::OneInlinePlusHeap { .. }
+        )
+    }
+
+    #[inline]
+    fn slot_len(&self) -> usize {
+        match self {
+            Self::OneInline(..) | Self::AliasedInline(..) | Self::One(_) => 1,
+            Self::PairInline(_) | Self::OneInlinePlus1 { .. } | Self::Two(_) => 2,
+            Self::OneInlinePlus2 { .. } | Self::PairInlinePlus1 { .. } | Self::Three(_) => 3,
+            Self::PairInlinePlus2 { .. } => 4,
+            Self::OneInlinePlusHeap { extra, .. } => extra.len() + 1,
+            Self::Heap(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    fn entry_ref(&self, index: usize) -> (&Arc<str>, &T) {
+        match self {
+            Self::OneInline(key, value) => (key, value),
+            Self::AliasedInline(key, base) => (key, inline_parts(base).1),
+            Self::PairInline(pair) => inline_parts(&pair[index]),
+            Self::OneInlinePlus1 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                if index == *inline_index as usize {
+                    inline_parts(base)
+                } else {
+                    (&extra[0].0, extra[0].1.as_ref())
+                }
+            }
+            Self::OneInlinePlus2 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let inline_idx = *inline_index as usize;
+                if index == inline_idx {
+                    inline_parts(base)
+                } else {
+                    let extra_idx = index - usize::from(index > inline_idx);
+                    (&extra[extra_idx].0, extra[extra_idx].1.as_ref())
+                }
+            }
+            Self::PairInlinePlus1 {
+                extra_index,
+                pair,
+                extra,
+            } => {
+                let extra_idx = *extra_index as usize;
+                if index == extra_idx {
+                    (&extra.0, extra.1.as_ref())
+                } else {
+                    inline_parts(&pair[index - usize::from(index > extra_idx)])
+                }
+            }
+            Self::PairInlinePlus2 {
+                extra_indices,
+                pair,
+                extra,
+            } => {
+                let i0 = extra_indices[0] as usize;
+                let i1 = extra_indices[1] as usize;
+                if index == i0 {
+                    (&extra[0].0, extra[0].1.as_ref())
+                } else if index == i1 {
+                    (&extra[1].0, extra[1].1.as_ref())
+                } else {
+                    let pair_idx = index - usize::from(index > i0) - usize::from(index > i1);
+                    inline_parts(&pair[pair_idx])
+                }
+            }
+            Self::OneInlinePlusHeap {
+                inline_index,
+                base,
+                extra,
+            } => {
+                if index == *inline_index {
+                    inline_parts(base)
+                } else {
+                    let extra_idx = index - usize::from(index > *inline_index);
+                    (&extra[extra_idx].0, extra[extra_idx].1.as_ref())
+                }
+            }
+            Self::One(s) => (&s[index].0, s[index].1.as_ref()),
+            Self::Two(s) => (&s[index].0, s[index].1.as_ref()),
+            Self::Three(s) => (&s[index].0, s[index].1.as_ref()),
+            Self::Heap(s) => (&s[index].0, s[index].1.as_ref()),
+        }
+    }
+
+    fn slot_record_at(storage: &Arc<Self>, index: usize) -> SharedGraphRecord<T> {
+        match storage.as_ref() {
+            Self::OneInline(..) => {
+                SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(storage)))
+            }
+            Self::AliasedInline(_, base) => {
+                SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
+            }
+            Self::PairInline(pair) => {
+                SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(&pair[index])))
+            }
+            Self::OneInlinePlus1 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                if index == *inline_index as usize {
+                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
+                } else {
+                    SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra[0].1)))
+                }
+            }
+            Self::OneInlinePlus2 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let inline_idx = *inline_index as usize;
+                if index == inline_idx {
+                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
+                } else {
+                    let extra_idx = index - usize::from(index > inline_idx);
+                    SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(
+                        &extra[extra_idx].1,
+                    )))
+                }
+            }
+            Self::PairInlinePlus1 {
+                extra_index,
+                pair,
+                extra,
+            } => {
+                let extra_idx = *extra_index as usize;
+                if index == extra_idx {
+                    SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra.1)))
+                } else {
+                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(
+                        &pair[index - usize::from(index > extra_idx)],
+                    )))
+                }
+            }
+            Self::PairInlinePlus2 {
+                extra_indices,
+                pair,
+                extra,
+            } => {
+                let i0 = extra_indices[0] as usize;
+                let i1 = extra_indices[1] as usize;
+                if index == i0 {
+                    SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra[0].1)))
+                } else if index == i1 {
+                    SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra[1].1)))
+                } else {
+                    let pair_idx = index - usize::from(index > i0) - usize::from(index > i1);
+                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(&pair[pair_idx])))
+                }
+            }
+            Self::OneInlinePlusHeap {
+                inline_index,
+                base,
+                extra,
+            } => {
+                if index == *inline_index {
+                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
+                } else {
+                    let extra_idx = index - usize::from(index > *inline_index);
+                    SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(
+                        &extra[extra_idx].1,
+                    )))
+                }
+            }
+            other => SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(
+                &other.as_slice()[index].1,
+            ))),
+        }
+    }
+
     #[inline]
     fn as_slice(&self) -> &[Slot<T>] {
         match self {
-            Self::OneInline(..) => &[],
+            Self::OneInline(..)
+            | Self::AliasedInline(..)
+            | Self::PairInline(..)
+            | Self::OneInlinePlus1 { .. }
+            | Self::OneInlinePlus2 { .. }
+            | Self::PairInlinePlus1 { .. }
+            | Self::PairInlinePlus2 { .. }
+            | Self::OneInlinePlusHeap { .. } => &[],
             Self::One(s) => s,
             Self::Two(s) => s,
             Self::Three(s) => s,
@@ -38,12 +480,155 @@ impl<T> SlotStorage<T> {
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [Slot<T>] {
         match self {
-            Self::OneInline(..) => &mut [],
+            Self::OneInline(..)
+            | Self::AliasedInline(..)
+            | Self::PairInline(..)
+            | Self::OneInlinePlus1 { .. }
+            | Self::OneInlinePlus2 { .. }
+            | Self::PairInlinePlus1 { .. }
+            | Self::PairInlinePlus2 { .. }
+            | Self::OneInlinePlusHeap { .. } => &mut [],
             Self::One(s) => s,
             Self::Two(s) => s,
             Self::Three(s) => s,
             Self::Heap(s) => s,
         }
+    }
+
+    fn position(&self, name: &str) -> Result<usize, usize> {
+        let len = self.slot_len();
+        if len <= 6 {
+            for i in 0..len {
+                match self.entry_ref(i).0.as_ref().cmp(name) {
+                    std::cmp::Ordering::Equal => return Ok(i),
+                    std::cmp::Ordering::Greater => return Err(i),
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+            return Err(len);
+        }
+        let (mut lo, mut hi) = (0usize, len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.entry_ref(mid).0.as_ref().cmp(name) {
+                std::cmp::Ordering::Equal => return Ok(mid),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Err(lo)
+    }
+
+    fn promote_to_slots(&self) -> Vec<Slot<T>>
+    where
+        T: Clone,
+    {
+        let len = self.slot_len();
+        let mut out = Vec::with_capacity(len);
+        match self {
+            Self::OneInline(key, value) => out.push((Arc::clone(key), Arc::new(value.clone()))),
+            Self::AliasedInline(key, base) => {
+                out.push((Arc::clone(key), Arc::new(inline_parts(base).1.clone())));
+            }
+            Self::PairInline(pair) => {
+                for base in pair {
+                    let (key, value) = inline_parts(base);
+                    out.push((Arc::clone(key), Arc::new(value.clone())));
+                }
+            }
+            Self::OneInlinePlus1 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let (key, value) = inline_parts(base);
+                let inline_slot = (Arc::clone(key), Arc::new(value.clone()));
+                if *inline_index == 0 {
+                    out.push(inline_slot);
+                    out.push((Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)));
+                } else {
+                    out.push((Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)));
+                    out.push(inline_slot);
+                }
+            }
+            Self::OneInlinePlus2 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let (key, value) = inline_parts(base);
+                let inline_slot = (Arc::clone(key), Arc::new(value.clone()));
+                let inline_idx = *inline_index as usize;
+                let mut extra_iter = extra.iter().map(|(k, v)| (Arc::clone(k), Arc::clone(v)));
+                for i in 0..3 {
+                    if i == inline_idx {
+                        out.push(inline_slot.clone());
+                    } else {
+                        out.push(extra_iter.next().expect("extra slot present"));
+                    }
+                }
+            }
+            Self::PairInlinePlus1 {
+                extra_index,
+                pair,
+                extra,
+            } => {
+                let extra_idx = *extra_index as usize;
+                let mut pair_iter = pair.iter().map(|base| {
+                    let (k, v) = inline_parts(base);
+                    (Arc::clone(k), Arc::new(v.clone()))
+                });
+                for i in 0..3 {
+                    if i == extra_idx {
+                        out.push((Arc::clone(&extra.0), Arc::clone(&extra.1)));
+                    } else {
+                        out.push(pair_iter.next().expect("pair slot present"));
+                    }
+                }
+            }
+            Self::PairInlinePlus2 {
+                extra_indices,
+                pair,
+                extra,
+            } => {
+                let i0 = extra_indices[0] as usize;
+                let i1 = extra_indices[1] as usize;
+                let mut pair_iter = pair.iter().map(|base| {
+                    let (k, v) = inline_parts(base);
+                    (Arc::clone(k), Arc::new(v.clone()))
+                });
+                for i in 0..4 {
+                    if i == i0 {
+                        out.push((Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)));
+                    } else if i == i1 {
+                        out.push((Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)));
+                    } else {
+                        out.push(pair_iter.next().expect("pair slot present"));
+                    }
+                }
+            }
+            Self::OneInlinePlusHeap {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let (key, value) = inline_parts(base);
+                let inline_slot = (Arc::clone(key), Arc::new(value.clone()));
+                for (k, v) in &extra[..*inline_index] {
+                    out.push((Arc::clone(k), Arc::clone(v)));
+                }
+                out.push(inline_slot);
+                for (k, v) in &extra[*inline_index..] {
+                    out.push((Arc::clone(k), Arc::clone(v)));
+                }
+            }
+            other => {
+                for (k, v) in other.as_slice() {
+                    out.push((Arc::clone(k), Arc::clone(v)));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -243,14 +828,14 @@ impl<T> GraphSlots<T> {
     }
 
     /// Build one graph slot reusing a caller-owned `Arc<str>` variable key
-    /// without allocating a new key string per scanned row.
+    /// in a single `Arc<SlotStorage::OneInline>` allocation (#2341).
     ///
-    /// Keeps `SlotStorage::One` (with inner `Arc<T>`) because scanned nodes are
-    /// frequently expanded via `build_slot_slice`, where promoting an inline
-    /// value would clone `NodeRecord` on every fanout row.
+    /// Subsequent fanouts and joins keep the `OneInline` base inside
+    /// `PairInline` / `OneInlinePlus1` / `OneInlinePlus2` so `T` is neither
+    /// wrapped in a second `Arc<T>` nor cloned across fanout rows.
     pub(crate) fn singleton_shared(name: Arc<str>, value: T) -> Self {
         Self {
-            slots: Some(Arc::new(SlotStorage::One([(name, Arc::new(value))]))),
+            slots: Some(Arc::new(SlotStorage::OneInline(name, value))),
         }
     }
 
@@ -259,23 +844,14 @@ impl<T> GraphSlots<T> {
     }
 
     fn position(&self, name: &str) -> Result<usize, usize> {
-        if let Some(SlotStorage::OneInline(key, _)) = self.slots.as_deref() {
-            return match key.as_ref().cmp(name) {
-                std::cmp::Ordering::Equal => Ok(0),
-                std::cmp::Ordering::Less => Err(1),
-                std::cmp::Ordering::Greater => Err(0),
-            };
+        match self.slots.as_deref() {
+            Some(storage) => storage.position(name),
+            None => Err(0),
         }
-        self.entries()
-            .binary_search_by(|(key, _)| key.as_ref().cmp(name))
     }
 
     pub fn len(&self) -> usize {
-        match self.slots.as_deref() {
-            Some(SlotStorage::OneInline(..)) => 1,
-            Some(other) => other.as_slice().len(),
-            None => 0,
-        }
+        self.slots.as_deref().map_or(0, SlotStorage::slot_len)
     }
     pub fn is_empty(&self) -> bool {
         self.slots.is_none()
@@ -284,35 +860,24 @@ impl<T> GraphSlots<T> {
         self.position(name).is_ok()
     }
     pub fn get(&self, name: &str) -> Option<&T> {
-        match self.slots.as_deref()? {
-            SlotStorage::OneInline(key, value) => (key.as_ref() == name).then_some(value),
-            other => {
-                let entries = other.as_slice();
-                let i = entries
-                    .binary_search_by(|(key, _)| key.as_ref().cmp(name))
-                    .ok()?;
-                Some(entries[i].1.as_ref())
-            }
-        }
+        let storage = self.slots.as_deref()?;
+        let index = storage.position(name).ok()?;
+        Some(storage.entry_ref(index).1)
     }
     pub fn iter(&self) -> GraphSlotIter<'_, T> {
-        match self.slots.as_deref() {
-            Some(SlotStorage::OneInline(key, value)) => {
-                GraphSlotIter(GraphSlotIterInner::Inline(Some((key.as_ref(), value))))
-            }
-            Some(other) => GraphSlotIter(GraphSlotIterInner::Slice(other.as_slice().iter())),
-            None => GraphSlotIter(GraphSlotIterInner::Slice([].iter())),
+        GraphSlotIter {
+            storage: self.slots.as_deref(),
+            index: 0,
+            len: self.len(),
         }
     }
     /// Yields cloned `Arc<str>` slot keys alongside entity references so
     /// callers can retain keys without allocating a `String` (#2341).
     pub(crate) fn iter_arc(&self) -> GraphSlotArcIter<'_, T> {
-        match self.slots.as_deref() {
-            Some(SlotStorage::OneInline(key, value)) => {
-                GraphSlotArcIter(GraphSlotArcIterInner::Inline(Some((key, value))))
-            }
-            Some(other) => GraphSlotArcIter(GraphSlotArcIterInner::Slice(other.as_slice().iter())),
-            None => GraphSlotArcIter(GraphSlotArcIterInner::Slice([].iter())),
+        GraphSlotArcIter {
+            storage: self.slots.as_deref(),
+            index: 0,
+            len: self.len(),
         }
     }
     pub fn keys(&self) -> impl Iterator<Item = &str> {
@@ -321,11 +886,19 @@ impl<T> GraphSlots<T> {
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.iter().map(|(_, value)| value)
     }
+    /// Returns a zero-clone shared record handle for `name`, preserving
+    /// `OneInline` backing without allocating a separate `Arc<T>`.
+    pub(crate) fn get_shared_record(&self, name: &str) -> Option<SharedGraphRecord<T>> {
+        let storage = self.slots.as_ref()?;
+        let index = storage.position(name).ok()?;
+        Some(SlotStorage::slot_record_at(storage, index))
+    }
     /// The shared record bound to `name`, for a holder that outlives the row.
-    /// Returns `None` for inline single-slot storage without an inner `Arc<T>`.
+    /// Returns `None` for inline-backed slots without an inner `Arc<T>`.
     #[cfg(test)]
     pub(crate) fn get_shared(&self, name: &str) -> Option<&Arc<T>> {
-        if matches!(self.slots.as_deref(), Some(SlotStorage::OneInline(..))) {
+        let storage = self.slots.as_deref()?;
+        if storage.is_inline_backed() {
             return None;
         }
         self.position(name).ok().map(|i| &self.entries()[i].1)
@@ -336,33 +909,282 @@ impl<T> GraphSlots<T> {
 }
 
 impl<T: Clone> GraphSlots<T> {
-    /// Returns a cloned `Arc<T>` for `name`, promoting an inline single-slot
+    /// Returns a cloned `Arc<T>` for `name`, promoting an inline-backed
     /// value only when a holder requires an independent `Arc<T>`.
+    #[cfg(test)]
     pub(crate) fn get_shared_cloned(&self, name: &str) -> Option<Arc<T>> {
-        match self.slots.as_deref()? {
-            SlotStorage::OneInline(key, value) => {
-                (key.as_ref() == name).then(|| Arc::new(value.clone()))
-            }
-            other => {
-                let entries = other.as_slice();
-                let i = entries
-                    .binary_search_by(|(key, _)| key.as_ref().cmp(name))
-                    .ok()?;
-                Some(Arc::clone(&entries[i].1))
-            }
-        }
-    }
-
-    fn promote_inline_if_needed(&self) -> Option<Slot<T>> {
-        match self.slots.as_deref()? {
-            SlotStorage::OneInline(key, value) => Some((Arc::clone(key), Arc::new(value.clone()))),
-            _ => None,
-        }
+        self.get_shared_record(name)
+            .map(SharedGraphRecord::into_arc)
     }
 
     fn clone_slice_arc(entries: &[Slot<T>]) -> Arc<SlotStorage<T>> {
         collect_slot_storage(entries.iter().map(|(k, v)| (Arc::clone(k), Arc::clone(v))))
             .expect("cloning a non-empty slot slice yields at least one slot")
+    }
+
+    fn update_with_slot(
+        current: Option<&Arc<SlotStorage<T>>>,
+        name: &str,
+        key_cache: Option<&mut Option<Arc<str>>>,
+        value: Arc<T>,
+    ) -> Arc<SlotStorage<T>> {
+        let Some(storage) = current else {
+            let key = match key_cache {
+                Some(cache) => Arc::clone(cache.get_or_insert_with(|| Arc::from(name))),
+                None => Arc::from(name),
+            };
+            return Arc::new(SlotStorage::One([(key, value)]));
+        };
+        let position = storage.position(name);
+        let key_for_insert = |cache: Option<&mut Option<Arc<str>>>| match cache {
+            Some(c) => Arc::clone(c.get_or_insert_with(|| Arc::from(name))),
+            None => Arc::from(name),
+        };
+        match storage.as_ref() {
+            SlotStorage::OneInline(existing_key, _) => match position {
+                Ok(_) => Arc::new(SlotStorage::One([(Arc::clone(existing_key), value)])),
+                Err(_) => {
+                    make_one_inline_plus1(Arc::clone(storage), (key_for_insert(key_cache), value))
+                }
+            },
+            SlotStorage::AliasedInline(existing_key, base) => match position {
+                Ok(_) => Arc::new(SlotStorage::One([(Arc::clone(existing_key), value)])),
+                Err(_) if inline_parts(base).0.as_ref() == existing_key.as_ref() => {
+                    make_one_inline_plus1(Arc::clone(base), (key_for_insert(key_cache), value))
+                }
+                Err(_) => {
+                    let promoted = storage.promote_to_slots();
+                    build_slot_slice(&promoted, position, (key_for_insert(key_cache), value))
+                }
+            },
+            SlotStorage::PairInline([left, right]) => match position {
+                Ok(0) => make_one_inline_plus1(
+                    Arc::clone(right),
+                    (Arc::clone(inline_parts(left).0), value),
+                ),
+                Ok(1) => make_one_inline_plus1(
+                    Arc::clone(left),
+                    (Arc::clone(inline_parts(right).0), value),
+                ),
+                _ => make_pair_inline_plus1(
+                    [Arc::clone(left), Arc::clone(right)],
+                    (key_for_insert(key_cache), value),
+                ),
+            },
+            SlotStorage::OneInlinePlus1 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let inline_idx = *inline_index as usize;
+                match position {
+                    Ok(i) if i == inline_idx => Arc::new(SlotStorage::Two(if inline_idx == 0 {
+                        [
+                            (Arc::clone(inline_parts(base).0), value),
+                            (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                        ]
+                    } else {
+                        [
+                            (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            (Arc::clone(inline_parts(base).0), value),
+                        ]
+                    })),
+                    Ok(_) => Arc::new(SlotStorage::OneInlinePlus1 {
+                        inline_index: *inline_index,
+                        base: Arc::clone(base),
+                        extra: [(Arc::clone(&extra[0].0), value)],
+                    }),
+                    Err(_) => make_one_inline_plus2(
+                        Arc::clone(base),
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                        (key_for_insert(key_cache), value),
+                    ),
+                }
+            }
+            SlotStorage::OneInlinePlus2 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let inline_idx = *inline_index as usize;
+                match position {
+                    Ok(i) if i == inline_idx => {
+                        let inline_slot = (Arc::clone(inline_parts(base).0), value);
+                        let e0 = (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1));
+                        let e1 = (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1));
+                        let arr = match inline_idx {
+                            0 => [inline_slot, e0, e1],
+                            1 => [e0, inline_slot, e1],
+                            _ => [e0, e1, inline_slot],
+                        };
+                        Arc::new(SlotStorage::Three(arr))
+                    }
+                    Ok(i) => {
+                        let extra_idx = i - usize::from(i > inline_idx);
+                        let mut next_extra = [
+                            (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                        ];
+                        next_extra[extra_idx].1 = value;
+                        Arc::new(SlotStorage::OneInlinePlus2 {
+                            inline_index: *inline_index,
+                            base: Arc::clone(base),
+                            extra: next_extra,
+                        })
+                    }
+                    Err(_) => {
+                        let new_slot = (key_for_insert(key_cache), value);
+                        let mut next_extra = Vec::with_capacity(3);
+                        let extra_pos = extra
+                            .iter()
+                            .position(|(k, _)| k.as_ref() > new_slot.0.as_ref())
+                            .unwrap_or(extra.len());
+                        for (k, v) in &extra[..extra_pos] {
+                            next_extra.push((Arc::clone(k), Arc::clone(v)));
+                        }
+                        next_extra.push(new_slot);
+                        for (k, v) in &extra[extra_pos..] {
+                            next_extra.push((Arc::clone(k), Arc::clone(v)));
+                        }
+                        make_one_inline_plus_heap(Arc::clone(base), next_extra)
+                    }
+                }
+            }
+            SlotStorage::PairInlinePlus1 {
+                extra_index,
+                pair,
+                extra,
+            } => {
+                let extra_idx = *extra_index as usize;
+                match position {
+                    Ok(i) if i == extra_idx => Arc::new(SlotStorage::PairInlinePlus1 {
+                        extra_index: *extra_index,
+                        pair: [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                        extra: (Arc::clone(&extra.0), value),
+                    }),
+                    Ok(i) => {
+                        let pair_idx = i - usize::from(i > extra_idx);
+                        let kept_base = Arc::clone(&pair[1 - pair_idx]);
+                        let replaced_key = Arc::clone(inline_parts(&pair[pair_idx]).0);
+                        make_one_inline_plus2(
+                            kept_base,
+                            (replaced_key, value),
+                            (Arc::clone(&extra.0), Arc::clone(&extra.1)),
+                        )
+                    }
+                    Err(_) => {
+                        let promoted = storage.promote_to_slots();
+                        build_slot_slice(&promoted, position, (key_for_insert(key_cache), value))
+                    }
+                }
+            }
+            SlotStorage::PairInlinePlus2 {
+                extra_indices,
+                pair,
+                extra,
+            } => {
+                let i0 = extra_indices[0] as usize;
+                let i1 = extra_indices[1] as usize;
+                match position {
+                    Ok(i) if i == i0 => Arc::new(SlotStorage::PairInlinePlus2 {
+                        extra_indices: *extra_indices,
+                        pair: [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                        extra: [
+                            (Arc::clone(&extra[0].0), value),
+                            (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                        ],
+                    }),
+                    Ok(i) if i == i1 => Arc::new(SlotStorage::PairInlinePlus2 {
+                        extra_indices: *extra_indices,
+                        pair: [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                        extra: [
+                            (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            (Arc::clone(&extra[1].0), value),
+                        ],
+                    }),
+                    Ok(i) => {
+                        let pair_idx = i - usize::from(i > i0) - usize::from(i > i1);
+                        let kept_base = Arc::clone(&pair[1 - pair_idx]);
+                        let replaced_key = Arc::clone(inline_parts(&pair[pair_idx]).0);
+                        let mut next_extra = vec![
+                            (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                        ];
+                        let pos = next_extra
+                            .iter()
+                            .position(|(k, _)| k.as_ref() > replaced_key.as_ref())
+                            .unwrap_or(next_extra.len());
+                        next_extra.insert(pos, (replaced_key, value));
+                        make_one_inline_plus_heap(kept_base, next_extra)
+                    }
+                    Err(_) => {
+                        let promoted = storage.promote_to_slots();
+                        build_slot_slice(&promoted, position, (key_for_insert(key_cache), value))
+                    }
+                }
+            }
+            SlotStorage::OneInlinePlusHeap {
+                inline_index,
+                base,
+                extra,
+            } => match position {
+                Ok(i) if i == *inline_index => {
+                    let inline_slot = (Arc::clone(inline_parts(base).0), value);
+                    let mut slots = Vec::with_capacity(extra.len() + 1);
+                    for (k, v) in &extra[..*inline_index] {
+                        slots.push((Arc::clone(k), Arc::clone(v)));
+                    }
+                    slots.push(inline_slot);
+                    for (k, v) in &extra[*inline_index..] {
+                        slots.push((Arc::clone(k), Arc::clone(v)));
+                    }
+                    Arc::new(SlotStorage::Heap(slots.into_boxed_slice()))
+                }
+                Ok(i) => {
+                    let extra_idx = i - usize::from(i > *inline_index);
+                    let mut next_extra = Vec::with_capacity(extra.len());
+                    for (idx, (k, v)) in extra.iter().enumerate() {
+                        next_extra.push((
+                            Arc::clone(k),
+                            if idx == extra_idx {
+                                Arc::clone(&value)
+                            } else {
+                                Arc::clone(v)
+                            },
+                        ));
+                    }
+                    Arc::new(SlotStorage::OneInlinePlusHeap {
+                        inline_index: *inline_index,
+                        base: Arc::clone(base),
+                        extra: next_extra.into_boxed_slice(),
+                    })
+                }
+                Err(_) => {
+                    let new_slot = (key_for_insert(key_cache), value);
+                    let extra_pos = extra
+                        .iter()
+                        .position(|(k, _)| k.as_ref() > new_slot.0.as_ref())
+                        .unwrap_or(extra.len());
+                    let mut next_extra = Vec::with_capacity(extra.len() + 1);
+                    for (k, v) in &extra[..extra_pos] {
+                        next_extra.push((Arc::clone(k), Arc::clone(v)));
+                    }
+                    next_extra.push(new_slot);
+                    for (k, v) in &extra[extra_pos..] {
+                        next_extra.push((Arc::clone(k), Arc::clone(v)));
+                    }
+                    make_one_inline_plus_heap(Arc::clone(base), next_extra)
+                }
+            },
+            other => {
+                let entries = other.as_slice();
+                let key = match position {
+                    Ok(i) => Arc::clone(&entries[i].0),
+                    Err(_) => key_for_insert(key_cache),
+                };
+                build_slot_slice(entries, position, (key, value))
+            }
+        }
     }
 
     /// Returns a new slot set with `name` bound to `value` in a single slice
@@ -385,37 +1207,13 @@ impl<T: Clone> GraphSlots<T> {
         key_cache: Option<&mut Option<Arc<str>>>,
         value: Arc<T>,
     ) -> Self {
-        let position = self.position(name);
-        if let Some(SlotStorage::OneInline(existing_key, _)) = self.slots.as_deref()
-            && position.is_ok()
-        {
-            return Self {
-                slots: Some(Arc::new(SlotStorage::One([(
-                    Arc::clone(existing_key),
-                    value,
-                )]))),
-            };
-        }
-        let promoted = self.promote_inline_if_needed();
-        let entries = match promoted.as_ref() {
-            Some(slot) => std::slice::from_ref(slot),
-            None => self.entries(),
-        };
-        let key = match position {
-            Ok(i) => Arc::clone(&entries[i].0),
-            Err(_) => match key_cache {
-                Some(cache) => Arc::clone(cache.get_or_insert_with(|| Arc::from(name))),
-                None => Arc::from(name),
-            },
-        };
-        let new_slot = (key, value);
-        if entries.is_empty() {
-            return Self {
-                slots: Some(Arc::new(SlotStorage::One([new_slot]))),
-            };
-        }
         Self {
-            slots: Some(build_slot_slice(entries, position, new_slot)),
+            slots: Some(Self::update_with_slot(
+                self.slots.as_ref(),
+                name,
+                key_cache,
+                value,
+            )),
         }
     }
 
@@ -437,6 +1235,18 @@ impl<T: Clone> GraphSlots<T> {
                     self.slots = Some(Arc::new(SlotStorage::OneInline(key, value)));
                     return Some(previous);
                 }
+                if let Some(storage) = self.slots.as_ref()
+                    && storage.is_inline_backed()
+                {
+                    let previous = storage.entry_ref(i).1.clone();
+                    self.slots = Some(Self::update_with_slot(
+                        self.slots.as_ref(),
+                        &name,
+                        None,
+                        Arc::new(value),
+                    ));
+                    return Some(previous);
+                }
                 if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
                     return Some(Arc::unwrap_or_clone(std::mem::replace(
                         &mut unique.as_mut_slice()[i].1,
@@ -449,18 +1259,13 @@ impl<T: Clone> GraphSlots<T> {
                 self.slots = Some(build_slot_slice(entries, Ok(i), (key, Arc::new(value))));
                 Some(Arc::unwrap_or_clone(previous))
             }
-            Err(i) => {
-                let new_slot = (Arc::from(name), Arc::new(value));
-                let promoted = self.promote_inline_if_needed();
-                let entries = match promoted.as_ref() {
-                    Some(slot) => std::slice::from_ref(slot),
-                    None => self.entries(),
-                };
-                self.slots = Some(if entries.is_empty() {
-                    Arc::new(SlotStorage::One([new_slot]))
-                } else {
-                    build_slot_slice(entries, Err(i), new_slot)
-                });
+            Err(_) => {
+                self.slots = Some(Self::update_with_slot(
+                    self.slots.as_ref(),
+                    &name,
+                    None,
+                    Arc::new(value),
+                ));
                 None
             }
         }
@@ -480,7 +1285,11 @@ impl<T: Clone> GraphSlots<T> {
                 },
             };
         }
-        self.remove_shared(name).map(Arc::unwrap_or_clone)
+        self.remove_shared_record(name)
+            .map(|record| match record.try_unwrap() {
+                Ok(value) => value,
+                Err(shared) => shared.deref().clone(),
+            })
     }
     /// Release a temporary binding without materializing a shared record.
     pub(crate) fn discard(&mut self, name: &str) {
@@ -490,49 +1299,139 @@ impl<T: Clone> GraphSlots<T> {
             }
             return;
         }
-        drop(self.remove_shared(name));
+        drop(self.remove_shared_record(name));
     }
     /// Removes `name` and returns its shared record without bumping the inner
-    /// `Arc` count when the single-slot storage is uniquely owned.
-    pub(crate) fn take_shared(&mut self, name: &str) -> Option<Arc<T>> {
-        if let Some(SlotStorage::One([(key, _)])) = self.slots.as_deref() {
-            if key.as_ref() != name {
-                return None;
-            }
-            let storage = self.slots.take()?;
-            return match Arc::try_unwrap(storage) {
-                Ok(SlotStorage::One([(_, value)])) => Some(value),
-                Ok(_) => unreachable!("matched One"),
-                Err(shared) => match shared.as_ref() {
-                    SlotStorage::One([(_, value)]) => Some(Arc::clone(value)),
-                    _ => unreachable!("matched One"),
-                },
-            };
-        }
-        self.remove_shared(name)
+    /// `Arc` count or cloning `T` when backed by `OneInline`.
+    pub(crate) fn take_shared_record(&mut self, name: &str) -> Option<SharedGraphRecord<T>> {
+        self.remove_shared_record(name)
     }
-    fn remove_shared(&mut self, name: &str) -> Option<Arc<T>> {
-        if let Some(SlotStorage::OneInline(key, value)) = self.slots.as_deref() {
-            if key.as_ref() != name {
-                return None;
+    fn remove_shared_record(&mut self, name: &str) -> Option<SharedGraphRecord<T>> {
+        let storage = self.slots.as_ref()?;
+        let i = storage.position(name).ok()?;
+        let removed = SlotStorage::slot_record_at(storage, i);
+        let next = match storage.as_ref() {
+            SlotStorage::OneInline(..) | SlotStorage::AliasedInline(..) | SlotStorage::One(_) => {
+                None
             }
-            let cloned = Arc::new(value.clone());
-            self.clear();
-            return Some(cloned);
-        }
-        let i = self.position(name).ok()?;
-        let entries = self.entries();
-        let value = Arc::clone(&entries[i].1);
-        if entries.len() == 1 {
-            self.clear();
-        } else {
-            self.slots = collect_slot_storage(RemoveSlotIter {
-                entries,
+            SlotStorage::PairInline(pair) => Some(Arc::clone(&pair[1 - i])),
+            SlotStorage::OneInlinePlus1 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                if i == *inline_index as usize {
+                    Some(Arc::new(SlotStorage::One([(
+                        Arc::clone(&extra[0].0),
+                        Arc::clone(&extra[0].1),
+                    )])))
+                } else {
+                    Some(Arc::clone(base))
+                }
+            }
+            SlotStorage::OneInlinePlus2 {
+                inline_index,
+                base,
+                extra,
+            } => {
+                let inline_idx = *inline_index as usize;
+                if i == inline_idx {
+                    Some(Arc::new(SlotStorage::Two([
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                        (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                    ])))
+                } else {
+                    let remaining = if i == 0 || (i == 1 && inline_idx == 0) {
+                        &extra[1]
+                    } else {
+                        &extra[0]
+                    };
+                    Some(make_one_inline_plus1(
+                        Arc::clone(base),
+                        (Arc::clone(&remaining.0), Arc::clone(&remaining.1)),
+                    ))
+                }
+            }
+            SlotStorage::PairInlinePlus1 {
+                extra_index,
+                pair,
+                extra,
+            } => {
+                let extra_idx = *extra_index as usize;
+                if i == extra_idx {
+                    Some(Arc::new(SlotStorage::PairInline([
+                        Arc::clone(&pair[0]),
+                        Arc::clone(&pair[1]),
+                    ])))
+                } else {
+                    let pair_idx = i - usize::from(i > extra_idx);
+                    Some(make_one_inline_plus1(
+                        Arc::clone(&pair[1 - pair_idx]),
+                        (Arc::clone(&extra.0), Arc::clone(&extra.1)),
+                    ))
+                }
+            }
+            SlotStorage::PairInlinePlus2 {
+                extra_indices,
+                pair,
+                extra,
+            } => {
+                let i0 = extra_indices[0] as usize;
+                let i1 = extra_indices[1] as usize;
+                if i == i0 {
+                    Some(make_pair_inline_plus1(
+                        [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                        (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                    ))
+                } else if i == i1 {
+                    Some(make_pair_inline_plus1(
+                        [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                    ))
+                } else {
+                    let pair_idx = i - usize::from(i > i0) - usize::from(i > i1);
+                    Some(make_one_inline_plus2(
+                        Arc::clone(&pair[1 - pair_idx]),
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                        (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                    ))
+                }
+            }
+            SlotStorage::OneInlinePlusHeap {
+                inline_index,
+                base,
+                extra,
+            } => {
+                if i == *inline_index {
+                    collect_slot_storage(extra.iter().map(|(k, v)| (Arc::clone(k), Arc::clone(v))))
+                } else {
+                    let remove_idx = i - usize::from(i > *inline_index);
+                    let remaining: Vec<Slot<T>> = extra
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| *idx != remove_idx)
+                        .map(|(_, (k, v))| (Arc::clone(k), Arc::clone(v)))
+                        .collect();
+                    if remaining.len() == 2 {
+                        let mut it = remaining.into_iter();
+                        Some(make_one_inline_plus2(
+                            Arc::clone(base),
+                            it.next().unwrap(),
+                            it.next().unwrap(),
+                        ))
+                    } else {
+                        Some(make_one_inline_plus_heap(Arc::clone(base), remaining))
+                    }
+                }
+            }
+            other => collect_slot_storage(RemoveSlotIter {
+                entries: other.as_slice(),
                 index: 0,
                 skip: i,
-            });
-        }
-        Some(value)
+            }),
+        };
+        self.slots = next;
+        Some(removed)
     }
     pub fn get_mut(&mut self, name: &str) -> Option<&mut T> {
         let i = self.position(name).ok()?;
@@ -549,6 +1448,12 @@ impl<T: Clone> GraphSlots<T> {
                 _ => unreachable!("matched OneInline"),
             };
         }
+        if let Some(storage) = self.slots.as_ref()
+            && storage.is_inline_backed()
+        {
+            let promoted = storage.promote_to_slots();
+            self.slots = collect_slot_storage(promoted.into_iter());
+        }
         if let Some(slots) = self.slots.as_mut()
             && Arc::get_mut(slots).is_none()
         {
@@ -561,36 +1466,19 @@ impl<T: Clone> GraphSlots<T> {
     }
     /// Binds `name` to a shared record without copying it.
     pub(crate) fn insert_arc(&mut self, name: String, value: Arc<T>) {
-        let position = self.position(&name);
-        match position {
-            Ok(i) => {
-                if let Some(SlotStorage::OneInline(key, _)) = self.slots.as_deref() {
-                    let key = Arc::clone(key);
-                    self.slots = Some(Arc::new(SlotStorage::One([(key, value)])));
-                    return;
-                }
-                if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
-                    unique.as_mut_slice()[i].1 = value;
-                    return;
-                }
-                let entries = self.entries();
-                let key = Arc::clone(&entries[i].0);
-                self.slots = Some(build_slot_slice(entries, Ok(i), (key, value)));
-            }
-            Err(i) => {
-                let new_slot = (Arc::from(name), value);
-                let promoted = self.promote_inline_if_needed();
-                let entries = match promoted.as_ref() {
-                    Some(slot) => std::slice::from_ref(slot),
-                    None => self.entries(),
-                };
-                self.slots = Some(if entries.is_empty() {
-                    Arc::new(SlotStorage::One([new_slot]))
-                } else {
-                    build_slot_slice(entries, Err(i), new_slot)
-                });
-            }
+        if let Ok(i) = self.position(&name)
+            && let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut)
+            && !unique.is_inline_backed()
+        {
+            unique.as_mut_slice()[i].1 = value;
+            return;
         }
+        self.slots = Some(Self::update_with_slot(
+            self.slots.as_ref(),
+            &name,
+            None,
+            value,
+        ));
     }
     /// Replaces an existing slot's shared record without allocating a `String`
     /// or fresh `Arc<str>` key. Updates in place when uniquely owned and uses
@@ -599,18 +1487,18 @@ impl<T: Clone> GraphSlots<T> {
         let Ok(i) = self.position(name) else {
             return false;
         };
-        if let Some(SlotStorage::OneInline(key, _)) = self.slots.as_deref() {
-            let key = Arc::clone(key);
-            self.slots = Some(Arc::new(SlotStorage::One([(key, value)])));
-            return true;
-        }
-        if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
+        if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut)
+            && !unique.is_inline_backed()
+        {
             unique.as_mut_slice()[i].1 = value;
             return true;
         }
-        let entries = self.entries();
-        let key = Arc::clone(&entries[i].0);
-        self.slots = Some(build_slot_slice(entries, Ok(i), (key, value)));
+        self.slots = Some(Self::update_with_slot(
+            self.slots.as_ref(),
+            name,
+            None,
+            value,
+        ));
         true
     }
 
@@ -638,39 +1526,69 @@ impl<T: Clone> GraphSlots<T> {
         self.insert_arc_shared(name, Arc::new(value));
     }
 
+    /// Binds a pre-shared `Arc<str>` key to a shared record handle without
+    /// cloning `T` or allocating a wrapper `Arc<T>` for `OneInline` bases.
+    pub(crate) fn insert_shared_record(&mut self, name: &Arc<str>, value: SharedGraphRecord<T>) {
+        let base = match value.0 {
+            SharedGraphRecordInner::Shared(arc) => {
+                self.insert_arc_shared(name, arc);
+                return;
+            }
+            SharedGraphRecordInner::Inline(base) => base,
+        };
+        let inline_key = inline_parts(&base).0.as_ref();
+        match self.slots.as_deref() {
+            None => {
+                if inline_key == name.as_ref() {
+                    self.slots = Some(base);
+                } else {
+                    self.slots = Some(Arc::new(SlotStorage::AliasedInline(Arc::clone(name), base)));
+                }
+            }
+            Some(SlotStorage::OneInline(existing_key, _)) => {
+                if existing_key.as_ref() == name.as_ref() {
+                    if inline_key == name.as_ref() {
+                        self.slots = Some(base);
+                    } else {
+                        self.slots =
+                            Some(Arc::new(SlotStorage::AliasedInline(Arc::clone(name), base)));
+                    }
+                } else if inline_key == name.as_ref() {
+                    let existing_less = existing_key.as_ref() < inline_key;
+                    let current = self.slots.take().expect("matched Some");
+                    let pair = if existing_less {
+                        [current, base]
+                    } else {
+                        [base, current]
+                    };
+                    self.slots = Some(Arc::new(SlotStorage::PairInline(pair)));
+                } else {
+                    self.insert_arc_shared(name, Arc::new(inline_parts(&base).1.clone()));
+                }
+            }
+            Some(_) => {
+                self.insert_arc_shared(name, Arc::new(inline_parts(&base).1.clone()));
+            }
+        }
+    }
+
     /// Binds a pre-shared `Arc<str>` key to a shared record without allocating
     /// a temporary `String` or fresh `Arc<str>` header per row.
     pub(crate) fn insert_arc_shared(&mut self, name: &Arc<str>, value: Arc<T>) {
-        let position = self.position(name.as_ref());
-        match position {
-            Ok(i) => {
-                if let Some(SlotStorage::OneInline(key, _)) = self.slots.as_deref() {
-                    let key = Arc::clone(key);
-                    self.slots = Some(Arc::new(SlotStorage::One([(key, value)])));
-                    return;
-                }
-                if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
-                    unique.as_mut_slice()[i].1 = value;
-                    return;
-                }
-                let entries = self.entries();
-                let key = Arc::clone(&entries[i].0);
-                self.slots = Some(build_slot_slice(entries, Ok(i), (key, value)));
-            }
-            Err(i) => {
-                let new_slot = (Arc::clone(name), value);
-                let promoted = self.promote_inline_if_needed();
-                let entries = match promoted.as_ref() {
-                    Some(slot) => std::slice::from_ref(slot),
-                    None => self.entries(),
-                };
-                self.slots = Some(if entries.is_empty() {
-                    Arc::new(SlotStorage::One([new_slot]))
-                } else {
-                    build_slot_slice(entries, Err(i), new_slot)
-                });
-            }
+        if let Ok(i) = self.position(name.as_ref())
+            && let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut)
+            && !unique.is_inline_backed()
+        {
+            unique.as_mut_slice()[i].1 = value;
+            return;
         }
+        let mut cache = Some(Arc::clone(name));
+        self.slots = Some(Self::update_with_slot(
+            self.slots.as_ref(),
+            name.as_ref(),
+            Some(&mut cache),
+            value,
+        ));
     }
     /// Join graph slots without converting shared records back to owned values.
     pub(crate) fn extend_shared(&mut self, other: &Self) {
@@ -681,16 +1599,259 @@ impl<T: Clone> GraphSlots<T> {
             self.slots = other.slots.clone();
             return;
         }
-        let left_promoted = self.promote_inline_if_needed();
-        let left = match left_promoted.as_ref() {
-            Some(slot) => std::slice::from_ref(slot),
-            None => self.entries(),
+        let (Some(left_arc), Some(right_arc)) = (self.slots.as_ref(), other.slots.as_ref()) else {
+            return;
         };
-        let other_promoted = other.promote_inline_if_needed();
-        let other_entries = match other_promoted.as_ref() {
-            Some(slot) => std::slice::from_ref(slot),
-            None => other.entries(),
+        // Right-wins: when `left` is a single slot whose key is already present
+        // in `right`, the merged slot set is identically `right` (0 alloc, 0 clone).
+        if left_arc.slot_len() == 1 && right_arc.position(left_arc.entry_ref(0).0.as_ref()).is_ok()
+        {
+            self.slots = Some(Arc::clone(right_arc));
+            return;
+        }
+        // Fast paths preserving OneInline bases with 1 alloc and zero T clone.
+        match (left_arc.as_ref(), right_arc.as_ref()) {
+            (SlotStorage::OneInline(lk, _), SlotStorage::OneInline(rk, _)) => {
+                match lk.as_ref().cmp(rk.as_ref()) {
+                    std::cmp::Ordering::Equal => {
+                        self.slots = Some(Arc::clone(right_arc));
+                    }
+                    std::cmp::Ordering::Less => {
+                        self.slots = Some(Arc::new(SlotStorage::PairInline([
+                            Arc::clone(left_arc),
+                            Arc::clone(right_arc),
+                        ])));
+                    }
+                    std::cmp::Ordering::Greater => {
+                        self.slots = Some(Arc::new(SlotStorage::PairInline([
+                            Arc::clone(right_arc),
+                            Arc::clone(left_arc),
+                        ])));
+                    }
+                }
+                return;
+            }
+            (SlotStorage::OneInline(lk, _), SlotStorage::One([r])) => {
+                self.slots = Some(if lk.as_ref() == r.0.as_ref() {
+                    Arc::clone(right_arc)
+                } else {
+                    make_one_inline_plus1(
+                        Arc::clone(left_arc),
+                        (Arc::clone(&r.0), Arc::clone(&r.1)),
+                    )
+                });
+                return;
+            }
+            (SlotStorage::One([l]), SlotStorage::OneInline(rk, _)) => {
+                self.slots = Some(if l.0.as_ref() == rk.as_ref() {
+                    Arc::clone(right_arc)
+                } else {
+                    make_one_inline_plus1(
+                        Arc::clone(right_arc),
+                        (Arc::clone(&l.0), Arc::clone(&l.1)),
+                    )
+                });
+                return;
+            }
+            (SlotStorage::OneInline(lk, _), SlotStorage::Two([r0, r1])) => {
+                if lk.as_ref() != r0.0.as_ref() && lk.as_ref() != r1.0.as_ref() {
+                    self.slots = Some(make_one_inline_plus2(
+                        Arc::clone(left_arc),
+                        (Arc::clone(&r0.0), Arc::clone(&r0.1)),
+                        (Arc::clone(&r1.0), Arc::clone(&r1.1)),
+                    ));
+                    return;
+                }
+            }
+            (SlotStorage::Two([l0, l1]), SlotStorage::OneInline(rk, _)) => {
+                if rk.as_ref() != l0.0.as_ref() && rk.as_ref() != l1.0.as_ref() {
+                    self.slots = Some(make_one_inline_plus2(
+                        Arc::clone(right_arc),
+                        (Arc::clone(&l0.0), Arc::clone(&l0.1)),
+                        (Arc::clone(&l1.0), Arc::clone(&l1.1)),
+                    ));
+                    return;
+                }
+            }
+            (
+                SlotStorage::OneInlinePlus1 {
+                    inline_index,
+                    base,
+                    extra,
+                },
+                SlotStorage::One([r]),
+            ) => {
+                let ik = inline_parts(base).0.as_ref();
+                if r.0.as_ref() != ik && r.0.as_ref() != extra[0].0.as_ref() {
+                    self.slots = Some(make_one_inline_plus2(
+                        Arc::clone(base),
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                        (Arc::clone(&r.0), Arc::clone(&r.1)),
+                    ));
+                    return;
+                }
+                if r.0.as_ref() == extra[0].0.as_ref() {
+                    self.slots = Some(Arc::new(SlotStorage::OneInlinePlus1 {
+                        inline_index: *inline_index,
+                        base: Arc::clone(base),
+                        extra: [(Arc::clone(&r.0), Arc::clone(&r.1))],
+                    }));
+                    return;
+                }
+            }
+            (SlotStorage::One([l]), SlotStorage::OneInlinePlus1 { base, extra, .. }) => {
+                let ik = inline_parts(base).0.as_ref();
+                if l.0.as_ref() != ik && l.0.as_ref() != extra[0].0.as_ref() {
+                    self.slots = Some(make_one_inline_plus2(
+                        Arc::clone(base),
+                        (Arc::clone(&l.0), Arc::clone(&l.1)),
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                    ));
+                    return;
+                }
+            }
+            (SlotStorage::PairInline(pair), SlotStorage::One([r])) => {
+                let k0 = inline_parts(&pair[0]).0.as_ref();
+                let k1 = inline_parts(&pair[1]).0.as_ref();
+                if r.0.as_ref() != k0 && r.0.as_ref() != k1 {
+                    self.slots = Some(make_pair_inline_plus1(
+                        [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                        (Arc::clone(&r.0), Arc::clone(&r.1)),
+                    ));
+                    return;
+                }
+            }
+            (SlotStorage::One([l]), SlotStorage::PairInline(pair)) => {
+                let k0 = inline_parts(&pair[0]).0.as_ref();
+                let k1 = inline_parts(&pair[1]).0.as_ref();
+                if l.0.as_ref() != k0 && l.0.as_ref() != k1 {
+                    self.slots = Some(make_pair_inline_plus1(
+                        [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                        (Arc::clone(&l.0), Arc::clone(&l.1)),
+                    ));
+                    return;
+                }
+            }
+            (SlotStorage::OneInlinePlus1 { base, extra, .. }, SlotStorage::OneInline(rk, _)) => {
+                let ik = inline_parts(base).0.as_ref();
+                if rk.as_ref() == ik {
+                    self.slots = Some(make_one_inline_plus1(
+                        Arc::clone(right_arc),
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                    ));
+                    return;
+                }
+                if rk.as_ref() == extra[0].0.as_ref() {
+                    let pair = if ik < rk.as_ref() {
+                        [Arc::clone(base), Arc::clone(right_arc)]
+                    } else {
+                        [Arc::clone(right_arc), Arc::clone(base)]
+                    };
+                    self.slots = Some(Arc::new(SlotStorage::PairInline(pair)));
+                    return;
+                }
+                if rk.as_ref() != ik && rk.as_ref() != extra[0].0.as_ref() {
+                    let pair = if ik < rk.as_ref() {
+                        [Arc::clone(base), Arc::clone(right_arc)]
+                    } else {
+                        [Arc::clone(right_arc), Arc::clone(base)]
+                    };
+                    self.slots = Some(make_pair_inline_plus1(
+                        pair,
+                        (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                    ));
+                    return;
+                }
+            }
+            (SlotStorage::OneInline(lk, _), SlotStorage::OneInlinePlus1 { base, extra, .. }) => {
+                let ik = inline_parts(base).0.as_ref();
+                if lk.as_ref() == ik || lk.as_ref() == extra[0].0.as_ref() {
+                    self.slots = Some(Arc::clone(right_arc));
+                    return;
+                }
+                let pair = if lk.as_ref() < ik {
+                    [Arc::clone(left_arc), Arc::clone(base)]
+                } else {
+                    [Arc::clone(base), Arc::clone(left_arc)]
+                };
+                self.slots = Some(make_pair_inline_plus1(
+                    pair,
+                    (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                ));
+                return;
+            }
+            (
+                SlotStorage::OneInlinePlus1 {
+                    base: lb,
+                    extra: le,
+                    ..
+                },
+                SlotStorage::OneInlinePlus1 {
+                    base: rb,
+                    extra: re,
+                    ..
+                },
+            ) => {
+                let lk = inline_parts(lb).0.as_ref();
+                let rk = inline_parts(rb).0.as_ref();
+                let lek = le[0].0.as_ref();
+                let rek = re[0].0.as_ref();
+                if (lk == rk && lek == rek) || (lk == rek && lek == rk) {
+                    self.slots = Some(Arc::clone(right_arc));
+                    return;
+                }
+                if (lek == rk || lek == rek) && lk != rk && lk != rek {
+                    let pair = if lk < rk {
+                        [Arc::clone(lb), Arc::clone(rb)]
+                    } else {
+                        [Arc::clone(rb), Arc::clone(lb)]
+                    };
+                    self.slots = Some(make_pair_inline_plus1(
+                        pair,
+                        (Arc::clone(&re[0].0), Arc::clone(&re[0].1)),
+                    ));
+                    return;
+                }
+                if (lk == rk || lk == rek) && lek != rk && lek != rek {
+                    self.slots = Some(make_one_inline_plus2(
+                        Arc::clone(rb),
+                        (Arc::clone(&le[0].0), Arc::clone(&le[0].1)),
+                        (Arc::clone(&re[0].0), Arc::clone(&re[0].1)),
+                    ));
+                    return;
+                }
+                if lk != rk && lk != rek && lek != rk && lek != rek {
+                    let pair = if lk < rk {
+                        [Arc::clone(lb), Arc::clone(rb)]
+                    } else {
+                        [Arc::clone(rb), Arc::clone(lb)]
+                    };
+                    self.slots = Some(make_pair_inline_plus2(
+                        pair,
+                        (Arc::clone(&le[0].0), Arc::clone(&le[0].1)),
+                        (Arc::clone(&re[0].0), Arc::clone(&re[0].1)),
+                    ));
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let left_promoted = if left_arc.is_inline_backed() {
+            Some(left_arc.promote_to_slots())
+        } else {
+            None
         };
+        let other_promoted = if right_arc.is_inline_backed() {
+            Some(right_arc.promote_to_slots())
+        } else {
+            None
+        };
+        let left = left_promoted
+            .as_deref()
+            .unwrap_or_else(|| left_arc.as_slice());
+        let other_entries = other_promoted
+            .as_deref()
+            .unwrap_or_else(|| right_arc.as_slice());
         let mut merged = Vec::with_capacity(left.len() + other_entries.len());
         let (mut i, mut j) = (0usize, 0usize);
         while i < left.len() && j < other_entries.len() {
@@ -727,38 +1888,15 @@ impl<T: Clone> GraphSlots<T> {
     /// Copies `name`'s slot from `other`, sharing its record. False when
     /// `other` has no such slot.
     pub(crate) fn insert_shared(&mut self, other: &Self, name: &str) -> bool {
-        let Ok(source) = other.position(name) else {
+        let Some(other_storage) = other.slots.as_ref() else {
             return false;
         };
-        let (key, value) = match other.slots.as_deref() {
-            Some(SlotStorage::OneInline(k, v)) => (Arc::clone(k), Arc::new(v.clone())),
-            _ => {
-                let (k, v) = &other.entries()[source];
-                (Arc::clone(k), Arc::clone(v))
-            }
+        let Ok(source) = other_storage.position(name) else {
+            return false;
         };
-        let position = self.position(name);
-        let new_slot = (key, value);
-        if let Ok(i) = position {
-            if matches!(self.slots.as_deref(), Some(SlotStorage::OneInline(..))) {
-                self.slots = Some(Arc::new(SlotStorage::One([new_slot])));
-                return true;
-            }
-            if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
-                unique.as_mut_slice()[i] = new_slot;
-                return true;
-            }
-        }
-        let promoted = self.promote_inline_if_needed();
-        let entries = match promoted.as_ref() {
-            Some(slot) => std::slice::from_ref(slot),
-            None => self.entries(),
-        };
-        self.slots = Some(if entries.is_empty() {
-            Arc::new(SlotStorage::One([new_slot]))
-        } else {
-            build_slot_slice(entries, position, new_slot)
-        });
+        let key = Arc::clone(other_storage.entry_ref(source).0);
+        let record = SlotStorage::slot_record_at(other_storage, source);
+        self.insert_shared_record(&key, record);
         true
     }
     /// Remove a replaced variable without copying its record payload.
@@ -777,9 +1915,269 @@ impl<T: Clone> GraphSlots<T> {
             self.clear();
             return;
         }
-        if let Some(SlotStorage::OneInline(name, _)) = self.slots.as_deref() {
-            if !keep.contains(name.as_ref()) {
-                self.clear();
+        enum RetainAction<T> {
+            Keep,
+            Clear,
+            ReplaceArc(Arc<SlotStorage<T>>),
+            Rewrite(SlotStorage<T>),
+        }
+        if let Some(current) = self.slots.as_ref()
+            && current.is_inline_backed()
+        {
+            let action = match current.as_ref() {
+                SlotStorage::OneInline(name, _) | SlotStorage::AliasedInline(name, _) => {
+                    if keep.contains(name.as_ref()) {
+                        RetainAction::Keep
+                    } else {
+                        RetainAction::Clear
+                    }
+                }
+                SlotStorage::PairInline(pair) => {
+                    let k0 = keep.contains(inline_parts(&pair[0]).0.as_ref());
+                    let k1 = keep.contains(inline_parts(&pair[1]).0.as_ref());
+                    match (k0, k1) {
+                        (true, true) => RetainAction::Keep,
+                        (true, false) => RetainAction::ReplaceArc(Arc::clone(&pair[0])),
+                        (false, true) => RetainAction::ReplaceArc(Arc::clone(&pair[1])),
+                        (false, false) => RetainAction::Clear,
+                    }
+                }
+                SlotStorage::OneInlinePlus1 { base, extra, .. } => {
+                    let keep_inline = keep.contains(inline_parts(base).0.as_ref());
+                    let keep_extra = keep.contains(extra[0].0.as_ref());
+                    match (keep_inline, keep_extra) {
+                        (true, true) => RetainAction::Keep,
+                        (true, false) => RetainAction::ReplaceArc(Arc::clone(base)),
+                        (false, true) => RetainAction::Rewrite(SlotStorage::One([(
+                            Arc::clone(&extra[0].0),
+                            Arc::clone(&extra[0].1),
+                        )])),
+                        (false, false) => RetainAction::Clear,
+                    }
+                }
+                SlotStorage::OneInlinePlus2 { base, extra, .. } => {
+                    let ki = keep.contains(inline_parts(base).0.as_ref());
+                    let k0 = keep.contains(extra[0].0.as_ref());
+                    let k1 = keep.contains(extra[1].0.as_ref());
+                    match (ki, k0, k1) {
+                        (true, true, true) => RetainAction::Keep,
+                        (true, true, false) => {
+                            let base_arc = Arc::clone(base);
+                            let e0 = (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1));
+                            let idx = u8::from(inline_parts(&base_arc).0.as_ref() > e0.0.as_ref());
+                            RetainAction::Rewrite(SlotStorage::OneInlinePlus1 {
+                                inline_index: idx,
+                                base: base_arc,
+                                extra: [e0],
+                            })
+                        }
+                        (true, false, true) => {
+                            let base_arc = Arc::clone(base);
+                            let e1 = (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1));
+                            let idx = u8::from(inline_parts(&base_arc).0.as_ref() > e1.0.as_ref());
+                            RetainAction::Rewrite(SlotStorage::OneInlinePlus1 {
+                                inline_index: idx,
+                                base: base_arc,
+                                extra: [e1],
+                            })
+                        }
+                        (true, false, false) => RetainAction::ReplaceArc(Arc::clone(base)),
+                        (false, true, true) => RetainAction::Rewrite(SlotStorage::Two([
+                            (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                        ])),
+                        (false, true, false) => RetainAction::Rewrite(SlotStorage::One([(
+                            Arc::clone(&extra[0].0),
+                            Arc::clone(&extra[0].1),
+                        )])),
+                        (false, false, true) => RetainAction::Rewrite(SlotStorage::One([(
+                            Arc::clone(&extra[1].0),
+                            Arc::clone(&extra[1].1),
+                        )])),
+                        (false, false, false) => RetainAction::Clear,
+                    }
+                }
+                SlotStorage::PairInlinePlus1 { pair, extra, .. } => {
+                    let k0 = keep.contains(inline_parts(&pair[0]).0.as_ref());
+                    let k1 = keep.contains(inline_parts(&pair[1]).0.as_ref());
+                    let ke = keep.contains(extra.0.as_ref());
+                    match (k0, k1, ke) {
+                        (true, true, true) => RetainAction::Keep,
+                        (true, true, false) => RetainAction::Rewrite(SlotStorage::PairInline([
+                            Arc::clone(&pair[0]),
+                            Arc::clone(&pair[1]),
+                        ])),
+                        (true, false, true) => {
+                            let base_arc = Arc::clone(&pair[0]);
+                            let e = (Arc::clone(&extra.0), Arc::clone(&extra.1));
+                            let idx = u8::from(inline_parts(&base_arc).0.as_ref() > e.0.as_ref());
+                            RetainAction::Rewrite(SlotStorage::OneInlinePlus1 {
+                                inline_index: idx,
+                                base: base_arc,
+                                extra: [e],
+                            })
+                        }
+                        (false, true, true) => {
+                            let base_arc = Arc::clone(&pair[1]);
+                            let e = (Arc::clone(&extra.0), Arc::clone(&extra.1));
+                            let idx = u8::from(inline_parts(&base_arc).0.as_ref() > e.0.as_ref());
+                            RetainAction::Rewrite(SlotStorage::OneInlinePlus1 {
+                                inline_index: idx,
+                                base: base_arc,
+                                extra: [e],
+                            })
+                        }
+                        (true, false, false) => RetainAction::ReplaceArc(Arc::clone(&pair[0])),
+                        (false, true, false) => RetainAction::ReplaceArc(Arc::clone(&pair[1])),
+                        (false, false, true) => RetainAction::Rewrite(SlotStorage::One([(
+                            Arc::clone(&extra.0),
+                            Arc::clone(&extra.1),
+                        )])),
+                        (false, false, false) => RetainAction::Clear,
+                    }
+                }
+                SlotStorage::PairInlinePlus2 { pair, extra, .. } => {
+                    let k0 = keep.contains(inline_parts(&pair[0]).0.as_ref());
+                    let k1 = keep.contains(inline_parts(&pair[1]).0.as_ref());
+                    let ke0 = keep.contains(extra[0].0.as_ref());
+                    let ke1 = keep.contains(extra[1].0.as_ref());
+                    match (k0, k1, ke0, ke1) {
+                        (true, true, true, true) => RetainAction::Keep,
+                        (true, true, true, false) => {
+                            RetainAction::ReplaceArc(make_pair_inline_plus1(
+                                [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                                (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            ))
+                        }
+                        (true, true, false, true) => {
+                            RetainAction::ReplaceArc(make_pair_inline_plus1(
+                                [Arc::clone(&pair[0]), Arc::clone(&pair[1])],
+                                (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                            ))
+                        }
+                        (true, true, false, false) => {
+                            RetainAction::Rewrite(SlotStorage::PairInline([
+                                Arc::clone(&pair[0]),
+                                Arc::clone(&pair[1]),
+                            ]))
+                        }
+                        (true, false, true, true) => {
+                            RetainAction::ReplaceArc(make_one_inline_plus2(
+                                Arc::clone(&pair[0]),
+                                (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                                (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                            ))
+                        }
+                        (false, true, true, true) => {
+                            RetainAction::ReplaceArc(make_one_inline_plus2(
+                                Arc::clone(&pair[1]),
+                                (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                                (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                            ))
+                        }
+                        (true, false, true, false) => {
+                            RetainAction::ReplaceArc(make_one_inline_plus1(
+                                Arc::clone(&pair[0]),
+                                (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            ))
+                        }
+                        (true, false, false, true) => {
+                            RetainAction::ReplaceArc(make_one_inline_plus1(
+                                Arc::clone(&pair[0]),
+                                (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                            ))
+                        }
+                        (false, true, true, false) => {
+                            RetainAction::ReplaceArc(make_one_inline_plus1(
+                                Arc::clone(&pair[1]),
+                                (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            ))
+                        }
+                        (false, true, false, true) => {
+                            RetainAction::ReplaceArc(make_one_inline_plus1(
+                                Arc::clone(&pair[1]),
+                                (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                            ))
+                        }
+                        (true, false, false, false) => {
+                            RetainAction::ReplaceArc(Arc::clone(&pair[0]))
+                        }
+                        (false, true, false, false) => {
+                            RetainAction::ReplaceArc(Arc::clone(&pair[1]))
+                        }
+                        (false, false, true, true) => RetainAction::Rewrite(SlotStorage::Two([
+                            (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            (Arc::clone(&extra[1].0), Arc::clone(&extra[1].1)),
+                        ])),
+                        (false, false, true, false) => RetainAction::Rewrite(SlotStorage::One([(
+                            Arc::clone(&extra[0].0),
+                            Arc::clone(&extra[0].1),
+                        )])),
+                        (false, false, false, true) => RetainAction::Rewrite(SlotStorage::One([(
+                            Arc::clone(&extra[1].0),
+                            Arc::clone(&extra[1].1),
+                        )])),
+                        (false, false, false, false) => RetainAction::Clear,
+                    }
+                }
+                SlotStorage::OneInlinePlusHeap { base, extra, .. } => {
+                    let keep_inline = keep.contains(inline_parts(base).0.as_ref());
+                    if keep_inline && extra.iter().all(|(k, _)| keep.contains(k.as_ref())) {
+                        RetainAction::Keep
+                    } else {
+                        let kept_extra: Vec<Slot<T>> = extra
+                            .iter()
+                            .filter(|(k, _)| keep.contains(k.as_ref()))
+                            .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+                            .collect();
+                        if keep_inline {
+                            match kept_extra.len() {
+                                0 => RetainAction::ReplaceArc(Arc::clone(base)),
+                                1 => {
+                                    let e = kept_extra.into_iter().next().unwrap();
+                                    let base_arc = Arc::clone(base);
+                                    let idx =
+                                        u8::from(inline_parts(&base_arc).0.as_ref() > e.0.as_ref());
+                                    RetainAction::Rewrite(SlotStorage::OneInlinePlus1 {
+                                        inline_index: idx,
+                                        base: base_arc,
+                                        extra: [e],
+                                    })
+                                }
+                                2 => {
+                                    let mut it = kept_extra.into_iter();
+                                    RetainAction::ReplaceArc(make_one_inline_plus2(
+                                        Arc::clone(base),
+                                        it.next().unwrap(),
+                                        it.next().unwrap(),
+                                    ))
+                                }
+                                _ => RetainAction::ReplaceArc(make_one_inline_plus_heap(
+                                    Arc::clone(base),
+                                    kept_extra,
+                                )),
+                            }
+                        } else {
+                            match collect_slot_storage(kept_extra.into_iter()) {
+                                Some(next) => RetainAction::ReplaceArc(next),
+                                None => RetainAction::Clear,
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!("matched inline-backed storage"),
+            };
+            match action {
+                RetainAction::Keep => {}
+                RetainAction::Clear => self.clear(),
+                RetainAction::ReplaceArc(next) => self.slots = Some(next),
+                RetainAction::Rewrite(next) => {
+                    if let Some(unique) = self.slots.as_mut().and_then(Arc::get_mut) {
+                        *unique = next;
+                    } else {
+                        self.slots = Some(Arc::new(next));
+                    }
+                }
             }
             return;
         }
@@ -818,9 +2216,7 @@ impl<T: Clone> GraphSlots<T> {
                         push(b);
                         push(c);
                     }
-                    SlotStorage::OneInline(..) | SlotStorage::Heap(_) => {
-                        unreachable!("matched inline storage")
-                    }
+                    _ => unreachable!("matched inline storage"),
                 }
                 match len {
                     0 => self.slots = None,
@@ -881,60 +2277,48 @@ impl<T: Clone> GraphSlots<T> {
     }
 }
 
-enum GraphSlotIterInner<'a, T> {
-    Inline(Option<(&'a str, &'a T)>),
-    Slice(std::slice::Iter<'a, Slot<T>>),
+pub struct GraphSlotIter<'a, T> {
+    storage: Option<&'a SlotStorage<T>>,
+    index: usize,
+    len: usize,
 }
-
-pub struct GraphSlotIter<'a, T>(GraphSlotIterInner<'a, T>);
 impl<'a, T> Iterator for GraphSlotIter<'a, T> {
     type Item = (&'a str, &'a T);
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.0 {
-            GraphSlotIterInner::Inline(slot) => slot.take(),
-            GraphSlotIterInner::Slice(iter) => iter
-                .next()
-                .map(|(name, value)| (name.as_ref(), value.as_ref())),
+        if self.index >= self.len {
+            return None;
         }
+        let storage = self.storage?;
+        let (name, value) = storage.entry_ref(self.index);
+        self.index += 1;
+        Some((name.as_ref(), value))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        match &self.0 {
-            GraphSlotIterInner::Inline(slot) => {
-                let n = usize::from(slot.is_some());
-                (n, Some(n))
-            }
-            GraphSlotIterInner::Slice(iter) => iter.size_hint(),
-        }
+        let remaining = self.len.saturating_sub(self.index);
+        (remaining, Some(remaining))
     }
 }
 impl<T> ExactSizeIterator for GraphSlotIter<'_, T> {}
 
-enum GraphSlotArcIterInner<'a, T> {
-    Inline(Option<(&'a Arc<str>, &'a T)>),
-    Slice(std::slice::Iter<'a, Slot<T>>),
+pub(crate) struct GraphSlotArcIter<'a, T> {
+    storage: Option<&'a SlotStorage<T>>,
+    index: usize,
+    len: usize,
 }
-
-pub(crate) struct GraphSlotArcIter<'a, T>(GraphSlotArcIterInner<'a, T>);
 impl<'a, T> Iterator for GraphSlotArcIter<'a, T> {
     type Item = (Arc<str>, &'a T);
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.0 {
-            GraphSlotArcIterInner::Inline(slot) => {
-                slot.take().map(|(name, value)| (Arc::clone(name), value))
-            }
-            GraphSlotArcIterInner::Slice(iter) => iter
-                .next()
-                .map(|(name, value)| (Arc::clone(name), value.as_ref())),
+        if self.index >= self.len {
+            return None;
         }
+        let storage = self.storage?;
+        let (name, value) = storage.entry_ref(self.index);
+        self.index += 1;
+        Some((Arc::clone(name), value))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        match &self.0 {
-            GraphSlotArcIterInner::Inline(slot) => {
-                let n = usize::from(slot.is_some());
-                (n, Some(n))
-            }
-            GraphSlotArcIterInner::Slice(iter) => iter.size_hint(),
-        }
+        let remaining = self.len.saturating_sub(self.index);
+        (remaining, Some(remaining))
     }
 }
 impl<T> ExactSizeIterator for GraphSlotArcIter<'_, T> {}
@@ -965,10 +2349,12 @@ impl<T: Clone> IntoIterator for GraphSlots<T> {
                     },
                 };
             }
-            return storage
-                .as_slice()
-                .iter()
-                .map(|(name, value)| (name.as_ref().to_owned(), value.as_ref().clone()))
+            let len = storage.slot_len();
+            return (0..len)
+                .map(|i| {
+                    let (name, value) = storage.entry_ref(i);
+                    (name.as_ref().to_owned(), value.clone())
+                })
                 .collect::<Vec<_>>()
                 .into_iter();
         }
@@ -1262,12 +2648,133 @@ mod tests {
         assert!(Arc::ptr_eq(&shared.iter_arc().next().unwrap().0, &key));
         assert!(matches!(
             shared.slots.as_deref(),
-            Some(SlotStorage::One(..))
+            Some(SlotStorage::OneInline(..))
         ));
         assert_eq!(
             std::mem::size_of::<GraphSlots<()>>(),
             std::mem::size_of::<usize>()
         );
+    }
+
+    #[test]
+    fn inline_backed_fanout_join_alias_and_retain_avoid_cloning_records() {
+        use std::collections::BTreeSet;
+        let clones = Arc::new(AtomicUsize::new(0));
+        let make = |tag: &str| Tracked {
+            payload: tag.to_string(),
+            clones: clones.clone(),
+        };
+        let ka: Arc<str> = Arc::from("a");
+        let kb: Arc<str> = Arc::from("b");
+        let kc: Arc<str> = Arc::from("c");
+
+        let a = GraphSlots::singleton_shared(Arc::clone(&ka), make("va"));
+        let b = GraphSlots::singleton_shared(Arc::clone(&kb), make("vb"));
+        assert!(matches!(
+            a.slots.as_deref(),
+            Some(SlotStorage::OneInline(..))
+        ));
+
+        // extend_shared(OneInline, OneInline) -> PairInline (zero clone)
+        let mut joined = a.clone();
+        joined.extend_shared(&b);
+        assert!(matches!(
+            joined.slots.as_deref(),
+            Some(SlotStorage::PairInline(_))
+        ));
+        assert_eq!(joined.keys().collect::<Vec<_>>(), vec!["a", "b"]);
+        assert!(std::ptr::eq(joined.get("a").unwrap(), a.get("a").unwrap()));
+        assert!(std::ptr::eq(joined.get("b").unwrap(), b.get("b").unwrap()));
+        assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+        // 1-hop & 2-hop fanout preserve OneInline base (zero clone)
+        let fan1 = a.with_replaced_shared_arc("b", None, Arc::new(make("fb")));
+        assert!(matches!(
+            fan1.slots.as_deref(),
+            Some(SlotStorage::OneInlinePlus1 { .. })
+        ));
+        let fan2 = fan1.with_replaced_shared_arc("c", None, Arc::new(make("fc")));
+        assert!(matches!(
+            fan2.slots.as_deref(),
+            Some(SlotStorage::OneInlinePlus2 { .. })
+        ));
+        assert_eq!(fan2.keys().collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert!(std::ptr::eq(fan2.get("a").unwrap(), a.get("a").unwrap()));
+        assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+        // Aliased group-key insertion keeps exact base pointer (zero clone)
+        let mut aliased = GraphSlots::new();
+        aliased.insert_shared_record(&kc, a.get_shared_record("a").unwrap());
+        assert!(matches!(
+            aliased.slots.as_deref(),
+            Some(SlotStorage::AliasedInline(..))
+        ));
+        assert!(std::ptr::eq(aliased.get("c").unwrap(), a.get("a").unwrap()));
+        assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+        // retain_keys shrinks PairInline / OneInlinePlus2 with zero clone
+        let mut shrink_pair = joined.clone();
+        shrink_pair.retain_keys(&BTreeSet::from(["b".to_string()]));
+        assert!(matches!(
+            shrink_pair.slots.as_deref(),
+            Some(SlotStorage::OneInline(..))
+        ));
+        assert!(std::ptr::eq(
+            shrink_pair.get("b").unwrap(),
+            b.get("b").unwrap()
+        ));
+
+        // extend_shared(OneInlinePlus1, OneInlinePlus1) with right-wins collision -> PairInlinePlus1 (zero clone)
+        let mut left_join = a.with_replaced_shared_arc("b", None, Arc::new(make("lb")));
+        let right_join = b.with_replaced_shared_arc("c", None, Arc::new(make("rc")));
+        let clones_before_join = clones.load(Ordering::Relaxed);
+        left_join.extend_shared(&right_join);
+        assert!(matches!(
+            left_join.slots.as_deref(),
+            Some(SlotStorage::PairInlinePlus1 { .. })
+        ));
+        assert_eq!(left_join.keys().collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert!(std::ptr::eq(
+            left_join.get("a").unwrap(),
+            a.get("a").unwrap()
+        ));
+        assert!(std::ptr::eq(
+            left_join.get("b").unwrap(),
+            b.get("b").unwrap()
+        ));
+        assert!(std::ptr::eq(
+            left_join.get("c").unwrap(),
+            right_join.get("c").unwrap()
+        ));
+        assert_eq!(clones.load(Ordering::Relaxed), clones_before_join);
+
+        // Single-slot left shadowed by multi-slot right reuses right Arc with zero clone/alloc.
+        let mut shadowed = a.clone();
+        let right_three = GraphSlots::from(BTreeMap::from([
+            ("a".to_string(), make("ra")),
+            ("b".to_string(), make("rb")),
+            ("c".to_string(), make("rc")),
+        ]));
+        let clones_before_shadow = clones.load(Ordering::Relaxed);
+        shadowed.extend_shared(&right_three);
+        assert!(Arc::ptr_eq(
+            shadowed.slots.as_ref().unwrap(),
+            right_three.slots.as_ref().unwrap()
+        ));
+        assert_eq!(clones.load(Ordering::Relaxed), clones_before_shadow);
+
+        let mut shrink_fan = fan2.clone();
+        shrink_fan.retain_keys(&BTreeSet::from(["a".to_string(), "c".to_string()]));
+        assert!(matches!(
+            shrink_fan.slots.as_deref(),
+            Some(SlotStorage::OneInlinePlus1 { .. })
+        ));
+        assert_eq!(shrink_fan.keys().collect::<Vec<_>>(), vec!["a", "c"]);
+        assert!(std::ptr::eq(
+            shrink_fan.get("a").unwrap(),
+            a.get("a").unwrap()
+        ));
+        assert_eq!(clones.load(Ordering::Relaxed), 0);
     }
 
     #[test]

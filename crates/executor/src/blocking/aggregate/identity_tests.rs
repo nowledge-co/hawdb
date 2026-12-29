@@ -135,9 +135,12 @@ fn shared_records_leave_uncopied_and_charge_each_group_once() {
             let rows = many.rows.unwrap();
             assert_eq!(rows.len(), 1, "{context}");
             if graph_keys == GraphGroupKeys::Slots {
-                let record = rows[0].nodes.get_shared("n").expect("slot output");
+                let record = rows[0].nodes.get_shared_record("n").expect("slot output");
                 assert!(
-                    Arc::ptr_eq(record, first.nodes.get_shared("n").unwrap()),
+                    crate::binding::SharedGraphRecord::ptr_eq(
+                        &record,
+                        &first.nodes.get_shared_record("n").unwrap()
+                    ),
                     "{context}"
                 );
                 assert!(!rows[0].values.contains_key("n"), "{context}");
@@ -252,9 +255,13 @@ fn spill_key_codec_round_trips_records_and_refuses_misplaced_slots() {
     });
     let key = vec![
         GroupKeyValue::Value(Value::Null),
-        GroupKeyValue::Node(Arc::clone(&node)),
+        GroupKeyValue::Node(crate::binding::SharedGraphRecord::from_arc(Arc::clone(
+            &node,
+        ))),
         GroupKeyValue::Value(Value::List(vec![Value::Null])),
-        GroupKeyValue::Relationship(Arc::clone(&relationship)),
+        GroupKeyValue::Relationship(crate::binding::SharedGraphRecord::from_arc(Arc::clone(
+            &relationship,
+        ))),
     ];
     let encoded = compact::encode_compact_group_binding(key.clone(), vec![AggregateInput::Present]);
     // Through the spill file codec, as a run writes and reads it.
