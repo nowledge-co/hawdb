@@ -377,9 +377,7 @@ fn in_memory_build_drain_retains_vec_and_hashmap_capacity_in_shared_ledger_until
             "bucket-{:04}-padding",
             idx / 4
         ))]);
-        let row = BoundRow {
-            bindings: Vec::new(),
-        };
+        let row = BoundRow::default();
         let key_hash = build.hash_owned_key(&key);
         let charges = build.entry_charges(key_hash, &key, &row);
         if !build.can_insert(charges.total(), None) {
@@ -561,39 +559,13 @@ fn borrowed_probe_key_matches_owned_hash_composite_null_cross_domain_collision_a
     let k1 = RelationalKey(vec![RelationalValue::BigInt(1)]);
     let k2 = RelationalKey(vec![RelationalValue::BigInt(2)]);
     let forced_hash = 0x1234_5678_9abc_def0_u64;
-    let c1 = build.entry_charges(
-        forced_hash,
-        &k1,
-        &BoundRow {
-            bindings: Vec::new(),
-        },
-    );
+    let c1 = build.entry_charges(forced_hash, &k1, &BoundRow::default());
     build
-        .insert(
-            forced_hash,
-            k1.clone(),
-            BoundRow {
-                bindings: Vec::new(),
-            },
-            c1,
-        )
+        .insert(forced_hash, k1.clone(), BoundRow::default(), c1)
         .unwrap();
-    let c2 = build.entry_charges(
-        forced_hash,
-        &k2,
-        &BoundRow {
-            bindings: Vec::new(),
-        },
-    );
+    let c2 = build.entry_charges(forced_hash, &k2, &BoundRow::default());
     build
-        .insert(
-            forced_hash,
-            k2.clone(),
-            BoundRow {
-                bindings: Vec::new(),
-            },
-            c2,
-        )
+        .insert(forced_hash, k2.clone(), BoundRow::default(), c2)
         .unwrap();
     match build.table.get(&forced_hash).unwrap() {
         HashJoinSlot::Collided { buckets, .. } => assert_eq!(buckets.len(), 2),

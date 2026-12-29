@@ -163,15 +163,13 @@ pub(super) fn execute_ordered_index_projection<'a>(
                 fast_output_rows = fast_output_rows.saturating_add(1);
                 continue;
             }
-            let bound = BoundRow {
-                bindings: vec![Binding {
-                    binding: BindingId::new(0),
-                    table: &select.from_table().name,
-                    qualifier: base_qualifier,
-                    schema: base_schema,
-                    row: Some(row),
-                }],
-            };
+            let bound = BoundRow::single(Binding {
+                binding: BindingId::new(0),
+                table: &select.from_table().name,
+                qualifier: base_qualifier,
+                schema: base_schema,
+                row: Some(row),
+            });
             let _copies = super::projection_memory::admit_ordinary(
                 select,
                 &bound,

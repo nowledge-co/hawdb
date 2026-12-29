@@ -254,15 +254,13 @@ fn flush_batched_index_join_rows<'a>(
                     continue;
                 }
             }
-            let bound = BoundRow {
-                bindings: vec![Binding {
-                    binding: right_relation.binding,
-                    table: &right_relation.table,
-                    qualifier: &right_relation.qualifier,
-                    schema,
-                    row: Some(row),
-                }],
-            };
+            let bound = BoundRow::single(Binding {
+                binding: right_relation.binding,
+                table: &right_relation.table,
+                qualifier: &right_relation.qualifier,
+                schema,
+                row: Some(row),
+            });
             if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
                 let mut keep = true;
                 for predicate in &right_relation.pushed_predicates {
@@ -300,7 +298,7 @@ fn flush_batched_index_join_rows<'a>(
                 ));
             };
             let mut combined = left_row.clone();
-            combined.bindings.extend(null_right.bindings.clone());
+            combined.bindings.append_cloned(&null_right.bindings);
             output_schema.ensure_matches(combined.schema_bindings())?;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
             if !visit(combined)? {
@@ -316,7 +314,7 @@ fn flush_batched_index_join_rows<'a>(
         for right_row in rows {
             pipeline.borrow_mut().account_candidate_work()?;
             let mut combined = left_row.clone();
-            combined.bindings.extend(right_row.bindings.clone());
+            combined.bindings.append_cloned(&right_row.bindings);
             let mut predicates_match = true;
             for predicate in predicates {
                 if predicate_truth(predicate, &combined, parameters)? != Some(true) {
@@ -341,7 +339,7 @@ fn flush_batched_index_join_rows<'a>(
                 ));
             };
             let mut combined = left_row.clone();
-            combined.bindings.extend(null_right.bindings.clone());
+            combined.bindings.append_cloned(&null_right.bindings);
             output_schema.ensure_matches(combined.schema_bindings())?;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
             if !visit(combined)? {

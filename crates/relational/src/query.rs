@@ -801,7 +801,7 @@ pub fn execute_relational_query_sql_with_runtime<'a, R: RelationalQueryStoreRead
 }
 
 #[derive(Clone)]
-struct Binding<'a> {
+pub(super) struct Binding<'a> {
     binding: BindingId,
     table: &'a str,
     qualifier: &'a str,
@@ -822,9 +822,266 @@ impl Binding<'_> {
     }
 }
 
+const INLINE_BOUND_ROW_BINDINGS: usize = 2;
+
+#[derive(Clone, Default)]
+pub(super) struct BoundRowBindings<'a> {
+    inline: [Option<Binding<'a>>; INLINE_BOUND_ROW_BINDINGS],
+    extra: Vec<Binding<'a>>,
+}
+
+impl<'a> BoundRowBindings<'a> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn single(binding: Binding<'a>) -> Self {
+        Self {
+            inline: [Some(binding), None],
+            extra: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inline: [None, None],
+            extra: Vec::with_capacity(capacity.saturating_sub(INLINE_BOUND_ROW_BINDINGS)),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        usize::from(self.inline[0].is_some())
+            + usize::from(self.inline[1].is_some())
+            + self.extra.len()
+    }
+
+    pub(super) fn extra_capacity(&self) -> usize {
+        self.extra.capacity()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, binding: Binding<'a>) {
+        if self.inline[0].is_none() {
+            self.inline[0] = Some(binding);
+        } else if self.inline[1].is_none() {
+            self.inline[1] = Some(binding);
+        } else {
+            self.extra.push(binding);
+        }
+    }
+
+    #[inline]
+    pub(super) fn combine(left: &Self, right: &Self) -> Self {
+        if left.extra.is_empty()
+            && right.extra.is_empty()
+            && let ([Some(l0), None], [Some(r0), None]) = (&left.inline, &right.inline)
+        {
+            return Self {
+                inline: [Some(l0.clone()), Some(r0.clone())],
+                extra: Vec::new(),
+            };
+        }
+        let mut combined = Self::with_capacity(left.len().saturating_add(right.len()));
+        combined.extend(left.iter().cloned());
+        combined.extend(right.iter().cloned());
+        combined
+    }
+
+    #[inline]
+    pub(super) fn append_cloned(&mut self, other: &Self) {
+        let inline_free =
+            usize::from(self.inline[0].is_none()) + usize::from(self.inline[1].is_none());
+        let overflow = other.len().saturating_sub(inline_free);
+        if overflow > 0 {
+            self.extra.reserve_exact(overflow);
+        }
+        for binding in other.iter() {
+            self.push(binding.clone());
+        }
+    }
+
+    pub(super) fn iter(&self) -> BoundRowBindingsIter<'a, '_> {
+        BoundRowBindingsIter {
+            bindings: self,
+            index: 0,
+            remaining: self.len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reverse(&mut self) {
+        let mut all: Vec<_> = std::mem::take(self).into_iter().collect();
+        all.reverse();
+        for binding in all {
+            self.push(binding);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pop(&mut self) -> Option<Binding<'a>> {
+        if let Some(binding) = self.extra.pop() {
+            return Some(binding);
+        }
+        if let Some(binding) = self.inline[1].take() {
+            return Some(binding);
+        }
+        self.inline[0].take()
+    }
+}
+
+impl<'a> Extend<Binding<'a>> for BoundRowBindings<'a> {
+    fn extend<T: IntoIterator<Item = Binding<'a>>>(&mut self, iter: T) {
+        for binding in iter {
+            self.push(binding);
+        }
+    }
+}
+
+impl<'a> std::ops::Index<usize> for BoundRowBindings<'a> {
+    type Output = Binding<'a>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match index {
+            0 => self.inline[0]
+                .as_ref()
+                .expect("binding index 0 out of bounds"),
+            1 => self.inline[1]
+                .as_ref()
+                .expect("binding index 1 out of bounds"),
+            _ => &self.extra[index - INLINE_BOUND_ROW_BINDINGS],
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> std::ops::IndexMut<usize> for BoundRowBindings<'a> {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match index {
+            0 => self.inline[0]
+                .as_mut()
+                .expect("binding index 0 out of bounds"),
+            1 => self.inline[1]
+                .as_mut()
+                .expect("binding index 1 out of bounds"),
+            _ => &mut self.extra[index - INLINE_BOUND_ROW_BINDINGS],
+        }
+    }
+}
+
+pub(super) struct BoundRowBindingsIter<'a, 'b> {
+    bindings: &'b BoundRowBindings<'a>,
+    index: usize,
+    remaining: usize,
+}
+
+impl<'a, 'b> Iterator for BoundRowBindingsIter<'a, 'b> {
+    type Item = &'b Binding<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let item = match self.index {
+            0 => self.bindings.inline[0].as_ref(),
+            1 => self.bindings.inline[1].as_ref(),
+            _ => self
+                .bindings
+                .extra
+                .get(self.index - INLINE_BOUND_ROW_BINDINGS),
+        }?;
+        self.index += 1;
+        self.remaining -= 1;
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for BoundRowBindingsIter<'_, '_> {}
+
+pub(super) struct BoundRowBindingsIntoIter<'a> {
+    inline: [Option<Binding<'a>>; INLINE_BOUND_ROW_BINDINGS],
+    inline_index: usize,
+    extra: std::vec::IntoIter<Binding<'a>>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for BoundRowBindingsIntoIter<'a> {
+    type Item = Binding<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        while self.inline_index < INLINE_BOUND_ROW_BINDINGS {
+            let index = self.inline_index;
+            self.inline_index += 1;
+            if let Some(binding) = self.inline[index].take() {
+                self.remaining -= 1;
+                return Some(binding);
+            }
+        }
+        let item = self.extra.next()?;
+        self.remaining -= 1;
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for BoundRowBindingsIntoIter<'_> {}
+
+impl<'a> IntoIterator for BoundRowBindings<'a> {
+    type Item = Binding<'a>;
+    type IntoIter = BoundRowBindingsIntoIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let remaining = self.len();
+        BoundRowBindingsIntoIter {
+            inline: self.inline,
+            inline_index: 0,
+            extra: self.extra.into_iter(),
+            remaining,
+        }
+    }
+}
+
+impl<'a, 'b> IntoIterator for &'b BoundRowBindings<'a> {
+    type Item = &'b Binding<'a>;
+    type IntoIter = BoundRowBindingsIter<'a, 'b>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct BoundRow<'a> {
-    bindings: Vec<Binding<'a>>,
+    bindings: BoundRowBindings<'a>,
+}
+
+impl<'a> BoundRow<'a> {
+    #[inline]
+    pub(super) fn single(binding: Binding<'a>) -> Self {
+        Self {
+            bindings: BoundRowBindings::single(binding),
+        }
+    }
+
+    #[inline]
+    pub(super) fn combine(left: &Self, right: &Self) -> Self {
+        Self {
+            bindings: BoundRowBindings::combine(&left.bindings, &right.bindings),
+        }
+    }
 }
 
 type SubqueryEvaluatorFn<'a> = dyn for<'row> FnMut(&BoundRow<'row>) -> Result<Option<bool>> + 'a;

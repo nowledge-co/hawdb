@@ -422,15 +422,13 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                             }
                         }
                     }
-                    let bound = BoundRow {
-                        bindings: vec![Binding {
-                            binding: relation.binding,
-                            table: &relation.table,
-                            qualifier: &relation.qualifier,
-                            schema,
-                            row: Some(row),
-                        }],
-                    };
+                    let bound = BoundRow::single(Binding {
+                        binding: relation.binding,
+                        table: &relation.table,
+                        qualifier: &relation.qualifier,
+                        schema,
+                        row: Some(row),
+                    });
                     if bound_pushed.is_none() {
                         for predicate in &relation.pushed_predicates {
                             if predicate_truth(predicate, &bound, parameters)? != Some(true) {
@@ -728,15 +726,13 @@ pub(super) fn visit_relational_rows<'a>(
             visit_joined_row(
                 scan,
                 0,
-                BoundRow {
-                    bindings: vec![Binding {
-                        binding: BindingId::new(0),
-                        table: &select.from_table().name,
-                        qualifier: base_qualifier,
-                        schema: base_schema,
-                        row: Some(row),
-                    }],
-                },
+                BoundRow::single(Binding {
+                    binding: BindingId::new(0),
+                    table: &select.from_table().name,
+                    qualifier: base_qualifier,
+                    schema: base_schema,
+                    row: Some(row),
+                }),
                 pipeline,
                 visit,
             )
@@ -947,7 +943,7 @@ pub(super) fn with_typed_locator_bound_row_mode<'a, T>(
 ) -> Result<T> {
     locator_layout.validate(locator)?;
     let mut bound = BoundRow {
-        bindings: Vec::with_capacity(locator.rows().len()),
+        bindings: super::BoundRowBindings::with_capacity(locator.rows().len()),
     };
     for (binding, locator) in locator_layout.bindings.iter().zip(locator.rows()) {
         let row = match locator {

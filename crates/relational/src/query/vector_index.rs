@@ -402,15 +402,13 @@ pub fn collect_vector_eligible_domain<'query, R: RelationalQueryStoreReader>(
             .saturating_add(qualifier.len())
             .saturating_add(4096),
     )?;
-    let empty = BoundRow {
-        bindings: vec![Binding {
-            binding: BindingId::new(0),
-            table,
-            qualifier,
-            schema,
-            row: None,
-        }],
-    };
+    let empty = BoundRow::single(Binding {
+        binding: BindingId::new(0),
+        table,
+        qualifier,
+        schema,
+        row: None,
+    });
     let (source_selection, _) =
         partition_candidate_selection(select, schema, qualifier, execution.state);
     // The generated distance column does not exist in this input schema.
@@ -449,15 +447,13 @@ pub fn collect_vector_eligible_domain<'query, R: RelationalQueryStoreReader>(
         domain.observe_input()?;
         let _row_memory =
             account.reserve(row.resident_bytes().saturating_mul(4).saturating_add(4096))?;
-        let binding = BoundRow {
-            bindings: vec![Binding {
-                binding: BindingId::new(0),
-                table,
-                qualifier,
-                schema,
-                row: Some(row),
-            }],
-        };
+        let binding = BoundRow::single(Binding {
+            binding: BindingId::new(0),
+            table,
+            qualifier,
+            schema,
+            row: Some(row),
+        });
         let _scratch = source_selection
             .as_ref()
             .map(|predicate| {
@@ -721,15 +717,13 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
         partition_candidate_selection(select, &ephemeral_schema, qualifier, execution.state)
     };
     if let Some(predicate) = hydration_selection.as_ref() {
-        let empty = BoundRow {
-            bindings: vec![Binding {
-                binding: BindingId::new(0),
-                table,
-                qualifier,
-                schema: &ephemeral_schema,
-                row: None,
-            }],
-        };
+        let empty = BoundRow::single(Binding {
+            binding: BindingId::new(0),
+            table,
+            qualifier,
+            schema: &ephemeral_schema,
+            row: None,
+        });
         let _memory = projection_memory::admit_predicate(predicate, &empty, parameters, &account)?;
         let _bound = BoundStreamingPredicate::bind(
             predicate,
@@ -785,15 +779,13 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
         let row_bytes = row.resident_bytes().saturating_mul(2).saturating_add(256);
         let row = row.with_vector_distance(distance_ordinal, distance);
         if let Some(predicate) = hydration_selection.as_ref() {
-            let binding = BoundRow {
-                bindings: vec![Binding {
-                    binding: BindingId::new(0),
-                    table,
-                    qualifier,
-                    schema: &ephemeral_schema,
-                    row: Some(row),
-                }],
-            };
+            let binding = BoundRow::single(Binding {
+                binding: BindingId::new(0),
+                table,
+                qualifier,
+                schema: &ephemeral_schema,
+                row: Some(row),
+            });
             let _scratch = projection_memory::admit_predicate(
                 predicate,
                 &binding,
@@ -915,15 +907,13 @@ pub(super) fn execute_ranked_select<R: RelationalQueryStoreReader>(
     let qualifier = select.from_alias.as_deref().unwrap_or(score.function);
     // Bind even when the candidate stream is empty; invalid names must not
     // become data-dependent successes.
-    let empty = BoundRow {
-        bindings: vec![Binding {
-            binding: BindingId::new(0),
-            table,
-            qualifier,
-            schema: &schema,
-            row: None,
-        }],
-    };
+    let empty = BoundRow::single(Binding {
+        binding: BindingId::new(0),
+        table,
+        qualifier,
+        schema: &schema,
+        row: None,
+    });
     {
         let _memory = projection_memory::admit(select, &empty, parameters, &account)?;
         let mut empty_projection = project_bound_row(&empty, &select.projection, parameters)?;
@@ -1090,15 +1080,13 @@ impl BindingBatchSource<()> for CandidateRows<'_> {
             let _row_memory =
                 account.reserve(row.resident_bytes().saturating_mul(2).saturating_add(8192))?;
             let row = row.with_vector_distance(self.schema.columns.len() - 1, distance);
-            let binding = BoundRow {
-                bindings: vec![Binding {
-                    binding: BindingId::new(0),
-                    table: self.table,
-                    qualifier: self.qualifier,
-                    schema: self.schema,
-                    row: Some(row),
-                }],
-            };
+            let binding = BoundRow::single(Binding {
+                binding: BindingId::new(0),
+                table: self.table,
+                qualifier: self.qualifier,
+                schema: self.schema,
+                row: Some(row),
+            });
             let _projection_memory =
                 projection_memory::admit(self.select, &binding, self.parameters, &account)?;
             if let Some(predicate) = residual_selection(self.select)

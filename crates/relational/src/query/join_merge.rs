@@ -152,7 +152,7 @@ pub(super) fn visit_index_merge_join<'a>(
         for (_, right_row) in &right_rows[active_right_range.clone()] {
             pipeline.borrow_mut().account_candidate_work()?;
             let mut combined = left_row.clone();
-            combined.bindings.extend(right_row.bindings.clone());
+            combined.bindings.append_cloned(&right_row.bindings);
             let mut predicates_match = true;
             for predicate in predicates {
                 if predicate_truth(predicate, &combined, parameters)? != Some(true) {
