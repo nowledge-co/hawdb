@@ -104,19 +104,25 @@ impl GraphStore {
     /// materialization of a canonical node share it, so a resident index
     /// always covers every resident node (#2019, #2040).
     fn add_node_to_resident_indexes(&mut self, catalog: &Catalog, node: &NodeRecord) {
-        for label_id in &node.labels {
-            for (property, value) in &node.properties {
-                if !catalog.has_scalar_property_index(*label_id, property) {
-                    continue;
-                }
-                self.property_index
-                    .entry_or_default((
-                        *label_id,
-                        self.property_name_interner.intern(property),
-                        value.clone(),
-                    ))
-                    .insert(node.id);
+        // Iterate declared scalar indexes directly instead of probing
+        // `catalog.has_scalar_property_index` per property, which allocates a
+        // `String` twice per property even when no index exists (#2161).
+        for index in catalog.property_indexes() {
+            if !matches!(index.kind, IndexKind::Equality | IndexKind::Range)
+                || !node.labels.contains(&index.label_id)
+            {
+                continue;
             }
+            let Some(value) = node.properties.get(&index.property) else {
+                continue;
+            };
+            self.property_index
+                .entry_or_default((
+                    index.label_id,
+                    self.property_name_interner.intern(&index.property),
+                    value.clone(),
+                ))
+                .insert(node.id);
         }
         self.add_node_to_composite_property_indexes(catalog, node);
         self.add_node_to_full_text_property_indexes(catalog, node);
