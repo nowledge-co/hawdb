@@ -541,6 +541,30 @@ fn window_functions_match_pg18() {
         ]
     );
 
+    // Lazy default evaluation for LAG/LEAD: unused default must not error, used default must error
+    database
+        .query_sql("CREATE TABLE lag_lazy (x BIGINT PRIMARY KEY, z BIGINT NOT NULL)")
+        .unwrap();
+    database
+        .query_sql("INSERT INTO lag_lazy VALUES (42, 0), (43, 0)")
+        .unwrap();
+    let lazy_lag = database
+        .query_sql("SELECT LAG(x, 0, 1 / z) OVER (ORDER BY x) AS v FROM lag_lazy ORDER BY x")
+        .unwrap();
+    assert_eq!(lazy_lag.rows[0]["v"], Value::Int(42));
+    assert_eq!(lazy_lag.rows[1]["v"], Value::Int(43));
+    let lazy_lead = database
+        .query_sql("SELECT LEAD(x, 0, 1 / z) OVER (ORDER BY x) AS v FROM lag_lazy ORDER BY x")
+        .unwrap();
+    assert_eq!(lazy_lead.rows[0]["v"], Value::Int(42));
+    assert_eq!(lazy_lead.rows[1]["v"], Value::Int(43));
+    assert!(database
+        .query_sql("SELECT LAG(x, 1, 1 / z) OVER (ORDER BY x) FROM lag_lazy")
+        .is_err());
+    assert!(database
+        .query_sql("SELECT LEAD(x, 1, 1 / z) OVER (ORDER BY x) FROM lag_lazy")
+        .is_err());
+
     // PG 18.0 errors: missing OVER, window in WHERE, nested window
     assert!(database
         .query_sql("SELECT ROW_NUMBER() FROM empsalary")

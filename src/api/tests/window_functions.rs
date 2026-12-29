@@ -356,3 +356,70 @@ fn window_functions_explain_empty_table_and_pg18_rejection_guards() {
         );
     }
 }
+
+#[test]
+fn lag_and_lead_evaluate_default_lazily_only_when_out_of_range() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE t (x BIGINT PRIMARY KEY, z BIGINT NOT NULL)")
+        .unwrap();
+    db.query_sql("INSERT INTO t VALUES (42, 0), (43, 0)")
+        .unwrap();
+
+    // Unused defaults with offset 0 must not trigger runtime division by zero.
+    for sql in [
+        "SELECT LAG(x, 0, 1 / z) OVER (ORDER BY x) AS v FROM t ORDER BY x",
+        "SELECT LEAD(x, 0, 1 / z) OVER (ORDER BY x) AS v FROM t ORDER BY x",
+    ] {
+        let out = db.query_sql(sql).unwrap();
+        assert_eq!(out.rows.len(), 2, "{sql}");
+        assert_eq!(out.rows[0]["v"], Value::Int(42), "{sql}");
+        assert_eq!(out.rows[1]["v"], Value::Int(43), "{sql}");
+    }
+
+    // Static type validation still rejects incompatible defaults even when offset = 0.
+    assert!(db
+        .query_sql("SELECT LAG(x, 0, 'bad') OVER (ORDER BY x) FROM t")
+        .is_err());
+    assert!(db
+        .query_sql("SELECT LEAD(x, 0, 'bad') OVER (ORDER BY x) FROM t")
+        .is_err());
+
+    // Partial out-of-range: only the out-of-range row evaluates its default.
+    db.query_sql("CREATE TABLE partial_lag (x BIGINT PRIMARY KEY, z BIGINT NOT NULL)")
+        .unwrap();
+    db.query_sql("INSERT INTO partial_lag VALUES (1, 2), (2, 0)")
+        .unwrap();
+    let lag_partial = db
+        .query_sql("SELECT LAG(x, 1, 10 / z) OVER (ORDER BY x) AS v FROM partial_lag ORDER BY x")
+        .unwrap();
+    assert_eq!(lag_partial.rows[0]["v"], Value::Int(5));
+    assert_eq!(lag_partial.rows[1]["v"], Value::Int(1));
+
+    db.query_sql("CREATE TABLE partial_lead (x BIGINT PRIMARY KEY, z BIGINT NOT NULL)")
+        .unwrap();
+    db.query_sql("INSERT INTO partial_lead VALUES (1, 0), (2, 2)")
+        .unwrap();
+    let lead_partial = db
+        .query_sql("SELECT LEAD(x, 1, 10 / z) OVER (ORDER BY x) AS v FROM partial_lead ORDER BY x")
+        .unwrap();
+    assert_eq!(lead_partial.rows[0]["v"], Value::Int(2));
+    assert_eq!(lead_partial.rows[1]["v"], Value::Int(5));
+
+    // Control: when the default IS needed on a row with z = 0, both LAG and LEAD must error.
+    let lag_err = db
+        .query_sql("SELECT LAG(x, 1, 1 / z) OVER (ORDER BY x) FROM t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        lag_err.to_ascii_lowercase().contains("zero"),
+        "expected division by zero error for LAG, got: {lag_err}"
+    );
+    let lead_err = db
+        .query_sql("SELECT LEAD(x, 1, 1 / z) OVER (ORDER BY x) FROM t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        lead_err.to_ascii_lowercase().contains("zero"),
+        "expected division by zero error for LEAD, got: {lead_err}"
+    );
+}

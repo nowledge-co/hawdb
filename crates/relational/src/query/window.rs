@@ -688,12 +688,13 @@ fn evaluate_window_call(
             partitions
         };
 
-    // 4) Evaluate LAG/LEAD arguments once per row if needed
-    let (lag_values, lag_offsets, lag_defaults) = match call.function {
+    // 4) Evaluate LAG/LEAD value and offset arguments once per row if needed.
+    //    Default expressions are evaluated lazily in step 5 only when a row's
+    //    target index falls outside the partition (matching PostgreSQL).
+    let (lag_values, lag_offsets, observed_val_type) = match call.function {
         SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead => {
             let mut values = Vec::with_capacity(n);
             let mut offsets = call.arguments.get(1).map(|_| Vec::with_capacity(n));
-            let mut defaults = call.arguments.get(2).map(|_| Vec::with_capacity(n));
             let mut observed_type = expected_val_type;
             for row_bindings in input_rows {
                 hawdb_executor::pipeline::runtime_checkpoint(task)?;
@@ -718,23 +719,10 @@ fn evaluate_window_call(
                         }
                     }
                 }
-                if let (Some(default_expr), Some(defaults_vec)) =
-                    (call.arguments.get(2), defaults.as_mut())
-                {
-                    let raw_default =
-                        evaluate_projection_expression(default_expr, &bound, parameters)?;
-                    defaults_vec.push(raw_default);
-                }
             }
-            if let Some(defaults_vec) = defaults.as_mut() {
-                for item in defaults_vec.iter_mut() {
-                    let owned = std::mem::replace(item, RelationalValue::Null);
-                    *item = coerce_window_default(observed_type, owned)?;
-                }
-            }
-            (Some(values), offsets, defaults)
+            (Some(values), offsets, observed_type)
         }
-        _ => (None, None, None),
+        _ => (None, None, expected_val_type),
     };
 
     // 5) Compute window output per partition
@@ -790,8 +778,11 @@ fn evaluate_window_call(
                     };
                     if target >= 0 && (target as usize) < part.len() {
                         results[row_idx] = values[part[target as usize]].clone();
-                    } else if let Some(defaults) = lag_defaults.as_ref() {
-                        results[row_idx] = defaults[row_idx].clone();
+                    } else if let Some(default_expr) = call.arguments.get(2) {
+                        let bound = build_bound_row(layouts, &input_rows[row_idx], None, None);
+                        let raw_default =
+                            evaluate_projection_expression(default_expr, &bound, parameters)?;
+                        results[row_idx] = coerce_window_default(observed_val_type, raw_default)?;
                     } else {
                         results[row_idx] = RelationalValue::Null;
                     }
