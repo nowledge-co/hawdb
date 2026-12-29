@@ -17,9 +17,6 @@ enum SlotStorage<T> {
     /// `(Arc<str>, T)` is 72 B for `NodeRecord` and `RelRecord`, matching
     /// `Three([Slot<T>; 3])` so multi-slot storage does not grow.
     OneInline(Arc<str>, T),
-    /// Single inline-backed slot exposed under a different `Arc<str>` key
-    /// (e.g. aliased `GROUP BY` output or spill slot) with zero `T` clone.
-    AliasedInline(Arc<str>, Arc<SlotStorage<T>>),
     /// Two `OneInline` bases in sorted key order, avoiding both `Arc<T>`
     /// allocation and `T` clone on joins like `gm_hash_join_basic`.
     PairInline([Arc<SlotStorage<T>>; 2]),
@@ -130,6 +127,24 @@ impl<T> SharedGraphRecord<T> {
     #[inline]
     pub(crate) fn ptr_eq(left: &Self, right: &Self) -> bool {
         std::ptr::eq(left.deref(), right.deref())
+    }
+
+    #[inline]
+    pub(crate) fn retained_overhead_bytes(&self) -> usize {
+        let word = std::mem::size_of::<usize>();
+        match &self.0 {
+            SharedGraphRecordInner::Shared(_) => 2 * word,
+            SharedGraphRecordInner::Inline(base) => {
+                let key_len = inline_parts(base).0.len();
+                let storage_extra =
+                    std::mem::size_of::<SlotStorage<T>>().saturating_sub(std::mem::size_of::<T>());
+                // Outer `ArcInner<SlotStorage<T>>` header (2*w) + container bytes
+                // beyond `size_of::<T>()` + embedded `OneInline` `Arc<str>` header/rounding (3*w) + key bytes.
+                (5 * word)
+                    .saturating_add(storage_extra)
+                    .saturating_add(key_len)
+            }
+        }
     }
 
     #[inline]
@@ -273,7 +288,6 @@ impl<T> SlotStorage<T> {
         matches!(
             self,
             Self::OneInline(..)
-                | Self::AliasedInline(..)
                 | Self::PairInline(..)
                 | Self::OneInlinePlus1 { .. }
                 | Self::OneInlinePlus2 { .. }
@@ -286,7 +300,7 @@ impl<T> SlotStorage<T> {
     #[inline]
     fn slot_len(&self) -> usize {
         match self {
-            Self::OneInline(..) | Self::AliasedInline(..) | Self::One(_) => 1,
+            Self::OneInline(..) | Self::One(_) => 1,
             Self::PairInline(_) | Self::OneInlinePlus1 { .. } | Self::Two(_) => 2,
             Self::OneInlinePlus2 { .. } | Self::PairInlinePlus1 { .. } | Self::Three(_) => 3,
             Self::PairInlinePlus2 { .. } => 4,
@@ -299,7 +313,6 @@ impl<T> SlotStorage<T> {
     fn entry_ref(&self, index: usize) -> (&Arc<str>, &T) {
         match self {
             Self::OneInline(key, value) => (key, value),
-            Self::AliasedInline(key, base) => (key, inline_parts(base).1),
             Self::PairInline(pair) => inline_parts(&pair[index]),
             Self::OneInlinePlus1 {
                 inline_index,
@@ -376,9 +389,6 @@ impl<T> SlotStorage<T> {
         match storage.as_ref() {
             Self::OneInline(..) => {
                 SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(storage)))
-            }
-            Self::AliasedInline(_, base) => {
-                SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
             }
             Self::PairInline(pair) => {
                 SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(&pair[index])))
@@ -463,7 +473,6 @@ impl<T> SlotStorage<T> {
     fn as_slice(&self) -> &[Slot<T>] {
         match self {
             Self::OneInline(..)
-            | Self::AliasedInline(..)
             | Self::PairInline(..)
             | Self::OneInlinePlus1 { .. }
             | Self::OneInlinePlus2 { .. }
@@ -481,7 +490,6 @@ impl<T> SlotStorage<T> {
     fn as_mut_slice(&mut self) -> &mut [Slot<T>] {
         match self {
             Self::OneInline(..)
-            | Self::AliasedInline(..)
             | Self::PairInline(..)
             | Self::OneInlinePlus1 { .. }
             | Self::OneInlinePlus2 { .. }
@@ -527,9 +535,6 @@ impl<T> SlotStorage<T> {
         let mut out = Vec::with_capacity(len);
         match self {
             Self::OneInline(key, value) => out.push((Arc::clone(key), Arc::new(value.clone()))),
-            Self::AliasedInline(key, base) => {
-                out.push((Arc::clone(key), Arc::new(inline_parts(base).1.clone())));
-            }
             Self::PairInline(pair) => {
                 for base in pair {
                     let (key, value) = inline_parts(base);
@@ -640,21 +645,75 @@ pub struct GraphSlots<T> {
 // Keep GraphSlots a thin pointer so Binding does not grow (hawdb#2822 R1).
 const _: () = assert!(std::mem::size_of::<GraphSlots<()>>() == std::mem::size_of::<usize>());
 
-const fn slot_storage_retained_upper_bound<T>(entries: usize) -> usize {
+const fn max_usize(left: usize, right: usize) -> usize {
+    if left > right {
+        left
+    } else {
+        right
+    }
+}
+
+const fn flat_slot_storage_retained_bytes<T>(entries: usize, heap_slots: usize) -> usize {
     let word = std::mem::size_of::<usize>();
-    let arc_storage = std::mem::size_of::<SlotStorage<T>>() + 2 * word;
-    let heap_slots = if entries > 3 {
-        entries * std::mem::size_of::<Slot<T>>()
-    } else {
-        0
-    };
-    let entry_headers = if entries == 1 {
-        // Worst case between `One` (5 words) and `OneInline` (3 words for Arc<str>).
-        5 * word
-    } else {
-        entries * 5 * word
-    };
-    arc_storage + heap_slots + entry_headers
+    let outer_arc = std::mem::size_of::<SlotStorage<T>>() + 2 * word;
+    outer_arc + heap_slots * std::mem::size_of::<Slot<T>>() + entries * (5 * word)
+}
+
+const fn nested_inline_slot_storage_retained_bytes<T>(
+    entries: usize,
+    nested_inline: usize,
+    heap_slots: usize,
+) -> usize {
+    let word = std::mem::size_of::<usize>();
+    let outer_arc = std::mem::size_of::<SlotStorage<T>>() + 2 * word;
+    let key_overhead = 3 * word;
+    let plain_record_overhead = 2 * word;
+    let inline_extra =
+        std::mem::size_of::<SlotStorage<T>>().saturating_sub(std::mem::size_of::<T>());
+    let nested_inline_record_overhead = 2 * word + inline_extra;
+    let plain = entries - nested_inline;
+    outer_arc
+        + heap_slots * std::mem::size_of::<Slot<T>>()
+        + entries * key_overhead
+        + nested_inline * nested_inline_record_overhead
+        + plain * plain_record_overhead
+}
+
+pub(crate) const fn slot_storage_retained_upper_bound<T>(entries: usize) -> usize {
+    match entries {
+        0 => 0,
+        // `One` (1 plain `Arc<T>`) upper-bounds `OneInline` (no nested `Arc`).
+        1 => flat_slot_storage_retained_bytes::<T>(1, 0),
+        // `Two`, `OneInlinePlus1`, `PairInline` (up to 2 nested `OneInline` bases).
+        2 => max_usize(
+            flat_slot_storage_retained_bytes::<T>(2, 0),
+            max_usize(
+                nested_inline_slot_storage_retained_bytes::<T>(2, 1, 0),
+                nested_inline_slot_storage_retained_bytes::<T>(2, 2, 0),
+            ),
+        ),
+        // `Three`, `OneInlinePlus2`, `PairInlinePlus1`.
+        3 => max_usize(
+            flat_slot_storage_retained_bytes::<T>(3, 0),
+            max_usize(
+                nested_inline_slot_storage_retained_bytes::<T>(3, 1, 0),
+                nested_inline_slot_storage_retained_bytes::<T>(3, 2, 0),
+            ),
+        ),
+        // `Heap(4)`, `PairInlinePlus2`, `OneInlinePlusHeap(1 + 3)`.
+        4 => max_usize(
+            flat_slot_storage_retained_bytes::<T>(4, 4),
+            max_usize(
+                nested_inline_slot_storage_retained_bytes::<T>(4, 2, 0),
+                nested_inline_slot_storage_retained_bytes::<T>(4, 1, 3),
+            ),
+        ),
+        // `Heap(n)` vs `OneInlinePlusHeap(1 + (n - 1))`.
+        n => max_usize(
+            flat_slot_storage_retained_bytes::<T>(n, n),
+            nested_inline_slot_storage_retained_bytes::<T>(n, 1, n - 1),
+        ),
+    }
 }
 
 // Keep inline single-slot storage zero-bloat vs Three([Slot<T>; 3]) on 64-bit
@@ -667,7 +726,7 @@ const _: () = assert!(
 );
 const _: () = {
     let mut entries = 1;
-    while entries <= 4 {
+    while entries <= 8 {
         assert!(
             slot_storage_retained_upper_bound::<hawdb_storage_contracts::NodeRecord>(entries)
                 <= crate::binding::graph_slot_memory_bytes(entries)
@@ -945,16 +1004,6 @@ impl<T: Clone> GraphSlots<T> {
                 Ok(_) => Arc::new(SlotStorage::One([(Arc::clone(existing_key), value)])),
                 Err(_) => {
                     make_one_inline_plus1(Arc::clone(storage), (key_for_insert(key_cache), value))
-                }
-            },
-            SlotStorage::AliasedInline(existing_key, base) => match position {
-                Ok(_) => Arc::new(SlotStorage::One([(Arc::clone(existing_key), value)])),
-                Err(_) if inline_parts(base).0.as_ref() == existing_key.as_ref() => {
-                    make_one_inline_plus1(Arc::clone(base), (key_for_insert(key_cache), value))
-                }
-                Err(_) => {
-                    let promoted = storage.promote_to_slots();
-                    build_slot_slice(&promoted, position, (key_for_insert(key_cache), value))
                 }
             },
             SlotStorage::PairInline([left, right]) => match position {
@@ -1311,9 +1360,7 @@ impl<T: Clone> GraphSlots<T> {
         let i = storage.position(name).ok()?;
         let removed = SlotStorage::slot_record_at(storage, i);
         let next = match storage.as_ref() {
-            SlotStorage::OneInline(..) | SlotStorage::AliasedInline(..) | SlotStorage::One(_) => {
-                None
-            }
+            SlotStorage::OneInline(..) | SlotStorage::One(_) => None,
             SlotStorage::PairInline(pair) => Some(Arc::clone(&pair[1 - i])),
             SlotStorage::OneInlinePlus1 {
                 inline_index,
@@ -1542,7 +1589,10 @@ impl<T: Clone> GraphSlots<T> {
                 if inline_key == name.as_ref() {
                     self.slots = Some(base);
                 } else {
-                    self.slots = Some(Arc::new(SlotStorage::AliasedInline(Arc::clone(name), base)));
+                    // Fall back to a flat `Arc<T>` slot when aliasing under a
+                    // different name so no hidden original `OneInline` key
+                    // escapes `graph_binding_parts_bytes` accounting.
+                    self.insert_arc_shared(name, Arc::new(inline_parts(&base).1.clone()));
                 }
             }
             Some(SlotStorage::OneInline(existing_key, _)) => {
@@ -1550,8 +1600,7 @@ impl<T: Clone> GraphSlots<T> {
                     if inline_key == name.as_ref() {
                         self.slots = Some(base);
                     } else {
-                        self.slots =
-                            Some(Arc::new(SlotStorage::AliasedInline(Arc::clone(name), base)));
+                        self.insert_arc_shared(name, Arc::new(inline_parts(&base).1.clone()));
                     }
                 } else if inline_key == name.as_ref() {
                     let existing_less = existing_key.as_ref() < inline_key;
@@ -1925,7 +1974,7 @@ impl<T: Clone> GraphSlots<T> {
             && current.is_inline_backed()
         {
             let action = match current.as_ref() {
-                SlotStorage::OneInline(name, _) | SlotStorage::AliasedInline(name, _) => {
+                SlotStorage::OneInline(name, _) => {
                     if keep.contains(name.as_ref()) {
                         RetainAction::Keep
                     } else {
@@ -2702,15 +2751,30 @@ mod tests {
         assert!(std::ptr::eq(fan2.get("a").unwrap(), a.get("a").unwrap()));
         assert_eq!(clones.load(Ordering::Relaxed), 0);
 
-        // Aliased group-key insertion keeps exact base pointer (zero clone)
+        // Same-name group-key insertion reuses the OneInline Arc with zero clone;
+        // aliased insertion under a different key materializes a flat `One` slot
+        // so the hidden original key is never retained uncharged.
+        let mut same_name = GraphSlots::new();
+        same_name.insert_shared_record(&ka, a.get_shared_record("a").unwrap());
+        assert!(matches!(
+            same_name.slots.as_deref(),
+            Some(SlotStorage::OneInline(..))
+        ));
+        assert!(std::ptr::eq(
+            same_name.get("a").unwrap(),
+            a.get("a").unwrap()
+        ));
+        assert_eq!(clones.load(Ordering::Relaxed), 0);
+
         let mut aliased = GraphSlots::new();
         aliased.insert_shared_record(&kc, a.get_shared_record("a").unwrap());
         assert!(matches!(
             aliased.slots.as_deref(),
-            Some(SlotStorage::AliasedInline(..))
+            Some(SlotStorage::One(_))
         ));
-        assert!(std::ptr::eq(aliased.get("c").unwrap(), a.get("a").unwrap()));
-        assert_eq!(clones.load(Ordering::Relaxed), 0);
+        assert_eq!(aliased.get("c").unwrap().payload, "va");
+        assert_eq!(clones.load(Ordering::Relaxed), 1);
+        let clones_after_alias = clones.load(Ordering::Relaxed);
 
         // retain_keys shrinks PairInline / OneInlinePlus2 with zero clone
         let mut shrink_pair = joined.clone();
@@ -2723,6 +2787,7 @@ mod tests {
             shrink_pair.get("b").unwrap(),
             b.get("b").unwrap()
         ));
+        assert_eq!(clones.load(Ordering::Relaxed), clones_after_alias);
 
         // extend_shared(OneInlinePlus1, OneInlinePlus1) with right-wins collision -> PairInlinePlus1 (zero clone)
         let mut left_join = a.with_replaced_shared_arc("b", None, Arc::new(make("lb")));
@@ -2774,7 +2839,7 @@ mod tests {
             shrink_fan.get("a").unwrap(),
             a.get("a").unwrap()
         ));
-        assert_eq!(clones.load(Ordering::Relaxed), 0);
+        assert_eq!(clones.load(Ordering::Relaxed), clones_after_alias);
     }
 
     #[test]
@@ -2888,7 +2953,7 @@ mod tests {
             assert!(node_actual >= node_baseline);
             assert!(rel_actual >= rel_baseline);
         }
-        for entries in 1..=4 {
+        for entries in 1..=8 {
             let accounted = crate::binding::graph_slot_memory_bytes(entries);
             assert!(
                 slot_storage_retained_upper_bound::<hawdb_storage_contracts::NodeRecord>(entries)
@@ -2901,6 +2966,23 @@ mod tests {
                 "RelRecord retained bytes exceed graph_slot_memory_bytes({entries})"
             );
         }
+        // Verify PairInline (n=2) and PairInlinePlus1 (n=3) nested OneInline overheads
+        // are explicitly accounted for within graph_slot_memory_bytes on all pointer widths.
+        assert!(
+            nested_inline_slot_storage_retained_bytes::<hawdb_storage_contracts::NodeRecord>(
+                2, 2, 0
+            ) <= crate::binding::graph_slot_memory_bytes(2)
+        );
+        assert!(
+            nested_inline_slot_storage_retained_bytes::<hawdb_storage_contracts::RelRecord>(
+                2, 2, 0
+            ) <= crate::binding::graph_slot_memory_bytes(2)
+        );
+        assert!(
+            nested_inline_slot_storage_retained_bytes::<hawdb_storage_contracts::RelRecord>(
+                3, 2, 0
+            ) <= crate::binding::graph_slot_memory_bytes(3)
+        );
         assert!(node_actual <= crate::binding::graph_slot_memory_bytes(1));
         assert!(rel_actual <= crate::binding::graph_slot_memory_bytes(1));
     }

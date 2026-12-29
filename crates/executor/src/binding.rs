@@ -303,12 +303,26 @@ pub(crate) const fn graph_slot_memory_bytes(entries: usize) -> usize {
     // A Vec grown one slot at a time has capacity at most max(4, 2*len).
     // Each `(Arc<str>, Arc<T>)` slot is 3 words; each entry holds two 2-word
     // Arc headers plus up to 1 word of alignment rounding for `Arc<str>`.
+    // Also upper-bound nested `OneInline` `SlotStorage` variants across both
+    // `NodeRecord` and `RelRecord` on 64-bit and 32-bit targets (#2341).
     let doubled = entries.saturating_mul(2);
     let capacity = if doubled > 4 { doubled } else { 4 };
-    std::mem::size_of::<Vec<usize>>()
+    let vec_upper = std::mem::size_of::<Vec<usize>>()
         .saturating_add(2 * std::mem::size_of::<usize>())
         .saturating_add(capacity.saturating_mul(3 * std::mem::size_of::<usize>()))
-        .saturating_add(entries.saturating_mul(5 * std::mem::size_of::<usize>()))
+        .saturating_add(entries.saturating_mul(5 * std::mem::size_of::<usize>()));
+    let node_upper = graph_slots::slot_storage_retained_upper_bound::<NodeRecord>(entries);
+    let rel_upper = graph_slots::slot_storage_retained_upper_bound::<RelRecord>(entries);
+    let slot_upper = if node_upper > rel_upper {
+        node_upper
+    } else {
+        rel_upper
+    };
+    if slot_upper > vec_upper {
+        slot_upper
+    } else {
+        vec_upper
+    }
 }
 
 pub fn node_memory_bytes(node: &NodeRecord) -> usize {

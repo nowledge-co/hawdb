@@ -141,9 +141,6 @@ impl PartialOrd for GroupKey {
 // Grouping charges and spill sizes count a key element as one `Value` slot.
 const _: () = assert!(std::mem::size_of::<GroupKeyValue>() == std::mem::size_of::<Value>());
 
-/// Reference-count header of a retained shared record.
-const SHARED_RECORD_HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
-
 impl GroupKeyValue {
     /// `(kind, id)` as `binding_identity_key` reports it: 0 for a node and 1
     /// for a relationship.
@@ -218,15 +215,16 @@ impl PartialOrd for GroupKeyValue {
 }
 
 /// Retained bytes of one key element. A record shared with input rows is
-/// charged to each group that keeps it, once.
+/// charged to each group that keeps it, once, including container and key
+/// overhead when backed by `SlotStorage::OneInline` (#2341).
 fn group_key_value_memory_bytes(value: &GroupKeyValue) -> usize {
     match value {
         GroupKeyValue::Value(value) => value_memory_bytes(value),
         GroupKeyValue::Node(node) => std::mem::size_of::<GroupKeyValue>()
-            .saturating_add(SHARED_RECORD_HEADER_BYTES)
+            .saturating_add(node.retained_overhead_bytes())
             .saturating_add(node_memory_bytes(node)),
         GroupKeyValue::Relationship(relationship) => std::mem::size_of::<GroupKeyValue>()
-            .saturating_add(SHARED_RECORD_HEADER_BYTES)
+            .saturating_add(relationship.retained_overhead_bytes())
             .saturating_add(relationship_memory_bytes(relationship)),
     }
 }
@@ -954,5 +952,70 @@ mod tests {
         assert!(matches!(k2, GroupKey::Many(_)));
         assert_eq!(k0.cmp(&k1), cases[0].cmp(&cases[1]));
         assert_eq!(k1.cmp(&k2), cases[1].cmp(&cases[2]));
+    }
+
+    #[test]
+    fn group_key_memory_bytes_accounts_for_inline_shared_record_container_and_key() {
+        use crate::binding::{GraphSlots, SharedGraphRecord};
+        use hawdb_core::RelTypeId;
+        use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let make_node = || NodeRecord {
+            id: NodeId(7),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::new(),
+        };
+        let make_rel = || RelRecord {
+            id: RelId(9),
+            rel_type: RelTypeId(1),
+            source: NodeId(7),
+            target: NodeId(8),
+            properties: BTreeMap::new(),
+        };
+
+        let short_name: Arc<str> = Arc::from("n");
+        let long_name_str = "n".repeat(64);
+        let long_name: Arc<str> = Arc::from(long_name_str.as_str());
+
+        let node_shared = GroupKeyValue::Node(SharedGraphRecord::from_arc(Arc::new(make_node())));
+        let node_short_slots = GraphSlots::singleton_shared(Arc::clone(&short_name), make_node());
+        let node_short_inline =
+            GroupKeyValue::Node(node_short_slots.get_shared_record("n").unwrap());
+        let node_long_slots = GraphSlots::singleton_shared(Arc::clone(&long_name), make_node());
+        let node_long_inline =
+            GroupKeyValue::Node(node_long_slots.get_shared_record(&long_name_str).unwrap());
+
+        let shared_node_bytes = group_key_value_memory_bytes(&node_shared);
+        let short_node_bytes = group_key_value_memory_bytes(&node_short_inline);
+        let long_node_bytes = group_key_value_memory_bytes(&node_long_inline);
+        let word = std::mem::size_of::<usize>();
+        assert!(short_node_bytes > shared_node_bytes + 3 * word + short_name.len());
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(short_node_bytes - shared_node_bytes, 48 + short_name.len());
+        assert_eq!(
+            long_node_bytes - short_node_bytes,
+            long_name.len() - short_name.len()
+        );
+
+        let rel_shared =
+            GroupKeyValue::Relationship(SharedGraphRecord::from_arc(Arc::new(make_rel())));
+        let rel_short_slots = GraphSlots::singleton_shared(Arc::clone(&short_name), make_rel());
+        let rel_short_inline =
+            GroupKeyValue::Relationship(rel_short_slots.get_shared_record("n").unwrap());
+        let rel_long_slots = GraphSlots::singleton_shared(Arc::clone(&long_name), make_rel());
+        let rel_long_inline =
+            GroupKeyValue::Relationship(rel_long_slots.get_shared_record(&long_name_str).unwrap());
+
+        let shared_rel_bytes = group_key_value_memory_bytes(&rel_shared);
+        let short_rel_bytes = group_key_value_memory_bytes(&rel_short_inline);
+        let long_rel_bytes = group_key_value_memory_bytes(&rel_long_inline);
+        assert!(short_rel_bytes > shared_rel_bytes + 3 * word + short_name.len());
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(short_rel_bytes - shared_rel_bytes, 48 + short_name.len());
+        assert_eq!(
+            long_rel_bytes - short_rel_bytes,
+            long_name.len() - short_name.len()
+        );
     }
 }
