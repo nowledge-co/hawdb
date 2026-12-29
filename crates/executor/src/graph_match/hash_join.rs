@@ -83,7 +83,6 @@ fn split<'a>(
     }
     let conjuncts = program.predicate_conjuncts();
     let prefix = join.build_conjuncts.len();
-    let in_build = |index: usize| index < prefix;
     if join
         .build_conjuncts
         .iter()
@@ -128,45 +127,55 @@ fn split<'a>(
         }),
         "a hash join build conjunct reads a variable outside its pattern"
     );
-    let mut build = program.clone();
-    build.imports.clear();
-    build.hash_join = None;
-    build.optional = false;
-    build.id_set_conjuncts.clear();
-    if !build.introduced.contains(&join.key) {
-        build.introduced.push(join.key.clone());
+    let mut introduced = Vec::with_capacity(program.introduced.len() + 1);
+    introduced.extend(program.introduced.iter().cloned());
+    if !introduced.contains(&join.key) {
+        introduced.push(join.key.clone());
     }
-    let kept = conjuncts
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| in_build(*index))
-        .map(|(_, conjunct)| conjunct.clone())
-        .collect::<Vec<_>>();
-    let residual = join
-        .residual_order
-        .iter()
-        .map(|index| &conjuncts[*index])
-        .collect::<Vec<_>>();
-    build.predicate = match kept.len() {
+    let build_predicate = match prefix {
         0 => None,
-        1 => kept.into_iter().next(),
-        _ => Some(Predicate::And(kept)),
+        1 => Some(conjuncts[0].clone()),
+        _ => Some(Predicate::And(conjuncts[..prefix].to_vec())),
     };
-    if program.predicate_steps.is_empty() {
-        build.edge_predicates.clear();
+    let (predicate_steps, edge_predicates) =
+        if build_predicate.is_none() || program.predicate_steps.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let steps = join
+                .build_conjuncts
+                .iter()
+                .map(|index| program.predicate_steps[*index])
+                .collect();
+            let edges = program
+                .edge_predicates
+                .iter()
+                .copied()
+                .filter(|index| *index < prefix)
+                .collect();
+            (steps, edges)
+        };
+    let build = GraphMatchProgram {
+        imports: Vec::new(),
+        introduced,
+        projected_nodes: program.projected_nodes.clone(),
+        projected_relationships: program.projected_relationships.clone(),
+        steps: program.steps.clone(),
+        predicate: build_predicate,
+        predicate_steps,
+        edge_predicates,
+        optional: false,
+        hash_join: None,
+        id_set_conjuncts: Vec::new(),
+        seeded_union: Vec::new(),
+    };
+    let residual = if residual_len == 0 {
+        Vec::new()
     } else {
-        build.predicate_steps = join
-            .build_conjuncts
+        join.residual_order
             .iter()
-            .map(|index| program.predicate_steps[*index])
-            .collect();
-        // Build conjuncts are a prefix, so their indices are unchanged.
-        build.edge_predicates.retain(|index| *index < prefix);
-    }
-    if build.predicate.is_none() {
-        build.predicate_steps.clear();
-        build.edge_predicates.clear();
-    }
+            .map(|index| &conjuncts[*index])
+            .collect()
+    };
     Ok(SplitProgram {
         build,
         all: conjuncts,
@@ -198,7 +207,7 @@ struct JoinAdapter<'r, 'm, 'o> {
     prepared_join_predicate: Option<crate::expression::PreparedPredicate<'r>>,
     key: &'r str,
     import: &'r GraphBindingImport,
-    all: Vec<&'r Predicate>,
+    all: &'r [Predicate],
     residual: &'r [&'r Predicate],
     residual_placed: usize,
     probe_conjuncts: usize,
@@ -269,7 +278,8 @@ impl JoinAdapter<'_, '_, '_> {
                 Err(HawDBError::Execution(_)) => {
                     // Cancellation is sticky; report it rather than defer.
                     runtime_checkpoint(self.runtime.context.task_context)?;
-                    return self.conjunction_holds(&self.all, row);
+                    let all_refs: Vec<&Predicate> = self.all.iter().collect();
+                    return self.conjunction_holds(&all_refs, row);
                 }
                 Err(error) => return Err(error),
             }
@@ -309,11 +319,11 @@ impl JoinAdapter<'_, '_, '_> {
         if build_id != Some(probe_id) {
             return Ok(AdmittedHashJoinCandidate::rejected());
         }
-        let _lease = self.runtime.account.reserve(binding_memory_bytes(build))?;
-        let row = build.clone();
-        if !self.residual.is_empty() && !self.joined_holds(&row)? {
+        if !self.residual.is_empty() && !self.joined_holds(build)? {
             return Ok(AdmittedHashJoinCandidate::rejected());
         }
+        let _lease = self.runtime.account.reserve(binding_memory_bytes(build))?;
+        let row = build.clone();
         let control = self.append_owned(row)?;
         Ok(AdmittedHashJoinCandidate::matched(control))
     }
@@ -496,7 +506,7 @@ pub(super) fn stream_graph_match_hash_join(
         prepared_join_predicate,
         key: &join.key,
         import: &program.imports[0],
-        all: all.iter().collect(),
+        all,
         residual: &residual,
         residual_placed,
         probe_conjuncts,
@@ -839,6 +849,58 @@ mod tests {
         assert_eq!(split_out.residual.len(), 2);
         assert!(std::ptr::eq(split_out.residual[0], &conjuncts[2]));
         assert!(std::ptr::eq(split_out.residual[1], &conjuncts[1]));
+        assert!(split_out.build.imports.is_empty());
+        assert!(split_out.build.hash_join.is_none());
+        assert!(split_out.build.id_set_conjuncts.is_empty());
+        assert!(split_out.build.seeded_union.is_empty());
+        assert!(!split_out.build.optional);
+        assert_eq!(split_out.build.introduced, vec!["c", "f"]);
+        assert!(matches!(
+            split_out.build.predicate,
+            Some(Predicate::ConstantBool(true))
+        ));
+
+        // Prefix == 2 wraps in `Predicate::And` and filters `predicate_steps`
+        // / `edge_predicates` to the build prefix without cloning dropped tail.
+        let mut stepped = program.clone();
+        stepped.predicate = Some(Predicate::And(vec![
+            Predicate::ConstantBool(true),
+            Predicate::ConstantBool(true),
+            Predicate::ConstantBool(false),
+        ]));
+        stepped.predicate_steps = vec![1, 2, 3];
+        stepped.edge_predicates = vec![0, 2];
+        stepped.optional = true;
+        stepped.id_set_conjuncts = vec![1];
+        let two_join = GraphMatchHashJoin {
+            key: "f".to_string(),
+            build_conjuncts: vec![0, 1],
+            residual_order: vec![2],
+            residual_placed: 1,
+            probe_conjuncts: 0,
+        };
+        let two_split = split(&stepped, &two_join).expect("two build conjuncts");
+        assert!(matches!(
+            two_split.build.predicate,
+            Some(Predicate::And(ref list)) if list.len() == 2
+        ));
+        assert_eq!(two_split.build.predicate_steps, vec![1, 2]);
+        assert_eq!(two_split.build.edge_predicates, vec![0]);
+        assert!(!two_split.build.optional);
+        assert!(two_split.build.id_set_conjuncts.is_empty());
+
+        // Prefix == 0 clears predicate, predicate_steps, and edge_predicates.
+        let zero_join = GraphMatchHashJoin {
+            key: "f".to_string(),
+            build_conjuncts: Vec::new(),
+            residual_order: vec![0, 1, 2],
+            residual_placed: 3,
+            probe_conjuncts: 0,
+        };
+        let zero_split = split(&stepped, &zero_join).expect("zero build conjuncts");
+        assert!(zero_split.build.predicate.is_none());
+        assert!(zero_split.build.predicate_steps.is_empty());
+        assert!(zero_split.build.edge_predicates.is_empty());
 
         // Empty residual path (all conjuncts in build, or no predicates at all).
         let empty_program = sample_program(None);
