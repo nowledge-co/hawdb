@@ -60,8 +60,8 @@ fn overlay_children_at_exhausted_page_envelope(borrowed: bool, bytes: bool) {
         let child = runtime
             .read_point("docs", &primary_key)?
             .expect("live child row");
-        assert_eq!(child.row.primary_key, primary_key);
-        children.push(child.row.primary_key.clone());
+        assert_eq!(child.primary_key(), &primary_key);
+        children.push(child.primary_key().clone());
         parent.push(primary_key);
         Ok(true)
     };
@@ -143,18 +143,16 @@ fn base_point_at_exhausted_overlay_envelope(bytes: bool) {
             .read_point("docs", &key(7))
             .unwrap()
             .unwrap()
-            .row
-            .primary_key,
-        key(7)
+            .primary_key(),
+        &key(7)
     );
     assert_eq!(
         runtime
             .read_point("docs", &key(0))
             .unwrap()
             .unwrap()
-            .row
-            .primary_key,
-        key(0)
+            .primary_key(),
+        &key(0)
     );
     let reader = runtime.backend.as_ref().unwrap();
     let charged = reader.cumulative_read_report().unwrap();
@@ -189,9 +187,8 @@ fn exhausted_rows_allow_absent_point_without_refund() {
             .read_point("docs", &key(0))
             .unwrap()
             .unwrap()
-            .row
-            .primary_key,
-        key(0)
+            .primary_key(),
+        &key(0)
     );
     let before = runtime
         .backend
@@ -240,9 +237,8 @@ fn exhausted_rows_allow_absent_batch_within_input_window() {
                 .read_point("docs", &key(id))
                 .unwrap()
                 .unwrap()
-                .row
-                .primary_key,
-            key(id)
+                .primary_key(),
+            &key(id)
         );
     }
     let reader = runtime.backend.as_ref().unwrap();
@@ -282,9 +278,8 @@ fn partially_spent_rows_keep_absent_batch_input_window() {
             .read_point("docs", &key(0))
             .unwrap()
             .unwrap()
-            .row
-            .primary_key,
-        key(0)
+            .primary_key(),
+        &key(0)
     );
     let reader = runtime.backend.as_ref().unwrap();
     let before = reader.cumulative_read_report().unwrap();
@@ -299,7 +294,7 @@ fn partially_spent_rows_keep_absent_batch_input_window() {
     assert_eq!(reader.cumulative_read_report().unwrap(), after_misses);
     let rows = runtime.read_points("docs", &[key(1), key(99)]).unwrap();
     assert_eq!(rows.keys().cloned().collect::<Vec<_>>(), vec![key(1)]);
-    assert_eq!(rows[&key(1)].row.primary_key, key(1));
+    assert_eq!(rows[&key(1)].primary_key(), &key(1));
     assert_eq!(reader.cumulative_read_report().unwrap().admitted_rows, 2);
     assert!(matches!(
         runtime.read_points("docs", &[key(2), key(3)]),
