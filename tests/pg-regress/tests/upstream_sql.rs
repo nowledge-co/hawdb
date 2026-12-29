@@ -517,6 +517,50 @@ fn identity_and_bigserial_match_pg18() {
         vec![(10, "x".into()), (12, "usr".into()), (100, "sys".into()),]
     );
 
+    // Omitted START WITH follows increment direction (1 ascending, -1 descending)
+    database
+        .query_sql(
+            "CREATE TABLE itest_desc_def (id BIGINT GENERATED ALWAYS AS IDENTITY (INCREMENT BY -2) PRIMARY KEY)",
+        )
+        .unwrap();
+    let d1 = database
+        .query_sql("INSERT INTO itest_desc_def DEFAULT VALUES RETURNING id")
+        .unwrap();
+    let d2 = database
+        .query_sql("INSERT INTO itest_desc_def DEFAULT VALUES RETURNING id")
+        .unwrap();
+    assert_eq!(d1.rows[0]["id"], Value::Int(-1));
+    assert_eq!(d2.rows[0]["id"], Value::Int(-3));
+
+    database
+        .query_sql(
+            "CREATE TABLE itest_asc_def (id BIGINT GENERATED ALWAYS AS IDENTITY (INCREMENT BY 3) PRIMARY KEY)",
+        )
+        .unwrap();
+    let a1 = database
+        .query_sql("INSERT INTO itest_asc_def DEFAULT VALUES RETURNING id")
+        .unwrap();
+    let a2 = database
+        .query_sql("INSERT INTO itest_asc_def DEFAULT VALUES RETURNING id")
+        .unwrap();
+    assert_eq!(a1.rows[0]["id"], Value::Int(1));
+    assert_eq!(a2.rows[0]["id"], Value::Int(4));
+
+    // Invalid START WITH bounds relative to default MINVALUE/MAXVALUE in both directions
+    assert!(database
+        .query_sql("CREATE TABLE bad_asc0 (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 0))",)
+        .is_err());
+    assert!(database
+        .query_sql(
+            "CREATE TABLE bad_desc100 (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 100 INCREMENT BY -10))",
+        )
+        .is_err());
+    assert!(database
+        .query_sql(
+            "CREATE TABLE bad_desc0 (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 0 INCREMENT BY -1))",
+        )
+        .is_err());
+
     // Final legal boundary values (i64::MAX ascending, i64::MIN descending) commit once then exhaust
     database
         .query_sql(

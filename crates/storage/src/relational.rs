@@ -554,6 +554,13 @@ pub(crate) fn decode_identity_default(
             "invalid identity default with zero increment".into(),
         ));
     }
+    if (increment > 0 && (start < 1 || next_value.is_some_and(|v| v < 1)))
+        || (increment < 0 && (start > -1 || next_value.is_some_and(|v| v > -1)))
+    {
+        return Err(RelationalError::Corruption(
+            "invalid identity default outside direction bounds".into(),
+        ));
+    }
     Ok(RelationalColumnDefault::Identity(RelationalIdentitySpec {
         always,
         start,
@@ -582,6 +589,18 @@ pub(crate) fn validate_identity_default(
         return Err(RelationalError::Schema(format!(
             "identity column {} increment must not be zero",
             column.name
+        )));
+    }
+    if spec.increment > 0 && (spec.start < 1 || spec.next_value.is_some_and(|v| v < 1)) {
+        return Err(RelationalError::Schema(format!(
+            "identity column {} START value ({}) cannot be less than minimum value (1)",
+            column.name, spec.start
+        )));
+    }
+    if spec.increment < 0 && (spec.start > -1 || spec.next_value.is_some_and(|v| v > -1)) {
+        return Err(RelationalError::Schema(format!(
+            "identity column {} START value ({}) cannot be greater than maximum value (-1)",
+            column.name, spec.start
         )));
     }
     Ok(())

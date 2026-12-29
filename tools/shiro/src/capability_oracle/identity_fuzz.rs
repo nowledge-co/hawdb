@@ -41,13 +41,23 @@ mod tests {
             let mut db = Database::open(&path).unwrap();
 
             let always = (rng.next() & 1) == 1;
-            let start = (rng.range(20) as i64) - 5;
-            let inc_choices = [1i64, 2, 3, 5, -1, -3];
+            let inc_choices = [1i64, 2, 3, 5, -1, -2, -3];
             let inc = inc_choices[rng.range(inc_choices.len())];
+            let omit_start = rng.range(3) == 0;
+            let (start, options_sql) = if omit_start {
+                let default_start = if inc > 0 { 1 } else { -1 };
+                (default_start, format!("INCREMENT BY {inc}"))
+            } else if inc > 0 {
+                let s = (rng.range(20) as i64) + 1;
+                (s, format!("START WITH {s} INCREMENT BY {inc}"))
+            } else {
+                let s = -((rng.range(20) as i64) + 1);
+                (s, format!("START WITH {s} INCREMENT BY {inc}"))
+            };
             let mode = if always { "ALWAYS" } else { "BY DEFAULT" };
             db.query_sql(&format!(
                 "CREATE TABLE t (
-                    id BIGINT GENERATED {mode} AS IDENTITY (START WITH {start} INCREMENT BY {inc}) PRIMARY KEY,
+                    id BIGINT GENERATED {mode} AS IDENTITY ({options_sql}) PRIMARY KEY,
                     v BIGINT DEFAULT 0
                 )"
             ))

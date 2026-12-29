@@ -226,6 +226,18 @@ pub fn compile_column(column: SqlColumnDefinition) -> Result<RelationalColumnSch
                 if spec.increment == 0 {
                     return Err(HawDBError::Semantic("INCREMENT must not be zero".into()));
                 }
+                if spec.increment > 0 && spec.start < 1 {
+                    return Err(HawDBError::Semantic(format!(
+                        "START value ({}) cannot be less than minimum value (1)",
+                        spec.start
+                    )));
+                }
+                if spec.increment < 0 && spec.start > -1 {
+                    return Err(HawDBError::Semantic(format!(
+                        "START value ({}) cannot be greater than maximum value (-1)",
+                        spec.start
+                    )));
+                }
                 Ok(RelationalColumnDefault::Identity(
                     hawdb_storage::relational::RelationalIdentitySpec {
                         always: spec.always,

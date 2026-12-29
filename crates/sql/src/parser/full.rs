@@ -897,11 +897,23 @@ impl Fold<'_> {
                             _ => return Err(semantic("unsupported IDENTITY sequence option")),
                         }
                     }
+                    let increment = increment.unwrap_or(1);
+                    let start = start.unwrap_or(if increment > 0 { 1 } else { -1 });
+                    if increment > 0 && start < 1 {
+                        return Err(semantic(format!(
+                            "START value ({start}) cannot be less than minimum value (1)"
+                        )));
+                    }
+                    if increment < 0 && start > -1 {
+                        return Err(semantic(format!(
+                            "START value ({start}) cannot be greater than maximum value (-1)"
+                        )));
+                    }
                     column.nullable = false;
                     column.default = Some(SqlColumnDefault::Identity(SqlIdentitySpec {
                         always,
-                        start: start.unwrap_or(1),
-                        increment: increment.unwrap_or(1),
+                        start,
+                        increment,
                     }));
                 }
                 Some("HawDefault") => {
