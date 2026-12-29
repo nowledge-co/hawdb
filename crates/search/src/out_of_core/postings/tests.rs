@@ -1051,10 +1051,16 @@ fn select_matches_on_stack_and_heap_mask_paths() {
         let mut visited = Vec::new();
         assert!(
             segment
-                .visit_selected(&query, Some(&account), &mut || Ok(()), |index| {
-                    visited.push(index);
-                    Ok(())
-                })
+                .visit_selected(
+                    &query,
+                    Some(&account),
+                    &mut || Ok(()),
+                    |index, match_count| {
+                        assert_eq!(match_count, expected.len(), "match_count count={count}");
+                        visited.push(index);
+                        Ok(())
+                    }
+                )
                 .unwrap(),
             "visit_selected count={count}"
         );
@@ -1064,7 +1070,7 @@ fn select_matches_on_stack_and_heap_mask_paths() {
             0,
             "visit_selected count={count}"
         );
-        let stopped = segment.visit_selected(&query, Some(&account), &mut || Ok(()), |_| {
+        let stopped = segment.visit_selected(&query, Some(&account), &mut || Ok(()), |_, _| {
             Err(HawDBError::Execution("stop".into()))
         });
         assert!(stopped.is_err(), "visit_selected error count={count}");

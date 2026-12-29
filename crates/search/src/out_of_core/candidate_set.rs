@@ -139,6 +139,23 @@ impl SearchOutOfCoreReader {
             && typed_predicates.is_empty()
             && !typed_predicates.is_unsatisfiable()
             && eligibility.is_none();
+        // When only visibility applies with no overlay, size `encoded` once to
+        // the largest segment's exact visible count so an earlier smaller layer
+        // never allocates a throwaway buffer before a larger layer (#1918).
+        let max_visibility_entries = if visibility_only_filter && filter.overlay.is_none() {
+            let mut max_count = 0usize;
+            for artifact in &self.segments {
+                for segment in &artifact.descriptor.segments {
+                    let count = self
+                        .visibility
+                        .visible_count(artifact.content_segment_id, segment)?;
+                    max_count = max_count.max(count);
+                }
+            }
+            Some(max_count)
+        } else {
+            None
+        };
 
         for (layer, artifact) in self.segments.iter().enumerate() {
             for segment in &artifact.descriptor.segments {
@@ -186,7 +203,8 @@ impl SearchOutOfCoreReader {
                      vector_ordinal: Option<u64>,
                      document: Option<&SearchMetadataDocument>,
                      satisfied_legacy: bool,
-                     satisfied_typed: bool| {
+                     satisfied_typed: bool,
+                     expected_entries: Option<usize>| {
                         if let Some(eligibility) = &eligibility {
                             eligibility.charge_visit()?;
                         }
@@ -232,20 +250,42 @@ impl SearchOutOfCoreReader {
                                 "search candidate id {id} exceeds the supported length"
                             ))
                         })?;
-                        let required = crate::build_memory::checked_add(
-                            encoded.len(),
-                            crate::build_memory::checked_add(id.len(), 12)?,
-                        )?;
-                        if let Some(memory) = &mut encoded_memory
-                            && required > encoded.capacity()
-                        {
-                            // Grow only when the next record does not fit.
+                        let entry_bytes = crate::build_memory::checked_add(id.len(), 12)?;
+                        let required =
+                            crate::build_memory::checked_add(encoded.len(), entry_bytes)?;
+                        if required > encoded.capacity() {
                             let limit =
                                 usize::try_from(self.config.max_candidate_block_bytes.get())
                                     .unwrap_or(usize::MAX);
-                            let capacity =
-                                required.max(encoded.capacity().saturating_mul(2).min(limit));
-                            crate::build_memory::reserve_capacity(&mut encoded, capacity, memory)?;
+                            let available_bytes = encoded_memory
+                                .as_ref()
+                                .and_then(|_| context.map(|ctx| ctx.memory.available_bytes()));
+                            let capacity = encoded_capacity_target(
+                                encoded.is_empty(),
+                                encoded.capacity(),
+                                entry_bytes,
+                                required,
+                                expected_entries,
+                                limit,
+                                available_bytes,
+                            );
+                            if let Some(memory) = &mut encoded_memory {
+                                crate::build_memory::reserve_capacity(
+                                    &mut encoded,
+                                    capacity,
+                                    memory,
+                                )?;
+                            } else {
+                                encoded
+                                    .try_reserve_exact(capacity.saturating_sub(encoded.len()))
+                                    .map_err(|error| {
+                                        HawDBError::or_stop(&error, || {
+                                            HawDBError::Execution(format!(
+                                                "search candidate block allocation failed: {error}"
+                                            ))
+                                        })
+                                    })?;
+                            }
                         }
                         encoded.extend_from_slice(&id_len.to_le_bytes());
                         encoded.extend_from_slice(id.as_bytes());
@@ -267,7 +307,9 @@ impl SearchOutOfCoreReader {
                             metrics,
                             context,
                             &mut postings_buf,
-                            |id, vector_ordinal| append_entry(id, vector_ordinal, None, true, true),
+                            |id, vector_ordinal, expected| {
+                                append_entry(id, vector_ordinal, None, true, true, Some(expected))
+                            },
                         )?;
                     } else if let Some(selection) = self.select_postings_segment(
                         artifact,
@@ -278,6 +320,7 @@ impl SearchOutOfCoreReader {
                         &mut postings_buf,
                     )? {
                         prefiltered = true;
+                        let selected_count = selection.indexes().len();
                         if !selection.is_empty() {
                             let residual_keys = residual_keys
                                 .as_ref()
@@ -300,6 +343,7 @@ impl SearchOutOfCoreReader {
                                                 Some(document),
                                                 true,
                                                 typed_predicates.is_empty(),
+                                                Some(selected_count),
                                             )?;
                                         }
                                         Ok(())
@@ -328,6 +372,7 @@ impl SearchOutOfCoreReader {
                                             Some(&document),
                                             true,
                                             typed_predicates.is_empty(),
+                                            Some(selected_count),
                                         )?;
                                     }
                                 }
@@ -351,12 +396,15 @@ impl SearchOutOfCoreReader {
                     // visibility/overlay filtering applies, read verified
                     // `(ordinal, id)` entries from the vector segment head
                     // instead of decompressing every metadata block.
+                    let expected = max_visibility_entries.unwrap_or(visible_count);
                     self.visit_vector_segment_ids(
                         artifact,
                         segment,
                         metrics,
                         context,
-                        |ordinal, id| append_entry(id, Some(ordinal), None, true, true),
+                        |ordinal, id| {
+                            append_entry(id, Some(ordinal), None, true, true, Some(expected))
+                        },
                     )?;
                 } else if let Some(context) = context {
                     self.visit_query_metadata_segment(
@@ -372,6 +420,7 @@ impl SearchOutOfCoreReader {
                                 Some(document),
                                 false,
                                 typed_predicates.is_empty(),
+                                None,
                             )
                         },
                     )?;
@@ -385,6 +434,7 @@ impl SearchOutOfCoreReader {
                             Some(&document),
                             false,
                             typed_predicates.is_empty(),
+                            None,
                         )?;
                     }
                 }
@@ -953,6 +1003,38 @@ fn decode_candidate_ordinals_into(
         ));
     }
     Ok(())
+}
+
+/// Chooses the next capacity for the per-segment candidate block buffer.
+/// On the first entry of a segment with a known count estimate, size once to
+/// avoid doubling reallocs while clamping to `max_candidate_block_bytes` and
+/// the query account's currently available bytes (#1918).
+fn encoded_capacity_target(
+    is_empty: bool,
+    encoded_capacity: usize,
+    entry_bytes: usize,
+    required: usize,
+    expected_entries: Option<usize>,
+    limit: usize,
+    available_bytes: Option<usize>,
+) -> usize {
+    let estimate = if is_empty {
+        expected_entries
+            .and_then(|count| entry_bytes.checked_mul(count))
+            .map(|bytes| bytes.min(limit))
+    } else {
+        None
+    };
+    let mut target = match estimate {
+        Some(bytes) => required.max(bytes),
+        None => required.max(encoded_capacity.saturating_mul(2).min(limit)),
+    };
+    if let Some(available) = available_bytes {
+        // Never fail a tight-budget query prematurely on an overestimate; if
+        // `required > available`, admission still refuses cleanly.
+        target = target.min(available.max(required));
+    }
+    target
 }
 
 fn unique_candidate_path(directory: &Path) -> PathBuf {
