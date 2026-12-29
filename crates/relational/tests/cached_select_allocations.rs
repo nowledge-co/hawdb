@@ -164,6 +164,7 @@ fn cached_pk_select_hit_stays_below_pre_slice23_allocation_budget() {
         template: Arc::clone(&template),
         parse_nanos: 0,
         bound_plan: Some(Arc::clone(&slot)),
+        bound_mutation: None,
     };
 
     // Warm the cached bound select (populates streaming_projection, field_plan, output_schema).

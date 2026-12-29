@@ -35,12 +35,12 @@ pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
             LogicalPlan::VectorIndexSearch(Box::new((*scan).map_input(normalize)))
         }
         LogicalPlan::GraphMatch {
-            program,
+            mut program,
             input: None,
         } => {
             if independent_nodes(&program, None) && program.steps.len() > 1 {
                 node_product(program, None)
-            } else if let Some(plan) = initial_match(&program) {
+            } else if let Some(plan) = initial_match(&mut program) {
                 plan
             } else {
                 LogicalPlan::GraphMatch {
@@ -50,19 +50,19 @@ pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
             }
         }
         LogicalPlan::GraphMatch {
-            program,
+            mut program,
             input: Some(input),
         } => {
             let input = normalize_boxed(input);
-            let input = match chained_match(&program, input) {
+            let input = match chained_match(&mut program, input) {
                 NormalizeResult::Lowered(plan) => return plan,
                 NormalizeResult::Unchanged(input) => input,
             };
-            let input = match chained_optional_match(&program, input) {
+            let input = match chained_optional_match(&mut program, input) {
                 NormalizeResult::Lowered(plan) => return plan,
                 NormalizeResult::Unchanged(input) => input,
             };
-            let input = match column_node_lookup(&program, input) {
+            let input = match column_node_lookup(&mut program, input) {
                 NormalizeResult::Lowered(plan) => return plan,
                 NormalizeResult::Unchanged(input) => input,
             };
@@ -97,10 +97,8 @@ pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
             input,
         } => {
             let mut input = normalize_boxed(input);
-            if group_keys.is_empty()
-                && let Some(lowered) = lower_optional_count_match(&items, &input)
-            {
-                *input = lowered;
+            if group_keys.is_empty() {
+                lower_optional_count_match(&items, &mut input);
             }
             LogicalPlan::Aggregate {
                 group_keys,
@@ -144,7 +142,10 @@ pub(super) fn normalize(plan: LogicalPlan) -> LogicalPlan {
 
 /// A predicate-free optional one-hop MATCH over an existing source binding has
 /// the same null-extending behavior as one optional Expand.
-fn chained_optional_match(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> NormalizeResult {
+fn chained_optional_match(
+    program: &mut GraphMatchProgram,
+    input: Box<LogicalPlan>,
+) -> NormalizeResult {
     if !program.optional
         || !program.imports.is_empty()
         || program.predicate.is_some()
@@ -155,10 +156,10 @@ fn chained_optional_match(program: &GraphMatchProgram, input: Box<LogicalPlan>) 
     let [GraphMatchStep::Node(source), GraphMatchStep::Expand {
         source: expand_source,
         relationship,
-        rel_type,
+        rel_type: _,
         rel_types,
         properties,
-        direction,
+        direction: _,
         min_hops,
         max_hops,
         target,
@@ -188,24 +189,40 @@ fn chained_optional_match(program: &GraphMatchProgram, input: Box<LogicalPlan>) 
     {
         return NormalizeResult::Unchanged(input);
     }
-    if introduces_expand_bindings(program, &target.variable, relationship.as_deref()) {
-        NormalizeResult::Lowered(LogicalPlan::Expand {
-            source_variable: source.variable.clone(),
-            source_label: source.label.clone(),
-            rel_variable: relationship.clone(),
-            rel_type: rel_type.clone(),
-            rel_properties: properties.clone(),
-            direction: *direction,
-            target_variable: target.variable.clone(),
-            target_label: target.label.clone(),
-            min_hops: *min_hops,
-            max_hops: *max_hops,
-            optional: true,
-            input,
-        })
-    } else {
-        NormalizeResult::Unchanged(input)
+    if !introduces_expand_bindings(program, &target.variable, relationship.as_deref()) {
+        return NormalizeResult::Unchanged(input);
     }
+    let mut steps = std::mem::take(&mut program.steps).into_iter();
+    let (
+        Some(GraphMatchStep::Node(source)),
+        Some(GraphMatchStep::Expand {
+            relationship,
+            rel_type,
+            properties,
+            direction,
+            target,
+            min_hops,
+            max_hops,
+            ..
+        }),
+    ) = (steps.next(), steps.next())
+    else {
+        unreachable!("validated two-step optional match")
+    };
+    NormalizeResult::Lowered(LogicalPlan::Expand {
+        source_variable: source.variable,
+        source_label: source.label,
+        rel_variable: relationship,
+        rel_type,
+        rel_properties: properties,
+        direction,
+        target_variable: target.variable,
+        target_label: target.label,
+        min_hops,
+        max_hops,
+        optional: true,
+        input,
+    })
 }
 
 fn introduces_expand_bindings(
@@ -232,7 +249,7 @@ fn introduces_expand_bindings(
 /// each upstream row no longer scans the label (#1544). The other conjuncts
 /// must be infallible and must not include another equality on the node, which
 /// an index could serve. An optional MATCH still requires a lone key.
-fn column_node_lookup(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> NormalizeResult {
+fn column_node_lookup(program: &mut GraphMatchProgram, input: Box<LogicalPlan>) -> NormalizeResult {
     if !program.imports.is_empty() || !introduced_bindings_are_disjoint(program, &input) {
         return NormalizeResult::Unchanged(input);
     }
@@ -268,21 +285,28 @@ fn column_node_lookup(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> N
     let Some((property, column)) = lookup_key(conjuncts[key], &node.variable) else {
         return NormalizeResult::Unchanged(input);
     };
-    let mut residual = conjuncts
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| *index != key)
-        .map(|(_, conjunct)| conjunct.clone())
-        .collect::<Vec<_>>();
     // The scan evaluates every conjunct on every candidate node, so a
     // conjunct that can fail surfaces its error even when the key matches no
     // node. Defer only conjuncts that cannot fail, keeping that contract.
-    if !residual
+    if !conjuncts
         .iter()
-        .all(|conjunct| infallible_predicate(conjunct, &node.variable))
+        .enumerate()
+        .all(|(index, conjunct)| index == key || infallible_predicate(conjunct, &node.variable))
     {
         return NormalizeResult::Unchanged(input);
     }
+    let property = property.to_owned();
+    let column = column.to_owned();
+    let optional = program.optional;
+    let Some(GraphMatchStep::Node(node)) = std::mem::take(&mut program.steps).into_iter().next()
+    else {
+        unreachable!("validated single-node lookup")
+    };
+    let predicate = program
+        .predicate
+        .take()
+        .expect("validated lookup predicate");
+    let mut residual = take_residual_conjuncts(predicate, key);
     // The remaining conjuncts become the lookup's node predicate, which it
     // evaluates on each matched node before counting the row, so a row limit
     // still stops the lookup. Visibility policies extend the same predicate.
@@ -292,14 +316,42 @@ fn column_node_lookup(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> N
         _ => Some(Predicate::And(residual)),
     };
     NormalizeResult::Lowered(LogicalPlan::NodeColumnLookup {
-        variable: node.variable.clone(),
-        label: node.label.clone(),
-        property: property.to_owned(),
-        column: column.to_owned(),
-        optional: program.optional,
+        variable: node.variable,
+        label: node.label,
+        property,
+        column,
+        optional,
         node_visibility_predicate: node_predicate,
         input,
     })
+}
+
+fn take_residual_conjuncts(predicate: Predicate, key_index: usize) -> Vec<Predicate> {
+    fn collect(
+        predicate: Predicate,
+        key_index: usize,
+        index: &mut usize,
+        out: &mut Vec<Predicate>,
+    ) {
+        match predicate {
+            Predicate::And(predicates) => {
+                for child in predicates {
+                    collect(child, key_index, index, out);
+                }
+            }
+            predicate => {
+                let current = *index;
+                *index += 1;
+                if current != key_index {
+                    out.push(predicate);
+                }
+            }
+        }
+    }
+    let mut index = 0usize;
+    let mut residual = Vec::new();
+    collect(predicate, key_index, &mut index, &mut residual);
+    residual
 }
 
 fn flatten_conjuncts<'a>(predicate: &'a Predicate, conjuncts: &mut Vec<&'a Predicate>) {
@@ -507,10 +559,10 @@ fn disjoint_node_input(input: &LogicalPlan, variables: &[String]) -> bool {
 fn node_product(program: GraphMatchProgram, mut input: Option<Box<LogicalPlan>>) -> LogicalPlan {
     let (mut side_predicates, residual) = split_product_predicate(&program);
     for step in program.steps {
-        let GraphMatchStep::Node(node) = step else {
+        let GraphMatchStep::Node(mut node) = step else {
             unreachable!()
         };
-        let mut predicates = node_predicates(&node);
+        let mut predicates = node_predicates(&mut node);
         predicates.extend(side_predicates.remove(&node.variable).unwrap_or_default());
         let predicate = combine_predicates(predicates);
         let mut right = LogicalPlan::NodeScan {
@@ -629,7 +681,7 @@ fn stored_value(expression: &ProjectionExpression) -> bool {
 /// clause. The generic representation includes the source node again so the
 /// binder can validate scope; the conventional plan represents that clause as
 /// one more `Expand` over the prior input.
-fn chained_match(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> NormalizeResult {
+fn chained_match(program: &mut GraphMatchProgram, input: Box<LogicalPlan>) -> NormalizeResult {
     if program.optional
         || !program.imports.is_empty()
         || !introduced_bindings_are_disjoint(program, &input)
@@ -639,10 +691,10 @@ fn chained_match(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> Normal
     let [GraphMatchStep::Node(source), GraphMatchStep::Expand {
         source: expand_source,
         relationship,
-        rel_type,
+        rel_type: _,
         rel_types,
         properties,
-        direction,
+        direction: _,
         min_hops,
         max_hops,
         target,
@@ -679,24 +731,41 @@ fn chained_match(program: &GraphMatchProgram, input: Box<LogicalPlan>) -> Normal
         }
         _ => (input, None),
     };
+    let mut steps = std::mem::take(&mut program.steps).into_iter();
+    let (
+        Some(GraphMatchStep::Node(mut source)),
+        Some(GraphMatchStep::Expand {
+            relationship,
+            rel_type,
+            properties,
+            direction,
+            min_hops,
+            max_hops,
+            mut target,
+            ..
+        }),
+    ) = (steps.next(), steps.next())
+    else {
+        unreachable!("validated two-step chained match")
+    };
+    let mut predicates = node_predicates(&mut source);
+    extend_node_predicates(&mut predicates, &mut target);
     let mut output = LogicalPlan::Expand {
-        source_variable: source.variable.clone(),
-        source_label: source.label.clone(),
-        rel_variable: relationship.clone(),
-        rel_type: rel_type.clone(),
-        rel_properties: properties.clone(),
-        direction: *direction,
-        target_variable: target.variable.clone(),
-        target_label: target.label.clone(),
-        min_hops: *min_hops,
-        max_hops: *max_hops,
+        source_variable: source.variable,
+        source_label: source.label,
+        rel_variable: relationship,
+        rel_type,
+        rel_properties: properties,
+        direction,
+        target_variable: target.variable,
+        target_label: target.label,
+        min_hops,
+        max_hops,
         optional: false,
         input,
     };
-    let mut predicates = node_predicates(source);
-    extend_node_predicates(&mut predicates, target);
     let predicate =
-        combine_optional_predicates(combine_predicates(predicates), program.predicate.clone());
+        combine_optional_predicates(combine_predicates(predicates), program.predicate.take());
     let predicate = match (prior_predicate, predicate) {
         (Some(prior), Some(predicate)) => combine_predicates(vec![prior, predicate]),
         (Some(predicate), None) | (None, Some(predicate)) => Some(predicate),
@@ -748,10 +817,91 @@ fn reorderable_filter(predicate: &Predicate) -> bool {
     }
 }
 
+enum OptionalCountLowering {
+    FlipOptional,
+    ForwardExpand,
+    ReversedExpand,
+}
+
 /// A global `COUNT` ignores unmatched rows from an OPTIONAL MATCH. It can
 /// therefore use the existing Expand path when the generic program is exactly
 /// one optional hop and returns no other optional bindings.
-fn lower_optional_count_match(items: &[Aggregation], input: &LogicalPlan) -> Option<LogicalPlan> {
+fn lower_optional_count_match(items: &[Aggregation], input: &mut Box<LogicalPlan>) {
+    let lowering = match classify_optional_count_match(items, input) {
+        Some(lowering) => lowering,
+        None => return,
+    };
+    if matches!(lowering, OptionalCountLowering::FlipOptional) {
+        if let LogicalPlan::Expand { optional, .. } = input.as_mut() {
+            *optional = false;
+        }
+        return;
+    }
+    let placeholder = LogicalPlan::NodeScan {
+        variable: String::new(),
+        label: String::new(),
+    };
+    let owned = std::mem::replace(input.as_mut(), placeholder);
+    let LogicalPlan::GraphMatch {
+        program,
+        input: Some(inner),
+    } = owned
+    else {
+        unreachable!("validated optional count GraphMatch")
+    };
+    let mut steps = program.steps.into_iter();
+    let (
+        Some(GraphMatchStep::Node(first)),
+        Some(GraphMatchStep::Expand {
+            relationship,
+            rel_type,
+            properties,
+            direction,
+            target,
+            ..
+        }),
+    ) = (steps.next(), steps.next())
+    else {
+        unreachable!("validated optional count two-step match")
+    };
+    let lowered = match lowering {
+        OptionalCountLowering::FlipOptional => unreachable!(),
+        OptionalCountLowering::ForwardExpand => LogicalPlan::Expand {
+            source_variable: first.variable,
+            source_label: first.label,
+            rel_variable: relationship,
+            rel_type,
+            rel_properties: properties,
+            direction,
+            target_variable: target.variable,
+            target_label: target.label,
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            input: inner,
+        },
+        OptionalCountLowering::ReversedExpand => LogicalPlan::Expand {
+            source_variable: target.variable,
+            source_label: target.label,
+            rel_variable: relationship,
+            rel_type,
+            rel_properties: properties,
+            direction: reverse_direction(direction),
+            target_variable: first.variable,
+            target_label: first.label,
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            input: inner,
+        },
+    };
+    **input = lowered;
+}
+
+fn classify_optional_count_match(
+    items: &[Aggregation],
+    input: &LogicalPlan,
+) -> Option<OptionalCountLowering> {
     let [Aggregation {
         function: AggregateFunction::Count,
         target: AggregateTarget::Variable(counted),
@@ -761,18 +911,13 @@ fn lower_optional_count_match(items: &[Aggregation], input: &LogicalPlan) -> Opt
         return None;
     };
     if let LogicalPlan::Expand {
-        source_variable,
-        source_label,
         rel_variable,
-        rel_type,
-        rel_properties,
-        direction,
         target_variable,
-        target_label,
         min_hops: 1,
         max_hops: 1,
         optional: true,
         input,
+        ..
     } = input
     {
         let counts_relationship = rel_variable.as_deref() == Some(counted);
@@ -780,20 +925,7 @@ fn lower_optional_count_match(items: &[Aggregation], input: &LogicalPlan) -> Opt
         if (counts_relationship || counts_target)
             && disjoint_native_bindings(input, std::slice::from_ref(counted), 0)
         {
-            return Some(LogicalPlan::Expand {
-                source_variable: source_variable.clone(),
-                source_label: source_label.clone(),
-                rel_variable: rel_variable.clone(),
-                rel_type: rel_type.clone(),
-                rel_properties: rel_properties.clone(),
-                direction: *direction,
-                target_variable: target_variable.clone(),
-                target_label: target_label.clone(),
-                min_hops: 1,
-                max_hops: 1,
-                optional: false,
-                input: input.clone(),
-            });
+            return Some(OptionalCountLowering::FlipOptional);
         }
     }
     let LogicalPlan::GraphMatch {
@@ -813,16 +945,14 @@ fn lower_optional_count_match(items: &[Aggregation], input: &LogicalPlan) -> Opt
     let [GraphMatchStep::Node(first), GraphMatchStep::Expand {
         source,
         relationship,
-        rel_type,
         rel_types,
-        properties,
-        direction,
         min_hops: 1,
         max_hops: 1,
         target,
         hop_predicate: None,
         materialize_relationships: false,
         path_variable: None,
+        ..
     }] = program.steps.as_slice()
     else {
         return None;
@@ -844,27 +974,13 @@ fn lower_optional_count_match(items: &[Aggregation], input: &LogicalPlan) -> Opt
     if !first.properties.is_empty() || !target.properties.is_empty() {
         return None;
     }
-
     if source == &first.variable
         && !first_is_introduced
         && target_is_introduced
         && (counts_relationship || counts_target)
         && introduces_expand_bindings(program, &target.variable, relationship.as_deref())
     {
-        return Some(LogicalPlan::Expand {
-            source_variable: first.variable.clone(),
-            source_label: first.label.clone(),
-            rel_variable: relationship.clone(),
-            rel_type: rel_type.clone(),
-            rel_properties: properties.clone(),
-            direction: *direction,
-            target_variable: target.variable.clone(),
-            target_label: target.label.clone(),
-            min_hops: 1,
-            max_hops: 1,
-            optional: false,
-            input: input.clone(),
-        });
+        return Some(OptionalCountLowering::ForwardExpand);
     }
     if source == &first.variable
         && first_is_introduced
@@ -872,20 +988,7 @@ fn lower_optional_count_match(items: &[Aggregation], input: &LogicalPlan) -> Opt
         && counts_relationship
         && introduces_expand_bindings(program, &first.variable, relationship.as_deref())
     {
-        return Some(LogicalPlan::Expand {
-            source_variable: target.variable.clone(),
-            source_label: target.label.clone(),
-            rel_variable: relationship.clone(),
-            rel_type: rel_type.clone(),
-            rel_properties: properties.clone(),
-            direction: reverse_direction(*direction),
-            target_variable: first.variable.clone(),
-            target_label: first.label.clone(),
-            min_hops: 1,
-            max_hops: 1,
-            optional: false,
-            input: input.clone(),
-        });
+        return Some(OptionalCountLowering::ReversedExpand);
     }
     None
 }
@@ -998,12 +1101,12 @@ impl<'a> SmallStrMap<'a> {
     }
 }
 
-fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
+fn can_lower_initial_match(program: &GraphMatchProgram) -> bool {
     if program.optional || !program.imports.is_empty() {
-        return None;
+        return false;
     }
     let [GraphMatchStep::Node(first), tail @ ..] = program.steps.as_slice() else {
-        return None;
+        return false;
     };
     // Multiple expansions in one clause normally have relationship-isomorphism
     // constraints that conventional Expand operators cannot express. Fixed,
@@ -1014,17 +1117,11 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
         .filter(|step| matches!(step, GraphMatchStep::Expand { .. }))
         .count();
     if expansions > 1 && !has_distinct_fixed_relationship_types(tail) {
-        return None;
+        return false;
     }
     let mut introduced = SmallStrSet::new(first.variable.as_str());
     let mut node_labels = SmallStrMap::new(first.variable.as_str(), first.label.as_str());
-    let mut predicates = node_predicates(first);
-    let mut input = LogicalPlan::NodeScan {
-        variable: first.variable.clone(),
-        label: first.label.clone(),
-    };
     let mut source_variable = first.variable.as_str();
-    let mut source_label = first.label.as_str();
     for (index, step) in tail.iter().enumerate() {
         // A later comma pattern that starts from a node this clause already
         // bound, as in `(a)-[:R]->(b), (b)-[:S]->(c)`, continues from that
@@ -1036,33 +1133,32 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
                 tail.get(index + 1),
                 Some(GraphMatchStep::Expand { source, .. }) if source == &node.variable
             ) {
-                return None;
+                return false;
             }
-            let label = node_labels.get(node.variable.as_str())?;
+            let Some(label) = node_labels.get(node.variable.as_str()) else {
+                return false;
+            };
             if !node.label.is_empty() && node.label != label {
-                return None;
+                return false;
             }
-            extend_node_predicates(&mut predicates, node);
             source_variable = node.variable.as_str();
-            source_label = label;
             continue;
         }
         let GraphMatchStep::Expand {
             source,
             relationship,
-            rel_type,
             rel_types,
             properties,
-            direction,
             min_hops,
             max_hops,
             target,
             hop_predicate,
             materialize_relationships,
             path_variable,
+            ..
         } = step
         else {
-            return None;
+            return false;
         };
         // Expand reads one relationship type and has no per-hop predicate,
         // materialized relationship list, or path binding; those stay a GraphMatch.
@@ -1073,44 +1169,123 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
             || ((*min_hops != 1 || *max_hops != 1)
                 && (relationship.is_some() || !properties.is_empty()))
         {
-            return None;
+            return false;
         }
         if source.as_str() != source_variable || !introduced.insert(target.variable.as_str()) {
-            return None;
+            return false;
         }
         if let Some(relationship) = relationship
             && !introduced.insert(relationship.as_str())
         {
-            return None;
+            return false;
         }
         node_labels.insert(target.variable.as_str(), target.label.as_str());
-        extend_node_predicates(&mut predicates, target);
-        input = LogicalPlan::Expand {
-            source_variable: source_variable.to_string(),
-            source_label: source_label.to_string(),
-            rel_variable: relationship.clone(),
-            rel_type: rel_type.clone(),
-            rel_properties: properties.clone(),
-            direction: *direction,
-            target_variable: target.variable.clone(),
-            target_label: target.label.clone(),
-            min_hops: *min_hops,
-            max_hops: *max_hops,
-            optional: false,
-            input: Box::new(input),
-        };
         source_variable = target.variable.as_str();
-        source_label = target.label.as_str();
     }
-    if introduced.len() != program.introduced.len()
-        || !program.introduced.iter().enumerate().all(|(i, name)| {
+    introduced.len() == program.introduced.len()
+        && program.introduced.iter().enumerate().all(|(i, name)| {
             introduced.contains(name.as_str()) && !program.introduced[..i].contains(name)
         })
-    {
+}
+
+fn find_chain_node_label<'a>(mut plan: &'a LogicalPlan, variable: &str) -> Option<&'a str> {
+    loop {
+        match plan {
+            LogicalPlan::NodeScan {
+                variable: node_var,
+                label,
+            } => return (node_var == variable).then_some(label.as_str()),
+            LogicalPlan::Expand {
+                target_variable,
+                target_label,
+                input,
+                ..
+            } => {
+                if target_variable == variable {
+                    return Some(target_label.as_str());
+                }
+                plan = input;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn chain_tip_node(plan: &LogicalPlan) -> (&str, &str) {
+    match plan {
+        LogicalPlan::NodeScan { variable, label } => (variable.as_str(), label.as_str()),
+        LogicalPlan::Expand {
+            target_variable,
+            target_label,
+            ..
+        } => (target_variable.as_str(), target_label.as_str()),
+        _ => unreachable!("validated initial match chain"),
+    }
+}
+
+fn initial_match(program: &mut GraphMatchProgram) -> Option<LogicalPlan> {
+    if !can_lower_initial_match(program) {
         return None;
     }
+    let mut steps = std::mem::take(&mut program.steps).into_iter();
+    let Some(GraphMatchStep::Node(mut first)) = steps.next() else {
+        unreachable!("validated initial match start node")
+    };
+    let mut predicates = node_predicates(&mut first);
+    let mut input = LogicalPlan::NodeScan {
+        variable: first.variable,
+        label: first.label,
+    };
+    let mut source_override: Option<(String, String)> = None;
+    for step in steps {
+        match step {
+            GraphMatchStep::Node(mut node) => {
+                let label = find_chain_node_label(&input, &node.variable)
+                    .expect("validated repeated node exists")
+                    .to_string();
+                extend_node_predicates(&mut predicates, &mut node);
+                source_override = Some((node.variable, label));
+            }
+            GraphMatchStep::Expand {
+                relationship,
+                rel_type,
+                properties,
+                direction,
+                min_hops,
+                max_hops,
+                mut target,
+                ..
+            } => {
+                let (source_variable, source_label) = match source_override.take() {
+                    Some(pair) => pair,
+                    None => {
+                        let (var, label) = chain_tip_node(&input);
+                        (var.to_string(), label.to_string())
+                    }
+                };
+                extend_node_predicates(&mut predicates, &mut target);
+                input = LogicalPlan::Expand {
+                    source_variable,
+                    source_label,
+                    rel_variable: relationship,
+                    rel_type,
+                    rel_properties: properties,
+                    direction,
+                    target_variable: target.variable,
+                    target_label: target.label,
+                    min_hops,
+                    max_hops,
+                    optional: false,
+                    input: Box::new(input),
+                };
+            }
+            GraphMatchStep::ShortestPath(_) => {
+                unreachable!("validated initial match excludes shortest path")
+            }
+        }
+    }
     let predicate =
-        combine_optional_predicates(combine_predicates(predicates), program.predicate.clone());
+        combine_optional_predicates(combine_predicates(predicates), program.predicate.take());
     if let Some(predicate) = predicate
         && let Some(predicate) = pushdown_relationship_property_eq_predicates(&mut input, predicate)
     {
@@ -1146,21 +1321,22 @@ fn has_distinct_fixed_relationship_types(steps: &[GraphMatchStep]) -> bool {
     true
 }
 
-fn extend_node_predicates(predicates: &mut Vec<Predicate>, node: &GraphMatchNode) {
+fn extend_node_predicates(predicates: &mut Vec<Predicate>, node: &mut GraphMatchNode) {
     if node.properties.is_empty() {
         return;
     }
-    predicates.reserve(node.properties.len());
-    for (property, value) in &node.properties {
+    let properties = std::mem::take(&mut node.properties);
+    predicates.reserve(properties.len());
+    for (property, value) in properties {
         predicates.push(Predicate::PropertyEq {
             variable: node.variable.clone(),
-            property: property.clone(),
-            value: value.clone(),
+            property,
+            value,
         });
     }
 }
 
-fn node_predicates(node: &GraphMatchNode) -> Vec<Predicate> {
+fn node_predicates(node: &mut GraphMatchNode) -> Vec<Predicate> {
     let mut predicates = Vec::new();
     extend_node_predicates(&mut predicates, node);
     predicates
@@ -1496,5 +1672,183 @@ mod stacksafe_tests {
         let mut mismatch = program;
         mismatch.introduced = vec!["a".into(), "c".into()];
         assert!(!independent_nodes(&mismatch, None));
+    }
+
+    #[test]
+    fn move_lowering_preserves_programs_on_miss_and_reuses_box_on_hit() {
+        let base_node = |variable: &str, label: &str| GraphMatchNode {
+            variable: variable.into(),
+            label: label.into(),
+            properties: BTreeMap::new(),
+        };
+        let empty_program = || GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: Vec::new(),
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: Vec::new(),
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            optional: false,
+            hash_join: None,
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        };
+
+        // 1. initial_match miss leaves program intact.
+        let mut missed_initial = empty_program();
+        missed_initial.introduced = vec!["a".into(), "b".into()];
+        missed_initial.steps = vec![
+            GraphMatchStep::Node(base_node("a", "Person")),
+            GraphMatchStep::Node(base_node("b", "Person")),
+        ];
+        let expected_miss = missed_initial.clone();
+        assert!(initial_match(&mut missed_initial).is_none());
+        assert_eq!(missed_initial, expected_miss);
+
+        // 2. initial_match hit moves inline properties and repeated comma node cleanly.
+        let mut start = base_node("a", "Person");
+        start.properties.insert("pid".into(), Value::Int(7));
+        let mut repeated = base_node("a", "");
+        repeated
+            .properties
+            .insert("name".into(), Value::String("alice".into()));
+        let mut hit_initial = empty_program();
+        hit_initial.introduced = vec!["a".into(), "b".into(), "c".into()];
+        hit_initial.steps = vec![
+            GraphMatchStep::Node(start),
+            GraphMatchStep::Expand {
+                source: "a".into(),
+                relationship: None,
+                rel_type: "KNOWS".into(),
+                rel_types: Vec::new(),
+                properties: BTreeMap::new(),
+                direction: RelationshipDirection::Outgoing,
+                min_hops: 1,
+                max_hops: 1,
+                target: base_node("b", "Person"),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
+            },
+            GraphMatchStep::Node(repeated),
+            GraphMatchStep::Expand {
+                source: "a".into(),
+                relationship: None,
+                rel_type: "CREATED".into(),
+                rel_types: Vec::new(),
+                properties: BTreeMap::new(),
+                direction: RelationshipDirection::Outgoing,
+                min_hops: 1,
+                max_hops: 1,
+                target: base_node("c", "Post"),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
+            },
+        ];
+        let lowered = initial_match(&mut hit_initial).expect("distinct chain lowers");
+        assert!(matches!(
+            lowered,
+            LogicalPlan::Filter {
+                predicate: Predicate::And(ref preds),
+                input: ref inner,
+            } if preds.len() == 2
+                && matches!(
+                    inner.as_ref(),
+                    LogicalPlan::Expand {
+                        source_variable,
+                        source_label,
+                        rel_type,
+                        target_variable,
+                        ..
+                    } if source_variable == "a"
+                        && source_label == "Person"
+                        && rel_type == "CREATED"
+                        && target_variable == "c"
+                )
+        ));
+
+        // 3. column_node_lookup moves residual conjuncts in order and leaves program intact on miss.
+        let mut lookup = empty_program();
+        lookup.introduced = vec!["n".into()];
+        lookup.steps = vec![GraphMatchStep::Node(base_node("n", "Item"))];
+        let key_pred = Predicate::ExpressionEq {
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "id".into(),
+            },
+            value: ProjectionExpression::Column("row_id".into()),
+        };
+        let keep_1 = Predicate::PropertyIsNotNull {
+            variable: "n".into(),
+            property: "a".into(),
+        };
+        let keep_2 = Predicate::PropertyIsNotNull {
+            variable: "n".into(),
+            property: "b".into(),
+        };
+        lookup.predicate = Some(Predicate::And(vec![
+            keep_1.clone(),
+            key_pred,
+            keep_2.clone(),
+        ]));
+        let input = Box::new(LogicalPlan::NodeScan {
+            variable: "s".into(),
+            label: "Seed".into(),
+        });
+        let NormalizeResult::Lowered(LogicalPlan::NodeColumnLookup {
+            variable,
+            property,
+            column,
+            node_visibility_predicate,
+            ..
+        }) = column_node_lookup(&mut lookup, input)
+        else {
+            panic!("expected NodeColumnLookup");
+        };
+        assert_eq!(variable, "n");
+        assert_eq!(property, "id");
+        assert_eq!(column, "row_id");
+        assert_eq!(
+            node_visibility_predicate,
+            Some(Predicate::And(vec![keep_1, keep_2]))
+        );
+
+        // 4. lower_optional_count_match flips optional Expand in place keeping the same Box pointer.
+        let items = [Aggregation {
+            name: "c".into(),
+            function: AggregateFunction::Count,
+            target: AggregateTarget::Variable("f".into()),
+            distinct: false,
+        }];
+        let mut expand_box = Box::new(LogicalPlan::Expand {
+            source_variable: "p".into(),
+            source_label: "Person".into(),
+            rel_variable: None,
+            rel_type: "KNOWS".into(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Outgoing,
+            target_variable: "f".into(),
+            target_label: "Person".into(),
+            min_hops: 1,
+            max_hops: 1,
+            optional: true,
+            input: Box::new(LogicalPlan::NodeScan {
+                variable: "p".into(),
+                label: "Person".into(),
+            }),
+        });
+        let ptr_before = Box::as_ptr(&expand_box);
+        lower_optional_count_match(&items, &mut expand_box);
+        assert_eq!(Box::as_ptr(&expand_box), ptr_before);
+        assert!(matches!(
+            expand_box.as_ref(),
+            LogicalPlan::Expand {
+                optional: false,
+                ..
+            }
+        ));
     }
 }

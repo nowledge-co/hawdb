@@ -66,6 +66,9 @@ pub(super) struct SearchVectorExecution {
     /// Positive finite raw scores returned by `execute_vector_plan`, unique by
     /// `id` and ordered by descending score then ascending `id`.
     pub scores: Vec<VectorRawScore>,
+    /// Total positive finite candidates scored before optional page-end
+    /// materialization truncation (equals `scores.len()` unless truncated).
+    pub score_count: usize,
     pub candidate_ids: Vec<String>,
     pub report: VectorExecutionReport,
 }
@@ -80,6 +83,10 @@ pub(super) struct SearchVectorExecutionRequest<'a, 'b> {
     pub filter_fields: Vec<String>,
     pub limit: usize,
     pub rank_window: Option<usize>,
+    /// When `Some(cap)`, resident DiskANN retains borrowed `&str` candidates
+    /// across the full navigation window and clones only the top `cap` IDs
+    /// while preserving full-window candidate counts in `report`/`score_count`.
+    pub materialize_limit: Option<usize>,
     pub capture_candidate_ids: bool,
     pub vector_execution_options: VectorSearchExecutionOptions<'a>,
     pub fallback_reason_codes: &'b mut Vec<SearchFallbackReasonCode>,
@@ -98,6 +105,7 @@ pub(super) fn execute_search_vector_plan(
         filter_fields,
         limit,
         rank_window,
+        materialize_limit,
         capture_candidate_ids,
         vector_execution_options,
         fallback_reason_codes,
@@ -166,19 +174,38 @@ pub(super) fn execute_search_vector_plan(
         candidate_scan_metrics: None,
         #[cfg(feature = "vector-search")]
         candidate_memory: None,
+        #[cfg(feature = "vector-search")]
+        resident_materialize_limit: materialize_limit,
+        #[cfg(feature = "vector-search")]
+        resident_full_candidate_count: None,
         capture_candidate_ids,
         vector_execution_options,
     };
+    #[cfg(not(feature = "vector-search"))]
+    let _ = materialize_limit;
     let output = execute_vector_plan(&planned.plan, &mut source).map_err(|error| match error {
         hawdb_executor::VectorExecutionError::Source(error) => error,
         error => HawDBError::Storage(format!("vector physical execution failed: {error}")),
     })?;
     let mut scores = output.scores;
     scores.retain(|score| score.score > 0.0);
+    #[cfg(feature = "vector-search")]
+    let (report, score_count) = if let Some(full_count) = source.resident_full_candidate_count {
+        let mut report = output.report;
+        report.generated_candidate_count = full_count;
+        report.reranked_candidate_count = full_count;
+        report.returned_count = full_count;
+        (report, full_count)
+    } else {
+        (output.report, scores.len())
+    };
+    #[cfg(not(feature = "vector-search"))]
+    let (report, score_count) = (output.report, scores.len());
     Ok(SearchVectorExecution {
         candidate_ids: output.candidate_ids,
         scores,
-        report: output.report,
+        score_count,
+        report,
     })
 }
 
@@ -195,6 +222,10 @@ struct SearchVectorSource<'a, 'b> {
     candidate_scan_metrics: Option<VectorCandidateScanMetrics>,
     #[cfg(feature = "vector-search")]
     candidate_memory: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+    #[cfg(feature = "vector-search")]
+    resident_materialize_limit: Option<usize>,
+    #[cfg(feature = "vector-search")]
+    resident_full_candidate_count: Option<usize>,
     capture_candidate_ids: bool,
     #[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
     vector_execution_options: VectorSearchExecutionOptions<'a>,
@@ -219,8 +250,10 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                     self.documents,
                     self.query_embedding,
                     request.candidate_limit,
+                    self.resident_materialize_limit,
                     self.vector_execution_options,
                 )?;
+                self.resident_full_candidate_count = Some(output.full_candidate_count);
                 self.raw_vector_bytes_read = self
                     .raw_vector_bytes_read
                     .saturating_add(output.candidate_vector_bytes);

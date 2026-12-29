@@ -41,9 +41,9 @@ use crate::pipeline::{
 };
 use crate::predicate::{label_ids_for_pattern, node_matches_label_pattern, node_properties_match};
 use crate::scan::{
-    single_node_binding, source_scan_pruning_strategy, source_storage_scan_predicate,
-    AdjacencyExpandFilters, AdjacencyExpandSpec, NodeColumnLookupSpec, NodeProjectionScanSpec,
-    NodeScanContext, NodeScanSpec,
+    source_scan_pruning_strategy, source_storage_scan_predicate, AdjacencyExpandFilters,
+    AdjacencyExpandSpec, NodeColumnLookupSpec, NodeProjectionScanSpec, NodeScanContext,
+    NodeScanSpec,
 };
 use crate::store::{ScanControl, SourceScanCandidateVisit, SourceScanReadLimits};
 use crate::traversal::{
@@ -1218,7 +1218,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         }),
         PhysicalPlan::SortExec { items, input } => {
             dispatch.supported(|context, execution_limit, emit| {
-                stream_sort_batches(input, items, context, execution_limit, emit)
+                stream_sort_batches(plan, input, items, context, execution_limit, emit)
             })
         }
         PhysicalPlan::ScoringProgramExec {

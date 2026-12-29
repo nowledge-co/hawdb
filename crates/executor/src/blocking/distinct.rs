@@ -145,23 +145,86 @@ enum DistinctBucket {
     Collisions(Vec<usize>),
 }
 
+enum DistinctValues {
+    Owned(BTreeMap<String, Value>),
+    Compact(Vec<Value>),
+}
+
+impl DistinctValues {
+    fn values_iter(&self) -> DistinctValuesIter<'_> {
+        match self {
+            Self::Owned(map) => DistinctValuesIter::Owned(map.values()),
+            Self::Compact(values) => DistinctValuesIter::Compact(values.iter()),
+        }
+    }
+}
+
+enum DistinctValuesIter<'a> {
+    Owned(std::collections::btree_map::Values<'a, String, Value>),
+    Compact(std::slice::Iter<'a, Value>),
+}
+
+impl<'a> Iterator for DistinctValuesIter<'a> {
+    type Item = &'a Value;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned(iter) => iter.next(),
+            Self::Compact(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Owned(iter) => iter.size_hint(),
+            Self::Compact(iter) => iter.size_hint(),
+        }
+    }
+}
+
 struct DistinctEntry {
     ordinal: u64,
     schema_id: usize,
-    values: Vec<Value>,
+    values: DistinctValues,
     nodes: crate::binding::GraphSlots<hawdb_storage_contracts::NodeRecord>,
     relationships: crate::binding::GraphSlots<hawdb_storage_contracts::RelRecord>,
     retained_bytes: usize,
 }
 
 impl DistinctEntry {
+    #[cfg(test)]
     fn from_binding(ordinal: u64, schema_id: usize, binding: Binding) -> Self {
         let retained_bytes = compact_distinct_entry_bytes(&binding);
+        Self::from_binding_compact(ordinal, schema_id, binding, retained_bytes)
+    }
+
+    fn from_binding_owned(
+        ordinal: u64,
+        schema_id: usize,
+        binding: Binding,
+        retained_bytes: usize,
+    ) -> Self {
+        Self {
+            ordinal,
+            schema_id,
+            values: DistinctValues::Owned(binding.values),
+            nodes: binding.nodes,
+            relationships: binding.relationships,
+            retained_bytes,
+        }
+    }
+
+    fn from_binding_compact(
+        ordinal: u64,
+        schema_id: usize,
+        binding: Binding,
+        retained_bytes: usize,
+    ) -> Self {
         let values: Vec<Value> = binding.values.into_values().collect();
         Self {
             ordinal,
             schema_id,
-            values,
+            values: DistinctValues::Compact(values),
             nodes: binding.nodes,
             relationships: binding.relationships,
             retained_bytes,
@@ -169,17 +232,27 @@ impl DistinctEntry {
     }
 
     fn into_binding(self, schemas: &DistinctSchemaInterner) -> Binding {
-        let values = schemas.schemas[self.schema_id]
-            .iter()
-            .cloned()
-            .zip(self.values)
-            .collect();
+        let values = match self.values {
+            DistinctValues::Owned(values) => values,
+            DistinctValues::Compact(values) => schemas.schemas[self.schema_id]
+                .iter()
+                .cloned()
+                .zip(values)
+                .collect(),
+        };
         Binding {
             values,
             nodes: self.nodes,
             relationships: self.relationships,
         }
     }
+}
+
+fn owned_distinct_entry_bytes(binding: &Binding) -> usize {
+    binding_memory_bytes(binding)
+        .saturating_sub(std::mem::size_of::<Binding>())
+        .saturating_add(std::mem::size_of::<DistinctEntry>())
+        .max(compact_distinct_entry_bytes(binding))
 }
 
 fn compact_distinct_entry_bytes(binding: &Binding) -> usize {
@@ -455,7 +528,7 @@ impl<'a> DistinctOperator<'a> {
         let matches = |index: usize| {
             let entry = &self.entries[index];
             entry.schema_id == schema_id
-                && entry.values.iter().eq(binding.values.values())
+                && entry.values.values_iter().eq(binding.values.values())
                 && entry
                     .nodes
                     .values()
@@ -513,9 +586,10 @@ impl<'a> DistinctOperator<'a> {
         } else {
             0
         };
-        let entry_bytes = compact_distinct_entry_bytes(&binding)
-            .saturating_add(hash_entry_overhead::<u64, DistinctBucket>());
-        let admitted_bytes = schema_bytes.saturating_add(entry_bytes);
+        let compact_retained_bytes = compact_distinct_entry_bytes(&binding);
+        let bucket_overhead = hash_entry_overhead::<u64, DistinctBucket>();
+        let compact_entry_bytes = compact_retained_bytes.saturating_add(bucket_overhead);
+        let admitted_bytes = schema_bytes.saturating_add(compact_entry_bytes);
         ensure_operator_item_fits("DistinctExec", admitted_bytes, &self.tracker)?;
         if self.tracker.should_spill(admitted_bytes, self.task_context) && !self.entries.is_empty()
         {
@@ -537,23 +611,47 @@ impl<'a> DistinctOperator<'a> {
             self.last_schema_id = Some(inserted_schema_id);
             debug_assert_eq!(inserted_schema_id, schema_id);
         }
-        if let Err(error) = self.tracker.try_charge(entry_bytes) {
-            if self.blocking_account.is_elastic()
-                && !self.entries.is_empty()
-                && matches!(error, HawDBError::ResourceBudgetExceeded(_))
-            {
-                self.spill_current_run()?;
-                self.tracker.try_charge(entry_bytes)?;
+        let entry = {
+            let keep_owned = if self.runs.is_empty() {
+                let owned_retained_bytes = owned_distinct_entry_bytes(&binding);
+                let owned_entry_bytes = owned_retained_bytes.saturating_add(bucket_overhead);
+                (!self
+                    .tracker
+                    .should_spill(owned_entry_bytes, self.task_context)
+                    && self.tracker.try_charge(owned_entry_bytes).is_ok())
+                .then_some(owned_retained_bytes)
             } else {
-                return Err(error);
+                None
+            };
+            if let Some(owned_retained_bytes) = keep_owned {
+                DistinctEntry::from_binding_owned(
+                    self.input_rows,
+                    schema_id,
+                    binding,
+                    owned_retained_bytes,
+                )
+            } else {
+                if let Err(error) = self.tracker.try_charge(compact_entry_bytes) {
+                    if self.blocking_account.is_elastic()
+                        && !self.entries.is_empty()
+                        && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                    {
+                        self.spill_current_run()?;
+                        self.tracker.try_charge(compact_entry_bytes)?;
+                    } else {
+                        return Err(error);
+                    }
+                }
+                DistinctEntry::from_binding_compact(
+                    self.input_rows,
+                    schema_id,
+                    binding,
+                    compact_retained_bytes,
+                )
             }
-        }
+        };
         let index = self.entries.len();
-        self.entries.push(DistinctEntry::from_binding(
-            self.input_rows,
-            schema_id,
-            binding,
-        ));
+        self.entries.push(entry);
         self.insert_bucket(hash, index);
         self.input_rows = self.input_rows.saturating_add(1);
         Ok(())
@@ -758,7 +856,7 @@ fn spill_distinct_run(
     sorted.sort_unstable_by(|left, right| {
         left.schema_id
             .cmp(&right.schema_id)
-            .then_with(|| left.values.cmp(&right.values))
+            .then_with(|| left.values.values_iter().cmp(right.values.values_iter()))
             .then_with(|| {
                 left.nodes
                     .values()
@@ -1105,5 +1203,132 @@ mod tests {
         let first_key = distinct_binding_key(&first, first_id);
         let other_key = distinct_binding_key(&different_schema, other_id);
         assert_ne!(first_key, other_key);
+    }
+
+    #[test]
+    fn owned_distinct_entries_retain_maps_account_honestly_and_fallback_compact() {
+        let make_row = |id: i64| {
+            Binding::values(BTreeMap::from([
+                ("alpha".to_string(), Value::Int(id)),
+                ("beta".to_string(), Value::String(format!("row-{id}"))),
+            ]))
+        };
+        let sample = make_row(1);
+        let compact_bytes = compact_distinct_entry_bytes(&sample);
+        let owned_bytes = owned_distinct_entry_bytes(&sample);
+        assert!(
+            owned_bytes > compact_bytes,
+            "owned BTreeMap charge ({owned_bytes}) must exceed compact Vec charge ({compact_bytes})"
+        );
+
+        let mut interner = DistinctSchemaInterner::default();
+        let schema_bytes = DistinctSchemaInterner::next_schema_memory_bytes(&sample);
+        let schema_id = interner.insert(&sample, schema_bytes);
+
+        let owned = DistinctEntry::from_binding_owned(0, schema_id, make_row(7), owned_bytes);
+        let compact = DistinctEntry::from_binding(1, schema_id, make_row(7));
+        assert!(matches!(owned.values, DistinctValues::Owned(_)));
+        assert!(matches!(compact.values, DistinctValues::Compact(_)));
+        assert_eq!(owned.retained_bytes, owned_bytes);
+        assert_eq!(compact.retained_bytes, compact_bytes);
+        assert!(owned.values.values_iter().eq(compact.values.values_iter()));
+        assert_eq!(
+            owned.into_binding(&interner),
+            compact.into_binding(&interner)
+        );
+
+        // Verify DistinctOperator keeps Owned when budget is ample and accounts
+        // the exact retained bytes, releasing everything to zero on finish.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "hawdb-distinct-owned-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let memory = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(16).unwrap(),
+            batch_payload_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+            query_memory_bytes: NonZeroUsize::new(128 * 1024).unwrap(),
+            spill_directory: temp_dir.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let catalog = Catalog::default();
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = crate::observer::NoopExecutionObserver;
+        let ctx = BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let mut op = DistinctOperator::new(ctx);
+        op.push(make_row(1)).unwrap();
+        op.push(make_row(2)).unwrap();
+        op.push(make_row(1)).unwrap();
+        assert_eq!(op.entries.len(), 2);
+        assert!(op
+            .entries
+            .iter()
+            .all(|entry| matches!(entry.values, DistinctValues::Owned(_))));
+        let expected_used = op.schemas.memory_bytes
+            + op.entries
+                .iter()
+                .map(|entry| entry.retained_bytes)
+                .sum::<usize>()
+            + op.entries.len() * hash_entry_overhead::<u64, DistinctBucket>();
+        assert_eq!(op.tracker.used_bytes, expected_used);
+        let mut emitted = Vec::new();
+        op.finish(ExecutionLimit::unlimited(), &mut |batch| {
+            emitted.extend(batch);
+            Ok(BatchControl::Continue)
+        })
+        .unwrap();
+        assert_eq!(emitted, vec![make_row(1), make_row(2)]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Tight budget that fits Compact (not Owned) stores Compact with exact
+        // compact accounting and triggers zero spills.
+        let bucket_overhead = hash_entry_overhead::<u64, DistinctBucket>();
+        let tight_limit = schema_bytes + compact_bytes + bucket_overhead;
+        assert!(schema_bytes + owned_bytes + bucket_overhead > tight_limit);
+        let tight_memory = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(tight_limit).unwrap(),
+            query_memory_bytes: NonZeroUsize::new(tight_limit.max(64 * 1024)).unwrap(),
+            ..memory
+        };
+        let tight_ledger = QueryMemoryLedger::new(tight_memory.query_memory_bytes);
+        let tight_ctx = BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &tight_memory,
+            memory_ledger: &tight_ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let mut tight_op = DistinctOperator::new(tight_ctx);
+        tight_op.push(make_row(1)).unwrap();
+        assert_eq!(tight_op.runs.len(), 0);
+        assert!(matches!(
+            tight_op.entries[0].values,
+            DistinctValues::Compact(_)
+        ));
+        assert_eq!(tight_op.entries[0].retained_bytes, compact_bytes);
+        assert_eq!(tight_op.tracker.used_bytes, tight_limit);
+        let mut tight_out = Vec::new();
+        tight_op
+            .finish(ExecutionLimit::unlimited(), &mut |batch| {
+                tight_out.extend(batch);
+                Ok(BatchControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(tight_out, vec![make_row(1)]);
+        assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

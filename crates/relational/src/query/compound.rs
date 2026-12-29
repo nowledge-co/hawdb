@@ -385,6 +385,18 @@ fn plan_body_typed<'a, R: RelationalQueryStoreReader>(
                     stage_timings,
                     false,
                 )?;
+                let (overlay_state, mut outer_select, _) =
+                    super::text_search::prepare_text_search_outer_select(
+                        &select, parameters, state,
+                    )?;
+                crate::literal_coercion::coerce_select(
+                    &mut outer_select,
+                    &overlay_state,
+                    parameters,
+                )?;
+                let schema = select_output_schema(&outer_select, &overlay_state)?;
+                let types = select_output_types(&outer_select, parameters, &overlay_state)?;
+                return Ok(PlannedOutput { schema, types });
             } else if select.from.is_some() {
                 prepare_relational_select_with_snapshot(
                     select.clone(),
@@ -1881,7 +1893,20 @@ fn execute_body<'a, R: RelationalQueryStoreReader>(
         SqlQueryBody::Select(mut select) => {
             validate_select_relations(&select, state)?;
             crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
-            let type_hints = select_output_types(&select, parameters, state)?;
+            let type_hints = if select.text_search().is_some() {
+                let (overlay_state, mut outer_select, _) =
+                    super::text_search::prepare_text_search_outer_select(
+                        &select, parameters, state,
+                    )?;
+                crate::literal_coercion::coerce_select(
+                    &mut outer_select,
+                    &overlay_state,
+                    parameters,
+                )?;
+                select_output_types(&outer_select, parameters, &overlay_state)?
+            } else {
+                select_output_types(&select, parameters, state)?
+            };
             let output = if select.subquery_predicate.is_some() {
                 subquery::execute_select_with_subqueries(
                     *select,
@@ -1946,9 +1971,13 @@ fn execute_body<'a, R: RelationalQueryStoreReader>(
 }
 
 fn validate_select_relations(select: &SelectStatement, state: &RelationalState) -> Result<()> {
-    for table in select
-        .from
-        .iter()
+    let base_tables = if select.text_search().is_some() {
+        None
+    } else {
+        select.from.as_ref()
+    };
+    for table in base_tables
+        .into_iter()
         .chain(select.joins.iter().map(|join| &join.table))
     {
         if state.table_schema(&table.name).is_none() {

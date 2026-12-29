@@ -409,6 +409,27 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         .map(to_execution_control)
     }
 
+    fn visit_projected_node_refs_with_lease(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(
+            hawdb_storage::read_view::ProjectedNodeRef<'_>,
+        ) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        GraphStore::visit_projected_node_refs_with_permit(
+            &self.0,
+            label_id,
+            properties,
+            task_context,
+            admit,
+            &mut |node, _lease| consumer(node).map(to_store_control),
+        )
+        .map(to_execution_control)
+    }
+
     fn visit_projected_nodes_by_access_admitted(
         &self,
         label_id: LabelId,
@@ -749,6 +770,27 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
             memory.budget_bytes,
             admit,
             |relationship| consumer(relationship).map(to_store_control),
+        )
+        .map(to_execution_control)
+    }
+
+    fn visit_ordered_projected_relationships_with_lease(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        required_properties: &BTreeSet<String>,
+        memory: AdjacencyReadMemory<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::store::ScopedNodeLease>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        GraphStore::visit_ordered_projected_relationships_with_permit(
+            &self.0,
+            adjacency,
+            required_properties,
+            memory.budget_bytes,
+            task_context,
+            admit,
+            &mut |relationship| consumer(relationship).map(to_store_control),
         )
         .map(to_execution_control)
     }
@@ -1222,5 +1264,254 @@ mod node_lease_tests {
         )
         .is_err());
         assert_eq!(trav_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn storage_adapter_projected_relationships_with_lease_holds_charge_and_enforces_limits() {
+        use super::AdjacencyDirection;
+        use hawdb_core::RuntimeTaskContext;
+        use std::collections::BTreeSet;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let source = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let target_a = store
+            .create_node(&mut catalog, "Organisation", BTreeMap::new())
+            .unwrap();
+        let target_b = store
+            .create_node(&mut catalog, "Organisation", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                source,
+                target_a,
+                "WORK_AT",
+                BTreeMap::from([
+                    ("year".to_string(), Value::Int(2020)),
+                    ("note".to_string(), Value::String("dropped".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                source,
+                target_b,
+                "WORK_AT",
+                BTreeMap::from([
+                    ("year".to_string(), Value::Int(2021)),
+                    ("note".to_string(), Value::String("also-dropped".into())),
+                ]),
+            )
+            .unwrap();
+        let work_at = catalog.rel_type_id("WORK_AT").unwrap();
+        let required = BTreeSet::from(["year".to_string()]);
+        let adapter = GraphStoreExecutionAdapter(&store);
+
+        let probe_budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let probe_ledger = QueryMemoryLedger::new(probe_budget);
+        let probe_account =
+            probe_ledger.account(QueryMemoryClass::ExternalRead, "probe", probe_budget);
+        let probe_mem = AdjacencyReadMemory {
+            budget_bytes: probe_budget.get(),
+            account: Some(&probe_account),
+        };
+        let rel_bytes = std::cell::Cell::new(0usize);
+        let mut seen = Vec::new();
+        adapter
+            .visit_ordered_projected_relationships_with_lease(
+                (source, Some(work_at), AdjacencyDirection::Outgoing),
+                &required,
+                probe_mem,
+                None,
+                &mut |bytes| {
+                    rel_bytes.set(bytes);
+                    probe_mem.admit_scoped_node_lease(bytes, 0, None).map(Some)
+                },
+                &mut |record| {
+                    assert_eq!(probe_ledger.snapshot().used_bytes, rel_bytes.get());
+                    assert_eq!(record.properties.len(), 1);
+                    assert!(record.properties.contains_key("year"));
+                    seen.push(record.target);
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap();
+        let rel_bytes = rel_bytes.get();
+        assert_eq!(seen, vec![target_a, target_b]);
+        assert!(rel_bytes > 0);
+        assert_eq!(probe_ledger.snapshot().used_bytes, 0);
+
+        let tight_budget = NonZeroUsize::new(rel_bytes + 16).unwrap();
+        let ledger = QueryMemoryLedger::new(tight_budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "tight", tight_budget);
+        let mem = AdjacencyReadMemory {
+            budget_bytes: tight_budget.get(),
+            account: Some(&account),
+        };
+
+        // 1. Continue, Stop, Err, and panic all hold the charge during consumer and release to 0.
+        let mut count = 0usize;
+        assert_eq!(
+            adapter
+                .visit_ordered_projected_relationships_with_lease(
+                    (source, Some(work_at), AdjacencyDirection::Outgoing),
+                    &required,
+                    mem,
+                    None,
+                    &mut |bytes| mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                    &mut |_| {
+                        count += 1;
+                        assert_eq!(ledger.snapshot().used_bytes, rel_bytes);
+                        assert!(account.reserve(32).is_err());
+                        let nested = account.reserve(16).unwrap();
+                        assert_eq!(ledger.snapshot().used_bytes, tight_budget.get());
+                        drop(nested);
+                        Ok(ScanControl::Continue)
+                    },
+                )
+                .unwrap(),
+            ScanControl::Continue,
+        );
+        assert_eq!(count, 2);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        count = 0;
+        assert_eq!(
+            adapter
+                .visit_ordered_projected_relationships_with_lease(
+                    (source, Some(work_at), AdjacencyDirection::Outgoing),
+                    &required,
+                    mem,
+                    None,
+                    &mut |bytes| mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                    &mut |_| {
+                        count += 1;
+                        assert_eq!(ledger.snapshot().used_bytes, rel_bytes);
+                        assert!(account.reserve(32).is_err());
+                        Ok(ScanControl::Stop)
+                    },
+                )
+                .unwrap(),
+            ScanControl::Stop,
+        );
+        assert_eq!(count, 1);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        assert!(adapter
+            .visit_ordered_projected_relationships_with_lease(
+                (source, Some(work_at), AdjacencyDirection::Outgoing),
+                &required,
+                mem,
+                None,
+                &mut |bytes| mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                &mut |_| {
+                    assert_eq!(ledger.snapshot().used_bytes, rel_bytes);
+                    assert!(account.reserve(32).is_err());
+                    Err(hawdb_core::HawDBError::Execution("rel consumer err".into()))
+                },
+            )
+            .is_err());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = adapter.visit_ordered_projected_relationships_with_lease(
+                (source, Some(work_at), AdjacencyDirection::Outgoing),
+                &required,
+                mem,
+                None,
+                &mut |bytes| mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                &mut |_| {
+                    assert_eq!(ledger.snapshot().used_bytes, rel_bytes);
+                    panic!("rel consumer panic");
+                },
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Admission returning None stops without invoking consumer.
+        let mut invoked = false;
+        assert_eq!(
+            adapter
+                .visit_ordered_projected_relationships_with_lease(
+                    (source, Some(work_at), AdjacencyDirection::Outgoing),
+                    &required,
+                    mem,
+                    None,
+                    &mut |_| Ok(None),
+                    &mut |_| {
+                        invoked = true;
+                        Ok(ScanControl::Continue)
+                    },
+                )
+                .unwrap(),
+            ScanControl::Stop,
+        );
+        assert!(!invoked);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 3. Insufficient permit fails before invoking consumer.
+        assert!(adapter
+            .visit_ordered_projected_relationships_with_lease(
+                (source, Some(work_at), AdjacencyDirection::Outgoing),
+                &required,
+                mem,
+                None,
+                &mut |bytes| mem.admit_scoped_node_lease(bytes - 1, 0, None).map(Some),
+                &mut |_| {
+                    invoked = true;
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .is_err());
+        assert!(!invoked);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 4. Work limit is charged per adjacency entry on the resident fast path.
+        let limited = RuntimeTaskContext::default().with_work_limit(1);
+        let mut visited_under_limit = 0usize;
+        let limit_err = adapter.visit_ordered_projected_relationships_with_lease(
+            (source, Some(work_at), AdjacencyDirection::Outgoing),
+            &required,
+            probe_mem,
+            Some(&limited),
+            &mut |bytes| {
+                probe_mem
+                    .admit_scoped_node_lease(bytes, 0, Some(&limited))
+                    .map(Some)
+            },
+            &mut |_| {
+                visited_under_limit += 1;
+                Ok(ScanControl::Continue)
+            },
+        );
+        assert!(limit_err.is_err());
+        assert_eq!(visited_under_limit, 1);
+        assert_eq!(probe_ledger.snapshot().used_bytes, 0);
+
+        // 5. Untyped fallback exercises ControlledGraphReadAllocator and releases cleanly.
+        let mut fallback_seen = Vec::new();
+        adapter
+            .visit_ordered_projected_relationships_with_lease(
+                (source, None, AdjacencyDirection::Outgoing),
+                &required,
+                probe_mem,
+                None,
+                &mut |bytes| probe_mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                &mut |record| {
+                    assert!(probe_ledger.snapshot().used_bytes >= rel_bytes);
+                    assert_eq!(record.properties.len(), 1);
+                    fallback_seen.push(record.target);
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(fallback_seen, vec![target_a, target_b]);
+        assert_eq!(probe_ledger.snapshot().used_bytes, 0);
     }
 }

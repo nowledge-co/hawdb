@@ -1795,24 +1795,9 @@ fn vector_index_sql_rejects_unsupported_shapes_and_bindings() {
     let source = "vector_index_search('rows', $1, candidates => 8, top_k => 1)";
     let mut cases = vec![
         (
-            format!("SELECT DISTINCT id FROM {source}"),
-            vec![embedding.clone()],
-            "single source",
-        ),
-        (
-            format!("SELECT id FROM {source} GROUP BY id"),
-            vec![embedding.clone()],
-            "single source",
-        ),
-        (
             format!("SELECT id FROM {source} FOR UPDATE"),
             vec![embedding.clone()],
-            "single source",
-        ),
-        (
-            format!("SELECT v.id FROM {source} AS v JOIN vectors AS x ON v.id = x.id"),
-            vec![embedding.clone()],
-            "single source",
+            "row-level locking",
         ),
         (
             "SELECT id FROM vector_index_search('rows', 'bad', candidates => 8, top_k => 1)".into(),
@@ -1855,6 +1840,131 @@ fn vector_index_sql_rejects_unsupported_shapes_and_bindings() {
             "{sql}: {rejected:?}"
         );
     }
+}
+
+#[test]
+fn vector_index_sql_supports_join_group_by_having_distinct_and_aggregates() {
+    use crate::{QueryStreamOptions, VectorIndexLanguageBudget, VectorIndexSqlRequest};
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql(
+        "CREATE TABLE vectors (id BIGINT PRIMARY KEY, grp TEXT NOT NULL, embedding VECTOR(2))",
+    )
+    .unwrap();
+    db.query_sql(
+        "CREATE TABLE groups (name TEXT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN NOT NULL)",
+    )
+    .unwrap();
+    db.query_sql(
+        "INSERT INTO groups (name, label, active) VALUES \
+         ('g1', 'alpha', true), ('g2', 'beta', false)",
+    )
+    .unwrap();
+    for (id, grp, coords) in [
+        (1i64, "g1", [1.0f32, 0.0]),
+        (2, "g1", [0.9, 0.1]),
+        (3, "g2", [0.0, 1.0]),
+        (4, "orphan", [0.8, 0.2]),
+    ] {
+        db.query_sql_with_params(
+            "INSERT INTO vectors (id, grp, embedding) VALUES ($1, $2, $3)",
+            &[
+                Value::Int(id),
+                Value::String(grp.into()),
+                Value::Vector(Vector::new(&coords).unwrap()),
+            ],
+        )
+        .unwrap();
+    }
+    let consumer = db
+        .create_vector_index(
+            "rows",
+            &sql_field(),
+            fixture.0.join("sql-composed"),
+            registration(),
+            Default::default(),
+        )
+        .unwrap();
+    let permit = db
+        .search_projection_consumer_read_permit(
+            RuntimeWorkRequest::foreground_query(256 << 20, 4 << 20).with_io_wave_slots(1),
+        )
+        .unwrap();
+    let read = db
+        .begin_read_transaction()
+        .unwrap()
+        .bind_vector_index(&consumer, &permit)
+        .unwrap();
+    let embedding = Value::Vector(Vector::new(&[1.0, 0.0]).unwrap());
+    let run = |sql: &str| {
+        let mut rows = Vec::new();
+        read.query_sql_streaming(
+            &permit,
+            VectorIndexLanguageBudget {
+                index_working_bytes: NonZeroUsize::new(32 << 20).unwrap(),
+                index_result_bytes: NonZeroUsize::new(1 << 20).unwrap(),
+            },
+            VectorIndexSqlRequest {
+                sql,
+                parameters: std::slice::from_ref(&embedding),
+                output_limits: QueryStreamOptions::default(),
+                task: RuntimeTaskContext::default()
+                    .with_memory_reservation(RuntimeMemoryReservation::new(256 << 20, 4 << 20)),
+            },
+            |row| {
+                rows.push(row);
+                Ok(())
+            },
+        )
+        .unwrap();
+        rows
+    };
+
+    // Approximate mode: JOIN + WHERE across both tables
+    let joined = run("SELECT v.id, g.label \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) AS v \
+         JOIN groups AS g ON v.grp = g.name \
+         WHERE g.active = true \
+         ORDER BY v.id ASC");
+    assert_eq!(joined.len(), 2);
+    assert_eq!(joined[0]["id"], Value::Int(1));
+    assert_eq!(joined[0]["label"], Value::String("alpha".into()));
+    assert_eq!(joined[1]["id"], Value::Int(2));
+
+    // LEFT JOIN preserving unmatched orphan row
+    let left_joined = run("SELECT v.id, g.label \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) AS v \
+         LEFT JOIN groups AS g ON v.grp = g.name \
+         WHERE v.grp = 'orphan' \
+         ORDER BY v.id ASC");
+    assert_eq!(left_joined.len(), 1);
+    assert_eq!(left_joined[0]["id"], Value::Int(4));
+    assert_eq!(left_joined[0]["label"], Value::Null);
+
+    // GROUP BY + HAVING + COUNT(*) + MIN(distance)
+    let grouped = run("SELECT grp, COUNT(*) AS n, MIN(distance) AS best \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) \
+         GROUP BY grp \
+         HAVING COUNT(*) >= 2");
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0]["grp"], Value::String("g1".into()));
+    assert_eq!(grouped[0]["n"], Value::Int(2));
+
+    // DISTINCT
+    let distinct = run("SELECT DISTINCT grp \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) \
+         ORDER BY grp ASC");
+    assert_eq!(distinct.len(), 3);
+
+    // Eligible exact mode: JOIN + mixed source & joined WHERE predicates
+    let exact_joined = run("SELECT v.id, g.label \
+         FROM vector_index_search('rows', $1, mode => 'exact', top_k => 4, max_work => 10) AS v \
+         JOIN groups AS g ON v.grp = g.name \
+         WHERE v.grp = 'g1' AND g.active = true \
+         ORDER BY v.id ASC");
+    assert_eq!(exact_joined.len(), 2);
+    assert_eq!(exact_joined[0]["id"], Value::Int(1));
+    assert_eq!(exact_joined[1]["id"], Value::Int(2));
 }
 
 #[test]

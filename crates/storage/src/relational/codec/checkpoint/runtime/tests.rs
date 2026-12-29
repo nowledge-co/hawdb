@@ -146,10 +146,8 @@ fn fixture() -> RelationalState {
 
 fn postings(index: &RelationalIndexPages) -> BTreeMap<RelationalKey, Vec<RelationalKey>> {
     index
-        .pages
-        .iter()
-        .flat_map(|page| page.iter())
-        .map(|(key, values)| (key.as_ref().clone(), values.iter().cloned().collect()))
+        .iter_entries()
+        .map(|(key, values)| (key.clone(), values.iter().cloned().collect()))
         .collect()
 }
 

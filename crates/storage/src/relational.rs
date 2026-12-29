@@ -2557,13 +2557,68 @@ impl RelationalKeySetPages {
     }
 }
 
+const LIVE_INDEX_SUBPAGE_MAX_KEYS: usize = 16;
+const LIVE_INDEX_BUCKET_MAX_SUBPAGES: usize =
+    RELATIONAL_INDEX_PAGE_MAX_KEYS / LIVE_INDEX_SUBPAGE_MAX_KEYS;
+
 type RelationalIndexPage =
     crate::cow::CowSegment<BTreeMap<Arc<RelationalKey>, RelationalKeySetPages>>;
 type RelationalIndexDirectory = crate::cow::CowSegment<Vec<RelationalIndexPage>>;
 
+type LiveIndexSubPage = crate::cow::CowSegment<Vec<(Arc<RelationalKey>, RelationalKeySetPages)>>;
+type LiveIndexBucket = crate::cow::CowSegment<Vec<LiveIndexSubPage>>;
+type LiveIndexDirectory = crate::cow::CowSegment<Vec<LiveIndexBucket>>;
+
 #[derive(Debug, Clone, Default)]
 struct RelationalIndexPages {
     pages: RelationalIndexDirectory,
+    /// Two-level compact sorted CoW directory used on ordinary (non-checkpoint)
+    /// mutations (#2163):
+    /// - Outer bucket directory: ~128..256 keys per bucket (matches `pages` fanout).
+    /// - Inner sub-page directory: at most 16 sorted sub-pages per bucket.
+    /// - Leaf sub-page: at most 16 sorted `(Arc<RelationalKey>, RelationalKeySetPages)` entries.
+    ///
+    /// Invariant: when `live_pages.is_some()`, `pages` is empty, and every
+    /// directory, bucket, and sub-page is non-empty and strictly sorted with
+    /// disjoint key ranges.
+    live_pages: Option<LiveIndexDirectory>,
+}
+
+fn live_bucket_first(bucket: &[LiveIndexSubPage]) -> Option<&RelationalKey> {
+    bucket
+        .first()
+        .and_then(|sub| sub.first())
+        .map(|(k, _)| k.as_ref())
+}
+
+fn live_bucket_last(bucket: &[LiveIndexSubPage]) -> Option<&RelationalKey> {
+    bucket
+        .last()
+        .and_then(|sub| sub.last())
+        .map(|(k, _)| k.as_ref())
+}
+
+fn live_bucket_index(buckets: &[LiveIndexBucket], key: &RelationalKey) -> Option<usize> {
+    if buckets.is_empty() {
+        return None;
+    }
+    let idx = buckets.partition_point(|bucket| live_bucket_last(bucket).is_some_and(|k| k < key));
+    Some(idx.min(buckets.len() - 1))
+}
+
+fn live_subpage_index(bucket: &[LiveIndexSubPage], key: &RelationalKey) -> Option<usize> {
+    if bucket.is_empty() {
+        return None;
+    }
+    let idx = bucket.partition_point(|sub| sub.last().is_some_and(|(last, _)| last.as_ref() < key));
+    Some(idx.min(bucket.len() - 1))
+}
+
+fn live_subpage_slot(
+    subpage: &[(Arc<RelationalKey>, RelationalKeySetPages)],
+    key: &RelationalKey,
+) -> Result<usize, usize> {
+    subpage.binary_search_by(|(stored, _)| stored.as_ref().cmp(key))
 }
 
 impl RelationalIndexPages {
@@ -2583,9 +2638,36 @@ impl RelationalIndexPages {
                 Vec::new(),
                 context.memory.into_inner(),
             ),
+            live_pages: None,
         };
         unit.finish();
         Ok(output)
+    }
+
+    /// Converts compact two-level `live_pages` into checkpoint-layout `pages`
+    /// so every checkpoint-accounted path retains exact `CheckpointDecodeContext`
+    /// reservations and page-boundary invariants.
+    #[cfg(test)]
+    fn materialize_checkpoint_pages(&mut self) {
+        let Some(live) = self.live_pages.take() else {
+            return;
+        };
+        let mut pages = Vec::new();
+        let mut page = BTreeMap::new();
+        for bucket in live.iter() {
+            for subpage in bucket.iter() {
+                for (key, postings) in subpage.iter() {
+                    if page.len() == RELATIONAL_INDEX_PAGE_MAX_KEYS {
+                        pages.push(std::mem::take(&mut page).into());
+                    }
+                    page.insert(Arc::clone(key), postings.clone());
+                }
+            }
+        }
+        if !page.is_empty() {
+            pages.push(page.into());
+        }
+        self.pages = pages.into();
     }
 
     fn page_index(&self, key: &RelationalKey) -> Option<usize> {
@@ -2600,11 +2682,51 @@ impl RelationalIndexPages {
     }
 
     fn get(&self, key: &RelationalKey) -> Option<&RelationalKeySetPages> {
+        if let Some(live) = &self.live_pages {
+            let b_idx = live_bucket_index(live, key)?;
+            let bucket = &live[b_idx];
+            let s_idx = live_subpage_index(bucket, key)?;
+            let subpage = &bucket[s_idx];
+            let slot = live_subpage_slot(subpage, key).ok()?;
+            return Some(&subpage[slot].1);
+        }
         self.page_index(key)
             .and_then(|index| self.pages[index].get(key))
     }
 
     fn logical_posting(&self, prefix: &RelationalKey) -> Option<RelationalIndexPosting<'_>> {
+        if let Some(live) = &self.live_pages {
+            let start_bucket = live_bucket_index(live, prefix)?;
+            let first_bucket = &live[start_bucket];
+            let first_sub_idx = live_subpage_index(first_bucket, prefix)?;
+            let first_sub = &first_bucket[first_sub_idx];
+            let first_slot = first_sub.partition_point(|(k, _)| k.as_ref() < prefix);
+            let first = first_sub.get(first_slot)?.0.as_ref();
+            if !relational_key_has_prefix(first, prefix) {
+                return None;
+            }
+            let buckets = &live[start_bucket..];
+            let end_bucket = buckets.partition_point(|bucket| {
+                live_bucket_first(bucket)
+                    .is_some_and(|key| key <= prefix || relational_key_has_prefix(key, prefix))
+            });
+            let buckets = &buckets[..end_bucket];
+            let last_bucket = buckets.last()?;
+            let last = last_bucket
+                .iter()
+                .rev()
+                .flat_map(|sub| sub.iter().rev())
+                .find(|(key, _)| key.as_ref() >= first && relational_key_has_prefix(key, prefix))?
+                .0
+                .as_ref();
+            return Some(RelationalIndexPosting(
+                RelationalIndexPostingSource::LiveLogical {
+                    buckets,
+                    first,
+                    last,
+                },
+            ));
+        }
         let start = self.page_index(prefix)?;
         let first = self.pages[start]
             .range::<RelationalKey, _>((
@@ -2679,6 +2801,29 @@ impl RelationalIndexPages {
         }
     }
 
+    #[cfg(test)]
+    fn iter_entries(&self) -> impl Iterator<Item = (&RelationalKey, &RelationalKeySetPages)> {
+        let live = self.live_pages.as_ref().map(|dir| {
+            dir.iter().flat_map(|bucket| {
+                bucket
+                    .iter()
+                    .flat_map(|sub| sub.iter().map(|(k, v)| (k.as_ref(), v)))
+            })
+        });
+        let pages = if self.live_pages.is_none() {
+            Some(
+                self.pages
+                    .iter()
+                    .flat_map(|page| page.iter().map(|(k, v)| (k.as_ref(), v))),
+            )
+        } else {
+            None
+        };
+        live.into_iter()
+            .flatten()
+            .chain(pages.into_iter().flatten())
+    }
+
     fn change_posting_with_work_context(
         &mut self,
         index_key: &RelationalKey,
@@ -2686,17 +2831,151 @@ impl RelationalIndexPages {
         insert: bool,
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<bool, RelationalError> {
-        let target = self.page_index(index_key);
-        let present = target
-            .and_then(|index| self.pages[index].get(index_key))
-            .is_some_and(|postings| {
-                postings
-                    .page_index(primary_key)
-                    .is_some_and(|index| postings.pages[index].contains(primary_key))
-            });
+        let present = self.get(index_key).is_some_and(|postings| {
+            postings
+                .page_index(primary_key)
+                .is_some_and(|index| postings.pages[index].contains(primary_key))
+        });
         if present == insert {
             return Ok(false);
         }
+        // Build the new checkpoint-layout directory without mutating `self`
+        // until `work.checkpoint()` succeeds so cancellation or admission
+        // refusal preserves `self` (and any shared `live_pages` snapshot)
+        // intact (#2163).
+        if let Some(live) = self.live_pages.as_ref().filter(|live| !live.is_empty()) {
+            let directory_context = crate::background::CheckpointDecodeContext {
+                work: work.clone(),
+                memory: Default::default(),
+            };
+            let capacity = live.len().checked_add(1).ok_or_else(|| {
+                RelationalError::Admission("index directory capacity overflow".into())
+            })?;
+            let mut directory = directory_context
+                .vector_capacity(capacity)
+                .map_err(RelationalError::from_admission)?;
+            directory_context
+                .reserve(RelationalIndexDirectory::checkpoint_ownership_bytes())
+                .map_err(RelationalError::from_admission)?;
+            let target_idx = live_bucket_index(live, index_key).unwrap_or(0);
+            for (b_idx, bucket) in live.iter().enumerate() {
+                let bucket_len: usize = bucket.iter().map(|sub| sub.len()).sum();
+                let (extra, ownership_pages) = if b_idx == target_idx { (3, 2) } else { (0, 1) };
+                let node_bytes = bucket_len
+                    .checked_add(extra)
+                    .and_then(|count| {
+                        let per_entry = crate::cow::checkpoint_tree_node_bytes::<
+                            Arc<RelationalKey>,
+                            RelationalKeySetPages,
+                        >()
+                        .checked_add(RELATIONAL_ARC_KEY_CONTROL_BYTES)?;
+                        count.checked_mul(per_entry)
+                    })
+                    .and_then(|bytes| {
+                        let ownership = RelationalIndexPage::checkpoint_ownership_bytes()
+                            .checked_mul(ownership_pages)?;
+                        bytes.checked_add(ownership)
+                    })
+                    .ok_or_else(|| {
+                        RelationalError::Admission("index page capacity overflow".into())
+                    })?;
+                if b_idx == target_idx {
+                    let page_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
+                    let split_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
+                    page_context
+                        .reserve(node_bytes)
+                        .map_err(RelationalError::from_admission)?;
+                    let mut target_page = BTreeMap::new();
+                    for sub in bucket.iter() {
+                        for (key, postings) in sub.iter() {
+                            let key = key.clone_with_allocations(&page_context)?;
+                            let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                            target_page.insert(Arc::new(key), postings.clone());
+                            unit.finish();
+                        }
+                    }
+                    if let Some(postings) = target_page.get_mut(index_key) {
+                        postings.change_with_work_context(primary_key, insert, work)?;
+                        if postings.is_empty() {
+                            target_page.remove(index_key);
+                        }
+                    } else {
+                        let postings =
+                            RelationalKeySetPages::checkpoint_singleton(primary_key, work)?;
+                        let key = index_key.clone_with_allocations(&page_context)?;
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        target_page.insert(Arc::new(key), postings);
+                        unit.finish();
+                    }
+                    let right = if target_page.len() > RELATIONAL_INDEX_PAGE_MAX_KEYS {
+                        let split = target_page
+                            .keys()
+                            .nth(target_page.len() / 2)
+                            .expect("oversized index page")
+                            .clone_with_allocations(&split_context)?;
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        let right = target_page.split_off(&split);
+                        unit.finish();
+                        Some(right)
+                    } else {
+                        None
+                    };
+                    if !target_page.is_empty() {
+                        let memory = page_context.memory.into_inner();
+                        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                        directory.push(RelationalIndexPage::from_checkpoint_value(
+                            target_page,
+                            memory.clone(),
+                        ));
+                        if let Some(right) = right {
+                            directory
+                                .push(RelationalIndexPage::from_checkpoint_value(right, memory));
+                        }
+                        unit.finish();
+                    }
+                } else {
+                    let other_context = crate::background::CheckpointDecodeContext {
+                        work: work.clone(),
+                        memory: Default::default(),
+                    };
+                    other_context
+                        .reserve(node_bytes)
+                        .map_err(RelationalError::from_admission)?;
+                    let mut other = BTreeMap::new();
+                    for sub in bucket.iter() {
+                        for (key, postings) in sub.iter() {
+                            let key = key.clone_with_allocations(&other_context)?;
+                            let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                            other.insert(Arc::new(key), postings.clone());
+                            unit.finish();
+                        }
+                    }
+                    let unit = work.start_unit().map_err(RelationalError::from_work)?;
+                    directory.push(RelationalIndexPage::from_checkpoint_value(
+                        other,
+                        other_context.memory.into_inner(),
+                    ));
+                    unit.finish();
+                }
+            }
+            let unit = work.start_unit().map_err(RelationalError::from_work)?;
+            let output = RelationalIndexDirectory::from_checkpoint_value(
+                directory,
+                directory_context.memory.into_inner(),
+            );
+            unit.finish();
+            work.checkpoint().map_err(RelationalError::from_work)?;
+            self.pages = output;
+            self.live_pages = None;
+            return Ok(true);
+        }
+        let target = self.page_index(index_key);
         let directory_context = crate::background::CheckpointDecodeContext {
             work: work.clone(),
             memory: Default::default(),
@@ -2811,11 +3090,51 @@ impl RelationalIndexPages {
         index_key: RelationalKey,
         primary_key: RelationalKey,
     ) -> bool {
-        if self.pages.is_empty() {
+        if self.live_pages.is_none() && self.pages.is_empty() {
             let mut postings = RelationalKeySetPages::default();
             postings.insert(primary_key);
-            self.pages = vec![BTreeMap::from([(Arc::new(index_key), postings)]).into()].into();
+            let subpage = LiveIndexSubPage::from(vec![(Arc::new(index_key), postings)]);
+            let bucket = LiveIndexBucket::from(vec![subpage]);
+            self.live_pages = Some(LiveIndexDirectory::from(vec![bucket]));
             return true;
+        }
+        if let Some(live_dir) = &mut self.live_pages {
+            let b_idx = live_bucket_index(live_dir, &index_key).expect("non-empty live buckets");
+            let bucket = &live_dir[b_idx];
+            let s_idx = live_subpage_index(bucket, &index_key).expect("non-empty bucket");
+            let subpage = &bucket[s_idx];
+            let slot = live_subpage_slot(subpage, &index_key);
+            if let Ok(existing) = slot
+                && subpage[existing]
+                    .1
+                    .page_index(&primary_key)
+                    .is_some_and(|p| subpage[existing].1.pages[p].contains(&primary_key))
+            {
+                return false;
+            }
+            let live = &mut **live_dir;
+            let bucket = &mut *live[b_idx];
+            let subpage = &mut *bucket[s_idx];
+            let inserted = match slot {
+                Ok(existing) => subpage[existing].1.insert(primary_key),
+                Err(pos) => {
+                    let mut postings = RelationalKeySetPages::default();
+                    let inserted = postings.insert(primary_key);
+                    subpage.insert(pos, (Arc::new(index_key), postings));
+                    inserted
+                }
+            };
+            if subpage.len() > LIVE_INDEX_SUBPAGE_MAX_KEYS {
+                let mid = subpage.len() / 2;
+                let right = subpage.split_off(mid);
+                bucket.insert(s_idx + 1, right.into());
+                if bucket.len() > LIVE_INDEX_BUCKET_MAX_SUBPAGES {
+                    let b_mid = bucket.len() / 2;
+                    let right_bucket = bucket.split_off(b_mid);
+                    live.insert(b_idx + 1, right_bucket.into());
+                }
+            }
+            return inserted;
         }
         let index = self
             .page_index(&index_key)
@@ -2850,6 +3169,46 @@ impl RelationalIndexPages {
     }
 
     fn remove_posting_ordinary(&mut self, index_key: &RelationalKey, primary_key: &RelationalKey) {
+        if let Some(live_dir) = &mut self.live_pages {
+            let Some(b_idx) = live_bucket_index(live_dir, index_key) else {
+                return;
+            };
+            let bucket = &live_dir[b_idx];
+            let Some(s_idx) = live_subpage_index(bucket, index_key) else {
+                return;
+            };
+            let subpage = &bucket[s_idx];
+            let Ok(slot) = live_subpage_slot(subpage, index_key) else {
+                return;
+            };
+            if !subpage[slot]
+                .1
+                .page_index(primary_key)
+                .is_some_and(|p| subpage[slot].1.pages[p].contains(primary_key))
+            {
+                return;
+            }
+            let becomes_empty = {
+                let live = &mut **live_dir;
+                let bucket = &mut *live[b_idx];
+                let subpage = &mut *bucket[s_idx];
+                let remove_key = subpage[slot].1.remove(primary_key) && subpage[slot].1.is_empty();
+                if remove_key {
+                    subpage.remove(slot);
+                }
+                if subpage.is_empty() {
+                    bucket.remove(s_idx);
+                }
+                if bucket.is_empty() {
+                    live.remove(b_idx);
+                }
+                live.is_empty()
+            };
+            if becomes_empty {
+                self.live_pages = None;
+            }
+            return;
+        }
         let Some(index) = self.page_index(index_key) else {
             return;
         };
@@ -2911,6 +3270,37 @@ impl RelationalIndexPages {
         prefix: &RelationalKey,
         mut visit: impl FnMut(&'a RelationalKeySetPages) -> bool,
     ) {
+        if let Some(live) = &self.live_pages {
+            let Some(start_b) = live_bucket_index(live, prefix) else {
+                return;
+            };
+            'buckets: for (b_ord, bucket) in live[start_b..].iter().enumerate() {
+                let start_s = if b_ord == 0 {
+                    let Some(idx) = live_subpage_index(bucket, prefix) else {
+                        continue;
+                    };
+                    idx
+                } else {
+                    0
+                };
+                for (s_ord, subpage) in bucket[start_s..].iter().enumerate() {
+                    let lo = if b_ord == 0 && s_ord == 0 {
+                        subpage.partition_point(|(k, _)| k.as_ref() < prefix)
+                    } else {
+                        0
+                    };
+                    for (key, postings) in &subpage[lo..] {
+                        if !relational_key_has_prefix(key, prefix) {
+                            break 'buckets;
+                        }
+                        if !visit(postings) {
+                            break 'buckets;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some(start) = self.page_index(prefix) else {
             return;
         };
@@ -2934,6 +3324,39 @@ impl RelationalIndexPages {
         prefix: &RelationalKey,
         mut visit: impl FnMut(&'a RelationalKey, &'a RelationalKey) -> bool,
     ) {
+        if let Some(live) = &self.live_pages {
+            let Some(start_b) = live_bucket_index(live, prefix) else {
+                return;
+            };
+            'buckets: for (b_ord, bucket) in live[start_b..].iter().enumerate() {
+                let start_s = if b_ord == 0 {
+                    let Some(idx) = live_subpage_index(bucket, prefix) else {
+                        continue;
+                    };
+                    idx
+                } else {
+                    0
+                };
+                for (s_ord, subpage) in bucket[start_s..].iter().enumerate() {
+                    let lo = if b_ord == 0 && s_ord == 0 {
+                        subpage.partition_point(|(k, _)| k.as_ref() < prefix)
+                    } else {
+                        0
+                    };
+                    for (index_key, postings) in &subpage[lo..] {
+                        if !relational_key_has_prefix(index_key, prefix) {
+                            break 'buckets;
+                        }
+                        for primary_key in postings.iter() {
+                            if !visit(index_key, primary_key) {
+                                break 'buckets;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some(start) = self.page_index(prefix) else {
             return;
         };
@@ -2960,6 +3383,83 @@ impl RelationalIndexPages {
         mut visit: impl FnMut(&'a RelationalKey, &'a RelationalKey) -> bool,
     ) {
         if scan.bounds().empty {
+            return;
+        }
+        if let Some(live) = &self.live_pages {
+            match scan.direction {
+                RelationalIndexScanDirection::Forward => {
+                    let start_b = live.partition_point(|bucket| {
+                        live_bucket_last(bucket).is_some_and(|key| scan.before(key))
+                    });
+                    'buckets: for (b_ord, bucket) in live[start_b..].iter().enumerate() {
+                        let start_s = if b_ord == 0 {
+                            bucket.partition_point(|sub| {
+                                sub.last().is_some_and(|(key, _)| scan.before(key))
+                            })
+                        } else {
+                            0
+                        };
+                        for (s_ord, subpage) in bucket[start_s..].iter().enumerate() {
+                            let lo = if b_ord == 0 && s_ord == 0 {
+                                subpage.partition_point(|(k, _)| k.as_ref() < scan.lower_seek())
+                            } else {
+                                0
+                            };
+                            for (key, postings) in &subpage[lo..] {
+                                if scan.before(key) {
+                                    continue;
+                                }
+                                if scan.after(key) {
+                                    break 'buckets;
+                                }
+                                for primary in postings.iter() {
+                                    if !visit(key, primary) {
+                                        break 'buckets;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                RelationalIndexScanDirection::Backward => {
+                    let end_b = live.partition_point(|bucket| {
+                        live_bucket_first(bucket).is_none_or(|key| !scan.after(key))
+                    });
+                    'buckets: for (b_ord, bucket) in live[..end_b].iter().rev().enumerate() {
+                        let end_s = if b_ord == 0 {
+                            bucket.partition_point(|sub| {
+                                sub.first().is_none_or(|(key, _)| !scan.after(key))
+                            })
+                        } else {
+                            bucket.len()
+                        };
+                        for (s_ord, subpage) in bucket[..end_s].iter().rev().enumerate() {
+                            let hi = if b_ord == 0 && s_ord == 0 {
+                                scan.exclusive_bound
+                                    .as_ref()
+                                    .map_or(subpage.len(), |bound| {
+                                        subpage.partition_point(|(k, _)| k.as_ref() < bound)
+                                    })
+                            } else {
+                                subpage.len()
+                            };
+                            for (key, postings) in subpage[..hi].iter().rev() {
+                                if scan.after(key) {
+                                    continue;
+                                }
+                                if scan.before(key) {
+                                    break 'buckets;
+                                }
+                                for primary in postings.iter() {
+                                    if !visit(key, primary) {
+                                        break 'buckets;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return;
         }
         match scan.direction {
@@ -3033,11 +3533,49 @@ fn relational_key_has_prefix(key: &RelationalKey, prefix: &RelationalKey) -> boo
 #[derive(Debug, Clone, Copy)]
 pub struct RelationalIndexPosting<'a>(RelationalIndexPostingSource<'a>);
 
+enum IndexEitherDoubleEnded<A, B> {
+    Left(A),
+    Right(B),
+}
+
+impl<A, B> Iterator for IndexEitherDoubleEnded<A, B>
+where
+    A: Iterator,
+    B: Iterator<Item = A::Item>,
+{
+    type Item = A::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Left(iter) => iter.next(),
+            Self::Right(iter) => iter.next(),
+        }
+    }
+}
+
+impl<A, B> DoubleEndedIterator for IndexEitherDoubleEnded<A, B>
+where
+    A: DoubleEndedIterator,
+    B: DoubleEndedIterator<Item = A::Item>,
+{
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Left(iter) => iter.next_back(),
+            Self::Right(iter) => iter.next_back(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum RelationalIndexPostingSource<'a> {
     Exact(&'a RelationalKeySetPages),
     Logical {
         pages: &'a [RelationalIndexPage],
+        first: &'a RelationalKey,
+        last: &'a RelationalKey,
+    },
+    LiveLogical {
+        buckets: &'a [LiveIndexBucket],
         first: &'a RelationalKey,
         last: &'a RelationalKey,
     },
@@ -3066,6 +3604,20 @@ impl<'a> RelationalIndexPosting<'a> {
 
     fn posting_sets(self) -> impl DoubleEndedIterator<Item = &'a RelationalKeySetPages> {
         let (exact, pages, bounds) = match self.0 {
+            RelationalIndexPostingSource::LiveLogical {
+                buckets,
+                first,
+                last,
+            } => {
+                return IndexEitherDoubleEnded::Left(buckets.iter().flat_map(move |bucket| {
+                    bucket.iter().flat_map(move |subpage| {
+                        let lo = subpage.partition_point(|(k, _)| k.as_ref() < first);
+                        let hi = subpage.partition_point(|(k, _)| k.as_ref() <= last);
+                        let slice = if lo < hi { &subpage[lo..hi] } else { &[] };
+                        slice.iter().map(|(_, postings)| postings)
+                    })
+                }));
+            }
             RelationalIndexPostingSource::Exact(postings) => (Some(postings), &[][..], None),
             RelationalIndexPostingSource::Logical { pages, first, last } => (
                 None,
@@ -3076,10 +3628,10 @@ impl<'a> RelationalIndexPosting<'a> {
                 )),
             ),
         };
-        exact.into_iter().chain(pages.iter().flat_map(move |page| {
+        IndexEitherDoubleEnded::Right(exact.into_iter().chain(pages.iter().flat_map(move |page| {
             page.range::<RelationalKey, _>(bounds.expect("logical posting has bounds"))
                 .map(|(_, postings)| postings)
-        }))
+        })))
     }
 }
 
@@ -3217,6 +3769,11 @@ impl AsRef<[u8]> for RelationalOverflowRead<'_> {
 }
 
 impl RelationalState {
+    /// Returns the shared table-name handle stored in `segments`, if present.
+    pub fn table_name_arc(&self, table: &str) -> Option<&Arc<str>> {
+        self.segments.get_key_value(table).map(|(name, _)| name)
+    }
+
     /// Attaches one statement-scoped relation to a cloned query snapshot.
     ///
     /// This does not use the mutation path and must never be published, logged,
@@ -4938,6 +5495,9 @@ impl RelationalState {
                 | RelationalWrite::DeleteWhere { table, .. }
                 | RelationalWrite::UpdateWhere { table, .. }
                 | RelationalWrite::AddColumn { table, .. }
+                | RelationalWrite::RenameTable { table, .. }
+                | RelationalWrite::RenameColumn { table, .. }
+                | RelationalWrite::DropColumn { table, .. }
                 | RelationalWrite::DropTable { table }
                 | RelationalWrite::DropIndex { table, .. }
                 | RelationalWrite::DropMaterializedView { table }
@@ -5067,6 +5627,9 @@ impl RelationalState {
                 | RelationalWrite::DropIndex { .. }
                 | RelationalWrite::DropMaterializedView { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. } => {
                     unreachable!("schema-changing transactions were rejected above")
                 }
@@ -7047,6 +7610,8 @@ fn mutation_primary_key(
     .map(|values| Some(RelationalKey(values)))
 }
 
+const SMALL_PK_REF_COLS: usize = 4;
+
 fn mutation_candidate_rows<'a>(
     rows: &'a RelationalRowPages,
     schema: &RelationalTableSchema,
@@ -7055,13 +7620,45 @@ fn mutation_candidate_rows<'a>(
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<impl Iterator<Item = (&'a RelationalKey, &'a RelationalRow)> + use<'a>, RelationalError>
 {
-    let key = if primary_key_lookup {
-        mutation_primary_key(schema, predicate, allocations)?
+    let (point, scan_limit) = if primary_key_lookup {
+        if allocations.is_none()
+            && !schema.primary_key.is_empty()
+            && schema.primary_key.len() <= SMALL_PK_REF_COLS
+        {
+            let mut refs = [&RelationalValue::Null; SMALL_PK_REF_COLS];
+            let mut complete = true;
+            for (slot, column) in refs[..schema.primary_key.len()]
+                .iter_mut()
+                .zip(schema.primary_key.iter())
+            {
+                if let Some(value) = mutation_equality(predicate, column) {
+                    *slot = value;
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                match rows.get_key_value_by_refs(&refs[..schema.primary_key.len()]) {
+                    resident_rows::RowRefLookup::Found(key, row) => (Some((key, row)), 0),
+                    resident_rows::RowRefLookup::Missing => (None, 0),
+                    resident_rows::RowRefLookup::NeedsOwnedKey => {
+                        let key = mutation_primary_key(schema, predicate, allocations)?;
+                        let scan_limit = if key.is_some() { 0 } else { usize::MAX };
+                        (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+                    }
+                }
+            } else {
+                (None, usize::MAX)
+            }
+        } else {
+            let key = mutation_primary_key(schema, predicate, allocations)?;
+            let scan_limit = if key.is_some() { 0 } else { usize::MAX };
+            (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+        }
     } else {
-        None
+        (None, usize::MAX)
     };
-    let scan_limit = if key.is_some() { 0 } else { usize::MAX };
-    let point = key.and_then(|key| rows.get_key_value(&key));
     let range = if primary_key_lookup && scan_limit != 0 {
         mutation_primary_key_range(schema, predicate, allocations)?
     } else {
@@ -7181,6 +7778,19 @@ pub enum RelationalWrite {
         table: String,
         column: RelationalColumnSchema,
     },
+    RenameTable {
+        table: String,
+        new_name: String,
+    },
+    RenameColumn {
+        table: String,
+        old_name: String,
+        new_name: String,
+    },
+    DropColumn {
+        table: String,
+        column: String,
+    },
     /// Advances the persisted `next_value` (or marks exhausted with `None`) of
     /// a PostgreSQL `IDENTITY`/`SERIAL` column atomically alongside the `INSERT`
     /// writes that allocated values.
@@ -7249,6 +7859,9 @@ impl RelationalTransaction {
                     | RelationalWrite::DropTable { .. }
                     | RelationalWrite::DropIndex { .. }
                     | RelationalWrite::AddColumn { .. }
+                    | RelationalWrite::RenameTable { .. }
+                    | RelationalWrite::RenameColumn { .. }
+                    | RelationalWrite::DropColumn { .. }
                     | RelationalWrite::CreateIndex { .. }
             )
         })
@@ -7269,6 +7882,9 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
@@ -7301,6 +7917,9 @@ impl RelationalTransaction {
                 | RelationalWrite::CreateSearchIndexDeferred(_)
                 | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
+                | RelationalWrite::RenameTable { .. }
+                | RelationalWrite::RenameColumn { .. }
+                | RelationalWrite::DropColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
                 | RelationalWrite::DropMaterializedView { .. }
@@ -8057,6 +8676,320 @@ fn add_column_with_allocations(
     Ok(row_count)
 }
 
+fn numeric_expression_references_column(expr: &RelationalNumericExpression, column: &str) -> bool {
+    match expr {
+        RelationalNumericExpression::Value(_) => false,
+        RelationalNumericExpression::Column(name) => name == column,
+        RelationalNumericExpression::Binary { left, right, .. } => {
+            numeric_expression_references_column(left, column)
+                || numeric_expression_references_column(right, column)
+        }
+        RelationalNumericExpression::Negate(inner)
+        | RelationalNumericExpression::Cast {
+            expression: inner, ..
+        } => numeric_expression_references_column(inner, column),
+    }
+}
+
+fn predicate_references_column(predicate: &RelationalPredicate, column: &str) -> bool {
+    match predicate {
+        RelationalPredicate::NumericCompare { left, right, .. } => {
+            numeric_expression_references_column(left, column)
+                || numeric_expression_references_column(right, column)
+        }
+        RelationalPredicate::NumericIsNull { expression, .. } => {
+            numeric_expression_references_column(expression, column)
+        }
+        RelationalPredicate::RowCompare { fields, .. } => fields.iter().any(|field| {
+            predicate_references_column(&field.equality, column)
+                || field
+                    .ordering
+                    .as_ref()
+                    .is_some_and(|ord| predicate_references_column(ord, column))
+        }),
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            predicate_references_column(left, column) || predicate_references_column(right, column)
+        }
+        RelationalPredicate::Not(inner) => predicate_references_column(inner, column),
+        RelationalPredicate::Compare { column: name, .. }
+        | RelationalPredicate::IsNull { column: name, .. } => name == column,
+    }
+}
+
+fn rename_numeric_expression_column(
+    expr: &mut RelationalNumericExpression,
+    old_name: &str,
+    new_name: &str,
+) {
+    match expr {
+        RelationalNumericExpression::Value(_) => {}
+        RelationalNumericExpression::Column(name) => {
+            if name == old_name {
+                *name = new_name.to_owned();
+            }
+        }
+        RelationalNumericExpression::Binary { left, right, .. } => {
+            rename_numeric_expression_column(left, old_name, new_name);
+            rename_numeric_expression_column(right, old_name, new_name);
+        }
+        RelationalNumericExpression::Negate(inner)
+        | RelationalNumericExpression::Cast {
+            expression: inner, ..
+        } => rename_numeric_expression_column(inner, old_name, new_name),
+    }
+}
+
+fn rename_predicate_column(predicate: &mut RelationalPredicate, old_name: &str, new_name: &str) {
+    match predicate {
+        RelationalPredicate::NumericCompare { left, right, .. } => {
+            rename_numeric_expression_column(left, old_name, new_name);
+            rename_numeric_expression_column(right, old_name, new_name);
+        }
+        RelationalPredicate::NumericIsNull { expression, .. } => {
+            rename_numeric_expression_column(expression, old_name, new_name);
+        }
+        RelationalPredicate::RowCompare { fields, .. } => {
+            for field in fields {
+                rename_predicate_column(&mut field.equality, old_name, new_name);
+                if let Some(ordering) = &mut field.ordering {
+                    rename_predicate_column(ordering, old_name, new_name);
+                }
+            }
+        }
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            rename_predicate_column(left, old_name, new_name);
+            rename_predicate_column(right, old_name, new_name);
+        }
+        RelationalPredicate::Not(inner) => rename_predicate_column(inner, old_name, new_name),
+        RelationalPredicate::Compare { column, .. }
+        | RelationalPredicate::IsNull { column, .. } => {
+            if column == old_name {
+                *column = new_name.to_owned();
+            }
+        }
+    }
+}
+
+fn ensure_no_dependent_views_or_search_indexes(
+    state: &RelationalState,
+    table: &str,
+    action: &str,
+) -> Result<(), RelationalError> {
+    for (other_name, other_schema) in state.schemas.iter() {
+        if other_name == table {
+            continue;
+        }
+        if let Some(view) = &other_schema.materialized_view
+            && view.source == table
+        {
+            let kind = if view.search.is_some() {
+                "search index"
+            } else {
+                "materialized view"
+            };
+            return Err(RelationalError::Schema(format!(
+                "cannot {action} table {table} because {kind} {other_name} depends on it"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn rename_column_in_schema(
+    schema: &mut RelationalTableSchema,
+    table: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), RelationalError> {
+    let pos = schema.column_position(old_name).ok_or_else(|| {
+        RelationalError::Schema(format!("unknown column {old_name} on table {table}"))
+    })?;
+    schema.columns[pos].name = new_name.to_owned();
+    for pk in &mut schema.primary_key {
+        if pk == old_name {
+            *pk = new_name.to_owned();
+        }
+    }
+    for unique in &mut schema.unique_constraints {
+        for col in unique {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+    }
+    for index in &mut schema.indexes {
+        for col in &mut index.columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        for col in &mut index.included_columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        if let Some(predicate) = &mut index.predicate {
+            rename_predicate_column(predicate, old_name, new_name);
+        }
+    }
+    for fk in &mut schema.foreign_keys {
+        for col in &mut fk.columns {
+            if col == old_name {
+                *col = new_name.to_owned();
+            }
+        }
+        if fk.referenced_table == table {
+            for col in &mut fk.referenced_columns {
+                if col == old_name {
+                    *col = new_name.to_owned();
+                }
+            }
+        }
+    }
+    validate_table_schema(schema)
+}
+
+fn validate_drop_column(
+    state: &RelationalState,
+    table: &str,
+    column: &str,
+) -> Result<usize, RelationalError> {
+    let Some(schema) = state.table_schema(table) else {
+        return Err(RelationalError::Schema(format!("unknown table {table}")));
+    };
+    if schema.search_index().is_some() {
+        return Err(RelationalError::Schema(format!(
+            "{table} is a search index; cannot drop column"
+        )));
+    }
+    if schema.materialized_view.is_some() {
+        return Err(RelationalError::Schema(format!(
+            "{table} is a materialized view; cannot drop column"
+        )));
+    }
+    let col_pos = schema.column_position(column).ok_or_else(|| {
+        RelationalError::Schema(format!("unknown column {column} on table {table}"))
+    })?;
+    if schema.primary_key.iter().any(|pk| pk == column) {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop primary key column {column} on table {table}"
+        )));
+    }
+    if schema
+        .unique_constraints
+        .iter()
+        .any(|cols| cols.iter().any(|c| c == column))
+    {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop column {column} on table {table} because a unique constraint depends on it"
+        )));
+    }
+    for index in &schema.indexes {
+        if index.columns.iter().any(|c| c == column)
+            || index.included_columns.iter().any(|c| c == column)
+            || index
+                .predicate
+                .as_ref()
+                .is_some_and(|pred| predicate_references_column(pred, column))
+        {
+            return Err(RelationalError::Constraint(format!(
+                "cannot drop column {column} on table {table} because index {} depends on it",
+                index.name
+            )));
+        }
+    }
+    if schema
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.columns.iter().any(|c| c == column))
+    {
+        return Err(RelationalError::Constraint(format!(
+            "cannot drop column {column} on table {table} because a foreign key depends on it"
+        )));
+    }
+    for (other_name, other_schema) in state.schemas.iter() {
+        if other_schema.foreign_keys.iter().any(|fk| {
+            fk.referenced_table == table && fk.referenced_columns.iter().any(|c| c == column)
+        }) {
+            return Err(RelationalError::Constraint(format!(
+                "cannot drop column {column} on table {table} because a foreign key on table {other_name} references it"
+            )));
+        }
+    }
+    ensure_no_dependent_views_or_search_indexes(state, table, "alter")?;
+    Ok(col_pos)
+}
+
+fn drop_column_with_allocations(
+    state: &mut RelationalState,
+    table: &str,
+    column: &str,
+    limits: RelationalMutationLimits,
+    allocations: &crate::background::CheckpointDecodeContext,
+) -> Result<usize, RelationalError> {
+    let work = &allocations.work;
+    let col_pos = validate_drop_column(state, table, column)?;
+    let source_schema = state
+        .schemas
+        .get(table)
+        .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+    let segment = state.segments.get(table).ok_or_else(|| {
+        RelationalError::Schema(format!(
+            "table {table} is missing its relational row segment"
+        ))
+    })?;
+    let row_count = segment.rows.len();
+    if row_count > limits.max_rows.get() {
+        return Err(RelationalError::Admission(format!(
+            "ALTER TABLE {table} rewrites {row_count} rows, exceeding max_rows {}",
+            limits.max_rows
+        )));
+    }
+    let mut rewrite_bytes = 0usize;
+    for (key, row) in segment.rows.iter() {
+        let unit = work.start_unit().map_err(RelationalError::from_work)?;
+        rewrite_bytes = rewrite_bytes.saturating_add(relational_row_entry_bytes(key, row));
+        unit.finish();
+    }
+    if rewrite_bytes > limits.max_payload_bytes.get() {
+        return Err(RelationalError::Admission(format!(
+            "ALTER TABLE {table} rewrites {rewrite_bytes} resident bytes, exceeding max_payload_bytes {}",
+            limits.max_payload_bytes
+        )));
+    }
+    let schema = source_schema.checkpoint_edit(work, |schema, _context| {
+        schema.columns.remove(col_pos);
+        validate_table_schema(schema)
+    })?;
+    let mut rows = state.segments[table].rows.clone();
+    rows.remove_column_from_all_with_allocations(col_pos, allocations)?;
+    let segment_context = crate::background::CheckpointDecodeContext {
+        work: work.clone(),
+        memory: Default::default(),
+    };
+    segment_context
+        .reserve(std::mem::size_of::<RelationalTableSegment>() + 2 * std::mem::size_of::<usize>())
+        .map_err(RelationalError::from_admission)?;
+    let unit = work.start_unit().map_err(RelationalError::from_work)?;
+    let replacement = Arc::new(RelationalTableSegment {
+        last_row_id: state.segments[table].last_row_id,
+        rows,
+        indexes: BTreeMap::new(),
+        _memory: segment_context.memory.into_inner(),
+    });
+    unit.finish();
+    work.checkpoint().map_err(RelationalError::from_work)?;
+    *state
+        .segments
+        .get_mut(table)
+        .expect("validated alteration table") = replacement;
+    *state
+        .schemas
+        .get_mut(table)
+        .expect("validated alteration schema") = schema;
+    Ok(row_count)
+}
+
 enum RelationalWriteSource<'a> {
     Owned(RelationalTransaction),
     Borrowed(&'a RelationalTransaction),
@@ -8210,7 +9143,11 @@ fn apply_transaction_inner_source(
     let mut deferred_search_indexes = BTreeSet::new();
     let mut backfill_chunks = Vec::<(String, usize, usize)>::new();
     let mut projection_rebuild_tables = BTreeSet::new();
-    let mut mutation_outcomes = Vec::new();
+    let mut mutation_outcomes = if capture_mutation_outcomes {
+        Vec::with_capacity(transaction.writes.len())
+    } else {
+        Vec::new()
+    };
     let mut outcome_hydration = RelationalHydrationBudget {
         max_rows: limits.max_rows.get(),
         max_compressed_bytes: limits.max_payload_bytes.get(),
@@ -8940,6 +9877,319 @@ fn apply_transaction_inner_source(
                     checkpoint_allocations,
                 )?;
             }
+            RelationalWrite::RenameTable { table, new_name } => {
+                let Some(schema) = next.table_schema(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                if schema.search_index().is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a search index; cannot rename with ALTER TABLE"
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a materialized view; cannot rename with ALTER TABLE"
+                    )));
+                }
+                if new_name.is_empty() {
+                    return Err(RelationalError::Schema(
+                        "new table name must not be empty".to_string(),
+                    ));
+                }
+                if next.schemas.contains_key(&new_name) {
+                    return Err(RelationalError::Schema(format!(
+                        "table {new_name} already exists"
+                    )));
+                }
+                ensure_no_dependent_views_or_search_indexes(&next, &table, "rename")?;
+                let referencing_tables = next
+                    .schemas
+                    .iter()
+                    .filter(|(other_name, other_schema)| {
+                        *other_name != &table
+                            && other_schema
+                                .foreign_keys
+                                .iter()
+                                .any(|fk| fk.referenced_table == table)
+                    })
+                    .map(|(other_name, _)| other_name.clone())
+                    .collect::<Vec<_>>();
+                let old_schema = next.schemas.remove(&table).expect("validated table schema");
+                let renamed_schema = match checkpoint_allocations {
+                    Some(context) => old_schema.checkpoint_edit(&context.work, |schema, _| {
+                        schema.name = new_name.clone();
+                        for fk in &mut schema.foreign_keys {
+                            if fk.referenced_table == table {
+                                fk.referenced_table = new_name.clone();
+                            }
+                        }
+                        validate_table_schema(schema)
+                    })?,
+                    None => {
+                        let mut updated = old_schema.schema.clone();
+                        updated.name = new_name.clone();
+                        for fk in &mut updated.foreign_keys {
+                            if fk.referenced_table == table {
+                                fk.referenced_table = new_name.clone();
+                            }
+                        }
+                        validate_table_schema(&updated)?;
+                        Arc::new(updated.into())
+                    }
+                };
+                let segment = next.segments.remove(table.as_str()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "table {table} is missing its relational row segment"
+                    ))
+                })?;
+                next.schemas.insert(new_name.clone(), renamed_schema);
+                next.segments.insert(Arc::from(new_name.as_str()), segment);
+                for referencing_table in referencing_tables {
+                    let ref_schema = next
+                        .schemas
+                        .get_mut(&referencing_table)
+                        .expect("validated referencing table");
+                    match checkpoint_allocations {
+                        Some(context) => {
+                            *ref_schema =
+                                ref_schema.checkpoint_edit(&context.work, |schema, _| {
+                                    for fk in &mut schema.foreign_keys {
+                                        if fk.referenced_table == table {
+                                            fk.referenced_table = new_name.clone();
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                        None => {
+                            for fk in &mut Arc::make_mut(ref_schema).foreign_keys {
+                                if fk.referenced_table == table {
+                                    fk.referenced_table = new_name.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                changed_keys.remove(table.as_str());
+                touched.remove(table.as_str());
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut projection_rebuild_tables,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut projection_rebuild_tables,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &new_name,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::RenameColumn {
+                table,
+                old_name,
+                new_name,
+            } => {
+                let Some(schema) = next.table_schema(&table) else {
+                    return Err(RelationalError::Schema(format!("unknown table {table}")));
+                };
+                if schema.search_index().is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a search index; cannot rename column"
+                    )));
+                }
+                if schema.materialized_view.is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "{table} is a materialized view; cannot rename column"
+                    )));
+                }
+                if schema.column_position(&old_name).is_none() {
+                    return Err(RelationalError::Schema(format!(
+                        "unknown column {old_name} on table {table}"
+                    )));
+                }
+                if new_name.is_empty() {
+                    return Err(RelationalError::Schema(
+                        "new column name must not be empty".to_string(),
+                    ));
+                }
+                if schema.column_position(&new_name).is_some() {
+                    return Err(RelationalError::Schema(format!(
+                        "column {new_name} of relation {table} already exists"
+                    )));
+                }
+                ensure_no_dependent_views_or_search_indexes(&next, &table, "alter")?;
+                let referencing_tables = next
+                    .schemas
+                    .iter()
+                    .filter(|(other_name, other_schema)| {
+                        *other_name != &table
+                            && other_schema.foreign_keys.iter().any(|fk| {
+                                fk.referenced_table == table
+                                    && fk.referenced_columns.iter().any(|c| c == &old_name)
+                            })
+                    })
+                    .map(|(other_name, _)| other_name.clone())
+                    .collect::<Vec<_>>();
+                let target_schema = next
+                    .schemas
+                    .get_mut(&table)
+                    .expect("validated table schema");
+                match checkpoint_allocations {
+                    Some(context) => {
+                        *target_schema =
+                            target_schema.checkpoint_edit(&context.work, |schema, _| {
+                                rename_column_in_schema(schema, &table, &old_name, &new_name)
+                            })?;
+                    }
+                    None => {
+                        let mut updated = target_schema.schema.clone();
+                        rename_column_in_schema(&mut updated, &table, &old_name, &new_name)?;
+                        *target_schema = Arc::new(updated.into());
+                    }
+                }
+                for referencing_table in referencing_tables {
+                    let ref_schema = next
+                        .schemas
+                        .get_mut(&referencing_table)
+                        .expect("validated referencing table");
+                    match checkpoint_allocations {
+                        Some(context) => {
+                            *ref_schema =
+                                ref_schema.checkpoint_edit(&context.work, |schema, _| {
+                                    for fk in &mut schema.foreign_keys {
+                                        if fk.referenced_table == table {
+                                            for col in &mut fk.referenced_columns {
+                                                if col == &old_name {
+                                                    *col = new_name.clone();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                        None => {
+                            for fk in &mut Arc::make_mut(ref_schema).foreign_keys {
+                                if fk.referenced_table == table {
+                                    for col in &mut fk.referenced_columns {
+                                        if col == &old_name {
+                                            *col = new_name.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
+            RelationalWrite::DropColumn { table, column } => {
+                if let Some(context) = checkpoint_allocations {
+                    let row_count =
+                        drop_column_with_allocations(&mut next, &table, &column, limits, context)?;
+                    next.bump_schema_epoch();
+                    insert_table_name_with_allocations(
+                        &mut full_index_rebuild,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                    if row_count != 0 {
+                        insert_table_name_with_allocations(
+                            &mut projection_rebuild_tables,
+                            &table,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    insert_touched_table_with_allocations(
+                        &mut touched,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                    continue;
+                }
+                let col_pos = validate_drop_column(&next, &table, &column)?;
+                let mut schema = next
+                    .schemas
+                    .get(&table)
+                    .map(|schema| schema.schema.clone())
+                    .expect("validated table schema");
+                let segment = next.segments.get(table.as_str()).ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "table {table} is missing its relational row segment"
+                    ))
+                })?;
+                let row_count = segment.rows.len();
+                if row_count > limits.max_rows.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "ALTER TABLE {table} rewrites {row_count} rows, exceeding max_rows {}",
+                        limits.max_rows
+                    )));
+                }
+                let rewrite_bytes = segment
+                    .rows
+                    .iter()
+                    .map(|(key, row)| relational_row_entry_bytes(key, row))
+                    .fold(0usize, usize::saturating_add);
+                if rewrite_bytes > limits.max_payload_bytes.get() {
+                    return Err(RelationalError::Admission(format!(
+                        "ALTER TABLE {table} rewrites {rewrite_bytes} resident bytes, exceeding max_payload_bytes {}",
+                        limits.max_payload_bytes
+                    )));
+                }
+                schema.columns.remove(col_pos);
+                validate_table_schema(&schema)?;
+                let segment = next
+                    .segments
+                    .get_mut(table.as_str())
+                    .expect("validated table segment");
+                Arc::make_mut(segment)
+                    .rows
+                    .remove_column_from_all(col_pos)?;
+                next.schemas.insert(table.clone(), Arc::new(schema.into()));
+                next.bump_schema_epoch();
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+                if row_count != 0 {
+                    insert_table_name_with_allocations(
+                        &mut projection_rebuild_tables,
+                        &table,
+                        checkpoint_allocations,
+                    )?;
+                }
+                insert_touched_table_with_allocations(
+                    &mut touched,
+                    &table,
+                    checkpoint_allocations,
+                )?;
+            }
             RelationalWrite::CreateIndex { table, index } => {
                 let schema = next
                     .schemas
@@ -8995,45 +10245,55 @@ fn apply_transaction_inner_source(
                         memory: Default::default(),
                     }
                 });
-                let primary_key = column_positions_with_allocations(
+                let primary_key = small_column_positions_with_allocations(
                     &schema,
                     &schema.primary_key,
                     preparation_context.as_ref(),
                 )?;
                 let affected_rows = rows.len();
                 let logical_rows = capture_mutation_rows.then(|| rows.clone());
-                let mut prepared_rows = match &preparation_context {
-                    Some(context) => context
+                let prepared_rows = if let Some(context) = &preparation_context {
+                    let mut prepared = context
                         .vector_capacity(rows.len())
-                        .map_err(RelationalError::from_admission)?,
-                    None => Vec::with_capacity(rows.len()),
-                };
-                for mut row in rows {
-                    validate_row(&schema, &row)?;
-                    overflow::externalize_row_with_allocations(
-                        &mut next,
-                        &schema,
-                        &mut row,
-                        overflow_config,
-                        checkpoint_allocations,
-                    )?;
-                    let unit = preparation_context
-                        .as_ref()
-                        .map(|context| context.start_unit())
-                        .transpose()
-                        .map_err(RelationalError::from_work)?;
-                    prepared_rows.push(row);
-                    if let Some(unit) = unit {
+                        .map_err(RelationalError::from_admission)?;
+                    for mut row in rows {
+                        validate_row(&schema, &row)?;
+                        overflow::externalize_row_with_allocations(
+                            &mut next,
+                            &schema,
+                            &mut row,
+                            overflow_config,
+                            checkpoint_allocations,
+                        )?;
+                        let unit = context.start_unit().map_err(RelationalError::from_work)?;
+                        prepared.push(row);
                         unit.finish();
                     }
-                }
+                    prepared
+                } else {
+                    let mut prepared = rows;
+                    for row in &mut prepared {
+                        validate_row(&schema, row)?;
+                        overflow::externalize_row_with_allocations(
+                            &mut next,
+                            &schema,
+                            row,
+                            overflow_config,
+                            checkpoint_allocations,
+                        )?;
+                    }
+                    prepared
+                };
                 let segment = next.segments.get_mut(table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for table {table}"))
                 })?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for row in prepared_rows {
-                    let key =
-                        segment.allocate_row_handle(&row, &primary_key, checkpoint_allocations)?;
+                    let key = segment.allocate_row_handle(
+                        &row,
+                        primary_key.as_slice(),
+                        checkpoint_allocations,
+                    )?;
                     if mode == RelationalInsertMode::Error && segment.rows.contains_key(&key) {
                         return Err(RelationalError::Constraint(format!(
                             "duplicate primary key in table {table}"
@@ -10070,13 +11330,13 @@ fn apply_update_small(
             schema.primary_key.iter().any(|pk| pk == target_name)
         });
     let primary_key_positions = if touches_primary_key {
-        column_positions_with_allocations(
+        small_column_positions_with_allocations(
             &schema,
             &schema.primary_key,
             assignment_context.as_ref(),
         )?
     } else {
-        Vec::new()
+        SmallColumnPositions::Heap(Vec::new())
     };
     let resolved_len = match &resolved {
         SmallUpdateItems::Inline { len, .. } => *len,
@@ -10218,8 +11478,11 @@ fn apply_update_small(
             checkpoint_allocations,
         )?;
         let (retained_old_key, new_key) = if touches_primary_key {
-            let new_key =
-                row_key_with_allocations(&updated, &primary_key_positions, checkpoint_allocations)?;
+            let new_key = row_key_with_allocations(
+                &updated,
+                primary_key_positions.as_slice(),
+                checkpoint_allocations,
+            )?;
             (Some(old_key), new_key)
         } else {
             (None, old_key)
@@ -10539,6 +11802,19 @@ enum ChangedKeysView<'a> {
 }
 
 impl<'a> ChangedKeysView<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Small(map) => match map {
+                ChangedKeysMap::Empty => 0,
+                ChangedKeysMap::One(_, _) => 1,
+                ChangedKeysMap::Small(entries) => entries.len(),
+                ChangedKeysMap::Map(map) => map.len(),
+            },
+            #[cfg(test)]
+            Self::Map(map) => map.len(),
+        }
+    }
+
     fn get(&self, table: &str) -> Option<ChangedKeyView<'a>> {
         match self {
             Self::Small(map) => map.get(table),
@@ -12314,25 +13590,32 @@ fn insert_secondary_index_posting(
                 work: context.work.clone(),
                 memory: Default::default(),
             });
-    let logical_key = row_key_with_allocations(row, target.positions, key_context.as_ref())?;
-    if target.enforce_unique
-        && target.role.is_unique()
-        && postings
-            .prefix_primary_keys(&logical_key, 2)
+    let unique_check = target.enforce_unique && target.role.is_unique();
+    let logical_key = if unique_check {
+        let key = row_key_with_allocations(row, target.positions, key_context.as_ref())?;
+        if postings
+            .prefix_primary_keys(&key, 2)
             .into_iter()
             .any(|existing| existing != primary_key)
-    {
-        return Err(RelationalError::Constraint(format!(
-            "unique index {} on table {} has a duplicate key",
-            target.index_name, target.table
-        )));
-    }
-    let index_key = index_storage_key_with_allocations(
-        row,
-        target.positions,
-        target.included_positions,
-        key_context.as_ref(),
-    )?;
+        {
+            return Err(RelationalError::Constraint(format!(
+                "unique index {} on table {} has a duplicate key",
+                target.index_name, target.table
+            )));
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let index_key = match logical_key {
+        Some(key) if target.included_positions.is_empty() => key,
+        _ => index_storage_key_with_allocations(
+            row,
+            target.positions,
+            target.included_positions,
+            key_context.as_ref(),
+        )?,
+    };
     let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
     postings.insert_posting_with_allocations(index_key, primary_key, target.allocations)?;
     Ok(())
@@ -13050,11 +14333,18 @@ fn capture_relational_primary_key_changes_small(
                     reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
                 };
             }
+            if primary_keys.is_empty() {
+                let remaining = limits.max_entries.get().saturating_sub(entry_count);
+                primary_keys.reserve_exact(keys.len().min(remaining));
+            }
             primary_keys.push(primary_key.clone());
             entry_count = next_entry_count;
             encoded_bytes = next_encoded_bytes;
         }
         if !primary_keys.is_empty() {
+            if tables.is_empty() {
+                tables.reserve_exact(changed_keys.len().min(limits.max_entries.get()));
+            }
             tables.push(RelationalTablePrimaryKeyChanges {
                 table: table.to_owned(),
                 primary_keys,
@@ -13613,6 +14903,46 @@ fn collect_results_with_allocations<T>(
     }
     context.checkpoint().map_err(RelationalError::from_work)?;
     Ok(values)
+}
+
+const SMALL_COLUMN_POSITIONS_INLINE: usize = 4;
+
+enum SmallColumnPositions {
+    Inline {
+        items: [usize; SMALL_COLUMN_POSITIONS_INLINE],
+        len: usize,
+    },
+    Heap(Vec<usize>),
+}
+
+impl SmallColumnPositions {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
+}
+
+fn small_column_positions_with_allocations(
+    schema: &RelationalTableSchema,
+    columns: &[String],
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<SmallColumnPositions, RelationalError> {
+    if allocations.is_some() || columns.len() > SMALL_COLUMN_POSITIONS_INLINE {
+        return column_positions_with_allocations(schema, columns, allocations)
+            .map(SmallColumnPositions::Heap);
+    }
+    let mut items = [0usize; SMALL_COLUMN_POSITIONS_INLINE];
+    for (slot, column) in items.iter_mut().zip(columns.iter()) {
+        *slot = schema.column_position(column).ok_or_else(|| {
+            RelationalError::Schema(format!("table {} has no column {column}", schema.name))
+        })?;
+    }
+    Ok(SmallColumnPositions::Inline {
+        items,
+        len: columns.len(),
+    })
 }
 
 fn column_positions_with_allocations(

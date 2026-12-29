@@ -20,7 +20,7 @@
 
 use crate::binding::{
     binding_memory_bytes, binding_memory_bytes_with_parts, binding_memory_bytes_with_values,
-    Binding,
+    map_memory_bytes, Binding,
 };
 use crate::expression::{
     prepare_borrowed_projection, PreparedProjectionExpressions, ProjectedValue,
@@ -30,7 +30,7 @@ use crate::pipeline::{
     TransformBatchBuilder,
 };
 use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease};
-use hawdb_core::{Result, Value};
+use hawdb_core::{Catalog, Result, Value};
 use hawdb_plan_cypher::{PhysicalPlan, Projection, ProjectionExpression};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -157,6 +157,84 @@ fn projected_graph_binding_memory_bytes<'a>(
     )
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProjectionSlotPolicy<'a> {
+    pub(crate) live_slots: Option<&'a std::collections::BTreeSet<String>>,
+    pub(crate) skip_slot_values: Option<&'a std::collections::BTreeSet<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum DeferredGraphSlotKind {
+    Node,
+    Relationship,
+}
+
+fn deferred_graph_slot_bytes(
+    variable: &str,
+    binding: &Binding,
+    catalog: &Catalog,
+) -> Option<(DeferredGraphSlotKind, usize, usize)> {
+    let entry_bytes = std::mem::size_of::<(String, Value)>() * 3;
+    if let Some(node) = binding.nodes.get(variable) {
+        if node.properties.contains_key("_id") || node.properties.contains_key("labels") {
+            return None;
+        }
+        let work_bytes = crate::expression::node_value_bytes(node, catalog);
+        let map_bytes = map_memory_bytes(&node.properties)
+            .saturating_add(entry_bytes * 2)
+            .saturating_add("_id".len() + "labels".len())
+            .saturating_add(std::mem::size_of::<Value>() * 2)
+            .saturating_add(std::mem::size_of::<Vec<Value>>())
+            .saturating_add(node.labels.iter().fold(0usize, |total, label| {
+                total.saturating_add(
+                    catalog
+                        .label_name(*label)
+                        .map(|name| std::mem::size_of::<Value>() + name.len())
+                        .unwrap_or(0),
+                )
+            }));
+        return Some((DeferredGraphSlotKind::Node, work_bytes, map_bytes));
+    }
+    if let Some(rel) = binding.relationships.get(variable) {
+        if rel.properties.contains_key("_id")
+            || rel.properties.contains_key("source_id")
+            || rel.properties.contains_key("target_id")
+            || rel.properties.contains_key("type")
+        {
+            return None;
+        }
+        let work_bytes = crate::expression::relationship_value_bytes(rel, catalog);
+        let rel_type_len = catalog
+            .rel_type_name(rel.rel_type)
+            .map(str::len)
+            .unwrap_or(0);
+        let map_bytes = map_memory_bytes(&rel.properties)
+            .saturating_add(entry_bytes * 4)
+            .saturating_add("_id".len() + "source_id".len() + "target_id".len() + "type".len())
+            .saturating_add(std::mem::size_of::<Value>() * 4)
+            .saturating_add(rel_type_len);
+        return Some((DeferredGraphSlotKind::Relationship, work_bytes, map_bytes));
+    }
+    None
+}
+
+fn is_skippable_slot_item(
+    item: &Projection,
+    binding: &Binding,
+    skip_slot_values: Option<&std::collections::BTreeSet<String>>,
+) -> bool {
+    skip_slot_values.is_some_and(|skip| {
+        matches!(
+            &item.expression,
+            ProjectionExpression::Variable { variable }
+                if variable == &item.name
+                    && skip.contains(variable)
+                    && !binding.values.contains_key(variable)
+                    && binding.nodes.contains_key(variable)
+        )
+    })
+}
+
 pub(crate) fn stream_projection_batches_with_liveness(
     items: &[Projection],
     input: &PhysicalPlan,
@@ -166,6 +244,33 @@ pub(crate) fn stream_projection_batches_with_liveness(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_projection_batches_with_slot_policy(
+        items,
+        input,
+        ProjectionSlotPolicy {
+            live_slots,
+            skip_slot_values: None,
+        },
+        source,
+        context,
+        execution_limit,
+        emit,
+    )
+}
+
+pub(crate) fn stream_projection_batches_with_slot_policy(
+    items: &[Projection],
+    input: &PhysicalPlan,
+    slot_policy: ProjectionSlotPolicy<'_>,
+    source: &mut dyn BindingBatchSource,
+    context: BatchExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let ProjectionSlotPolicy {
+        live_slots,
+        skip_slot_values,
+    } = slot_policy;
     runtime_checkpoint(context.task_context)?;
     let prepared_account = context.source_account("ProjectExec CASE dispatch");
     let prepared = PreparedProjectionExpressions::new(
@@ -180,6 +285,11 @@ pub(crate) fn stream_projection_batches_with_liveness(
         None
     } else {
         live_slots
+    };
+    let skip_slot_values = if preserves_annotations {
+        None
+    } else {
+        skip_slot_values
     };
     let output_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
@@ -202,6 +312,50 @@ pub(crate) fn stream_projection_batches_with_liveness(
             ProjectionExpression::Column(col_name) => col_name == &item.name,
             _ => true,
         });
+    let mut deferred_inline: [Option<&str>; 8] = [None; 8];
+    let mut deferred_heap: Vec<Option<&str>> = Vec::new();
+    let mut has_deferred_owned_vars = false;
+    if unique_names
+        && !preserves_annotations
+        && let Some(live) = live_slots
+    {
+        for (index, item) in items.iter().enumerate() {
+            let ProjectionExpression::Variable { variable } = &item.expression else {
+                continue;
+            };
+            if live.contains(variable.as_str()) {
+                continue;
+            }
+            let count = items
+                .iter()
+                .filter(|other| {
+                    matches!(
+                        &other.expression,
+                        ProjectionExpression::Variable { variable: other_var }
+                            if other_var == variable
+                    )
+                })
+                .count();
+            if count == 1 {
+                has_deferred_owned_vars = true;
+                if index < deferred_inline.len() {
+                    deferred_inline[index] = Some(variable.as_str());
+                } else {
+                    if deferred_heap.is_empty() {
+                        deferred_heap.resize(items.len(), None);
+                    }
+                    deferred_heap[index] = Some(variable.as_str());
+                }
+            }
+        }
+    }
+    let deferred_var_at = |index: usize| -> Option<&str> {
+        if index < deferred_inline.len() {
+            deferred_inline[index]
+        } else {
+            deferred_heap.get(index).copied().flatten()
+        }
+    };
     let emitted = Cell::new(0usize);
     source.execute(input, execution_limit, &mut |batch| {
         let mut projected = TransformBatchBuilder::with_account(
@@ -226,9 +380,169 @@ pub(crate) fn stream_projection_batches_with_liveness(
             let graph = context.expression_graph();
             for mut binding in batch {
                 runtime_checkpoint(context.task_context)?;
+                if let Some(skip) = skip_slot_values {
+                    if items
+                        .iter()
+                        .all(|item| is_skippable_slot_item(item, &binding, Some(skip)))
+                    {
+                        let bytes = projected_graph_binding_memory_bytes(
+                            &binding,
+                            live_slots,
+                            std::iter::empty(),
+                        );
+                        if bytes <= context.memory.batch_payload_bytes.get()
+                            && projected.would_exceed_payload(bytes)
+                            && !projected.is_empty()
+                            && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
+                            == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        runtime_checkpoint(context.task_context)?;
+                        let mut out_nodes = binding.nodes;
+                        let mut out_relationships = binding.relationships;
+                        if let Some(live) = live_slots {
+                            out_nodes.retain_keys(live);
+                            out_relationships.retain_keys(live);
+                        }
+                        projected.push_admitted(
+                            Binding {
+                                values: BTreeMap::new(),
+                                nodes: out_nodes,
+                                relationships: out_relationships,
+                            },
+                            bytes,
+                        );
+                        if projected.is_full()
+                            && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        continue;
+                    }
+                    if items
+                        .iter()
+                        .any(|item| is_skippable_slot_item(item, &binding, Some(skip)))
+                    {
+                        let mut layout = working.reserve(prep_bytes)?;
+                        let mut eval_items: Vec<&Projection> = Vec::with_capacity(items.len());
+                        let mut values = InlineProjectedValues::with_capacity(items.len());
+                        for item in items {
+                            if is_skippable_slot_item(item, &binding, Some(skip)) {
+                                continue;
+                            }
+                            eval_items.push(item);
+                            values.push(prepared.evaluate_in_graph(
+                                &item.expression,
+                                context.catalog,
+                                &binding,
+                                Some(&working),
+                                context.observer,
+                                graph.as_ref(),
+                            )?);
+                        }
+                        let mut bytes = projected_graph_binding_memory_bytes(
+                            &binding,
+                            live_slots,
+                            eval_items
+                                .iter()
+                                .zip(values.iter())
+                                .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+                        );
+                        if bytes <= context.memory.batch_payload_bytes.get()
+                            && projected.would_exceed_payload(bytes)
+                            && !projected.is_empty()
+                        {
+                            drop(values);
+                            drop(layout);
+                            if projected.emit(&mut emit_projected)? == BatchControl::Stop {
+                                return Ok(BatchControl::Stop);
+                            }
+                            layout = working.reserve(prep_bytes)?;
+                            values = InlineProjectedValues::with_capacity(eval_items.len());
+                            for item in &eval_items {
+                                values.push(prepared.evaluate_in_graph(
+                                    &item.expression,
+                                    context.catalog,
+                                    &binding,
+                                    Some(&working),
+                                    context.observer,
+                                    graph.as_ref(),
+                                )?);
+                            }
+                            bytes = projected_graph_binding_memory_bytes(
+                                &binding,
+                                live_slots,
+                                eval_items
+                                    .iter()
+                                    .zip(values.iter())
+                                    .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+                            );
+                        }
+                        if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
+                            == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        runtime_checkpoint(context.task_context)?;
+                        let mut output = BTreeMap::new();
+                        for (item, value) in eval_items.iter().zip(values) {
+                            output.insert(item.name.clone(), value.into_owned());
+                        }
+                        drop(layout);
+                        let mut out_nodes = binding.nodes;
+                        let mut out_relationships = binding.relationships;
+                        if let Some(live) = live_slots {
+                            out_nodes.retain_keys(live);
+                            out_relationships.retain_keys(live);
+                        }
+                        projected.push_admitted(
+                            Binding {
+                                values: output,
+                                nodes: out_nodes,
+                                relationships: out_relationships,
+                            },
+                            bytes,
+                        );
+                        if projected.is_full()
+                            && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                        {
+                            return Ok(BatchControl::Stop);
+                        }
+                        continue;
+                    }
+                }
                 let mut layout = working.reserve(prep_bytes)?;
+                let mut deferred_guard: Option<QueryMemoryLease> = None;
                 let mut values = InlineProjectedValues::with_capacity(items.len());
-                for item in items {
+                let mut deferred_working_bytes = 0usize;
+                let mut deferred_payload_extra = 0usize;
+                let mut deferred_mask_inline: [Option<(&str, DeferredGraphSlotKind)>; 8] =
+                    [None; 8];
+                let mut deferred_mask_heap: Vec<Option<(&str, DeferredGraphSlotKind)>> = Vec::new();
+                for (index, item) in items.iter().enumerate() {
+                    if has_deferred_owned_vars
+                        && let Some(var) = deferred_var_at(index)
+                        && let Some((kind, work_bytes, map_bytes)) =
+                            deferred_graph_slot_bytes(var, &binding, context.catalog)
+                    {
+                        if index < deferred_mask_inline.len() {
+                            deferred_mask_inline[index] = Some((var, kind));
+                        } else {
+                            if deferred_mask_heap.is_empty() {
+                                deferred_mask_heap.resize(items.len(), None);
+                            }
+                            deferred_mask_heap[index] = Some((var, kind));
+                        }
+                        deferred_working_bytes = deferred_working_bytes.saturating_add(work_bytes);
+                        deferred_payload_extra = deferred_payload_extra.saturating_add(map_bytes);
+                        values.push(ProjectedValue::scalar(Value::Null));
+                        continue;
+                    }
                     values.push(prepared.evaluate_in_graph(
                         &item.expression,
                         context.catalog,
@@ -238,6 +552,9 @@ pub(crate) fn stream_projection_batches_with_liveness(
                         graph.as_ref(),
                     )?);
                 }
+                if deferred_working_bytes > 0 {
+                    deferred_guard = Some(working.reserve(deferred_working_bytes)?);
+                }
                 let mut bytes = projected_graph_binding_memory_bytes(
                     &binding,
                     live_slots,
@@ -245,19 +562,48 @@ pub(crate) fn stream_projection_batches_with_liveness(
                         .iter()
                         .zip(values.iter())
                         .map(|(item, value)| (item.name.as_str(), value.as_ref())),
-                );
+                )
+                .saturating_add(deferred_payload_extra);
                 if bytes <= context.memory.batch_payload_bytes.get()
                     && projected.would_exceed_payload(bytes)
                     && !projected.is_empty()
                 {
                     drop(values);
+                    drop(deferred_guard);
                     drop(layout);
                     if projected.emit(&mut emit_projected)? == BatchControl::Stop {
                         return Ok(BatchControl::Stop);
                     }
                     layout = working.reserve(prep_bytes)?;
+                    deferred_guard = None;
                     values = InlineProjectedValues::with_capacity(items.len());
-                    for item in items {
+                    deferred_working_bytes = 0;
+                    deferred_payload_extra = 0;
+                    deferred_mask_inline = [None; 8];
+                    if !deferred_mask_heap.is_empty() {
+                        deferred_mask_heap.fill(None);
+                    }
+                    for (index, item) in items.iter().enumerate() {
+                        if has_deferred_owned_vars
+                            && let Some(var) = deferred_var_at(index)
+                            && let Some((kind, work_bytes, map_bytes)) =
+                                deferred_graph_slot_bytes(var, &binding, context.catalog)
+                        {
+                            if index < deferred_mask_inline.len() {
+                                deferred_mask_inline[index] = Some((var, kind));
+                            } else {
+                                if deferred_mask_heap.is_empty() {
+                                    deferred_mask_heap.resize(items.len(), None);
+                                }
+                                deferred_mask_heap[index] = Some((var, kind));
+                            }
+                            deferred_working_bytes =
+                                deferred_working_bytes.saturating_add(work_bytes);
+                            deferred_payload_extra =
+                                deferred_payload_extra.saturating_add(map_bytes);
+                            values.push(ProjectedValue::scalar(Value::Null));
+                            continue;
+                        }
                         values.push(prepared.evaluate_in_graph(
                             &item.expression,
                             context.catalog,
@@ -267,6 +613,9 @@ pub(crate) fn stream_projection_batches_with_liveness(
                             graph.as_ref(),
                         )?);
                     }
+                    if deferred_working_bytes > 0 {
+                        deferred_guard = Some(working.reserve(deferred_working_bytes)?);
+                    }
                     bytes = projected_graph_binding_memory_bytes(
                         &binding,
                         live_slots,
@@ -274,7 +623,8 @@ pub(crate) fn stream_projection_batches_with_liveness(
                             .iter()
                             .zip(values.iter())
                             .map(|(item, value)| (item.name.as_str(), value.as_ref())),
-                    );
+                    )
+                    .saturating_add(deferred_payload_extra);
                 }
                 if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
                     == BatchControl::Stop
@@ -282,7 +632,14 @@ pub(crate) fn stream_projection_batches_with_liveness(
                     return Ok(BatchControl::Stop);
                 }
                 runtime_checkpoint(context.task_context)?;
-                let owned = if can_reuse_input_values && !binding.values.is_empty() {
+                let deferred_entry_at = |index: usize| {
+                    if index < deferred_mask_inline.len() {
+                        deferred_mask_inline[index]
+                    } else {
+                        deferred_mask_heap.get(index).copied().flatten()
+                    }
+                };
+                let mut owned = if can_reuse_input_values && !binding.values.is_empty() {
                     let (kept_count, planned_sources) =
                         plan_inplace_projection_values(items, values, &binding.values);
                     drop(layout);
@@ -299,7 +656,10 @@ pub(crate) fn stream_projection_batches_with_liveness(
                     finish_unique_projection_values(planned_sources, &mut binding.values)
                 } else {
                     let mut output = BTreeMap::new();
-                    for (item, value) in items.iter().zip(values) {
+                    for (index, (item, value)) in items.iter().zip(values).enumerate() {
+                        if has_deferred_owned_vars && deferred_entry_at(index).is_some() {
+                            continue;
+                        }
                         output.insert(item.name.clone(), value.into_owned());
                     }
                     drop(layout);
@@ -307,6 +667,36 @@ pub(crate) fn stream_projection_batches_with_liveness(
                 };
                 let mut out_nodes = binding.nodes;
                 let mut out_relationships = binding.relationships;
+                if has_deferred_owned_vars {
+                    for (index, item) in items.iter().enumerate() {
+                        let Some((var, kind)) = deferred_entry_at(index) else {
+                            continue;
+                        };
+                        let value = match kind {
+                            DeferredGraphSlotKind::Node => out_nodes
+                                .take_shared(var)
+                                .map(|node| {
+                                    crate::expression::node_value_owned(node, context.catalog)
+                                })
+                                .unwrap_or(Value::Null),
+                            DeferredGraphSlotKind::Relationship => out_relationships
+                                .remove(var)
+                                .map(|rel| {
+                                    crate::expression::relationship_value_owned(
+                                        rel,
+                                        context.catalog,
+                                    )
+                                })
+                                .unwrap_or(Value::Null),
+                        };
+                        if let Some(slot) = owned.get_mut(&item.name) {
+                            *slot = value;
+                        } else {
+                            owned.insert(item.name.clone(), value);
+                        }
+                    }
+                }
+                drop(deferred_guard);
                 if let Some(live) = live_slots {
                     out_nodes.retain_keys(live);
                     out_relationships.retain_keys(live);
@@ -1223,5 +1613,339 @@ mod inline_projected_values_tests {
                 assert_eq!(retained as *const Arc<NodeRecord>, orig_slot0_ptrs[i]);
             }
         }
+    }
+
+    #[test]
+    fn project_defers_dead_unique_graph_variable_and_guards_aliases_cow_and_retry() {
+        use crate::binding::GraphSlots;
+        use crate::observer::NoopExecutionObserver;
+        use crate::{ExecutionMemoryConfig, QueryMemoryLedger};
+        use hawdb_core::{Catalog, LabelId, RelTypeId};
+        use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
+        use std::sync::Arc;
+
+        struct VecSource(Option<Vec<Binding>>);
+        impl BindingBatchSource for VecSource {
+            fn execute(
+                &mut self,
+                _plan: &PhysicalPlan,
+                _limit: ExecutionLimit,
+                emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                if let Some(rows) = self.0.take() {
+                    emit(rows)
+                } else {
+                    Ok(BatchControl::Continue)
+                }
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let label_id = LabelId(1);
+        let rel_type_id = RelTypeId(1);
+        catalog.import_label(label_id, "Person".to_string());
+        catalog.import_rel_type(rel_type_id, "KNOWS".to_string());
+        let make_node = |id: u64, name: &str| {
+            let mut props = BTreeMap::new();
+            props.insert("pid".to_string(), Value::Int(id as i64));
+            props.insert("name".to_string(), Value::String(name.to_string()));
+            NodeRecord {
+                id: NodeId(id),
+                labels: std::collections::BTreeSet::from([label_id]),
+                properties: props,
+            }
+        };
+        let make_rel = |id: u64, tag: &str| {
+            let mut props = BTreeMap::new();
+            props.insert("tag".to_string(), Value::String(tag.to_string()));
+            RelRecord {
+                id: RelId(id),
+                source: NodeId(1),
+                target: NodeId(2),
+                rel_type: RelTypeId(rel_type_id.0),
+                properties: props,
+            }
+        };
+        let map_name_ptr = |value: &Value| match value {
+            Value::Map(map) => match map.get("name") {
+                Some(Value::String(s)) => s.as_ptr(),
+                other => panic!("expected String name, got {other:?}"),
+            },
+            other => panic!("expected Map, got {other:?}"),
+        };
+        let map_tag_ptr = |value: &Value| match value {
+            Value::Map(map) => match map.get("tag") {
+                Some(Value::String(s)) => s.as_ptr(),
+                other => panic!("expected String tag, got {other:?}"),
+            },
+            other => panic!("expected Map, got {other:?}"),
+        };
+        let run_project = |items: &[Projection],
+                           live: &std::collections::BTreeSet<String>,
+                           rows: Vec<Binding>,
+                           payload_bytes: usize| {
+            let observer = NoopExecutionObserver;
+            let memory = ExecutionMemoryConfig {
+                batch_rows: NonZeroUsize::new(8).unwrap(),
+                batch_payload_bytes: NonZeroUsize::new(payload_bytes).unwrap(),
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+            let context = BatchExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                graph: None,
+            };
+            let mut source = VecSource(Some(rows));
+            let mut batches = Vec::new();
+            stream_projection_batches_with_liveness(
+                items,
+                &PhysicalPlan::EmptyExec,
+                Some(live),
+                &mut source,
+                context,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    batches.push(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            let out: Vec<Binding> = batches.into_iter().flatten().collect();
+            let num_batches = out.len();
+            // Return values BEFORE ledger drops, asserting reserved_bytes returns to 0 after drop.
+            drop(out);
+            assert_eq!(
+                ledger.snapshot().used_bytes,
+                0,
+                "working/output ledger leaked"
+            );
+            assert!(ledger.snapshot().peak_bytes > 0);
+            assert!(num_batches > 0);
+        };
+        let run_project_collect = |items: &[Projection],
+                                   live: &std::collections::BTreeSet<String>,
+                                   rows: Vec<Binding>,
+                                   payload_bytes: usize| {
+            let observer = NoopExecutionObserver;
+            let memory = ExecutionMemoryConfig {
+                batch_rows: NonZeroUsize::new(8).unwrap(),
+                batch_payload_bytes: NonZeroUsize::new(payload_bytes).unwrap(),
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+            let context = BatchExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                graph: None,
+            };
+            let mut source = VecSource(Some(rows));
+            let mut batches = Vec::new();
+            stream_projection_batches_with_liveness(
+                items,
+                &PhysicalPlan::EmptyExec,
+                Some(live),
+                &mut source,
+                context,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    batches.push(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            let n_batches = batches.len();
+            (
+                n_batches,
+                batches.into_iter().flatten().collect::<Vec<_>>(),
+                ledger,
+            )
+        };
+
+        let empty_live = std::collections::BTreeSet::new();
+
+        // 1. Exclusive Arc<NodeRecord> and OneInline RelRecord move properties without cloning.
+        let n1 = make_node(1, "exclusive-node-payload-string");
+        let n1_name_ptr = match n1.properties.get("name") {
+            Some(Value::String(s)) => s.as_ptr(),
+            _ => unreachable!(),
+        };
+        let r1 = make_rel(10, "exclusive-rel-payload-string");
+        let r1_tag_ptr = match r1.properties.get("tag") {
+            Some(Value::String(s)) => s.as_ptr(),
+            _ => unreachable!(),
+        };
+        let mut nodes = GraphSlots::new();
+        nodes.insert("p".to_string(), n1);
+        let mut rels = GraphSlots::new();
+        rels.insert_inline_shared(&Arc::<str>::from("r"), r1);
+        let items = vec![
+            Projection {
+                expression: ProjectionExpression::Property {
+                    variable: "p".to_string(),
+                    property: "pid".to_string(),
+                },
+                name: "pid".to_string(),
+            },
+            Projection {
+                expression: ProjectionExpression::Variable {
+                    variable: "p".to_string(),
+                },
+                name: "p".to_string(),
+            },
+            Projection {
+                expression: ProjectionExpression::Variable {
+                    variable: "r".to_string(),
+                },
+                name: "r".to_string(),
+            },
+        ];
+        let (_nb, out, ledger) = run_project_collect(
+            &items,
+            &empty_live,
+            vec![Binding {
+                values: BTreeMap::new(),
+                nodes,
+                relationships: rels,
+            }],
+            64 * 1024,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].values.get("pid"), Some(&Value::Int(1)));
+        assert_eq!(map_name_ptr(out[0].values.get("p").unwrap()), n1_name_ptr);
+        assert_eq!(map_tag_ptr(out[0].values.get("r").unwrap()), r1_tag_ptr);
+        assert!(out[0].nodes.is_empty());
+        assert!(out[0].relationships.is_empty());
+        drop(out);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Shared Arc<NodeRecord> safely falls back to cloning without disturbing the other ref.
+        let n2 = Arc::new(make_node(2, "shared-node-payload-string"));
+        let n2_name_ptr = match n2.properties.get("name") {
+            Some(Value::String(s)) => s.as_ptr(),
+            _ => unreachable!(),
+        };
+        let n2_keep = Arc::clone(&n2);
+        let mut shared_nodes = GraphSlots::new();
+        shared_nodes.insert_arc("p".to_string(), n2);
+        let (_nb, out, ledger) = run_project_collect(
+            &items[..2],
+            &empty_live,
+            vec![Binding {
+                values: BTreeMap::new(),
+                nodes: shared_nodes,
+                relationships: GraphSlots::new(),
+            }],
+            64 * 1024,
+        );
+        assert_ne!(map_name_ptr(out[0].values.get("p").unwrap()), n2_name_ptr);
+        assert_eq!(
+            n2_keep.properties.get("name"),
+            Some(&Value::String("shared-node-payload-string".to_string()))
+        );
+        drop(out);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 3. Multi-alias RETURN n AS a, n AS b disables deferred take_shared.
+        let n3 = make_node(3, "multi-alias-node-payload");
+        let mut alias_nodes = GraphSlots::new();
+        alias_nodes.insert("n".to_string(), n3);
+        let alias_items = vec![
+            Projection {
+                expression: ProjectionExpression::Variable {
+                    variable: "n".to_string(),
+                },
+                name: "a".to_string(),
+            },
+            Projection {
+                expression: ProjectionExpression::Variable {
+                    variable: "n".to_string(),
+                },
+                name: "b".to_string(),
+            },
+        ];
+        let (_nb, out, ledger) = run_project_collect(
+            &alias_items,
+            &empty_live,
+            vec![Binding {
+                values: BTreeMap::new(),
+                nodes: alias_nodes,
+                relationships: GraphSlots::new(),
+            }],
+            64 * 1024,
+        );
+        assert_eq!(out[0].values.get("a"), out[0].values.get("b"));
+        drop(out);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 4. emit-retry across 2 rows fits 1 row per batch so row 2 retries with "p" intact.
+        let make_retry_row = |id: u64| {
+            let mut nodes = GraphSlots::new();
+            nodes.insert("p".to_string(), make_node(id, "retry-node-payload"));
+            Binding {
+                values: BTreeMap::new(),
+                nodes,
+                relationships: GraphSlots::new(),
+            }
+        };
+        let probe_row = make_retry_row(1);
+        let probe_pid = Value::Int(1);
+        let probe_map = crate::expression::node_value(probe_row.nodes.get("p").unwrap(), &catalog);
+        let one_row_bytes = projected_graph_binding_memory_bytes(
+            &probe_row,
+            Some(&empty_live),
+            [("pid", &probe_pid), ("p", &probe_map)].into_iter(),
+        );
+        let (n_batches, out, ledger) = run_project_collect(
+            &items[..2],
+            &empty_live,
+            vec![make_retry_row(1), make_retry_row(2)],
+            one_row_bytes,
+        );
+        assert_eq!(n_batches, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].values.get("pid"), Some(&Value::Int(1)));
+        assert_eq!(out[1].values.get("pid"), Some(&Value::Int(2)));
+        assert!(matches!(out[1].values.get("p"), Some(Value::Map(_))));
+        drop(out);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 5. GroupKeyValue::into_value unwraps unique Node/Rel and falls back cleanly when shared.
+        let gn = Arc::new(make_node(5, "group-key-node-payload"));
+        let gn_ptr = match gn.properties.get("name") {
+            Some(Value::String(s)) => s.as_ptr(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            map_name_ptr(&crate::expression::GroupKeyValue::Node(gn).into_value(&catalog)),
+            gn_ptr
+        );
+        let gn_shared = Arc::new(make_node(6, "group-key-shared-node"));
+        let gn_shared_ptr = match gn_shared.properties.get("name") {
+            Some(Value::String(s)) => s.as_ptr(),
+            _ => unreachable!(),
+        };
+        let _gn_hold = Arc::clone(&gn_shared);
+        assert_ne!(
+            map_name_ptr(&crate::expression::GroupKeyValue::Node(gn_shared).into_value(&catalog)),
+            gn_shared_ptr
+        );
+        let gr = Arc::new(make_rel(7, "group-key-rel-payload"));
+        let gr_ptr = match gr.properties.get("tag") {
+            Some(Value::String(s)) => s.as_ptr(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            map_tag_ptr(&crate::expression::GroupKeyValue::Relationship(gr).into_value(&catalog)),
+            gr_ptr
+        );
+
+        run_project(&items[..2], &empty_live, vec![make_retry_row(9)], 64 * 1024);
     }
 }

@@ -1548,6 +1548,26 @@ impl Encoder {
                 self.string(table)?;
                 self.string(index)?;
             }
+            RelationalWrite::RenameTable { table, new_name } => {
+                self.u8(14);
+                self.string(table)?;
+                self.string(new_name)?;
+            }
+            RelationalWrite::RenameColumn {
+                table,
+                old_name,
+                new_name,
+            } => {
+                self.u8(15);
+                self.string(table)?;
+                self.string(old_name)?;
+                self.string(new_name)?;
+            }
+            RelationalWrite::DropColumn { table, column } => {
+                self.u8(16);
+                self.string(table)?;
+                self.string(column)?;
+            }
             RelationalWrite::AdvanceIdentity {
                 table,
                 column,
@@ -2698,6 +2718,19 @@ impl<I: DecodeInput> Decoder<I> {
             13 => Ok(RelationalWrite::DropIndex {
                 table: self.string()?,
                 index: self.string()?,
+            }),
+            14 => Ok(RelationalWrite::RenameTable {
+                table: self.string()?,
+                new_name: self.string()?,
+            }),
+            15 => Ok(RelationalWrite::RenameColumn {
+                table: self.string()?,
+                old_name: self.string()?,
+                new_name: self.string()?,
+            }),
+            16 => Ok(RelationalWrite::DropColumn {
+                table: self.string()?,
+                column: self.string()?,
             }),
             17 => {
                 let table = self.string()?;

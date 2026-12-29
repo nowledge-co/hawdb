@@ -420,6 +420,9 @@ pub(super) fn reject_write(
             return Ok(());
         }
         RelationalWrite::AddColumn { table, .. }
+        | RelationalWrite::RenameTable { table, .. }
+        | RelationalWrite::RenameColumn { table, .. }
+        | RelationalWrite::DropColumn { table, .. }
         | RelationalWrite::Insert { table, .. }
         | RelationalWrite::Upsert { table, .. }
         | RelationalWrite::DeleteByPrimaryKey { table, .. }

@@ -47,6 +47,7 @@ impl LogicalRewriteOutput {
     }
 }
 
+#[cfg(test)]
 pub(super) fn rewrite_logical_plan(plan: &LogicalPlan) -> LogicalRewriteOutput {
     rewrite_logical_plan_with_pass_limit(plan, MAX_FIXED_POINT_PASSES)
 }
@@ -62,7 +63,7 @@ pub(super) fn rewrite_logical_plan_with_catalog(
     let started = super::chain_start::rewrite(plan.clone(), catalog, options, &mut start_events);
     let mut quantifier_events = Vec::new();
     let pushed = super::path_quantifier::rewrite(started, options, &mut quantifier_events);
-    let mut output = rewrite_logical_plan(&pushed);
+    let mut output = rewrite_logical_plan_owned(pushed);
     output.events.splice(0..0, quantifier_events);
     output.events.splice(0..0, start_events);
     output.plan = super::proofs::rewrite(output.plan, catalog, options, &mut output.events);
@@ -83,16 +84,27 @@ pub(super) fn rewrite_logical_plan_with_catalog(
     output
 }
 
+fn rewrite_logical_plan_owned(plan: LogicalPlan) -> LogicalRewriteOutput {
+    rewrite_logical_plan_owned_with_pass_limit(plan, MAX_FIXED_POINT_PASSES)
+}
+
+#[cfg(test)]
 fn rewrite_logical_plan_with_pass_limit(
     plan: &LogicalPlan,
+    max_passes: usize,
+) -> LogicalRewriteOutput {
+    rewrite_logical_plan_owned_with_pass_limit(plan.clone(), max_passes)
+}
+
+fn rewrite_logical_plan_owned_with_pass_limit(
+    mut current: LogicalPlan,
     max_passes: usize,
 ) -> LogicalRewriteOutput {
     assert!(
         max_passes > 0,
         "logical rewrite pass limit must be non-zero"
     );
-    let input_count = logical_node_count(plan);
-    let mut current = plan.clone();
+    let input_count = logical_node_count(&current);
     let mut events = Vec::new();
 
     for pass in 1..=max_passes {
@@ -1263,6 +1275,30 @@ mod tests {
             .events()
             .iter()
             .any(|event| { event.rule() == "transformation:fuse_adjacent_filters" }));
+    }
+
+    #[test]
+    fn rewrite_logical_plan_owned_matches_borrowed_rewrite() {
+        let outer = Predicate::PropertyEq {
+            variable: "n".to_string(),
+            property: "active".to_string(),
+            value: Value::Bool(true),
+        };
+        let plan = LogicalPlan::Filter {
+            predicate: Predicate::And(vec![Predicate::ConstantBool(true), outer]),
+            input: Box::new(LogicalPlan::Filter {
+                predicate: property_eq(2),
+                input: Box::new(scan()),
+            }),
+        };
+
+        let borrowed = rewrite_logical_plan(&plan);
+        let owned = rewrite_logical_plan_owned(plan);
+
+        assert_eq!(owned.plan(), borrowed.plan());
+        assert_eq!(owned.events(), borrowed.events());
+        assert_eq!(owned.warning(), borrowed.warning());
+        assert_eq!(owned.trace(), borrowed.trace());
     }
 
     #[test]

@@ -1027,3 +1027,28 @@ fn identity_default_and_advance_identity_wal_tags_roundtrip_without_format_bump(
     assert_eq!(decoded.epoch, 11);
     assert_eq!(decoded.transaction, transaction);
 }
+
+#[test]
+fn alter_table_rename_and_drop_column_wal_tags_roundtrip_without_format_bump() {
+    let transaction = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::RenameTable {
+                table: "documents".into(),
+                new_name: "articles".into(),
+            },
+            RelationalWrite::RenameColumn {
+                table: "articles".into(),
+                old_name: "title".into(),
+                new_name: "headline".into(),
+            },
+            RelationalWrite::DropColumn {
+                table: "articles".into(),
+                column: "legacy".into(),
+            },
+        ],
+    };
+    let encoded = encode_relational_wal_batch(9, &transaction).unwrap();
+    let decoded = decode_relational_wal_batch(&encoded, RelationalDecodeLimits::wal()).unwrap();
+    assert_eq!(decoded.epoch, 9);
+    assert_eq!(decoded.transaction, transaction);
+}

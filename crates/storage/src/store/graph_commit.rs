@@ -20,7 +20,9 @@ use super::*;
 mod checkpoint_delta;
 use crate::mutation::MatchedNodeSet;
 use hawdb_core::error::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
-use hawdb_storage::version::{VersionConflict, VersionIndex, VersionKey, VersionWriteSet};
+use hawdb_storage::version::{
+    VersionConflict, VersionDisposition, VersionIndex, VersionKey, VersionWriteSet,
+};
 use hawdb_storage::{
     relational::{RelationalError, RelationalWrite},
     wal::WalOp,
@@ -706,27 +708,75 @@ impl GraphStore {
                     .is_ok(),
                 None => true,
             };
-        let staged_source = with_read_summaries.as_ref().unwrap_or(&version_writes);
-        let mut staged_versions = fine_summaries_fit
-            .then(|| {
-                self.stage_version_index(staged_source, next_commit_epoch, false)
-                    .ok()
-            })
-            .flatten();
-        if staged_versions.is_none() {
-            self.reclaim_version_history();
-            if fine_summaries_fit {
-                staged_versions = self
-                    .stage_version_index(staged_source, next_commit_epoch, false)
-                    .ok();
+        let (staged_versions, collapsed_read_summaries) = if fine_summaries_fit {
+            match with_read_summaries {
+                Some(summaries) => {
+                    let staged =
+                        match self.stage_version_index_owned(summaries, next_commit_epoch, false) {
+                            StageVersionOutcome::Staged(versions) => Some(versions),
+                            StageVersionOutcome::Refused(_, summaries) => {
+                                self.reclaim_version_history();
+                                match self.stage_version_index_owned(
+                                    summaries,
+                                    next_commit_epoch,
+                                    false,
+                                ) {
+                                    StageVersionOutcome::Staged(versions) => Some(versions),
+                                    StageVersionOutcome::Refused(_, _) => None,
+                                }
+                            }
+                        };
+                    match staged {
+                        Some(versions) => (versions, false),
+                        None => (
+                            match self.stage_version_index_owned(
+                                version_writes,
+                                next_commit_epoch,
+                                true,
+                            ) {
+                                StageVersionOutcome::Staged(versions) => versions,
+                                StageVersionOutcome::Refused(err, _) => return Err(err),
+                            },
+                            true,
+                        ),
+                    }
+                }
+                None => {
+                    match self.stage_version_index_owned(version_writes, next_commit_epoch, false) {
+                        StageVersionOutcome::Staged(versions) => (versions, false),
+                        StageVersionOutcome::Refused(_, version_writes) => {
+                            self.reclaim_version_history();
+                            match self.stage_version_index_owned(
+                                version_writes,
+                                next_commit_epoch,
+                                false,
+                            ) {
+                                StageVersionOutcome::Staged(versions) => (versions, false),
+                                StageVersionOutcome::Refused(_, version_writes) => (
+                                    match self.stage_version_index_owned(
+                                        version_writes,
+                                        next_commit_epoch,
+                                        true,
+                                    ) {
+                                        StageVersionOutcome::Staged(versions) => versions,
+                                        StageVersionOutcome::Refused(err, _) => return Err(err),
+                                    },
+                                    true,
+                                ),
+                            }
+                        }
+                    }
+                }
             }
-        }
-        let (staged_versions, collapsed_read_summaries) = match staged_versions {
-            Some(versions) => (versions, false),
-            None => (
-                self.stage_version_index(&version_writes, next_commit_epoch, true)?,
+        } else {
+            self.reclaim_version_history();
+            (
+                match self.stage_version_index_owned(version_writes, next_commit_epoch, true) {
+                    StageVersionOutcome::Staged(versions) => versions,
+                    StageVersionOutcome::Refused(err, _) => return Err(err),
+                },
                 true,
-            ),
+            )
         };
         let staged_projection_change = self.prepare_search_projection_changes_for_ops(
             catalog,
@@ -801,12 +851,12 @@ impl GraphStore {
     // When every usable snapshot is at the current epoch, earlier stamps
     // cannot affect validation. Prepare from a constant baseline instead of
     // copying obsolete pages; publish it only after the WAL accepts the commit.
-    fn stage_version_index(
+    fn stage_version_index_owned(
         &self,
-        writes: &VersionWriteSet,
+        writes: VersionWriteSet,
         epoch: u64,
         read_barrier: bool,
-    ) -> Result<VersionIndex> {
+    ) -> StageVersionOutcome {
         // The commit's exclusive store borrow excludes fresh canonical captures.
         // Writable sources retain their inherited protection while registering
         // descendants. Late upgrades from unregistered read sources are fenced
@@ -818,23 +868,32 @@ impl GraphStore {
             .then(|| self.version_index.read_baseline(self.commit_epoch));
         let versions = baseline.as_ref().unwrap_or(&self.version_index);
         let admitted = if read_barrier {
-            versions.admits_after_read_summary_collapse(writes)
+            versions.admits_after_read_summary_collapse(&writes)
         } else {
-            versions.admits(writes)
+            versions.admits(&writes)
         };
         if !admitted {
-            return Err(HawDBError::Storage(
-                "MVCC version index estimated payload budget exhausted; release old snapshots and checkpoint before retrying".into(),
-            ));
+            return StageVersionOutcome::Refused(
+                HawDBError::Storage(
+                    "MVCC version index estimated payload budget exhausted; release old snapshots and checkpoint before retrying".into(),
+                ),
+                writes,
+            );
         }
         let staged = if read_barrier {
-            versions.stage_with_read_barrier(writes, epoch)
+            versions.stage_with_read_barrier_owned(writes, epoch)
         } else {
-            versions.stage(writes, epoch)
+            versions.stage_owned(writes, epoch)
         };
-        staged.ok_or_else(|| HawDBError::Storage(
-            "MVCC retained version history budget exhausted; release old snapshots before retrying".into(),
-        ))
+        match staged {
+            Ok(versions) => StageVersionOutcome::Staged(versions),
+            Err(writes) => StageVersionOutcome::Refused(
+                HawDBError::Storage(
+                    "MVCC retained version history budget exhausted; release old snapshots before retrying".into(),
+                ),
+                writes,
+            ),
+        }
     }
 
     fn validate_version_writes(&self, writes: &VersionWriteSet, read_epoch: u64) -> Result<()> {
@@ -4197,9 +4256,75 @@ fn collect_version_writes(
 // MVCC write intent. Pure inserts may claim unique values without mutating
 // another row. Complete primary-key predicates bound row-local replay; other
 // predicates and destructive constrained writes stay broad.
+enum StageVersionOutcome {
+    Staged(VersionIndex),
+    Refused(HawDBError, VersionWriteSet),
+}
+
+const SMALL_PK_POSITIONS: usize = 4;
+
+enum SmallPkPositions {
+    Inline {
+        positions: [usize; SMALL_PK_POSITIONS],
+        len: usize,
+    },
+    Heap(Vec<usize>),
+}
+
+impl SmallPkPositions {
+    fn from_schema(schema: &hawdb_storage::relational::RelationalTableSchema) -> Option<Self> {
+        if schema.primary_key.len() <= SMALL_PK_POSITIONS {
+            let mut positions = [0usize; SMALL_PK_POSITIONS];
+            for (slot, column) in positions.iter_mut().zip(&schema.primary_key) {
+                *slot = schema.column_position(column)?;
+            }
+            Some(Self::Inline {
+                positions,
+                len: schema.primary_key.len(),
+            })
+        } else {
+            schema
+                .primary_key
+                .iter()
+                .map(|column| schema.column_position(column))
+                .collect::<Option<Vec<_>>>()
+                .map(Self::Heap)
+        }
+    }
+
+    #[cfg(test)]
+    fn from_slice(slice: &[usize]) -> Self {
+        if slice.len() <= SMALL_PK_POSITIONS {
+            let mut positions = [0usize; SMALL_PK_POSITIONS];
+            positions[..slice.len()].copy_from_slice(slice);
+            Self::Inline {
+                positions,
+                len: slice.len(),
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { positions, len } => &positions[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, usize> {
+        self.as_slice().iter()
+    }
+}
+
 struct RelationalVersionTable<'a> {
     columns: usize,
-    primary_positions: Vec<usize>,
+    primary_positions: SmallPkPositions,
     unique_indexes: Vec<(
         std::borrow::Cow<'a, str>,
         Vec<usize>,
@@ -4506,6 +4631,9 @@ fn collect_relational_version_writes(
             | RelationalWrite::DropIndex { .. }
             | RelationalWrite::AdvanceIdentity { .. }
             | RelationalWrite::AddColumn { .. }
+            | RelationalWrite::RenameTable { .. }
+            | RelationalWrite::RenameColumn { .. }
+            | RelationalWrite::DropColumn { .. }
             | RelationalWrite::CreateIndex { .. }
             | RelationalWrite::Upsert { .. } => {
                 return record_live_version(writes, VersionKey::Database);
@@ -4564,12 +4692,7 @@ fn collect_relational_version_writes(
             {
                 return record_live_version(writes, VersionKey::Database);
             }
-            let Some(positions) = schema
-                .primary_key
-                .iter()
-                .map(|column| schema.column_position(column))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(positions) = SmallPkPositions::from_schema(schema) else {
                 return record_live_version(writes, VersionKey::Database);
             };
             let mut unique_indexes = Vec::new();
@@ -4665,24 +4788,76 @@ fn collect_relational_version_writes(
     }
     // Admission/classification above completes before any per-key insertion.
     // Unsupported shapes therefore retain the old one-key Database fallback.
+    let mut expected_keys = 0usize;
+    for write in &transaction.writes {
+        let add = match write {
+            RelationalWrite::Insert { table, rows, .. } => {
+                let metadata = tables.get(table.as_str()).expect("classified table");
+                rows.len()
+                    .saturating_mul(1usize.saturating_add(metadata.unique_indexes.len()))
+            }
+            RelationalWrite::DeleteByPrimaryKey { keys, .. } => keys.len(),
+            RelationalWrite::DeleteWhere { .. } | RelationalWrite::UpdateWhere { .. } => 1,
+            _ => 0,
+        };
+        expected_keys = expected_keys.saturating_add(add);
+    }
+    writes.reserve(expected_keys);
+    // Reuse Arc<str> table handles across repeated writes to the same table
+    // within a transaction without allocating a heap cache (#2163).
+    let mut cached_tables: [Option<Arc<str>>; 8] = Default::default();
+    let mut table_arc = |name: &str| -> Arc<str> {
+        for existing in cached_tables.iter().flatten() {
+            if existing.as_ref() == name {
+                return Arc::clone(existing);
+            }
+        }
+        let arc = state
+            .table_name_arc(name)
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from(name));
+        if let Some(slot) = cached_tables.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(Arc::clone(&arc));
+        }
+        arc
+    };
     for write in &transaction.writes {
         match write {
             RelationalWrite::Insert { table, rows, .. } => {
                 let metadata = tables.get(table.as_str()).expect("classified table");
+                let table_handle = table_arc(table.as_str());
                 for row in rows {
-                    record_live_version(
-                        writes,
-                        VersionKey::RelationalRow {
-                            table: table.clone(),
-                            primary_key: RelationalKey(
-                                metadata
-                                    .primary_positions
-                                    .iter()
-                                    .map(|position| row.values()[*position].clone())
-                                    .collect(),
-                            ),
-                        },
-                    )?;
+                    if metadata.primary_positions.len() <= SMALL_PK_POSITIONS {
+                        let mut refs = [&RelationalValue::Null; SMALL_PK_POSITIONS];
+                        let len = metadata.primary_positions.len();
+                        for (slot, position) in refs[..len]
+                            .iter_mut()
+                            .zip(metadata.primary_positions.iter())
+                        {
+                            *slot = &row.values()[*position];
+                        }
+                        writes
+                            .record_relational_row_arc(
+                                &table_handle,
+                                &refs[..len],
+                                VersionDisposition::Live,
+                            )
+                            .map_err(HawDBError::from_execution_error)?;
+                    } else {
+                        record_live_version(
+                            writes,
+                            VersionKey::RelationalRow {
+                                table: Arc::clone(&table_handle),
+                                primary_key: RelationalKey(
+                                    metadata
+                                        .primary_positions
+                                        .iter()
+                                        .map(|position| row.values()[*position].clone())
+                                        .collect(),
+                                ),
+                            },
+                        )?;
+                    }
                     let schema = state.table_schema(table).expect("classified schema");
                     for (index, positions, predicate) in &metadata.unique_indexes {
                         if let Some(predicate) = predicate {
@@ -4722,32 +4897,72 @@ fn collect_relational_version_writes(
                 }
             }
             RelationalWrite::DeleteByPrimaryKey { table, keys } => {
+                let table_handle = table_arc(table.as_str());
                 for key in keys {
-                    record_tombstone_version(
-                        writes,
-                        VersionKey::RelationalRow {
-                            table: table.clone(),
-                            primary_key: key.clone(),
-                        },
-                    )?;
+                    if key.0.len() <= SMALL_PK_POSITIONS {
+                        let mut refs = [&RelationalValue::Null; SMALL_PK_POSITIONS];
+                        let len = key.0.len();
+                        for (slot, value) in refs[..len].iter_mut().zip(key.0.iter()) {
+                            *slot = value;
+                        }
+                        writes
+                            .record_relational_row_arc(
+                                &table_handle,
+                                &refs[..len],
+                                VersionDisposition::Tombstone,
+                            )
+                            .map_err(HawDBError::from_execution_error)?;
+                    } else {
+                        record_tombstone_version(
+                            writes,
+                            VersionKey::RelationalRow {
+                                table: Arc::clone(&table_handle),
+                                primary_key: key.clone(),
+                            },
+                        )?;
+                    }
                 }
             }
             RelationalWrite::DeleteWhere { table, predicate }
             | RelationalWrite::UpdateWhere {
                 table, predicate, ..
             } => {
+                let table_handle = table_arc(table.as_str());
                 let schema = state.table_schema(table).expect("classified schema");
-                let key = VersionKey::RelationalRow {
-                    table: table.clone(),
-                    primary_key: relational_predicate_primary_key(schema, predicate)
-                        .expect("classified primary-key predicate"),
-                };
                 // Keep the intent even for absent rows and false residuals.
                 // Concurrent insertion/update at that key must reject replay.
-                if matches!(write, RelationalWrite::DeleteWhere { .. }) {
-                    record_tombstone_version(writes, key)?;
+                let disposition = if matches!(write, RelationalWrite::DeleteWhere { .. }) {
+                    VersionDisposition::Tombstone
                 } else {
-                    record_live_version(writes, key)?;
+                    VersionDisposition::Live
+                };
+                if schema.primary_key.len() <= SMALL_PK_POSITIONS {
+                    let len = schema.primary_key.len();
+                    let mut inline = [None; SMALL_PK_POSITIONS];
+                    let collected = collect_relational_predicate_primary_key_values(
+                        schema,
+                        predicate,
+                        &mut inline[..len],
+                    );
+                    debug_assert!(collected, "classified primary-key predicate");
+                    let mut refs = [&RelationalValue::Null; SMALL_PK_POSITIONS];
+                    for (slot, value) in refs[..len].iter_mut().zip(inline[..len].iter()) {
+                        *slot = value.expect("classified primary-key predicate");
+                    }
+                    writes
+                        .record_relational_row_arc(&table_handle, &refs[..len], disposition)
+                        .map_err(HawDBError::from_execution_error)?;
+                } else {
+                    let key = VersionKey::RelationalRow {
+                        table: Arc::clone(&table_handle),
+                        primary_key: relational_predicate_primary_key(schema, predicate)
+                            .expect("classified primary-key predicate"),
+                    };
+                    if disposition == VersionDisposition::Tombstone {
+                        record_tombstone_version(writes, key)?;
+                    } else {
+                        record_live_version(writes, key)?;
+                    }
                 }
             }
             _ => unreachable!("unsupported transaction returned a Database barrier"),
@@ -5614,7 +5829,7 @@ mod tests {
                 name,
                 RelationalVersionTable {
                     columns: i + 1,
-                    primary_positions: vec![0],
+                    primary_positions: SmallPkPositions::from_slice(&[0]),
                     unique_indexes: Vec::new(),
                     cross_row_constraints: false,
                     preserves_constraint_keys: true,
@@ -5627,5 +5842,142 @@ mod tests {
         }
         tables.get_mut("t0").unwrap().preserves_constraint_keys = false;
         assert!(!tables.get("t0").unwrap().preserves_constraint_keys);
+
+        let small_pk = SmallPkPositions::from_schema(&make_schema(4)).unwrap();
+        assert!(matches!(small_pk, SmallPkPositions::Inline { len: 4, .. }));
+        assert_eq!(small_pk.as_slice(), &[0, 1, 2, 3]);
+        let wide_pk = SmallPkPositions::from_schema(&make_schema(6)).unwrap();
+        assert!(matches!(wide_pk, SmallPkPositions::Heap(_)));
+        assert_eq!(wide_pk.as_slice(), &[0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn collect_relational_version_writes_deduplicates_and_enforces_limits_with_borrowed_rows() {
+        use hawdb_storage::relational::{
+            RelationalColumnSchema, RelationalComparisonOp, RelationalInsertMode,
+            RelationalPredicate, RelationalRow, RelationalScalarType, RelationalState,
+            RelationalTableSchema, RelationalTransaction, RelationalWrite,
+        };
+
+        let mut state = RelationalState::default();
+        let make_table = |name: &str, pk_cols: usize| RelationalTableSchema {
+            name: name.to_owned(),
+            columns: (0..pk_cols.max(2))
+                .map(|i| RelationalColumnSchema {
+                    name: format!("c{i}"),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                })
+                .collect(),
+            primary_key: (0..pk_cols).map(|i| format!("c{i}")).collect(),
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            materialized_view: None,
+        };
+        let create = RelationalTransaction {
+            writes: vec![
+                RelationalWrite::CreateTable(make_table("narrow", 2)),
+                RelationalWrite::CreateTable(make_table("wide", 6)),
+            ],
+        };
+        state = state
+            .stage_transaction(create, Default::default(), Default::default())
+            .unwrap();
+
+        let pk_pred = |n: usize| {
+            let mut iter = (0..n).map(|i| RelationalPredicate::Compare {
+                column: format!("c{i}"),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(i as i64),
+            });
+            let first = iter.next().unwrap();
+            iter.fold(first, |left, right| {
+                RelationalPredicate::And(Box::new(left), Box::new(right))
+            })
+        };
+
+        // Insert + UpdateWhere + DeleteWhere on the exact same narrow PK deduplicate
+        // to one entry whose final disposition is Tombstone.
+        let dup_tx = RelationalTransaction {
+            writes: vec![
+                RelationalWrite::Insert {
+                    table: "narrow".to_owned(),
+                    mode: RelationalInsertMode::Error,
+                    rows: vec![RelationalRow::new(vec![
+                        RelationalValue::BigInt(0),
+                        RelationalValue::BigInt(1),
+                    ])],
+                },
+                RelationalWrite::UpdateWhere {
+                    table: "narrow".to_owned(),
+                    predicate: pk_pred(2),
+                    assignments: Vec::new(),
+                },
+                RelationalWrite::DeleteWhere {
+                    table: "narrow".to_owned(),
+                    predicate: pk_pred(2),
+                },
+            ],
+        };
+        let mut writes = VersionWriteSet::new(1);
+        collect_relational_version_writes(&mut writes, &dup_tx, &state).unwrap();
+        assert_eq!(writes.len(), 1);
+        let (narrow_key, narrow_entry) = writes.iter().next().unwrap();
+        assert_eq!(narrow_entry.disposition, VersionDisposition::Tombstone);
+        let VersionKey::RelationalRow { table, .. } = narrow_key else {
+            panic!("expected VersionKey::RelationalRow");
+        };
+        assert!(Arc::ptr_eq(table, state.table_name_arc("narrow").unwrap()));
+        assert!(state.table_name_arc("missing").is_none());
+
+        // Wide PK (> 4 columns) falls back cleanly and enforces duplicate handling too.
+        let wide_tx = RelationalTransaction {
+            writes: vec![
+                RelationalWrite::Insert {
+                    table: "wide".to_owned(),
+                    mode: RelationalInsertMode::Error,
+                    rows: vec![RelationalRow::new(
+                        (0..6).map(|i| RelationalValue::BigInt(i as i64)).collect(),
+                    )],
+                },
+                RelationalWrite::DeleteByPrimaryKey {
+                    table: "wide".to_owned(),
+                    keys: vec![RelationalKey(
+                        (0..6).map(|i| RelationalValue::BigInt(i as i64)).collect(),
+                    )],
+                },
+            ],
+        };
+        let mut wide_writes = VersionWriteSet::new(1);
+        collect_relational_version_writes(&mut wide_writes, &wide_tx, &state).unwrap();
+        assert_eq!(wide_writes.len(), 1);
+        let (wide_key, wide_entry) = wide_writes.iter().next().unwrap();
+        assert_eq!(wide_entry.disposition, VersionDisposition::Tombstone);
+        let VersionKey::RelationalRow { table, .. } = wide_key else {
+            panic!("expected VersionKey::RelationalRow");
+        };
+        assert!(Arc::ptr_eq(table, state.table_name_arc("wide").unwrap()));
+
+        // Second distinct narrow row fails atomically on max_entries = 1.
+        let two_distinct = RelationalTransaction {
+            writes: vec![RelationalWrite::DeleteByPrimaryKey {
+                table: "narrow".to_owned(),
+                keys: vec![
+                    RelationalKey(vec![RelationalValue::BigInt(0), RelationalValue::BigInt(1)]),
+                    RelationalKey(vec![RelationalValue::BigInt(2), RelationalValue::BigInt(3)]),
+                ],
+            }],
+        };
+        let mut bounded = VersionWriteSet::new(1);
+        assert!(collect_relational_version_writes(&mut bounded, &two_distinct, &state).is_err());
+        assert_eq!(bounded.len(), 1);
+
+        // Tiny byte budget rejects without inserting.
+        let mut byte_bounded = VersionWriteSet::with_limits(10, 1);
+        assert!(collect_relational_version_writes(&mut byte_bounded, &dup_tx, &state).is_err());
+        assert!(byte_bounded.is_empty());
+        assert_eq!(byte_bounded.estimated_bytes(), 0);
     }
 }

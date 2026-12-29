@@ -141,10 +141,7 @@ pub(in crate::append_table::segment) fn open(
     let reader = AppendSegmentReader {
         generation: header.generation,
         source_commit_epoch: header.source_commit_epoch,
-        source: AppendSegmentSource::File(Arc::new(AppendSegmentFileSource {
-            file: Mutex::new(file),
-            encoded_len,
-        })),
+        source: AppendSegmentSource::File(Arc::new(AppendSegmentFileSource { file, encoded_len })),
         payload_start: SEGMENT_HEADER_BYTES + header.directory_len,
         descriptors,
         config,

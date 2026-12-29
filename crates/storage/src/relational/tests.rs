@@ -7541,9 +7541,13 @@ fn single_row_update_in_place_preserves_cow_pages_indexes_and_accounting() {
     let total_pages = s0.segments["customer"].rows.page_count();
     assert!(total_pages >= 2, "expected multiple CoW row pages");
     let idx_shared = |a: &RelationalState, b: &RelationalState, name: &str| {
-        a.segments["customer"].indexes[name]
-            .pages
-            .shares_storage_with(&b.segments["customer"].indexes[name].pages)
+        let ia = &a.segments["customer"].indexes[name];
+        let ib = &b.segments["customer"].indexes[name];
+        match (&ia.live_pages, &ib.live_pages) {
+            (Some(la), Some(lb)) => la.shares_storage_with(lb),
+            (None, None) => ia.pages.shares_storage_with(&ib.pages),
+            _ => false,
+        }
     };
     let eq_id = |id: i64| RelationalPredicate::Compare {
         column: "id".into(),
@@ -8660,4 +8664,770 @@ fn apply_update_small_preserves_max_rows_error_precedence_over_assignment_overfl
             .values()[2],
         RelationalValue::BigInt(5)
     );
+}
+
+#[test]
+fn relational_small_column_positions_and_inplace_insert_preserve_isolation_and_accounting() {
+    let schema = RelationalTableSchema {
+        name: "wide_pk".into(),
+        columns: (0..6)
+            .map(|i| RelationalColumnSchema {
+                name: format!("c{i}"),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            })
+            .collect(),
+        primary_key: (0..5).map(|i| format!("c{i}")).collect(),
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+        materialized_view: None,
+    };
+
+    // Inline (<= 4 columns) matches heap lookup exactly.
+    let inline_cols: Vec<String> = (0..4).map(|i| format!("c{i}")).collect();
+    let inline = small_column_positions_with_allocations(&schema, &inline_cols, None).unwrap();
+    assert!(matches!(
+        inline,
+        SmallColumnPositions::Inline { len: 4, .. }
+    ));
+    assert_eq!(inline.as_slice(), &[0, 1, 2, 3]);
+
+    // Heap fallback (> 4 columns) matches column positions exactly.
+    let heap_cols: Vec<String> = (0..5).map(|i| format!("c{i}")).collect();
+    let heap = small_column_positions_with_allocations(&schema, &heap_cols, None).unwrap();
+    assert!(matches!(heap, SmallColumnPositions::Heap(_)));
+    assert_eq!(heap.as_slice(), &[0, 1, 2, 3, 4]);
+
+    // Missing column still returns Schema error.
+    let err = small_column_positions_with_allocations(&schema, &["missing".into()], None);
+    assert!(matches!(err, Err(RelationalError::Schema(_))));
+
+    // In-place insert validation/externalization preserves CoW snapshot
+    // isolation, rollback on row error, mutation_outcomes capacity, and exact
+    // row/entry accounting.
+    let state = RelationalState::default();
+    let (created, empty_outcomes) = state
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema.clone())],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert!(empty_outcomes.is_empty());
+    let (seeded, insert_outcomes) = created
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "wide_pk".into(),
+                    rows: vec![RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(3),
+                        RelationalValue::BigInt(4),
+                        RelationalValue::BigInt(5),
+                        RelationalValue::BigInt(10),
+                    ])],
+                    mode: RelationalInsertMode::Error,
+                }],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(insert_outcomes.len(), 1);
+    assert_eq!(insert_outcomes.capacity(), 1);
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+
+    // Failed second row in a multi-row insert leaves `seeded` untouched.
+    let err = seeded.stage_transaction_with_outcomes(
+        RelationalTransaction {
+            writes: vec![RelationalWrite::Insert {
+                table: "wide_pk".into(),
+                rows: vec![
+                    RelationalRow::new(vec![
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(3),
+                        RelationalValue::BigInt(4),
+                        RelationalValue::BigInt(5),
+                        RelationalValue::BigInt(20),
+                    ]),
+                    // Wrong arity triggers validation error after row 1.
+                    RelationalRow::new(vec![RelationalValue::BigInt(3)]),
+                ],
+                mode: RelationalInsertMode::Error,
+            }],
+        },
+        RelationalMutationLimits::default(),
+        RelationalOverflowConfig::default(),
+    );
+    assert!(err.is_err());
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+
+    // PK update uses heap fallback cleanly without disturbing `seeded`.
+    let (updated, update_outcomes) = seeded
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "wide_pk".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "c4".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::BigInt(9)),
+                    }],
+                    predicate: RelationalPredicate::IsNull {
+                        column: "c0".into(),
+                        negated: true,
+                    },
+                }],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(update_outcomes.len(), 1);
+    assert_eq!(update_outcomes.capacity(), 1);
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+    assert_eq!(updated.row_count("wide_pk"), 1);
+    assert!(seeded
+        .hydrate_row(
+            "wide_pk",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(5),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .is_some());
+    assert!(updated
+        .hydrate_row(
+            "wide_pk",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(9),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn relational_pk_lookup_refs_match_owned_across_pages_widths_and_mutations() {
+    let col = |name: &str, scalar_type: RelationalScalarType| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: false,
+        default: None,
+    };
+    let make_schema = |name: &str, pk_cols: usize| RelationalTableSchema {
+        materialized_view: None,
+        name: name.into(),
+        columns: (0..pk_cols)
+            .map(|i| col(&format!("k{i}"), RelationalScalarType::BigInt))
+            .chain(std::iter::once(col("v", RelationalScalarType::BigInt)))
+            .collect(),
+        primary_key: (0..pk_cols).map(|i| format!("k{i}")).collect(),
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+    };
+    let pk_pred = |vals: &[i64]| {
+        let mut iter = vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| RelationalPredicate::Compare {
+                column: format!("k{i}"),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(v),
+            });
+        let first = iter.next().unwrap();
+        iter.fold(first, |left, right| {
+            RelationalPredicate::And(Box::new(left), Box::new(right))
+        })
+    };
+
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+
+    // Seed single-col (across multiple CoW subpages), composite 4-col, and wide 6-col tables.
+    let single_rows: Vec<_> = (0..320i64)
+        .map(|i| {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(i),
+                RelationalValue::BigInt(i * 10),
+            ])
+        })
+        .collect();
+    let comp_rows: Vec<_> = (0..40i64)
+        .map(|i| {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(i / 10),
+                RelationalValue::BigInt(i % 5),
+                RelationalValue::BigInt(i),
+                RelationalValue::BigInt(100 - i),
+                RelationalValue::BigInt(i * 3),
+            ])
+        })
+        .collect();
+    let wide_rows: Vec<_> = (0..5i64)
+        .map(|i| {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(i),
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(5),
+                RelationalValue::BigInt(i * 7),
+            ])
+        })
+        .collect();
+
+    let s0 = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(make_schema("single", 1)),
+                    RelationalWrite::CreateTable(make_schema("comp4", 4)),
+                    RelationalWrite::CreateTable(make_schema("wide6", 6)),
+                    RelationalWrite::Insert {
+                        table: "single".into(),
+                        rows: single_rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                    RelationalWrite::Insert {
+                        table: "comp4".into(),
+                        rows: comp_rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                    RelationalWrite::Insert {
+                        table: "wide6".into(),
+                        rows: wide_rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("seed tables");
+    assert!(
+        s0.segments["single"].rows.page_count() >= 2,
+        "expected multi-page single table"
+    );
+
+    // Exact parity between get_key_value_by_refs and get_key_value for hits and misses.
+    for probe in [-1i64, 0, 63, 64, 127, 128, 319, 320, 999] {
+        let v = RelationalValue::BigInt(probe);
+        let owned = RelationalKey(vec![v.clone()]);
+        let expected = s0.segments["single"].rows.get_key_value(&owned);
+        match s0.segments["single"].rows.get_key_value_by_refs(&[&v]) {
+            resident_rows::RowRefLookup::Found(k, r) => assert_eq!(Some((k, r)), expected),
+            resident_rows::RowRefLookup::Missing => assert!(expected.is_none()),
+            resident_rows::RowRefLookup::NeedsOwnedKey => panic!("expected live_pages lookup"),
+        }
+    }
+    for (k0, k1, k2, k3) in [(0, 0, 0, 100), (2, 3, 23, 77), (3, 4, 39, 61), (9, 9, 9, 9)] {
+        let vals = [
+            RelationalValue::BigInt(k0),
+            RelationalValue::BigInt(k1),
+            RelationalValue::BigInt(k2),
+            RelationalValue::BigInt(k3),
+        ];
+        let refs = [&vals[0], &vals[1], &vals[2], &vals[3]];
+        let owned = RelationalKey(vals.to_vec());
+        let expected = s0.segments["comp4"].rows.get_key_value(&owned);
+        match s0.segments["comp4"].rows.get_key_value_by_refs(&refs) {
+            resident_rows::RowRefLookup::Found(k, r) => assert_eq!(Some((k, r)), expected),
+            resident_rows::RowRefLookup::Missing => assert!(expected.is_none()),
+            resident_rows::RowRefLookup::NeedsOwnedKey => panic!("expected live_pages lookup"),
+        }
+    }
+
+    // Update & delete across single, composite-4, and wide-6 tables; verify CoW snapshot
+    // isolation and exact entry_bytes accounting.
+    let s1 = s0
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::UpdateWhere {
+                        table: "single".into(),
+                        assignments: vec![RelationalUpdateAssignment {
+                            column: "v".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(777)),
+                        }],
+                        predicate: pk_pred(&[128]),
+                    },
+                    RelationalWrite::DeleteWhere {
+                        table: "single".into(),
+                        predicate: pk_pred(&[64]),
+                    },
+                    RelationalWrite::UpdateWhere {
+                        table: "comp4".into(),
+                        assignments: vec![RelationalUpdateAssignment {
+                            column: "v".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(888)),
+                        }],
+                        predicate: pk_pred(&[2, 3, 23, 77]),
+                    },
+                    RelationalWrite::DeleteWhere {
+                        table: "comp4".into(),
+                        predicate: pk_pred(&[0, 0, 0, 100]),
+                    },
+                    RelationalWrite::UpdateWhere {
+                        table: "wide6".into(),
+                        assignments: vec![RelationalUpdateAssignment {
+                            column: "v".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(999)),
+                        }],
+                        predicate: pk_pred(&[2, 1, 2, 3, 4, 5]),
+                    },
+                    RelationalWrite::DeleteWhere {
+                        table: "wide6".into(),
+                        predicate: pk_pred(&[0, 1, 2, 3, 4, 5]),
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("mutate tables");
+
+    // Updated rows hit new value in s1 while s0 snapshot keeps original values.
+    let v128 = RelationalValue::BigInt(128);
+    assert!(matches!(
+        s0.segments["single"].rows.get_key_value_by_refs(&[&v128]),
+        resident_rows::RowRefLookup::Found(_, r) if r.values()[1] == RelationalValue::BigInt(1280)
+    ));
+    assert!(matches!(
+        s1.segments["single"].rows.get_key_value_by_refs(&[&v128]),
+        resident_rows::RowRefLookup::Found(_, r) if r.values()[1] == RelationalValue::BigInt(777)
+    ));
+    let v64 = RelationalValue::BigInt(64);
+    assert!(matches!(
+        s0.segments["single"].rows.get_key_value_by_refs(&[&v64]),
+        resident_rows::RowRefLookup::Found(_, _)
+    ));
+    assert!(matches!(
+        s1.segments["single"].rows.get_key_value_by_refs(&[&v64]),
+        resident_rows::RowRefLookup::Missing
+    ));
+    let c_upd = [
+        RelationalValue::BigInt(2),
+        RelationalValue::BigInt(3),
+        RelationalValue::BigInt(23),
+        RelationalValue::BigInt(77),
+    ];
+    assert!(matches!(
+        s1.segments["comp4"]
+            .rows
+            .get_key_value_by_refs(&[&c_upd[0], &c_upd[1], &c_upd[2], &c_upd[3]]),
+        resident_rows::RowRefLookup::Found(_, r) if r.values()[4] == RelationalValue::BigInt(888)
+    ));
+    let c_del = [
+        RelationalValue::BigInt(0),
+        RelationalValue::BigInt(0),
+        RelationalValue::BigInt(0),
+        RelationalValue::BigInt(100),
+    ];
+    assert!(matches!(
+        s1.segments["comp4"]
+            .rows
+            .get_key_value_by_refs(&[&c_del[0], &c_del[1], &c_del[2], &c_del[3]]),
+        resident_rows::RowRefLookup::Missing
+    ));
+    assert_eq!(s1.row_count("wide6"), 4);
+    assert_eq!(
+        s1.hydrate_row(
+            "wide6",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(5),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .values()[6],
+        RelationalValue::BigInt(999)
+    );
+
+    // Verify exact entry_bytes accounting across all tables.
+    for table in ["single", "comp4", "wide6"] {
+        assert_eq!(
+            s1.segments[table].rows.entry_bytes(),
+            s1.segments[table].rows.recomputed_entry_bytes(),
+            "entry_bytes mismatch on {table}"
+        );
+    }
+
+    // Materialized checkpoint pages fall back cleanly with NeedsOwnedKey.
+    let mut materialized = s1.segments["single"].rows.clone();
+    materialized.materialize_checkpoint_pages();
+    assert!(matches!(
+        materialized.get_key_value_by_refs(&[&v128]),
+        resident_rows::RowRefLookup::NeedsOwnedKey
+    ));
+    let mut mat_state = s1;
+    Arc::make_mut(mat_state.segments.get_mut("single").unwrap()).rows = materialized;
+    let s2 = mat_state
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "single".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "v".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::BigInt(555)),
+                    }],
+                    predicate: pk_pred(&[128]),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("update after checkpoint page materialization");
+    assert_eq!(
+        s2.hydrate_row(
+            "single",
+            &RelationalKey(vec![RelationalValue::BigInt(128)]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .values()[1],
+        RelationalValue::BigInt(555)
+    );
+}
+
+#[test]
+fn insert_secondary_index_posting_reuses_unique_key_and_skips_non_unique_logical_key() {
+    let make_row = |id: i64, k: i64, inc: &str| {
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(id),
+            RelationalValue::BigInt(k),
+            RelationalValue::Text(inc.to_owned()),
+        ])
+    };
+    let pk = |id: i64| RelationalKey(vec![RelationalValue::BigInt(id)]);
+    let key_only = |k: i64| RelationalKey(vec![RelationalValue::BigInt(k)]);
+
+    // 1. Non-unique secondary index without included columns: duplicates succeed.
+    let mut non_unique = RelationalIndexPages::default();
+    let non_unique_target = SecondaryIndexTarget {
+        table: "t",
+        index_name: "idx_k",
+        role: RelationalIndexRole::Secondary,
+        predicate: None,
+        positions: &[1],
+        included_positions: &[],
+        enforce_unique: false,
+        allocations: None,
+    };
+    insert_secondary_index_posting(
+        &non_unique_target,
+        &mut non_unique,
+        &pk(1),
+        &make_row(1, 10, "a"),
+    )
+    .unwrap();
+    insert_secondary_index_posting(
+        &non_unique_target,
+        &mut non_unique,
+        &pk(2),
+        &make_row(2, 10, "b"),
+    )
+    .unwrap();
+    let k1 = pk(1);
+    let k2 = pk(2);
+    assert_eq!(
+        non_unique.prefix_primary_keys(&key_only(10), 4),
+        vec![&k1, &k2]
+    );
+
+    // 2. Non-unique covering index (with included column): stores full encoded entry.
+    let mut non_unique_cov = RelationalIndexPages::default();
+    let non_unique_cov_target = SecondaryIndexTarget {
+        included_positions: &[2],
+        ..non_unique_target
+    };
+    insert_secondary_index_posting(
+        &non_unique_cov_target,
+        &mut non_unique_cov,
+        &pk(1),
+        &make_row(1, 20, "inc"),
+    )
+    .unwrap();
+    assert_eq!(
+        non_unique_cov.prefix_primary_keys(&key_only(20), 4),
+        vec![&k1]
+    );
+
+    // 3. Unique index without included columns: reuses logical_key, rejects conflicting PK.
+    let mut unique = RelationalIndexPages::default();
+    let unique_target = SecondaryIndexTarget {
+        table: "t",
+        index_name: "uniq_k",
+        role: RelationalIndexRole::DeclaredUnique,
+        predicate: None,
+        positions: &[1],
+        included_positions: &[],
+        enforce_unique: true,
+        allocations: None,
+    };
+    insert_secondary_index_posting(&unique_target, &mut unique, &pk(1), &make_row(1, 30, "a"))
+        .unwrap();
+    // Same PK re-insert is allowed.
+    insert_secondary_index_posting(&unique_target, &mut unique, &pk(1), &make_row(1, 30, "a2"))
+        .unwrap();
+    // Conflicting PK is rejected with Constraint error.
+    let err =
+        insert_secondary_index_posting(&unique_target, &mut unique, &pk(2), &make_row(2, 30, "b"))
+            .unwrap_err();
+    assert!(matches!(err, RelationalError::Constraint(_)), "{err:?}");
+    assert_eq!(unique.prefix_primary_keys(&key_only(30), 4), vec![&k1]);
+
+    // 4. Unique covering index (with included column): checks logical prefix only, stores included.
+    let mut unique_cov = RelationalIndexPages::default();
+    let unique_cov_target = SecondaryIndexTarget {
+        included_positions: &[2],
+        ..unique_target
+    };
+    insert_secondary_index_posting(
+        &unique_cov_target,
+        &mut unique_cov,
+        &pk(1),
+        &make_row(1, 40, "first"),
+    )
+    .unwrap();
+    let err = insert_secondary_index_posting(
+        &unique_cov_target,
+        &mut unique_cov,
+        &pk(2),
+        &make_row(2, 40, "different"),
+    )
+    .unwrap_err();
+    assert!(matches!(err, RelationalError::Constraint(_)), "{err:?}");
+    assert_eq!(unique_cov.prefix_primary_keys(&key_only(40), 4), vec![&k1]);
+
+    // 5. Unique index with enforce_unique = false skips uniqueness check (recovery/replay).
+    let mut unique_unchecked = RelationalIndexPages::default();
+    let unchecked_target = SecondaryIndexTarget {
+        enforce_unique: false,
+        ..unique_target
+    };
+    insert_secondary_index_posting(
+        &unchecked_target,
+        &mut unique_unchecked,
+        &pk(1),
+        &make_row(1, 50, "a"),
+    )
+    .unwrap();
+    insert_secondary_index_posting(
+        &unchecked_target,
+        &mut unique_unchecked,
+        &pk(2),
+        &make_row(2, 50, "b"),
+    )
+    .unwrap();
+    assert_eq!(
+        unique_unchecked.prefix_primary_keys(&key_only(50), 4),
+        vec![&k1, &k2]
+    );
+}
+
+#[test]
+fn relational_index_live_pages_2level_split_merge_range_cow_and_checkpoint_parity() {
+    let key2 = |a: i64, b: i64| {
+        RelationalKey(vec![RelationalValue::BigInt(a), RelationalValue::BigInt(b)])
+    };
+    let key1 = |a: i64| RelationalKey(vec![RelationalValue::BigInt(a)]);
+    let pk = |id: i64| RelationalKey(vec![RelationalValue::BigInt(id)]);
+
+    // 1. Insert 600 keys across multiple prefixes -> forces both sub-page splits
+    //    (> 16 keys) and outer bucket splits (> 16 sub-pages = > 256 keys).
+    let mut live = RelationalIndexPages::default();
+    let mut expected: BTreeMap<RelationalKey, BTreeSet<RelationalKey>> = BTreeMap::new();
+    for i in 0..600i64 {
+        let a = i / 20;
+        let b = i % 20;
+        let ik = key2(a, b);
+        let p = pk(i);
+        assert!(live.insert_posting(ik.clone(), p.clone()));
+        expected.entry(ik.clone()).or_default().insert(p.clone());
+        // Duplicate insert is a no-op.
+        assert!(!live.insert_posting(ik, p));
+    }
+    let live_dir = live.live_pages.as_ref().expect("live_pages active");
+    assert!(live.pages.is_empty());
+    assert!(live_dir.len() >= 2, "expected outer bucket split");
+    for bucket in live_dir.iter() {
+        assert!(!bucket.is_empty());
+        assert!(bucket.len() <= LIVE_INDEX_BUCKET_MAX_SUBPAGES);
+        for sub in bucket.iter() {
+            assert!(!sub.is_empty());
+            assert!(sub.len() <= LIVE_INDEX_SUBPAGE_MAX_KEYS);
+        }
+    }
+
+    // 2. CoW snapshot isolation: mutating clone must not affect snapshot.
+    let snapshot = live.clone();
+    let probe_key = key2(10, 5);
+    let extra_pk = pk(9999);
+    assert!(live.insert_posting(probe_key.clone(), extra_pk.clone()));
+    assert!(live.get(&probe_key).unwrap().len == 2);
+    assert!(snapshot.get(&probe_key).unwrap().len == 1);
+    live.remove_posting(&probe_key, &extra_pk);
+    assert!(live.get(&probe_key).unwrap().len == 1);
+
+    // 3. No-op insert/remove preserves shared CoW Arc pointers untouched.
+    let shared_snap = live.clone();
+    assert!(!live.insert_posting(key2(0, 0), pk(0)));
+    live.remove_posting(&key2(0, 0), &pk(12345));
+    assert!(live
+        .live_pages
+        .as_ref()
+        .unwrap()
+        .shares_storage_with(shared_snap.live_pages.as_ref().unwrap()));
+
+    // 4. Exact logical_posting (forward + reverse DoubleEndedIterator),
+    //    prefix_cardinality, prefix_primary_keys, and forward/backward range parity.
+    for a in [0i64, 5, 12, 13, 29, 99] {
+        let prefix = key1(a);
+        let exp_keys: Vec<_> = expected
+            .iter()
+            .filter(|(k, _)| relational_key_has_prefix(k, &prefix))
+            .flat_map(|(_, vs)| vs.iter())
+            .collect();
+        assert_eq!(live.prefix_cardinality(&prefix), exp_keys.len());
+        assert_eq!(live.prefix_primary_keys(&prefix, 100), exp_keys);
+        match live.logical_posting(&prefix) {
+            None => assert!(exp_keys.is_empty()),
+            Some(posting) => {
+                assert_eq!(posting.len(), exp_keys.len());
+                assert_eq!(posting.iter().collect::<Vec<_>>(), exp_keys);
+                let mut rev_exp = exp_keys.clone();
+                rev_exp.reverse();
+                assert_eq!(posting.iter().rev().collect::<Vec<_>>(), rev_exp);
+            }
+        }
+    }
+
+    let mut materialized = live.clone();
+    materialized.materialize_checkpoint_pages();
+    assert!(materialized.live_pages.is_none());
+    assert!(materialized.pages.len() > 1);
+    for page in materialized.pages.iter() {
+        assert!(page.len() <= RELATIONAL_INDEX_PAGE_MAX_KEYS);
+    }
+
+    for (lower, upper, dir) in [
+        (
+            Some(RelationalIndexBound {
+                key: key2(3, 5),
+                inclusive: true,
+            }),
+            Some(RelationalIndexBound {
+                key: key2(22, 15),
+                inclusive: true,
+            }),
+            RelationalIndexScanDirection::Forward,
+        ),
+        (
+            Some(RelationalIndexBound {
+                key: key2(3, 5),
+                inclusive: false,
+            }),
+            Some(RelationalIndexBound {
+                key: key2(22, 15),
+                inclusive: false,
+            }),
+            RelationalIndexScanDirection::Backward,
+        ),
+        (
+            None,
+            Some(RelationalIndexBound {
+                key: key2(15, 0),
+                inclusive: true,
+            }),
+            RelationalIndexScanDirection::Backward,
+        ),
+        (
+            Some(RelationalIndexBound {
+                key: key2(10, 0),
+                inclusive: true,
+            }),
+            None,
+            RelationalIndexScanDirection::Forward,
+        ),
+    ] {
+        let exclusive_bound = upper.as_ref().and_then(|b| {
+            if b.inclusive {
+                None
+            } else {
+                Some(b.key.clone())
+            }
+        });
+        let scan = RelationalIndexRangeScan {
+            prefix: RelationalKey(Vec::new()),
+            bounds: Some(Box::new(RelationalIndexBounds {
+                lower,
+                upper,
+                empty: false,
+            })),
+            exclusive_bound,
+            direction: dir,
+        };
+        let mut got_live = Vec::new();
+        live.visit_range_entries(&scan, |k, v| {
+            got_live.push((k.clone(), v.clone()));
+            true
+        });
+        let mut got_mat = Vec::new();
+        materialized.visit_range_entries(&scan, |k, v| {
+            got_mat.push((k.clone(), v.clone()));
+            true
+        });
+        assert_eq!(got_live, got_mat);
+        assert!(!got_live.is_empty());
+    }
+
+    // 5. Materialize checkpoint pages preserves exact entries & page-max invariant.
+    let mut mat_entries = Vec::new();
+    for page in materialized.pages.iter() {
+        for (k, vs) in page.iter() {
+            for v in vs.iter() {
+                mat_entries.push((k.as_ref().clone(), v.clone()));
+            }
+        }
+    }
+    let exp_entries: Vec<_> = expected
+        .iter()
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+        .collect();
+    assert_eq!(mat_entries, exp_entries);
+
+    // 6. Remove all keys -> every empty sub-page, empty bucket, and live_pages is cleaned.
+    for (k, vs) in &expected {
+        for v in vs {
+            live.remove_posting(k, v);
+        }
+    }
+    assert!(live.live_pages.is_none());
+    assert!(live.pages.is_empty());
+    assert_eq!(live.prefix_cardinality(&key1(0)), 0);
 }

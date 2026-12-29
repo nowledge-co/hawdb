@@ -892,14 +892,15 @@ impl<'a> Segment<'a> {
         query: &Query<'_>,
         memory: Option<&QueryMemoryAccount>,
         checkpoint: &mut dyn FnMut() -> Result<()>,
-        mut visit: impl FnMut(usize) -> Result<()>,
+        mut visit: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<bool> {
         let result =
             self.with_matching_masks(query, memory, checkpoint, |masks, matched_all, all, _| {
                 if matched_all {
+                    let expected = masks.iter().filter(|&&mask| mask == all).count();
                     for (index, &mask) in masks.iter().enumerate() {
                         if mask == all {
-                            visit(index)?;
+                            visit(index, expected)?;
                         }
                     }
                 }
@@ -1131,7 +1132,7 @@ impl SearchOutOfCoreReader {
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
         postings_buf: &mut Vec<u8>,
-        mut visit: impl FnMut(&str, Option<u64>) -> Result<()>,
+        mut visit: impl FnMut(&str, Option<u64>, usize) -> Result<()>,
     ) -> Result<bool> {
         let selected = self.with_postings_segment(
             artifact,
@@ -1149,7 +1150,7 @@ impl SearchOutOfCoreReader {
                         query,
                         context.map(|context| context.memory),
                         &mut checkpoint,
-                        |index| {
+                        |index, expected| {
                             if visited.is_multiple_of(64) {
                                 context.map_or(Ok(()), |context| context.checkpoint())?;
                             }
@@ -1165,7 +1166,7 @@ impl SearchOutOfCoreReader {
                             } else {
                                 None
                             };
-                            visit(postings.id(index), vector_ordinal)
+                            visit(postings.id(index), vector_ordinal, expected)
                         },
                     )
                     .map(Some)

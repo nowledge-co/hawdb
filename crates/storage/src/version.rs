@@ -149,7 +149,7 @@ pub enum VersionKey {
         direction: AdjacencyDirection,
     },
     RelationalRow {
-        table: String,
+        table: Arc<str>,
         primary_key: RelationalKey,
     },
     RelationalIndex {
@@ -322,14 +322,133 @@ pub struct VersionWrite {
     pub disposition: VersionDisposition,
 }
 
+const SMALL_WRITE_SET_CAPACITY: usize = 32;
+
+#[derive(Debug, Clone)]
+enum VersionWriteMap {
+    Small(Vec<(VersionKey, VersionWrite)>),
+    Large(BTreeMap<VersionKey, VersionWrite>),
+}
+
+enum VersionWriteIter<'a> {
+    Small(std::slice::Iter<'a, (VersionKey, VersionWrite)>),
+    Large(std::collections::btree_map::Iter<'a, VersionKey, VersionWrite>),
+}
+
+impl<'a> Iterator for VersionWriteIter<'a> {
+    type Item = (&'a VersionKey, VersionWrite);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(iter) => iter.next().map(|(key, write)| (key, *write)),
+            Self::Large(iter) => iter.next().map(|(key, write)| (key, *write)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Small(iter) => iter.size_hint(),
+            Self::Large(iter) => iter.size_hint(),
+        }
+    }
+}
+
+enum VersionWriteKeysFrom<'a> {
+    Small(std::slice::Iter<'a, (VersionKey, VersionWrite)>),
+    Large(std::collections::btree_map::Range<'a, VersionKey, VersionWrite>),
+}
+
+impl<'a> Iterator for VersionWriteKeysFrom<'a> {
+    type Item = &'a VersionKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(iter) => iter.next().map(|(key, _)| key),
+            Self::Large(iter) => iter.next().map(|(key, _)| key),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Small(iter) => iter.size_hint(),
+            Self::Large(iter) => iter.size_hint(),
+        }
+    }
+}
+
+fn cmp_relational_row_refs(
+    existing: &VersionKey,
+    table: &str,
+    primary_key: &[&crate::relational::RelationalValue],
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match existing {
+        VersionKey::Database
+        | VersionKey::Schema
+        | VersionKey::ReadBarrier
+        | VersionKey::ReadNodeDomain(_)
+        | VersionKey::ReadRelationshipDomain(_)
+        | VersionKey::ReadRelationalTableDomain(_)
+        | VersionKey::ReadNodeProperty { .. }
+        | VersionKey::ReadRelationalIndexPrefix { .. }
+        | VersionKey::GraphNode(_)
+        | VersionKey::GraphRelationship(_)
+        | VersionKey::GraphAdjacency { .. } => Ordering::Less,
+        VersionKey::RelationalRow {
+            table: existing_table,
+            primary_key: existing_pk,
+        } => existing_table.as_ref().cmp(table).then_with(|| {
+            existing_pk
+                .0
+                .iter()
+                .zip(primary_key.iter())
+                .map(|(left, right)| left.cmp(*right))
+                .find(|order| *order != Ordering::Equal)
+                .unwrap_or_else(|| existing_pk.0.len().cmp(&primary_key.len()))
+        }),
+        VersionKey::RelationalIndex { .. }
+        | VersionKey::ForeignKey { .. }
+        | VersionKey::AppendTable(_) => Ordering::Greater,
+    }
+}
+
+fn relational_row_ref_cow_page_bytes(
+    table: &str,
+    primary_key: &[&crate::relational::RelationalValue],
+) -> usize {
+    let key_bytes = std::mem::size_of::<RelationalKey>().saturating_add(
+        primary_key
+            .iter()
+            .map(|value| {
+                std::mem::size_of_val(*value).saturating_add(value.estimated_payload_bytes())
+            })
+            .fold(0usize, usize::saturating_add),
+    );
+    std::mem::size_of::<VersionKey>()
+        .saturating_add(table.len())
+        .saturating_add(key_bytes)
+}
+
 /// A bounded, deduplicated transaction write set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VersionWriteSet {
-    writes: BTreeMap<VersionKey, VersionWrite>,
+    writes: VersionWriteMap,
     max_entries: usize,
     max_bytes: usize,
     estimated_bytes: usize,
 }
+
+impl PartialEq for VersionWriteSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_entries == other.max_entries
+            && self.max_bytes == other.max_bytes
+            && self.estimated_bytes == other.estimated_bytes
+            && self.len() == other.len()
+            && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for VersionWriteSet {}
 
 impl Default for VersionWriteSet {
     fn default() -> Self {
@@ -345,7 +464,7 @@ impl VersionWriteSet {
     /// Limits retained key/write estimates, not total allocator or process memory.
     pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            writes: BTreeMap::new(),
+            writes: VersionWriteMap::Small(Vec::new()),
             max_entries,
             max_bytes,
             estimated_bytes: 0,
@@ -357,24 +476,66 @@ impl VersionWriteSet {
     }
 
     pub fn len(&self) -> usize {
-        self.writes.len()
+        match &self.writes {
+            VersionWriteMap::Small(entries) => entries.len(),
+            VersionWriteMap::Large(map) => map.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.writes.is_empty()
+        self.len() == 0
     }
 
     pub fn contains_key(&self, key: &VersionKey) -> bool {
-        self.writes.contains_key(key)
+        match &self.writes {
+            VersionWriteMap::Small(entries) => entries
+                .binary_search_by(|(existing, _)| existing.cmp(key))
+                .is_ok(),
+            VersionWriteMap::Large(map) => map.contains_key(key),
+        }
+    }
+
+    /// Pre-sizes the small contiguous backing buffer up to `SMALL_WRITE_SET_CAPACITY`
+    /// and `max_entries`, avoiding speculative allocation when limits cannot admit
+    /// even one additional entry.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        let min_entry_bytes =
+            std::mem::size_of::<VersionKey>().saturating_add(std::mem::size_of::<VersionWrite>());
+        if self.max_bytes.saturating_sub(self.estimated_bytes) < min_entry_bytes {
+            return;
+        }
+        let VersionWriteMap::Small(entries) = &mut self.writes else {
+            return;
+        };
+        if entries.len() >= self.max_entries {
+            return;
+        }
+        let target = entries
+            .len()
+            .saturating_add(additional)
+            .min(self.max_entries)
+            .min(SMALL_WRITE_SET_CAPACITY);
+        if target > entries.capacity() {
+            entries.reserve_exact(target - entries.len());
+        }
     }
 
     /// Borrow an ordered suffix without constructing owned lookup names. Enum
     /// families are contiguous under VersionKey's derived Ord; callers can stop
     /// at the first different family rather than scanning later point keys.
     pub(crate) fn keys_from(&self, start: &VersionKey) -> impl Iterator<Item = &VersionKey> {
-        self.writes
-            .range((std::ops::Bound::Included(start), std::ops::Bound::Unbounded))
-            .map(|(key, _)| key)
+        match &self.writes {
+            VersionWriteMap::Small(entries) => {
+                let idx = entries.partition_point(|(key, _)| key < start);
+                VersionWriteKeysFrom::Small(entries[idx..].iter())
+            }
+            VersionWriteMap::Large(map) => VersionWriteKeysFrom::Large(
+                map.range((std::ops::Bound::Included(start), std::ops::Bound::Unbounded)),
+            ),
+        }
     }
 
     pub fn record_live(&mut self, key: VersionKey) -> Result<(), VersionWriteSetError> {
@@ -385,8 +546,95 @@ impl VersionWriteSet {
         self.record(key, VersionDisposition::Tombstone)
     }
 
+    /// Updates or admits a `VersionKey::RelationalRow` using borrowed table and
+    /// primary-key references so duplicate keys and limit refusals allocate nothing.
+    #[cfg(test)]
+    pub(crate) fn record_relational_row_ref(
+        &mut self,
+        table: &str,
+        primary_key: &[&crate::relational::RelationalValue],
+        disposition: VersionDisposition,
+    ) -> Result<(), VersionWriteSetError> {
+        self.record_relational_row_with(table, primary_key, disposition, || Arc::from(table))
+    }
+
+    /// Like [`Self::record_relational_row_ref`], reusing an existing `Arc<str>`
+    /// table handle without allocating a new string on insert (#2163).
+    pub(crate) fn record_relational_row_arc(
+        &mut self,
+        table: &Arc<str>,
+        primary_key: &[&crate::relational::RelationalValue],
+        disposition: VersionDisposition,
+    ) -> Result<(), VersionWriteSetError> {
+        self.record_relational_row_with(table.as_ref(), primary_key, disposition, || {
+            Arc::clone(table)
+        })
+    }
+
+    fn record_relational_row_with(
+        &mut self,
+        table: &str,
+        primary_key: &[&crate::relational::RelationalValue],
+        disposition: VersionDisposition,
+        make_table: impl FnOnce() -> Arc<str>,
+    ) -> Result<(), VersionWriteSetError> {
+        match &mut self.writes {
+            VersionWriteMap::Small(entries) => {
+                match entries.binary_search_by(|(existing, _)| {
+                    cmp_relational_row_refs(existing, table, primary_key)
+                }) {
+                    Ok(idx) => {
+                        entries[idx].1.disposition = disposition;
+                        Ok(())
+                    }
+                    Err(idx) => {
+                        if entries.len() >= self.max_entries {
+                            return Err(VersionWriteSetError::LimitExceeded {
+                                max_entries: self.max_entries,
+                            });
+                        }
+                        let next_bytes = relational_row_ref_cow_page_bytes(table, primary_key)
+                            .checked_add(std::mem::size_of::<VersionWrite>())
+                            .and_then(|bytes| self.estimated_bytes.checked_add(bytes))
+                            .filter(|bytes| *bytes <= self.max_bytes)
+                            .ok_or(VersionWriteSetError::ByteLimitExceeded {
+                                max_bytes: self.max_bytes,
+                            })?;
+                        let key = VersionKey::RelationalRow {
+                            table: make_table(),
+                            primary_key: RelationalKey(
+                                primary_key.iter().map(|value| (*value).clone()).collect(),
+                            ),
+                        };
+                        if entries.len() >= SMALL_WRITE_SET_CAPACITY {
+                            let mut map = entries.drain(..).collect::<BTreeMap<_, _>>();
+                            map.insert(key, VersionWrite { disposition });
+                            self.writes = VersionWriteMap::Large(map);
+                        } else {
+                            entries.insert(idx, (key, VersionWrite { disposition }));
+                        }
+                        self.estimated_bytes = next_bytes;
+                        Ok(())
+                    }
+                }
+            }
+            VersionWriteMap::Large(_) => {
+                let key = VersionKey::RelationalRow {
+                    table: make_table(),
+                    primary_key: RelationalKey(
+                        primary_key.iter().map(|value| (*value).clone()).collect(),
+                    ),
+                };
+                self.record(key, disposition)
+            }
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&VersionKey, VersionWrite)> {
-        self.writes.iter().map(|(key, write)| (key, *write))
+        match &self.writes {
+            VersionWriteMap::Small(entries) => VersionWriteIter::Small(entries.iter()),
+            VersionWriteMap::Large(map) => VersionWriteIter::Large(map.iter()),
+        }
     }
 
     fn record(
@@ -394,28 +642,66 @@ impl VersionWriteSet {
         key: VersionKey,
         disposition: VersionDisposition,
     ) -> Result<(), VersionWriteSetError> {
-        // Preserve the resident key on replacement: equal logical keys may
-        // carry different allocation capacities, which this estimate excludes.
-        if let Some(write) = self.writes.get_mut(&key) {
-            write.disposition = disposition;
-            return Ok(());
+        match &mut self.writes {
+            VersionWriteMap::Small(entries) => {
+                // Preserve the resident key on replacement: equal logical keys may
+                // carry different allocation capacities, which this estimate excludes.
+                match entries.binary_search_by(|(existing, _)| existing.cmp(&key)) {
+                    Ok(idx) => {
+                        entries[idx].1.disposition = disposition;
+                        Ok(())
+                    }
+                    Err(idx) => {
+                        if entries.len() >= self.max_entries {
+                            return Err(VersionWriteSetError::LimitExceeded {
+                                max_entries: self.max_entries,
+                            });
+                        }
+                        let next_bytes = key
+                            .cow_page_bytes()
+                            .checked_add(std::mem::size_of::<VersionWrite>())
+                            .and_then(|bytes| self.estimated_bytes.checked_add(bytes))
+                            .filter(|bytes| *bytes <= self.max_bytes)
+                            .ok_or(VersionWriteSetError::ByteLimitExceeded {
+                                max_bytes: self.max_bytes,
+                            })?;
+                        if entries.len() >= SMALL_WRITE_SET_CAPACITY {
+                            let mut map = entries.drain(..).collect::<BTreeMap<_, _>>();
+                            map.insert(key, VersionWrite { disposition });
+                            self.writes = VersionWriteMap::Large(map);
+                        } else {
+                            entries.insert(idx, (key, VersionWrite { disposition }));
+                        }
+                        self.estimated_bytes = next_bytes;
+                        Ok(())
+                    }
+                }
+            }
+            VersionWriteMap::Large(map) => {
+                // Preserve the resident key on replacement: equal logical keys may
+                // carry different allocation capacities, which this estimate excludes.
+                if let Some(write) = map.get_mut(&key) {
+                    write.disposition = disposition;
+                    return Ok(());
+                }
+                if map.len() >= self.max_entries {
+                    return Err(VersionWriteSetError::LimitExceeded {
+                        max_entries: self.max_entries,
+                    });
+                }
+                let next_bytes = key
+                    .cow_page_bytes()
+                    .checked_add(std::mem::size_of::<VersionWrite>())
+                    .and_then(|bytes| self.estimated_bytes.checked_add(bytes))
+                    .filter(|bytes| *bytes <= self.max_bytes)
+                    .ok_or(VersionWriteSetError::ByteLimitExceeded {
+                        max_bytes: self.max_bytes,
+                    })?;
+                map.insert(key, VersionWrite { disposition });
+                self.estimated_bytes = next_bytes;
+                Ok(())
+            }
         }
-        if self.writes.len() >= self.max_entries {
-            return Err(VersionWriteSetError::LimitExceeded {
-                max_entries: self.max_entries,
-            });
-        }
-        let next_bytes = key
-            .cow_page_bytes()
-            .checked_add(std::mem::size_of::<VersionWrite>())
-            .and_then(|bytes| self.estimated_bytes.checked_add(bytes))
-            .filter(|bytes| *bytes <= self.max_bytes)
-            .ok_or(VersionWriteSetError::ByteLimitExceeded {
-                max_bytes: self.max_bytes,
-            })?;
-        self.writes.insert(key, VersionWrite { disposition });
-        self.estimated_bytes = next_bytes;
-        Ok(())
     }
 }
 
@@ -545,7 +831,36 @@ impl VersionIndex {
 
     /// Reserve only new physical pages before COW allocation or WAL. Unchanged
     /// pages retain one credit shared by every root that can still reach them.
+    #[cfg(test)]
     pub(crate) fn stage(&self, writes: &VersionWriteSet, epoch: u64) -> Option<Self> {
+        let mut reservation = self.prepare_stage_reservation(writes)?;
+        let mut staged = self.clone();
+        staged.apply_prepared(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        Some(staged)
+    }
+
+    /// Consumes `writes` by value on success to move `VersionKey`s directly
+    /// into the staged map without cloning; returns `Err(writes)` unchanged if
+    /// admission or history-budget reservation refuses the update (#2163).
+    pub(crate) fn stage_owned(
+        &self,
+        writes: VersionWriteSet,
+        epoch: u64,
+    ) -> std::result::Result<Self, VersionWriteSet> {
+        let Some(mut reservation) = self.prepare_stage_reservation(&writes) else {
+            return Err(writes);
+        };
+        let mut staged = self.clone();
+        staged.apply_prepared_owned(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        Ok(staged)
+    }
+
+    fn prepare_stage_reservation(
+        &self,
+        writes: &VersionWriteSet,
+    ) -> Option<Option<Arc<history_budget::HistoryLease>>> {
         if !self.admits(writes) {
             return None;
         }
@@ -577,20 +892,55 @@ impl VersionIndex {
         // Adopt unmanaged recovery/construction roots too: a page credit must
         // survive even when an older, previously unmanaged snapshot owns it.
         self.stamps.charge_version_pages(&mut reservation);
-        let mut staged = self.clone();
-        staged.apply_prepared(writes, epoch);
-        staged.stamps.charge_version_pages(&mut reservation);
-        Some(staged)
+        Some(reservation)
     }
 
     /// A failed fine-grained read-summary admission must not reject an
     /// otherwise admissible writer. This fixed-size stamp invalidates all
     /// older captured read summaries without broadening writer conflicts.
+    #[cfg(test)]
     pub(crate) fn stage_with_read_barrier(
         &self,
         writes: &VersionWriteSet,
         epoch: u64,
     ) -> Option<Self> {
+        let (mut reservation, mut staged) = self.prepare_read_barrier_stage(writes)?;
+        staged.apply_prepared(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        staged.insert_stamp(
+            VersionKey::ReadBarrier,
+            VersionStamp {
+                commit_epoch: epoch,
+                disposition: VersionDisposition::Live,
+            },
+        );
+        Some(staged)
+    }
+
+    pub(crate) fn stage_with_read_barrier_owned(
+        &self,
+        writes: VersionWriteSet,
+        epoch: u64,
+    ) -> std::result::Result<Self, VersionWriteSet> {
+        let Some((mut reservation, mut staged)) = self.prepare_read_barrier_stage(&writes) else {
+            return Err(writes);
+        };
+        staged.apply_prepared_owned(writes, epoch);
+        staged.stamps.charge_version_pages(&mut reservation);
+        staged.insert_stamp(
+            VersionKey::ReadBarrier,
+            VersionStamp {
+                commit_epoch: epoch,
+                disposition: VersionDisposition::Live,
+            },
+        );
+        Ok(staged)
+    }
+
+    fn prepare_read_barrier_stage(
+        &self,
+        writes: &VersionWriteSet,
+    ) -> Option<(Option<Arc<history_budget::HistoryLease>>, Self)> {
         debug_assert!(writes.iter().all(|(key, _)| !is_read_summary_key(key)));
         // A full index can be full *because of old read summaries*. Replacing
         // only the current commit's summaries would leave that pressure in
@@ -615,7 +965,7 @@ impl VersionIndex {
             .filter(|(key, _)| !is_read_summary_key(key))
             .map(|(key, stamp)| (key.clone(), *stamp))
             .collect::<BTreeMap<_, _>>();
-        let mut staged = Self {
+        let staged = Self {
             history_floor: self.history_floor,
             database_barrier: self.database_barrier,
             read_barrier: self.read_barrier,
@@ -624,16 +974,7 @@ impl VersionIndex {
             max_estimated_bytes: self.max_estimated_bytes,
             history_budget: self.history_budget.clone(),
         };
-        staged.apply_prepared(writes, epoch);
-        staged.stamps.charge_version_pages(&mut reservation);
-        staged.insert_stamp(
-            VersionKey::ReadBarrier,
-            VersionStamp {
-                commit_epoch: epoch,
-                disposition: VersionDisposition::Live,
-            },
-        );
-        Some(staged)
+        Some((reservation, staged))
     }
 
     pub(crate) fn admits_after_read_summary_collapse(&self, writes: &VersionWriteSet) -> bool {
@@ -797,6 +1138,34 @@ impl VersionIndex {
         }
     }
 
+    fn apply_prepared_owned(&mut self, writes: VersionWriteSet, commit_epoch: u64) {
+        debug_assert_ne!(commit_epoch, 0, "committed version stamps require an epoch");
+        match writes.writes {
+            VersionWriteMap::Small(entries) => {
+                for (key, write) in entries {
+                    self.insert_stamp(
+                        key,
+                        VersionStamp {
+                            commit_epoch,
+                            disposition: write.disposition,
+                        },
+                    );
+                }
+            }
+            VersionWriteMap::Large(map) => {
+                for (key, write) in map {
+                    self.insert_stamp(
+                        key,
+                        VersionStamp {
+                            commit_epoch,
+                            disposition: write.disposition,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     /// Legacy direct mutations do not carry a proven complete write set.
     /// Publish a broad barrier at their already-committed epoch so older
     /// optimistic workspaces cannot overwrite graph or catalog changes.
@@ -945,6 +1314,7 @@ mod tests {
         DEFAULT_MAX_VERSION_WRITE_SET_ENTRIES,
     };
     use crate::NodeId;
+    use std::sync::Arc;
 
     #[test]
     fn retained_history_leases_share_refund_and_bound_partial_pruning() {
@@ -1522,5 +1892,338 @@ mod tests {
         assert_eq!(pins.oldest_epoch(), Some(42));
         drop(pin);
         assert_eq!(pins.oldest_epoch(), None);
+    }
+
+    #[test]
+    fn stage_owned_moves_keys_matches_borrowed_and_returns_writes_on_refusal() {
+        let mut base = VersionIndex::default();
+        let mut seed = VersionWriteSet::default();
+        seed.record_live(VersionKey::RelationalRow {
+            table: "stock".into(),
+            primary_key: hawdb_storage_contracts::relational::RelationalKey(vec![
+                hawdb_storage_contracts::relational::RelationalValue::BigInt(1),
+            ]),
+        })
+        .unwrap();
+        base = base.stage(&seed, 1).expect("seed stage");
+
+        let mut writes = VersionWriteSet::default();
+        writes
+            .record_live(VersionKey::RelationalRow {
+                table: "stock".into(),
+                primary_key: hawdb_storage_contracts::relational::RelationalKey(vec![
+                    hawdb_storage_contracts::relational::RelationalValue::BigInt(1),
+                ]),
+            })
+            .unwrap();
+        writes
+            .record_live(VersionKey::RelationalRow {
+                table: "orders".into(),
+                primary_key: hawdb_storage_contracts::relational::RelationalKey(vec![
+                    hawdb_storage_contracts::relational::RelationalValue::BigInt(2),
+                ]),
+            })
+            .unwrap();
+
+        let expected = base.stage(&writes, 2).expect("borrowed stage");
+        let got = base.stage_owned(writes.clone(), 2).expect("owned stage");
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got.estimated_bytes, expected.estimated_bytes);
+        assert_eq!(
+            got.stamps.iter().collect::<Vec<_>>(),
+            expected.stamps.iter().collect::<Vec<_>>()
+        );
+
+        let expected_rb = base
+            .stage_with_read_barrier(&writes, 3)
+            .expect("borrowed read barrier");
+        let got_rb = base
+            .stage_with_read_barrier_owned(writes.clone(), 3)
+            .expect("owned read barrier");
+        assert_eq!(got_rb.len(), expected_rb.len());
+        assert_eq!(got_rb.estimated_bytes, expected_rb.estimated_bytes);
+        assert_eq!(got_rb.read_barrier, expected_rb.read_barrier);
+
+        let tight = VersionIndex::with_byte_limit(super::inline_barrier_bytes());
+        let returned = tight.stage_owned(writes.clone(), 4).unwrap_err();
+        assert_eq!(returned.len(), writes.len());
+        let returned_rb = tight
+            .stage_with_read_barrier_owned(writes.clone(), 4)
+            .unwrap_err();
+        assert_eq!(returned_rb.len(), writes.len());
+    }
+
+    #[test]
+    fn small_write_set_promotes_to_large_preserves_order_and_borrowed_rows() {
+        use super::{
+            cmp_relational_row_refs, relational_row_ref_cow_page_bytes, VersionWrite,
+            VersionWriteMap, VersionWriteSetError, SMALL_WRITE_SET_CAPACITY,
+        };
+        use crate::{
+            adjacency::AdjacencyDirection,
+            cow::CowPageWeight,
+            relational::{RelationalKey, RelationalValue},
+        };
+        use std::cmp::Ordering;
+
+        // Verify cmp_relational_row_refs matches VersionKey::cmp across every variant.
+        let target_table = "orders";
+        let target_pk_owned = RelationalKey(vec![RelationalValue::BigInt(10)]);
+        let target_key = VersionKey::RelationalRow {
+            table: Arc::from(target_table),
+            primary_key: target_pk_owned.clone(),
+        };
+        let target_refs = [&target_pk_owned.0[0]];
+        let all_variants = [
+            VersionKey::Database,
+            VersionKey::Schema,
+            VersionKey::ReadBarrier,
+            VersionKey::ReadNodeDomain(None),
+            VersionKey::ReadRelationshipDomain(Some("KNOWS".into())),
+            VersionKey::ReadRelationalTableDomain("orders".into()),
+            VersionKey::ReadNodeProperty {
+                label: "Person".into(),
+                property: "id".into(),
+                value: Box::new(crate::Value::Int(1)),
+            },
+            VersionKey::ReadRelationalIndexPrefix {
+                table: "orders".into(),
+                index: "idx".into(),
+                prefix: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            VersionKey::GraphNode(NodeId(1)),
+            VersionKey::GraphRelationship(crate::RelId(1)),
+            VersionKey::GraphAdjacency {
+                node_id: NodeId(1),
+                direction: AdjacencyDirection::Outgoing,
+            },
+            VersionKey::RelationalRow {
+                table: "customers".into(),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(99)]),
+            },
+            VersionKey::RelationalRow {
+                table: "orders".into(),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(9)]),
+            },
+            target_key.clone(),
+            VersionKey::RelationalRow {
+                table: "orders".into(),
+                primary_key: RelationalKey(vec![
+                    RelationalValue::BigInt(10),
+                    RelationalValue::BigInt(1),
+                ]),
+            },
+            VersionKey::RelationalRow {
+                table: "stock".into(),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            VersionKey::RelationalIndex {
+                table: "orders".into(),
+                index: "idx".into(),
+                key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            VersionKey::ForeignKey {
+                table: "orders".into(),
+                key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            VersionKey::AppendTable("events".into()),
+        ];
+        for candidate in &all_variants {
+            assert_eq!(
+                cmp_relational_row_refs(candidate, target_table, &target_refs),
+                candidate.cmp(&target_key),
+                "ordering mismatch for {candidate:?}"
+            );
+        }
+        assert_eq!(
+            relational_row_ref_cow_page_bytes(target_table, &target_refs),
+            target_key.cow_page_bytes()
+        );
+
+        // reserve respects SMALL_WRITE_SET_CAPACITY and skips tiny byte budgets.
+        let mut tiny_budget = VersionWriteSet::with_limits(10, 1);
+        tiny_budget.reserve(8);
+        assert!(matches!(
+            &tiny_budget.writes,
+            VersionWriteMap::Small(entries) if entries.capacity() == 0
+        ));
+
+        let mut capped = VersionWriteSet::new(100);
+        capped.reserve(1000);
+        assert!(matches!(
+            &capped.writes,
+            VersionWriteMap::Small(entries) if entries.capacity() == SMALL_WRITE_SET_CAPACITY
+        ));
+
+        // Borrowed row recording deduplicates and enforces limits atomically.
+        let entry_bytes = target_key.cow_page_bytes() + std::mem::size_of::<VersionWrite>();
+        let mut limited = VersionWriteSet::with_limits(1, entry_bytes);
+        limited
+            .record_relational_row_ref(target_table, &target_refs, VersionDisposition::Live)
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited.estimated_bytes(), entry_bytes);
+        // Duplicate at max_entries updates disposition in place.
+        limited
+            .record_relational_row_ref(target_table, &target_refs, VersionDisposition::Tombstone)
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(
+            limited.iter().next().unwrap().1.disposition,
+            VersionDisposition::Tombstone
+        );
+        let other_val = RelationalValue::BigInt(11);
+        assert_eq!(
+            limited.record_relational_row_ref(
+                target_table,
+                &[&other_val],
+                VersionDisposition::Live
+            ),
+            Err(VersionWriteSetError::LimitExceeded { max_entries: 1 })
+        );
+        assert_eq!(limited.len(), 1);
+
+        let mut byte_limited = VersionWriteSet::with_limits(10, entry_bytes - 1);
+        assert_eq!(
+            byte_limited.record_relational_row_ref(
+                target_table,
+                &target_refs,
+                VersionDisposition::Live
+            ),
+            Err(VersionWriteSetError::ByteLimitExceeded {
+                max_bytes: entry_bytes - 1
+            })
+        );
+        assert!(byte_limited.is_empty());
+        assert_eq!(byte_limited.estimated_bytes(), 0);
+
+        // Insert out-of-order across Small -> Large promotion boundary (32 -> 33+).
+        let mut set = VersionWriteSet::default();
+        let mut oracle = std::collections::BTreeMap::new();
+        for i in (0..40i64).rev() {
+            let val = RelationalValue::BigInt(i);
+            let key = VersionKey::RelationalRow {
+                table: Arc::from(if i % 2 == 0 { "orders" } else { "stock" }),
+                primary_key: RelationalKey(vec![val.clone()]),
+            };
+            let disp = if i % 3 == 0 {
+                VersionDisposition::Tombstone
+            } else {
+                VersionDisposition::Live
+            };
+            set.record_relational_row_ref(
+                if i % 2 == 0 { "orders" } else { "stock" },
+                &[&val],
+                disp,
+            )
+            .unwrap();
+            oracle.insert(key, VersionWrite { disposition: disp });
+            if set.len() <= SMALL_WRITE_SET_CAPACITY {
+                assert!(matches!(set.writes, VersionWriteMap::Small(_)));
+            } else {
+                assert!(matches!(set.writes, VersionWriteMap::Large(_)));
+            }
+        }
+        assert_eq!(set.len(), oracle.len());
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            oracle.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>()
+        );
+        // Large-mode duplicate replacement still updates in place.
+        let dup_val = RelationalValue::BigInt(0);
+        let dup_key = VersionKey::RelationalRow {
+            table: Arc::from("orders"),
+            primary_key: RelationalKey(vec![dup_val.clone()]),
+        };
+        assert_eq!(
+            set.record_relational_row_ref("orders", &[&dup_val], VersionDisposition::Live),
+            Ok(())
+        );
+        assert_eq!(set.len(), oracle.len());
+        assert!(set.contains_key(&dup_key));
+        assert_eq!(
+            set.iter()
+                .find(|(k, _)| **k == dup_key)
+                .unwrap()
+                .1
+                .disposition,
+            VersionDisposition::Live
+        );
+        let start = VersionKey::RelationalRow {
+            table: Arc::from("stock"),
+            primary_key: RelationalKey(vec![RelationalValue::BigInt(15)]),
+        };
+        let suffix: Vec<_> = set.keys_from(&start).collect();
+        let expected_suffix: Vec<_> = oracle.range(start..).map(|(k, _)| k).collect();
+        assert_eq!(suffix, expected_suffix);
+        assert_eq!(
+            set.keys_from(&VersionKey::AppendTable("z".into())).next(),
+            None
+        );
+
+        // stage_owned works across both Small and Large write sets.
+        let mut small_set = VersionWriteSet::default();
+        let small_val = RelationalValue::BigInt(7);
+        small_set
+            .record_relational_row_ref("orders", &[&small_val], VersionDisposition::Live)
+            .unwrap();
+        assert!(matches!(small_set.writes, VersionWriteMap::Small(_)));
+        let small_key = VersionKey::RelationalRow {
+            table: Arc::from("orders"),
+            primary_key: RelationalKey(vec![small_val]),
+        };
+        let staged_small = VersionIndex::default()
+            .stage_owned(small_set, 1)
+            .expect("small stage");
+        assert_eq!(
+            staged_small.stamp(&small_key).unwrap().disposition,
+            VersionDisposition::Live
+        );
+        let staged_large = VersionIndex::default()
+            .stage_owned(set, 2)
+            .expect("large stage");
+        assert_eq!(staged_large.stamp(&dup_key).unwrap().commit_epoch, 2);
+
+        // Verify PartialEq compares logical content, not representation.
+        let mut small_a = VersionWriteSet::new(40);
+        let mut large_b = VersionWriteSet::new(40);
+        for i in 0..5i64 {
+            let k = VersionKey::GraphNode(NodeId(i as u64));
+            small_a.record_live(k.clone()).unwrap();
+            large_b.record_live(k).unwrap();
+        }
+        assert_eq!(small_a, large_b);
+        let mut mapped = std::collections::BTreeMap::new();
+        for (k, v) in large_b.iter() {
+            mapped.insert(k.clone(), v);
+        }
+        large_b.writes = VersionWriteMap::Large(mapped);
+        assert_eq!(small_a, large_b);
+
+        // record_relational_row_arc shares the exact Arc<str> pointer across rows.
+        let shared_table: Arc<str> = Arc::from("orders");
+        let mut arc_set = VersionWriteSet::default();
+        let v1 = RelationalValue::BigInt(1);
+        let v2 = RelationalValue::BigInt(2);
+        arc_set
+            .record_relational_row_arc(&shared_table, &[&v1], VersionDisposition::Live)
+            .unwrap();
+        arc_set
+            .record_relational_row_arc(&shared_table, &[&v2], VersionDisposition::Live)
+            .unwrap();
+        let tables: Vec<&Arc<str>> = arc_set
+            .iter()
+            .filter_map(|(k, _)| match k {
+                VersionKey::RelationalRow { table, .. } => Some(table),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 2);
+        assert!(Arc::ptr_eq(tables[0], &shared_table));
+        assert!(Arc::ptr_eq(tables[1], &shared_table));
+        assert_eq!(
+            cmp_relational_row_refs(&target_key, target_table, &target_refs),
+            Ordering::Equal
+        );
     }
 }

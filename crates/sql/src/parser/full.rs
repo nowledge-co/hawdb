@@ -1286,27 +1286,78 @@ impl Fold<'_> {
         }))
     }
     fn alter(&self, node: NodeId) -> Result<SqlStatement> {
-        if self.has(node, "HawIfExists") || self.has(node, "HawOnly") {
+        if self.has(node, "HawOnly") {
             return Err(semantic("unsupported PostgreSQL ALTER TABLE clause"));
         }
+        let table_if_exists = self.has(node, "HawIfExists");
         let operations = self.children(node, "HawAlterOperation");
         let [operation] = operations.as_slice() else {
-            return Err(semantic("ALTER TABLE supports one ADD COLUMN operation"));
+            return Err(semantic(
+                "ALTER TABLE supports one ADD COLUMN, RENAME, or DROP COLUMN operation",
+            ));
         };
         let operation = self.first(*operation);
-        if self.tree.nodes[operation].name != Some("HawAddColumn") {
-            return Err(semantic("ALTER TABLE supports one ADD COLUMN operation"));
+        let table = self.table(self.child(node, "Name"))?;
+        match self.tree.nodes[operation].name {
+            Some("HawAddColumn") => {
+                if table_if_exists {
+                    return Err(semantic("unsupported PostgreSQL ALTER TABLE clause"));
+                }
+                if self.has(operation, "HawColumnPosition") {
+                    return Err(semantic("ALTER TABLE column positioning is not supported"));
+                }
+                Ok(SqlStatement::AlterTableAddColumn(
+                    AlterTableAddColumnStatement {
+                        table,
+                        if_not_exists: self.has(operation, "HawIfNotExists"),
+                        column: self.column(self.child(operation, "HawColumn"), false)?.0,
+                    },
+                ))
+            }
+            Some("HawRenameTable") => Ok(SqlStatement::AlterTableRenameTable(
+                AlterTableRenameTableStatement {
+                    table,
+                    if_exists: table_if_exists,
+                    new_name: self.ident(self.child(operation, "Identifier")),
+                },
+            )),
+            Some("HawRenameColumn") => {
+                let idents = self.children(operation, "Identifier");
+                let [old_column, new_column] = idents.as_slice() else {
+                    return Err(semantic("invalid ALTER TABLE RENAME COLUMN clause"));
+                };
+                Ok(SqlStatement::AlterTableRenameColumn(
+                    AlterTableRenameColumnStatement {
+                        table,
+                        if_exists: table_if_exists,
+                        old_column: self.ident(*old_column),
+                        new_column: self.ident(*new_column),
+                    },
+                ))
+            }
+            Some("HawDropColumn") => {
+                if self
+                    .tree
+                    .child(operation, "HawDropOption")
+                    .is_some_and(|id| !self.text(id).eq_ignore_ascii_case("RESTRICT"))
+                {
+                    return Err(semantic(
+                        "ALTER TABLE DROP COLUMN does not support CASCADE or PURGE",
+                    ));
+                }
+                Ok(SqlStatement::AlterTableDropColumn(
+                    AlterTableDropColumnStatement {
+                        table,
+                        table_if_exists,
+                        column_if_exists: self.has(operation, "HawIfExists"),
+                        column: self.ident(self.child(operation, "Identifier")),
+                    },
+                ))
+            }
+            _ => Err(semantic(
+                "ALTER TABLE supports ADD COLUMN, RENAME TO, RENAME COLUMN, and DROP COLUMN",
+            )),
         }
-        if self.has(operation, "HawColumnPosition") {
-            return Err(semantic("ALTER TABLE column positioning is not supported"));
-        }
-        Ok(SqlStatement::AlterTableAddColumn(
-            AlterTableAddColumnStatement {
-                table: self.table(self.child(node, "Name"))?,
-                if_not_exists: self.has(operation, "HawIfNotExists"),
-                column: self.column(self.child(operation, "HawColumn"), false)?.0,
-            },
-        ))
     }
     fn create_view(&self, node: NodeId) -> Result<SqlStatement> {
         if !self.has(node, "HawMaterialized") {

@@ -78,7 +78,21 @@ pub(in crate::api) fn collect_transaction(
                 .and_then(|schema| schema.materialized_view.as_deref())
                 .map(|definition| definition.source.clone());
             match source {
-                Some(source) => record(dependencies, VersionKey::ReadRelationalTableDomain(source)),
+                Some(source) => {
+                    record(dependencies, VersionKey::ReadRelationalTableDomain(source))?;
+                    if select.joins.len() > MAX_KEY_COLUMNS {
+                        return Err(refusal("unbounded joined text_search transaction SELECT"));
+                    }
+                    for join in &select.joins {
+                        record(
+                            dependencies,
+                            VersionKey::ReadRelationalTableDomain(
+                                transaction_schema(state, &join.table)?.name.clone(),
+                            ),
+                        )?;
+                    }
+                    Ok(())
+                }
                 None => record(dependencies, VersionKey::Database),
             }
         }
@@ -182,7 +196,10 @@ pub(in crate::api) fn collect_transaction(
         | SqlStatement::DropSearchIndex(_)
         | SqlStatement::CreateIndex(_)
         | SqlStatement::DropIndex(_)
-        | SqlStatement::AlterTableAddColumn(_) => record(dependencies, VersionKey::Database),
+        | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_) => record(dependencies, VersionKey::Database),
         SqlStatement::Explain(_) | SqlStatement::Branch(_) => {
             Err(refusal("noncanonical transaction statement"))
         }
@@ -464,7 +481,7 @@ fn primary_key(
         values.push(value);
     }
     Ok(VersionKey::RelationalRow {
-        table: schema.name.clone(),
+        table: std::sync::Arc::from(schema.name.as_str()),
         primary_key: RelationalKey(values),
     })
 }

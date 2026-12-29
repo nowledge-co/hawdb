@@ -4900,6 +4900,17 @@ impl SearchIndex {
         let (vector_index_covered_document_count, vector_index_candidate_document_count) =
             vector_backend.index_coverage(filtered_documents);
 
+        let materialize_limit = if mode == SearchMode::Vector
+            && !capture_candidate_ids
+            && options.rank_window.is_none()
+        {
+            options
+                .offset
+                .checked_add(limit)
+                .filter(|&page_end| page_end <= TOP_RANKED_BOUNDED_LIMIT)
+        } else {
+            None
+        };
         let mut vector_execution = if vector_available && mode != SearchMode::Text {
             Some(execute_search_vector_plan(SearchVectorExecutionRequest {
                 query_embedding: query_embedding
@@ -4911,6 +4922,7 @@ impl SearchIndex {
                 filter_fields: vector_filter_fields,
                 limit: options.offset.saturating_add(limit),
                 rank_window: options.rank_window,
+                materialize_limit,
                 capture_candidate_ids,
                 vector_execution_options,
                 fallback_reason_codes: &mut vector_fallback_reason_codes,
@@ -4975,7 +4987,9 @@ impl SearchIndex {
         let mut fallback_reasons = vector_fallback_reasons.clone();
         fallback_reasons.extend(text_fallback_reasons.iter().cloned());
 
-        let vector_score_count = vector_raw_scores.len();
+        let vector_score_count = vector_execution
+            .as_ref()
+            .map_or(vector_raw_scores.len(), |execution| execution.score_count);
         let bounded_vector_top = if mode == SearchMode::Vector && text_scores.is_empty() {
             options.offset.checked_add(limit).and_then(|page_end| {
                 bounded_positive_vector_top_indices(&vector_raw_scores, page_end)
@@ -7724,7 +7738,9 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
 
     let predicate_fields = search_predicate_fields(predicates);
     let typed_fields = typed_predicates.referenced_fields();
+    let total_documents = documents.len();
     let mut filtered_documents = Vec::new();
+    let mut speculative_reserved = false;
     let mut segment_documents = Vec::with_capacity(SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS);
     let mut summary_scratch = InMemorySegmentSummaryScratch::new(&predicate_fields);
     let mut pruning = SearchSegmentPruningState::new(predicates);
@@ -7732,6 +7748,7 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
     for document in documents.values() {
         segment_documents.push(document);
         if segment_documents.len() == SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS {
+            let before_len = filtered_documents.len();
             filter_search_document_segment_typed(
                 &mut filtered_documents,
                 &mut pruning,
@@ -7743,6 +7760,13 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
                 typed_report,
             );
             segment_documents.clear();
+            reserve_filtered_documents_once(
+                &mut filtered_documents,
+                &mut speculative_reserved,
+                before_len,
+                pruning.segment_pruning_candidate_document_count,
+                total_documents,
+            );
         }
     }
 
@@ -7908,6 +7932,43 @@ fn search_predicate_fields(predicates: &SearchPredicateSet) -> BTreeSet<String> 
         .collect()
 }
 
+const FILTER_RESERVE_MIN_MATCHED: usize = 64;
+const FILTER_RESERVE_MIN_SCANNED: usize = 512;
+const FILTER_RESERVE_MAX_MULTIPLIER: usize = 8;
+
+fn reserve_filtered_documents_once<T>(
+    output: &mut Vec<T>,
+    speculative_reserved: &mut bool,
+    before_len: usize,
+    scanned_documents: usize,
+    total_documents: usize,
+) {
+    let matched = output.len();
+    let last_matched = matched - before_len;
+    if *speculative_reserved
+        || last_matched == 0
+        || matched < FILTER_RESERVE_MIN_MATCHED
+        || scanned_documents < FILTER_RESERVE_MIN_SCANNED
+    {
+        return;
+    }
+    *speculative_reserved = true;
+    let remaining = total_documents.saturating_sub(scanned_documents);
+    if remaining == 0 {
+        return;
+    }
+    let estimated = remaining.saturating_mul(matched) / scanned_documents;
+    let headroom = estimated / 16;
+    let bounded = estimated
+        .saturating_add(headroom)
+        .min(remaining)
+        .min(matched.saturating_mul(FILTER_RESERVE_MAX_MULTIPLIER));
+    let spare = output.capacity().saturating_sub(matched);
+    if bounded > spare {
+        output.reserve(bounded);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SearchSegmentPruningState {
     segment_count: usize,
@@ -7933,15 +7994,84 @@ impl SearchSegmentPruningState {
     }
 }
 
+// Sorted in exact ASCII lexicographical order so `into_vec` matches `BTreeSet<String>` output.
+const PRUNING_OP_KINDS: [(&str, u16); 9] = [
+    ("eq", 1 << 0),
+    ("exists", 1 << 1),
+    ("gt", 1 << 2),
+    ("gte", 1 << 3),
+    ("in", 1 << 4),
+    ("lt", 1 << 5),
+    ("lte", 1 << 6),
+    ("missing", 1 << 7),
+    ("not_in", 1 << 8),
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PruningOpKinds(u16);
+
+impl PruningOpKinds {
+    fn insert(&mut self, op: &SearchPredicateOp) {
+        let bit = match op {
+            SearchPredicateOp::Eq(_) => 1 << 0,
+            SearchPredicateOp::Exists => 1 << 1,
+            SearchPredicateOp::Gt(_) => 1 << 2,
+            SearchPredicateOp::Gte(_) => 1 << 3,
+            SearchPredicateOp::In(_) => 1 << 4,
+            SearchPredicateOp::Lt(_) => 1 << 5,
+            SearchPredicateOp::Lte(_) => 1 << 6,
+            SearchPredicateOp::IsMissing => 1 << 7,
+            SearchPredicateOp::NotIn(_) => 1 << 8,
+        };
+        self.0 |= bit;
+    }
+
+    fn into_vec(self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.0.count_ones() as usize);
+        for (kind, bit) in PRUNING_OP_KINDS {
+            if self.0 & bit != 0 {
+                out.push(kind.to_string());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum PruningValueKind {
+    #[default]
+    Empty,
+    Single(&'static str),
+    Mixed,
+}
+
+impl PruningValueKind {
+    fn insert(&mut self, kind: &'static str) {
+        match *self {
+            Self::Empty => *self = Self::Single(kind),
+            Self::Single(existing) if existing == kind => {}
+            Self::Single(_) | Self::Mixed => *self = Self::Mixed,
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Empty => "unknown".to_string(),
+            Self::Single(kind) => kind.to_string(),
+            Self::Mixed => "mixed".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct SearchFieldPruningAccumulator {
-    fields: BTreeMap<String, SearchFieldPruningStats>,
+    fields: Vec<(String, SearchFieldPruningStats)>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct SearchFieldPruningStats {
-    value_kinds: BTreeSet<String>,
-    operation_kinds: BTreeSet<String>,
+    value_kinds: PruningValueKind,
+    operation_kinds: PruningOpKinds,
     segment_count: usize,
     pruned_segment_count: usize,
     scanned_segment_count: usize,
@@ -7952,17 +8082,26 @@ struct SearchFieldPruningStats {
 
 impl SearchFieldPruningAccumulator {
     fn new(predicates: &SearchPredicateSet) -> Self {
-        let mut fields = BTreeMap::<String, SearchFieldPruningStats>::new();
-        for predicate in predicates.predicates() {
-            let stats = fields
-                .entry(predicate.field().name().to_string())
-                .or_default();
-            stats
-                .operation_kinds
-                .insert(search_predicate_op_kind(predicate.op()).to_string());
+        let preds = predicates.predicates();
+        let mut fields =
+            Vec::<(String, SearchFieldPruningStats)>::with_capacity(preds.len().min(8));
+        for predicate in preds {
+            let name = predicate.field().name();
+            let stats = match fields.binary_search_by_key(&name, |(existing, _)| existing.as_str())
+            {
+                Ok(index) => &mut fields[index].1,
+                Err(index) => {
+                    fields.insert(
+                        index,
+                        (name.to_string(), SearchFieldPruningStats::default()),
+                    );
+                    &mut fields[index].1
+                }
+            };
+            stats.operation_kinds.insert(predicate.op());
             stats
                 .value_kinds
-                .insert(search_predicate_value_kind(predicate).to_string());
+                .insert(search_predicate_value_kind(predicate));
             match predicate.op() {
                 SearchPredicateOp::Eq(_)
                 | SearchPredicateOp::In(_)
@@ -8029,8 +8168,8 @@ impl SearchFieldPruningAccumulator {
             .into_iter()
             .map(|(field, stats)| SearchPredicateFieldPruningReport {
                 field,
-                value_kind: search_pruning_value_kind(&stats.value_kinds),
-                operation_kinds: stats.operation_kinds.into_iter().collect(),
+                value_kind: stats.value_kinds.into_string(),
+                operation_kinds: stats.operation_kinds.into_vec(),
                 segment_count: stats.segment_count,
                 pruned_segment_count: stats.pruned_segment_count,
                 scanned_segment_count: stats.scanned_segment_count,
@@ -8039,17 +8178,6 @@ impl SearchFieldPruningAccumulator {
                 value_summary_used: stats.value_summary_used,
             })
             .collect()
-    }
-}
-
-fn search_pruning_value_kind(value_kinds: &BTreeSet<String>) -> String {
-    match value_kinds.len() {
-        0 => "unknown".to_string(),
-        1 => value_kinds
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string()),
-        _ => "mixed".to_string(),
     }
 }
 
@@ -12133,6 +12261,112 @@ mod filter_summary_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pruning_accumulator_preserves_order_and_kinds_without_inner_sets() {
+        let parsed = SearchPredicateSet::new(vec![
+            SearchPredicate::eq("z_field", "v1"),
+            SearchPredicate::exists("a_field"),
+        ]);
+        let mut acc = SearchFieldPruningAccumulator::new(&parsed);
+        acc.observe_segment(&parsed, |_| true);
+        acc.observe_segment(&parsed, |p| p.field().name() == "z_field");
+        let reports = acc.into_reports();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].field, "a_field");
+        assert_eq!(reports[0].value_kind, "presence");
+        assert_eq!(reports[0].operation_kinds, vec!["exists"]);
+        assert_eq!(reports[0].segment_count, 2);
+        assert_eq!(reports[0].scanned_segment_count, 1);
+        assert_eq!(reports[0].pruned_segment_count, 1);
+        assert!(reports[0].value_summary_used);
+        assert_eq!(reports[1].field, "z_field");
+        assert_eq!(reports[1].value_kind, "numeric_or_string");
+        assert_eq!(reports[1].operation_kinds, vec!["eq"]);
+        assert_eq!(reports[1].segment_count, 2);
+        assert_eq!(reports[1].scanned_segment_count, 2);
+        assert_eq!(reports[1].pruned_segment_count, 0);
+        assert!(reports[1].value_summary_used);
+
+        // Verify all 9 operation kinds emit in exact ASCII lexicographical order matching BTreeSet.
+        let mut ops = PruningOpKinds::default();
+        let all_ops = [
+            SearchPredicateOp::NotIn(BTreeSet::new()),
+            SearchPredicateOp::IsMissing,
+            SearchPredicateOp::Lte(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::Lt(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::In(BTreeSet::new()),
+            SearchPredicateOp::Gte(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::Gt(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::Exists,
+            SearchPredicateOp::Eq(SearchScalarValue::String("1".into())),
+        ];
+        for op in &all_ops {
+            ops.insert(op);
+        }
+        assert_eq!(
+            ops.into_vec(),
+            vec!["eq", "exists", "gt", "gte", "in", "lt", "lte", "missing", "not_in"]
+        );
+
+        let mut vk = PruningValueKind::default();
+        assert_eq!(vk.into_string(), "unknown");
+        vk.insert("enum");
+        vk.insert("enum");
+        assert_eq!(vk.into_string(), "enum");
+        vk.insert("numeric_or_string");
+        assert_eq!(vk.into_string(), "mixed");
+    }
+
+    #[test]
+    fn filtered_document_reserve_guards_empty_low_and_skewed_filters() {
+        // 1. Empty filter: 0 allocations.
+        let mut empty = Vec::<usize>::new();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut empty, &mut reserved, 0, 512, 4_000);
+        assert!(!reserved);
+        assert_eq!(empty.capacity(), 0);
+
+        // 2. Low selectivity (10 matches): no speculative reserve.
+        let mut low: Vec<usize> = (0..10).collect();
+        let cap_before = low.capacity();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut low, &mut reserved, 0, 1_024, 4_000);
+        assert!(!reserved);
+        assert_eq!(low.capacity(), cap_before);
+
+        // 3. Front-loaded skew (64 matches earlier, 0 in current segment): no speculative reserve.
+        let mut skewed: Vec<usize> = (0..64).collect();
+        let cap_before = skewed.capacity();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut skewed, &mut reserved, 64, 512, 4_000);
+        assert!(!reserved);
+        assert_eq!(skewed.capacity(), cap_before);
+
+        // 4. Uniform 12.5% (64/512 matched, 3,488 remaining): reserves once with bounded headroom.
+        let mut uniform: Vec<usize> = (0..64).collect();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut uniform, &mut reserved, 48, 512, 4_000);
+        assert!(reserved);
+        assert!(uniform.capacity() >= 500, "cap={}", uniform.capacity());
+        assert!(
+            uniform.capacity() <= 64 + 64 * FILTER_RESERVE_MAX_MULTIPLIER,
+            "cap={}",
+            uniform.capacity()
+        );
+        // Subsequent call is a no-op once speculative_reserved is true.
+        let cap_after = uniform.capacity();
+        reserve_filtered_documents_once(&mut uniform, &mut reserved, 48, 640, 4_000);
+        assert_eq!(uniform.capacity(), cap_after);
+
+        // 5. Remaining == 0: marks reserved without allocating.
+        let mut done: Vec<usize> = (0..64).collect();
+        let cap_before = done.capacity();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut done, &mut reserved, 48, 512, 512);
+        assert!(reserved);
+        assert_eq!(done.capacity(), cap_before);
     }
 }
 

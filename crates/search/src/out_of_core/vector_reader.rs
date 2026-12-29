@@ -286,16 +286,27 @@ impl Projection {
         options: ProjectionSearchOptions<'_>,
         navigation_beam: usize,
         result_bound: Option<f64>,
+        diskann_scratch: &mut hawdb_vector_projection::diskann::DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<ProjectionSearchOutput> {
         match self {
             Self::Ordinary(value) => value.search(query, top_k, options),
             Self::Admitted(value) => value.search(query, top_k, options),
-            Self::DiskAnn(value) => {
-                value.search(query, top_k, options, navigation_beam, result_bound)
-            }
-            Self::AdmittedDiskAnn(value) => {
-                value.search(query, top_k, options, navigation_beam, result_bound)
-            }
+            Self::DiskAnn(value) => value.search(
+                query,
+                top_k,
+                options,
+                navigation_beam,
+                result_bound,
+                diskann_scratch,
+            ),
+            Self::AdmittedDiskAnn(value) => value.search(
+                query,
+                top_k,
+                options,
+                navigation_beam,
+                result_bound,
+                diskann_scratch,
+            ),
         }
     }
 }
