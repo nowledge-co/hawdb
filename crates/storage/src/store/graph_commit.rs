@@ -4802,10 +4802,29 @@ fn collect_relational_version_writes(
         expected_keys = expected_keys.saturating_add(add);
     }
     writes.reserve(expected_keys);
+    // Reuse Arc<str> table handles across repeated writes to the same table
+    // within a transaction without allocating a heap cache (#2163).
+    let mut cached_tables: [Option<Arc<str>>; 8] = Default::default();
+    let mut table_arc = |name: &str| -> Arc<str> {
+        for existing in cached_tables.iter().flatten() {
+            if existing.as_ref() == name {
+                return Arc::clone(existing);
+            }
+        }
+        let arc = state
+            .table_name_arc(name)
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from(name));
+        if let Some(slot) = cached_tables.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(Arc::clone(&arc));
+        }
+        arc
+    };
     for write in &transaction.writes {
         match write {
             RelationalWrite::Insert { table, rows, .. } => {
                 let metadata = tables.get(table.as_str()).expect("classified table");
+                let table_handle = table_arc(table.as_str());
                 for row in rows {
                     if metadata.primary_positions.len() <= SMALL_PK_POSITIONS {
                         let mut refs = [&RelationalValue::Null; SMALL_PK_POSITIONS];
@@ -4817,8 +4836,8 @@ fn collect_relational_version_writes(
                             *slot = &row.values()[*position];
                         }
                         writes
-                            .record_relational_row_ref(
-                                table.as_str(),
+                            .record_relational_row_arc(
+                                &table_handle,
                                 &refs[..len],
                                 VersionDisposition::Live,
                             )
@@ -4827,7 +4846,7 @@ fn collect_relational_version_writes(
                         record_live_version(
                             writes,
                             VersionKey::RelationalRow {
-                                table: table.clone(),
+                                table: Arc::clone(&table_handle),
                                 primary_key: RelationalKey(
                                     metadata
                                         .primary_positions
@@ -4877,6 +4896,7 @@ fn collect_relational_version_writes(
                 }
             }
             RelationalWrite::DeleteByPrimaryKey { table, keys } => {
+                let table_handle = table_arc(table.as_str());
                 for key in keys {
                     if key.0.len() <= SMALL_PK_POSITIONS {
                         let mut refs = [&RelationalValue::Null; SMALL_PK_POSITIONS];
@@ -4885,8 +4905,8 @@ fn collect_relational_version_writes(
                             *slot = value;
                         }
                         writes
-                            .record_relational_row_ref(
-                                table.as_str(),
+                            .record_relational_row_arc(
+                                &table_handle,
                                 &refs[..len],
                                 VersionDisposition::Tombstone,
                             )
@@ -4895,7 +4915,7 @@ fn collect_relational_version_writes(
                         record_tombstone_version(
                             writes,
                             VersionKey::RelationalRow {
-                                table: table.clone(),
+                                table: Arc::clone(&table_handle),
                                 primary_key: key.clone(),
                             },
                         )?;
@@ -4906,6 +4926,7 @@ fn collect_relational_version_writes(
             | RelationalWrite::UpdateWhere {
                 table, predicate, ..
             } => {
+                let table_handle = table_arc(table.as_str());
                 let schema = state.table_schema(table).expect("classified schema");
                 // Keep the intent even for absent rows and false residuals.
                 // Concurrent insertion/update at that key must reject replay.
@@ -4928,11 +4949,11 @@ fn collect_relational_version_writes(
                         *slot = value.expect("classified primary-key predicate");
                     }
                     writes
-                        .record_relational_row_ref(table.as_str(), &refs[..len], disposition)
+                        .record_relational_row_arc(&table_handle, &refs[..len], disposition)
                         .map_err(HawDBError::from_execution_error)?;
                 } else {
                     let key = VersionKey::RelationalRow {
-                        table: table.clone(),
+                        table: Arc::clone(&table_handle),
                         primary_key: relational_predicate_primary_key(schema, predicate)
                             .expect("classified primary-key predicate"),
                     };
@@ -5902,10 +5923,13 @@ mod tests {
         let mut writes = VersionWriteSet::new(1);
         collect_relational_version_writes(&mut writes, &dup_tx, &state).unwrap();
         assert_eq!(writes.len(), 1);
-        assert_eq!(
-            writes.iter().next().unwrap().1.disposition,
-            VersionDisposition::Tombstone
-        );
+        let (narrow_key, narrow_entry) = writes.iter().next().unwrap();
+        assert_eq!(narrow_entry.disposition, VersionDisposition::Tombstone);
+        let VersionKey::RelationalRow { table, .. } = narrow_key else {
+            panic!("expected VersionKey::RelationalRow");
+        };
+        assert!(Arc::ptr_eq(table, state.table_name_arc("narrow").unwrap()));
+        assert!(state.table_name_arc("missing").is_none());
 
         // Wide PK (> 4 columns) falls back cleanly and enforces duplicate handling too.
         let wide_tx = RelationalTransaction {
@@ -5928,10 +5952,12 @@ mod tests {
         let mut wide_writes = VersionWriteSet::new(1);
         collect_relational_version_writes(&mut wide_writes, &wide_tx, &state).unwrap();
         assert_eq!(wide_writes.len(), 1);
-        assert_eq!(
-            wide_writes.iter().next().unwrap().1.disposition,
-            VersionDisposition::Tombstone
-        );
+        let (wide_key, wide_entry) = wide_writes.iter().next().unwrap();
+        assert_eq!(wide_entry.disposition, VersionDisposition::Tombstone);
+        let VersionKey::RelationalRow { table, .. } = wide_key else {
+            panic!("expected VersionKey::RelationalRow");
+        };
+        assert!(Arc::ptr_eq(table, state.table_name_arc("wide").unwrap()));
 
         // Second distinct narrow row fails atomically on max_entries = 1.
         let two_distinct = RelationalTransaction {

@@ -179,8 +179,10 @@ impl GraphReadDependencies {
         // subsume arbitrary physical node or adjacency reads.
         if !self.refused {
             let covering_scope = match &key {
-                VersionKey::RelationalRow { table, .. }
-                | VersionKey::ReadRelationalIndexPrefix { table, .. } => {
+                VersionKey::RelationalRow { table, .. } => Some(
+                    VersionKey::ReadRelationalTableDomain(table.as_ref().to_owned()),
+                ),
+                VersionKey::ReadRelationalIndexPrefix { table, .. } => {
                     Some(VersionKey::ReadRelationalTableDomain(table.clone()))
                 }
                 VersionKey::ReadNodeProperty { label, .. } => {

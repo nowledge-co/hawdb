@@ -149,7 +149,7 @@ pub enum VersionKey {
         direction: AdjacencyDirection,
     },
     RelationalRow {
-        table: String,
+        table: Arc<str>,
         primary_key: RelationalKey,
     },
     RelationalIndex {
@@ -397,7 +397,7 @@ fn cmp_relational_row_refs(
         VersionKey::RelationalRow {
             table: existing_table,
             primary_key: existing_pk,
-        } => existing_table.as_str().cmp(table).then_with(|| {
+        } => existing_table.as_ref().cmp(table).then_with(|| {
             existing_pk
                 .0
                 .iter()
@@ -548,11 +548,35 @@ impl VersionWriteSet {
 
     /// Updates or admits a `VersionKey::RelationalRow` using borrowed table and
     /// primary-key references so duplicate keys and limit refusals allocate nothing.
+    #[cfg(test)]
     pub(crate) fn record_relational_row_ref(
         &mut self,
         table: &str,
         primary_key: &[&crate::relational::RelationalValue],
         disposition: VersionDisposition,
+    ) -> Result<(), VersionWriteSetError> {
+        self.record_relational_row_with(table, primary_key, disposition, || Arc::from(table))
+    }
+
+    /// Like [`Self::record_relational_row_ref`], reusing an existing `Arc<str>`
+    /// table handle without allocating a new string on insert (#2163).
+    pub(crate) fn record_relational_row_arc(
+        &mut self,
+        table: &Arc<str>,
+        primary_key: &[&crate::relational::RelationalValue],
+        disposition: VersionDisposition,
+    ) -> Result<(), VersionWriteSetError> {
+        self.record_relational_row_with(table.as_ref(), primary_key, disposition, || {
+            Arc::clone(table)
+        })
+    }
+
+    fn record_relational_row_with(
+        &mut self,
+        table: &str,
+        primary_key: &[&crate::relational::RelationalValue],
+        disposition: VersionDisposition,
+        make_table: impl FnOnce() -> Arc<str>,
     ) -> Result<(), VersionWriteSetError> {
         match &mut self.writes {
             VersionWriteMap::Small(entries) => {
@@ -577,7 +601,7 @@ impl VersionWriteSet {
                                 max_bytes: self.max_bytes,
                             })?;
                         let key = VersionKey::RelationalRow {
-                            table: table.to_owned(),
+                            table: make_table(),
                             primary_key: RelationalKey(
                                 primary_key.iter().map(|value| (*value).clone()).collect(),
                             ),
@@ -596,7 +620,7 @@ impl VersionWriteSet {
             }
             VersionWriteMap::Large(_) => {
                 let key = VersionKey::RelationalRow {
-                    table: table.to_owned(),
+                    table: make_table(),
                     primary_key: RelationalKey(
                         primary_key.iter().map(|value| (*value).clone()).collect(),
                     ),
@@ -1290,6 +1314,7 @@ mod tests {
         DEFAULT_MAX_VERSION_WRITE_SET_ENTRIES,
     };
     use crate::NodeId;
+    use std::sync::Arc;
 
     #[test]
     fn retained_history_leases_share_refund_and_bound_partial_pruning() {
@@ -1945,7 +1970,7 @@ mod tests {
         let target_table = "orders";
         let target_pk_owned = RelationalKey(vec![RelationalValue::BigInt(10)]);
         let target_key = VersionKey::RelationalRow {
-            table: target_table.to_owned(),
+            table: Arc::from(target_table),
             primary_key: target_pk_owned.clone(),
         };
         let target_refs = [&target_pk_owned.0[0]];
@@ -2078,7 +2103,7 @@ mod tests {
         for i in (0..40i64).rev() {
             let val = RelationalValue::BigInt(i);
             let key = VersionKey::RelationalRow {
-                table: if i % 2 == 0 { "orders" } else { "stock" }.to_owned(),
+                table: Arc::from(if i % 2 == 0 { "orders" } else { "stock" }),
                 primary_key: RelationalKey(vec![val.clone()]),
             };
             let disp = if i % 3 == 0 {
@@ -2107,7 +2132,7 @@ mod tests {
         // Large-mode duplicate replacement still updates in place.
         let dup_val = RelationalValue::BigInt(0);
         let dup_key = VersionKey::RelationalRow {
-            table: "orders".to_owned(),
+            table: Arc::from("orders"),
             primary_key: RelationalKey(vec![dup_val.clone()]),
         };
         assert_eq!(
@@ -2125,7 +2150,7 @@ mod tests {
             VersionDisposition::Live
         );
         let start = VersionKey::RelationalRow {
-            table: "stock".to_owned(),
+            table: Arc::from("stock"),
             primary_key: RelationalKey(vec![RelationalValue::BigInt(15)]),
         };
         let suffix: Vec<_> = set.keys_from(&start).collect();
@@ -2144,7 +2169,7 @@ mod tests {
             .unwrap();
         assert!(matches!(small_set.writes, VersionWriteMap::Small(_)));
         let small_key = VersionKey::RelationalRow {
-            table: "orders".to_owned(),
+            table: Arc::from("orders"),
             primary_key: RelationalKey(vec![small_val]),
         };
         let staged_small = VersionIndex::default()
@@ -2174,6 +2199,28 @@ mod tests {
         }
         large_b.writes = VersionWriteMap::Large(mapped);
         assert_eq!(small_a, large_b);
+
+        // record_relational_row_arc shares the exact Arc<str> pointer across rows.
+        let shared_table: Arc<str> = Arc::from("orders");
+        let mut arc_set = VersionWriteSet::default();
+        let v1 = RelationalValue::BigInt(1);
+        let v2 = RelationalValue::BigInt(2);
+        arc_set
+            .record_relational_row_arc(&shared_table, &[&v1], VersionDisposition::Live)
+            .unwrap();
+        arc_set
+            .record_relational_row_arc(&shared_table, &[&v2], VersionDisposition::Live)
+            .unwrap();
+        let tables: Vec<&Arc<str>> = arc_set
+            .iter()
+            .filter_map(|(k, _)| match k {
+                VersionKey::RelationalRow { table, .. } => Some(table),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 2);
+        assert!(Arc::ptr_eq(tables[0], &shared_table));
+        assert!(Arc::ptr_eq(tables[1], &shared_table));
         assert_eq!(
             cmp_relational_row_refs(&target_key, target_table, &target_refs),
             Ordering::Equal
