@@ -458,6 +458,7 @@ struct DistinctOperator<'a> {
     runs: Vec<spill::SpillRun>,
     run_levels: [u8; 64],
     input_rows: u64,
+    prefer_compact: bool,
 }
 
 pub fn stream_distinct_batches<P>(
@@ -584,6 +585,116 @@ fn simple_distinct_node_value<'a>(
     }
 }
 
+fn run_fused_distinct_node_scan(
+    input: &PhysicalPlan,
+    operator: &mut DistinctOperator<'_>,
+    context: BlockingExecutionContext<'_>,
+    label_id: hawdb_core::LabelId,
+    sorted_items: &[&Projection],
+    output_limit: Option<usize>,
+) -> Result<()> {
+    context.observer.record_operator_start(input);
+    let scanned_rows = {
+        let scan_account = context
+            .memory_ledger
+            .account_static_with_budget_option(
+                QueryMemoryClass::ExternalRead,
+                "NodeProjectionScanExec",
+                context.memory.query_memory_bytes,
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+            )
+            .with_retained_state(operator.blocking_account.clone());
+        let store = context.graph.expect("checked in eligibility");
+        let scan = store.scan_nodes_with_filter_pruning_admitted(
+            context.catalog,
+            Some(label_id),
+            None,
+            &mut |bytes| crate::store::admit_graph_read(&scan_account, context.task_context, bytes),
+        )?;
+        context.observer.record_scan_pruning_report(scan.report);
+        let mut scanned_rows = 0usize;
+        for node in scan.nodes {
+            runtime_checkpoint(context.task_context)?;
+            scanned_rows = scanned_rows.saturating_add(1);
+            let node = node.as_ref();
+            if sorted_items.len() <= INLINE_FUSED_DISTINCT_COLS {
+                let mut slots: [Option<crate::expression::ProjectedValue<'_>>;
+                    INLINE_FUSED_DISTINCT_COLS] = std::array::from_fn(|_| None);
+                for (slot, item) in slots.iter_mut().zip(sorted_items) {
+                    *slot = Some(simple_distinct_node_value(node, &item.expression));
+                }
+                let mut refs: [&Value; INLINE_FUSED_DISTINCT_COLS] =
+                    [&NULL_VALUE; INLINE_FUSED_DISTINCT_COLS];
+                for (target, slot) in refs.iter_mut().zip(&slots[..sorted_items.len()]) {
+                    *target = slot
+                        .as_ref()
+                        .expect("fused distinct slot initialized")
+                        .as_ref();
+                }
+                operator.push_borrowed(sorted_items, &refs[..sorted_items.len()])?;
+            } else {
+                let values: Vec<crate::expression::ProjectedValue<'_>> = sorted_items
+                    .iter()
+                    .map(|item| simple_distinct_node_value(node, &item.expression))
+                    .collect();
+                let refs: Vec<&Value> = values.iter().map(AsRef::as_ref).collect();
+                operator.push_borrowed(sorted_items, &refs)?;
+            }
+            if let Some(limit) = output_limit
+                && operator.runs.is_empty()
+                && operator.entries.len() >= limit
+            {
+                break;
+            }
+        }
+        scanned_rows
+    };
+    context
+        .observer
+        .record_borrowed_node_projection_rows(scanned_rows);
+    context.observer.record_operator_output(input, scanned_rows);
+    Ok(())
+}
+
+pub(crate) fn try_stream_distinct_compact_rows(
+    plan: &PhysicalPlan,
+    input: &PhysicalPlan,
+    source: &mut dyn BindingBatchSource,
+    context: BlockingExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    let (label_id, sorted_items) = fused_distinct_node_scan(input, source, context)?;
+    let mut operator = DistinctOperator::new_with_compact(context, true);
+    context.observer.record_operator_start(plan);
+    if execution_limit.output_rows == Some(0) {
+        let result = operator.finish_compact(execution_limit, emit);
+        if result.is_ok() {
+            context.observer.record_operator_output(plan, 0);
+        }
+        return Some(result);
+    }
+    if let Err(err) = run_fused_distinct_node_scan(
+        input,
+        &mut operator,
+        context,
+        label_id,
+        &sorted_items,
+        execution_limit.output_rows,
+    ) {
+        return Some(Err(err));
+    }
+    let mut emitted_rows = 0usize;
+    let result = operator.finish_compact(execution_limit, &mut |row| {
+        emitted_rows = emitted_rows.saturating_add(1);
+        emit(row)
+    });
+    if result.is_ok() {
+        context.observer.record_operator_output(plan, emitted_rows);
+    }
+    Some(result)
+}
+
 pub(crate) fn stream_distinct_batches_plan(
     input: &PhysicalPlan,
     source: &mut dyn BindingBatchSource,
@@ -597,68 +708,14 @@ pub(crate) fn stream_distinct_batches_plan(
     }
     let output_limit = execution_limit.output_rows;
     if let Some((label_id, sorted_items)) = fused_distinct_node_scan(input, source, context) {
-        context.observer.record_operator_start(input);
-        let scanned_rows = {
-            let scan_account = context
-                .memory_ledger
-                .account_static_with_budget_option(
-                    QueryMemoryClass::ExternalRead,
-                    "NodeProjectionScanExec",
-                    context.memory.query_memory_bytes,
-                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
-                )
-                .with_retained_state(operator.blocking_account.clone());
-            let store = context.graph.expect("checked in eligibility");
-            let scan = store.scan_nodes_with_filter_pruning_admitted(
-                context.catalog,
-                Some(label_id),
-                None,
-                &mut |bytes| {
-                    crate::store::admit_graph_read(&scan_account, context.task_context, bytes)
-                },
-            )?;
-            context.observer.record_scan_pruning_report(scan.report);
-            let mut scanned_rows = 0usize;
-            for node in scan.nodes {
-                runtime_checkpoint(context.task_context)?;
-                scanned_rows = scanned_rows.saturating_add(1);
-                let node = node.as_ref();
-                if sorted_items.len() <= INLINE_FUSED_DISTINCT_COLS {
-                    let mut slots: [Option<crate::expression::ProjectedValue<'_>>;
-                        INLINE_FUSED_DISTINCT_COLS] = std::array::from_fn(|_| None);
-                    for (slot, item) in slots.iter_mut().zip(&sorted_items) {
-                        *slot = Some(simple_distinct_node_value(node, &item.expression));
-                    }
-                    let mut refs: [&Value; INLINE_FUSED_DISTINCT_COLS] =
-                        [&NULL_VALUE; INLINE_FUSED_DISTINCT_COLS];
-                    for (target, slot) in refs.iter_mut().zip(&slots[..sorted_items.len()]) {
-                        *target = slot
-                            .as_ref()
-                            .expect("fused distinct slot initialized")
-                            .as_ref();
-                    }
-                    operator.push_borrowed(&sorted_items, &refs[..sorted_items.len()])?;
-                } else {
-                    let values: Vec<crate::expression::ProjectedValue<'_>> = sorted_items
-                        .iter()
-                        .map(|item| simple_distinct_node_value(node, &item.expression))
-                        .collect();
-                    let refs: Vec<&Value> = values.iter().map(AsRef::as_ref).collect();
-                    operator.push_borrowed(&sorted_items, &refs)?;
-                }
-                if let Some(limit) = output_limit
-                    && operator.runs.is_empty()
-                    && operator.entries.len() >= limit
-                {
-                    break;
-                }
-            }
-            scanned_rows
-        };
-        context
-            .observer
-            .record_borrowed_node_projection_rows(scanned_rows);
-        context.observer.record_operator_output(input, scanned_rows);
+        run_fused_distinct_node_scan(
+            input,
+            &mut operator,
+            context,
+            label_id,
+            &sorted_items,
+            output_limit,
+        )?;
         return operator.finish(execution_limit, emit);
     }
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
@@ -678,6 +735,10 @@ pub(crate) fn stream_distinct_batches_plan(
 
 impl<'a> DistinctOperator<'a> {
     fn new(context: BlockingExecutionContext<'a>) -> Self {
+        Self::new_with_compact(context, false)
+    }
+
+    fn new_with_compact(context: BlockingExecutionContext<'a>, prefer_compact: bool) -> Self {
         let blocking_account = context.operator_account("DistinctExec");
         let tracker = OperatorMemoryTracker::with_blocking_account(
             context.memory.blocking_operator_bytes,
@@ -702,6 +763,7 @@ impl<'a> DistinctOperator<'a> {
             runs: Vec::new(),
             run_levels: [0; 64],
             input_rows: 0,
+            prefer_compact,
         }
     }
 
@@ -937,7 +999,7 @@ impl<'a> DistinctOperator<'a> {
             debug_assert_eq!(inserted_schema_id, schema_id);
         }
         let entry = {
-            let keep_owned = if self.runs.is_empty() {
+            let keep_owned = if !self.prefer_compact && self.runs.is_empty() {
                 let owned_retained_bytes = crate::binding::binding_memory_bytes_with_parts(
                     sorted_items
                         .iter()
@@ -983,7 +1045,10 @@ impl<'a> DistinctOperator<'a> {
                         return Err(error);
                     }
                 }
-                let compact_values: Vec<Value> = values.iter().map(|v| (*v).clone()).collect();
+                let mut compact_values = Vec::with_capacity(values.len());
+                for value in values {
+                    compact_values.push((*value).clone());
+                }
                 DistinctEntry {
                     ordinal: self.input_rows,
                     schema_id,
@@ -1051,6 +1116,91 @@ impl<'a> DistinctOperator<'a> {
         }
         self.run_levels[self.runs.len() - 1] = level;
         Ok(())
+    }
+
+    fn finish_compact(
+        mut self,
+        execution_limit: ExecutionLimit,
+        emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+    ) -> Result<BatchControl> {
+        runtime_checkpoint(self.task_context)?;
+        if execution_limit.output_rows == Some(0)
+            || (self.runs.is_empty() && self.entries.is_empty())
+        {
+            let spilled_rows = if self.runs.is_empty() {
+                0
+            } else {
+                self.input_rows as usize
+            };
+            self.record_memory_report(spilled_rows, self.tracker.peak_bytes);
+            return Ok(BatchControl::Continue);
+        }
+        if !self.runs.is_empty() {
+            let task_context = self.task_context;
+            let mut stopped = false;
+            let control = self.finish(execution_limit, &mut |batch| {
+                for binding in batch {
+                    runtime_checkpoint(task_context)?;
+                    if emit(crate::RowRef::Map(&binding.values))? == BatchControl::Stop {
+                        stopped = true;
+                        return Ok(BatchControl::Stop);
+                    }
+                }
+                Ok(BatchControl::Continue)
+            })?;
+            return Ok(if stopped { BatchControl::Stop } else { control });
+        }
+        self.record_memory_report(0, self.tracker.peak_bytes);
+        self.buckets.clear();
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.truncate(execution_limit.output_rows.unwrap_or(usize::MAX));
+        let retained_bytes = self.schemas.memory_bytes.saturating_add(
+            entries.iter().fold(0usize, |bytes, entry| {
+                bytes.saturating_add(entry.retained_bytes)
+            }),
+        );
+        if retained_bytes > self.tracker.used_bytes {
+            self.tracker
+                .try_charge(retained_bytes - self.tracker.used_bytes)?;
+        } else {
+            self.tracker
+                .release(self.tracker.used_bytes - retained_bytes);
+        }
+        let mut schemas = std::mem::take(&mut self.schemas);
+        debug_assert_eq!(schemas.schemas.len(), 1);
+        let schema_names = std::mem::take(&mut schemas.schemas[0]);
+        let mut columns = Vec::with_capacity(schema_names.len());
+        for (index, name) in schema_names.into_iter().enumerate() {
+            columns.push((name, index));
+        }
+        drop(schemas);
+        let mut control = BatchControl::Continue;
+        for entry in entries {
+            runtime_checkpoint(self.task_context)?;
+            debug_assert!(entry.nodes.is_empty() && entry.relationships.is_empty());
+            debug_assert_eq!(entry.schema_id, 0);
+            let source_bytes = entry.retained_bytes;
+            let step = match &entry.values {
+                DistinctValues::Compact(values) => {
+                    let getter = |index: usize| values[index].as_ref();
+                    emit(crate::RowRef::Projected(crate::profile::ProjectedRowRef {
+                        columns: &columns,
+                        value: &getter,
+                    }))?
+                }
+                DistinctValues::Owned(values) => emit(crate::RowRef::Map(values))?,
+            };
+            drop(entry);
+            self.tracker.release(source_bytes);
+            if step == BatchControl::Stop {
+                control = BatchControl::Stop;
+                break;
+            }
+        }
+        drop(columns);
+        self.tracker.reset();
+        runtime_checkpoint(self.task_context)?;
+        Ok(control)
     }
 
     fn finish(

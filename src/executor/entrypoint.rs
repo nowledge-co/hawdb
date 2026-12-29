@@ -280,7 +280,18 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
                 output.emit_borrowed(row)?;
                 Ok(BatchControl::Continue)
             },
-        );
+        )
+        .or_else(|| {
+            hawdb_executor::batch::try_stream_distinct_compact_rows(
+                batch_plan,
+                batch_context,
+                execution_limit,
+                &mut |row| {
+                    output.emit_borrowed(row)?;
+                    Ok(BatchControl::Continue)
+                },
+            )
+        });
         if let Some(result) = native {
             result?;
         } else {
