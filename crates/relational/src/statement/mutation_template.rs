@@ -222,7 +222,7 @@ enum PredicateTemplate {
         column: String,
         column_type: RelationalScalarType,
         op: RelationalComparisonOp,
-        value: SqlValue,
+        expr: NumericTemplate,
     },
     NumericCompare {
         left: NumericTemplate,
@@ -863,6 +863,18 @@ fn compile_numeric_node(
 }
 
 impl NumericTemplate {
+    fn is_column_free(&self) -> bool {
+        match self {
+            Self::Constant(_) | Self::Dynamic(_) => true,
+            Self::Column(_) => false,
+            Self::Binary { left, right, .. } => left.is_column_free() && right.is_column_free(),
+            Self::Negate(inner)
+            | Self::Cast {
+                expression: inner, ..
+            } => inner.is_column_free(),
+        }
+    }
+
     fn instantiate(&self, parameters: &[Value]) -> Result<RelationalNumericExpression> {
         use RelationalNumericExpression as R;
         Ok(match self {
@@ -1045,10 +1057,7 @@ fn compile_comparison_template(
     let mut left = compile_numeric_template(left, schema, alias, table)?;
     let mut right = compile_numeric_template(right, schema, alias, table)?;
     let mut op = compile_comparison_op(op);
-    if matches!(
-        (&left, &right),
-        (N::Constant(_) | N::Dynamic(_), N::Column(_))
-    ) {
+    if left.is_column_free() && matches!(&right, N::Column(_)) {
         std::mem::swap(&mut left, &mut right);
         op = match op {
             RelationalComparisonOp::Lt => RelationalComparisonOp::Gt,
@@ -1077,7 +1086,7 @@ fn compile_comparison_template(
                 right: N::Constant(raw_value),
             })
         }
-        (N::Column(column), N::Dynamic(value)) => {
+        (N::Column(column), expr) if expr.is_column_free() => {
             let column_type = schema.columns[schema
                 .column_position(&column)
                 .expect("validated numeric column")]
@@ -1086,7 +1095,7 @@ fn compile_comparison_template(
                 column,
                 column_type,
                 op,
-                value,
+                expr,
             })
         }
         (left, right) => Ok(PredicateTemplate::NumericCompare { left, op, right }),
@@ -1105,9 +1114,18 @@ impl PredicateTemplate {
                 column,
                 column_type,
                 op,
-                value,
+                expr,
             } => {
-                let raw_value = bind_relational_value(value.clone(), parameters)?;
+                let raw_value = match expr.instantiate(parameters)? {
+                    RelationalNumericExpression::Value(value) => value,
+                    other => {
+                        return Ok(RelationalPredicate::NumericCompare {
+                            left: RelationalNumericExpression::Column(column.clone()),
+                            op: *op,
+                            right: other,
+                        });
+                    }
+                };
                 let coerced = crate::query_value::value_to_relational_as(
                     crate::query_value::relational_to_value(&raw_value)?,
                     *column_type,
@@ -1174,75 +1192,297 @@ impl PredicateTemplate {
 }
 
 fn estimate_template_bytes(kind: &MutationTemplateKind) -> usize {
-    fn numeric(n: &NumericTemplate) -> usize {
-        std::mem::size_of::<NumericTemplate>()
-            + match n {
-                NumericTemplate::Column(s) => s.capacity(),
-                NumericTemplate::Binary { left, right, .. } => numeric(left) + numeric(right),
-                NumericTemplate::Negate(inner)
-                | NumericTemplate::Cast {
-                    expression: inner, ..
-                } => numeric(inner),
-                NumericTemplate::Constant(_) | NumericTemplate::Dynamic(_) => 64,
+    fn rel_value(value: &RelationalValue) -> usize {
+        std::mem::size_of::<RelationalValue>().saturating_add(value.estimated_payload_bytes())
+    }
+    fn core_value(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.capacity(),
+            Value::Binary(bytes) => bytes.capacity(),
+            Value::Vector(vector) => vector.retained_capacity(),
+            Value::List(items) => items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>())
+                .saturating_add(
+                    items
+                        .iter()
+                        .fold(0usize, |acc, item| acc.saturating_add(core_value(item))),
+                ),
+            Value::Map(entries) => entries.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(
+                    std::mem::size_of::<(String, Value)>()
+                        .saturating_add(k.capacity())
+                        .saturating_add(core_value(v)),
+                )
+            }),
+            Value::Duration(duration) => std::mem::size_of_val(duration.as_ref()),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Decimal(_)
+            | Value::Uuid(_)
+            | Value::Date(_)
+            | Value::LocalTime(_)
+            | Value::LocalDateTime(_)
+            | Value::DateTime(_) => 0,
+        }
+    }
+    fn expr_bytes(expr: &Expr) -> usize {
+        let base = std::mem::size_of::<Expr>();
+        let extra = match &expr.kind {
+            ExprKind::Column(col) => col
+                .qualifier
+                .as_ref()
+                .map_or(0, String::capacity)
+                .saturating_add(col.name.capacity()),
+            ExprKind::Value(value) => sql_value(value),
+            ExprKind::Arithmetic { left, right, .. }
+            | ExprKind::JsonExtract { left, right, .. }
+            | ExprKind::And(left, right)
+            | ExprKind::Or(left, right)
+            | ExprKind::Compare { left, right, .. } => {
+                expr_bytes(left).saturating_add(expr_bytes(right))
             }
+            ExprKind::Negate(inner)
+            | ExprKind::Cast {
+                expression: inner, ..
+            }
+            | ExprKind::TimestampCast {
+                expression: inner, ..
+            }
+            | ExprKind::Not(inner)
+            | ExprKind::IsNull {
+                expression: inner, ..
+            } => expr_bytes(inner),
+            ExprKind::CurrentTimestamp(_) => 0,
+            ExprKind::Function {
+                name,
+                arguments,
+                filter,
+                ..
+            } => name
+                .capacity()
+                .saturating_add(
+                    arguments
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<hawdb_sql::SqlFunctionArgument>()),
+                )
+                .saturating_add(arguments.iter().fold(0usize, |acc, arg| {
+                    acc.saturating_add(match arg {
+                        hawdb_sql::SqlFunctionArgument::Expression(e) => expr_bytes(e),
+                        hawdb_sql::SqlFunctionArgument::Wildcard => 0,
+                    })
+                }))
+                .saturating_add(filter.as_deref().map_or(0, expr_bytes)),
+            ExprKind::RowCompare { left, right, .. } => left
+                .capacity()
+                .saturating_add(right.capacity())
+                .saturating_mul(std::mem::size_of::<Expr>())
+                .saturating_add(
+                    left.iter()
+                        .chain(right.iter())
+                        .fold(0usize, |acc, item| acc.saturating_add(expr_bytes(item))),
+                ),
+            ExprKind::InList { left, values, .. } => expr_bytes(left)
+                .saturating_add(
+                    values
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Expr>()),
+                )
+                .saturating_add(
+                    values
+                        .iter()
+                        .fold(0usize, |acc, item| acc.saturating_add(expr_bytes(item))),
+                ),
+            ExprKind::Like { left, pattern, .. } => {
+                expr_bytes(left).saturating_add(expr_bytes(pattern))
+            }
+        };
+        base.saturating_add(extra)
+    }
+    fn sql_value(value: &SqlValue) -> usize {
+        std::mem::size_of::<SqlValue>().saturating_add(match value {
+            SqlValue::Literal(val) => core_value(val),
+            SqlValue::Parameter(_) => 0,
+            SqlValue::Expression(expr) => expr_bytes(expr),
+        })
+    }
+    fn bound_value(value: &BoundValueTemplate) -> usize {
+        match value {
+            BoundValueTemplate::Constant(val) => rel_value(val),
+            BoundValueTemplate::Dynamic(val) => sql_value(val),
+        }
+    }
+    fn col_default(default: &Option<RelationalColumnDefault>) -> usize {
+        match default {
+            Some(RelationalColumnDefault::Literal(val)) => rel_value(val),
+            _ => 0,
+        }
+    }
+    fn returning_bytes(returning: &Option<RelationalReturningProjection>) -> usize {
+        returning.as_ref().map_or(0, |ret| {
+            ret.table
+                .capacity()
+                .saturating_add(
+                    ret.columns
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                )
+                .saturating_add(
+                    ret.columns
+                        .iter()
+                        .fold(0usize, |acc, col| acc.saturating_add(col.capacity())),
+                )
+        })
+    }
+    fn conflict_bytes(conflict: &Option<ConflictTemplate>) -> usize {
+        conflict.as_ref().map_or(0, |c| {
+            let cols = c
+                .conflict_columns
+                .capacity()
+                .saturating_mul(std::mem::size_of::<String>())
+                .saturating_add(
+                    c.conflict_columns
+                        .iter()
+                        .fold(0usize, |acc, col| acc.saturating_add(col.capacity())),
+                );
+            let action = match &c.action {
+                ConflictActionTemplate::DoNothing => 0,
+                ConflictActionTemplate::Update(assignments) => assignments
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<UpsertAssignmentTemplate>())
+                    .saturating_add(assignments.iter().fold(0usize, |acc, a| {
+                        acc.saturating_add(a.column.capacity())
+                            .saturating_add(match &a.value {
+                                UpsertValueTemplate::ExcludedColumn(col) => col.capacity(),
+                                UpsertValueTemplate::Constant(val) => rel_value(val),
+                                UpsertValueTemplate::Dynamic(val) => sql_value(val),
+                            })
+                    })),
+            };
+            std::mem::size_of::<ConflictTemplate>()
+                .saturating_add(cols)
+                .saturating_add(action)
+        })
+    }
+    fn bigint_operand(operand: &BigIntOperandTemplate) -> usize {
+        match operand {
+            BigIntOperandTemplate::Column(name) => name.capacity(),
+            BigIntOperandTemplate::Constant(val) => rel_value(val),
+            BigIntOperandTemplate::Dynamic(val) => sql_value(val),
+        }
+    }
+    fn numeric(n: &NumericTemplate) -> usize {
+        std::mem::size_of::<NumericTemplate>().saturating_add(match n {
+            NumericTemplate::Column(s) => s.capacity(),
+            NumericTemplate::Binary { left, right, .. } => {
+                numeric(left).saturating_add(numeric(right))
+            }
+            NumericTemplate::Negate(inner)
+            | NumericTemplate::Cast {
+                expression: inner, ..
+            } => numeric(inner),
+            NumericTemplate::Constant(val) => rel_value(val),
+            NumericTemplate::Dynamic(val) => sql_value(val),
+        })
     }
     fn pred(p: &PredicateTemplate) -> usize {
-        std::mem::size_of::<PredicateTemplate>()
-            + match p {
-                PredicateTemplate::CompareConst { column, .. } => column.capacity() + 64,
-                PredicateTemplate::CompareDynamic { column, .. } => column.capacity() + 64,
-                PredicateTemplate::NumericCompare { left, right, .. } => {
-                    numeric(left) + numeric(right)
-                }
-                PredicateTemplate::IsNull { column, .. } => column.capacity(),
-                PredicateTemplate::NumericIsNull { expression, .. } => numeric(expression),
-                PredicateTemplate::RowCompare { fields, .. } => fields
-                    .iter()
-                    .map(|f| pred(&f.equality) + f.ordering.as_ref().map_or(0, pred))
-                    .sum(),
-                PredicateTemplate::And(l, r) | PredicateTemplate::Or(l, r) => pred(l) + pred(r),
-                PredicateTemplate::Not(inner) => pred(inner),
+        std::mem::size_of::<PredicateTemplate>().saturating_add(match p {
+            PredicateTemplate::CompareConst { column, value, .. } => {
+                column.capacity().saturating_add(rel_value(value))
             }
+            PredicateTemplate::CompareDynamic { column, expr, .. } => {
+                column.capacity().saturating_add(numeric(expr))
+            }
+            PredicateTemplate::NumericCompare { left, right, .. } => {
+                numeric(left).saturating_add(numeric(right))
+            }
+            PredicateTemplate::IsNull { column, .. } => column.capacity(),
+            PredicateTemplate::NumericIsNull { expression, .. } => numeric(expression),
+            PredicateTemplate::RowCompare { fields, .. } => fields
+                .capacity()
+                .saturating_mul(std::mem::size_of::<RowComparisonFieldTemplate>())
+                .saturating_add(fields.iter().fold(0usize, |acc, f| {
+                    acc.saturating_add(pred(&f.equality))
+                        .saturating_add(f.ordering.as_ref().map_or(0, pred))
+                })),
+            PredicateTemplate::And(l, r) | PredicateTemplate::Or(l, r) => {
+                pred(l).saturating_add(pred(r))
+            }
+            PredicateTemplate::Not(inner) => pred(inner),
+        })
     }
-    std::mem::size_of::<CompiledMutationTemplate>()
-        + match kind {
-            MutationTemplateKind::Insert(i) => {
-                i.table.capacity()
-                    + i.columns
-                        .iter()
-                        .map(|(name, _, _)| name.capacity())
-                        .sum::<usize>()
-                    + i.columns.capacity()
-                        * std::mem::size_of::<(
-                            String,
-                            RelationalScalarType,
-                            Option<RelationalColumnDefault>,
-                        )>()
-                    + i.rows
-                        .iter()
-                        .map(|r| r.capacity() * std::mem::size_of::<BoundValueTemplate>())
-                        .sum::<usize>()
-            }
-            MutationTemplateKind::Update(u) => {
-                u.table.capacity()
-                    + u.assignments
-                        .iter()
-                        .map(|a| {
-                            std::mem::size_of::<UpdateAssignmentTemplate>()
-                                + a.column.capacity()
-                                + match &a.value {
-                                    UpdateValueTemplate::Numeric(n) => numeric(n),
-                                    UpdateValueTemplate::Column(c) => c.capacity(),
-                                    UpdateValueTemplate::Constant(_)
-                                    | UpdateValueTemplate::Dynamic(_) => 64,
-                                    UpdateValueTemplate::BigIntArithmetic { .. } => 128,
-                                }
-                        })
-                        .sum::<usize>()
-                    + pred(&u.predicate)
-            }
-            MutationTemplateKind::Delete(d) => d.table.capacity() + pred(&d.predicate),
+    std::mem::size_of::<CompiledMutationTemplate>().saturating_add(match kind {
+        MutationTemplateKind::Insert(i) => {
+            let cols = i
+                .columns
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(
+                    String,
+                    RelationalScalarType,
+                    Option<RelationalColumnDefault>,
+                )>())
+                .saturating_add(i.columns.iter().fold(0usize, |acc, (name, _, def)| {
+                    acc.saturating_add(name.capacity())
+                        .saturating_add(col_default(def))
+                }));
+            let positions = match &i.positions {
+                InsertPositionsTemplate::Positional => 0,
+                InsertPositionsTemplate::Named { positions } => positions
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            };
+            let rows = i
+                .rows
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<BoundValueTemplate>>())
+                .saturating_add(i.rows.iter().fold(0usize, |acc, r| {
+                    acc.saturating_add(
+                        r.capacity()
+                            .saturating_mul(std::mem::size_of::<BoundValueTemplate>()),
+                    )
+                    .saturating_add(
+                        r.iter()
+                            .fold(0usize, |r_acc, v| r_acc.saturating_add(bound_value(v))),
+                    )
+                }));
+            i.table
+                .capacity()
+                .saturating_add(cols)
+                .saturating_add(positions)
+                .saturating_add(rows)
+                .saturating_add(conflict_bytes(&i.on_conflict))
+                .saturating_add(returning_bytes(&i.returning))
         }
+        MutationTemplateKind::Update(u) => u
+            .table
+            .capacity()
+            .saturating_add(
+                u.assignments
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<UpdateAssignmentTemplate>()),
+            )
+            .saturating_add(u.assignments.iter().fold(0usize, |acc, a| {
+                acc.saturating_add(a.column.capacity())
+                    .saturating_add(match &a.value {
+                        UpdateValueTemplate::Numeric(n) => numeric(n),
+                        UpdateValueTemplate::Column(c) => c.capacity(),
+                        UpdateValueTemplate::Constant(val) => rel_value(val),
+                        UpdateValueTemplate::Dynamic(val) => sql_value(val),
+                        UpdateValueTemplate::BigIntArithmetic { left, right, .. } => {
+                            bigint_operand(left).saturating_add(bigint_operand(right))
+                        }
+                    })
+            }))
+            .saturating_add(pred(&u.predicate))
+            .saturating_add(returning_bytes(&u.returning)),
+        MutationTemplateKind::Delete(d) => d
+            .table
+            .capacity()
+            .saturating_add(pred(&d.predicate))
+            .saturating_add(returning_bytes(&d.returning)),
+    })
 }
 
 #[cfg(test)]
@@ -1401,5 +1641,207 @@ mod tests {
             p_upd.bound_mutation.as_ref().unwrap(),
             p_other.bound_mutation.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn mutation_template_comparison_normalization_matches_uncached_for_param_expressions() {
+        let state = base_state();
+        let cache = RelationalPlanTemplateCache::new(Some(16));
+
+        // Same-domain column-free expressions must normalize to RelationalPredicate::Compare
+        // (with flipped operator when the column starts on the right) on both miss and cache hit.
+        let cases: &[(&str, Value, RelationalComparisonOp, i64)] = &[
+            (
+                "UPDATE items SET price = 2.0 WHERE id = $1 + 1",
+                Value::Int(9),
+                RelationalComparisonOp::Eq,
+                10,
+            ),
+            (
+                "UPDATE items SET price = 2.0 WHERE ($1 + 1) = id",
+                Value::Int(9),
+                RelationalComparisonOp::Eq,
+                10,
+            ),
+            (
+                "DELETE FROM items WHERE ($1 + 1) < id",
+                Value::Int(9),
+                RelationalComparisonOp::Gt,
+                10,
+            ),
+            (
+                "DELETE FROM items WHERE id = -$1",
+                Value::Int(7),
+                RelationalComparisonOp::Eq,
+                -7,
+            ),
+            (
+                "DELETE FROM items WHERE id = CAST($1 AS BIGINT)",
+                Value::Int(42),
+                RelationalComparisonOp::Eq,
+                42,
+            ),
+        ];
+        for (sql, param, expected_op, expected_id) in cases {
+            let prepared = cache.prepare(sql).unwrap();
+            let params = [param.clone()];
+            let expected = compile_prepared_relational_statement_with_result(
+                &prepared.template,
+                &params,
+                &state,
+            )
+            .unwrap();
+            let miss =
+                compile_prepared_relational_statement_cached(&prepared, &params, &state).unwrap();
+            let hit =
+                compile_prepared_relational_statement_cached(&prepared, &params, &state).unwrap();
+            assert_eq!(
+                miss.transaction, expected.transaction,
+                "miss mismatch for {sql}"
+            );
+            assert_eq!(
+                hit.transaction, expected.transaction,
+                "hit mismatch for {sql}"
+            );
+            let predicate = match &hit.transaction.writes[0] {
+                RelationalWrite::UpdateWhere { predicate, .. }
+                | RelationalWrite::DeleteWhere { predicate, .. } => predicate,
+                other => panic!("unexpected write for {sql}: {other:?}"),
+            };
+            assert!(
+                matches!(
+                    predicate,
+                    RelationalPredicate::Compare {
+                        column,
+                        op,
+                        value: RelationalValue::BigInt(v),
+                    } if column == "id" && *op == *expected_op && *v == *expected_id
+                ),
+                "expected Compare for {sql}, got {predicate:?}"
+            );
+        }
+
+        // Cross-domain expressions (BIGINT column vs DECIMAL or DOUBLE PRECISION result)
+        // must stay NumericCompare with raw uncoerced value, matching uncached compilation.
+        let cross_dec_sql = "DELETE FROM items WHERE id = $1 + 0.5";
+        let prepared = cache.prepare(cross_dec_sql).unwrap();
+        let params = [Value::Int(1)];
+        let expected =
+            compile_prepared_relational_statement_with_result(&prepared.template, &params, &state)
+                .unwrap();
+        let miss =
+            compile_prepared_relational_statement_cached(&prepared, &params, &state).unwrap();
+        let hit = compile_prepared_relational_statement_cached(&prepared, &params, &state).unwrap();
+        assert_eq!(miss.transaction, expected.transaction);
+        assert_eq!(hit.transaction, expected.transaction);
+        let RelationalWrite::DeleteWhere { predicate, .. } = &hit.transaction.writes[0] else {
+            panic!("expected DeleteWhere");
+        };
+        assert!(
+            matches!(
+                predicate,
+                RelationalPredicate::NumericCompare {
+                    left: RelationalNumericExpression::Column(col),
+                    op: RelationalComparisonOp::Eq,
+                    right: RelationalNumericExpression::Value(RelationalValue::Decimal(_)),
+                } if col == "id"
+            ),
+            "expected NumericCompare(Decimal) for {cross_dec_sql}, got {predicate:?}"
+        );
+
+        let cross_f64_sql = "DELETE FROM items WHERE id = $1 + CAST(0.5 AS DOUBLE PRECISION)";
+        let prepared_f64 = cache.prepare(cross_f64_sql).unwrap();
+        let expected_f64 = compile_prepared_relational_statement_with_result(
+            &prepared_f64.template,
+            &params,
+            &state,
+        )
+        .unwrap();
+        let hit_f64 =
+            compile_prepared_relational_statement_cached(&prepared_f64, &params, &state).unwrap();
+        assert_eq!(hit_f64.transaction, expected_f64.transaction);
+        let RelationalWrite::DeleteWhere { predicate, .. } = &hit_f64.transaction.writes[0] else {
+            panic!("expected DeleteWhere");
+        };
+        assert!(
+            matches!(
+                predicate,
+                RelationalPredicate::NumericCompare {
+                    left: RelationalNumericExpression::Column(col),
+                    op: RelationalComparisonOp::Eq,
+                    right: RelationalNumericExpression::Value(RelationalValue::DoublePrecision(v)),
+                } if col == "id" && (*v - 1.5).abs() == 0.0
+            ),
+            "expected NumericCompare(DoublePrecision) for {cross_f64_sql}, got {predicate:?}"
+        );
+    }
+
+    #[test]
+    fn mutation_template_large_literal_bypasses_cache_across_insert_update_and_delete() {
+        let state = base_state()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::AddColumn {
+                        table: "items".into(),
+                        column: RelationalColumnSchema {
+                            name: "body".into(),
+                            scalar_type: RelationalScalarType::Text,
+                            nullable: true,
+                            default: None,
+                        },
+                    }],
+                },
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+        let cache = RelationalPlanTemplateCache::new(Some(16));
+        let large = "x".repeat(MAX_CACHED_TEMPLATE_BYTES + 1024);
+        let shape = BoundPlanParamShape::from_parameters(&[Value::Int(1)]).unwrap();
+
+        let fixed_uuid = "00000000-0000-7000-8000-000000000001";
+        let large_sqls = [
+            format!("INSERT INTO items (id, tag, body) VALUES ($1, '{fixed_uuid}', '{large}')"),
+            format!(
+                "INSERT INTO items (id, tag, body) VALUES ($1, '{fixed_uuid}', 'ok') ON CONFLICT (id) DO UPDATE SET body = '{large}'"
+            ),
+            format!("UPDATE items SET body = '{large}' WHERE id = $1"),
+            format!("DELETE FROM items WHERE id = $1 AND body = '{large}'"),
+        ];
+        for sql in &large_sqls {
+            let prepared = cache.prepare(sql).unwrap();
+            let params = [Value::Int(1)];
+            let actual =
+                compile_prepared_relational_statement_cached(&prepared, &params, &state).unwrap();
+            let expected = compile_prepared_relational_statement_with_result(
+                &prepared.template,
+                &params,
+                &state,
+            )
+            .unwrap();
+            assert_eq!(actual.transaction, expected.transaction);
+            assert!(
+                prepared
+                    .bound_mutation
+                    .as_ref()
+                    .unwrap()
+                    .get(state.schema_epoch(), shape)
+                    .is_none(),
+                "expected >16 KiB literal template to bypass cache"
+            );
+        }
+
+        // Control: small literal in the same shape is retained.
+        let small_sql = "INSERT INTO items (id, body) VALUES ($1, 'small')";
+        let small_prepared = cache.prepare(small_sql).unwrap();
+        let _ =
+            compile_prepared_relational_statement_cached(&small_prepared, &[Value::Int(1)], &state)
+                .unwrap();
+        assert!(small_prepared
+            .bound_mutation
+            .as_ref()
+            .unwrap()
+            .get(state.schema_epoch(), shape)
+            .is_some());
     }
 }
