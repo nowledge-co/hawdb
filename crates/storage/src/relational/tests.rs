@@ -9109,3 +9109,139 @@ fn relational_pk_lookup_refs_match_owned_across_pages_widths_and_mutations() {
         RelationalValue::BigInt(555)
     );
 }
+
+#[test]
+fn insert_secondary_index_posting_reuses_unique_key_and_skips_non_unique_logical_key() {
+    let make_row = |id: i64, k: i64, inc: &str| {
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(id),
+            RelationalValue::BigInt(k),
+            RelationalValue::Text(inc.to_owned()),
+        ])
+    };
+    let pk = |id: i64| RelationalKey(vec![RelationalValue::BigInt(id)]);
+    let key_only = |k: i64| RelationalKey(vec![RelationalValue::BigInt(k)]);
+
+    // 1. Non-unique secondary index without included columns: duplicates succeed.
+    let mut non_unique = RelationalIndexPages::default();
+    let non_unique_target = SecondaryIndexTarget {
+        table: "t",
+        index_name: "idx_k",
+        role: RelationalIndexRole::Secondary,
+        predicate: None,
+        positions: &[1],
+        included_positions: &[],
+        enforce_unique: false,
+        allocations: None,
+    };
+    insert_secondary_index_posting(
+        &non_unique_target,
+        &mut non_unique,
+        &pk(1),
+        &make_row(1, 10, "a"),
+    )
+    .unwrap();
+    insert_secondary_index_posting(
+        &non_unique_target,
+        &mut non_unique,
+        &pk(2),
+        &make_row(2, 10, "b"),
+    )
+    .unwrap();
+    let k1 = pk(1);
+    let k2 = pk(2);
+    assert_eq!(
+        non_unique.prefix_primary_keys(&key_only(10), 4),
+        vec![&k1, &k2]
+    );
+
+    // 2. Non-unique covering index (with included column): stores full encoded entry.
+    let mut non_unique_cov = RelationalIndexPages::default();
+    let non_unique_cov_target = SecondaryIndexTarget {
+        included_positions: &[2],
+        ..non_unique_target
+    };
+    insert_secondary_index_posting(
+        &non_unique_cov_target,
+        &mut non_unique_cov,
+        &pk(1),
+        &make_row(1, 20, "inc"),
+    )
+    .unwrap();
+    assert_eq!(
+        non_unique_cov.prefix_primary_keys(&key_only(20), 4),
+        vec![&k1]
+    );
+
+    // 3. Unique index without included columns: reuses logical_key, rejects conflicting PK.
+    let mut unique = RelationalIndexPages::default();
+    let unique_target = SecondaryIndexTarget {
+        table: "t",
+        index_name: "uniq_k",
+        role: RelationalIndexRole::DeclaredUnique,
+        predicate: None,
+        positions: &[1],
+        included_positions: &[],
+        enforce_unique: true,
+        allocations: None,
+    };
+    insert_secondary_index_posting(&unique_target, &mut unique, &pk(1), &make_row(1, 30, "a"))
+        .unwrap();
+    // Same PK re-insert is allowed.
+    insert_secondary_index_posting(&unique_target, &mut unique, &pk(1), &make_row(1, 30, "a2"))
+        .unwrap();
+    // Conflicting PK is rejected with Constraint error.
+    let err =
+        insert_secondary_index_posting(&unique_target, &mut unique, &pk(2), &make_row(2, 30, "b"))
+            .unwrap_err();
+    assert!(matches!(err, RelationalError::Constraint(_)), "{err:?}");
+    assert_eq!(unique.prefix_primary_keys(&key_only(30), 4), vec![&k1]);
+
+    // 4. Unique covering index (with included column): checks logical prefix only, stores included.
+    let mut unique_cov = RelationalIndexPages::default();
+    let unique_cov_target = SecondaryIndexTarget {
+        included_positions: &[2],
+        ..unique_target
+    };
+    insert_secondary_index_posting(
+        &unique_cov_target,
+        &mut unique_cov,
+        &pk(1),
+        &make_row(1, 40, "first"),
+    )
+    .unwrap();
+    let err = insert_secondary_index_posting(
+        &unique_cov_target,
+        &mut unique_cov,
+        &pk(2),
+        &make_row(2, 40, "different"),
+    )
+    .unwrap_err();
+    assert!(matches!(err, RelationalError::Constraint(_)), "{err:?}");
+    assert_eq!(unique_cov.prefix_primary_keys(&key_only(40), 4), vec![&k1]);
+
+    // 5. Unique index with enforce_unique = false skips uniqueness check (recovery/replay).
+    let mut unique_unchecked = RelationalIndexPages::default();
+    let unchecked_target = SecondaryIndexTarget {
+        enforce_unique: false,
+        ..unique_target
+    };
+    insert_secondary_index_posting(
+        &unchecked_target,
+        &mut unique_unchecked,
+        &pk(1),
+        &make_row(1, 50, "a"),
+    )
+    .unwrap();
+    insert_secondary_index_posting(
+        &unchecked_target,
+        &mut unique_unchecked,
+        &pk(2),
+        &make_row(2, 50, "b"),
+    )
+    .unwrap();
+    assert_eq!(
+        unique_unchecked.prefix_primary_keys(&key_only(50), 4),
+        vec![&k1, &k2]
+    );
+}
