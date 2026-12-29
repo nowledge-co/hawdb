@@ -1218,7 +1218,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         }),
         PhysicalPlan::SortExec { items, input } => {
             dispatch.supported(|context, execution_limit, emit| {
-                stream_sort_batches(input, items, context, execution_limit, emit)
+                stream_sort_batches(plan, input, items, context, execution_limit, emit)
             })
         }
         PhysicalPlan::ScoringProgramExec {

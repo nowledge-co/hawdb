@@ -130,6 +130,79 @@ pub(crate) struct GraphMatchProjectionOverride {
     pub(crate) projected_relationships: BTreeMap<String, BTreeSet<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotValueAnnotation {
+    /// Pass-through `Variable { variable }` slots whose `binding.values[col]`
+    /// materialization can be skipped at an inner `ProjectExec` while retaining
+    /// `binding.nodes[col]` (#2341/#1615).
+    Skip(BTreeSet<String>),
+    /// Graph slots whose `Column(col)` / `ColumnProperty { column: col, .. }`
+    /// references must be rewritten to `Variable(col)` / `Property { variable: col, .. }`
+    /// at an outer `ProjectExec`, `SortExec`, or `TopNExec` (#2341/#1615).
+    Rewrite(BTreeSet<String>),
+    /// A node acting as both an outer consumer of one slot and an inner
+    /// producer of another slot.
+    Both(Box<(BTreeSet<String>, BTreeSet<String>)>),
+}
+
+impl SlotValueAnnotation {
+    fn skip_set(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Skip(skip) => (!skip.is_empty()).then_some(skip),
+            Self::Rewrite(_) => None,
+            Self::Both(pair) => (!pair.0.is_empty()).then_some(&pair.0),
+        }
+    }
+
+    fn rewrite_set(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Skip(_) => None,
+            Self::Rewrite(rewrite) => (!rewrite.is_empty()).then_some(rewrite),
+            Self::Both(pair) => (!pair.1.is_empty()).then_some(&pair.1),
+        }
+    }
+
+    fn insert_skip(map: &mut HashMap<usize, Self>, key: usize, col: String) {
+        match map.get_mut(&key) {
+            Some(Self::Skip(skip)) => {
+                skip.insert(col);
+            }
+            Some(Self::Both(pair)) => {
+                pair.0.insert(col);
+            }
+            Some(Self::Rewrite(_)) => {
+                let Some(Self::Rewrite(rewrite)) = map.remove(&key) else {
+                    unreachable!();
+                };
+                map.insert(key, Self::Both(Box::new((BTreeSet::from([col]), rewrite))));
+            }
+            None => {
+                map.insert(key, Self::Skip(BTreeSet::from([col])));
+            }
+        }
+    }
+
+    fn insert_rewrite(map: &mut HashMap<usize, Self>, key: usize, col: String) {
+        match map.get_mut(&key) {
+            Some(Self::Rewrite(rewrite)) => {
+                rewrite.insert(col);
+            }
+            Some(Self::Both(pair)) => {
+                pair.1.insert(col);
+            }
+            Some(Self::Skip(_)) => {
+                let Some(Self::Skip(skip)) = map.remove(&key) else {
+                    unreachable!();
+                };
+                map.insert(key, Self::Both(Box::new((skip, BTreeSet::from([col])))));
+            }
+            None => {
+                map.insert(key, Self::Rewrite(BTreeSet::from([col])));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PlanMemoryAnnotations {
     covered_nodes: HashSet<usize>,
@@ -140,10 +213,10 @@ pub(crate) struct PlanMemoryAnnotations {
     /// `TopNExec` / finite `LimitExec` when non-sort-key wide graph items are
     /// deferred to post-TopN/Limit hydration.
     project_early_items: HashMap<usize, Vec<Projection>>,
-    /// `ProjectExec` nodes whose pass-through `Variable { variable }` item is
-    /// already carried by `Binding.nodes` and consumed solely by an enclosing
-    /// `GraphMatchExec` that drops that import column (#2341/#1615).
-    project_skip_slot_values: HashMap<usize, BTreeSet<String>>,
+    /// Per-node skip/rewrite slot-value policy (#2341/#1615). Sharing this
+    /// existing map keeps `PlanMemoryAnnotations` zero-overhead on unaffected
+    /// queries (no extra `HashMap` field).
+    project_skip_slot_values: HashMap<usize, SlotValueAnnotation>,
     /// Required node properties for scan / lookup / expand target variables.
     node_property_projections: HashMap<usize, BTreeSet<String>>,
     /// Required relationship properties for `AdjacencyExpandExec`.
@@ -197,6 +270,7 @@ impl PlanMemoryAnnotations {
             );
             clear_drop_import_under_distinct(root, false, &mut annotations);
             mark_skip_dropped_import_node_values(root, &mut annotations);
+            mark_skip_sort_project_node_values(root, &mut annotations);
         }
         analyze_ordering(root, catalog, store, &mut annotations);
         annotations
@@ -220,7 +294,15 @@ impl PlanMemoryAnnotations {
         &self,
         plan: &PhysicalPlan,
     ) -> Option<&BTreeSet<String>> {
-        self.project_skip_slot_values.get(&plan_ptr(plan))
+        self.project_skip_slot_values
+            .get(&plan_ptr(plan))
+            .and_then(SlotValueAnnotation::skip_set)
+    }
+
+    pub(crate) fn slot_value_rewrites(&self, plan: &PhysicalPlan) -> Option<&BTreeSet<String>> {
+        self.project_skip_slot_values
+            .get(&plan_ptr(plan))
+            .and_then(SlotValueAnnotation::rewrite_set)
     }
 
     pub(crate) fn node_property_projection(
@@ -338,6 +420,67 @@ pub(crate) fn active_project_live_slots(plan: &PhysicalPlan) -> Option<BTreeSet<
 
 pub(crate) fn active_project_skip_slot_values(plan: &PhysicalPlan) -> Option<BTreeSet<String>> {
     with_active_annotations(|a| a.and_then(|a| a.project_skip_slot_values(plan).cloned()))
+}
+
+pub(crate) fn active_rewrite_project_items(
+    plan: &PhysicalPlan,
+    items: &[Projection],
+) -> Option<Vec<Projection>> {
+    with_active_annotations(|a| {
+        let sources = a?.slot_value_rewrites(plan)?;
+        Some(
+            items
+                .iter()
+                .map(|item| match &item.expression {
+                    ProjectionExpression::Column(col) if sources.contains(col) => Projection {
+                        name: item.name.clone(),
+                        expression: ProjectionExpression::Variable {
+                            variable: col.clone(),
+                        },
+                    },
+                    ProjectionExpression::ColumnProperty { column, property }
+                        if sources.contains(column) =>
+                    {
+                        Projection {
+                            name: item.name.clone(),
+                            expression: ProjectionExpression::Property {
+                                variable: column.clone(),
+                                property: property.clone(),
+                            },
+                        }
+                    }
+                    _ => item.clone(),
+                })
+                .collect(),
+        )
+    })
+}
+
+pub(crate) fn active_rewrite_sort_items(
+    plan: &PhysicalPlan,
+    items: &[SortItem],
+) -> Option<Vec<SortItem>> {
+    with_active_annotations(|a| {
+        let sources = a?.slot_value_rewrites(plan)?;
+        Some(
+            items
+                .iter()
+                .map(|item| match &item.key {
+                    SortKey::Expression(ProjectionExpression::ColumnProperty {
+                        column,
+                        property,
+                    }) if sources.contains(column) => SortItem {
+                        key: SortKey::Property {
+                            variable: column.clone(),
+                            property: property.clone(),
+                        },
+                        direction: item.direction,
+                    },
+                    _ => item.clone(),
+                })
+                .collect(),
+        )
+    })
 }
 
 pub(crate) fn active_project_early_items(plan: &PhysicalPlan) -> Option<Vec<Projection>> {
@@ -2171,11 +2314,11 @@ fn mark_skip_dropped_import_node_values(
             .project_live_slots(input)
             .is_none_or(|live| live.contains(column));
         if retains_slot {
-            annotations
-                .project_skip_slot_values
-                .entry(plan_ptr(input))
-                .or_default()
-                .insert(column.to_owned());
+            SlotValueAnnotation::insert_skip(
+                &mut annotations.project_skip_slot_values,
+                plan_ptr(input),
+                column.to_owned(),
+            );
         }
     }
     match plan.children() {
@@ -2185,6 +2328,345 @@ fn mark_skip_dropped_import_node_values(
             mark_skip_dropped_import_node_values(left, annotations);
             mark_skip_dropped_import_node_values(right, annotations);
         }
+    }
+}
+
+/// Returns `true` when `property` is a plain graph-record property key stored
+/// in `NodeRecord.properties` / `RelationshipRecord.properties`, excluding
+/// synthetic keys injected by `node_value` / `relationship_value` (`_id`,
+/// `labels`, `source_id`, `target_id`, `type`).
+fn is_plain_slot_property(property: &str) -> bool {
+    !matches!(
+        property,
+        "_id" | "labels" | "source_id" | "target_id" | "type"
+    )
+}
+
+/// Extends `project_skip_slot_values` to the `WITH p -> {Sort/Filter/Limit/TopN}* -> Project`
+/// pattern (#2341/#1615): when an inner `ProjectExec` passes a graph slot through as
+/// `Variable(p) AS p` while retaining `binding.nodes[p]`, and an enclosing `ProjectExec`
+/// separated only by `{SortExec, FilterExec, LimitExec, TopNExec}` (none reading `Column(p)`
+/// in unrewritable form and none carrying late-materialization `deferred_hydration`) reads
+/// `p` solely via `Column(p)` and/or plain `ColumnProperty(p, prop)`, skip materializing
+/// `binding.values[p]` at the inner `ProjectExec` and mark the outer `ProjectExec` (plus any
+/// intervening `SortExec` / `TopNExec` with plain `ColumnProperty(p, prop)` sort keys) to
+/// rewrite them to `Variable(p)` / `Property(p, prop)`.
+fn mark_skip_sort_project_node_values(
+    plan: &PhysicalPlan,
+    annotations: &mut PlanMemoryAnnotations,
+) {
+    if let PhysicalPlan::ProjectExec {
+        items: outer_items,
+        input: outer_input,
+    } = plan
+        && unique_projection_names(outer_items)
+        && !annotations
+            .project_early_items
+            .contains_key(&plan_ptr(plan))
+    {
+        for item in outer_items {
+            let col = match &item.expression {
+                ProjectionExpression::Column(col) => col.as_str(),
+                ProjectionExpression::ColumnProperty { column, property }
+                    if is_plain_slot_property(property) =>
+                {
+                    column.as_str()
+                }
+                _ => continue,
+            };
+            if annotations
+                .slot_value_rewrites(plan)
+                .is_some_and(|s| s.contains(col))
+            {
+                continue;
+            }
+            // Ensure every reference to `col` in the outer projection is rewritable.
+            if outer_items
+                .iter()
+                .any(|other| expr_reads_unrewritable_column(&other.expression, col))
+            {
+                continue;
+            }
+            let Some((inner, rewrite_sort_nodes)) =
+                find_skippable_inner_project_for_col(outer_input, col, annotations)
+            else {
+                continue;
+            };
+            let PhysicalPlan::ProjectExec {
+                items: inner_items,
+                input: inner_input,
+            } = inner
+            else {
+                continue;
+            };
+            if !unique_projection_names(inner_items)
+                || annotations
+                    .project_early_items
+                    .contains_key(&plan_ptr(inner))
+            {
+                continue;
+            }
+            let passes_var = inner_items.iter().any(|inner_item| {
+                inner_item.name == col
+                    && matches!(
+                        &inner_item.expression,
+                        ProjectionExpression::Variable { variable } if variable == col
+                    )
+            });
+            let retains_slot = annotations
+                .project_live_slots(inner)
+                .is_none_or(|live| live.contains(col));
+            if passes_var && retains_slot && cannot_shadow_node_value_column(inner_input, col) {
+                SlotValueAnnotation::insert_skip(
+                    &mut annotations.project_skip_slot_values,
+                    plan_ptr(inner),
+                    col.to_owned(),
+                );
+                SlotValueAnnotation::insert_rewrite(
+                    &mut annotations.project_skip_slot_values,
+                    plan_ptr(plan),
+                    col.to_owned(),
+                );
+                for sort_ptr in rewrite_sort_nodes {
+                    SlotValueAnnotation::insert_rewrite(
+                        &mut annotations.project_skip_slot_values,
+                        sort_ptr,
+                        col.to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    match plan.children() {
+        PlanChildren::None => {}
+        PlanChildren::Unary(input) => mark_skip_sort_project_node_values(input, annotations),
+        PlanChildren::Binary(left, right) => {
+            mark_skip_sort_project_node_values(left, annotations);
+            mark_skip_sort_project_node_values(right, annotations);
+        }
+    }
+}
+
+fn find_skippable_inner_project_for_col<'a>(
+    mut plan: &'a PhysicalPlan,
+    col: &str,
+    annotations: &PlanMemoryAnnotations,
+) -> Option<(&'a PhysicalPlan, Vec<usize>)> {
+    let mut saw_order_or_limit = false;
+    let mut rewrite_sort_nodes = Vec::new();
+    loop {
+        match plan {
+            PhysicalPlan::SortExec { items, input } => {
+                let (blocked, needs_rewrite) = sort_items_check_column(items, col);
+                if blocked {
+                    return None;
+                }
+                if needs_rewrite {
+                    rewrite_sort_nodes.push(plan_ptr(plan));
+                }
+                saw_order_or_limit = true;
+                plan = input;
+            }
+            PhysicalPlan::TopNExec { items, input, .. } => {
+                if annotations.deferred_hydration.contains_key(&plan_ptr(plan)) {
+                    return None;
+                }
+                let (blocked, needs_rewrite) = sort_items_check_column(items, col);
+                if blocked {
+                    return None;
+                }
+                if needs_rewrite {
+                    rewrite_sort_nodes.push(plan_ptr(plan));
+                }
+                saw_order_or_limit = true;
+                plan = input;
+            }
+            PhysicalPlan::LimitExec { input, .. } => {
+                if annotations.deferred_hydration.contains_key(&plan_ptr(plan)) {
+                    return None;
+                }
+                saw_order_or_limit = true;
+                plan = input;
+            }
+            PhysicalPlan::FilterExec { predicate, input } => {
+                if predicate_reads_column(predicate, col) {
+                    return None;
+                }
+                plan = input;
+            }
+            PhysicalPlan::ProjectExec { .. } if saw_order_or_limit => {
+                return Some((plan, rewrite_sort_nodes));
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn sort_items_check_column(items: &[SortItem], col: &str) -> (bool, bool) {
+    let mut needs_rewrite = false;
+    for item in items {
+        match &item.key {
+            SortKey::Column(name) if name == col => return (true, false),
+            SortKey::Expression(ProjectionExpression::ColumnProperty { column, property })
+                if column == col && is_plain_slot_property(property) =>
+            {
+                needs_rewrite = true;
+            }
+            SortKey::Expression(expr) if expr_reads_column(expr, col) => return (true, false),
+            _ => {}
+        }
+    }
+    (false, needs_rewrite)
+}
+
+fn expr_reads_unrewritable_column(expr: &ProjectionExpression, col: &str) -> bool {
+    match expr {
+        ProjectionExpression::Column(c) if c == col => false,
+        ProjectionExpression::ColumnProperty { column, property }
+            if column == col && is_plain_slot_property(property) =>
+        {
+            false
+        }
+        _ => expr_reads_column(expr, col),
+    }
+}
+
+fn predicate_reads_column(predicate: &Predicate, col: &str) -> bool {
+    match predicate {
+        Predicate::And(preds) | Predicate::Or(preds) => {
+            preds.iter().any(|pred| predicate_reads_column(pred, col))
+        }
+        Predicate::Not(pred) => predicate_reads_column(pred, col),
+        Predicate::ExpressionEq { expression, value }
+        | Predicate::ExpressionNotEq { expression, value }
+        | Predicate::ExpressionCompare {
+            expression, value, ..
+        }
+        | Predicate::ExpressionContains { expression, value } => {
+            expr_reads_column(expression, col) || expr_reads_column(value, col)
+        }
+        Predicate::ExpressionRegexMatch { expression, .. }
+        | Predicate::ExpressionIn { expression, .. } => expr_reads_column(expression, col),
+        Predicate::ConstantBool(_)
+        | Predicate::RelationshipExists { .. }
+        | Predicate::BoundRelationshipExists { .. }
+        | Predicate::IdEq { .. }
+        | Predicate::IdNotEq { .. }
+        | Predicate::IdCompare { .. }
+        | Predicate::IdIn { .. }
+        | Predicate::PropertyEq { .. }
+        | Predicate::PropertyNotEq { .. }
+        | Predicate::PropertyCompare { .. }
+        | Predicate::PropertyListContains { .. }
+        | Predicate::PropertyListContainsLower { .. }
+        | Predicate::PropertyContains { .. }
+        | Predicate::PropertyStartsWith { .. }
+        | Predicate::PropertyEndsWith { .. }
+        | Predicate::PropertyRegexMatch { .. }
+        | Predicate::PropertyIsNull { .. }
+        | Predicate::PropertyIsNotNull { .. }
+        | Predicate::PropertyIn { .. } => false,
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
+fn expr_reads_column(expr: &ProjectionExpression, col: &str) -> bool {
+    match expr {
+        ProjectionExpression::Column(column)
+        | ProjectionExpression::ColumnProperty { column, .. }
+        | ProjectionExpression::ColumnDefaultIfNullOrEq { column, .. }
+        | ProjectionExpression::ColumnValueDefaultIfNull { column, .. }
+        | ProjectionExpression::ColumnValueCasePropertyNotNullOrEq { column, .. }
+        | ProjectionExpression::Path { column, .. } => column == col,
+        ProjectionExpression::CaseColumnSearchRank(rank) => rank.column == col,
+        ProjectionExpression::Pattern(pattern) => {
+            pattern.columns.iter().any(|c| c == col)
+                || pattern
+                    .arguments
+                    .iter()
+                    .map(|(_, argument)| argument)
+                    .chain(pattern.seeds.iter().flat_map(|seeds| &seeds.expressions))
+                    .any(|child| expr_reads_column(child, col))
+        }
+        ProjectionExpression::Variable { .. }
+        | ProjectionExpression::RelationshipType { .. }
+        | ProjectionExpression::Id { .. }
+        | ProjectionExpression::Label { .. }
+        | ProjectionExpression::RelationshipEndpoint { .. }
+        | ProjectionExpression::Property { .. }
+        | ProjectionExpression::DatePart { .. }
+        | ProjectionExpression::DefaultIfNullOrEq { .. }
+        | ProjectionExpression::DefaultIfNull { .. }
+        | ProjectionExpression::CasePropertyNotNullOrEq { .. }
+        | ProjectionExpression::CasePropertyEqualsRank { .. }
+        | ProjectionExpression::CaseLowerPropertyDefault { .. }
+        | ProjectionExpression::CaseCoalesceDifferenceFloorZero { .. }
+        | ProjectionExpression::CaseEntitySearchRank(_)
+        | ProjectionExpression::Literal(_)
+        | ProjectionExpression::LocalVariable { .. } => false,
+        ProjectionExpression::IsNull { expression, .. } => expr_reads_column(expression, col),
+        ProjectionExpression::Coalesce(_)
+        | ProjectionExpression::VectorDistance { .. }
+        | ProjectionExpression::JsonValue { .. }
+        | ProjectionExpression::JsonString { .. }
+        | ProjectionExpression::Left { .. }
+        | ProjectionExpression::Lower(_)
+        | ProjectionExpression::Case { .. }
+        | ProjectionExpression::Binary { .. }
+        | ProjectionExpression::Not(_)
+        | ProjectionExpression::List(_)
+        | ProjectionExpression::ListFunction { .. }
+        | ProjectionExpression::StringFunction { .. }
+        | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
+        | ProjectionExpression::ListIndex { .. }
+        | ProjectionExpression::ListSlice { .. }
+        | ProjectionExpression::Conversion { .. }
+        | ProjectionExpression::NumericFunction { .. }
+        | ProjectionExpression::Reduce(_)
+        | ProjectionExpression::TemporalFunction { .. }
+        | ProjectionExpression::PropertyAccess { .. }
+        | ProjectionExpression::RelationshipValueEndpoint { .. }
+        | ProjectionExpression::MapLiteral(_) => {
+            let mut found = false;
+            expr.all_children(|child| {
+                if expr_reads_column(child, col) {
+                    found = true;
+                    return false;
+                }
+                true
+            });
+            found
+        }
+    }
+}
+
+fn cannot_shadow_node_value_column(plan: &PhysicalPlan, col: &str) -> bool {
+    match plan {
+        PhysicalPlan::SeqNodeScan { .. }
+        | PhysicalPlan::IndexNodeSeek { .. }
+        | PhysicalPlan::IndexNodeMultiSeek { .. }
+        | PhysicalPlan::IndexNodeUnionSeek { .. }
+        | PhysicalPlan::IndexNodeCompositeSeek { .. }
+        | PhysicalPlan::IndexNodeCompositeRangeSeek { .. }
+        | PhysicalPlan::IndexNodeRangeSeek { .. }
+        | PhysicalPlan::IndexNodeTextSeek { .. }
+        | PhysicalPlan::SourceSegmentScan { .. }
+        | PhysicalPlan::RelationshipSeededNodeScan { .. }
+        | PhysicalPlan::NodeCartesianProductExec { .. } => true,
+        PhysicalPlan::FilterExec { input, .. }
+        | PhysicalPlan::SortExec { input, .. }
+        | PhysicalPlan::LimitExec { input, .. }
+        | PhysicalPlan::TopNExec { input, .. }
+        | PhysicalPlan::AdjacencyExpandExec { input, .. }
+        | PhysicalPlan::AdjacencyExistsExec { input, .. } => {
+            cannot_shadow_node_value_column(input, col)
+        }
+        PhysicalPlan::ProjectExec { items, .. } => items.iter().all(|item| item.name != col),
+        PhysicalPlan::NodeProjectionScanExec { items, .. } => {
+            items.iter().all(|item| item.name != col)
+        }
+        _ => false,
     }
 }
 
@@ -3625,5 +4107,306 @@ mod deferred_hydration_dedup_tests {
             initial_props
         );
         assert_eq!(tiny_account.used_bytes(), 0);
+    }
+
+    #[test]
+    fn skip_sort_project_node_values_guards_whitelist_shadow_and_sort_memory() {
+        use hawdb_core::{LabelId, Value};
+        use hawdb_plan_cypher::SortDirection;
+        use hawdb_storage_contracts::{NodeId, NodeRecord};
+
+        let mut catalog = Catalog::default();
+        catalog.import_label(LabelId(1), "Person".to_string());
+        let store = CountingNodeStore::new(vec![]);
+        let scan = || PhysicalPlan::SeqNodeScan {
+            variable: "p".to_string(),
+            label: "Person".to_string(),
+        };
+        let inner_with_p = |input: PhysicalPlan| PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                name: "p".to_string(),
+                expression: ProjectionExpression::Variable {
+                    variable: "p".to_string(),
+                },
+            }],
+            input: Box::new(input),
+        };
+        let outer_return_p = |input: PhysicalPlan| PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "g".to_string(),
+                    expression: ProjectionExpression::Property {
+                        variable: "p".to_string(),
+                        property: "grp".to_string(),
+                    },
+                },
+                Projection {
+                    name: "p".to_string(),
+                    expression: ProjectionExpression::Column("p".to_string()),
+                },
+            ],
+            input: Box::new(input),
+        };
+        let prop_sort = |input: PhysicalPlan| PhysicalPlan::SortExec {
+            items: vec![
+                SortItem {
+                    key: SortKey::Property {
+                        variable: "p".to_string(),
+                        property: "grp".to_string(),
+                    },
+                    direction: SortDirection::Asc,
+                },
+                SortItem {
+                    key: SortKey::Id {
+                        variable: "p".to_string(),
+                    },
+                    direction: SortDirection::Asc,
+                },
+            ],
+            input: Box::new(input),
+        };
+        fn unwrap_inner_from_sort(root: &PhysicalPlan) -> &PhysicalPlan {
+            let PhysicalPlan::ProjectExec { input, .. } = root else {
+                panic!("expected outer ProjectExec");
+            };
+            match input.as_ref() {
+                PhysicalPlan::SortExec { input, .. }
+                | PhysicalPlan::TopNExec { input, .. }
+                | PhysicalPlan::DistinctExec { input }
+                | PhysicalPlan::FilterExec { input, .. } => input.as_ref(),
+                other => panic!("unexpected middle node: {other:?}"),
+            }
+        }
+
+        // 1. Positive: WITH p -> SortExec(Property, Id) -> Project(g, Column("p")).
+        let plan = outer_return_p(prop_sort(inner_with_p(scan())));
+        let ann = PlanMemoryAnnotations::analyze(&plan, &catalog, &store, true);
+        let inner = unwrap_inner_from_sort(&plan);
+        assert!(ann
+            .project_skip_slot_values(inner)
+            .is_some_and(|s| s.contains("p")));
+        assert!(ann
+            .slot_value_rewrites(&plan)
+            .is_some_and(|s| s.contains("p")));
+
+        // 1b. Positive (ordered_distinct_slots shape):
+        //     WITH p -> SortExec(Expression(ColumnProperty("p", "grp")), Expression(ColumnProperty("p", "id")))
+        //            -> Project(ColumnProperty("p", "grp"), Column("p")).
+        let colprop_sort = |input: PhysicalPlan| PhysicalPlan::SortExec {
+            items: vec![
+                SortItem {
+                    key: SortKey::Expression(ProjectionExpression::ColumnProperty {
+                        column: "p".to_string(),
+                        property: "grp".to_string(),
+                    }),
+                    direction: SortDirection::Asc,
+                },
+                SortItem {
+                    key: SortKey::Expression(ProjectionExpression::ColumnProperty {
+                        column: "p".to_string(),
+                        property: "id".to_string(),
+                    }),
+                    direction: SortDirection::Asc,
+                },
+            ],
+            input: Box::new(input),
+        };
+        let colprop_plan = PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "g".to_string(),
+                    expression: ProjectionExpression::ColumnProperty {
+                        column: "p".to_string(),
+                        property: "grp".to_string(),
+                    },
+                },
+                Projection {
+                    name: "p".to_string(),
+                    expression: ProjectionExpression::Column("p".to_string()),
+                },
+            ],
+            input: Box::new(colprop_sort(inner_with_p(scan()))),
+        };
+        let colprop_ann = PlanMemoryAnnotations::analyze(&colprop_plan, &catalog, &store, true);
+        let colprop_sort_node = match &colprop_plan {
+            PhysicalPlan::ProjectExec { input, .. } => input.as_ref(),
+            _ => unreachable!(),
+        };
+        assert!(colprop_ann
+            .project_skip_slot_values(unwrap_inner_from_sort(&colprop_plan))
+            .is_some_and(|s| s.contains("p")));
+        assert!(colprop_ann
+            .slot_value_rewrites(&colprop_plan)
+            .is_some_and(|s| s.contains("p")));
+        assert!(colprop_ann
+            .slot_value_rewrites(colprop_sort_node)
+            .is_some_and(|s| s.contains("p")));
+
+        // 2. Positive: WITH p -> TopNExec(Property) -> Project(g, Column("p")) (no deferred hydration).
+        let topn_plan = outer_return_p(PhysicalPlan::TopNExec {
+            items: vec![SortItem {
+                key: SortKey::Property {
+                    variable: "p".to_string(),
+                    property: "grp".to_string(),
+                },
+                direction: SortDirection::Asc,
+            }],
+            offset: 0,
+            limit: 5,
+            input: Box::new(inner_with_p(scan())),
+        });
+        let topn_ann = PlanMemoryAnnotations::analyze(&topn_plan, &catalog, &store, true);
+        let topn_inner = unwrap_inner_from_sort(&topn_plan);
+        if !topn_ann
+            .deferred_hydration
+            .contains_key(&plan_ptr(match &topn_plan {
+                PhysicalPlan::ProjectExec { input, .. } => input.as_ref(),
+                _ => unreachable!(),
+            }))
+        {
+            assert!(topn_ann
+                .project_skip_slot_values(topn_inner)
+                .is_some_and(|s| s.contains("p")));
+            assert!(topn_ann
+                .slot_value_rewrites(&topn_plan)
+                .is_some_and(|s| s.contains("p")));
+        }
+
+        // 3a. Negative: SortKey::Column("p") blocks skip.
+        let col_sort_plan = outer_return_p(PhysicalPlan::SortExec {
+            items: vec![SortItem {
+                key: SortKey::Column("p".to_string()),
+                direction: SortDirection::Asc,
+            }],
+            input: Box::new(inner_with_p(scan())),
+        });
+        let ann = PlanMemoryAnnotations::analyze(&col_sort_plan, &catalog, &store, true);
+        assert!(ann
+            .project_skip_slot_values(unwrap_inner_from_sort(&col_sort_plan))
+            .is_none());
+        assert!(ann.slot_value_rewrites(&col_sort_plan).is_none());
+
+        // 3b. Negative: FilterExec reading Column("p") blocks skip.
+        let filter_plan = outer_return_p(PhysicalPlan::FilterExec {
+            predicate: Predicate::ExpressionEq {
+                expression: ProjectionExpression::Column("p".to_string()),
+                value: ProjectionExpression::Literal(Value::Null),
+            },
+            input: Box::new(inner_with_p(scan())),
+        });
+        let ann = PlanMemoryAnnotations::analyze(&filter_plan, &catalog, &store, true);
+        assert!(ann
+            .project_skip_slot_values(unwrap_inner_from_sort(&filter_plan))
+            .is_none());
+        assert!(ann.slot_value_rewrites(&filter_plan).is_none());
+
+        // 3c. Negative: intervening DistinctExec blocks skip.
+        let distinct_plan = outer_return_p(PhysicalPlan::DistinctExec {
+            input: Box::new(inner_with_p(scan())),
+        });
+        let ann = PlanMemoryAnnotations::analyze(&distinct_plan, &catalog, &store, true);
+        assert!(ann
+            .project_skip_slot_values(unwrap_inner_from_sort(&distinct_plan))
+            .is_none());
+        assert!(ann.slot_value_rewrites(&distinct_plan).is_none());
+
+        // 3d. Negative: synthetic ColumnProperty("p", "_id") and nested ColumnProperty("p", _) block skip.
+        let synthetic_col_plan = PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "id".to_string(),
+                    expression: ProjectionExpression::ColumnProperty {
+                        column: "p".to_string(),
+                        property: "_id".to_string(),
+                    },
+                },
+                Projection {
+                    name: "p".to_string(),
+                    expression: ProjectionExpression::Column("p".to_string()),
+                },
+            ],
+            input: Box::new(prop_sort(inner_with_p(scan()))),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&synthetic_col_plan, &catalog, &store, true);
+        assert!(ann
+            .project_skip_slot_values(unwrap_inner_from_sort(&synthetic_col_plan))
+            .is_none());
+        assert!(ann.slot_value_rewrites(&synthetic_col_plan).is_none());
+
+        let nested_col_plan = PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "x".to_string(),
+                    expression: ProjectionExpression::Lower(Box::new(
+                        ProjectionExpression::ColumnProperty {
+                            column: "p".to_string(),
+                            property: "grp".to_string(),
+                        },
+                    )),
+                },
+                Projection {
+                    name: "p".to_string(),
+                    expression: ProjectionExpression::Column("p".to_string()),
+                },
+            ],
+            input: Box::new(prop_sort(inner_with_p(scan()))),
+        };
+        let ann = PlanMemoryAnnotations::analyze(&nested_col_plan, &catalog, &store, true);
+        assert!(ann
+            .project_skip_slot_values(unwrap_inner_from_sort(&nested_col_plan))
+            .is_none());
+        assert!(ann.slot_value_rewrites(&nested_col_plan).is_none());
+
+        // 3e. Negative: shadowable input (ProjectExec emitting value column "p") blocks skip.
+        let shadow_inner = PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                name: "p".to_string(),
+                expression: ProjectionExpression::Literal(Value::Int(42)),
+            }],
+            input: Box::new(scan()),
+        };
+        let shadow_plan = outer_return_p(prop_sort(inner_with_p(shadow_inner)));
+        let ann = PlanMemoryAnnotations::analyze(&shadow_plan, &catalog, &store, true);
+        assert!(ann
+            .project_skip_slot_values(unwrap_inner_from_sort(&shadow_plan))
+            .is_none());
+        assert!(ann.slot_value_rewrites(&shadow_plan).is_none());
+
+        // 4. Spill round-trip preserves full Binding.nodes without Binding.values["p"],
+        //    and Variable("p") returns Value::Null on OPTIONAL MATCH null bindings.
+        let mut node_only = Binding::values(BTreeMap::new());
+        node_only.nodes.insert(
+            "p".to_string(),
+            NodeRecord {
+                id: NodeId(7),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("grp".to_string(), Value::Int(3))]),
+            },
+        );
+        let rt = crate::spill::round_trip_binding_for_tests(&node_only).unwrap();
+        assert!(!rt.values.contains_key("p"));
+        assert_eq!(
+            rt.nodes.get("p").unwrap().properties.get("grp"),
+            Some(&Value::Int(3))
+        );
+        let mut optional_null = Binding::values(BTreeMap::from([("p".to_string(), Value::Null)]));
+        let eval_null = crate::expression::evaluate_projection_expression(
+            &ProjectionExpression::Variable {
+                variable: "p".to_string(),
+            },
+            &catalog,
+            &optional_null,
+        )
+        .unwrap();
+        assert_eq!(eval_null, Value::Null);
+        optional_null.values.clear();
+        assert!(crate::expression::evaluate_projection_expression(
+            &ProjectionExpression::Variable {
+                variable: "p".to_string(),
+            },
+            &catalog,
+            &optional_null,
+        )
+        .is_err());
     }
 }
