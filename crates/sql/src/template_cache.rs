@@ -163,6 +163,7 @@ struct CachedQueryTemplate {
 struct CachedMutationTemplate {
     statement: Arc<PreparedPostgresStatement>,
     query_identity: Arc<OnceLock<Arc<dyn Any + Send + Sync>>>,
+    bound_mutation: Arc<BoundRelationalPlanSlot>,
 }
 
 #[doc(hidden)]
@@ -171,6 +172,7 @@ pub struct PreparedRelationalSql {
     pub template: Arc<PreparedPostgresStatement>,
     pub parse_nanos: u64,
     pub bound_plan: Option<Arc<BoundRelationalPlanSlot>>,
+    pub bound_mutation: Option<Arc<BoundRelationalPlanSlot>>,
 }
 
 impl PreparedRelationalSql {
@@ -229,6 +231,7 @@ impl RelationalPlanTemplateCache {
                     template: Arc::clone(&cached.statement),
                     parse_nanos: 0,
                     bound_plan: Some(Arc::clone(&cached.bound_plan)),
+                    bound_mutation: None,
                 });
             }
             if let Some(cached) = entries.mutations.get(sql) {
@@ -237,6 +240,7 @@ impl RelationalPlanTemplateCache {
                     template: Arc::clone(&cached.statement),
                     parse_nanos: 0,
                     bound_plan: None,
+                    bound_mutation: Some(Arc::clone(&cached.bound_mutation)),
                 });
             }
         }
@@ -261,24 +265,29 @@ impl RelationalPlanTemplateCache {
                 template,
                 parse_nanos,
                 bound_plan: Some(bound_plan),
+                bound_mutation: None,
             })
         } else {
             // Mutations and project-catalog commands must not evict reusable
             // data-query templates from the selected branch's cache.
             entries.queries.record_bypass();
+            let mut bound_mutation = None;
             if matches!(
                 template.statement,
                 SqlStatement::Insert(_) | SqlStatement::Update(_) | SqlStatement::Delete(_)
             ) {
                 if let Some(charge) = mutation_retention::heap_charge(&key, &template) {
+                    let slot = Arc::new(BoundRelationalPlanSlot::default());
                     entries.mutations.insert_weighted(
                         key,
                         Arc::new(CachedMutationTemplate {
                             statement: Arc::clone(&template),
                             query_identity: Arc::new(OnceLock::new()),
+                            bound_mutation: Arc::clone(&slot),
                         }),
                         charge,
                     );
+                    bound_mutation = Some(slot);
                 } else {
                     entries.mutations.record_rejected_admission();
                 }
@@ -287,6 +296,7 @@ impl RelationalPlanTemplateCache {
                 template,
                 parse_nanos,
                 bound_plan: None,
+                bound_mutation,
             })
         }
     }

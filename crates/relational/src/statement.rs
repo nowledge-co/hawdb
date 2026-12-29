@@ -38,7 +38,9 @@ use hawdb_storage::relational::{
 };
 use std::collections::BTreeSet;
 
+mod mutation_template;
 mod numeric;
+pub use mutation_template::compile_prepared_relational_statement_cached;
 
 pub fn compile_relational_statement_sql(
     sql: &str,
@@ -673,7 +675,7 @@ fn compile_relational_mutation(
     })
 }
 
-fn compile_returning(
+pub(super) fn compile_returning(
     columns: &[hawdb_sql::SqlColumnRef],
     table: &str,
     alias: Option<&str>,
@@ -908,7 +910,7 @@ pub(super) fn validate_mutation_column(
     Ok(())
 }
 
-fn compile_comparison_op(op: SqlComparisonOp) -> RelationalComparisonOp {
+pub(super) fn compile_comparison_op(op: SqlComparisonOp) -> RelationalComparisonOp {
     match op {
         SqlComparisonOp::Eq => RelationalComparisonOp::Eq,
         SqlComparisonOp::NotEq => RelationalComparisonOp::NotEq,
@@ -1159,7 +1161,14 @@ fn compile_create_table(
 }
 
 fn materialize_column_default(column: &RelationalColumnSchema) -> Result<RelationalValue> {
-    Ok(match &column.default {
+    materialize_column_default_parts(column.scalar_type, column.default.as_ref())
+}
+
+pub(super) fn materialize_column_default_parts(
+    scalar_type: RelationalScalarType,
+    default: Option<&RelationalColumnDefault>,
+) -> Result<RelationalValue> {
+    Ok(match default {
         None => RelationalValue::Null,
         Some(RelationalColumnDefault::Literal(value)) => value.clone(),
         Some(RelationalColumnDefault::UuidV7) => {
@@ -1171,12 +1180,12 @@ fn materialize_column_default(column: &RelationalColumnSchema) -> Result<Relatio
             crate::query_value::value_to_relational(hawdb_core::sql_timestamp::current_timestamp(
                 *kind,
             )?)?,
-            column.scalar_type,
+            scalar_type,
         )?,
     })
 }
 
-fn bind_relational_value_as(
+pub(super) fn bind_relational_value_as(
     value: &SqlValue,
     parameters: &[Value],
     scalar_type: RelationalScalarType,

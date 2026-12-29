@@ -1450,6 +1450,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
             }),
             parse_nanos: prepared.parse_nanos,
             bound_plan: None,
+            bound_mutation: None,
         };
         let read_modes = transaction_relational_read_modes(runtime, state)?;
         let output =
@@ -1551,8 +1552,8 @@ fn execute_database_transaction_prepared_sql_at_clock(
             create.table.name
         )));
     }
-    let compiled = crate::relational_sql::compile_prepared_relational_statement_with_result(
-        &prepared.template,
+    let compiled = crate::relational_sql::compile_prepared_relational_statement_cached(
+        &prepared,
         parameters,
         &state.relational_state,
     )?;
