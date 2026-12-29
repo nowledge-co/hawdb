@@ -4672,7 +4672,17 @@ impl RelationalState {
                 let primary_key =
                     small_column_positions_with_allocations(&schema, &schema.primary_key, None)?;
                 let key = row_key_with_allocations(&row, primary_key.as_slice(), None)?;
-                let mut prepared_index_inserts: Vec<(String, RelationalKey)> = Vec::new();
+                let mut prepared_index_inserts: Vec<(std::borrow::Cow<'_, str>, RelationalKey)> =
+                    if has_secondary_indexes {
+                        Vec::with_capacity(
+                            schema
+                                .unique_constraints
+                                .len()
+                                .saturating_add(schema.indexes.len()),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                 {
                     let segment = self.segments.get(table).ok_or_else(|| {
                         RelationalError::Schema(format!("missing row segment for table {table}"))
@@ -4705,7 +4715,7 @@ impl RelationalState {
                                     "unique index {name} on table {table} has a duplicate key"
                                 )));
                             }
-                            prepared_index_inserts.push((name, index_key));
+                            prepared_index_inserts.push((std::borrow::Cow::Owned(name), index_key));
                         }
                         for index in &schema.indexes {
                             let positions =
@@ -4746,7 +4756,10 @@ impl RelationalState {
                                         None,
                                     )?
                                 };
-                                prepared_index_inserts.push((index.name.clone(), index_key));
+                                prepared_index_inserts.push((
+                                    std::borrow::Cow::Borrowed(index.name.as_str()),
+                                    index_key,
+                                ));
                             } else {
                                 let index_key = index_storage_key_with_allocations(
                                     &row,
@@ -4754,7 +4767,10 @@ impl RelationalState {
                                     &included_positions,
                                     None,
                                 )?;
-                                prepared_index_inserts.push((index.name.clone(), index_key));
+                                prepared_index_inserts.push((
+                                    std::borrow::Cow::Borrowed(index.name.as_str()),
+                                    index_key,
+                                ));
                             }
                         }
                     }
@@ -4771,35 +4787,21 @@ impl RelationalState {
                     segment.rows.insert(key, row);
                     saved.map_or(InPlaceChangedKey::None, InPlaceChangedKey::One)
                 } else {
-                    let row_key = key.clone();
-                    segment.rows.insert(row_key, row);
-                    let mut applied_count = 0usize;
-                    let mut index_err = None;
-                    for (name, index_key) in &prepared_index_inserts {
-                        let Some(postings) = segment.indexes.get_mut(name) else {
-                            index_err = Some(RelationalError::Corruption(format!(
+                    for (name, _) in &prepared_index_inserts {
+                        if !segment.indexes.contains_key(name.as_ref()) {
+                            return Err(RelationalError::Corruption(format!(
                                 "table {table} is missing materialized index {name}"
                             )));
-                            break;
-                        };
-                        if let Err(err) = postings.insert_posting_with_allocations(
-                            index_key.clone(),
-                            key.clone(),
-                            None,
-                        ) {
-                            index_err = Some(err);
-                            break;
                         }
-                        applied_count += 1;
                     }
-                    if let Some(err) = index_err {
-                        for (name, index_key) in &prepared_index_inserts[..applied_count] {
-                            if let Some(postings) = segment.indexes.get_mut(name) {
-                                postings.remove_posting(index_key, &key);
-                            }
-                        }
-                        segment.rows.remove(&key);
-                        return Err(err);
+                    let row_key = key.clone();
+                    segment.rows.insert(row_key, row);
+                    for (name, index_key) in prepared_index_inserts {
+                        let postings = segment
+                            .indexes
+                            .get_mut(name.as_ref())
+                            .expect("validated materialized index exists");
+                        let _ = postings.insert_posting(index_key, key.clone());
                     }
                     if track_key {
                         InPlaceChangedKey::One(key)
@@ -5097,21 +5099,23 @@ impl RelationalState {
                 };
                 if index_ops.is_empty() {
                     for entry in updates.into_entries() {
+                        let replaced = segment.rows.replace_existing(&entry.new_key, entry.row);
+                        debug_assert!(replaced.is_some());
                         if track_key && matched_count == 1 {
-                            changed_key = InPlaceChangedKey::One(entry.new_key.clone());
+                            changed_key = InPlaceChangedKey::One(entry.new_key);
                         }
-                        segment.rows.insert(entry.new_key, entry.row);
                     }
                 } else {
                     let mut old_rows: Vec<(RelationalKey, RelationalRow)> =
                         Vec::with_capacity(matched_count);
                     for entry in updates.into_entries() {
-                        let k = entry.new_key.clone();
+                        let prev = segment.rows.replace_existing(&entry.new_key, entry.row);
+                        debug_assert!(prev.is_some());
                         if track_key && matched_count == 1 {
-                            changed_key = InPlaceChangedKey::One(k.clone());
+                            changed_key = InPlaceChangedKey::One(entry.new_key.clone());
                         }
-                        if let Some(prev) = segment.rows.insert(entry.new_key, entry.row) {
-                            old_rows.push((k, prev));
+                        if let Some(prev) = prev {
+                            old_rows.push((entry.new_key, prev));
                         }
                     }
                     let mut applied_count = 0usize;
