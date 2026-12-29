@@ -500,7 +500,7 @@ fn require_schema_source(
             (Some(base_schema), Some(schema)) => {
                 let same = match work {
                     Some(work) => root::checkpoint::same_schema(base_schema, schema, work)?,
-                    None => base_schema == schema,
+                    None => root::checkpoint::same_incremental_schema(base_schema, schema),
                 };
                 if !same {
                     return Err(RelationalRowPagePublicationError::Admission(format!(

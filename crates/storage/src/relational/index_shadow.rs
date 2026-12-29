@@ -2685,6 +2685,14 @@ fn digest_with_include_metadata(
                 encoded.push(3);
                 encoded.extend_from_slice(&crate::relational::clock_default_bytes(*kind));
             }
+            // Hash only the immutable structural identity definition so
+            // advancing `next_value` on INSERT does not invalidate index shadows.
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                encoded.push(4);
+                encoded.push(u8::from(spec.always));
+                encoded.extend_from_slice(&spec.start.to_le_bytes());
+                encoded.extend_from_slice(&spec.increment.to_le_bytes());
+            }
         }
     }
     encode_string_list(&mut encoded, &schema.primary_key)?;

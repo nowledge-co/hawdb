@@ -72,10 +72,30 @@ fn same_default(
     right: &Option<RelationalColumnDefault>,
     work: &CheckpointWorkContext,
 ) -> Result<bool> {
-    use RelationalColumnDefault::Literal;
+    use RelationalColumnDefault::{Identity, Literal};
     match (left, right) {
         (Some(Literal(left)), Some(Literal(right))) => same_value(left, right, work),
+        (Some(Identity(left)), Some(Identity(right))) => fixed(work, || {
+            left.always == right.always
+                && left.start == right.start
+                && left.increment == right.increment
+        }),
         _ => fixed(work, || left == right),
+    }
+}
+
+fn same_default_structural(
+    left: &Option<RelationalColumnDefault>,
+    right: &Option<RelationalColumnDefault>,
+) -> bool {
+    use RelationalColumnDefault::Identity;
+    match (left, right) {
+        (Some(Identity(left)), Some(Identity(right))) => {
+            left.always == right.always
+                && left.start == right.start
+                && left.increment == right.increment
+        }
+        _ => left == right,
     }
 }
 
@@ -231,6 +251,29 @@ pub(in crate::relational::row_page::publication) fn same_schema(
     }
     work.checkpoint().map_err(work_error)?;
     Ok(true)
+}
+
+pub(in crate::relational::row_page::publication) fn same_incremental_schema(
+    left: &RelationalTableSchema,
+    right: &RelationalTableSchema,
+) -> bool {
+    left.materialized_view == right.materialized_view
+        && left.name == right.name
+        && left.columns.len() == right.columns.len()
+        && left
+            .columns
+            .iter()
+            .zip(&right.columns)
+            .all(|(left, right)| {
+                left.name == right.name
+                    && left.scalar_type == right.scalar_type
+                    && left.nullable == right.nullable
+                    && same_default_structural(&left.default, &right.default)
+            })
+        && left.primary_key == right.primary_key
+        && left.unique_constraints == right.unique_constraints
+        && left.foreign_keys == right.foreign_keys
+        && left.indexes == right.indexes
 }
 
 fn clone_list<T, U>(

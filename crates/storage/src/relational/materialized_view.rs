@@ -409,7 +409,8 @@ pub(super) fn reject_write(
         | RelationalWrite::BackfillSearchIndexChunk { .. }
         | RelationalWrite::DropMaterializedView { .. }
         | RelationalWrite::DropTable { .. }
-        | RelationalWrite::DropIndex { .. } => return Ok(()),
+        | RelationalWrite::DropIndex { .. }
+        | RelationalWrite::AdvanceIdentity { .. } => return Ok(()),
         RelationalWrite::CreateIndex { table, index } => {
             if let Some(schema) = state.table_schema(table)
                 && schema.materialized_view.is_some()

@@ -1066,7 +1066,7 @@ fn collect_expression_hydration_columns(
             }
         }
         Expr {
-            kind: ExprKind::Value(_) | ExprKind::CurrentTimestamp(_),
+            kind: ExprKind::Value(_) | ExprKind::Default | ExprKind::CurrentTimestamp(_),
             ..
         } => {}
         Expr {

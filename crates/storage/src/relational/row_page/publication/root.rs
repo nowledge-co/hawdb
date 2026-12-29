@@ -391,14 +391,14 @@ pub(super) fn write_root_artifacts(
             (Some(base_table), Some(schema)) => {
                 let same = match &writer.work {
                     Some(work) => checkpoint::same_schema(&base_table.schema, schema, work)?,
-                    None => base_table.schema == *schema,
+                    None => checkpoint::same_incremental_schema(&base_table.schema, schema),
                 };
                 if !same {
                     return Err(RelationalRowPagePublicationError::Admission(format!(
                         "table {table_name} schema changed during incremental row-page publication"
                     )));
                 }
-                &base_table.schema
+                schema
             }
             (Some(base_table), _) => &base_table.schema,
             (None, Some(schema)) => schema,

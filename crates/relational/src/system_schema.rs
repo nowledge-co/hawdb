@@ -399,7 +399,10 @@ pub fn validate_system_schema_registry(registry: &SchemaMigrationRegistry) -> Re
 #[doc(hidden)]
 pub fn statement_writes_system_schema_registry(statement: &SqlStatement) -> bool {
     let table = match statement {
-        SqlStatement::Insert(statement) => Some(&statement.table),
+        SqlStatement::Insert(statement)
+        | SqlStatement::InsertOverriding {
+            insert: statement, ..
+        } => Some(&statement.table),
         SqlStatement::Update(statement) => Some(&statement.table),
         SqlStatement::Delete(statement) => Some(&statement.table),
         SqlStatement::CreateTable(statement) => Some(&statement.table),

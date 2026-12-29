@@ -202,22 +202,60 @@ pub fn bind_relational_value(value: SqlValue, parameters: &[Value]) -> Result<Re
 #[doc(hidden)]
 pub fn compile_column(column: SqlColumnDefinition) -> Result<RelationalColumnSchema> {
     let scalar_type = compile_data_type(column.data_type);
+    let default = column
+        .default
+        .map(|default| match default {
+            SqlColumnDefault::Literal(value) => {
+                compile_schema_value(value, scalar_type).map(RelationalColumnDefault::Literal)
+            }
+            SqlColumnDefault::UuidV7 => Ok(RelationalColumnDefault::UuidV7),
+            SqlColumnDefault::CurrentTimestamp(kind) => {
+                Ok(RelationalColumnDefault::CurrentTimestamp(kind))
+            }
+            SqlColumnDefault::Identity(spec) => {
+                if scalar_type != RelationalScalarType::BigInt {
+                    return Err(HawDBError::Semantic(format!(
+                        "identity column {} must be BIGINT",
+                        column.name
+                    )));
+                }
+                if column.nullable {
+                    return Err(HawDBError::Semantic(format!(
+                        "identity column {} must be NOT NULL",
+                        column.name
+                    )));
+                }
+                if spec.increment == 0 {
+                    return Err(HawDBError::Semantic("INCREMENT must not be zero".into()));
+                }
+                if spec.increment > 0 && spec.start < 1 {
+                    return Err(HawDBError::Semantic(format!(
+                        "START value ({}) cannot be less than minimum value (1)",
+                        spec.start
+                    )));
+                }
+                if spec.increment < 0 && spec.start > -1 {
+                    return Err(HawDBError::Semantic(format!(
+                        "START value ({}) cannot be greater than maximum value (-1)",
+                        spec.start
+                    )));
+                }
+                Ok(RelationalColumnDefault::Identity(
+                    hawdb_storage::relational::RelationalIdentitySpec {
+                        always: spec.always,
+                        start: spec.start,
+                        increment: spec.increment,
+                        next_value: Some(spec.start),
+                    },
+                ))
+            }
+        })
+        .transpose()?;
     Ok(RelationalColumnSchema {
         name: column.name,
         scalar_type,
         nullable: column.nullable,
-        default: column
-            .default
-            .map(|default| match default {
-                SqlColumnDefault::Literal(value) => {
-                    compile_schema_value(value, scalar_type).map(RelationalColumnDefault::Literal)
-                }
-                SqlColumnDefault::UuidV7 => Ok(RelationalColumnDefault::UuidV7),
-                SqlColumnDefault::CurrentTimestamp(kind) => {
-                    Ok(RelationalColumnDefault::CurrentTimestamp(kind))
-                }
-            })
-            .transpose()?,
+        default,
     })
 }
 

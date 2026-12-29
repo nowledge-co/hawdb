@@ -88,7 +88,9 @@ fn collect_statement_parameters(statement: &SqlStatement, positions: &mut BTreeS
         | SqlStatement::AlterTableRenameTable(_)
         | SqlStatement::AlterTableRenameColumn(_)
         | SqlStatement::AlterTableDropColumn(_) => {}
-        SqlStatement::Insert(insert) => collect_insert_parameters(insert, positions),
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
+            collect_insert_parameters(insert, positions)
+        }
         SqlStatement::Update(update) => collect_update_parameters(update, positions),
         SqlStatement::Delete(delete) => collect_delete_parameters(delete, positions),
         SqlStatement::CreateTable(create) => {

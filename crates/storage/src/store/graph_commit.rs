@@ -5398,6 +5398,7 @@ fn collect_relational_version_writes(
             | RelationalWrite::DropMaterializedView { .. }
             | RelationalWrite::DropTable { .. }
             | RelationalWrite::DropIndex { .. }
+            | RelationalWrite::AdvanceIdentity { .. }
             | RelationalWrite::AddColumn { .. }
             | RelationalWrite::RenameTable { .. }
             | RelationalWrite::RenameColumn { .. }

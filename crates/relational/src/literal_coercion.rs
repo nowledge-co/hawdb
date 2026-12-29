@@ -94,7 +94,9 @@ pub(crate) fn coerce_mutation<'a>(
     parameters: &[Value],
 ) -> Result<Cow<'a, SqlStatement>> {
     let table = match statement {
-        SqlStatement::Insert(insert) => &insert.table,
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
+            &insert.table
+        }
         SqlStatement::Update(update) => &update.table,
         SqlStatement::Delete(delete) => &delete.table,
         _ => return Ok(Cow::Borrowed(statement)),
@@ -137,7 +139,7 @@ fn mutation_expression_needed(
             })
     }
     match statement {
-        SqlStatement::Insert(insert) => {
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
             if insert
                 .rows
                 .iter()
@@ -182,7 +184,7 @@ fn mutation_expressions_mut(statement: &mut SqlStatement) -> Vec<&mut Expr> {
             })
     }
     match statement {
-        SqlStatement::Insert(insert) => {
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
             let mut expressions = insert
                 .rows
                 .iter_mut()

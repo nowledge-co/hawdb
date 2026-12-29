@@ -375,133 +375,10 @@ fn compile_relational_mutation(
     state: &RelationalState,
 ) -> Result<CompiledRelationalStatement> {
     let statement = &*crate::literal_coercion::coerce_mutation(statement, state, parameters)?;
-    let (write, returning) = match statement {
-        SqlStatement::Insert(insert) => {
-            reject_non_public_schema(insert.table.schema.as_deref())?;
-            let schema = state.table_schema(&insert.table.name).ok_or_else(|| {
-                HawDBError::Semantic(format!("unknown relational table {}", insert.table.name))
-            })?;
-            let returning = compile_returning(
-                &insert.returning,
-                &insert.table.name,
-                None,
-                schema,
-                "INSERT",
-            )?;
-            let rows = if insert.columns.is_empty() {
-                let arity = insert.rows.first().map_or(0, Vec::len);
-                if insert.rows.is_empty()
-                    || insert.rows.iter().any(|row| row.len() != arity)
-                    || arity > schema.columns.len()
-                {
-                    return Err(HawDBError::Semantic(format!(
-                        "INSERT VALUES arity does not match columns of table {}",
-                        schema.name
-                    )));
-                }
-                let mut rows = Vec::with_capacity(insert.rows.len());
-                for values in &insert.rows {
-                    let mut row = Vec::with_capacity(schema.columns.len());
-                    for (position, value) in values.iter().enumerate() {
-                        let column = &schema.columns[position];
-                        row.push(
-                            bind_relational_value_as(value, parameters, column.scalar_type)
-                                .map_err(|error| {
-                                    HawDBError::Semantic(format!(
-                                        "failed to bind INSERT column {}: {error}",
-                                        column.name
-                                    ))
-                                })?,
-                        );
-                    }
-                    for column in &schema.columns[values.len()..] {
-                        row.push(materialize_column_default(column)?);
-                    }
-                    rows.push(RelationalRow::new(row));
-                }
-                rows
-            } else {
-                let positions = crate::insert_column_positions(
-                    &insert.columns,
-                    &insert.rows,
-                    &schema.name,
-                    &schema.columns,
-                )?;
-                let mut rows = Vec::with_capacity(insert.rows.len());
-                for values in &insert.rows {
-                    let mut row = schema
-                        .columns
-                        .iter()
-                        .map(materialize_column_default)
-                        .collect::<Result<Vec<_>>>()?;
-                    for (position, value) in positions.iter().zip(values) {
-                        let column_name = &schema.columns[*position].name;
-                        row[*position] = bind_relational_value_as(
-                            value,
-                            parameters,
-                            schema.columns[*position].scalar_type,
-                        )
-                        .map_err(|error| {
-                            HawDBError::Semantic(format!(
-                                "failed to bind INSERT column {column_name}: {error}"
-                            ))
-                        })?;
-                    }
-                    rows.push(RelationalRow::new(row));
-                }
-                rows
-            };
-            let write = if let Some(conflict) = &insert.on_conflict {
-                let action = match &conflict.action {
-                    SqlConflictAction::DoNothing => RelationalConflictAction::DoNothing,
-                    SqlConflictAction::DoUpdate(assignments) => {
-                        let mut compiled = Vec::with_capacity(assignments.len());
-                        for assignment in assignments {
-                            let value = match &assignment.value {
-                                SqlAssignmentValue::Column(column)
-                                    if column.qualifier.as_deref() == Some("excluded") =>
-                                {
-                                    RelationalUpsertValue::ExcludedColumn(column.name.clone())
-                                }
-                                SqlAssignmentValue::Column(_) => {
-                                    return Err(HawDBError::Semantic(
-                                        "ON CONFLICT assignments only support EXCLUDED columns"
-                                            .to_string(),
-                                    ));
-                                }
-                                SqlAssignmentValue::Value(value) => RelationalUpsertValue::Value(
-                                    bind_relational_value(value.clone(), parameters)?,
-                                ),
-                                SqlAssignmentValue::Expression(_)
-                                | SqlAssignmentValue::Arithmetic { .. } => {
-                                    return Err(HawDBError::Semantic(
-                                        "ON CONFLICT assignments do not support arithmetic expressions"
-                                            .to_string(),
-                                    ));
-                                }
-                            };
-                            compiled.push(RelationalUpsertAssignment {
-                                column: assignment.column.clone(),
-                                value,
-                            });
-                        }
-                        RelationalConflictAction::Update(compiled)
-                    }
-                };
-                RelationalWrite::Upsert {
-                    table: insert.table.name.clone(),
-                    rows,
-                    conflict_columns: conflict.columns.clone(),
-                    action,
-                }
-            } else {
-                RelationalWrite::Insert {
-                    table: insert.table.name.clone(),
-                    rows,
-                    mode: RelationalInsertMode::Error,
-                }
-            };
-            (write, returning)
+    let (writes, returning) = match statement {
+        SqlStatement::Insert(insert) => compile_insert_writes(insert, None, parameters, state)?,
+        SqlStatement::InsertOverriding { insert, overriding } => {
+            compile_insert_writes(insert, Some(*overriding), parameters, state)?
         }
         SqlStatement::Delete(delete) => {
             reject_non_public_schema(delete.table.schema.as_deref())?;
@@ -522,7 +399,7 @@ fn compile_relational_mutation(
                 "DELETE",
             )?;
             (
-                RelationalWrite::DeleteWhere {
+                vec![RelationalWrite::DeleteWhere {
                     table: delete.table.name.clone(),
                     predicate: compile_mutation_predicate(
                         selection,
@@ -531,7 +408,7 @@ fn compile_relational_mutation(
                         delete.alias.as_deref(),
                         &delete.table.name,
                     )?,
-                },
+                }],
                 returning,
             )
         }
@@ -561,6 +438,15 @@ fn compile_relational_mutation(
                         schema.name, assignment.column
                     ))
                 })?;
+                if matches!(
+                    schema.columns[position].default,
+                    Some(RelationalColumnDefault::Identity(spec)) if spec.always
+                ) {
+                    return Err(HawDBError::Semantic(format!(
+                        "column \"{}\" can only be updated to DEFAULT",
+                        assignment.column
+                    )));
+                }
                 let target_type = schema.columns[position].scalar_type;
                 let value = match &assignment.value {
                     SqlAssignmentValue::Expression(expression) => {
@@ -635,7 +521,7 @@ fn compile_relational_mutation(
                 });
             }
             (
-                RelationalWrite::UpdateWhere {
+                vec![RelationalWrite::UpdateWhere {
                     table: update.table.name.clone(),
                     assignments,
                     predicate: compile_mutation_predicate(
@@ -645,7 +531,7 @@ fn compile_relational_mutation(
                         update.alias.as_deref(),
                         &update.table.name,
                     )?,
-                },
+                }],
                 returning,
             )
         }
@@ -671,11 +557,293 @@ fn compile_relational_mutation(
         }
     };
     Ok(CompiledRelationalStatement {
-        transaction: RelationalTransaction {
-            writes: vec![write],
-        },
+        transaction: RelationalTransaction { writes },
         returning,
     })
+}
+
+struct IdentityAllocator {
+    column_name: String,
+    always: bool,
+    increment: i64,
+    next_value: Option<i64>,
+    allocated: bool,
+}
+
+fn is_sql_default_value(value: &SqlValue) -> bool {
+    matches!(value, SqlValue::Expression(expr) if matches!(expr.kind, ExprKind::Default))
+}
+
+fn allocate_identity_value(allocator: &mut IdentityAllocator) -> Result<RelationalValue> {
+    let Some(current) = allocator.next_value else {
+        let bound = if allocator.increment > 0 {
+            "maximum"
+        } else {
+            "minimum"
+        };
+        return Err(HawDBError::Semantic(format!(
+            "nextval: reached {bound} value of identity sequence for column \"{}\"",
+            allocator.column_name
+        )));
+    };
+    allocator.next_value = current.checked_add(allocator.increment);
+    allocator.allocated = true;
+    Ok(RelationalValue::BigInt(current))
+}
+
+fn materialize_column_default_with_identity(
+    position: usize,
+    column: &RelationalColumnSchema,
+    allocators: &mut std::collections::BTreeMap<usize, IdentityAllocator>,
+) -> Result<RelationalValue> {
+    if let Some(allocator) = allocators.get_mut(&position) {
+        return allocate_identity_value(allocator);
+    }
+    materialize_column_default(column)
+}
+
+fn compile_insert_writes(
+    insert: &hawdb_sql::InsertStatement,
+    overriding: Option<hawdb_sql::SqlInsertOverriding>,
+    parameters: &[Value],
+    state: &RelationalState,
+) -> Result<(Vec<RelationalWrite>, Option<RelationalReturningProjection>)> {
+    reject_non_public_schema(insert.table.schema.as_deref())?;
+    let schema = state.table_schema(&insert.table.name).ok_or_else(|| {
+        HawDBError::Semantic(format!("unknown relational table {}", insert.table.name))
+    })?;
+    let returning = compile_returning(
+        &insert.returning,
+        &insert.table.name,
+        None,
+        schema,
+        "INSERT",
+    )?;
+    let mut allocators = std::collections::BTreeMap::new();
+    for (position, column) in schema.columns.iter().enumerate() {
+        if let Some(RelationalColumnDefault::Identity(spec)) = column.default {
+            allocators.insert(
+                position,
+                IdentityAllocator {
+                    column_name: column.name.clone(),
+                    always: spec.always,
+                    increment: spec.increment,
+                    next_value: spec.next_value,
+                    allocated: false,
+                },
+            );
+        }
+    }
+    let rows = if insert.columns.is_empty() && insert.rows.is_empty() {
+        // `INSERT INTO table DEFAULT VALUES`
+        let mut row = Vec::with_capacity(schema.columns.len());
+        for (position, column) in schema.columns.iter().enumerate() {
+            row.push(materialize_column_default_with_identity(
+                position,
+                column,
+                &mut allocators,
+            )?);
+        }
+        vec![RelationalRow::new(row)]
+    } else if insert.columns.is_empty() {
+        let arity = insert.rows.first().map_or(0, Vec::len);
+        if insert.rows.is_empty()
+            || insert.rows.iter().any(|row| row.len() != arity)
+            || arity > schema.columns.len()
+        {
+            return Err(HawDBError::Semantic(format!(
+                "INSERT VALUES arity does not match columns of table {}",
+                schema.name
+            )));
+        }
+        let mut rows = Vec::with_capacity(insert.rows.len());
+        for values in &insert.rows {
+            let mut row = Vec::with_capacity(schema.columns.len());
+            for (position, value) in values.iter().enumerate() {
+                let column = &schema.columns[position];
+                if is_sql_default_value(value) {
+                    row.push(materialize_column_default_with_identity(
+                        position,
+                        column,
+                        &mut allocators,
+                    )?);
+                } else if let Some(allocator) = allocators.get_mut(&position) {
+                    match overriding {
+                        Some(hawdb_sql::SqlInsertOverriding::UserValue) => {
+                            row.push(allocate_identity_value(allocator)?);
+                        }
+                        None if allocator.always => {
+                            return Err(HawDBError::Semantic(format!(
+                                "cannot insert a non-DEFAULT value into column \"{}\": column \"{}\" is an identity column defined as GENERATED ALWAYS",
+                                column.name, column.name
+                            )));
+                        }
+                        _ => {
+                            row.push(
+                                bind_relational_value_as(value, parameters, column.scalar_type)
+                                    .map_err(|error| {
+                                        HawDBError::Semantic(format!(
+                                            "failed to bind INSERT column {}: {error}",
+                                            column.name
+                                        ))
+                                    })?,
+                            );
+                        }
+                    }
+                } else {
+                    row.push(
+                        bind_relational_value_as(value, parameters, column.scalar_type).map_err(
+                            |error| {
+                                HawDBError::Semantic(format!(
+                                    "failed to bind INSERT column {}: {error}",
+                                    column.name
+                                ))
+                            },
+                        )?,
+                    );
+                }
+            }
+            for (offset, column) in schema.columns[values.len()..].iter().enumerate() {
+                row.push(materialize_column_default_with_identity(
+                    values.len() + offset,
+                    column,
+                    &mut allocators,
+                )?);
+            }
+            rows.push(RelationalRow::new(row));
+        }
+        rows
+    } else {
+        let positions = crate::insert_column_positions(
+            &insert.columns,
+            &insert.rows,
+            &schema.name,
+            &schema.columns,
+        )?;
+        let mut rows = Vec::with_capacity(insert.rows.len());
+        for values in &insert.rows {
+            let mut explicit = vec![false; schema.columns.len()];
+            for (position, value) in positions.iter().zip(values) {
+                if !is_sql_default_value(value) {
+                    explicit[*position] = true;
+                }
+            }
+            let mut row = Vec::with_capacity(schema.columns.len());
+            for (position, column) in schema.columns.iter().enumerate() {
+                if explicit[position]
+                    && !(overriding == Some(hawdb_sql::SqlInsertOverriding::UserValue)
+                        && allocators.contains_key(&position))
+                {
+                    row.push(RelationalValue::Null);
+                } else {
+                    row.push(materialize_column_default_with_identity(
+                        position,
+                        column,
+                        &mut allocators,
+                    )?);
+                }
+            }
+            for (position, value) in positions.iter().zip(values) {
+                if is_sql_default_value(value) {
+                    continue;
+                }
+                let column = &schema.columns[*position];
+                if let Some(allocator) = allocators.get(position) {
+                    if overriding == Some(hawdb_sql::SqlInsertOverriding::UserValue) {
+                        continue;
+                    }
+                    if allocator.always
+                        && overriding != Some(hawdb_sql::SqlInsertOverriding::SystemValue)
+                    {
+                        return Err(HawDBError::Semantic(format!(
+                            "cannot insert a non-DEFAULT value into column \"{}\": column \"{}\" is an identity column defined as GENERATED ALWAYS",
+                            column.name, column.name
+                        )));
+                    }
+                }
+                row[*position] = bind_relational_value_as(value, parameters, column.scalar_type)
+                    .map_err(|error| {
+                        HawDBError::Semantic(format!(
+                            "failed to bind INSERT column {}: {error}",
+                            column.name
+                        ))
+                    })?;
+            }
+            rows.push(RelationalRow::new(row));
+        }
+        rows
+    };
+    let primary_write = if let Some(conflict) = &insert.on_conflict {
+        let action = match &conflict.action {
+            SqlConflictAction::DoNothing => RelationalConflictAction::DoNothing,
+            SqlConflictAction::DoUpdate(assignments) => {
+                let mut compiled = Vec::with_capacity(assignments.len());
+                for assignment in assignments {
+                    if let Some(position) = schema.column_position(&assignment.column)
+                        && matches!(
+                            schema.columns[position].default,
+                            Some(RelationalColumnDefault::Identity(spec)) if spec.always
+                        )
+                    {
+                        return Err(HawDBError::Semantic(format!(
+                            "column \"{}\" can only be updated to DEFAULT",
+                            assignment.column
+                        )));
+                    }
+                    let value = match &assignment.value {
+                        SqlAssignmentValue::Column(column)
+                            if column.qualifier.as_deref() == Some("excluded") =>
+                        {
+                            RelationalUpsertValue::ExcludedColumn(column.name.clone())
+                        }
+                        SqlAssignmentValue::Column(_) => {
+                            return Err(HawDBError::Semantic(
+                                "ON CONFLICT assignments only support EXCLUDED columns".to_string(),
+                            ));
+                        }
+                        SqlAssignmentValue::Value(value) => RelationalUpsertValue::Value(
+                            bind_relational_value(value.clone(), parameters)?,
+                        ),
+                        SqlAssignmentValue::Expression(_)
+                        | SqlAssignmentValue::Arithmetic { .. } => {
+                            return Err(HawDBError::Semantic(
+                                "ON CONFLICT assignments do not support arithmetic expressions"
+                                    .to_string(),
+                            ));
+                        }
+                    };
+                    compiled.push(RelationalUpsertAssignment {
+                        column: assignment.column.clone(),
+                        value,
+                    });
+                }
+                RelationalConflictAction::Update(compiled)
+            }
+        };
+        RelationalWrite::Upsert {
+            table: insert.table.name.clone(),
+            rows,
+            conflict_columns: conflict.columns.clone(),
+            action,
+        }
+    } else {
+        RelationalWrite::Insert {
+            table: insert.table.name.clone(),
+            rows,
+            mode: RelationalInsertMode::Error,
+        }
+    };
+    let mut writes = vec![primary_write];
+    for allocator in allocators.into_values() {
+        if allocator.allocated {
+            writes.push(RelationalWrite::AdvanceIdentity {
+                table: insert.table.name.clone(),
+                column: allocator.column_name,
+                next_value: allocator.next_value,
+            });
+        }
+    }
+    Ok((writes, returning))
 }
 
 pub(super) fn compile_returning(
@@ -1185,6 +1353,11 @@ pub(super) fn materialize_column_default_parts(
             )?)?,
             scalar_type,
         )?,
+        Some(RelationalColumnDefault::Identity(_)) => {
+            return Err(HawDBError::Execution(
+                "identity column requires sequence allocation during INSERT".to_string(),
+            ));
+        }
     })
 }
 

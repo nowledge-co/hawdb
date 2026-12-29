@@ -358,6 +358,17 @@ impl CompiledMutationTemplate {
                 let schema = state.table_schema(&insert.table.name).ok_or_else(|| {
                     HawDBError::Semantic(format!("unknown relational table {}", insert.table.name))
                 })?;
+                if insert.rows.is_empty()
+                    || schema
+                        .columns
+                        .iter()
+                        .any(|col| matches!(col.default, Some(RelationalColumnDefault::Identity(_))))
+                    || insert.rows.iter().flatten().any(|v| {
+                        matches!(v, SqlValue::Expression(e) if matches!(e.kind, ExprKind::Default))
+                    })
+                {
+                    return Ok(None);
+                }
                 let returning = compile_returning(
                     &insert.returning,
                     &insert.table.name,
@@ -511,6 +522,16 @@ impl CompiledMutationTemplate {
                 let schema = state.table_schema(&update.table.name).ok_or_else(|| {
                     HawDBError::Semantic(format!("unknown relational table {}", update.table.name))
                 })?;
+                if update.assignments.iter().any(|assignment| {
+                    schema.column_position(&assignment.column).is_some_and(|p| {
+                        matches!(
+                            schema.columns[p].default,
+                            Some(RelationalColumnDefault::Identity(spec)) if spec.always
+                        )
+                    })
+                }) {
+                    return Ok(None);
+                }
                 let selection = update.selection.as_ref().ok_or_else(|| {
                     HawDBError::Semantic(
                         "unbounded relational UPDATE requires an explicit qualified workflow"
@@ -1689,7 +1710,7 @@ fn estimate_template_bytes(kind: &MutationTemplateKind) -> usize {
             | ExprKind::IsNull {
                 expression: inner, ..
             } => expr_bytes(inner),
-            ExprKind::CurrentTimestamp(_) => 0,
+            ExprKind::CurrentTimestamp(_) | ExprKind::Default => 0,
             ExprKind::Function {
                 name,
                 arguments,

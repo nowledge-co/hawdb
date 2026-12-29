@@ -99,6 +99,7 @@ mod graph_match_reads;
 mod graph_meta;
 mod graph_query_streaming_memory;
 mod hidden_row_id;
+mod identity_columns;
 mod identity_group_keys;
 #[cfg(feature = "test-support")]
 pub(super) mod immutable_retirement_reads;

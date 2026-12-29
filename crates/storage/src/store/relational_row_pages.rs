@@ -405,10 +405,16 @@ impl GraphStore {
                 .push(change);
         }
         // An insert followed by deletion can leave no row changes while still
-        // advancing the allocation fence. Publish that metadata at checkpoint.
+        // advancing the hidden row-id fence or identity sequence state. Publish
+        // that metadata at checkpoint.
         for table in &base_manifest.tables {
+            let schema_metadata_changed = self
+                .relational_state
+                .table_schema(&table.table)
+                .is_some_and(|current| current != &table.schema);
             if !is_rewritten(&table.table)
-                && self.relational_state.last_row_id(&table.table) != table.last_row_id
+                && (self.relational_state.last_row_id(&table.table) != table.last_row_id
+                    || schema_metadata_changed)
             {
                 changes_by_table.entry(table.table.clone()).or_default();
             }
@@ -520,6 +526,14 @@ impl GraphStore {
                     )
                 })?;
             plan.delta.last_row_id = self.relational_state.last_row_id(&table);
+            if base_manifest
+                .tables
+                .binary_search_by(|candidate| candidate.table.cmp(&table))
+                .ok()
+                .is_some_and(|index| base_manifest.tables[index].schema != *schema)
+            {
+                plan.delta.schema = Some(schema.clone());
+            }
             deltas.push(plan.delta);
         }
         for table in rewritten.into_iter().flatten() {
