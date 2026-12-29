@@ -2194,3 +2194,46 @@ fn list_quantifiers_and_opt_in_bounded_paths() {
         assert!(matches!(err, HawDBError::Semantic(_)), "{query}: {err}");
     }
 }
+
+#[test]
+fn bind_projection_preserves_imports_slots_duplicate_names_and_errors() {
+    let params = BTreeMap::new();
+
+    // 1. Multi-clause WITH + OPTIONAL MATCH + aggregation + ORDER BY + composed return.
+    let plan = plan_pipeline_query(
+        "MATCH (a:Person) WHERE a.active = true WITH a, a.name AS nm OPTIONAL MATCH (a)-[r:LIKES]->(p:Post) WHERE p.score > 5 RETURN nm, count(p) AS posts, count(p) + 1 AS posts_plus, collect(p.title) AS titles ORDER BY posts DESC",
+        &params,
+    )
+    .unwrap();
+    let rendered = format!("{plan:?}");
+    assert!(rendered.contains("posts_plus"), "{rendered}");
+    assert!(rendered.contains("titles"), "{rendered}");
+    assert!(rendered.contains("Sort"), "{rendered}");
+
+    // 2. Duplicate projected names disable slot folding via `names_eq` returning false.
+    let dup =
+        plan_pipeline_query("MATCH (a:Person) WITH DISTINCT a, a AS a RETURN a", &params).unwrap();
+    let dup_rendered = format!("{dup:?}");
+    assert!(dup_rendered.contains("Distinct {"), "{dup_rendered}");
+    assert!(!dup_rendered.contains("DistinctSlots"), "{dup_rendered}");
+
+    // 3. `imports::for_returns` still rewrites metadata properties on imported graph columns.
+    let meta = plan_pipeline_query(
+        "UNWIND [] AS n MATCH (n) WITH n RETURN n._id AS id",
+        &params,
+    )
+    .unwrap();
+    let meta_rendered = format!("{meta:?}");
+    assert!(meta_rendered.contains("Property"), "{meta_rendered}");
+
+    // 4. `try_for_each_expression` preserves relationship-list rejection on every return shape.
+    let err = plan_pipeline_query(
+        "MATCH (a:N)-[rs:T*1..2]->(b:N) RETURN rs.weight AS w",
+        &params,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("relationship list 'rs'"),
+        "unexpected error: {err}"
+    );
+}

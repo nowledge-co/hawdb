@@ -229,6 +229,18 @@ impl Scope {
             .is_some_and(|kind| !matches!(kind, BindingType::UnmaterializedPath))
     }
 
+    fn has_graph_imports(&self) -> bool {
+        self.0.values().any(|binding| {
+            matches!(
+                binding,
+                BindingType::Graph {
+                    column: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
     fn imports(&self) -> Vec<GraphBindingImport> {
         self.0
             .iter()
@@ -1997,9 +2009,9 @@ fn bind_projection(
     } else {
         plan_return_items_with_columns(&graph, &columns, &projection.items, parameters)?
     };
-    for expression in planned.expressions() {
-        reject_relationship_list_ops_in_expression(expression, scope)?;
-    }
+    planned.try_for_each_expression(|expression| {
+        reject_relationship_list_ops_in_expression(expression, scope)
+    })?;
     let names = unique_projection_names(planned.names());
     let slots = graph_slots::slot_names(&planned, scope, projection, &names, with_clause);
     let mut output_scope = Scope::default();
@@ -2151,7 +2163,9 @@ fn bind_projection(
         let mut predicate_scope = output_scope.clone();
         predicate_scope.materialized();
         let predicate = bind_predicate(&predicate.kind, &predicate_scope, parameters)?;
-        output = imports::restore(output, &output_scope, &imports::for_predicate(&predicate));
+        if output_scope.has_graph_imports() {
+            output = imports::restore(output, &output_scope, &imports::for_predicate(&predicate));
+        }
         output = LogicalPlan::Filter {
             predicate,
             input: Box::new(output),
@@ -2173,11 +2187,13 @@ fn bind_projection(
         }
     }
     if !graph_keys.is_empty() {
-        let mut needed = BTreeSet::new();
-        for key in &mut graph_keys {
-            needed.extend(imports::for_expression(&mut key.expression, &output_scope)?);
+        if output_scope.has_graph_imports() {
+            let mut needed = BTreeSet::new();
+            for key in &mut graph_keys {
+                needed.extend(imports::for_expression(&mut key.expression, &output_scope)?);
+            }
+            output = imports::restore(output, &output_scope, &needed);
         }
-        output = imports::restore(output, &output_scope, &needed);
         output = LogicalPlan::Project {
             items: names
                 .iter()
