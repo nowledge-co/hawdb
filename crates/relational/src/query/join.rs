@@ -37,7 +37,7 @@ pub(super) fn bound_row_resident_bytes(row: &BoundRow<'_>) -> usize {
     std::mem::size_of::<BoundRow<'_>>()
         .saturating_add(
             row.bindings
-                .len()
+                .extra_capacity()
                 .saturating_mul(std::mem::size_of::<Binding<'_>>()),
         )
         .saturating_add(
@@ -157,7 +157,7 @@ pub(super) fn null_extended_tree_row<'a>(
     node: &'a RelationalPhysicalJoinNode,
     state: &'a RelationalState,
 ) -> Result<BoundRow<'a>> {
-    let mut bindings = Vec::new();
+    let mut bindings = super::BoundRowBindings::new();
     let mut error = None;
     node.visit_relations(&mut |relation| {
         if error.is_some() {

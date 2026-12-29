@@ -59,11 +59,9 @@ pub(super) fn hash_join_spill_locator(
     RelationalRowSetLocator::decode_hash_spill_record(payload)
 }
 
+#[inline]
 fn combine_bound_rows<'a>(left_row: &BoundRow<'a>, right_row: &BoundRow<'a>) -> BoundRow<'a> {
-    let mut bindings = Vec::with_capacity(left_row.bindings.len() + right_row.bindings.len());
-    bindings.extend(left_row.bindings.iter().cloned());
-    bindings.extend(right_row.bindings.iter().cloned());
-    BoundRow { bindings }
+    BoundRow::combine(left_row, right_row)
 }
 
 pub(super) fn visit_hash_join_candidate<'a>(
@@ -225,7 +223,7 @@ fn bound_row_memory_bytes(row: &BoundRow<'_>) -> usize {
     row.bindings.iter().fold(
         std::mem::size_of::<BoundRow<'_>>().saturating_add(
             row.bindings
-                .len()
+                .extra_capacity()
                 .saturating_mul(std::mem::size_of::<super::Binding<'_>>()),
         ),
         |acc, binding| {
