@@ -325,6 +325,10 @@ fn fused_resident_node_scan_aggregate_matches_source_and_accounts_memory() {
         ) -> Result<BatchControl> {
             panic!("fused resident node-scan aggregate must not call source.execute");
         }
+
+        fn allows_fused_resident_node_scan(&self) -> bool {
+            true
+        }
     }
 
     let mut cat = Catalog::default();
@@ -553,4 +557,114 @@ fn fused_resident_node_scan_aggregate_matches_source_and_accounts_memory() {
     let (cancel_res, cancel_used, _, _) = run_case(true, &mem, Some(&stopped));
     assert!(matches!(cancel_res, Err(HawDBError::RuntimeTaskStopped(_))));
     assert_eq!(cancel_used, 0);
+
+    // 4. QueryExecutionObserver / EXPLAIN ANALYZE records child scan actual_rows.
+    {
+        let ledger = QueryMemoryLedger::new(mem.query_memory_bytes);
+        let observer = crate::observer::QueryExecutionObserver::new(&scan_plan);
+        let ctx = BlockingExecutionContext {
+            catalog: &cat,
+            memory: &mem,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: Some(&fixture as &dyn crate::store::GraphExecutionRead),
+        };
+        let mut source = PanicIfCalled;
+        stream_grouped_aggregate_batches(
+            &scan_plan,
+            &group_keys,
+            &items,
+            GraphGroupKeys::Values,
+            &mut source,
+            ctx,
+            ExecutionLimit::unlimited(),
+            &mut |_| Ok(BatchControl::Continue),
+        )
+        .unwrap();
+        let reports = observer.into_reports();
+        assert_eq!(reports.operator_cardinality.len(), 1);
+        assert_eq!(
+            reports.operator_cardinality[0].actual_rows,
+            Some(nodes.len())
+        );
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    // 5. NodeProjectionScanExec missing a referenced property in `required_properties`
+    //    must fall back to `source.execute` instead of reading unprojected attributes.
+    {
+        struct CountingSource {
+            calls: usize,
+            allow_fused: bool,
+        }
+        impl BindingBatchSource for CountingSource {
+            fn execute(
+                &mut self,
+                _: &PhysicalPlan,
+                _: ExecutionLimit,
+                _: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                self.calls += 1;
+                Ok(BatchControl::Continue)
+            }
+
+            fn allows_fused_resident_node_scan(&self) -> bool {
+                self.allow_fused
+            }
+        }
+        let partial_proj_plan = PhysicalPlan::NodeProjectionScanExec {
+            variable: "p".to_string(),
+            label: "Person".to_string(),
+            access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+            required_properties: vec!["grp".to_string()], // omits "tag"
+            predicate: None,
+            items: Vec::new(),
+        };
+        let ledger = QueryMemoryLedger::new(mem.query_memory_bytes);
+        let observer = crate::observer::NoopExecutionObserver;
+        let ctx = BlockingExecutionContext {
+            catalog: &cat,
+            memory: &mem,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: Some(&fixture as &dyn crate::store::GraphExecutionRead),
+        };
+        let mut source = CountingSource {
+            calls: 0,
+            allow_fused: true,
+        };
+        stream_grouped_aggregate_batches(
+            &partial_proj_plan,
+            &group_keys,
+            &items,
+            GraphGroupKeys::Values,
+            &mut source,
+            ctx,
+            ExecutionLimit::unlimited(),
+            &mut |_| Ok(BatchControl::Continue),
+        )
+        .unwrap();
+        assert_eq!(source.calls, 1);
+
+        // 6. Custom BindingBatchSource with default allows_fused_resident_node_scan() == false
+        //    is never silently bypassed even when graph: Some(&fixture) is present.
+        let mut custom_source = CountingSource {
+            calls: 0,
+            allow_fused: false,
+        };
+        stream_grouped_aggregate_batches(
+            &scan_plan,
+            &group_keys,
+            &items,
+            GraphGroupKeys::Values,
+            &mut custom_source,
+            ctx,
+            ExecutionLimit::unlimited(),
+            &mut |_| Ok(BatchControl::Continue),
+        )
+        .unwrap();
+        assert_eq!(custom_source.calls, 1);
+    }
 }

@@ -1226,10 +1226,21 @@ impl BorrowedAggregateInput<'_> {
     }
 }
 
-fn is_simple_node_projection_expr(expression: &ProjectionExpression, variable: &str) -> bool {
+fn property_is_projected(property: &str, required_properties: Option<&[String]>) -> bool {
+    required_properties.is_none_or(|required| required.iter().any(|p| p == property))
+}
+
+fn is_simple_node_projection_expr(
+    expression: &ProjectionExpression,
+    variable: &str,
+    required_properties: Option<&[String]>,
+) -> bool {
     match expression {
-        ProjectionExpression::Property { variable: v, .. }
-        | ProjectionExpression::Id { variable: v } => v == variable,
+        ProjectionExpression::Property {
+            variable: v,
+            property,
+        } => v == variable && property_is_projected(property, required_properties),
+        ProjectionExpression::Id { variable: v } => v == variable,
         ProjectionExpression::Literal(_) => true,
         _ => false,
     }
@@ -1257,16 +1268,21 @@ fn fused_resident_node_scan_label(
     {
         return None;
     }
-    let (variable, label) = match input {
-        PhysicalPlan::SeqNodeScan { variable, label } => (variable.as_str(), label.as_str()),
+    let (variable, label, required_properties) = match input {
+        PhysicalPlan::SeqNodeScan { variable, label } => (variable.as_str(), label.as_str(), None),
         PhysicalPlan::NodeProjectionScanExec {
             variable,
             label,
+            required_properties,
             access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
             predicate: None,
             items: scan_items,
             ..
-        } if scan_items.is_empty() => (variable.as_str(), label.as_str()),
+        } if scan_items.is_empty() => (
+            variable.as_str(),
+            label.as_str(),
+            Some(required_properties.as_slice()),
+        ),
         _ => return None,
     };
     if label.contains(':') {
@@ -1282,14 +1298,19 @@ fn fused_resident_node_scan_label(
     }
     if !group_keys
         .iter()
-        .all(|item| is_simple_node_projection_expr(&item.expression, variable))
+        .all(|item| is_simple_node_projection_expr(&item.expression, variable, required_properties))
     {
         return None;
     }
     let items_ok = items.iter().all(|item| match &item.target {
         AggregateTarget::All => true,
-        AggregateTarget::Property { variable: v, .. } => v == variable,
-        AggregateTarget::Expression(expr) => is_simple_node_projection_expr(expr, variable),
+        AggregateTarget::Property {
+            variable: v,
+            property,
+        } => v == variable && property_is_projected(property, required_properties),
+        AggregateTarget::Expression(expr) => {
+            is_simple_node_projection_expr(expr, variable, required_properties)
+        }
         AggregateTarget::Variable(v) => v == variable && item.function == AggregateFunction::Count,
         AggregateTarget::Ranked { .. }
         | AggregateTarget::Column(_)
@@ -1710,14 +1731,17 @@ pub fn stream_grouped_aggregate_batches(
         *ordinal = ordinal.saturating_add(1);
         Ok(())
     };
-    if let Some(label_id) = fused_resident_node_scan_label(
-        input,
-        group_output,
-        graph.as_ref(),
-        task_context,
-        observer,
-        memory.query_memory_bytes.get(),
-    ) {
+    if source.allows_fused_resident_node_scan()
+        && let Some(label_id) = fused_resident_node_scan_label(
+            input,
+            group_output,
+            graph.as_ref(),
+            task_context,
+            observer,
+            memory.query_memory_bytes.get(),
+        )
+    {
+        observer.record_operator_start(input);
         let scan_account = memory_ledger
             .account_static_with_budget_option(
                 QueryMemoryClass::ExternalRead,
@@ -1734,8 +1758,10 @@ pub fn stream_grouped_aggregate_batches(
             &mut |bytes| crate::store::admit_graph_read(&scan_account, task_context, bytes),
         )?;
         observer.record_scan_pruning_report(scan.report);
+        let mut scanned_rows = 0usize;
         for node in scan.nodes {
             runtime_checkpoint(task_context)?;
+            scanned_rows = scanned_rows.saturating_add(1);
             let node = node.as_ref();
             let PreparedKey {
                 allocation,
@@ -1764,6 +1790,7 @@ pub fn stream_grouped_aggregate_batches(
             };
             process_row(&mut groups, &mut ordinal, key, allocation, inputs)?;
         }
+        observer.record_operator_output(input, scanned_rows);
     } else {
         source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
             runtime_checkpoint(task_context)?;

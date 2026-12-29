@@ -14,5 +14,9 @@ Verifies:
   inputs, including duplicate-hit avoidance without cloning `Value::String`.
 - Exact `QueryMemoryLedger` settlement (`used_bytes == 0`) on normal
   completion, tight-budget spill, and cancelled `RuntimeTaskContext` (returning
-  `HawDBError::RuntimeTaskStopped`), plus exact `ScanPruningReport` emission.
+  `HawDBError::RuntimeTaskStopped`), plus exact `ScanPruningReport` and
+  `QueryExecutionObserver` `operator_cardinality` (`actual_rows`) emission.
+- Contract guards: falls back to `source.execute` when `NodeProjectionScanExec`
+  omits a referenced property from `required_properties` or when a custom
+  `BindingBatchSource` leaves `allows_fused_resident_node_scan()` at `false`.
 No lane, profile, or persistent format changes.
