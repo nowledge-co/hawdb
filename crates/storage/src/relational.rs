@@ -15895,10 +15895,24 @@ pub fn capture_primary_key_changes_from_owned_keys(
                 };
             }
             if primary_keys.is_empty() {
-                // Count remaining distinct positions in this run as a tight upper bound.
+                // Count remaining distinct positions in this run, clamped by limits so
+                // large or tight-budget commits never over-allocate past the capture cap.
+                let max_cap = 1usize.saturating_add(
+                    limits
+                        .max_entries
+                        .get()
+                        .saturating_sub(next_entry_count)
+                        .min(
+                            limits.max_bytes.get().saturating_sub(next_encoded_bytes)
+                                / KEY_FIXED_BYTES,
+                        ),
+                );
                 let mut cap = 1usize;
                 let mut scan_prev = idx;
                 for probe in (idx + 1)..end {
+                    if cap >= max_cap {
+                        break;
+                    }
                     if entries[probe].1 != entries[scan_prev].1 {
                         cap += 1;
                         scan_prev = probe;
@@ -15913,9 +15927,18 @@ pub fn capture_primary_key_changes_from_owned_keys(
         }
         if !primary_keys.is_empty() {
             if tables.is_empty() {
+                let max_cap = 1usize.saturating_add(
+                    limits.max_entries.get().saturating_sub(entry_count).min(
+                        limits.max_bytes.get().saturating_sub(encoded_bytes)
+                            / (TABLE_FIXED_BYTES + KEY_FIXED_BYTES),
+                    ),
+                );
                 let mut cap = 1usize;
                 let mut scan_prev = start;
                 for probe in end..entries.len() {
+                    if cap >= max_cap {
+                        break;
+                    }
                     if entries[probe].0.as_ref() != entries[scan_prev].0.as_ref() {
                         cap += 1;
                         scan_prev = probe;

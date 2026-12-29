@@ -1665,11 +1665,41 @@ mod tests {
             super::super::capture_primary_key_changes_from_owned_keys(
                 &base,
                 &pre,
-                dup_and_reversed,
+                dup_and_reversed.clone(),
                 tight_entries,
             ),
             fast_rebuild
         );
+
+        // Reservation must remain clamped by limits even when many unchanged trailing
+        // keys and tables follow the first changed entry.
+        let mut padded_entries = dup_and_reversed;
+        for extra_id in 10_000i64..10_200i64 {
+            padded_entries.push((
+                Arc::clone(&table_arc),
+                super::super::RelationalKey(vec![RelationalValue::BigInt(extra_id)]),
+            ));
+        }
+        for extra_table in 0usize..32usize {
+            padded_entries.push((
+                Arc::from(format!("z_unchanged_{extra_table:02}")),
+                super::super::RelationalKey(vec![RelationalValue::BigInt(1)]),
+            ));
+        }
+        let bounded = super::super::capture_primary_key_changes_from_owned_keys(
+            &base,
+            &pre,
+            padded_entries,
+            exact_limits,
+        );
+        assert_eq!(bounded, owned_full);
+        let RelationalPrimaryKeyChangeCapture::Captured { tables, .. } = bounded else {
+            panic!("expected bounded capture");
+        };
+        assert!(tables.capacity() <= exact_entries.get());
+        for table in &tables {
+            assert!(table.primary_keys.capacity() <= exact_entries.get());
+        }
 
         // Multi-row UPDATE on a table with a unique secondary constraint falls back (Ok(None)).
         let multi_update = PendingRelationalWrite::Bound(BoundRelationalWrite {
