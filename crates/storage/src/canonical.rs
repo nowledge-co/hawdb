@@ -3019,7 +3019,10 @@ impl CanonicalSegmentReader {
                 .map(|i| i as u32)
         });
         let mut target_encoded = Vec::new();
-        let needs_decoded_eq = matches!(value, Value::DateTime(_) | Value::List(_) | Value::Map(_));
+        let needs_decoded_eq = matches!(
+            value,
+            Value::Decimal(_) | Value::DateTime(_) | Value::List(_) | Value::Map(_)
+        );
         if !needs_decoded_eq {
             encode_standalone_value_into(value, &mut target_encoded)?;
         }
@@ -8626,6 +8629,8 @@ mod tests {
                 .unwrap(),
         );
         let dec = Value::Decimal(Decimal::new(12345, 2).unwrap());
+        let dec_scale_2 = Value::Decimal(Decimal::new(100, 2).unwrap());
+        let dec_scale_1 = Value::Decimal(Decimal::new(10, 1).unwrap());
         let nodes = vec![
             NodeRecord {
                 id: NodeId(1),
@@ -8679,6 +8684,16 @@ mod tests {
                 id: NodeId(10),
                 labels: BTreeSet::from([LabelId(2)]),
                 properties: BTreeMap::from([("v".to_string(), Value::String(large_b))]),
+            },
+            NodeRecord {
+                id: NodeId(11),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), dec_scale_2.clone())]),
+            },
+            NodeRecord {
+                id: NodeId(12),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), dec_scale_1)]),
             },
         ];
         let spill_config = PropertySpillConfig {
@@ -8736,6 +8751,7 @@ mod tests {
             (LabelId(1), Value::Int(1), vec![NodeId(4)]),
             (LabelId(1), Value::Float(1.0), vec![NodeId(5)]),
             (LabelId(1), dec, vec![NodeId(6)]),
+            (LabelId(1), dec_scale_2, vec![NodeId(11), NodeId(12)]),
             (LabelId(1), dt_utc.clone(), vec![NodeId(7)]),
             (
                 LabelId(1),
