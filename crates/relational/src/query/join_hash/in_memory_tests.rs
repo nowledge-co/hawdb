@@ -675,3 +675,150 @@ fn borrowed_probe_key_matches_owned_hash_composite_null_cross_domain_collision_a
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn borrowed_build_key_matches_owned_hash_charges_collision_and_spill() {
+    use super::super::access::hash_relational_key_for_probe;
+    use super::{
+        bound_row_memory_bytes, relational_key_memory_bytes, BuildJoinKey, BuildSlot,
+        InMemoryHashJoinBuild,
+    };
+    use crate::query::{BoundRow, BoundRowBindings};
+    use hawdb_executor::QueryMemoryLedger;
+    use hawdb_storage::relational::{RelationalKey, RelationalValue};
+    use std::hash::{BuildHasher, Hasher};
+
+    fn make_build_key(values: &[RelationalValue]) -> BuildJoinKey<'_> {
+        match values {
+            [one] => BuildJoinKey::One(one),
+            [left, right] => BuildJoinKey::Two([left, right]),
+            many => BuildJoinKey::Many(many.iter().collect()),
+        }
+    }
+
+    // 1. Exact hash, equality, and memory-byte parity across single, composite,
+    //    wide (>2 and >4-col), Decimal, BigInt, DoublePrecision (-0.0), and Text keys.
+    let key_cases = vec![
+        vec![RelationalValue::BigInt(42)],
+        vec![
+            RelationalValue::BigInt(7),
+            RelationalValue::Text("alpha-long-key".into()),
+        ],
+        vec![
+            RelationalValue::BigInt(7),
+            RelationalValue::Text("alpha-long-key".into()),
+            RelationalValue::Decimal(hawdb_core::Decimal::new(12345, 2).unwrap()),
+            RelationalValue::DoublePrecision(3.5),
+        ],
+        vec![
+            RelationalValue::BigInt(1),
+            RelationalValue::BigInt(2),
+            RelationalValue::Text("w3".into()),
+            RelationalValue::Boolean(true),
+            RelationalValue::DoublePrecision(-0.0),
+        ],
+    ];
+    let mem_cfg = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(mem_cfg.query_memory_bytes);
+    let mut build = InMemoryHashJoinBuild::new(&mem_cfg, &ledger);
+    for values in &key_cases {
+        let owned = RelationalKey(values.clone());
+        let build_key = make_build_key(values);
+        let mut owned_hasher = build.hasher.build_hasher();
+        hash_relational_key_for_probe(&owned, &mut owned_hasher);
+        assert_eq!(build.hash_build_key(&build_key), owned_hasher.finish());
+        assert_eq!(
+            build_key.estimated_memory_bytes(),
+            relational_key_memory_bytes(&owned)
+        );
+        assert!(build_key.matches_owned(&owned));
+        assert_eq!(build_key.to_owned_key(), owned);
+    }
+    assert!(std::mem::size_of::<BuildJoinKey<'_>>() <= 32);
+
+    // 2. Duplicate build key hit charges key=0 and reuses bucket via single-lookup
+    //    reserve_build_slot; forced hash collision allocates and charges a new owned key.
+    let empty_row = BoundRow {
+        bindings: BoundRowBindings::new(),
+    };
+    let row_payload = bound_row_memory_bytes(&empty_row);
+    let k1 = RelationalKey(vec![RelationalValue::Text("dup-key".into())]);
+    let k2 = RelationalKey(vec![RelationalValue::Text("colliding-key".into())]);
+    let b1 = BuildJoinKey::One(&k1.0[0]);
+    let b2 = BuildJoinKey::One(&k2.0[0]);
+    let forced_hash = 0xDEAD_BEEF_u64;
+
+    let tracked_before = build.tracker.used_bytes;
+    match build
+        .reserve_build_slot(forced_hash, &b1, row_payload, None)
+        .unwrap()
+    {
+        BuildSlot::Ready(rows) => rows.push((empty_row.clone(), row_payload)),
+        BuildSlot::Spill(_) => panic!("unexpected spill on first insert"),
+    }
+    let first_delta = build.tracker.used_bytes - tracked_before;
+    let (c1_expected, idx1) = build.inspect_build_entry(forced_hash, &b1, &empty_row);
+    assert_eq!(idx1, Some(0));
+    assert_eq!(c1_expected.key, 0);
+    assert!(first_delta >= relational_key_memory_bytes(&k1) + row_payload);
+
+    // Duplicate hit on b1: key charge MUST be 0, reuses bucket in-place.
+    let tracked_before_dup = build.tracker.used_bytes;
+    match build
+        .reserve_build_slot(forced_hash, &b1, row_payload, None)
+        .unwrap()
+    {
+        BuildSlot::Ready(rows) => rows.push((empty_row.clone(), row_payload)),
+        BuildSlot::Spill(_) => panic!("unexpected spill on duplicate insert"),
+    }
+    let dup_delta = build.tracker.used_bytes - tracked_before_dup;
+    assert_eq!(dup_delta, c1_expected.total());
+
+    // Colliding distinct key b2 at same hash: new bucket, full key + collision charge.
+    let (c2_expected, idx2) = build.inspect_build_entry(forced_hash, &b2, &empty_row);
+    assert!(idx2.is_none());
+    assert_eq!(c2_expected.key, relational_key_memory_bytes(&k2));
+    assert!(c2_expected.collision_growth > 0);
+    let tracked_before_col = build.tracker.used_bytes;
+    match build
+        .reserve_build_slot(forced_hash, &b2, row_payload, None)
+        .unwrap()
+    {
+        BuildSlot::Ready(rows) => rows.push((empty_row.clone(), row_payload)),
+        BuildSlot::Spill(_) => panic!("unexpected spill on colliding insert"),
+    }
+    assert_eq!(
+        build.tracker.used_bytes - tracked_before_col,
+        c2_expected.total()
+    );
+
+    // Second hit on b2 inside Collided slot: index Some(1), key charge 0.
+    let (c2_dup, idx2_dup) = build.inspect_build_entry(forced_hash, &b2, &empty_row);
+    assert_eq!(idx2_dup, Some(1));
+    assert_eq!(c2_dup.key, 0);
+    match build
+        .reserve_build_slot(forced_hash, &b2, row_payload, None)
+        .unwrap()
+    {
+        BuildSlot::Ready(rows) => rows.push((empty_row, row_payload)),
+        BuildSlot::Spill(_) => panic!("unexpected spill on collided duplicate insert"),
+    }
+    assert_eq!(build.input_rows, 4);
+
+    // 3. Spill decision leaves table untouched and returns owned pending key.
+    let tiny_cfg = ExecutionMemoryConfig {
+        blocking_operator_bytes: std::num::NonZeroUsize::new(1).unwrap(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let tiny_ledger = QueryMemoryLedger::new(tiny_cfg.query_memory_bytes);
+    let mut tiny_build = InMemoryHashJoinBuild::new(&tiny_cfg, &tiny_ledger);
+    match tiny_build
+        .reserve_build_slot(forced_hash, &b1, row_payload, None)
+        .unwrap()
+    {
+        BuildSlot::Spill(owned) => assert_eq!(owned, k1),
+        BuildSlot::Ready(_) => panic!("expected spill with 1-byte budget"),
+    }
+    assert!(tiny_build.table.is_empty());
+    assert_eq!(tiny_build.input_rows, 0);
+}
