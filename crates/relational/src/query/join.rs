@@ -189,34 +189,6 @@ pub(super) fn null_extended_tree_row<'a>(
     Ok(row)
 }
 
-pub(super) fn batched_index_probe_key(
-    state: &RelationalState,
-    relation: &RelationalPhysicalRelation,
-    outer: &BoundRow<'_>,
-) -> Result<Option<RelationalKey>> {
-    let RelationalPhysicalAccess::Probe(candidate) = &relation.access else {
-        return Err(HawDBError::Execution(format!(
-            "batched index join relation {} is not a probe input",
-            relation.qualifier
-        )));
-    };
-    let columns = match &candidate.access {
-        RelationalJoinAccess::PrimaryKey(columns) | RelationalJoinAccess::Index { columns, .. } => {
-            columns
-        }
-        RelationalJoinAccess::FullScan => {
-            return Err(HawDBError::Execution(format!(
-                "batched index join relation {} has a full-scan probe",
-                relation.qualifier
-            )));
-        }
-    };
-    let schema = state.table_schema(&relation.table).ok_or_else(|| {
-        HawDBError::Semantic(format!("unknown relational table {}", relation.table))
-    })?;
-    bound_join_key(outer, schema, columns)
-}
-
 pub(super) fn bound_relation_join_key(
     row: &BoundRow<'_>,
     relation: &RelationalPhysicalRelation,
