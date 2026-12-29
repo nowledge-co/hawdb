@@ -990,7 +990,7 @@ fn identity_default_and_advance_identity_wal_tags_roundtrip_without_format_bump(
                         always: true,
                         start: 10,
                         increment: 5,
-                        next_value: 25,
+                        next_value: Some(25),
                     },
                 )),
             },
@@ -1013,7 +1013,12 @@ fn identity_default_and_advance_identity_wal_tags_roundtrip_without_format_bump(
             RelationalWrite::AdvanceIdentity {
                 table: "events".into(),
                 column: "id".into(),
-                next_value: 30,
+                next_value: Some(30),
+            },
+            RelationalWrite::AdvanceIdentity {
+                table: "events".into(),
+                column: "id".into(),
+                next_value: None,
             },
         ],
     };

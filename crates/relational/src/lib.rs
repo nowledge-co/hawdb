@@ -231,7 +231,7 @@ pub fn compile_column(column: SqlColumnDefinition) -> Result<RelationalColumnSch
                         always: spec.always,
                         start: spec.start,
                         increment: spec.increment,
-                        next_value: spec.start,
+                        next_value: Some(spec.start),
                     },
                 ))
             }

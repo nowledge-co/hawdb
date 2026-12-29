@@ -1556,7 +1556,15 @@ impl Encoder {
                 self.u8(17);
                 self.string(table)?;
                 self.string(column)?;
-                self.u64(*next_value as u64);
+                match next_value {
+                    Some(value) => {
+                        self.u8(1);
+                        self.u64(*value as u64);
+                    }
+                    None => {
+                        self.u8(0);
+                    }
+                }
             }
             RelationalWrite::CreateTable(schema) => {
                 self.u8(1);
@@ -2602,7 +2610,7 @@ impl<I: DecodeInput> Decoder<I> {
             2 => Ok(Some(RelationalColumnDefault::UuidV7)),
             3 => super::decode_clock_default(self.u8()?, self.u8()?).map(Some),
             4 => {
-                let mut bytes = [0u8; 25];
+                let mut bytes = [0u8; 26];
                 for byte in &mut bytes {
                     *byte = self.u8()?;
                 }
@@ -2625,7 +2633,7 @@ impl<I: DecodeInput> Decoder<I> {
             2 => Ok(Some(RelationalColumnDefault::UuidV7)),
             3 => super::decode_clock_default(self.u8()?, self.u8()?).map(Some),
             4 => {
-                let mut bytes = [0u8; 25];
+                let mut bytes = [0u8; 26];
                 for byte in &mut bytes {
                     *byte = self.u8()?;
                 }
@@ -2691,11 +2699,24 @@ impl<I: DecodeInput> Decoder<I> {
                 table: self.string()?,
                 index: self.string()?,
             }),
-            17 => Ok(RelationalWrite::AdvanceIdentity {
-                table: self.string()?,
-                column: self.string()?,
-                next_value: self.u64()? as i64,
-            }),
+            17 => {
+                let table = self.string()?;
+                let column = self.string()?;
+                let next_value = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.u64()? as i64),
+                    tag => {
+                        return Err(RelationalError::Corruption(format!(
+                            "invalid AdvanceIdentity state tag {tag}"
+                        )));
+                    }
+                };
+                Ok(RelationalWrite::AdvanceIdentity {
+                    table,
+                    column,
+                    next_value,
+                })
+            }
             10 => Ok(RelationalWrite::CreateSearchIndexDeferred(
                 self.table_schema()?,
             )),

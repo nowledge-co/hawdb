@@ -517,6 +517,33 @@ fn identity_and_bigserial_match_pg18() {
         vec![(10, "x".into()), (12, "usr".into()), (100, "sys".into()),]
     );
 
+    // Final legal boundary values (i64::MAX ascending, i64::MIN descending) commit once then exhaust
+    database
+        .query_sql(
+            "CREATE TABLE itest_max (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 9223372036854775807) PRIMARY KEY)",
+        )
+        .unwrap();
+    let max_row = database
+        .query_sql("INSERT INTO itest_max DEFAULT VALUES RETURNING id")
+        .unwrap();
+    assert_eq!(max_row.rows[0]["id"], Value::Int(i64::MAX));
+    assert!(database
+        .query_sql("INSERT INTO itest_max DEFAULT VALUES")
+        .is_err());
+
+    database
+        .query_sql(
+            "CREATE TABLE itest_min (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH -9223372036854775808 INCREMENT BY -1) PRIMARY KEY)",
+        )
+        .unwrap();
+    let min_row = database
+        .query_sql("INSERT INTO itest_min DEFAULT VALUES RETURNING id")
+        .unwrap();
+    assert_eq!(min_row.rows[0]["id"], Value::Int(i64::MIN));
+    assert!(database
+        .query_sql("INSERT INTO itest_min DEFAULT VALUES")
+        .is_err());
+
     // BIGSERIAL
     database
         .query_sql("INSERT INTO itest_serial (tag) VALUES ('a'), ('b')")

@@ -708,14 +708,15 @@ fn create_table_sql(table: &Table) -> Result<String> {
         }
         if let Some(ColumnDefault::Identity {
             always,
+            start,
             increment,
             next_value,
-            ..
         }) = &column.default
         {
             let mode = if *always { "ALWAYS" } else { "BY DEFAULT" };
+            let initial = next_value.unwrap_or(*start);
             part.push_str(&format!(
-                " GENERATED {mode} AS IDENTITY (START WITH {next_value} INCREMENT BY {increment})"
+                " GENERATED {mode} AS IDENTITY (START WITH {initial} INCREMENT BY {increment})"
             ));
         } else if let Some(default) = default_sql(column)? {
             part.push_str(" DEFAULT ");
@@ -1048,6 +1049,25 @@ impl Target {
             }
             let sql = create_table_sql(table)?;
             self.sql(&sql, &[])?;
+            let exhausted_writes: Vec<_> = table
+                .columns
+                .iter()
+                .filter_map(|column| match &column.default {
+                    Some(ColumnDefault::Identity {
+                        next_value: None, ..
+                    }) => Some(
+                        hawdb_storage::relational::RelationalWrite::AdvanceIdentity {
+                            table: table.name.clone(),
+                            column: column.name.clone(),
+                            next_value: None,
+                        },
+                    ),
+                    _ => None,
+                })
+                .collect();
+            self.database
+                .database_mut()
+                .logical_dump_apply_relational_writes(exhausted_writes)?;
         }
         Ok(())
     }

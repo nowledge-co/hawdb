@@ -138,7 +138,7 @@ pub(super) enum ColumnDefault {
         always: bool,
         start: i64,
         increment: i64,
-        next_value: i64,
+        next_value: Option<i64>,
     },
 }
 

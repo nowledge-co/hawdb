@@ -496,20 +496,30 @@ pub struct RelationalIdentitySpec {
     pub always: bool,
     pub start: i64,
     pub increment: i64,
-    pub next_value: i64,
+    /// Next value to allocate, or `None` once the sequence has emitted its
+    /// final representable `BIGINT` value and is exhausted.
+    pub next_value: Option<i64>,
 }
 
-pub(crate) fn identity_default_bytes(spec: RelationalIdentitySpec) -> [u8; 25] {
-    let mut out = [0u8; 25];
+pub(crate) fn identity_default_bytes(spec: RelationalIdentitySpec) -> [u8; 26] {
+    let mut out = [0u8; 26];
     out[0] = u8::from(spec.always);
     out[1..9].copy_from_slice(&spec.start.to_le_bytes());
     out[9..17].copy_from_slice(&spec.increment.to_le_bytes());
-    out[17..25].copy_from_slice(&spec.next_value.to_le_bytes());
+    match spec.next_value {
+        Some(next_value) => {
+            out[17] = 1;
+            out[18..26].copy_from_slice(&next_value.to_le_bytes());
+        }
+        None => {
+            out[17] = 0;
+        }
+    }
     out
 }
 
 pub(crate) fn decode_identity_default(
-    bytes: [u8; 25],
+    bytes: [u8; 26],
 ) -> Result<RelationalColumnDefault, RelationalError> {
     let always = match bytes[0] {
         0 => false,
@@ -522,7 +532,23 @@ pub(crate) fn decode_identity_default(
     };
     let start = i64::from_le_bytes(bytes[1..9].try_into().expect("8 bytes"));
     let increment = i64::from_le_bytes(bytes[9..17].try_into().expect("8 bytes"));
-    let next_value = i64::from_le_bytes(bytes[17..25].try_into().expect("8 bytes"));
+    let raw_next = i64::from_le_bytes(bytes[18..26].try_into().expect("8 bytes"));
+    let next_value = match bytes[17] {
+        0 => {
+            if raw_next != 0 {
+                return Err(RelationalError::Corruption(
+                    "invalid exhausted identity default with non-zero payload".into(),
+                ));
+            }
+            None
+        }
+        1 => Some(raw_next),
+        tag => {
+            return Err(RelationalError::Corruption(format!(
+                "invalid identity state tag {tag}"
+            )));
+        }
+    };
     if increment == 0 {
         return Err(RelationalError::Corruption(
             "invalid identity default with zero increment".into(),
@@ -7136,12 +7162,13 @@ pub enum RelationalWrite {
         table: String,
         column: RelationalColumnSchema,
     },
-    /// Advances the persisted `next_value` of a PostgreSQL `IDENTITY`/`SERIAL`
-    /// column atomically alongside the `INSERT` writes that allocated values.
+    /// Advances the persisted `next_value` (or marks exhausted with `None`) of
+    /// a PostgreSQL `IDENTITY`/`SERIAL` column atomically alongside the `INSERT`
+    /// writes that allocated values.
     AdvanceIdentity {
         table: String,
         column: String,
-        next_value: i64,
+        next_value: Option<i64>,
     },
     CreateIndex {
         table: String,

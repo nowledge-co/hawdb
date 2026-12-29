@@ -554,7 +554,7 @@ struct IdentityAllocator {
     column_name: String,
     always: bool,
     increment: i64,
-    next_value: i64,
+    next_value: Option<i64>,
     allocated: bool,
 }
 
@@ -563,14 +563,18 @@ fn is_sql_default_value(value: &SqlValue) -> bool {
 }
 
 fn allocate_identity_value(allocator: &mut IdentityAllocator) -> Result<RelationalValue> {
-    let current = allocator.next_value;
-    let next = current.checked_add(allocator.increment).ok_or_else(|| {
-        HawDBError::Semantic(format!(
-            "nextval: reached maximum/minimum value of identity sequence for column \"{}\"",
+    let Some(current) = allocator.next_value else {
+        let bound = if allocator.increment > 0 {
+            "maximum"
+        } else {
+            "minimum"
+        };
+        return Err(HawDBError::Semantic(format!(
+            "nextval: reached {bound} value of identity sequence for column \"{}\"",
             allocator.column_name
-        ))
-    })?;
-    allocator.next_value = next;
+        )));
+    };
+    allocator.next_value = current.checked_add(allocator.increment);
     allocator.allocated = true;
     Ok(RelationalValue::BigInt(current))
 }

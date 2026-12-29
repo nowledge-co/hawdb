@@ -16,11 +16,20 @@ struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new(prefix: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("hawdb_{prefix}_{}_{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("hawdb_{prefix}_{pid}_{id}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!(
+                    "failed to exclusively create scratch directory {}: {error}",
+                    path.display()
+                ),
+            }
+        }
+        panic!("exhausted scratch directory candidates for prefix {prefix}");
     }
 
     fn path(&self) -> &std::path::Path {
@@ -301,4 +310,130 @@ fn identity_works_on_shared_concurrent_database() {
         .unwrap();
     assert_eq!(r1.rows[0]["id"], Value::Int(1));
     assert_eq!(r2.rows[0]["id"], Value::Int(2));
+}
+
+fn run_identity_exhaustion_lifecycle(label: &str, config: DatabaseConfig) {
+    let dir = ScratchDir::new(label);
+    let path = dir.path().join("exhausted.hawdb");
+    {
+        let mut db = Database::open_with_config(&path, config.clone()).unwrap();
+        db.query_sql(
+            "CREATE TABLE ids_pos (
+                id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 9223372036854775807) PRIMARY KEY
+            )",
+        )
+        .unwrap();
+        db.query_sql(
+            "CREATE TABLE ids_neg (
+                id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH -9223372036854775808 INCREMENT BY -1) PRIMARY KEY
+            )",
+        )
+        .unwrap();
+        db.query_sql(
+            "CREATE TABLE ids_neg_stride (
+                id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH -9223372036854775800 INCREMENT BY -10) PRIMARY KEY
+            )",
+        )
+        .unwrap();
+
+        // Rollback consuming the final valid value in both directions must preserve it.
+        {
+            let mut tx = db.begin_transaction().unwrap();
+            let p = tx
+                .query_sql("INSERT INTO ids_pos DEFAULT VALUES RETURNING id")
+                .unwrap();
+            assert_eq!(p.rows[0]["id"], Value::Int(i64::MAX));
+            assert!(tx.query_sql("INSERT INTO ids_pos DEFAULT VALUES").is_err());
+
+            let n = tx
+                .query_sql("INSERT INTO ids_neg DEFAULT VALUES RETURNING id")
+                .unwrap();
+            assert_eq!(n.rows[0]["id"], Value::Int(i64::MIN));
+            assert!(tx.query_sql("INSERT INTO ids_neg DEFAULT VALUES").is_err());
+            tx.rollback();
+        }
+
+        // First committed insert in each direction emits the exact boundary value.
+        let p = db
+            .query_sql("INSERT INTO ids_pos DEFAULT VALUES RETURNING id")
+            .unwrap();
+        assert_eq!(p.rows[0]["id"], Value::Int(i64::MAX));
+        let p_err = db
+            .query_sql("INSERT INTO ids_pos DEFAULT VALUES")
+            .unwrap_err()
+            .to_string();
+        assert!(p_err.contains("maximum"), "unexpected error: {p_err}");
+
+        let n = db
+            .query_sql("INSERT INTO ids_neg DEFAULT VALUES RETURNING id")
+            .unwrap();
+        assert_eq!(n.rows[0]["id"], Value::Int(i64::MIN));
+        let n_err = db
+            .query_sql("INSERT INTO ids_neg DEFAULT VALUES")
+            .unwrap_err()
+            .to_string();
+        assert!(n_err.contains("minimum"), "unexpected error: {n_err}");
+
+        let ns = db
+            .query_sql("INSERT INTO ids_neg_stride DEFAULT VALUES RETURNING id")
+            .unwrap();
+        assert_eq!(ns.rows[0]["id"], Value::Int(-9_223_372_036_854_775_800));
+        assert!(db
+            .query_sql("INSERT INTO ids_neg_stride DEFAULT VALUES")
+            .is_err());
+    }
+
+    // Reopen via WAL replay: exhausted state must persist.
+    {
+        let mut db = Database::open_with_config(&path, config.clone()).unwrap();
+        assert!(db.query_sql("INSERT INTO ids_pos DEFAULT VALUES").is_err());
+        assert!(db.query_sql("INSERT INTO ids_neg DEFAULT VALUES").is_err());
+        assert!(db
+            .query_sql("INSERT INTO ids_neg_stride DEFAULT VALUES")
+            .is_err());
+        db.checkpoint().unwrap();
+    }
+
+    // Reopen after checkpoint: exhausted state must persist across checkpoint.
+    {
+        let mut db = Database::open_with_config(&path, config).unwrap();
+        assert!(db.query_sql("INSERT INTO ids_pos DEFAULT VALUES").is_err());
+        assert!(db.query_sql("INSERT INTO ids_neg DEFAULT VALUES").is_err());
+        assert!(db
+            .query_sql("INSERT INTO ids_neg_stride DEFAULT VALUES")
+            .is_err());
+        let rows = db.query_sql("SELECT id FROM ids_pos").unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0]["id"], Value::Int(i64::MAX));
+
+        // Logical dump export/import must also preserve exhausted state.
+        let dump_dir = dir.path().join("exhausted-dump");
+        let restored_dir = dir.path().join("exhausted-restored");
+        db.export_logical_dump(&dump_dir).unwrap();
+        Database::import_logical_dump(&dump_dir, &restored_dir).unwrap();
+        let mut restored = Database::open(&restored_dir).unwrap();
+        assert!(restored
+            .query_sql("INSERT INTO ids_pos DEFAULT VALUES")
+            .is_err());
+        assert!(restored
+            .query_sql("INSERT INTO ids_neg DEFAULT VALUES")
+            .is_err());
+    }
+}
+
+#[test]
+fn identity_exhaustion_preserves_last_value_rollback_and_reopen() {
+    let materialized = DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Materialized,
+        storage_residency_mode: StorageResidencyMode::Auto,
+        ..DatabaseConfig::default()
+    };
+    run_identity_exhaustion_lifecycle("identity_exhaust_mat", materialized);
+
+    let demand_paged = DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::DemandPaged,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        ..DatabaseConfig::default()
+    };
+    run_identity_exhaustion_lifecycle("identity_exhaust_ooc", demand_paged);
 }
