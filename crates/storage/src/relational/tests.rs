@@ -7541,9 +7541,13 @@ fn single_row_update_in_place_preserves_cow_pages_indexes_and_accounting() {
     let total_pages = s0.segments["customer"].rows.page_count();
     assert!(total_pages >= 2, "expected multiple CoW row pages");
     let idx_shared = |a: &RelationalState, b: &RelationalState, name: &str| {
-        a.segments["customer"].indexes[name]
-            .pages
-            .shares_storage_with(&b.segments["customer"].indexes[name].pages)
+        let ia = &a.segments["customer"].indexes[name];
+        let ib = &b.segments["customer"].indexes[name];
+        match (&ia.live_pages, &ib.live_pages) {
+            (Some(la), Some(lb)) => la.shares_storage_with(lb),
+            (None, None) => ia.pages.shares_storage_with(&ib.pages),
+            _ => false,
+        }
     };
     let eq_id = |id: i64| RelationalPredicate::Compare {
         column: "id".into(),
@@ -9244,4 +9248,186 @@ fn insert_secondary_index_posting_reuses_unique_key_and_skips_non_unique_logical
         unique_unchecked.prefix_primary_keys(&key_only(50), 4),
         vec![&k1, &k2]
     );
+}
+
+#[test]
+fn relational_index_live_pages_2level_split_merge_range_cow_and_checkpoint_parity() {
+    let key2 = |a: i64, b: i64| {
+        RelationalKey(vec![RelationalValue::BigInt(a), RelationalValue::BigInt(b)])
+    };
+    let key1 = |a: i64| RelationalKey(vec![RelationalValue::BigInt(a)]);
+    let pk = |id: i64| RelationalKey(vec![RelationalValue::BigInt(id)]);
+
+    // 1. Insert 600 keys across multiple prefixes -> forces both sub-page splits
+    //    (> 16 keys) and outer bucket splits (> 16 sub-pages = > 256 keys).
+    let mut live = RelationalIndexPages::default();
+    let mut expected: BTreeMap<RelationalKey, BTreeSet<RelationalKey>> = BTreeMap::new();
+    for i in 0..600i64 {
+        let a = i / 20;
+        let b = i % 20;
+        let ik = key2(a, b);
+        let p = pk(i);
+        assert!(live.insert_posting(ik.clone(), p.clone()));
+        expected.entry(ik.clone()).or_default().insert(p.clone());
+        // Duplicate insert is a no-op.
+        assert!(!live.insert_posting(ik, p));
+    }
+    let live_dir = live.live_pages.as_ref().expect("live_pages active");
+    assert!(live.pages.is_empty());
+    assert!(live_dir.len() >= 2, "expected outer bucket split");
+    for bucket in live_dir.iter() {
+        assert!(!bucket.is_empty());
+        assert!(bucket.len() <= LIVE_INDEX_BUCKET_MAX_SUBPAGES);
+        for sub in bucket.iter() {
+            assert!(!sub.is_empty());
+            assert!(sub.len() <= LIVE_INDEX_SUBPAGE_MAX_KEYS);
+        }
+    }
+
+    // 2. CoW snapshot isolation: mutating clone must not affect snapshot.
+    let snapshot = live.clone();
+    let probe_key = key2(10, 5);
+    let extra_pk = pk(9999);
+    assert!(live.insert_posting(probe_key.clone(), extra_pk.clone()));
+    assert!(live.get(&probe_key).unwrap().len == 2);
+    assert!(snapshot.get(&probe_key).unwrap().len == 1);
+    live.remove_posting(&probe_key, &extra_pk);
+    assert!(live.get(&probe_key).unwrap().len == 1);
+
+    // 3. No-op insert/remove preserves shared CoW Arc pointers untouched.
+    let shared_snap = live.clone();
+    assert!(!live.insert_posting(key2(0, 0), pk(0)));
+    live.remove_posting(&key2(0, 0), &pk(12345));
+    assert!(live
+        .live_pages
+        .as_ref()
+        .unwrap()
+        .shares_storage_with(shared_snap.live_pages.as_ref().unwrap()));
+
+    // 4. Exact logical_posting (forward + reverse DoubleEndedIterator),
+    //    prefix_cardinality, prefix_primary_keys, and forward/backward range parity.
+    for a in [0i64, 5, 12, 13, 29, 99] {
+        let prefix = key1(a);
+        let exp_keys: Vec<_> = expected
+            .iter()
+            .filter(|(k, _)| relational_key_has_prefix(k, &prefix))
+            .flat_map(|(_, vs)| vs.iter())
+            .collect();
+        assert_eq!(live.prefix_cardinality(&prefix), exp_keys.len());
+        assert_eq!(live.prefix_primary_keys(&prefix, 100), exp_keys);
+        match live.logical_posting(&prefix) {
+            None => assert!(exp_keys.is_empty()),
+            Some(posting) => {
+                assert_eq!(posting.len(), exp_keys.len());
+                assert_eq!(posting.iter().collect::<Vec<_>>(), exp_keys);
+                let mut rev_exp = exp_keys.clone();
+                rev_exp.reverse();
+                assert_eq!(posting.iter().rev().collect::<Vec<_>>(), rev_exp);
+            }
+        }
+    }
+
+    let mut materialized = live.clone();
+    materialized.materialize_checkpoint_pages();
+    assert!(materialized.live_pages.is_none());
+    assert!(materialized.pages.len() > 1);
+    for page in materialized.pages.iter() {
+        assert!(page.len() <= RELATIONAL_INDEX_PAGE_MAX_KEYS);
+    }
+
+    for (lower, upper, dir) in [
+        (
+            Some(RelationalIndexBound {
+                key: key2(3, 5),
+                inclusive: true,
+            }),
+            Some(RelationalIndexBound {
+                key: key2(22, 15),
+                inclusive: true,
+            }),
+            RelationalIndexScanDirection::Forward,
+        ),
+        (
+            Some(RelationalIndexBound {
+                key: key2(3, 5),
+                inclusive: false,
+            }),
+            Some(RelationalIndexBound {
+                key: key2(22, 15),
+                inclusive: false,
+            }),
+            RelationalIndexScanDirection::Backward,
+        ),
+        (
+            None,
+            Some(RelationalIndexBound {
+                key: key2(15, 0),
+                inclusive: true,
+            }),
+            RelationalIndexScanDirection::Backward,
+        ),
+        (
+            Some(RelationalIndexBound {
+                key: key2(10, 0),
+                inclusive: true,
+            }),
+            None,
+            RelationalIndexScanDirection::Forward,
+        ),
+    ] {
+        let exclusive_bound = upper.as_ref().and_then(|b| {
+            if b.inclusive {
+                None
+            } else {
+                Some(b.key.clone())
+            }
+        });
+        let scan = RelationalIndexRangeScan {
+            prefix: RelationalKey(Vec::new()),
+            bounds: Some(Box::new(RelationalIndexBounds {
+                lower,
+                upper,
+                empty: false,
+            })),
+            exclusive_bound,
+            direction: dir,
+        };
+        let mut got_live = Vec::new();
+        live.visit_range_entries(&scan, |k, v| {
+            got_live.push((k.clone(), v.clone()));
+            true
+        });
+        let mut got_mat = Vec::new();
+        materialized.visit_range_entries(&scan, |k, v| {
+            got_mat.push((k.clone(), v.clone()));
+            true
+        });
+        assert_eq!(got_live, got_mat);
+        assert!(!got_live.is_empty());
+    }
+
+    // 5. Materialize checkpoint pages preserves exact entries & page-max invariant.
+    let mut mat_entries = Vec::new();
+    for page in materialized.pages.iter() {
+        for (k, vs) in page.iter() {
+            for v in vs.iter() {
+                mat_entries.push((k.as_ref().clone(), v.clone()));
+            }
+        }
+    }
+    let exp_entries: Vec<_> = expected
+        .iter()
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+        .collect();
+    assert_eq!(mat_entries, exp_entries);
+
+    // 6. Remove all keys -> every empty sub-page, empty bucket, and live_pages is cleaned.
+    for (k, vs) in &expected {
+        for v in vs {
+            live.remove_posting(k, v);
+        }
+    }
+    assert!(live.live_pages.is_none());
+    assert!(live.pages.is_empty());
+    assert_eq!(live.prefix_cardinality(&key1(0)), 0);
 }

@@ -282,6 +282,7 @@ fn index_pages(
     }
     let result = RelationalIndexPages {
         pages: pages.into(),
+        live_pages: None,
     };
     unit.finish();
     work.checkpoint().map_err(work_error)?;
