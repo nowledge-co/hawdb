@@ -984,16 +984,15 @@ fn prepare_buffer<'a>(
     Ok(&mut buffer[..length])
 }
 
-/// Best-effort preallocation for `scratch.payload` across multiple small
-/// `HDMBLK01` segments so slightly growing compressed blocks reuse one
-/// backing buffer. Bounded to `BLOCK_TARGET_BYTES` and ignores tight-budget
-/// refusals so per-block `read_block_into` remains the authoritative error
-/// site without changing error order or over-reserving.
+/// Best-effort preallocation for unadmitted (`memory: None`) `scratch.payload`
+/// across multiple small `HDMBLK01` segments so slightly growing compressed
+/// blocks reuse one backing buffer. Bounded to `BLOCK_TARGET_BYTES`. Admitted
+/// queries (`memory: Some(_)`) must not call this helper so `scratch.payload_memory`
+/// never pins speculative bytes beyond actual block `compressed_len`.
 pub(super) fn presize_payload_hint(
     scratch: &mut MetadataBlockScratch,
     metadata_range_len: u64,
     max_uncompressed_bytes: u64,
-    memory: Option<&QueryMemoryAccount>,
 ) {
     if metadata_range_len > BLOCK_TARGET_BYTES as u64 || metadata_range_len > max_uncompressed_bytes
     {
@@ -1007,7 +1006,7 @@ pub(super) fn presize_payload_hint(
         &mut scratch.payload,
         &mut scratch.payload_memory,
         hint,
-        memory,
+        None,
     );
 }
 
@@ -2275,29 +2274,16 @@ mod decoder_tests {
         let account = ledger.account(QueryMemoryClass::ExternalRead, "metadata scratch", budget);
         let mut scratch = MetadataBlockScratch::default();
 
-        // Cross-segment hint ignores ranges past BLOCK_TARGET_BYTES.
-        presize_payload_hint(
-            &mut scratch,
-            (BLOCK_TARGET_BYTES as u64) + 1,
-            u64::MAX,
-            Some(&account),
-        );
-        assert_eq!(scratch.payload.capacity(), 0);
-        assert_eq!(ledger.snapshot().used_bytes, 0);
+        // Unadmitted cross-segment hint ignores ranges past BLOCK_TARGET_BYTES
+        // and sizes `payload` to `length - HEADER_BYTES` without touching any lease.
+        let mut unadmitted = MetadataBlockScratch::default();
+        presize_payload_hint(&mut unadmitted, (BLOCK_TARGET_BYTES as u64) + 1, u64::MAX);
+        assert_eq!(unadmitted.payload.capacity(), 0);
+        presize_payload_hint(&mut unadmitted, 512, u64::MAX);
+        assert_eq!(unadmitted.payload.capacity(), 512 - HEADER_BYTES);
+        assert!(unadmitted.payload_memory.is_none());
 
-        // Best-effort hint skips growth cleanly when budget is tight.
-        let held = account.reserve(4000).unwrap();
-        presize_payload_hint(&mut scratch, 1024, u64::MAX, Some(&account));
-        assert_eq!(scratch.payload.capacity(), 0);
-        drop(held);
-
-        // Small range reserves exact payload upper bound (`length - HEADER_BYTES`).
-        presize_payload_hint(&mut scratch, 512, u64::MAX, Some(&account));
-        let expected_hint = 512 - HEADER_BYTES;
-        assert_eq!(scratch.payload.capacity(), expected_hint);
-        assert_eq!(ledger.snapshot().used_bytes, expected_hint);
-
-        // Multi-block RAW entries do not reserve `decoded`, and keep one `payload` allocation.
+        // Admitted exact presize skips growth cleanly when budget is tight.
         let mut raw_a = make_entry(1);
         raw_a.codec = CODEC_RAW;
         raw_a.compressed_len = 300;
@@ -2306,6 +2292,18 @@ mod decoder_tests {
         raw_b.codec = CODEC_RAW;
         raw_b.compressed_len = 600;
         raw_b.uncompressed_len = 600;
+        let held = account.reserve(3800).unwrap();
+        presize_for_entries(
+            [&raw_a, &raw_b].into_iter(),
+            4096,
+            Some(&account),
+            &mut scratch,
+        );
+        assert_eq!(scratch.payload.capacity(), 0);
+        assert_eq!(ledger.snapshot().used_bytes, 3800);
+        drop(held);
+
+        // Multi-block RAW entries do not reserve `decoded`, and keep one `payload` allocation.
         presize_for_entries(
             [&raw_a, &raw_b].into_iter(),
             4096,
