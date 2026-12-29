@@ -4557,6 +4557,10 @@ impl RelationalState {
     /// materialized views, overflow externalization, PK updates, `DELETE`, or
     /// multi-row updates on tables with unique constraints).
     #[doc(hidden)]
+    pub fn has_overflow_segments(&self) -> bool {
+        !self.overflow_segments.is_empty()
+    }
+
     pub fn try_stage_pending_write_in_place(
         &mut self,
         write: &PendingRelationalWrite,
@@ -4565,6 +4569,27 @@ impl RelationalState {
         max_affected_rows: Option<NonZeroUsize>,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<Option<Vec<RelationalMutationOutcome>>, RelationalError> {
+        self.try_stage_pending_write_in_place_with_changed_key(
+            write,
+            limits,
+            overflow_config,
+            max_affected_rows,
+            task_context,
+            false,
+        )
+        .map(|opt| opt.map(|(outcomes, _)| outcomes))
+    }
+
+    #[doc(hidden)]
+    pub fn try_stage_pending_write_in_place_with_changed_key(
+        &mut self,
+        write: &PendingRelationalWrite,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        max_affected_rows: Option<NonZeroUsize>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        track_key: bool,
+    ) -> Result<Option<(Vec<RelationalMutationOutcome>, InPlaceChangedKey)>, RelationalError> {
         if !self.materialized_rows_resident
             || !self.materialized_index_postings_resident
             || self.canonical_row_metadata_only
@@ -4629,12 +4654,15 @@ impl RelationalState {
                 ..
             } => {
                 let Some(source_row) = bound.insert_row.as_ref() else {
-                    return Ok(Some(vec![RelationalMutationOutcome {
-                        table: table.to_string(),
-                        affected_rows: 0,
-                        conflict_rows: 0,
-                        rows: Vec::new(),
-                    }]));
+                    return Ok(Some((
+                        vec![RelationalMutationOutcome {
+                            table: table.to_string(),
+                            affected_rows: 0,
+                            conflict_rows: 0,
+                            rows: Vec::new(),
+                        }],
+                        InPlaceChangedKey::None,
+                    )));
                 };
                 if source_row.values().iter().any(value_needs_overflow) {
                     return Ok(None);
@@ -4738,8 +4766,10 @@ impl RelationalState {
                     RelationalError::Schema(format!("missing row segment for table {table}"))
                 })?;
                 let segment = Arc::make_mut(segment);
-                if prepared_index_inserts.is_empty() {
+                let changed_key = if prepared_index_inserts.is_empty() {
+                    let saved = track_key.then(|| key.clone());
                     segment.rows.insert(key, row);
+                    saved.map_or(InPlaceChangedKey::None, InPlaceChangedKey::One)
                 } else {
                     let row_key = key.clone();
                     segment.rows.insert(row_key, row);
@@ -4771,13 +4801,21 @@ impl RelationalState {
                         segment.rows.remove(&key);
                         return Err(err);
                     }
-                }
-                Ok(Some(vec![RelationalMutationOutcome {
-                    table: table.to_string(),
-                    affected_rows: 1,
-                    conflict_rows: 0,
-                    rows: Vec::new(),
-                }]))
+                    if track_key {
+                        InPlaceChangedKey::One(key)
+                    } else {
+                        InPlaceChangedKey::None
+                    }
+                };
+                Ok(Some((
+                    vec![RelationalMutationOutcome {
+                        table: table.to_string(),
+                        affected_rows: 1,
+                        conflict_rows: 0,
+                        rows: Vec::new(),
+                    }],
+                    changed_key,
+                )))
             }
             BoundWritePlan::UpdateWhere {
                 assignments,
@@ -4879,12 +4917,15 @@ impl RelationalState {
                         }
                     }
                     if matched_count == 0 {
-                        return Ok(Some(vec![RelationalMutationOutcome {
-                            table: table.to_string(),
-                            affected_rows: 0,
-                            conflict_rows: 0,
-                            rows: Vec::new(),
-                        }]));
+                        return Ok(Some((
+                            vec![RelationalMutationOutcome {
+                                table: table.to_string(),
+                                affected_rows: 0,
+                                conflict_rows: 0,
+                                rows: Vec::new(),
+                            }],
+                            InPlaceChangedKey::None,
+                        )));
                     }
                     let mut build_updated =
                         |old_key: RelationalKey,
@@ -5049,8 +5090,16 @@ impl RelationalState {
                     .get_mut(table)
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = Arc::make_mut(segment);
+                let mut changed_key = if track_key && matched_count > 1 {
+                    InPlaceChangedKey::Multiple
+                } else {
+                    InPlaceChangedKey::None
+                };
                 if index_ops.is_empty() {
                     for entry in updates.into_entries() {
+                        if track_key && matched_count == 1 {
+                            changed_key = InPlaceChangedKey::One(entry.new_key.clone());
+                        }
                         segment.rows.insert(entry.new_key, entry.row);
                     }
                 } else {
@@ -5058,6 +5107,9 @@ impl RelationalState {
                         Vec::with_capacity(matched_count);
                     for entry in updates.into_entries() {
                         let k = entry.new_key.clone();
+                        if track_key && matched_count == 1 {
+                            changed_key = InPlaceChangedKey::One(k.clone());
+                        }
                         if let Some(prev) = segment.rows.insert(entry.new_key, entry.row) {
                             old_rows.push((k, prev));
                         }
@@ -5114,12 +5166,15 @@ impl RelationalState {
                         return Err(err);
                     }
                 }
-                Ok(Some(vec![RelationalMutationOutcome {
-                    table: table.to_string(),
-                    affected_rows: matched_count,
-                    conflict_rows: 0,
-                    rows: Vec::new(),
-                }]))
+                Ok(Some((
+                    vec![RelationalMutationOutcome {
+                        table: table.to_string(),
+                        affected_rows: matched_count,
+                        conflict_rows: 0,
+                        rows: Vec::new(),
+                    }],
+                    changed_key,
+                )))
             }
             BoundWritePlan::DeleteWhere { .. } | BoundWritePlan::Insert { .. } => Ok(None),
         }
@@ -15743,6 +15798,100 @@ fn capture_relational_row_change_entries(
         changes,
         encoded_bytes,
     })
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InPlaceChangedKey {
+    None,
+    One(RelationalKey),
+    Multiple,
+}
+
+#[doc(hidden)]
+pub fn capture_primary_key_changes_from_keys(
+    previous: &RelationalState,
+    next: &RelationalState,
+    entries: &mut [(Arc<str>, RelationalKey)],
+    limits: RelationalPrimaryKeyChangeCaptureLimits,
+) -> RelationalPrimaryKeyChangeCapture {
+    entries.sort_unstable_by(|left, right| {
+        left.0
+            .as_ref()
+            .cmp(right.0.as_ref())
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    const TABLE_FIXED_BYTES: usize = 4;
+    const KEY_FIXED_BYTES: usize = 4;
+    let mut tables = Vec::new();
+    let mut encoded_bytes = 0usize;
+    let mut entry_count = 0usize;
+    let mut cursor = 0usize;
+    while cursor < entries.len() {
+        let table = entries[cursor].0.as_ref();
+        let Some(table_bytes) = TABLE_FIXED_BYTES.checked_add(table.len()) else {
+            return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+            };
+        };
+        let mut primary_keys = Vec::new();
+        let mut prev_key: Option<&RelationalKey> = None;
+        while cursor < entries.len() && entries[cursor].0.as_ref() == table {
+            let primary_key = &entries[cursor].1;
+            cursor += 1;
+            if prev_key == Some(primary_key) {
+                continue;
+            }
+            prev_key = Some(primary_key);
+            if previous.row(table, primary_key) == next.row(table, primary_key) {
+                continue;
+            }
+            let Ok(key_bytes) = ordered_key::encoded_ordered_relational_key_len(primary_key) else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::UnsupportedKeyEncoding,
+                };
+            };
+            let Some(next_entry_count) = entry_count.checked_add(1) else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            };
+            let add_table_bytes = if primary_keys.is_empty() {
+                table_bytes
+            } else {
+                0
+            };
+            let Some(next_encoded_bytes) = encoded_bytes
+                .checked_add(add_table_bytes)
+                .and_then(|bytes| bytes.checked_add(KEY_FIXED_BYTES))
+                .and_then(|bytes| bytes.checked_add(key_bytes))
+            else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            };
+            if next_entry_count > limits.max_entries.get()
+                || next_encoded_bytes > limits.max_bytes.get()
+            {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            }
+            primary_keys.push(primary_key.clone());
+            entry_count = next_entry_count;
+            encoded_bytes = next_encoded_bytes;
+        }
+        if !primary_keys.is_empty() {
+            tables.push(RelationalTablePrimaryKeyChanges {
+                table: table.to_owned(),
+                primary_keys,
+            });
+        }
+    }
+    RelationalPrimaryKeyChangeCapture::Captured {
+        tables,
+        encoded_bytes,
+    }
 }
 
 fn capture_relational_primary_key_changes_small(
