@@ -372,12 +372,22 @@ pub fn try_stream_projection_output_rows(
         return None;
     }
     let mut source = PreparedTransformSource { context };
+    let observer = context.observer;
+    let mut observed_emit = |row: crate::RowRef<'_>| {
+        let payload_bytes = row.iter().fold(0usize, |total, (name, value)| {
+            total
+                .saturating_add(name.len())
+                .saturating_add(crate::binding::value_ref_payload_bytes(value))
+        });
+        observer.record_pipeline_batch_shape(1, payload_bytes);
+        emit(row)
+    };
     executor_transform::try_stream_projection_output_rows(
         operator,
         &mut source,
         context.kernel_context(),
         execution_limit,
-        emit,
+        &mut observed_emit,
     )
 }
 
