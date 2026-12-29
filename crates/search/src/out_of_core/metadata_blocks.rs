@@ -949,6 +949,55 @@ pub(super) struct MetadataBlock {
     _memory: Option<hawdb_executor::QueryMemoryLease>,
 }
 
+/// Upper bound on retained native Zstd decoder state kept in the reader-wide
+/// single-slot pool so an outlier large frame cannot pin unbounded memory.
+const MAX_POOLED_DECODER_BYTES: usize = 256 * 1024;
+
+/// Bounded single-slot pool of backend-neutral Zstd decompression contexts
+/// shared across queries on an out-of-core reader (#1918).
+///
+/// Only clean, freshly reset contexts created with no query-scoped memory
+/// context are ever returned; any error or cancellation simply drops the
+/// borrowed context instead of returning it to the pool.
+#[derive(Clone, Default)]
+pub(in crate::out_of_core) struct MetadataDecoderPool(
+    std::sync::Arc<std::sync::Mutex<Option<hawdb_storage::compression::DecompressionContext>>>,
+);
+
+impl std::fmt::Debug for MetadataDecoderPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetadataDecoderPool").finish()
+    }
+}
+
+impl MetadataDecoderPool {
+    pub(super) fn take(&self) -> Option<hawdb_storage::compression::DecompressionContext> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub(super) fn put_clean(
+        &self,
+        decoder: Option<hawdb_storage::compression::DecompressionContext>,
+    ) {
+        let Some(mut decoder) = decoder else {
+            return;
+        };
+        if decoder.sizeof() > MAX_POOLED_DECODER_BYTES || decoder.reset().is_err() {
+            return;
+        }
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(decoder);
+        }
+    }
+}
+
 /// Reusable decompression context and scratch buffers scoped to a single read
 /// traversal or query hydration call.
 #[derive(Default)]
@@ -958,6 +1007,25 @@ pub(super) struct MetadataBlockScratch {
     payload_memory: Option<hawdb_executor::QueryMemoryLease>,
     decoded: Vec<u8>,
     decoded_memory: Option<hawdb_executor::QueryMemoryLease>,
+}
+
+impl MetadataBlockScratch {
+    pub(super) fn install_decoder(
+        &mut self,
+        decoder: Option<hawdb_storage::compression::DecompressionContext>,
+    ) {
+        self.decoder = decoder;
+    }
+
+    pub(super) fn has_decoder(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    pub(super) fn take_decoder(
+        &mut self,
+    ) -> Option<hawdb_storage::compression::DecompressionContext> {
+        self.decoder.take()
+    }
 }
 
 fn prepare_buffer<'a>(
@@ -1124,6 +1192,20 @@ pub(super) fn read_block(
 }
 
 fn decode_zstd_block(
+    payload: &[u8],
+    decoded: &mut [u8],
+    decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
+) -> Result<()> {
+    let result = decode_zstd_block_inner(payload, decoded, decoder);
+    if result.is_err() {
+        // Drop failed or truncated decoder state immediately so it can never be
+        // reused by a later block or returned to the reader-wide pool.
+        let _ = decoder.take();
+    }
+    result
+}
+
+fn decode_zstd_block_inner(
     payload: &[u8],
     decoded: &mut [u8],
     decoder: &mut Option<hawdb_storage::compression::DecompressionContext>,
@@ -2189,10 +2271,99 @@ mod decoder_tests {
         with_garbage.extend_from_slice(b"junk");
         assert!(decode_zstd_block(&with_garbage, &mut full, &mut decoder).is_err());
 
-        // Errors reset cleanly and the same DecompressionContext slot is reused.
+        // Errors drop the failed decoder instead of keeping potentially tainted
+        // state; the next valid decode transparently reinitializes the slot.
         decode_zstd_block(&compressed, &mut full, &mut decoder).unwrap();
         assert_eq!(&full, &samples[0]);
         assert!(std::ptr::eq(decoder.as_ref().unwrap(), ctx_ptr));
+    }
+
+    #[test]
+    fn metadata_decoder_pool_reuses_clean_and_drops_on_error() {
+        let pool = MetadataDecoderPool::default();
+        assert!(pool.take().is_none());
+
+        let sample = b"pooled metadata block payload ".repeat(32);
+        // Real Blocks1 frames pledge exact content size so Zstd decodes
+        // directly into `decoded` without allocating a 2+ MiB DStream buffer.
+        let mut frame_encoder = FrameEncoder::new(SEARCH_COMPRESSION_LEVEL).unwrap();
+        let mut compressed = Vec::new();
+        {
+            let mut writer = frame_encoder
+                .frame(Some(sample.len() as u64), &mut compressed)
+                .unwrap();
+            writer.write_all(&sample).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut decoded = vec![0u8; sample.len()];
+
+        // 1. Clean decode returns a bounded, reusable decoder into the pool.
+        let mut decoder = pool.take();
+        decode_zstd_block(&compressed, &mut decoded, &mut decoder).unwrap();
+        assert_eq!(&decoded, &sample);
+        let size = decoder.as_ref().expect("decoder created").sizeof();
+        assert!(
+            size <= MAX_POOLED_DECODER_BYTES,
+            "pledged-size Zstd DCtx sizeof ({size}) exceeds MAX_POOLED_DECODER_BYTES ({MAX_POOLED_DECODER_BYTES})"
+        );
+        pool.put_clean(decoder);
+
+        // 2. Single-slot bound: first take gets the pooled DCtx, second gets None.
+        let first = pool.take();
+        assert!(first.is_some());
+        assert!(pool.take().is_none());
+
+        // Returning two decoders retains only one slot.
+        let extra = hawdb_storage::compression::DecompressionContext::new().unwrap();
+        pool.put_clean(first);
+        pool.put_clean(Some(extra));
+        assert!(pool.take().is_some());
+        assert!(pool.take().is_none());
+
+        // 3. Unpledged streaming frame that inflates DCtx beyond the cap is
+        //    dropped instead of pinning megabytes on the reader.
+        let unpledged = compress(&sample);
+        let mut oversized = None;
+        decode_zstd_block(&unpledged, &mut decoded, &mut oversized).unwrap();
+        assert!(oversized.as_ref().unwrap().sizeof() > MAX_POOLED_DECODER_BYTES);
+        pool.put_clean(oversized);
+        assert!(pool.take().is_none());
+
+        // 4. Corrupt/truncated frame drops the decoder immediately so it is never
+        //    returned to the pool or able to taint subsequent queries.
+        let mut failing = Some(hawdb_storage::compression::DecompressionContext::new().unwrap());
+        assert!(decode_zstd_block(
+            &compressed[..compressed.len() - 2],
+            &mut decoded,
+            &mut failing
+        )
+        .is_err());
+        assert!(failing.is_none());
+        pool.put_clean(failing);
+        assert!(pool.take().is_none());
+
+        // 5. Subsequent valid decode succeeds and concurrent Send+Sync access is safe.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let pool = pool.clone();
+                    let compressed = &compressed;
+                    let sample = &sample;
+                    scope.spawn(move || {
+                        let mut buf = vec![0u8; sample.len()];
+                        let mut decoder = pool.take();
+                        decode_zstd_block(compressed, &mut buf, &mut decoder).unwrap();
+                        assert_eq!(&buf, sample);
+                        pool.put_clean(decoder);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert!(pool.take().is_some());
+        assert!(pool.take().is_none());
     }
 
     #[test]
