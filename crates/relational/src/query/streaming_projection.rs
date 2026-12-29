@@ -15,7 +15,7 @@
 use super::{
     bind_bound, map_payload_bytes, project_bound_row,
     projection_uses_non_aggregate_scalar_function, visit_relational_rows,
-    AccountedRelationalLocatorBatch, BatchControl, Binding, BindingId, BoundRow,
+    AccountedRelationalLocatorBatch, BatchControl, Binding, BindingId, BindingMeta, BoundRow,
     BoundStreamingPredicate, BoundStreamingProjection, ColumnarBatch, HawDBError, PlannedJoin,
     QueryMemoryClass, QueryMemoryLedger, QueryRows, QueryRowsBuilder, QuerySchema,
     RelationalBaseAccess, RelationalOperatorId, RelationalPhysicalJoinExecution,
@@ -163,12 +163,13 @@ pub(super) fn execute_ordered_index_projection<'a>(
                 fast_output_rows = fast_output_rows.saturating_add(1);
                 continue;
             }
-            let bound = BoundRow::single(Binding {
+            let meta = BindingMeta {
                 binding: BindingId::new(0),
                 qualifier: base_qualifier,
                 schema: base_schema,
-                row: Some(RelationalRowSource::Owned(row)),
-            });
+            };
+            let bound =
+                BoundRow::single(Binding::new(&meta, Some(RelationalRowSource::Owned(row))));
             let _copies = super::projection_memory::admit_ordinary(
                 select,
                 &bound,

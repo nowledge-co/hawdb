@@ -147,11 +147,13 @@ use physical::{
 
 mod pipeline;
 use pipeline::{
-    project_typed_locator, relational_locator_layout, relational_physical_join_plan_locator_layout,
-    typed_row_set_locator, visit_prepared_physical_join_plan_node, visit_relational_rows,
-    with_typed_locator_bound_row_for_scan, with_typed_locator_bound_row_mode,
-    AccountedRelationalLocatorBatch, PhysicalJoinTreeContext, PlannedJoin, RelationalExecutionEnv,
-    RelationalPipelineState, RelationalQueryScanContext, RELATIONAL_ROW_LOCATOR_SLOT,
+    build_binding_metas, project_typed_locator, relational_locator_layout,
+    relational_physical_join_plan_locator_layout, typed_row_set_locator,
+    visit_prepared_physical_join_plan_node, visit_relational_rows,
+    with_typed_locator_bound_row_for_scan, with_typed_locator_bound_row_for_scan_with_metas,
+    with_typed_locator_bound_row_mode, AccountedRelationalLocatorBatch, BindingMetaTable,
+    PhysicalJoinTreeContext, PlannedJoin, RelationalExecutionEnv, RelationalPipelineState,
+    RelationalQueryScanContext, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
 mod preparation;
@@ -799,18 +801,50 @@ pub fn execute_relational_query_sql_with_runtime<'a, R: RelationalQueryStoreRead
     )
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BindingMeta<'a> {
+    pub(super) binding: BindingId,
+    pub(super) qualifier: &'a str,
+    pub(super) schema: &'a RelationalTableSchema,
+}
+
+impl<'a> BindingMeta<'a> {
+    #[inline]
+    pub(super) fn table(&self) -> &'a str {
+        self.schema.name.as_str()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Binding<'a> {
-    binding: BindingId,
-    qualifier: &'a str,
-    schema: &'a RelationalTableSchema,
+    meta: &'a BindingMeta<'a>,
     row: Option<RelationalRowSource<'a>>,
 }
 
 impl<'a> Binding<'a> {
     #[inline]
+    pub(super) fn new(meta: &'a BindingMeta<'a>, row: Option<RelationalRowSource<'a>>) -> Self {
+        Self { meta, row }
+    }
+
+    #[inline]
+    pub(super) fn binding(&self) -> BindingId {
+        self.meta.binding
+    }
+
+    #[inline]
+    pub(super) fn qualifier(&self) -> &'a str {
+        self.meta.qualifier
+    }
+
+    #[inline]
+    pub(super) fn schema(&self) -> &'a RelationalTableSchema {
+        self.meta.schema
+    }
+
+    #[inline]
     pub(super) fn table(&self) -> &'a str {
-        self.schema.name.as_str()
+        self.meta.table()
     }
 
     fn primary_key(&self) -> Option<&RelationalKey> {
@@ -833,12 +867,13 @@ pub(super) struct BoundRowBindings<'a> {
     extra: Vec<Binding<'a>>,
 }
 
-// Keep `Binding` compact (`<= 72 B`) by deriving `table()` from `schema.name`,
-// shrinking `BoundRowBindings` (`inline-2`, `<= 168 B`) across 1/2/3-table joins (#2163).
+// Keep `BindingMeta` compact (`<= 32 B`) and share it by reference inside `Binding`
+// (`<= 48 B`), shrinking `inline-2` `BoundRowBindings` to `<= 120 B` (#2163).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<Binding<'_>>() <= 72);
-    assert!(std::mem::size_of::<BoundRowBindings<'_>>() <= 168);
+    assert!(std::mem::size_of::<BindingMeta<'_>>() <= 32);
+    assert!(std::mem::size_of::<Binding<'_>>() <= 48);
+    assert!(std::mem::size_of::<BoundRowBindings<'_>>() <= 120);
 };
 
 impl<'a> BoundRowBindings<'a> {
@@ -1120,9 +1155,9 @@ impl BoundRow<'_> {
     {
         self.bindings.iter().map(|binding| {
             crate::physical_plan::RelationalPhysicalOutputBindingRef {
-                binding: binding.binding,
+                binding: binding.binding(),
                 table: binding.table(),
-                qualifier: binding.qualifier,
+                qualifier: binding.qualifier(),
             }
         })
     }

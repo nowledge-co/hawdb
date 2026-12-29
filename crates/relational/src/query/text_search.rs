@@ -1066,12 +1066,12 @@ fn validate_output_bindings(
         default: None,
     });
     let qualifier = select.from_alias.as_deref().unwrap_or("text_search");
-    let empty = BoundRow::single(Binding {
+    let empty_meta = BindingMeta {
         binding: BindingId::new(0),
         qualifier,
         schema: &schema,
-        row: None,
-    });
+    };
+    let empty = BoundRow::single(Binding::new(&empty_meta, None));
     let mut projection = project_bound_row(&empty, &select.projection, parameters)?;
     add_relational_order_keys(select, &empty, &mut projection)?;
     let _predicate = select
