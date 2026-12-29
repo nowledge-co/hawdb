@@ -87,6 +87,43 @@ impl BindingBatchSource for RecursiveBindingBatchSource<'_> {
     }
 }
 
+pub fn try_stream_distinct_compact_rows(
+    plan: BatchPlanRef<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    let operator = plan.plan();
+    let PhysicalPlan::DistinctExec { input } = operator else {
+        return None;
+    };
+    let memory_ledger = context
+        .memory_ledger
+        .clone()
+        .with_file_descriptors(context.store.file_descriptor_context());
+    let context = BatchReadContext {
+        memory_ledger: &memory_ledger,
+        ..context
+    };
+    if let Err(err) = runtime_checkpoint(context.task_context) {
+        return Some(Err(err));
+    }
+    let _plan_annotations =
+        crate::plan_analysis::enter_plan_annotations(operator, context.catalog, context.store);
+    if crate::plan_analysis::active_is_ordered_distinct(operator) {
+        return None;
+    }
+    let mut source = RecursiveBindingBatchSource { context };
+    executor_blocking::try_stream_distinct_compact_rows(
+        operator,
+        input,
+        &mut source,
+        context.kernel_context(),
+        execution_limit,
+        emit,
+    )
+}
+
 pub(super) fn stream_distinct_batches(
     plan: &PhysicalPlan,
     input: &PhysicalPlan,

@@ -65,6 +65,7 @@ use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 mod blocking;
+pub use blocking::try_stream_distinct_compact_rows;
 mod dispatch;
 mod graph_seed;
 mod load_csv;
