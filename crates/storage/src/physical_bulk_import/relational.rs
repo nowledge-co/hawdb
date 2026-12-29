@@ -17,15 +17,20 @@
 //! cached foreign-key validation.
 
 use super::{
-    OrderIndependentDigest, PhysicalBulkImportOptions, PhysicalBulkImportStage,
-    PhysicalTableImportSummary, BULK_IMPORT_COMMIT_EPOCH, BULK_IMPORT_GENERATION,
+    with_tmp_extension, OrderIndependentDigest, PhysicalBulkImportOptions, PhysicalBulkImportStage,
+    PhysicalTableImportSummary, ScratchFileCustody, BULK_IMPORT_COMMIT_EPOCH,
+    BULK_IMPORT_GENERATION,
 };
 use crate::cache::{SegmentCache, StoreId};
-use crate::file_io::{self as fs, File, OpenOptions};
+use crate::file_io::File;
 use crate::io::read_exact_at;
 use crate::relational::{
     encode_ordered_relational_key, encoded_row_len, protected_column_positions,
-    relational_row_page_artifact_file, relational_schema_digest, validate_row, BulkTableRootInput,
+    relational_index_shadow_artifact_file, relational_index_shadow_manifest_generation_file,
+    relational_overflow_descriptor_file, relational_overflow_extent_file,
+    relational_overflow_manifest_generation_file, relational_row_page_artifact_file,
+    relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
+    relational_row_page_root_key_file, relational_schema_digest, validate_row, BulkTableRootInput,
     ImmutableRelationalRowPage, RelationalIndexGenerationArtifacts, RelationalIndexReadLimits,
     RelationalIndexRowSource, RelationalIndexShadowConfig, RelationalIndexShadowError,
     RelationalIndexShadowReader, RelationalIndexShadowWriter, RelationalKey,
@@ -237,6 +242,7 @@ impl RelationalBulkWriter {
 
         let overflow_writer = StreamingOverflowBulkWriter::create(
             &directory,
+            stage.captured_dir_arc(),
             BULK_IMPORT_GENERATION,
             BULK_IMPORT_COMMIT_EPOCH,
             options.overflow_publication_config,
@@ -245,6 +251,7 @@ impl RelationalBulkWriter {
         .map_err(HawDBError::from_storage_error)?;
         let page_writer = StreamingRowPageBulkWriter::create(
             &directory,
+            stage.captured_dir_arc(),
             BULK_IMPORT_GENERATION,
             BULK_IMPORT_COMMIT_EPOCH,
             options.row_page_config,
@@ -337,7 +344,10 @@ impl RelationalBulkWriter {
             direct_page_size: PendingBulkPageSize::default(),
             chunk: Vec::new(),
             chunk_bytes: 0,
+            max_entry_bytes: 0,
             spill_runs: Vec::new(),
+            run_seq: 0,
+            compact_seq: 0,
             finished: false,
         })
     }
@@ -353,10 +363,26 @@ impl RelationalBulkWriter {
         let index_shadow_config = self.index_shadow_config;
         let validate_fks = self.validate_foreign_keys;
 
-        let overflow_report = self
-            .overflow_writer
-            .finish()
-            .map_err(HawDBError::from_storage_error)?;
+        let overflow_extent = relational_overflow_extent_file(BULK_IMPORT_GENERATION);
+        let overflow_desc = relational_overflow_descriptor_file(BULK_IMPORT_GENERATION);
+        let overflow_manifest =
+            relational_overflow_manifest_generation_file(BULK_IMPORT_GENERATION);
+        let overflow_desc_tmp = with_tmp_extension(&overflow_desc);
+        let overflow_manifest_tmp = with_tmp_extension(&overflow_manifest);
+        let overflow_report = stage.run_tracked_artifacts(
+            &[
+                &overflow_extent,
+                &overflow_desc,
+                &overflow_manifest,
+                &overflow_desc_tmp,
+                &overflow_manifest_tmp,
+            ],
+            || {
+                self.overflow_writer
+                    .finish()
+                    .map_err(HawDBError::from_storage_error)
+            },
+        )?;
         let overflow_root = RelationalOverflowRootReader::open_generation(
             &directory,
             BULK_IMPORT_GENERATION,
@@ -403,10 +429,30 @@ impl RelationalBulkWriter {
             );
         }
 
-        let row_report = self
-            .page_writer
-            .finish(table_inputs, &overflow_root)
-            .map_err(HawDBError::from_storage_error)?;
+        let row_page_file = relational_row_page_artifact_file(BULK_IMPORT_GENERATION);
+        let row_desc_file = relational_row_page_root_descriptor_file(BULK_IMPORT_GENERATION);
+        let row_key_file = relational_row_page_root_key_file(BULK_IMPORT_GENERATION);
+        let row_manifest_file =
+            relational_row_page_manifest_generation_file(BULK_IMPORT_GENERATION);
+        let row_desc_tmp = with_tmp_extension(&row_desc_file);
+        let row_key_tmp = with_tmp_extension(&row_key_file);
+        let row_manifest_tmp = with_tmp_extension(&row_manifest_file);
+        let row_report = stage.run_tracked_artifacts(
+            &[
+                &row_page_file,
+                &row_desc_file,
+                &row_key_file,
+                &row_manifest_file,
+                &row_desc_tmp,
+                &row_key_tmp,
+                &row_manifest_tmp,
+            ],
+            || {
+                self.page_writer
+                    .finish(table_inputs, &overflow_root)
+                    .map_err(HawDBError::from_storage_error)
+            },
+        )?;
         let row_root = RelationalRowPageRootReader::open_generation(
             &directory,
             BULK_IMPORT_GENERATION,
@@ -420,22 +466,36 @@ impl RelationalBulkWriter {
         // Build all primary, unique, FK, and secondary B-tree indexes once
         // directly from packed row pages without hydrating overflow blobs
         // (indexed/predicate/include columns are never externalized).
-        let page_file_path =
-            directory.join(relational_row_page_artifact_file(BULK_IMPORT_GENERATION));
+        let page_file_path = directory.join(&row_page_file);
         let raw_source = RawRowPageIndexRowSource {
             page_file: File::open(&page_file_path)?,
             extents: raw_extents,
             page_limits: row_page_config.page_limits,
         };
-        let index_report = RelationalIndexShadowWriter::new(index_shadow_config)
-            .publish_generation_from_source(
-                &directory,
-                &relational_state,
-                &raw_source,
-                BULK_IMPORT_GENERATION,
-                BULK_IMPORT_COMMIT_EPOCH,
-            )
-            .map_err(HawDBError::from_storage_error)?;
+        let index_file = relational_index_shadow_artifact_file(BULK_IMPORT_GENERATION);
+        let index_manifest =
+            relational_index_shadow_manifest_generation_file(BULK_IMPORT_GENERATION);
+        let index_tmp = with_tmp_extension(&index_file);
+        let index_manifest_tmp = with_tmp_extension(&index_manifest);
+        let index_report = stage.run_tracked_artifacts(
+            &[
+                &index_file,
+                &index_manifest,
+                &index_tmp,
+                &index_manifest_tmp,
+            ],
+            || {
+                RelationalIndexShadowWriter::new(index_shadow_config)
+                    .publish_generation_from_source(
+                        &directory,
+                        &relational_state,
+                        &raw_source,
+                        BULK_IMPORT_GENERATION,
+                        BULK_IMPORT_COMMIT_EPOCH,
+                    )
+                    .map_err(HawDBError::from_storage_error)
+            },
+        )?;
 
         if validate_fks {
             validate_bulk_foreign_keys(
@@ -739,7 +799,10 @@ pub struct UnorderedTableBulkWriter<'a> {
     direct_page_size: PendingBulkPageSize,
     chunk: Vec<SortBufferEntry>,
     chunk_bytes: usize,
-    spill_runs: Vec<PathBuf>,
+    max_entry_bytes: usize,
+    spill_runs: Vec<ScratchFileCustody>,
+    run_seq: usize,
+    compact_seq: usize,
     finished: bool,
 }
 
@@ -789,6 +852,9 @@ impl UnorderedTableBulkWriter<'_> {
                 self.spill_chunk()?;
             }
             self.chunk_bytes = self.chunk_bytes.saturating_add(entry_bytes);
+            self.max_entry_bytes = self
+                .max_entry_bytes
+                .max(ordered_pk.len().saturating_add(row_len));
             self.chunk.push(SortBufferEntry {
                 ordered_pk,
                 row_len,
@@ -816,28 +882,50 @@ impl UnorderedTableBulkWriter<'_> {
                 )));
             }
         }
-        let spill_dir = self
-            .writer
-            .stage
-            .ensure_session_subdir(SORT_RUN_SUBDIR_NAME)?;
-        let run_path = spill_dir.join(format!(
-            "table_{}_run_{}.hawdb",
-            self.table_ordinal,
-            self.spill_runs.len()
-        ));
+        let run_name = format!("table_{}_run_{}.hawdb", self.table_ordinal, self.run_seq);
+        self.run_seq += 1;
         let state = &self.writer.tables[&self.table];
         let schema_digest = state.schema_digest;
         let column_count = state.column_count.get() as usize;
         let limits = self.writer.row_page_config.page_limits;
 
-        let mut spill_writer =
-            SpillRunWriter::create(run_path.clone(), schema_digest, column_count, limits)?;
+        let mut spill_writer = SpillRunWriter::create(
+            &self.writer.stage,
+            &run_name,
+            schema_digest,
+            column_count,
+            limits,
+        )?;
         for item in self.chunk.drain(..) {
             spill_writer.push(item.ordered_pk.len(), item.row_len, item.entry)?;
         }
-        spill_writer.finish()?;
-        self.spill_runs.push(run_path);
+        let custody = spill_writer.finish()?;
+        self.spill_runs.push(custody);
         self.chunk_bytes = 0;
+
+        // Keep the active run list bounded even on massive tables by compacting
+        // the oldest `fan_in` runs whenever the list grows past 4 * fan_in.
+        let max_fan_in = merge_fan_in_budget(self.writer.sort_memory_bytes, self.max_entry_bytes);
+        let compact_threshold = max_fan_in.saturating_mul(4).max(16);
+        if self.spill_runs.len() >= compact_threshold {
+            let batch: Vec<ScratchFileCustody> = self.spill_runs.drain(..max_fan_in).collect();
+            let merged_name = format!(
+                "table_{}_compact_{}.hawdb",
+                self.table_ordinal, self.compact_seq
+            );
+            self.compact_seq += 1;
+            let merged = merge_runs_to_file(
+                &self.writer.stage,
+                &self.table,
+                &batch,
+                &merged_name,
+                schema_digest,
+                column_count,
+                limits,
+            )?;
+            drop(batch);
+            self.spill_runs.push(merged);
+        }
         Ok(())
     }
 
@@ -914,57 +1002,54 @@ impl UnorderedTableBulkWriter<'_> {
             if !self.chunk.is_empty() {
                 self.spill_chunk()?;
             }
-            // Guard every run path with RAII cleanup so any merge error or
-            // duplicate PK removes all temporary spill files.
-            let mut run_guard = SpillRunListGuard {
-                paths: std::mem::take(&mut self.spill_runs),
-            };
+            // Every `ScratchFileCustody` is an individual RAII guard bound to
+            // the captured scratch directory and native file identity, so any
+            // error in any batch or pass cleans up BOTH inputs AND already-
+            // completed outputs of earlier batches in the same pass.
+            let mut runs: Vec<ScratchFileCustody> = std::mem::take(&mut self.spill_runs);
 
             // Bounded-fan-in multi-pass merge prevents FD exhaustion (`EMFILE`)
-            // and bounds reader RAM on large tables with many spill runs.
-            let max_fan_in = merge_fan_in_budget(self.writer.sort_memory_bytes);
+            // and bounds reader + heap RAM on large or wide-row tables.
+            let max_fan_in =
+                merge_fan_in_budget(self.writer.sort_memory_bytes, self.max_entry_bytes);
             let mut pass = 0usize;
-            while run_guard.paths.len() > max_fan_in {
-                let mut next_pass_runs =
-                    Vec::with_capacity(run_guard.paths.len().div_ceil(max_fan_in));
+            while runs.len() > max_fan_in {
+                let mut next_pass_runs: Vec<ScratchFileCustody> =
+                    Vec::with_capacity(runs.len().div_ceil(max_fan_in));
                 let mut chunk_idx = 0usize;
-                while !run_guard.paths.is_empty() {
-                    let take = run_guard.paths.len().min(max_fan_in);
-                    let batch_paths: Vec<PathBuf> = run_guard.paths.drain(..take).collect();
-                    let batch_guard = SpillRunListGuard { paths: batch_paths };
-                    if batch_guard.paths.len() == 1 {
-                        next_pass_runs.push(batch_guard.into_single());
+                while !runs.is_empty() {
+                    let take = runs.len().min(max_fan_in);
+                    let batch: Vec<ScratchFileCustody> = runs.drain(..take).collect();
+                    if batch.len() == 1 {
+                        next_pass_runs.push(batch.into_iter().next().expect("single spill run"));
                         continue;
                     }
-                    let spill_dir = self
-                        .writer
-                        .stage
-                        .ensure_session_subdir(SORT_RUN_SUBDIR_NAME)?;
-                    let merged_path = spill_dir.join(format!(
+                    let merged_name = format!(
                         "table_{}_merge_{pass}_{chunk_idx}.hawdb",
                         self.table_ordinal
-                    ));
+                    );
                     chunk_idx += 1;
-                    merge_runs_to_file(
+                    let merged = merge_runs_to_file(
+                        &self.writer.stage,
                         &self.table,
-                        &batch_guard.paths,
-                        merged_path.clone(),
+                        &batch,
+                        &merged_name,
                         schema_digest,
                         column_count,
                         limits,
                     )?;
-                    // `batch_guard` drops here, immediately deleting consumed input runs.
-                    drop(batch_guard);
-                    next_pass_runs.push(merged_path);
+                    // `batch` drops here, immediately removing consumed input runs.
+                    drop(batch);
+                    next_pass_runs.push(merged);
                 }
-                run_guard.paths = next_pass_runs;
+                runs = next_pass_runs;
                 pass += 1;
             }
 
             // Final k-way merge directly into generation-1 row pages.
-            let mut readers = Vec::with_capacity(run_guard.paths.len());
-            for path in &run_guard.paths {
-                readers.push(SpillRunReader::open(path, column_count, limits)?);
+            let mut readers = Vec::with_capacity(runs.len());
+            for run in &runs {
+                readers.push(SpillRunReader::open(run, column_count, limits)?);
             }
             let mut heap: BinaryHeap<Reverse<MergeHeapItem>> = BinaryHeap::new();
             for (run_idx, reader) in readers.iter_mut().enumerate() {
@@ -1026,7 +1111,7 @@ impl UnorderedTableBulkWriter<'_> {
                 self.writer.flush_page(&self.table, page_rows)?;
             }
             drop(readers);
-            drop(run_guard);
+            drop(runs);
         }
 
         let state = &self.writer.tables[&self.table];
@@ -1043,47 +1128,38 @@ impl Drop for UnorderedTableBulkWriter<'_> {
         if !self.finished {
             self.writer.poisoned = true;
         }
-        for path in self.spill_runs.drain(..) {
-            let _ = fs::remove_file(path);
-        }
+        // `self.spill_runs` (`Vec<ScratchFileCustody>`) drops automatically,
+        // unlinking each verified spill file through its captured directory.
     }
 }
 
-struct SpillRunListGuard {
-    paths: Vec<PathBuf>,
-}
-
-impl SpillRunListGuard {
-    fn into_single(mut self) -> PathBuf {
-        self.paths.pop().expect("single spill run path")
-    }
-}
-
-impl Drop for SpillRunListGuard {
-    fn drop(&mut self) {
-        for path in self.paths.drain(..) {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn merge_fan_in_budget(sort_memory_bytes: usize) -> usize {
-    // Each open spill reader holds a 64 KiB BufReader plus one decoded page.
-    let per_reader = SORT_RUN_IO_BUFFER_BYTES.saturating_mul(2);
-    (sort_memory_bytes / per_reader).clamp(2, MAX_SORT_MERGE_FAN_IN)
+fn merge_fan_in_budget(sort_memory_bytes: usize, max_entry_bytes: usize) -> usize {
+    // Each open spill reader holds a 64 KiB BufReader, one decoded spill page
+    // (up to `SORT_RUN_PAGE_TARGET_BYTES`), plus one active heap item.
+    let per_reader = SORT_RUN_IO_BUFFER_BYTES
+        .saturating_add(SORT_RUN_PAGE_TARGET_BYTES)
+        .saturating_add(max_entry_bytes)
+        .saturating_add(64);
+    let available = sort_memory_bytes.saturating_sub(
+        SORT_RUN_IO_BUFFER_BYTES
+            .saturating_add(SORT_RUN_PAGE_TARGET_BYTES)
+            .saturating_add(max_entry_bytes),
+    );
+    (available / per_reader.max(1)).clamp(2, MAX_SORT_MERGE_FAN_IN)
 }
 
 fn merge_runs_to_file(
+    stage: &Arc<PhysicalBulkImportStage>,
     table: &str,
-    input_paths: &[PathBuf],
-    output_path: PathBuf,
+    inputs: &[ScratchFileCustody],
+    output_name: &str,
     schema_digest: Sha256Digest,
     column_count: usize,
     limits: RelationalRowPageLimits,
-) -> Result<()> {
-    let mut readers = Vec::with_capacity(input_paths.len());
-    for path in input_paths {
-        readers.push(SpillRunReader::open(path, column_count, limits)?);
+) -> Result<ScratchFileCustody> {
+    let mut readers = Vec::with_capacity(inputs.len());
+    for run in inputs {
+        readers.push(SpillRunReader::open(run, column_count, limits)?);
     }
     let mut heap: BinaryHeap<Reverse<MergeHeapItem>> = BinaryHeap::new();
     for (run_idx, reader) in readers.iter_mut().enumerate() {
@@ -1096,7 +1172,8 @@ fn merge_runs_to_file(
             }));
         }
     }
-    let mut writer = SpillRunWriter::create(output_path, schema_digest, column_count, limits)?;
+    let mut writer =
+        SpillRunWriter::create(stage, output_name, schema_digest, column_count, limits)?;
     let mut prev_pk: Option<Vec<u8>> = None;
     while let Some(Reverse(item)) = heap.pop() {
         if prev_pk.as_deref() == Some(item.ordered_pk.as_slice()) {
@@ -1119,8 +1196,10 @@ fn merge_runs_to_file(
 }
 
 struct SpillRunWriter {
-    path: PathBuf,
+    // Declared before `custody` so `out` closes its file handle BEFORE
+    // `ScratchFileCustody::drop` unlinks the file on error (Windows safety).
     out: Option<BufWriter<File>>,
+    custody: Option<ScratchFileCustody>,
     schema_digest: Sha256Digest,
     column_count: usize,
     limits: RelationalRowPageLimits,
@@ -1129,24 +1208,21 @@ struct SpillRunWriter {
     page_size: PendingBulkPageSize,
     next_page_id: u64,
     total_rows: u64,
-    completed: bool,
 }
 
 impl SpillRunWriter {
     fn create(
-        path: PathBuf,
+        stage: &Arc<PhysicalBulkImportStage>,
+        file_name: &str,
         schema_digest: Sha256Digest,
         column_count: usize,
         limits: RelationalRowPageLimits,
     ) -> Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let (file, custody) = stage.create_scratch_file(SORT_RUN_SUBDIR_NAME, file_name)?;
         let mut out = BufWriter::with_capacity(SORT_RUN_IO_BUFFER_BYTES, file);
         let mut writer = Self {
-            path,
             out: None,
+            custody: Some(custody),
             schema_digest,
             column_count,
             limits,
@@ -1155,7 +1231,6 @@ impl SpillRunWriter {
             page_size: PendingBulkPageSize::default(),
             next_page_id: 1,
             total_rows: 0,
-            completed: false,
         };
         out.write_all(SORT_RUN_HEADER)?;
         writer.out = Some(out);
@@ -1218,7 +1293,7 @@ impl SpillRunWriter {
         )
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn finish(mut self) -> Result<ScratchFileCustody> {
         self.flush_page()?;
         let mut out = self.out.take().expect("spill run writer open");
         // Write explicit EOF sentinel (0u32) + total_rows (u64) so torn or
@@ -1227,17 +1302,7 @@ impl SpillRunWriter {
         out.write_all(&self.total_rows.to_le_bytes())?;
         out.flush()?;
         drop(out);
-        self.completed = true;
-        Ok(())
-    }
-}
-
-impl Drop for SpillRunWriter {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.out.take();
-            let _ = fs::remove_file(&self.path);
-        }
+        Ok(self.custody.take().expect("spill run custody present"))
     }
 }
 
@@ -1311,8 +1376,12 @@ struct SpillRunReader {
 }
 
 impl SpillRunReader {
-    fn open(path: &Path, column_count: usize, limits: RelationalRowPageLimits) -> Result<Self> {
-        let file = File::open(path)?;
+    fn open(
+        custody: &ScratchFileCustody,
+        column_count: usize,
+        limits: RelationalRowPageLimits,
+    ) -> Result<Self> {
+        let file = custody.open_read()?;
         let mut reader = BufReader::with_capacity(SORT_RUN_IO_BUFFER_BYTES, file);
         let mut header = [0u8; 8];
         reader.read_exact(&mut header)?;

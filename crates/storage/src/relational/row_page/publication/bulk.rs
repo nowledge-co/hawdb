@@ -29,7 +29,9 @@ use super::{
     RelationalRowPageRootManifest, RelationalRowPageTableRoot,
 };
 use crate::durability::replace_file_without_dir_sync;
-use crate::file_io::{self as fs, OpenOptions};
+use crate::file_io::SourceDirectory;
+use crate::native_file_identity::NativeIdentity;
+use crate::physical_bulk_import::{remove_verified_child_at, with_tmp_extension};
 use crate::relational::{
     ImmutableRelationalRowPage, RelationalOverflowRootReader, RelationalTableSchema,
 };
@@ -38,6 +40,7 @@ use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const STREAMING_IO_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -51,15 +54,25 @@ pub(crate) struct BulkTableRootInput {
 }
 
 pub(crate) struct StreamingRowPageBulkWriter {
+    directory: PathBuf,
+    captured_dir: Arc<SourceDirectory>,
     generation: u64,
     source_commit_epoch: u64,
     config: RelationalRowPagePublicationConfig,
+    page_tmp_name: String,
+    page_tmp_id: Option<NativeIdentity>,
     page_tmp_path: PathBuf,
     page_path: PathBuf,
+    descriptor_tmp_name: String,
+    descriptor_tmp_id: Option<NativeIdentity>,
     descriptor_tmp_path: PathBuf,
     descriptor_path: PathBuf,
+    key_tmp_name: String,
+    key_tmp_id: Option<NativeIdentity>,
     key_tmp_path: PathBuf,
     key_path: PathBuf,
+    manifest_tmp_name: String,
+    manifest_tmp_id: Option<NativeIdentity>,
     manifest_tmp_path: PathBuf,
     manifest_path: PathBuf,
     page_writer: Option<root::PageArtifactWriter>,
@@ -71,6 +84,7 @@ pub(crate) struct StreamingRowPageBulkWriter {
 impl StreamingRowPageBulkWriter {
     pub(crate) fn create(
         directory: &Path,
+        captured_dir: Arc<SourceDirectory>,
         generation: u64,
         source_commit_epoch: u64,
         config: RelationalRowPagePublicationConfig,
@@ -80,34 +94,52 @@ impl StreamingRowPageBulkWriter {
                 "row-page bulk generation must be non-zero".to_string(),
             ));
         }
-        fs::create_dir_all(directory).map_err(durability("create row-page directory"))?;
-        let page_path = directory.join(relational_row_page_artifact_file(generation));
-        let descriptor_path = directory.join(relational_row_page_root_descriptor_file(generation));
-        let key_path = directory.join(relational_row_page_root_key_file(generation));
-        let manifest_path =
-            directory.join(relational_row_page_manifest_generation_file(generation));
-        let page_tmp_path = page_path.with_extension("hawdb.tmp");
-        let descriptor_tmp_path = descriptor_path.with_extension("hawdb.tmp");
-        let key_tmp_path = key_path.with_extension("hawdb.tmp");
-        let manifest_tmp_path = manifest_path.with_extension("hawdb.tmp");
+        let page_name = relational_row_page_artifact_file(generation);
+        let descriptor_name = relational_row_page_root_descriptor_file(generation);
+        let key_name = relational_row_page_root_key_file(generation);
+        let manifest_name = relational_row_page_manifest_generation_file(generation);
+        let page_tmp_name = with_tmp_extension(&page_name);
+        let descriptor_tmp_name = with_tmp_extension(&descriptor_name);
+        let key_tmp_name = with_tmp_extension(&key_name);
+        let manifest_tmp_name = with_tmp_extension(&manifest_name);
+        let page_path = directory.join(&page_name);
+        let descriptor_path = directory.join(&descriptor_name);
+        let key_path = directory.join(&key_name);
+        let manifest_path = directory.join(&manifest_name);
+        let page_tmp_path = directory.join(&page_tmp_name);
+        let descriptor_tmp_path = directory.join(&descriptor_tmp_name);
+        let key_tmp_path = directory.join(&key_tmp_name);
+        let manifest_tmp_path = directory.join(&manifest_tmp_name);
 
-        let page_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&page_tmp_path)
+        let context = captured_dir.operation_context();
+        let page_file = captured_dir
+            .create_child_new(&context, &page_tmp_name)
             .map_err(durability("create row-page artifact candidate"))?;
+        let page_tmp_id = page_file
+            .with_native(crate::native_file_identity::of_file)
+            .map_err(durability("capture row-page artifact candidate identity"))?;
         let page_writer = root::PageArtifactWriter::new(page_file, config.page_limits);
 
         Ok(Self {
+            directory: directory.to_path_buf(),
+            captured_dir,
             generation,
             source_commit_epoch,
             config,
+            page_tmp_name,
+            page_tmp_id: Some(page_tmp_id),
             page_tmp_path,
             page_path,
+            descriptor_tmp_name,
+            descriptor_tmp_id: None,
             descriptor_tmp_path,
             descriptor_path,
+            key_tmp_name,
+            key_tmp_id: None,
             key_tmp_path,
             key_path,
+            manifest_tmp_name,
+            manifest_tmp_id: None,
             manifest_tmp_path,
             manifest_path,
             page_writer: Some(page_writer),
@@ -173,16 +205,25 @@ impl StreamingRowPageBulkWriter {
         })?;
         let (page_artifact, written_pages) = page_writer.finish()?;
 
-        let descriptor_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.descriptor_tmp_path)
+        let context = self.captured_dir.operation_context();
+        let descriptor_file = self
+            .captured_dir
+            .create_child_new(&context, &self.descriptor_tmp_name)
             .map_err(durability("create row-page descriptor candidate"))?;
-        let key_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.key_tmp_path)
+        self.descriptor_tmp_id = Some(
+            descriptor_file
+                .with_native(crate::native_file_identity::of_file)
+                .map_err(durability("capture row-page descriptor candidate identity"))?,
+        );
+        let key_file = self
+            .captured_dir
+            .create_child_new(&context, &self.key_tmp_name)
             .map_err(durability("create row-page key candidate"))?;
+        self.key_tmp_id = Some(
+            key_file
+                .with_native(crate::native_file_identity::of_file)
+                .map_err(durability("capture row-page key candidate identity"))?,
+        );
         let mut descriptor_writer =
             BufWriter::with_capacity(STREAMING_IO_BUFFER_BYTES, descriptor_file);
         let mut key_writer = BufWriter::with_capacity(STREAMING_IO_BUFFER_BYTES, key_file);
@@ -385,11 +426,15 @@ impl StreamingRowPageBulkWriter {
         };
         let encoded_manifest = manifest::encode_manifest(&manifest, self.config)?;
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.manifest_tmp_path)
+            let context = self.captured_dir.operation_context();
+            let mut file = self
+                .captured_dir
+                .create_child_new(&context, &self.manifest_tmp_name)
                 .map_err(durability("create row-page manifest candidate"))?;
+            self.manifest_tmp_id = Some(
+                file.with_native(crate::native_file_identity::of_file)
+                    .map_err(durability("capture row-page manifest candidate identity"))?,
+            );
             file.write_all(&encoded_manifest)
                 .map_err(durability("write row-page manifest candidate"))?;
             file.sync_all()
@@ -400,12 +445,16 @@ impl StreamingRowPageBulkWriter {
         // before `manifest.hawdb` is installed.
         replace_file_without_dir_sync(&self.page_tmp_path, &self.page_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
+        self.page_tmp_id = None;
         replace_file_without_dir_sync(&self.descriptor_tmp_path, &self.descriptor_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
+        self.descriptor_tmp_id = None;
         replace_file_without_dir_sync(&self.key_tmp_path, &self.key_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
+        self.key_tmp_id = None;
         replace_file_without_dir_sync(&self.manifest_tmp_path, &self.manifest_path)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
+        self.manifest_tmp_id = None;
         self.published = true;
 
         let manifest_digest = integrity_digest(&encoded_manifest);
@@ -439,10 +488,38 @@ impl Drop for StreamingRowPageBulkWriter {
     fn drop(&mut self) {
         if !self.published {
             self.page_writer.take();
-            let _ = fs::remove_file(&self.page_tmp_path);
-            let _ = fs::remove_file(&self.descriptor_tmp_path);
-            let _ = fs::remove_file(&self.key_tmp_path);
-            let _ = fs::remove_file(&self.manifest_tmp_path);
+            if let Some(id) = self.page_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.page_tmp_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.descriptor_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.descriptor_tmp_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.key_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.key_tmp_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.manifest_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.manifest_tmp_name,
+                    id,
+                );
+            }
         }
     }
 }

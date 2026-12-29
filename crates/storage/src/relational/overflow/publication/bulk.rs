@@ -31,26 +31,37 @@ use super::{
 };
 use crate::compression::FrameEncoder;
 use crate::durability::replace_file_without_dir_sync;
-use crate::file_io::{self as fs, File, OpenOptions};
+use crate::file_io::{File, SourceDirectory};
+use crate::native_file_identity::NativeIdentity;
+use crate::physical_bulk_import::{remove_verified_child_at, with_tmp_extension};
 use crate::relational::RelationalScalarType;
 use hawdb_integrity::{integrity_digest, IntegrityHasher, Sha256Digest};
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const STREAMING_IO_BUFFER_BYTES: usize = 256 * 1024;
 
 pub(crate) struct StreamingOverflowBulkWriter {
+    directory: PathBuf,
+    captured_dir: Arc<SourceDirectory>,
     generation: u64,
     source_commit_epoch: u64,
     config: RelationalOverflowPublicationConfig,
     overflow_config: RelationalOverflowConfig,
     max_extents_effective: u64,
+    extent_tmp_name: String,
+    extent_tmp_id: Option<NativeIdentity>,
     extent_tmp_path: PathBuf,
     extent_path: PathBuf,
+    descriptor_tmp_name: String,
+    descriptor_tmp_id: Option<NativeIdentity>,
     descriptor_tmp_path: PathBuf,
     descriptor_path: PathBuf,
+    manifest_tmp_name: String,
+    manifest_tmp_id: Option<NativeIdentity>,
     manifest_tmp_path: PathBuf,
     manifest_path: PathBuf,
     extent_writer: Option<BufWriter<File>>,
@@ -66,6 +77,7 @@ pub(crate) struct StreamingOverflowBulkWriter {
 impl StreamingOverflowBulkWriter {
     pub(crate) fn create(
         directory: &Path,
+        captured_dir: Arc<SourceDirectory>,
         generation: u64,
         source_commit_epoch: u64,
         config: RelationalOverflowPublicationConfig,
@@ -85,33 +97,47 @@ impl StreamingOverflowBulkWriter {
         let max_by_descriptor_bytes =
             config.max_descriptor_bytes.get() / reader::DESCRIPTOR_BYTES as u64;
         let max_extents_effective = config.max_extents.get().min(max_by_descriptor_bytes);
-        fs::create_dir_all(directory).map_err(durability("create overflow directory"))?;
-        let extent_path = directory.join(relational_overflow_extent_file(generation));
-        let descriptor_path = directory.join(relational_overflow_descriptor_file(generation));
-        let manifest_path =
-            directory.join(relational_overflow_manifest_generation_file(generation));
-        let extent_tmp_path = extent_path.with_extension("hawdb.tmp");
-        let descriptor_tmp_path = descriptor_path.with_extension("hawdb.tmp");
-        let manifest_tmp_path = manifest_path.with_extension("hawdb.tmp");
+        let extent_name = relational_overflow_extent_file(generation);
+        let descriptor_name = relational_overflow_descriptor_file(generation);
+        let manifest_name = relational_overflow_manifest_generation_file(generation);
+        let extent_tmp_name = with_tmp_extension(&extent_name);
+        let descriptor_tmp_name = with_tmp_extension(&descriptor_name);
+        let manifest_tmp_name = with_tmp_extension(&manifest_name);
+        let extent_path = directory.join(&extent_name);
+        let descriptor_path = directory.join(&descriptor_name);
+        let manifest_path = directory.join(&manifest_name);
+        let extent_tmp_path = directory.join(&extent_tmp_name);
+        let descriptor_tmp_path = directory.join(&descriptor_tmp_name);
+        let manifest_tmp_path = directory.join(&manifest_tmp_name);
 
         let encoder = FrameEncoder::new(overflow_config.compression_level)
             .map_err(durability("initialize overflow zstd encoder"))?;
-        let extent_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&extent_tmp_path)
+        let context = captured_dir.operation_context();
+        let extent_file = captured_dir
+            .create_child_new(&context, &extent_tmp_name)
             .map_err(durability("create overflow extent candidate"))?;
+        let extent_tmp_id = extent_file
+            .with_native(crate::native_file_identity::of_file)
+            .map_err(durability("capture overflow extent candidate identity"))?;
 
         Ok(Self {
+            directory: directory.to_path_buf(),
+            captured_dir,
             generation,
             source_commit_epoch,
             config,
             overflow_config,
             max_extents_effective,
+            extent_tmp_name,
+            extent_tmp_id: Some(extent_tmp_id),
             extent_tmp_path,
             extent_path,
+            descriptor_tmp_name,
+            descriptor_tmp_id: None,
             descriptor_tmp_path,
             descriptor_path,
+            manifest_tmp_name,
+            manifest_tmp_id: None,
             manifest_tmp_path,
             manifest_path,
             extent_writer: Some(BufWriter::with_capacity(
@@ -223,11 +249,16 @@ impl StreamingOverflowBulkWriter {
             encoded_sha256: extent_digest.sha256,
         };
 
-        let descriptor_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.descriptor_tmp_path)
+        let context = self.captured_dir.operation_context();
+        let descriptor_file = self
+            .captured_dir
+            .create_child_new(&context, &self.descriptor_tmp_name)
             .map_err(durability("create overflow descriptor candidate"))?;
+        self.descriptor_tmp_id = Some(
+            descriptor_file
+                .with_native(crate::native_file_identity::of_file)
+                .map_err(durability("capture overflow descriptor candidate identity"))?,
+        );
         let mut descriptor_writer =
             BufWriter::with_capacity(STREAMING_IO_BUFFER_BYTES, descriptor_file);
         let mut descriptor_hasher = IntegrityHasher::new();
@@ -291,11 +322,15 @@ impl StreamingOverflowBulkWriter {
         }
         let encoded_manifest = manifest::encode_manifest(&manifest, encode_config)?;
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.manifest_tmp_path)
+            let context = self.captured_dir.operation_context();
+            let mut file = self
+                .captured_dir
+                .create_child_new(&context, &self.manifest_tmp_name)
                 .map_err(durability("create overflow manifest candidate"))?;
+            self.manifest_tmp_id = Some(
+                file.with_native(crate::native_file_identity::of_file)
+                    .map_err(durability("capture overflow manifest candidate identity"))?,
+            );
             file.write_all(&encoded_manifest)
                 .map_err(durability("write overflow manifest candidate"))?;
             file.sync_all()
@@ -305,10 +340,13 @@ impl StreamingOverflowBulkWriter {
         // before `manifest.hawdb` is installed.
         replace_file_without_dir_sync(&self.extent_tmp_path, &self.extent_path)
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
+        self.extent_tmp_id = None;
         replace_file_without_dir_sync(&self.descriptor_tmp_path, &self.descriptor_path)
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
+        self.descriptor_tmp_id = None;
         replace_file_without_dir_sync(&self.manifest_tmp_path, &self.manifest_path)
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
+        self.manifest_tmp_id = None;
         self.published = true;
 
         let manifest_digest = integrity_digest(&encoded_manifest);
@@ -341,9 +379,30 @@ impl Drop for StreamingOverflowBulkWriter {
         if !self.published {
             self.extent_writer.take();
             self.encoder.take();
-            let _ = fs::remove_file(&self.extent_tmp_path);
-            let _ = fs::remove_file(&self.descriptor_tmp_path);
-            let _ = fs::remove_file(&self.manifest_tmp_path);
+            if let Some(id) = self.extent_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.extent_tmp_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.descriptor_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.descriptor_tmp_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.manifest_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.manifest_tmp_name,
+                    id,
+                );
+            }
         }
     }
 }

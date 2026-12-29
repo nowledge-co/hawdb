@@ -390,10 +390,17 @@ impl StableIdentityMappingWriter {
 /// Writes sorted `(StableIdentityKey, Value)` pages directly to disk in O(1)
 /// memory without buffering a full `StoreStableIdMapping` in RAM.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct StableIdentityBulkStreamWriter {
+    directory: PathBuf,
+    captured_dir: Arc<crate::file_io::SourceDirectory>,
     selector_path: PathBuf,
     artifact_path: PathBuf,
+    temporary_name: String,
+    temporary_id: Option<crate::native_file_identity::NativeIdentity>,
     temporary_path: PathBuf,
+    selector_tmp_name: String,
+    selector_tmp_id: Option<crate::native_file_identity::NativeIdentity>,
     selector_tmp_path: PathBuf,
     covered_commit_epoch: u64,
     config: StableIdentityMappingConfig,
@@ -404,6 +411,8 @@ pub(crate) struct StableIdentityBulkStreamWriter {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl StableIdentityBulkStreamWriter {
     pub(crate) fn new(
+        directory: PathBuf,
+        captured_dir: Arc<crate::file_io::SourceDirectory>,
         selector_path: PathBuf,
         covered_commit_epoch: u64,
         config: StableIdentityMappingConfig,
@@ -413,10 +422,34 @@ impl StableIdentityBulkStreamWriter {
         let artifact_path = stable_identity_generation_artifact_path(&selector_path, generation)?;
         let artifact_tmp_path = temporary_path(&artifact_path, ".tmp")?;
         let selector_tmp_path = temporary_path(&selector_path, ".selector.tmp")?;
+        let temporary_name = artifact_tmp_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity candidate filename".to_string(),
+                )
+            })?
+            .to_string();
+        let selector_tmp_name = selector_tmp_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity selector candidate filename".to_string(),
+                )
+            })?
+            .to_string();
         Ok(Self {
+            directory,
+            captured_dir,
             selector_path,
             artifact_path,
+            temporary_name,
+            temporary_id: None,
             temporary_path: artifact_tmp_path,
+            selector_tmp_name,
+            selector_tmp_id: None,
             selector_tmp_path,
             covered_commit_epoch,
             config,
@@ -425,18 +458,27 @@ impl StableIdentityBulkStreamWriter {
         })
     }
 
+    pub(crate) fn has_entries(&self) -> bool {
+        self.pages.is_some()
+    }
+
     pub(crate) fn push(
         &mut self,
         key: StableIdentityKey,
         value: &Value,
     ) -> Result<(), StableIdentityMappingError> {
         if self.pages.is_none() {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(&self.temporary_path)
+            let context = self.captured_dir.operation_context();
+            let mut file = self
+                .captured_dir
+                .create_child_new(&context, &self.temporary_name)
                 .map_err(durability("create stable identity bulk candidate"))?;
+            self.temporary_id = Some(
+                file.with_native(crate::native_file_identity::of_file)
+                    .map_err(durability(
+                        "capture stable identity bulk candidate identity",
+                    ))?,
+            );
             file.write_all(&[0; FILE_HEADER_BYTES])
                 .map_err(durability("reserve stable identity bulk header"))?;
             self.pages = Some(StableIdentityPageWriter::new(file, 1, self.config));
@@ -487,16 +529,24 @@ impl StableIdentityBulkStreamWriter {
                     "publish stable identity generation artifact: {error}"
                 ))
             })?;
+        self.temporary_id = None;
         let selector = StableIdentitySelector {
             header,
             encoded_len,
         };
         {
-            let mut selector_file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&self.selector_tmp_path)
+            let context = self.captured_dir.operation_context();
+            let mut selector_file = self
+                .captured_dir
+                .create_child_new(&context, &self.selector_tmp_name)
                 .map_err(durability("create stable identity selector candidate"))?;
+            self.selector_tmp_id = Some(
+                selector_file
+                    .with_native(crate::native_file_identity::of_file)
+                    .map_err(durability(
+                        "capture stable identity selector candidate identity",
+                    ))?,
+            );
             selector_file
                 .write_all(&encode_selector(selector))
                 .map_err(durability("write stable identity selector candidate"))?;
@@ -513,6 +563,7 @@ impl StableIdentityBulkStreamWriter {
                 "publish stable identity selector: {error}"
             ))
         })?;
+        self.selector_tmp_id = None;
         self.published = true;
         Ok(Some(StableIdentityMappingWriteOutput {
             header,
@@ -526,8 +577,22 @@ impl Drop for StableIdentityBulkStreamWriter {
     fn drop(&mut self) {
         if !self.published {
             self.pages.take();
-            let _ = fs::remove_file(&self.temporary_path);
-            let _ = fs::remove_file(&self.selector_tmp_path);
+            if let Some(id) = self.temporary_id.take() {
+                let _ = crate::physical_bulk_import::remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.temporary_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.selector_tmp_id.take() {
+                let _ = crate::physical_bulk_import::remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.selector_tmp_name,
+                    id,
+                );
+            }
         }
     }
 }

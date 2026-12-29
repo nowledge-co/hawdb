@@ -36,41 +36,22 @@ pub use relational::{
 };
 pub use sealer::PhysicalBulkImportSealer;
 
-use crate::append_table::{append_generation_manifest_file, append_segment_file};
-use crate::artifact_files::{
-    canonical_adjacency_artifact_generation_file, canonical_artifact_generation_file,
-    canonical_manifest_generation_file, checkpoint_generation_file,
-    property_projection_artifact_generation_file, property_projection_manifest_generation_file,
-    property_spill_artifact_generation_file, property_spill_manifest_generation_file,
-    wal_generation_file, MANIFEST_FILE,
-};
-use crate::backup::STABLE_ID_MAPPING_FILE;
-use crate::canonical_adjacency::{
-    canonical_adjacency_descriptor_page_file, canonical_adjacency_descriptor_root_file,
-};
+use crate::artifact_files::MANIFEST_FILE;
 use crate::derived_repair::DerivedArtifactBuildConfig;
+use crate::durability::durable_replace_file_retrying;
 use crate::durable_manifest::DurableManifest;
-use crate::file_io::{self as fs, SourceDirectory};
+use crate::file_io::{self as fs, File, SourceDirectory};
+use crate::native_file_identity::NativeIdentity;
 use crate::ownership::{DatabaseDirectoryLease, DATABASE_DIRECTORY_LOCK_FILE};
-use crate::property_projection::{
-    property_projection_descriptor_page_file, property_projection_descriptor_root_file,
-};
-use crate::property_spill::{
-    property_spill_descriptor_page_file, property_spill_descriptor_root_file,
-};
 use crate::relational::{
-    relational_index_shadow_artifact_file, relational_index_shadow_manifest_generation_file,
-    relational_overflow_descriptor_file, relational_overflow_extent_file,
-    relational_overflow_manifest_generation_file, relational_row_page_artifact_file,
-    relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
-    relational_row_page_root_key_file, RelationalIndexShadowConfig, RelationalOverflowConfig,
-    RelationalOverflowPublicationConfig, RelationalRowPagePublicationConfig, RelationalState,
+    RelationalIndexShadowConfig, RelationalOverflowConfig, RelationalOverflowPublicationConfig,
+    RelationalRowPagePublicationConfig, RelationalState,
 };
-use crate::stable_identity::stable_identity_generation_artifact_path;
 use hawdb_core::{Catalog, HawDBError, Result, Uuid};
 use hawdb_integrity::{IntegrityHasher, Sha256Digest};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -221,19 +202,77 @@ impl OrderIndependentDigest {
 /// Staging directory ownership guaranteeing atomic publication, native
 /// directory-identity custody, shared writer drop-order safety, exclusive
 /// directory locking for pre-existing empty targets, and session-scoped abort
-/// cleanup that never removes unrelated files or replacement directories.
+/// cleanup that only ever removes verified session-created artifacts and never
+/// touches unrelated files or replacement directories.
 #[derive(Debug)]
 pub(crate) struct PhysicalBulkImportStage {
     target_dir: PathBuf,
     staging_dir: PathBuf,
     rename_on_publish: bool,
     cleanup_armed: AtomicBool,
-    captured_staging_dir: Option<SourceDirectory>,
+    captured_staging_dir: Arc<SourceDirectory>,
     captured_parent_dir: Option<(SourceDirectory, String)>,
-    session_subdirs: Mutex<Vec<(String, SourceDirectory)>>,
+    created_files: Mutex<BTreeMap<String, NativeIdentity>>,
+    session_subdirs: Mutex<BTreeMap<String, Arc<SourceDirectory>>>,
     // Declared last so `PhysicalBulkImportStage::drop` cleans up session-owned
     // artifacts through the captured directory before releasing the lock.
-    lease: Option<DatabaseDirectoryLease>,
+    _lease: Option<DatabaseDirectoryLease>,
+}
+
+/// RAII custody for one temporary scratch file created inside a captured
+/// session scratch subdirectory (`.bulk-sort-runs` or `.bulk-graph-unique`).
+///
+/// Every read and unlink goes through the captured `SourceDirectory` handle
+/// after verifying both directory and native file identity; replacements are
+/// never opened or deleted.
+pub(crate) struct ScratchFileCustody {
+    stage: Arc<PhysicalBulkImportStage>,
+    subdir_name: String,
+    dir: Arc<SourceDirectory>,
+    file_name: String,
+    identity: NativeIdentity,
+}
+
+impl ScratchFileCustody {
+    /// Opens this scratch file for reading through its captured directory
+    /// handle after verifying that neither the staging directory, the scratch
+    /// subdirectory, nor the file itself changed native identity.
+    pub(crate) fn open_read(&self) -> Result<File> {
+        self.stage
+            .verify_session_subdir(&self.subdir_name, &self.dir)?;
+        let context = self.dir.operation_context();
+        let file = self
+            .dir
+            .open_child(&context, &self.file_name)
+            .map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "failed to open bulk scratch file {}/{}: {error}",
+                        self.subdir_name, self.file_name
+                    ))
+                })
+            })?;
+        let observed = file.with_native(crate::native_file_identity::of_file)?;
+        if observed != self.identity {
+            return Err(HawDBError::Storage(format!(
+                "bulk scratch file {}/{} changed native identity",
+                self.subdir_name, self.file_name
+            )));
+        }
+        Ok(file)
+    }
+}
+
+impl Drop for ScratchFileCustody {
+    fn drop(&mut self) {
+        if !self
+            .stage
+            .is_session_subdir_intact(&self.subdir_name, &self.dir)
+        {
+            return;
+        }
+        let _ = remove_verified_child(&self.dir, &self.file_name, self.identity);
+    }
 }
 
 const MAX_STAGING_DIR_ATTEMPTS: usize = 64;
@@ -250,60 +289,48 @@ fn directory_is_empty_for_bulk_import(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn with_tmp_extension(name: &str) -> String {
+pub(crate) fn with_tmp_extension(name: &str) -> String {
     let mut path = PathBuf::from(name);
     path.set_extension("hawdb.tmp");
     path.to_string_lossy().into_owned()
 }
 
-fn session_owned_artifact_names() -> Vec<String> {
-    let generation = BULK_IMPORT_GENERATION;
-    let base_files = [
-        relational_overflow_extent_file(generation),
-        relational_overflow_descriptor_file(generation),
-        relational_overflow_manifest_generation_file(generation),
-        relational_row_page_artifact_file(generation),
-        relational_row_page_root_descriptor_file(generation),
-        relational_row_page_root_key_file(generation),
-        relational_row_page_manifest_generation_file(generation),
-        relational_index_shadow_artifact_file(generation),
-        relational_index_shadow_manifest_generation_file(generation),
-        append_segment_file(generation),
-        append_generation_manifest_file(generation),
-        canonical_artifact_generation_file(generation),
-        canonical_manifest_generation_file(generation),
-        property_spill_artifact_generation_file(generation),
-        property_spill_descriptor_page_file(generation),
-        property_spill_descriptor_root_file(generation),
-        property_spill_manifest_generation_file(generation),
-        canonical_adjacency_artifact_generation_file(generation),
-        canonical_adjacency_descriptor_page_file(generation),
-        canonical_adjacency_descriptor_root_file(generation),
-        property_projection_artifact_generation_file(generation),
-        property_projection_descriptor_page_file(generation),
-        property_projection_descriptor_root_file(generation),
-        property_projection_manifest_generation_file(generation),
-        checkpoint_generation_file(generation),
-        wal_generation_file(generation),
-        STABLE_ID_MAPPING_FILE.to_string(),
-    ];
-    let mut names = Vec::with_capacity(base_files.len() * 2 + 6);
-    for file in base_files {
-        names.push(with_tmp_extension(&file));
-        names.push(format!("{file}.tmp"));
-        names.push(file);
+/// Unlinks `name` inside the captured directory `dir` ONLY if `name` still
+/// resolves (without following symlinks) to a regular file with native
+/// identity `expected`.
+pub(crate) fn remove_verified_child(
+    dir: &SourceDirectory,
+    name: &str,
+    expected: NativeIdentity,
+) -> bool {
+    let context = dir.operation_context();
+    let Ok(opened) = dir.open_child(&context, name) else {
+        return false;
+    };
+    let matches = matches!(
+        opened.with_native(crate::native_file_identity::of_file),
+        Ok(id) if id == expected
+    );
+    // Close handle before unlinking (required on Windows).
+    drop(opened);
+    if !matches {
+        return false;
     }
-    if let Ok(stable_gen_path) =
-        stable_identity_generation_artifact_path(Path::new(STABLE_ID_MAPPING_FILE), generation)
-        && let Some(stable_gen_name) = stable_gen_path.file_name().and_then(|n| n.to_str())
-    {
-        names.push(format!("{stable_gen_name}.tmp"));
-        names.push(stable_gen_name.to_string());
+    dir.remove_child(&context, name).is_ok()
+}
+
+/// Verifies that `dir_path` still binds to `dir`, then unlinks `name` ONLY if
+/// its native identity matches `expected`.
+pub(crate) fn remove_verified_child_at(
+    dir: &SourceDirectory,
+    dir_path: &Path,
+    name: &str,
+    expected: NativeIdentity,
+) -> bool {
+    if !matches!(dir.matches_namespace(dir_path), Ok(true)) {
+        return false;
     }
-    names.push(format!("{STABLE_ID_MAPPING_FILE}.selector.tmp"));
-    names.push(with_tmp_extension(MANIFEST_FILE));
-    names.push(format!("{MANIFEST_FILE}.tmp"));
-    names
+    remove_verified_child(dir, name, expected)
 }
 
 impl PhysicalBulkImportStage {
@@ -357,15 +384,21 @@ impl PhysicalBulkImportStage {
                         target_dir.display()
                     )));
                 }
+                let captured_staging = Arc::new(
+                    lease
+                        .captured_directory()
+                        .duplicate(&lease.captured_directory().operation_context())?,
+                );
                 Ok(Arc::new(Self {
                     target_dir: target_dir.to_path_buf(),
                     staging_dir: target_dir.to_path_buf(),
                     rename_on_publish: false,
                     cleanup_armed: AtomicBool::new(true),
-                    captured_staging_dir: None,
+                    captured_staging_dir: captured_staging,
                     captured_parent_dir: None,
-                    session_subdirs: Mutex::new(Vec::new()),
-                    lease: Some(lease),
+                    created_files: Mutex::new(BTreeMap::new()),
+                    session_subdirs: Mutex::new(BTreeMap::new()),
+                    _lease: Some(lease),
                 }))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -413,10 +446,11 @@ impl PhysicalBulkImportStage {
                     staging_dir,
                     rename_on_publish: true,
                     cleanup_armed: AtomicBool::new(true),
-                    captured_staging_dir: Some(captured_staging),
+                    captured_staging_dir: Arc::new(captured_staging),
                     captured_parent_dir: Some((captured_parent, staging_name)),
-                    session_subdirs: Mutex::new(Vec::new()),
-                    lease: None,
+                    created_files: Mutex::new(BTreeMap::new()),
+                    session_subdirs: Mutex::new(BTreeMap::new()),
+                    _lease: None,
                 }))
             }
             Err(error) => Err(error.into()),
@@ -427,62 +461,261 @@ impl PhysicalBulkImportStage {
         &self.staging_dir
     }
 
-    fn captured_directory(&self) -> Option<&SourceDirectory> {
-        self.lease
-            .as_ref()
-            .map(DatabaseDirectoryLease::captured_directory)
-            .or(self.captured_staging_dir.as_ref())
+    pub(crate) fn captured_dir_arc(&self) -> Arc<SourceDirectory> {
+        Arc::clone(&self.captured_staging_dir)
     }
 
-    /// Exclusively creates or opens a session-owned scratch subdirectory (such
-    /// as `.bulk-sort-runs` or `.bulk-graph-unique`) through the captured
-    /// native staging directory and records its native identity so abort
-    /// cleanup only ever removes our verified empty scratch directory.
-    pub(crate) fn ensure_session_subdir(&self, name: &str) -> Result<PathBuf> {
-        let captured = self.captured_directory().ok_or_else(|| {
-            HawDBError::Storage("physical bulk import stage has no captured directory".to_string())
-        })?;
-        if !captured.matches_namespace(&self.staging_dir)? {
+    pub(crate) fn verify_staging_custody(&self) -> Result<()> {
+        if !self
+            .captured_staging_dir
+            .matches_namespace(&self.staging_dir)?
+        {
             return Err(HawDBError::Storage(format!(
-                "physical bulk import staging directory {} changed identity before scratch creation",
+                "physical bulk import staging directory {} changed identity",
                 self.staging_dir.display()
             )));
         }
+        Ok(())
+    }
+
+    /// Fails closed if `staging_dir` changed identity or any listed filename
+    /// already exists (as a file, symlink, or directory) in the captured
+    /// staging directory before our writer creates it.
+    pub(crate) fn ensure_absent_in_staging(&self, names: &[&str]) -> Result<()> {
+        self.verify_staging_custody()?;
+        let context = self.captured_staging_dir.operation_context();
+        for &name in names {
+            match self.captured_staging_dir.open_child(&context, name) {
+                Ok(_) => {
+                    return Err(HawDBError::Storage(format!(
+                        "physical bulk import target unexpectedly already contains {name}"
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(HawDBError::or_stop(&error, || {
+                        HawDBError::Storage(format!(
+                            "physical bulk import failed to verify absence of {name}: {error}"
+                        ))
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Captures and records the native identities of any files in `names` that
+    /// currently exist inside our verified staging directory.
+    pub(crate) fn record_existing_stage_files(&self, names: &[&str]) {
+        if !matches!(
+            self.captured_staging_dir
+                .matches_namespace(&self.staging_dir),
+            Ok(true)
+        ) {
+            return;
+        }
+        let context = self.captured_staging_dir.operation_context();
+        let Ok(mut created) = self.created_files.lock() else {
+            return;
+        };
+        for &name in names {
+            if let Ok(file) = self.captured_staging_dir.open_child(&context, name)
+                && let Ok(identity) = file.with_native(crate::native_file_identity::of_file)
+            {
+                created.insert(name.to_string(), identity);
+            }
+        }
+    }
+
+    /// Verifies that none of `names` already exist in the staging directory,
+    /// runs `op`, and records the exact native identities of whichever files in
+    /// `names` were created by `op` so abort cleanup only removes session-owned
+    /// files and never unlinks unrelated same-named files.
+    pub(crate) fn run_tracked_artifacts<T>(
+        &self,
+        names: &[&str],
+        op: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_absent_in_staging(names)?;
+        let result = op();
+        self.record_existing_stage_files(names);
+        result
+    }
+
+    /// Writes `file_name` atomically via an exclusively created temporary file
+    /// through the captured staging directory handle, recording its native
+    /// identity for verified abort cleanup and refusing to overwrite any
+    /// pre-existing file of the same name.
+    pub(crate) fn write_atomic_artifact(&self, file_name: &str, bytes: &[u8]) -> Result<()> {
+        let tmp_name = with_tmp_extension(file_name);
+        self.ensure_absent_in_staging(&[file_name, &tmp_name])?;
+        let context = self.captured_staging_dir.operation_context();
+        let mut tmp_file = self
+            .captured_staging_dir
+            .create_child_new(&context, &tmp_name)
+            .map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "failed to create bulk artifact candidate {tmp_name}: {error}"
+                    ))
+                })
+            })?;
+        let tmp_identity = tmp_file.with_native(crate::native_file_identity::of_file)?;
+        self.created_files
+            .lock()
+            .expect("created_files lock poisoned")
+            .insert(tmp_name.clone(), tmp_identity);
+
+        let write_result = (|| -> Result<()> {
+            tmp_file.write_all(bytes)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        write_result?;
+
+        self.ensure_absent_in_staging(&[file_name])?;
+        durable_replace_file_retrying(
+            &self.staging_dir.join(&tmp_name),
+            &self.staging_dir.join(file_name),
+        )?;
+        let mut created = self
+            .created_files
+            .lock()
+            .expect("created_files lock poisoned");
+        created.remove(&tmp_name);
+        created.insert(file_name.to_string(), tmp_identity);
+        Ok(())
+    }
+
+    fn verify_session_subdir(&self, name: &str, expected: &SourceDirectory) -> Result<()> {
+        self.verify_staging_custody()?;
+        let context = self.captured_staging_dir.operation_context();
+        let observed = self
+            .captured_staging_dir
+            .open_directory(&context, name)
+            .map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "physical bulk import scratch directory {name} is missing or changed: {error}"
+                    ))
+                })
+            })?;
+        if !observed.same_directory(expected) {
+            return Err(HawDBError::Storage(format!(
+                "physical bulk import scratch directory {name} changed native identity"
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_session_subdir_intact(&self, name: &str, expected: &SourceDirectory) -> bool {
+        if !matches!(
+            self.captured_staging_dir
+                .matches_namespace(&self.staging_dir),
+            Ok(true)
+        ) {
+            return false;
+        }
+        let context = self.captured_staging_dir.operation_context();
+        matches!(
+            self.captured_staging_dir.open_directory(&context, name),
+            Ok(observed) if observed.same_directory(expected)
+        )
+    }
+
+    /// Exclusively creates or validates a session-owned scratch subdirectory
+    /// (such as `.bulk-sort-runs` or `.bulk-graph-unique`) through the captured
+    /// native staging directory and returns its captured directory handle.
+    fn ensure_session_subdir_handle(&self, name: &str) -> Result<Arc<SourceDirectory>> {
+        self.verify_staging_custody()?;
         let mut subdirs = self
             .session_subdirs
             .lock()
             .expect("session_subdirs lock poisoned");
-        if subdirs.iter().any(|(existing, _)| existing == name) {
-            return Ok(self.staging_dir.join(name));
+        if let Some(existing) = subdirs.get(name) {
+            let existing = Arc::clone(existing);
+            drop(subdirs);
+            self.verify_session_subdir(name, &existing)?;
+            return Ok(existing);
         }
-        let context = captured.operation_context();
-        captured.create_directory_new(&context, name)?;
-        let handle = captured.open_directory(&context, name)?;
-        subdirs.push((name.to_string(), handle));
-        Ok(self.staging_dir.join(name))
+        let context = self.captured_staging_dir.operation_context();
+        self.captured_staging_dir
+            .create_directory_new(&context, name)
+            .map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "failed to create bulk scratch directory {name}: {error}"
+                    ))
+                })
+            })?;
+        let handle = Arc::new(
+            self.captured_staging_dir
+                .open_directory(&context, name)
+                .map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Storage(format!(
+                            "failed to open bulk scratch directory {name}: {error}"
+                        ))
+                    })
+                })?,
+        );
+        subdirs.insert(name.to_string(), Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    /// Exclusively creates one scratch file inside the verified session-owned
+    /// scratch subdirectory `subdir` through its captured `SourceDirectory`
+    /// handle and returns the open file alongside RAII native custody.
+    pub(crate) fn create_scratch_file(
+        self: &Arc<Self>,
+        subdir: &str,
+        file_name: &str,
+    ) -> Result<(File, ScratchFileCustody)> {
+        let dir = self.ensure_session_subdir_handle(subdir)?;
+        let context = dir.operation_context();
+        let file = dir.create_child_new(&context, file_name).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Storage(format!(
+                    "failed to create bulk scratch file {subdir}/{file_name}: {error}"
+                ))
+            })
+        })?;
+        let identity = file.with_native(crate::native_file_identity::of_file)?;
+        Ok((
+            file,
+            ScratchFileCustody {
+                stage: Arc::clone(self),
+                subdir_name: subdir.to_string(),
+                dir,
+                file_name: file_name.to_string(),
+                identity,
+            },
+        ))
     }
 
     /// Removes a previously created session-owned scratch subdirectory if it is
     /// empty and still matches its captured native identity.
     pub(crate) fn remove_session_subdir(&self, name: &str) -> Result<()> {
-        let captured = self.captured_directory().ok_or_else(|| {
-            HawDBError::Storage("physical bulk import stage has no captured directory".to_string())
-        })?;
         let mut subdirs = self
             .session_subdirs
             .lock()
             .expect("session_subdirs lock poisoned");
-        let Some(pos) = subdirs.iter().position(|(existing, _)| existing == name) else {
+        let Some(handle) = subdirs.remove(name) else {
             return Ok(());
         };
-        let (subdir_name, handle) = subdirs.remove(pos);
-        let context = captured.operation_context();
-        match captured.remove_reclaimed_directory(&context, &subdir_name, &handle) {
+        drop(subdirs);
+        self.verify_staging_custody()?;
+        let context = self.captured_staging_dir.operation_context();
+        match self
+            .captured_staging_dir
+            .remove_reclaimed_directory(&context, name, &handle)
+        {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(HawDBError::or_stop(&error, || {
                 HawDBError::Storage(format!(
-                    "failed to remove bulk scratch directory {subdir_name}: {error}"
+                    "failed to remove bulk scratch directory {name}: {error}"
                 ))
             })),
         }
@@ -498,15 +731,11 @@ impl PhysicalBulkImportStage {
                     .to_string(),
             ));
         }
-        let captured = self.captured_directory().ok_or_else(|| {
-            HawDBError::Storage("physical bulk import stage has no captured directory".to_string())
-        })?;
-        if !captured.matches_namespace(&self.staging_dir)? {
-            return Err(HawDBError::Storage(format!(
-                "physical bulk import directory {} changed identity before publication",
-                self.staging_dir.display()
-            )));
-        }
+        self.ensure_absent_in_staging(&[
+            MANIFEST_FILE,
+            &with_tmp_extension(MANIFEST_FILE),
+            &format!("{MANIFEST_FILE}.tmp"),
+        ])?;
         manifest.validate()?;
         // Sync all sibling generation-1 artifacts before writing `manifest.hawdb`.
         crate::durability::sync_directory(&self.staging_dir)?;
@@ -514,6 +743,7 @@ impl PhysicalBulkImportStage {
 
         if self.rename_on_publish {
             manifest.write(&manifest_path)?;
+            self.record_existing_stage_files(&[MANIFEST_FILE]);
             crate::durability::sync_directory(&self.staging_dir)?;
             if let Err(error) = fs::rename_directory_new(&self.staging_dir, &self.target_dir) {
                 if fs::symlink_metadata(&self.staging_dir).is_ok() {
@@ -579,30 +809,41 @@ impl Drop for PhysicalBulkImportStage {
         if !self.cleanup_armed.load(Ordering::Acquire) {
             return;
         }
-        let Some(captured) = self.captured_directory() else {
-            return;
-        };
         // Verify native directory ownership before removing any artifact. If
         // the saved pathname now points to a replacement directory or cannot be
         // verified, retain evidence and never delete through the saved path.
-        if !matches!(captured.matches_namespace(&self.staging_dir), Ok(true)) {
+        if !matches!(
+            self.captured_staging_dir
+                .matches_namespace(&self.staging_dir),
+            Ok(true)
+        ) {
             return;
         }
-        let context = captured.operation_context();
-        for name in session_owned_artifact_names() {
-            let _ = captured.remove_child(&context, &name);
+        if let Ok(mut created) = self.created_files.lock() {
+            for (name, expected_id) in created.iter() {
+                let _ = remove_verified_child(&self.captured_staging_dir, name, *expected_id);
+            }
+            created.clear();
         }
+        let context = self.captured_staging_dir.operation_context();
         if let Ok(mut subdirs) = self.session_subdirs.lock() {
-            for (subdir_name, handle) in subdirs.drain(..) {
-                let _ = captured.remove_reclaimed_directory(&context, &subdir_name, &handle);
+            for (subdir_name, handle) in std::mem::take(&mut *subdirs) {
+                let _ = self.captured_staging_dir.remove_reclaimed_directory(
+                    &context,
+                    &subdir_name,
+                    &handle,
+                );
             }
         }
         if self.rename_on_publish
             && let Some((parent, staging_name)) = self.captured_parent_dir.as_ref()
-            && let Some(staging_handle) = self.captured_staging_dir.as_ref()
         {
             let parent_ctx = parent.operation_context();
-            let _ = parent.remove_reclaimed_directory(&parent_ctx, staging_name, staging_handle);
+            let _ = parent.remove_reclaimed_directory(
+                &parent_ctx,
+                staging_name,
+                &self.captured_staging_dir,
+            );
         }
     }
 }

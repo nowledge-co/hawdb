@@ -18,8 +18,9 @@
 //! schema/constraint validation, and basic statistics.
 
 use super::{
-    OrderIndependentDigest, PhysicalBulkImportStage, PhysicalGraphImportSummary,
-    BULK_IMPORT_COMMIT_EPOCH, BULK_IMPORT_GENERATION,
+    with_tmp_extension, OrderIndependentDigest, PhysicalBulkImportStage,
+    PhysicalGraphImportSummary, ScratchFileCustody, BULK_IMPORT_COMMIT_EPOCH,
+    BULK_IMPORT_GENERATION,
 };
 use crate::artifact_binding::DurableArtifactMetadata;
 use crate::artifact_files::{
@@ -40,8 +41,7 @@ use crate::canonical_adjacency::{
     CanonicalAdjacencyError, CanonicalAdjacencyGenerationArtifacts, CanonicalAdjacencyWriter,
 };
 use crate::derived_repair::DerivedArtifactBuildConfig;
-use crate::durability::durable_replace_file_retrying;
-use crate::file_io::{self as fs, File, OpenOptions};
+use crate::file_io::File;
 use crate::graph_constraints::{
     validate_node_record_constraints, validate_relationship_record_constraints,
 };
@@ -61,7 +61,8 @@ use crate::property_spill::{
     PropertySpillWriteOptions,
 };
 use crate::stable_identity::{
-    StableIdentityBulkStreamWriter, StableIdentityKey, StableIdentityMappingConfig,
+    stable_identity_generation_artifact_path, StableIdentityBulkStreamWriter, StableIdentityKey,
+    StableIdentityMappingConfig,
 };
 use crate::statistics::graph_statistics_from_basic;
 use crate::{NodeId, NodeRecord, RelId, RelRecord};
@@ -132,6 +133,7 @@ pub struct GraphBulkWriter {
     node_unique_slots: Vec<NodeUniqueSlot>,
     rel_unique_slots: Vec<RelUniqueSlot>,
     unique_checker: BoundedGraphUniqueChecker,
+    canonical_prechecked: bool,
     poisoned: bool,
     // Declared last so `canonical`, `stable_id_writer`, and `unique_checker`
     // close handles and delete spill files before `PhysicalBulkImportStage::drop`.
@@ -169,6 +171,8 @@ impl GraphBulkWriter {
             },
         );
         let stable_id_writer = StableIdentityBulkStreamWriter::new(
+            directory.clone(),
+            stage.captured_dir_arc(),
             directory.join(STABLE_ID_MAPPING_FILE),
             BULK_IMPORT_COMMIT_EPOCH,
             StableIdentityMappingConfig::default(),
@@ -233,9 +237,35 @@ impl GraphBulkWriter {
             node_unique_slots,
             rel_unique_slots,
             unique_checker,
+            canonical_prechecked: false,
             poisoned: false,
             stage,
         })
+    }
+
+    fn canonical_artifact_names() -> [String; 4] {
+        [
+            canonical_artifact_generation_file(BULK_IMPORT_GENERATION),
+            property_spill_artifact_generation_file(BULK_IMPORT_GENERATION),
+            property_spill_descriptor_page_file(BULK_IMPORT_GENERATION),
+            property_spill_descriptor_root_file(BULK_IMPORT_GENERATION),
+        ]
+    }
+
+    fn ensure_canonical_absent_once(&mut self) -> Result<()> {
+        if !self.canonical_prechecked {
+            let names = Self::canonical_artifact_names();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            self.stage.ensure_absent_in_staging(&refs)?;
+            self.canonical_prechecked = true;
+        }
+        Ok(())
+    }
+
+    fn record_canonical_artifacts(&self) {
+        let names = Self::canonical_artifact_names();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.stage.record_existing_stage_files(&refs);
     }
 
     fn ensure_not_poisoned(&self) -> Result<()> {
@@ -353,9 +383,14 @@ impl GraphBulkWriter {
         }
 
         let digest = hash_graph_node(&label_names, &node.properties);
+        self.ensure_canonical_absent_once()?;
         if let Err(error) = self.canonical.append_node(&node, &self.work) {
+            self.record_canonical_artifacts();
             self.poisoned = true;
             return Err(HawDBError::from_storage_error(error));
+        }
+        if self.next_node_id == 1 {
+            self.record_canonical_artifacts();
         }
         if let Some(stable) = stable_id.as_ref()
             && let Err(error) = self
@@ -478,12 +513,17 @@ impl GraphBulkWriter {
         }
 
         let digest = hash_graph_relationship(source, target, rel_type, &relationship.properties);
+        self.ensure_canonical_absent_once()?;
         if let Err(error) = self
             .canonical
             .append_relationship(&relationship, &self.work)
         {
+            self.record_canonical_artifacts();
             self.poisoned = true;
             return Err(HawDBError::from_storage_error(error));
+        }
+        if self.next_rel_id == 1 {
+            self.record_canonical_artifacts();
         }
         if let Some(stable) = stable_id.as_ref()
             && let Err(error) = self
@@ -518,19 +558,20 @@ impl GraphBulkWriter {
         // all spill runs before finalizing downstream derived artifacts.
         self.unique_checker.finish()?;
 
-        let (canonical_manifest, spill_output) = self
+        self.ensure_canonical_absent_once()?;
+        let canonical_finish = self
             .canonical
             .finish(&self.work)
-            .map_err(HawDBError::from_storage_error)?;
+            .map_err(HawDBError::from_storage_error);
+        self.record_canonical_artifacts();
+        let (canonical_manifest, spill_output) = canonical_finish?;
 
         let canonical_encoded = canonical_manifest
             .encode_with_work_context(&self.work)
             .map_err(HawDBError::from_storage_error)?;
         let canonical_meta = DurableArtifactMetadata::for_bytes(canonical_encoded.as_bytes());
-        write_atomic_bytes(
-            &self
-                .directory
-                .join(canonical_manifest_generation_file(BULK_IMPORT_GENERATION)),
+        self.stage.write_atomic_artifact(
+            &canonical_manifest_generation_file(BULK_IMPORT_GENERATION),
             canonical_encoded.as_bytes(),
         )?;
 
@@ -539,17 +580,38 @@ impl GraphBulkWriter {
             .encode()
             .map_err(HawDBError::from_storage_error)?;
         let spill_meta = DurableArtifactMetadata::for_bytes(spill_encoded.as_bytes());
-        write_atomic_bytes(
-            &self.directory.join(property_spill_manifest_generation_file(
-                BULK_IMPORT_GENERATION,
-            )),
+        self.stage.write_atomic_artifact(
+            &property_spill_manifest_generation_file(BULK_IMPORT_GENERATION),
             spill_encoded.as_bytes(),
         )?;
 
         // Finalize streamed stable-ID mapping (no-op if no stable IDs pushed).
-        self.stable_id_writer
-            .finish()
-            .map_err(HawDBError::from_storage_error)?;
+        if self.stable_id_writer.has_entries() {
+            let stable_gen_name = stable_identity_generation_artifact_path(
+                Path::new(STABLE_ID_MAPPING_FILE),
+                BULK_IMPORT_GENERATION,
+            )
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            });
+            let mut tracked_names = vec![STABLE_ID_MAPPING_FILE.to_string()];
+            if let Some(gen_name) = stable_gen_name {
+                tracked_names.push(gen_name);
+            }
+            let tracked_refs: Vec<&str> = tracked_names.iter().map(String::as_str).collect();
+            self.stage.run_tracked_artifacts(&tracked_refs, || {
+                self.stable_id_writer
+                    .finish()
+                    .map_err(HawDBError::from_storage_error)
+            })?;
+        } else {
+            self.stable_id_writer
+                .finish()
+                .map_err(HawDBError::from_storage_error)?;
+        }
 
         // Open the freshly written canonical segments directly from the in-memory
         // manifest to feed adjacency and required property projections.
@@ -613,20 +675,17 @@ impl GraphBulkWriter {
 
         // 1. Canonical adjacency generation 1.
         let adj_config = self.derived_config.adjacency;
-        let adj_artifact_path = self
-            .directory
-            .join(canonical_adjacency_artifact_generation_file(
-                BULK_IMPORT_GENERATION,
-            ));
+        let adj_artifact_name =
+            canonical_adjacency_artifact_generation_file(BULK_IMPORT_GENERATION);
+        let adj_desc_page_name = canonical_adjacency_descriptor_page_file(BULK_IMPORT_GENERATION);
+        let adj_desc_root_name = canonical_adjacency_descriptor_root_file(BULK_IMPORT_GENERATION);
+        let adj_artifact_tmp = with_tmp_extension(&adj_artifact_name);
+        let adj_desc_page_tmp = with_tmp_extension(&adj_desc_page_name);
+        let adj_desc_root_tmp = with_tmp_extension(&adj_desc_root_name);
+        let adj_artifact_path = self.directory.join(&adj_artifact_name);
         let adj_descriptor_paths = GraphDescriptorTreePaths::new(
-            self.directory
-                .join(canonical_adjacency_descriptor_page_file(
-                    BULK_IMPORT_GENERATION,
-                )),
-            self.directory
-                .join(canonical_adjacency_descriptor_root_file(
-                    BULK_IMPORT_GENERATION,
-                )),
+            self.directory.join(&adj_desc_page_name),
+            self.directory.join(&adj_desc_root_name),
         );
         let adj_descriptor_config = GraphDescriptorTreeBuildConfig {
             max_page_artifact_bytes: adj_config.max_spill_bytes,
@@ -639,17 +698,29 @@ impl GraphBulkWriter {
                     .map(Some)
                     .map_err(|error| CanonicalAdjacencyError::Source(error.to_string()))
             });
-        let adj_output = CanonicalAdjacencyWriter::new(adj_config)
-            .with_work_context(self.work.clone())
-            .write_checkpoint_steps(
-                &adj_artifact_path,
-                adj_descriptor_paths,
-                ManifestGeneration(BULK_IMPORT_GENERATION),
-                BULK_IMPORT_COMMIT_EPOCH,
-                adj_descriptor_config,
-                rel_iter,
-            )
-            .map_err(HawDBError::from_storage_error)?;
+        let adj_output = self.stage.run_tracked_artifacts(
+            &[
+                &adj_artifact_name,
+                &adj_desc_page_name,
+                &adj_desc_root_name,
+                &adj_artifact_tmp,
+                &adj_desc_page_tmp,
+                &adj_desc_root_tmp,
+            ],
+            || {
+                CanonicalAdjacencyWriter::new(adj_config)
+                    .with_work_context(self.work.clone())
+                    .write_checkpoint_steps(
+                        &adj_artifact_path,
+                        adj_descriptor_paths,
+                        ManifestGeneration(BULK_IMPORT_GENERATION),
+                        BULK_IMPORT_COMMIT_EPOCH,
+                        adj_descriptor_config,
+                        rel_iter,
+                    )
+                    .map_err(HawDBError::from_storage_error)
+            },
+        )?;
         let adj_descriptor_tree = adj_output.descriptor_tree.as_ref().ok_or_else(|| {
             HawDBError::Storage(
                 "canonical adjacency bulk output omitted its descriptor root".to_string(),
@@ -680,20 +751,17 @@ impl GraphBulkWriter {
         // 2. Persistent property projections generation 1.
         //    Only scan canonical segments whose record kind actually has at
         //    least one projection definition.
-        let prop_artifact_path = self
-            .directory
-            .join(property_projection_artifact_generation_file(
-                BULK_IMPORT_GENERATION,
-            ));
+        let prop_artifact_name =
+            property_projection_artifact_generation_file(BULK_IMPORT_GENERATION);
+        let prop_desc_page_name = property_projection_descriptor_page_file(BULK_IMPORT_GENERATION);
+        let prop_desc_root_name = property_projection_descriptor_root_file(BULK_IMPORT_GENERATION);
+        let prop_artifact_tmp = with_tmp_extension(&prop_artifact_name);
+        let prop_desc_page_tmp = with_tmp_extension(&prop_desc_page_name);
+        let prop_desc_root_tmp = with_tmp_extension(&prop_desc_root_name);
+        let prop_artifact_path = self.directory.join(&prop_artifact_name);
         let prop_descriptor_paths = GraphDescriptorTreePaths::new(
-            self.directory
-                .join(property_projection_descriptor_page_file(
-                    BULK_IMPORT_GENERATION,
-                )),
-            self.directory
-                .join(property_projection_descriptor_root_file(
-                    BULK_IMPORT_GENERATION,
-                )),
+            self.directory.join(&prop_desc_page_name),
+            self.directory.join(&prop_desc_root_name),
         );
         let has_node_defs = definitions.iter().any(|def| {
             !matches!(
@@ -716,101 +784,121 @@ impl GraphBulkWriter {
         let prop_writer =
             PersistentPropertyProjectionWriter::new(self.derived_config.property_projection)
                 .with_work_context(self.work.clone());
-        let prop_output = if !has_node_defs && !has_rel_defs {
-            prop_writer.write_checkpoint_steps_with_reuse(
-                &prop_artifact_path,
-                ManifestGeneration(BULK_IMPORT_GENERATION),
-                BULK_IMPORT_COMMIT_EPOCH,
-                definitions,
-                std::iter::empty::<
-                    std::result::Result<
-                        Option<CheckpointPropertyProjectionRecord<'_>>,
-                        PersistentPropertyProjectionError,
-                    >,
-                >(),
-                prop_tree,
-                None,
-            )
-        } else if has_node_defs && !has_rel_defs {
-            let nodes_iter = CheckpointCanonicalIterator::<NodeRecord>::new(&reader, &self.work)
-                .map(|record| {
-                    record
-                        .map(|node| {
-                            Some(CheckpointPropertyProjectionRecord::Node(
-                                CheckpointRecordRef::Owned(node),
-                            ))
-                        })
-                        .map_err(|error| {
-                            PersistentPropertyProjectionError::Source(error.to_string())
-                        })
-                });
-            prop_writer.write_checkpoint_steps_with_reuse(
-                &prop_artifact_path,
-                ManifestGeneration(BULK_IMPORT_GENERATION),
-                BULK_IMPORT_COMMIT_EPOCH,
-                definitions,
-                nodes_iter,
-                prop_tree,
-                None,
-            )
-        } else if !has_node_defs && has_rel_defs {
-            let rels_iter =
-                CheckpointCanonicalIterator::<RelRecord>::new(&reader, &self.work).map(|record| {
-                    record
-                        .map(|rel| {
-                            Some(CheckpointPropertyProjectionRecord::Relationship(
-                                CheckpointRecordRef::Owned(rel),
-                            ))
-                        })
-                        .map_err(|error| {
-                            PersistentPropertyProjectionError::Source(error.to_string())
-                        })
-                });
-            prop_writer.write_checkpoint_steps_with_reuse(
-                &prop_artifact_path,
-                ManifestGeneration(BULK_IMPORT_GENERATION),
-                BULK_IMPORT_COMMIT_EPOCH,
-                definitions,
-                rels_iter,
-                prop_tree,
-                None,
-            )
-        } else {
-            let nodes_iter = CheckpointCanonicalIterator::<NodeRecord>::new(&reader, &self.work)
-                .map(|record| {
-                    record
-                        .map(|node| {
-                            Some(CheckpointPropertyProjectionRecord::Node(
-                                CheckpointRecordRef::Owned(node),
-                            ))
-                        })
-                        .map_err(|error| {
-                            PersistentPropertyProjectionError::Source(error.to_string())
-                        })
-                });
-            let rels_iter =
-                CheckpointCanonicalIterator::<RelRecord>::new(&reader, &self.work).map(|record| {
-                    record
-                        .map(|rel| {
-                            Some(CheckpointPropertyProjectionRecord::Relationship(
-                                CheckpointRecordRef::Owned(rel),
-                            ))
-                        })
-                        .map_err(|error| {
-                            PersistentPropertyProjectionError::Source(error.to_string())
-                        })
-                });
-            prop_writer.write_checkpoint_steps_with_reuse(
-                &prop_artifact_path,
-                ManifestGeneration(BULK_IMPORT_GENERATION),
-                BULK_IMPORT_COMMIT_EPOCH,
-                definitions,
-                nodes_iter.chain(rels_iter),
-                prop_tree,
-                None,
-            )
-        }
-        .map_err(HawDBError::from_storage_error)?;
+        let prop_output = self.stage.run_tracked_artifacts(
+            &[
+                &prop_artifact_name,
+                &prop_desc_page_name,
+                &prop_desc_root_name,
+                &prop_artifact_tmp,
+                &prop_desc_page_tmp,
+                &prop_desc_root_tmp,
+            ],
+            || {
+                if !has_node_defs && !has_rel_defs {
+                    prop_writer.write_checkpoint_steps_with_reuse(
+                        &prop_artifact_path,
+                        ManifestGeneration(BULK_IMPORT_GENERATION),
+                        BULK_IMPORT_COMMIT_EPOCH,
+                        definitions,
+                        std::iter::empty::<
+                            std::result::Result<
+                                Option<CheckpointPropertyProjectionRecord<'_>>,
+                                PersistentPropertyProjectionError,
+                            >,
+                        >(),
+                        prop_tree,
+                        None,
+                    )
+                } else if has_node_defs && !has_rel_defs {
+                    let nodes_iter = CheckpointCanonicalIterator::<NodeRecord>::new(
+                        &reader, &self.work,
+                    )
+                    .map(|record| {
+                        record
+                            .map(|node| {
+                                Some(CheckpointPropertyProjectionRecord::Node(
+                                    CheckpointRecordRef::Owned(node),
+                                ))
+                            })
+                            .map_err(|error| {
+                                PersistentPropertyProjectionError::Source(error.to_string())
+                            })
+                    });
+                    prop_writer.write_checkpoint_steps_with_reuse(
+                        &prop_artifact_path,
+                        ManifestGeneration(BULK_IMPORT_GENERATION),
+                        BULK_IMPORT_COMMIT_EPOCH,
+                        definitions,
+                        nodes_iter,
+                        prop_tree,
+                        None,
+                    )
+                } else if !has_node_defs && has_rel_defs {
+                    let rels_iter = CheckpointCanonicalIterator::<RelRecord>::new(
+                        &reader, &self.work,
+                    )
+                    .map(|record| {
+                        record
+                            .map(|rel| {
+                                Some(CheckpointPropertyProjectionRecord::Relationship(
+                                    CheckpointRecordRef::Owned(rel),
+                                ))
+                            })
+                            .map_err(|error| {
+                                PersistentPropertyProjectionError::Source(error.to_string())
+                            })
+                    });
+                    prop_writer.write_checkpoint_steps_with_reuse(
+                        &prop_artifact_path,
+                        ManifestGeneration(BULK_IMPORT_GENERATION),
+                        BULK_IMPORT_COMMIT_EPOCH,
+                        definitions,
+                        rels_iter,
+                        prop_tree,
+                        None,
+                    )
+                } else {
+                    let nodes_iter = CheckpointCanonicalIterator::<NodeRecord>::new(
+                        &reader, &self.work,
+                    )
+                    .map(|record| {
+                        record
+                            .map(|node| {
+                                Some(CheckpointPropertyProjectionRecord::Node(
+                                    CheckpointRecordRef::Owned(node),
+                                ))
+                            })
+                            .map_err(|error| {
+                                PersistentPropertyProjectionError::Source(error.to_string())
+                            })
+                    });
+                    let rels_iter = CheckpointCanonicalIterator::<RelRecord>::new(
+                        &reader, &self.work,
+                    )
+                    .map(|record| {
+                        record
+                            .map(|rel| {
+                                Some(CheckpointPropertyProjectionRecord::Relationship(
+                                    CheckpointRecordRef::Owned(rel),
+                                ))
+                            })
+                            .map_err(|error| {
+                                PersistentPropertyProjectionError::Source(error.to_string())
+                            })
+                    });
+                    prop_writer.write_checkpoint_steps_with_reuse(
+                        &prop_artifact_path,
+                        ManifestGeneration(BULK_IMPORT_GENERATION),
+                        BULK_IMPORT_COMMIT_EPOCH,
+                        definitions,
+                        nodes_iter.chain(rels_iter),
+                        prop_tree,
+                        None,
+                    )
+                }
+                .map_err(HawDBError::from_storage_error)
+            },
+        )?;
 
         if prop_output.descriptor_tree.root.kind != GraphDescriptorKind::PropertyProjection
             || prop_output.descriptor_tree.root.generation != BULK_IMPORT_GENERATION
@@ -827,12 +915,8 @@ impl GraphBulkWriter {
             .map_err(HawDBError::from_storage_error)?;
         let property_projection_manifest =
             DurableArtifactMetadata::for_bytes(prop_encoded.as_bytes());
-        write_atomic_bytes(
-            &self
-                .directory
-                .join(property_projection_manifest_generation_file(
-                    BULK_IMPORT_GENERATION,
-                )),
+        self.stage.write_atomic_artifact(
+            &property_projection_manifest_generation_file(BULK_IMPORT_GENERATION),
             prop_encoded.as_bytes(),
         )?;
 
@@ -896,8 +980,10 @@ struct BoundedGraphUniqueChecker {
     descriptions: Vec<String>,
     chunk: BTreeSet<Vec<u8>>,
     chunk_bytes: usize,
-    spill_runs: Vec<PathBuf>,
+    max_key_bytes: usize,
+    spill_runs: Vec<ScratchFileCustody>,
     run_seq: usize,
+    compact_seq: usize,
 }
 
 impl BoundedGraphUniqueChecker {
@@ -912,8 +998,10 @@ impl BoundedGraphUniqueChecker {
             descriptions,
             chunk: BTreeSet::new(),
             chunk_bytes: 0,
+            max_key_bytes: 0,
             spill_runs: Vec::new(),
             run_seq: 0,
+            compact_seq: 0,
         }
     }
 
@@ -949,6 +1037,7 @@ impl BoundedGraphUniqueChecker {
             {
                 self.spill_chunk()?;
             }
+            self.max_key_bytes = self.max_key_bytes.max(key.len());
             self.chunk_bytes = self.chunk_bytes.saturating_add(entry_bytes);
             self.chunk.insert(key);
         }
@@ -959,21 +1048,34 @@ impl BoundedGraphUniqueChecker {
         if self.chunk.is_empty() {
             return Ok(());
         }
-        let spill_dir = self.stage.ensure_session_subdir(GRAPH_UNIQUE_SUBDIR_NAME)?;
-        let run_path = spill_dir.join(format!("unique_run_{}.hawdb", self.run_seq));
+        let run_name = format!("unique_run_{}.hawdb", self.run_seq);
         self.run_seq += 1;
-        let mut writer = UniqueSpillRunWriter::create(run_path.clone())?;
+        let mut writer = UniqueSpillRunWriter::create(&self.stage, &run_name)?;
         // `BTreeSet` yields keys in strictly ascending byte order.
         for key in std::mem::take(&mut self.chunk) {
             writer.push(&key)?;
         }
-        writer.finish()?;
-        self.spill_runs.push(run_path);
+        let custody = writer.finish()?;
+        self.spill_runs.push(custody);
         self.chunk_bytes = 0;
+
+        // Keep the active run list strictly bounded even on multi-gigabyte
+        // inputs by compacting the oldest `fan_in` runs once the run list
+        // reaches 4 * fan_in (at least 16).
+        let fan_in = unique_merge_fan_in_budget(self.memory_budget_bytes, self.max_key_bytes);
+        let compact_threshold = fan_in.saturating_mul(4).max(16);
+        if self.spill_runs.len() >= compact_threshold {
+            let batch: Vec<ScratchFileCustody> = self.spill_runs.drain(..fan_in).collect();
+            let merged_name = format!("unique_compact_{}.hawdb", self.compact_seq);
+            self.compact_seq += 1;
+            let merged = self.merge_runs_to_file(&batch, &merged_name)?;
+            drop(batch);
+            self.spill_runs.push(merged);
+        }
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
         if self.spill_runs.is_empty() {
             self.chunk.clear();
             self.chunk_bytes = 0;
@@ -982,37 +1084,38 @@ impl BoundedGraphUniqueChecker {
         if !self.chunk.is_empty() {
             self.spill_chunk()?;
         }
-        let mut run_guard = UniqueSpillListGuard {
-            paths: std::mem::take(&mut self.spill_runs),
-        };
-        let fan_in = unique_merge_fan_in_budget(self.memory_budget_bytes);
+        // Every `ScratchFileCustody` is an individual RAII guard bound to the
+        // captured scratch directory and native file identity, so any error in
+        // a later merge batch immediately unlinks earlier completed outputs of
+        // the same pass as well as all remaining input runs.
+        let mut runs: Vec<ScratchFileCustody> = std::mem::take(&mut self.spill_runs);
+        let fan_in = unique_merge_fan_in_budget(self.memory_budget_bytes, self.max_key_bytes);
         let mut pass = 0usize;
-        while run_guard.paths.len() > fan_in {
-            let mut next_pass_runs = Vec::with_capacity(run_guard.paths.len().div_ceil(fan_in));
+        while runs.len() > fan_in {
+            let mut next_pass_runs: Vec<ScratchFileCustody> =
+                Vec::with_capacity(runs.len().div_ceil(fan_in));
             let mut chunk_idx = 0usize;
-            while !run_guard.paths.is_empty() {
-                let take = run_guard.paths.len().min(fan_in);
-                let batch_paths: Vec<PathBuf> = run_guard.paths.drain(..take).collect();
-                let batch_guard = UniqueSpillListGuard { paths: batch_paths };
-                if batch_guard.paths.len() == 1 {
-                    next_pass_runs.push(batch_guard.into_single());
+            while !runs.is_empty() {
+                let take = runs.len().min(fan_in);
+                let batch: Vec<ScratchFileCustody> = runs.drain(..take).collect();
+                if batch.len() == 1 {
+                    next_pass_runs.push(batch.into_iter().next().expect("single unique spill run"));
                     continue;
                 }
-                let spill_dir = self.stage.ensure_session_subdir(GRAPH_UNIQUE_SUBDIR_NAME)?;
-                let merged_path = spill_dir.join(format!("unique_merge_{pass}_{chunk_idx}.hawdb"));
+                let merged_name = format!("unique_merge_{pass}_{chunk_idx}.hawdb");
                 chunk_idx += 1;
-                self.merge_runs_to_file(&batch_guard.paths, merged_path.clone())?;
-                drop(batch_guard);
-                next_pass_runs.push(merged_path);
+                let merged = self.merge_runs_to_file(&batch, &merged_name)?;
+                drop(batch);
+                next_pass_runs.push(merged);
             }
-            run_guard.paths = next_pass_runs;
+            runs = next_pass_runs;
             pass += 1;
         }
 
         // Final k-way merge detecting any cross-run duplicates.
-        let mut readers = Vec::with_capacity(run_guard.paths.len());
-        for path in &run_guard.paths {
-            readers.push(UniqueSpillRunReader::open(path)?);
+        let mut readers = Vec::with_capacity(runs.len());
+        for run in &runs {
+            readers.push(UniqueSpillRunReader::open(run)?);
         }
         let mut heap: BinaryHeap<Reverse<UniqueMergeHeapItem>> = BinaryHeap::new();
         for (run_idx, reader) in readers.iter_mut().enumerate() {
@@ -1034,15 +1137,19 @@ impl BoundedGraphUniqueChecker {
             prev_key = Some(item.key);
         }
         drop(readers);
-        drop(run_guard);
+        drop(runs);
         self.stage.remove_session_subdir(GRAPH_UNIQUE_SUBDIR_NAME)?;
         Ok(())
     }
 
-    fn merge_runs_to_file(&self, input_paths: &[PathBuf], output_path: PathBuf) -> Result<()> {
-        let mut readers = Vec::with_capacity(input_paths.len());
-        for path in input_paths {
-            readers.push(UniqueSpillRunReader::open(path)?);
+    fn merge_runs_to_file(
+        &self,
+        inputs: &[ScratchFileCustody],
+        output_name: &str,
+    ) -> Result<ScratchFileCustody> {
+        let mut readers = Vec::with_capacity(inputs.len());
+        for run in inputs {
+            readers.push(UniqueSpillRunReader::open(run)?);
         }
         let mut heap: BinaryHeap<Reverse<UniqueMergeHeapItem>> = BinaryHeap::new();
         for (run_idx, reader) in readers.iter_mut().enumerate() {
@@ -1050,7 +1157,7 @@ impl BoundedGraphUniqueChecker {
                 heap.push(Reverse(UniqueMergeHeapItem { key, run_idx }));
             }
         }
-        let mut writer = UniqueSpillRunWriter::create(output_path)?;
+        let mut writer = UniqueSpillRunWriter::create(&self.stage, output_name)?;
         let mut prev_key: Option<Vec<u8>> = None;
         while let Some(Reverse(item)) = heap.pop() {
             if prev_key.as_deref() == Some(item.key.as_slice()) {
@@ -1069,35 +1176,15 @@ impl BoundedGraphUniqueChecker {
     }
 }
 
-impl Drop for BoundedGraphUniqueChecker {
-    fn drop(&mut self) {
-        for path in self.spill_runs.drain(..) {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn unique_merge_fan_in_budget(memory_budget_bytes: usize) -> usize {
-    let per_reader = GRAPH_UNIQUE_IO_BUFFER_BYTES.saturating_mul(2);
-    (memory_budget_bytes / per_reader).clamp(2, MAX_GRAPH_UNIQUE_MERGE_FAN_IN)
-}
-
-struct UniqueSpillListGuard {
-    paths: Vec<PathBuf>,
-}
-
-impl UniqueSpillListGuard {
-    fn into_single(mut self) -> PathBuf {
-        self.paths.pop().expect("single unique spill run path")
-    }
-}
-
-impl Drop for UniqueSpillListGuard {
-    fn drop(&mut self) {
-        for path in self.paths.drain(..) {
-            let _ = fs::remove_file(path);
-        }
-    }
+fn unique_merge_fan_in_budget(memory_budget_bytes: usize, max_key_bytes: usize) -> usize {
+    // Account for each open reader's BufReader plus one full wide key in the
+    // merge heap, while reserving space for the output BufWriter and `prev_key`.
+    let per_reader = GRAPH_UNIQUE_IO_BUFFER_BYTES
+        .saturating_add(max_key_bytes)
+        .saturating_add(64);
+    let available = memory_budget_bytes
+        .saturating_sub(GRAPH_UNIQUE_IO_BUFFER_BYTES.saturating_add(max_key_bytes));
+    (available / per_reader.max(1)).clamp(2, MAX_GRAPH_UNIQUE_MERGE_FAN_IN)
 }
 
 struct UniqueMergeHeapItem {
@@ -1128,24 +1215,21 @@ impl Ord for UniqueMergeHeapItem {
 }
 
 struct UniqueSpillRunWriter {
-    path: PathBuf,
+    // Declared before `custody` so `out` closes its file handle BEFORE
+    // `ScratchFileCustody::drop` unlinks the file on error (Windows safety).
     out: Option<BufWriter<File>>,
+    custody: Option<ScratchFileCustody>,
     count: u64,
-    completed: bool,
 }
 
 impl UniqueSpillRunWriter {
-    fn create(path: PathBuf) -> Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+    fn create(stage: &Arc<PhysicalBulkImportStage>, file_name: &str) -> Result<Self> {
+        let (file, custody) = stage.create_scratch_file(GRAPH_UNIQUE_SUBDIR_NAME, file_name)?;
         let mut out = BufWriter::with_capacity(GRAPH_UNIQUE_IO_BUFFER_BYTES, file);
         let mut writer = Self {
-            path,
             out: None,
+            custody: Some(custody),
             count: 0,
-            completed: false,
         };
         out.write_all(GRAPH_UNIQUE_RUN_HEADER)?;
         writer.out = Some(out);
@@ -1172,23 +1256,13 @@ impl UniqueSpillRunWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn finish(mut self) -> Result<ScratchFileCustody> {
         let mut out = self.out.take().expect("unique spill writer open");
         out.write_all(&0u32.to_le_bytes())?;
         out.write_all(&self.count.to_le_bytes())?;
         out.flush()?;
         drop(out);
-        self.completed = true;
-        Ok(())
-    }
-}
-
-impl Drop for UniqueSpillRunWriter {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.out.take();
-            let _ = fs::remove_file(&self.path);
-        }
+        Ok(self.custody.take().expect("unique spill custody present"))
     }
 }
 
@@ -1199,8 +1273,8 @@ struct UniqueSpillRunReader {
 }
 
 impl UniqueSpillRunReader {
-    fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+    fn open(custody: &ScratchFileCustody) -> Result<Self> {
+        let file = custody.open_read()?;
         let mut reader = BufReader::with_capacity(GRAPH_UNIQUE_IO_BUFFER_BYTES, file);
         let mut header = [0u8; 8];
         reader.read_exact(&mut header)?;
@@ -1402,45 +1476,6 @@ fn build_property_projection_definitions(
         });
     }
     Ok(definitions)
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp_path = path.with_extension("hawdb.tmp");
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    durable_replace_file_retrying(&tmp_path, path)?;
-    guard.disarm();
-    Ok(())
 }
 
 fn hash_graph_node(

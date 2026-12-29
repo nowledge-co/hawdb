@@ -787,6 +787,138 @@ fn hardening_empty_existing_dir_symlinks_session_mismatch_and_reopen_modes() {
         std::fs::remove_dir_all(&moved_dir).unwrap();
     }
 
+    // 2d. Abort on existing empty dir never deletes a same-named file that the
+    //     session never created (e.g., `wal.1.hawdb` created externally after
+    //     `into_writers()` when `seal()` is never called).
+    {
+        let wal_dir = unique_test_dir("empty-existing-uncreated-wal");
+        std::fs::create_dir_all(&wal_dir).unwrap();
+        let external_wal = wal_dir.join("wal.1.hawdb");
+        {
+            let mut builder =
+                PhysicalBulkImportBuilder::new(&wal_dir, PhysicalBulkImportOptions::default());
+            builder
+                .execute_sql_ddl("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL)")
+                .unwrap();
+            let (_rel, _graph, _sealer) = builder.into_writers().unwrap();
+            // Create `wal.1.hawdb` externally with `create_new` before dropping
+            // without ever calling `seal()`.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&external_wal)
+                .unwrap();
+            std::io::Write::write_all(&mut file, b"external-wal-sentinel").unwrap();
+        }
+        assert_eq!(
+            std::fs::read(&external_wal).unwrap(),
+            b"external-wal-sentinel",
+            "abort cleanup must never delete an uncreated generation filename"
+        );
+        // Retry on the non-empty directory must fail closed and preserve the file.
+        assert!(
+            PhysicalBulkImportBuilder::new(&wal_dir, PhysicalBulkImportOptions::default())
+                .into_writers()
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&external_wal).unwrap(),
+            b"external-wal-sentinel"
+        );
+        std::fs::remove_dir_all(&wal_dir).unwrap();
+    }
+
+    // 2e. Replaced scratch subdirectories containing same-named sentinel files
+    //     after forcing spills: `finish()` fails closed and Drop preserves both
+    //     replacement scratch directories and their same-named sentinel files.
+    #[cfg(unix)]
+    {
+        let target_dir = unique_test_dir("empty-existing-replaced-scratch");
+        let moved_sort = unique_test_dir("moved-sort-scratch");
+        let moved_unique = unique_test_dir("moved-unique-scratch");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let sort_scratch = target_dir.join(".bulk-sort-runs");
+        let unique_scratch = target_dir.join(".bulk-graph-unique");
+        let sort_sentinel = sort_scratch.join("table_0_run_0.hawdb");
+        let unique_sentinel = unique_scratch.join("unique_run_0.hawdb");
+        {
+            let opts = PhysicalBulkImportOptions {
+                relational_sort_memory_bytes: NonZeroUsize::new(2048).unwrap(),
+                graph_unique_memory_bytes: NonZeroUsize::new(2048).unwrap(),
+                ..PhysicalBulkImportOptions::default()
+            };
+            let mut builder = PhysicalBulkImportBuilder::new(&target_dir, opts);
+            builder
+                .execute_sql_ddl("CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL)")
+                .unwrap();
+            builder
+                .execute_cypher_ddl(
+                    "CREATE NODE TABLE Doc (slug STRING NOT NULL, PRIMARY KEY (slug))",
+                )
+                .unwrap();
+            let (mut rel, mut graph, _sealer) = builder.into_writers().unwrap();
+
+            // Force at least one relational sort spill run (`table_0_run_0.hawdb`).
+            let mut table = rel.begin_table("t").unwrap();
+            for i in 0..6 {
+                table
+                    .push_row(vec![RelationalValue::Text(format!(
+                        "{i:02}-{}",
+                        "R".repeat(900)
+                    ))])
+                    .unwrap();
+            }
+            assert!(
+                sort_sentinel.exists(),
+                "relational sort must spill table_0_run_0.hawdb"
+            );
+
+            // Force at least one graph unique spill run (`unique_run_0.hawdb`).
+            for i in 0..6 {
+                graph
+                    .push_node(
+                        &["Doc"],
+                        BTreeMap::from([(
+                            "slug".to_string(),
+                            Value::String(format!("{i:02}-{}", "G".repeat(900))),
+                        )]),
+                    )
+                    .unwrap();
+            }
+            assert!(
+                unique_sentinel.exists(),
+                "graph unique checker must spill unique_run_0.hawdb"
+            );
+
+            // Replace both scratch subdirectories with fresh directories
+            // containing same-named sentinel files.
+            std::fs::rename(&sort_scratch, &moved_sort).unwrap();
+            std::fs::create_dir_all(&sort_scratch).unwrap();
+            std::fs::write(&sort_sentinel, b"sort-replacement-sentinel").unwrap();
+
+            std::fs::rename(&unique_scratch, &moved_unique).unwrap();
+            std::fs::create_dir_all(&unique_scratch).unwrap();
+            std::fs::write(&unique_sentinel, b"unique-replacement-sentinel").unwrap();
+
+            // Finishing must fail closed on native directory identity mismatch.
+            assert!(table.finish().is_err());
+            assert!(graph.finish().is_err());
+        }
+        assert_eq!(
+            std::fs::read(&sort_sentinel).unwrap(),
+            b"sort-replacement-sentinel",
+            "abort cleanup must preserve same-named sentinel in replaced sort scratch dir"
+        );
+        assert_eq!(
+            std::fs::read(&unique_sentinel).unwrap(),
+            b"unique-replacement-sentinel",
+            "abort cleanup must preserve same-named sentinel in replaced unique scratch dir"
+        );
+        std::fs::remove_dir_all(&target_dir).unwrap();
+        std::fs::remove_dir_all(&moved_sort).unwrap();
+        std::fs::remove_dir_all(&moved_unique).unwrap();
+    }
+
     // 3. Symlink to empty dir is refused on Unix.
     #[cfg(unix)]
     {
@@ -1478,4 +1610,281 @@ fn apply_schema_migration_registries_and_column_defaults_reopen_idempotently() {
         drop(store);
     }
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn multi_pass_merge_batch_failure_cleans_earlier_outputs_and_allows_retry_on_existing_target() {
+    // 1. Graph unique multi-pass merge: 4096-byte budget with 1800-byte keys
+    //    in order A, B, C, D, E, F, G, E produces 4 runs (AB, CD, EF, GE).
+    //    Pass 0 batch 1 completes `unique_merge_0_0.hawdb`, then batch 2 fails
+    //    on duplicate `E`. Abort cleanup must delete `unique_merge_0_0.hawdb`
+    //    and `.bulk-graph-unique` so retrying on the same existing target works.
+    let graph_retry_dir = unique_test_dir("multipass-graph-dup-retry");
+    std::fs::create_dir_all(&graph_retry_dir).unwrap();
+    {
+        let opts = PhysicalBulkImportOptions {
+            graph_unique_memory_bytes: NonZeroUsize::new(4096).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let mut builder = PhysicalBulkImportBuilder::new(&graph_retry_dir, opts);
+        builder
+            .execute_cypher_ddl("CREATE NODE TABLE Doc (slug STRING NOT NULL, PRIMARY KEY (slug))")
+            .unwrap();
+        let (_rel, mut graph, _sealer) = builder.into_writers().unwrap();
+        for ch in ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'E'] {
+            graph
+                .push_node(
+                    &["Doc"],
+                    BTreeMap::from([(
+                        "slug".to_string(),
+                        Value::String(std::iter::repeat_n(ch, 1800).collect()),
+                    )]),
+                )
+                .unwrap();
+        }
+        let err = graph.finish().unwrap_err();
+        assert!(
+            err.to_string().contains("unique constraint violation"),
+            "expected unique constraint violation in merge batch 2, got: {err}"
+        );
+    }
+    assert!(
+        !graph_retry_dir.join(".bulk-graph-unique").exists(),
+        "failed multi-pass merge must not strand intermediate merge outputs or .bulk-graph-unique"
+    );
+    // Retry on the exact same pre-existing target directory must succeed.
+    {
+        let opts = PhysicalBulkImportOptions {
+            graph_unique_memory_bytes: NonZeroUsize::new(4096).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let mut builder = PhysicalBulkImportBuilder::new(&graph_retry_dir, opts);
+        builder
+            .execute_cypher_ddl("CREATE NODE TABLE Doc (slug STRING NOT NULL, PRIMARY KEY (slug))")
+            .unwrap();
+        let (rel, mut graph, sealer) = builder.into_writers().unwrap();
+        for ch in ['A', 'B', 'C', 'D', 'E', 'F', 'G'] {
+            graph
+                .push_node(
+                    &["Doc"],
+                    BTreeMap::from([(
+                        "slug".to_string(),
+                        Value::String(std::iter::repeat_n(ch, 1800).collect()),
+                    )]),
+                )
+                .unwrap();
+        }
+        sealer
+            .seal(rel.finish().unwrap(), graph.finish().unwrap())
+            .unwrap();
+    }
+    {
+        let mut db = Database::open(&graph_retry_dir).unwrap();
+        assert_eq!(
+            single_scalar_value(db.query("MATCH (d:Doc) RETURN count(d)").unwrap()),
+            Value::Int(7)
+        );
+    }
+    std::fs::remove_dir_all(&graph_retry_dir).unwrap();
+
+    // 2. Relational unordered PK multi-pass merge: 4096-byte sort budget with
+    //    1800-byte keys A, B, C, D, E, F, G, E produces 4 runs (AB, CD, EF, GE).
+    //    Pass 0 batch 1 completes `table_0_merge_0_0.hawdb`, then batch 2 fails
+    //    on duplicate PK `E`. Cleanup must leave the existing target empty for retry.
+    let rel_retry_dir = unique_test_dir("multipass-rel-dup-retry");
+    std::fs::create_dir_all(&rel_retry_dir).unwrap();
+    {
+        let opts = PhysicalBulkImportOptions {
+            relational_sort_memory_bytes: NonZeroUsize::new(4096).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let mut builder = PhysicalBulkImportBuilder::new(&rel_retry_dir, opts);
+        builder
+            .execute_sql_ddl("CREATE TABLE docs (slug TEXT PRIMARY KEY NOT NULL)")
+            .unwrap();
+        let (mut rel, _graph, _sealer) = builder.into_writers().unwrap();
+        let mut t = rel.begin_table("docs").unwrap();
+        for ch in ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'E'] {
+            t.push_row(vec![RelationalValue::Text(
+                std::iter::repeat_n(ch, 1800).collect(),
+            )])
+            .unwrap();
+        }
+        let err = t.finish().unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate primary key"),
+            "expected duplicate primary key in merge batch 2, got: {err}"
+        );
+    }
+    assert!(
+        !rel_retry_dir.join(".bulk-sort-runs").exists(),
+        "failed multi-pass relational merge must not strand intermediate files or .bulk-sort-runs"
+    );
+    // Retry on the exact same pre-existing target directory must succeed.
+    {
+        let opts = PhysicalBulkImportOptions {
+            relational_sort_memory_bytes: NonZeroUsize::new(4096).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let mut builder = PhysicalBulkImportBuilder::new(&rel_retry_dir, opts);
+        builder
+            .execute_sql_ddl("CREATE TABLE docs (slug TEXT PRIMARY KEY NOT NULL)")
+            .unwrap();
+        let (mut rel, graph, sealer) = builder.into_writers().unwrap();
+        let mut t = rel.begin_table("docs").unwrap();
+        for ch in ['A', 'B', 'C', 'D', 'E', 'F', 'G'] {
+            t.push_row(vec![RelationalValue::Text(
+                std::iter::repeat_n(ch, 1800).collect(),
+            )])
+            .unwrap();
+        }
+        t.finish().unwrap();
+        sealer
+            .seal(rel.finish().unwrap(), graph.finish().unwrap())
+            .unwrap();
+    }
+    {
+        let mut db = Database::open(&rel_retry_dir).unwrap();
+        assert_eq!(
+            sql_scalar_i64(db.query_sql("SELECT COUNT(*) FROM docs").unwrap()),
+            7
+        );
+    }
+    std::fs::remove_dir_all(&rel_retry_dir).unwrap();
+}
+
+#[test]
+#[ignore = "manual scaling and peak-memory measurement harness for #2945"]
+fn scaling_and_wide_key_peak_memory_mixed_workload() {
+    use std::time::Instant;
+
+    fn read_linux_rss_kib() -> Option<(u64, u64)> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let mut vm_rss = None;
+        let mut vm_hwm = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                vm_rss = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                vm_hwm = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            }
+        }
+        Some((vm_rss?, vm_hwm?))
+    }
+
+    for &(label, rows, unique_key_bytes, budget_bytes) in &[
+        (
+            "mixed_10k_1kib_4mib",
+            10_000usize,
+            1024usize,
+            4 * 1024 * 1024usize,
+        ),
+        (
+            "mixed_40k_1kib_4mib",
+            40_000usize,
+            1024usize,
+            4 * 1024 * 1024usize,
+        ),
+        (
+            "wide_2k_32kib_2mib",
+            2_000usize,
+            32 * 1024usize,
+            2 * 1024 * 1024usize,
+        ),
+    ] {
+        let dir = unique_test_dir(label);
+        let opts = PhysicalBulkImportOptions {
+            relational_sort_memory_bytes: NonZeroUsize::new(budget_bytes).unwrap(),
+            graph_unique_memory_bytes: NonZeroUsize::new(budget_bytes).unwrap(),
+            ..PhysicalBulkImportOptions::default()
+        };
+        let started = Instant::now();
+        let mut builder = PhysicalBulkImportBuilder::new(&dir, opts);
+        builder
+            .execute_sql_ddl(
+                "CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL, tag TEXT NOT NULL, body TEXT NOT NULL)",
+            )
+            .unwrap();
+        builder
+            .execute_sql_ddl("CREATE INDEX idx_items_tag ON items(tag)")
+            .unwrap();
+        builder
+            .execute_cypher_ddl(
+                "CREATE NODE TABLE Doc (slug STRING NOT NULL, kind STRING, PRIMARY KEY (slug))",
+            )
+            .unwrap();
+        builder
+            .execute_cypher_ddl("CREATE CONSTRAINT ON -[:LINKS(edge_key)]-> ASSERT UNIQUE")
+            .unwrap();
+
+        let (mut rel, mut graph, sealer) = builder.into_writers().unwrap();
+        let (rel_out, graph_out) = std::thread::scope(|scope| {
+            let rel_handle = scope.spawn(move || {
+                let mut t = rel.begin_table("items").unwrap();
+                let pad = "P".repeat(256);
+                for step in 0..rows {
+                    let id = ((step * 7919) % rows) as i64;
+                    t.push_row(vec![
+                        RelationalValue::BigInt(id),
+                        RelationalValue::Text(format!("tag-{}", id % 64)),
+                        RelationalValue::Text(format!("body-{id:08}-{pad}")),
+                    ])
+                    .unwrap();
+                }
+                t.finish().unwrap();
+                rel.finish().unwrap()
+            });
+            let graph_handle = scope.spawn(move || {
+                let key_pad = "K".repeat(unique_key_bytes.saturating_sub(16));
+                let mut ids = Vec::with_capacity(rows);
+                for i in 0..rows {
+                    let nid = graph
+                        .push_node(
+                            &["Doc"],
+                            BTreeMap::from([
+                                (
+                                    "slug".to_string(),
+                                    Value::String(format!("n-{i:08}-{key_pad}")),
+                                ),
+                                ("kind".to_string(), Value::String("doc".to_string())),
+                            ]),
+                        )
+                        .unwrap();
+                    ids.push(nid);
+                }
+                for i in 0..rows {
+                    let src = ids[i];
+                    let dst = ids[(i + 1) % rows];
+                    graph
+                        .push_relationship(
+                            src,
+                            dst,
+                            "LINKS",
+                            BTreeMap::from([(
+                                "edge_key".to_string(),
+                                Value::String(format!("r-{i:08}-{key_pad}")),
+                            )]),
+                        )
+                        .unwrap();
+                }
+                graph.finish().unwrap()
+            });
+            (rel_handle.join().unwrap(), graph_handle.join().unwrap())
+        });
+        let report = sealer.seal(rel_out, graph_out).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.relational_tables["items"].row_count, rows as u64);
+        assert_eq!(report.graph.total_nodes, rows as u64);
+        assert_eq!(report.graph.total_relationships, rows as u64);
+
+        let rss = read_linux_rss_kib();
+        let raw_unique_mib = (rows * 2 * unique_key_bytes) as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[{label}] rows={rows} unique_keys={} ({raw_unique_mib:.1} MiB raw) budget={} MiB elapsed={:.2}s rss_kib={rss:?}",
+            rows * 2,
+            budget_bytes / (1024 * 1024),
+            elapsed.as_secs_f64(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

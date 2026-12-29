@@ -14,14 +14,13 @@
 
 //! Atomic generation-1 manifest sealer for offline physical bulk import.
 
-use super::graph::write_atomic_bytes;
 use super::{
-    GraphBulkOutput, PhysicalBulkImportReport, PhysicalBulkImportStage, RelationalBulkOutput,
-    BULK_IMPORT_COMMIT_EPOCH, BULK_IMPORT_GENERATION,
+    with_tmp_extension, GraphBulkOutput, PhysicalBulkImportReport, PhysicalBulkImportStage,
+    RelationalBulkOutput, BULK_IMPORT_COMMIT_EPOCH, BULK_IMPORT_GENERATION,
 };
 use crate::append_table::{
-    AppendCheckpointPublicationRequest, AppendPublicationConfig, AppendPublicationState,
-    AppendPublisher,
+    append_generation_manifest_file, append_segment_file, AppendCheckpointPublicationRequest,
+    AppendPublicationConfig, AppendPublicationState, AppendPublisher,
 };
 use crate::artifact_binding::DurableArtifactMetadata;
 use crate::artifact_files::{checkpoint_generation_file, wal_generation_file};
@@ -100,19 +99,33 @@ impl PhysicalBulkImportSealer {
         // 1. Empty generation-1 append-table binding.
         let empty_schemas = BTreeMap::new();
         let empty_watermarks = BTreeMap::new();
-        let append_report = AppendPublisher::publish_checkpoint_with_work_context(
-            AppendCheckpointPublicationRequest {
-                directory: dir,
-                generation: BULK_IMPORT_GENERATION,
-                source_commit_epoch: BULK_IMPORT_COMMIT_EPOCH,
-                previous: None,
-                state: AppendPublicationState::new(&empty_schemas, &empty_watermarks),
-                rows: &[],
-                config: AppendPublicationConfig::default(),
+        let append_file = append_segment_file(BULK_IMPORT_GENERATION);
+        let append_manifest = append_generation_manifest_file(BULK_IMPORT_GENERATION);
+        let append_tmp = with_tmp_extension(&append_file);
+        let append_manifest_tmp = with_tmp_extension(&append_manifest);
+        let append_report = self.stage.run_tracked_artifacts(
+            &[
+                &append_file,
+                &append_manifest,
+                &append_tmp,
+                &append_manifest_tmp,
+            ],
+            || {
+                AppendPublisher::publish_checkpoint_with_work_context(
+                    AppendCheckpointPublicationRequest {
+                        directory: dir,
+                        generation: BULK_IMPORT_GENERATION,
+                        source_commit_epoch: BULK_IMPORT_COMMIT_EPOCH,
+                        previous: None,
+                        state: AppendPublicationState::new(&empty_schemas, &empty_watermarks),
+                        rows: &[],
+                        config: AppendPublicationConfig::default(),
+                    },
+                    &work,
+                )
+                .map_err(HawDBError::from_storage_error)
             },
-            &work,
-        )
-        .map_err(HawDBError::from_storage_error)?;
+        )?;
 
         // 2. Checkpoint metadata (`checkpoint.1.hawdb`).
         let empty_projected = BTreeMap::new();
@@ -148,17 +161,15 @@ impl PhysicalBulkImportSealer {
             &work,
         )?;
         let checkpoint_meta = DurableArtifactMetadata::for_bytes(&checkpoint_encoded);
-        write_atomic_bytes(
-            &dir.join(checkpoint_generation_file(BULK_IMPORT_GENERATION)),
+        self.stage.write_atomic_artifact(
+            &checkpoint_generation_file(BULK_IMPORT_GENERATION),
             &checkpoint_encoded,
         )?;
 
         // 3. Empty binary generation-1 WAL (`wal.1.hawdb`).
         let wal_header = encode_binary_wal_header(BULK_IMPORT_GENERATION, BULK_IMPORT_COMMIT_EPOCH);
-        write_atomic_bytes(
-            &dir.join(wal_generation_file(BULK_IMPORT_GENERATION)),
-            &wal_header,
-        )?;
+        self.stage
+            .write_atomic_artifact(&wal_generation_file(BULK_IMPORT_GENERATION), &wal_header)?;
 
         // 4. Generation-1 DurableManifest (`manifest.hawdb`) — published LAST
         //    after syncing all sibling artifacts (including any streamed
