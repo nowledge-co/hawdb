@@ -753,3 +753,473 @@ fn ordered_distinct_accounts_for_retained_long_slot_names_across_output_flush() 
     );
     assert_eq!(fit_ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn fused_resident_node_scan_distinct_matches_source_and_guards_contract() {
+    use crate::batch::tests::store::ReadFixture;
+    use hawdb_plan_cypher::ProjectionExpression;
+    use hawdb_storage_contracts::scan::ScanPruningReport;
+    use hawdb_storage_contracts::{NodeId, NodeRecord};
+    use std::cell::Cell;
+
+    struct RecordingObserver {
+        pruning_reports: Cell<usize>,
+        borrowed_rows: Cell<usize>,
+        memory_reports: RefCell<Vec<BlockingOperatorMemoryReport>>,
+    }
+    impl ExecutionObserver for RecordingObserver {
+        fn record_scan_pruning_report(&self, _report: ScanPruningReport) {
+            self.pruning_reports.set(self.pruning_reports.get() + 1);
+        }
+        fn record_borrowed_node_projection_rows(&self, rows: usize) {
+            self.borrowed_rows.set(self.borrowed_rows.get() + rows);
+        }
+        fn record_blocking_memory_report(&self, report: BlockingOperatorMemoryReport) {
+            self.memory_reports.borrow_mut().push(report);
+        }
+    }
+
+    struct PanicIfCalled;
+    impl BindingBatchSource for PanicIfCalled {
+        fn execute(
+            &mut self,
+            _: &PhysicalPlan,
+            _: ExecutionLimit,
+            _: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            panic!("fused resident node-scan distinct must not call source.execute");
+        }
+
+        fn allows_fused_resident_node_scan(&self) -> bool {
+            true
+        }
+    }
+
+    struct CountingSource {
+        calls: usize,
+        allow_fused: bool,
+    }
+    impl BindingBatchSource for CountingSource {
+        fn execute(
+            &mut self,
+            _: &PhysicalPlan,
+            _: ExecutionLimit,
+            _: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            self.calls += 1;
+            Ok(BatchControl::Continue)
+        }
+
+        fn allows_fused_resident_node_scan(&self) -> bool {
+            self.allow_fused
+        }
+    }
+
+    struct VecSource(Vec<Binding>);
+    impl BindingBatchSource for VecSource {
+        fn execute(
+            &mut self,
+            _: &PhysicalPlan,
+            _: ExecutionLimit,
+            emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            emit(std::mem::take(&mut self.0))
+        }
+    }
+
+    let mut cat = Catalog::default();
+    let label = cat.get_or_create_label("Person");
+    let mut nodes = Vec::new();
+    for i in 0..48u64 {
+        let mut props = BTreeMap::from([("grp".to_string(), Value::Int((i % 4) as i64))]);
+        if i % 7 == 0 {
+            props.insert("tag".to_string(), Value::Null);
+        } else if i % 9 != 0 {
+            props.insert("tag".to_string(), Value::String(format!("tag_{}", i % 5)));
+        }
+        nodes.push(NodeRecord {
+            id: NodeId(i + 1),
+            labels: [label].into_iter().collect(),
+            properties: props,
+        });
+    }
+    let fixture = ReadFixture {
+        nodes: nodes.clone(),
+        allow_borrowed_scan: true,
+        supports_projected_node_scans: true,
+        ..Default::default()
+    };
+    let items = vec![
+        Projection {
+            expression: ProjectionExpression::Property {
+                variable: "p".to_string(),
+                property: "tag".to_string(),
+            },
+            name: "z_tag".to_string(),
+        },
+        Projection {
+            expression: ProjectionExpression::Property {
+                variable: "p".to_string(),
+                property: "grp".to_string(),
+            },
+            name: "a_grp".to_string(),
+        },
+        Projection {
+            expression: ProjectionExpression::Literal(Value::Int(7)),
+            name: "m_lit".to_string(),
+        },
+    ];
+    let scan_plan = PhysicalPlan::NodeProjectionScanExec {
+        variable: "p".to_string(),
+        label: "Person".to_string(),
+        access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+        required_properties: vec!["grp".to_string(), "tag".to_string()],
+        predicate: None,
+        items: items.clone(),
+    };
+    let expected_bindings = || -> Vec<Binding> {
+        nodes
+            .iter()
+            .map(|node| {
+                Binding::values(BTreeMap::from([
+                    (
+                        "a_grp".to_string(),
+                        node.properties.get("grp").cloned().unwrap_or(Value::Null),
+                    ),
+                    ("m_lit".to_string(), Value::Int(7)),
+                    (
+                        "z_tag".to_string(),
+                        node.properties.get("tag").cloned().unwrap_or(Value::Null),
+                    ),
+                ]))
+            })
+            .collect()
+    };
+
+    let directory = Directory::new();
+    let run_case = |fused: bool,
+                    memory: &ExecutionMemoryConfig,
+                    limit: ExecutionLimit,
+                    task_context: Option<&RuntimeTaskContext>| {
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = RecordingObserver {
+            pruning_reports: Cell::new(0),
+            borrowed_rows: Cell::new(0),
+            memory_reports: RefCell::new(Vec::new()),
+        };
+        let mut out = Vec::new();
+        let ctx = BlockingExecutionContext {
+            catalog: &cat,
+            memory,
+            memory_ledger: &ledger,
+            task_context,
+            observer: &observer,
+            graph: fused.then_some(&fixture as &dyn crate::store::GraphExecutionRead),
+        };
+        let result = if fused {
+            let mut source = PanicIfCalled;
+            stream_distinct_batches_plan(&scan_plan, &mut source, ctx, limit, &mut |batch| {
+                out.extend(batch);
+                Ok(BatchControl::Continue)
+            })
+        } else {
+            let mut source = VecSource(expected_bindings());
+            stream_distinct_batches_plan(&scan_plan, &mut source, ctx, limit, &mut |batch| {
+                out.extend(batch);
+                Ok(BatchControl::Continue)
+            })
+        };
+        (
+            result.map(|_| out),
+            ledger.snapshot().used_bytes,
+            observer.pruning_reports.get(),
+            observer.borrowed_rows.get(),
+            observer.memory_reports.borrow().clone(),
+        )
+    };
+
+    // 1. Exact in-memory parity (order, NULL/missing, unsorted alias names, literal).
+    let in_mem = ExecutionMemoryConfig {
+        blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+        query_memory_bytes: NonZeroUsize::new(128 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        batch_rows: NonZeroUsize::new(16).unwrap(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        spill_directory: directory.0.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let (fused_res, fused_used, pruning, borrowed, fused_reports) =
+        run_case(true, &in_mem, ExecutionLimit::unlimited(), None);
+    let (ref_res, ref_used, _, _, _) = run_case(false, &in_mem, ExecutionLimit::unlimited(), None);
+    let fused_rows = fused_res.unwrap();
+    let ref_rows = ref_res.unwrap();
+    assert_eq!(fused_rows, ref_rows);
+    assert!(fused_rows.len() < nodes.len());
+    assert_eq!(fused_used, 0);
+    assert_eq!(ref_used, 0);
+    assert_eq!(pruning, 1);
+    assert_eq!(borrowed, nodes.len());
+    assert_eq!(fused_reports[0].spill_run_count, 0);
+
+    // 2. Tight-budget spill parity and zero ledger leak.
+    let tight = ExecutionMemoryConfig {
+        blocking_operator_bytes: NonZeroUsize::new(2048).unwrap(),
+        query_memory_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(2048).unwrap(),
+        batch_rows: NonZeroUsize::new(4).unwrap(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        spill_directory: directory.0.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let (fused_spill, spill_used, _, _, spill_reports) =
+        run_case(true, &tight, ExecutionLimit::unlimited(), None);
+    let (ref_spill, ref_spill_used, _, _, _) =
+        run_case(false, &tight, ExecutionLimit::unlimited(), None);
+    assert_eq!(fused_spill.unwrap(), ref_spill.unwrap());
+    assert_eq!(spill_used, 0);
+    assert_eq!(ref_spill_used, 0);
+    assert!(spill_reports[0].spill_run_count > 0);
+
+    // 3. LIMIT early stop matches unfused rows and reports exact scanned rows.
+    let limit = ExecutionLimit {
+        output_rows: Some(5),
+    };
+    let (fused_lim, lim_used, _, lim_borrowed, _) = run_case(true, &in_mem, limit, None);
+    let (ref_lim, _, _, _, _) = run_case(false, &in_mem, limit, None);
+    assert_eq!(fused_lim.unwrap(), ref_lim.unwrap());
+    assert_eq!(lim_used, 0);
+    assert!(lim_borrowed < nodes.len());
+
+    // 4. Cancelled RuntimeTaskContext stops cleanly and settles ledger to zero.
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    token.cancel();
+    let stopped = hawdb_core::RuntimeTaskContext::new(token, None);
+    let (cancel_res, cancel_used, _, _, _) =
+        run_case(true, &in_mem, ExecutionLimit::unlimited(), Some(&stopped));
+    assert!(matches!(cancel_res, Err(HawDBError::RuntimeTaskStopped(_))));
+    assert_eq!(cancel_used, 0);
+
+    // 5. QueryExecutionObserver / EXPLAIN ANALYZE records child scan actual_rows
+    //    (both full scan and 0-row empty label scan).
+    for (plan, expected_rows) in [
+        (&scan_plan, nodes.len()),
+        (
+            &PhysicalPlan::NodeProjectionScanExec {
+                variable: "p".to_string(),
+                label: "Person".to_string(),
+                access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+                required_properties: vec!["grp".to_string(), "tag".to_string()],
+                predicate: None,
+                items: items.clone(),
+            },
+            nodes.len(),
+        ),
+    ] {
+        let ledger = QueryMemoryLedger::new(in_mem.query_memory_bytes);
+        let observer = crate::observer::QueryExecutionObserver::new(plan);
+        let ctx = BlockingExecutionContext {
+            catalog: &cat,
+            memory: &in_mem,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: Some(&fixture as &dyn crate::store::GraphExecutionRead),
+        };
+        let mut source = PanicIfCalled;
+        stream_distinct_batches_plan(
+            plan,
+            &mut source,
+            ctx,
+            ExecutionLimit::unlimited(),
+            &mut |_| Ok(BatchControl::Continue),
+        )
+        .unwrap();
+        let reports = observer.into_reports();
+        assert_eq!(reports.operator_cardinality.len(), 1);
+        assert_eq!(
+            reports.operator_cardinality[0].actual_rows,
+            Some(expected_rows)
+        );
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+    // 0-row label scan still records actual_rows == Some(0).
+    let mut empty_cat = Catalog::default();
+    let _empty_label = empty_cat.get_or_create_label("Ghost");
+    let empty_plan = PhysicalPlan::NodeProjectionScanExec {
+        variable: "p".to_string(),
+        label: "Ghost".to_string(),
+        access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+        required_properties: vec!["grp".to_string()],
+        predicate: None,
+        items: vec![Projection {
+            expression: ProjectionExpression::Property {
+                variable: "p".to_string(),
+                property: "grp".to_string(),
+            },
+            name: "g".to_string(),
+        }],
+    };
+    let empty_fixture = ReadFixture {
+        nodes: Vec::new(),
+        allow_borrowed_scan: true,
+        supports_projected_node_scans: true,
+        ..Default::default()
+    };
+    let empty_ledger = QueryMemoryLedger::new(in_mem.query_memory_bytes);
+    let empty_observer = crate::observer::QueryExecutionObserver::new(&empty_plan);
+    let empty_ctx = BlockingExecutionContext {
+        catalog: &empty_cat,
+        memory: &in_mem,
+        memory_ledger: &empty_ledger,
+        task_context: None,
+        observer: &empty_observer,
+        graph: Some(&empty_fixture as &dyn crate::store::GraphExecutionRead),
+    };
+    let mut empty_source = PanicIfCalled;
+    stream_distinct_batches_plan(
+        &empty_plan,
+        &mut empty_source,
+        empty_ctx,
+        ExecutionLimit::unlimited(),
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .unwrap();
+    let empty_reports = empty_observer.into_reports();
+    assert_eq!(empty_reports.operator_cardinality.len(), 1);
+    assert_eq!(empty_reports.operator_cardinality[0].actual_rows, Some(0));
+    assert_eq!(empty_ledger.snapshot().used_bytes, 0);
+
+    // 6. Contract guards: missing required_properties, default allows_fused=false,
+    //    and duplicate output aliases must all fall back to source.execute.
+    let ledger = QueryMemoryLedger::new(in_mem.query_memory_bytes);
+    let noop = crate::observer::NoopExecutionObserver;
+    let guard_ctx = BlockingExecutionContext {
+        catalog: &cat,
+        memory: &in_mem,
+        memory_ledger: &ledger,
+        task_context: None,
+        observer: &noop,
+        graph: Some(&fixture as &dyn crate::store::GraphExecutionRead),
+    };
+    let partial_proj_plan = PhysicalPlan::NodeProjectionScanExec {
+        variable: "p".to_string(),
+        label: "Person".to_string(),
+        access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+        required_properties: vec!["grp".to_string()], // omits "tag"
+        predicate: None,
+        items: items.clone(),
+    };
+    let mut partial_source = CountingSource {
+        calls: 0,
+        allow_fused: true,
+    };
+    stream_distinct_batches_plan(
+        &partial_proj_plan,
+        &mut partial_source,
+        guard_ctx,
+        ExecutionLimit::unlimited(),
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .unwrap();
+    assert_eq!(partial_source.calls, 1);
+
+    let mut custom_source = CountingSource {
+        calls: 0,
+        allow_fused: false,
+    };
+    stream_distinct_batches_plan(
+        &scan_plan,
+        &mut custom_source,
+        guard_ctx,
+        ExecutionLimit::unlimited(),
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .unwrap();
+    assert_eq!(custom_source.calls, 1);
+
+    let dup_alias_plan = PhysicalPlan::NodeProjectionScanExec {
+        variable: "p".to_string(),
+        label: "Person".to_string(),
+        access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+        required_properties: vec!["grp".to_string(), "tag".to_string()],
+        predicate: None,
+        items: vec![
+            Projection {
+                expression: ProjectionExpression::Property {
+                    variable: "p".to_string(),
+                    property: "grp".to_string(),
+                },
+                name: "x".to_string(),
+            },
+            Projection {
+                expression: ProjectionExpression::Property {
+                    variable: "p".to_string(),
+                    property: "tag".to_string(),
+                },
+                name: "x".to_string(),
+            },
+        ],
+    };
+    let mut dup_source = CountingSource {
+        calls: 0,
+        allow_fused: true,
+    };
+    stream_distinct_batches_plan(
+        &dup_alias_plan,
+        &mut dup_source,
+        guard_ctx,
+        ExecutionLimit::unlimited(),
+        &mut |_| Ok(BatchControl::Continue),
+    )
+    .unwrap();
+    assert_eq!(dup_source.calls, 1);
+
+    // 7. Also verify id(p) projection parity through the fused path.
+    let id_plan = PhysicalPlan::NodeProjectionScanExec {
+        variable: "p".to_string(),
+        label: "Person".to_string(),
+        access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+        required_properties: vec!["grp".to_string()],
+        predicate: None,
+        items: vec![
+            Projection {
+                expression: ProjectionExpression::Id {
+                    variable: "p".to_string(),
+                },
+                name: "id".to_string(),
+            },
+            Projection {
+                expression: ProjectionExpression::Property {
+                    variable: "p".to_string(),
+                    property: "grp".to_string(),
+                },
+                name: "g".to_string(),
+            },
+        ],
+    };
+    let id_ledger = QueryMemoryLedger::new(in_mem.query_memory_bytes);
+    let id_ctx = BlockingExecutionContext {
+        catalog: &cat,
+        memory: &in_mem,
+        memory_ledger: &id_ledger,
+        task_context: None,
+        observer: &noop,
+        graph: Some(&fixture as &dyn crate::store::GraphExecutionRead),
+    };
+    let mut id_out = Vec::new();
+    let mut id_source = PanicIfCalled;
+    stream_distinct_batches_plan(
+        &id_plan,
+        &mut id_source,
+        id_ctx,
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            id_out.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(id_out.len(), nodes.len());
+    assert_eq!(id_out[0].values.get("id"), Some(&Value::Int(1)));
+    assert_eq!(id_ledger.snapshot().used_bytes, 0);
+}
