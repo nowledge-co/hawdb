@@ -213,6 +213,7 @@ impl Scope {
             .collect()
     }
 
+    #[cfg(test)]
     fn all_names(&self) -> BTreeSet<String> {
         self.0
             .iter()
@@ -220,6 +221,12 @@ impl Scope {
                 (!matches!(kind, BindingType::UnmaterializedPath)).then_some(name.clone())
             })
             .collect()
+    }
+
+    fn contains_predicate_name(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|kind| !matches!(kind, BindingType::UnmaterializedPath))
     }
 
     fn imports(&self) -> Vec<GraphBindingImport> {
@@ -2570,12 +2577,104 @@ fn one_hop_pattern(
     })
 }
 
+fn validate_predicate_in_scope(scope: &Scope, predicate: &PropertyPredicate) -> Result<()> {
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
+    fn collect_unknown(
+        predicate: &PropertyPredicate,
+        scope: &Scope,
+        min_unknown: &mut Option<String>,
+    ) {
+        let mut record = |name: &str| {
+            if !scope.contains_predicate_name(name)
+                && min_unknown.as_deref().is_none_or(|current| name < current)
+            {
+                *min_unknown = Some(name.to_string());
+            }
+        };
+        match predicate {
+            PropertyPredicate::And(children) | PropertyPredicate::Or(children) => {
+                for child in children {
+                    collect_unknown(child, scope, min_unknown);
+                }
+            }
+            PropertyPredicate::Not(child) => collect_unknown(child, scope, min_unknown),
+            PropertyPredicate::BoundRelationshipExists {
+                source_variable,
+                target_variable,
+                ..
+            } => {
+                record(source_variable);
+                record(target_variable);
+            }
+            PropertyPredicate::ExpressionEq { .. }
+            | PropertyPredicate::ExpressionNotEq { .. }
+            | PropertyPredicate::ExpressionCompare { .. }
+            | PropertyPredicate::ExpressionContains { .. }
+            | PropertyPredicate::ExpressionRegexMatch { .. }
+            | PropertyPredicate::ExpressionIn { .. } => {
+                let mut variables = BTreeSet::new();
+                collect_predicate_variables(predicate, &mut variables);
+                for variable in variables {
+                    record(&variable);
+                }
+            }
+            _ => {
+                if let Some(variable) = predicate_variable(predicate) {
+                    record(variable);
+                }
+            }
+        }
+    }
+
+    let mut min_unknown = None;
+    collect_unknown(predicate, scope, &mut min_unknown);
+    if let Some(variable) = min_unknown {
+        return Err(HawDBError::Semantic(format!(
+            "unknown variable '{variable}' in predicate"
+        )));
+    }
+    Ok(())
+}
+
+fn predicate_has_column_variable(predicate: &PropertyPredicate, columns: &ColumnScope<'_>) -> bool {
+    match predicate {
+        PropertyPredicate::BoundRelationshipExists {
+            source_variable,
+            target_variable,
+            ..
+        } => columns.contains_name(source_variable) || columns.contains_name(target_variable),
+        PropertyPredicate::And(_)
+        | PropertyPredicate::Or(_)
+        | PropertyPredicate::Not(_)
+        | PropertyPredicate::ExpressionEq { .. }
+        | PropertyPredicate::ExpressionNotEq { .. }
+        | PropertyPredicate::ExpressionCompare { .. }
+        | PropertyPredicate::ExpressionContains { .. }
+        | PropertyPredicate::ExpressionRegexMatch { .. }
+        | PropertyPredicate::ExpressionIn { .. } => {
+            debug_assert!(
+                false,
+                "compound and expression predicates are handled before fallback"
+            );
+            let mut variables = BTreeSet::new();
+            collect_predicate_variables(predicate, &mut variables);
+            variables
+                .iter()
+                .any(|variable| columns.contains_name(variable))
+        }
+        _ => predicate_variable(predicate).is_some_and(|variable| columns.contains_name(variable)),
+    }
+}
+
 fn bind_predicate(
     predicate: &PropertyPredicate,
     scope: &Scope,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<Predicate> {
-    let bound = bind_predicate_unchecked(predicate, scope, parameters)?;
+    validate_predicate_in_scope(scope, predicate)?;
+    let graph = scope.graph_view();
+    let columns = scope.column_view();
+    let bound = bind_predicate_unchecked(predicate, scope, &graph, &columns, parameters)?;
     reject_relationship_list_ops_in_predicate(&bound, scope)?;
     Ok(bound)
 }
@@ -2583,14 +2682,12 @@ fn bind_predicate(
 fn bind_predicate_unchecked(
     predicate: &PropertyPredicate,
     scope: &Scope,
+    graph: &GraphScope<'_>,
+    columns: &ColumnScope<'_>,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<Predicate> {
-    let graph = scope.graph_view();
-    let columns = scope.column_view();
-    let all = scope.all_names();
-    validate_predicate(&all, predicate)?;
     let bind =
-        |expression| plan_scalar_expression_with_columns(&graph, &columns, expression, parameters);
+        |expression| plan_scalar_expression_with_columns(graph, columns, expression, parameters);
     Ok(match predicate {
         // The one-hop existence predicate reads a native node binding. Over
         // any other binding, such as an UNWIND element carried by WITH, it
@@ -2619,17 +2716,17 @@ fn bind_predicate_unchecked(
         PropertyPredicate::And(children) => Predicate::And(
             children
                 .iter()
-                .map(|child| bind_predicate_unchecked(child, scope, parameters))
+                .map(|child| bind_predicate_unchecked(child, scope, graph, columns, parameters))
                 .collect::<Result<_>>()?,
         ),
         PropertyPredicate::Or(children) => Predicate::Or(
             children
                 .iter()
-                .map(|child| bind_predicate_unchecked(child, scope, parameters))
+                .map(|child| bind_predicate_unchecked(child, scope, graph, columns, parameters))
                 .collect::<Result<_>>()?,
         ),
         PropertyPredicate::Not(child) => Predicate::Not(Box::new(bind_predicate_unchecked(
-            child, scope, parameters,
+            child, scope, graph, columns, parameters,
         )?)),
         PropertyPredicate::ExpressionEq { expression, value } => {
             super::temporal::eq_predicate(bind(expression)?, bind(value)?)
@@ -2731,18 +2828,16 @@ fn bind_predicate_unchecked(
             }
         }
         _ => {
-            let mut variables = BTreeSet::new();
-            collect_predicate_variables(predicate, &mut variables);
-            if variables
-                .iter()
-                .any(|variable| columns.contains_name(variable))
-            {
+            if predicate_has_column_variable(predicate, columns) {
                 return Err(HawDBError::Semantic(
                     "predicate requires a graph binding for this operation".to_string(),
                 ));
             }
-            let graph = scope.graph_names();
-            plan_predicate(predicate, &graph, parameters)?
+            // All compound (`And`/`Or`/`Not`) and `Expression*` variants are
+            // handled above; `plan_predicate` never reads `scope` for the
+            // remaining leaf variants.
+            let empty_scope = BTreeSet::new();
+            plan_predicate(predicate, &empty_scope, parameters)?
         }
     })
 }
@@ -2856,5 +2951,128 @@ mod unique_projection_names_tests {
                 expected_projected.contains(probe)
             );
         }
+    }
+
+    #[test]
+    fn bind_predicate_hoist_preserves_nested_semantics_and_error_ordering() {
+        use super::*;
+
+        let mut scope = Scope::default();
+        scope.0.insert(
+            "n".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Node,
+                column: None,
+            },
+        );
+        scope.0.insert(
+            "m".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Node,
+                column: None,
+            },
+        );
+        scope.0.insert("c".to_string(), BindingType::Unwound);
+        scope
+            .0
+            .insert("up".to_string(), BindingType::UnmaterializedPath);
+        let all = scope.all_names();
+        for probe in ["n", "m", "c", "up", "missing"] {
+            assert_eq!(scope.contains_predicate_name(probe), all.contains(probe));
+        }
+
+        let params = BTreeMap::new();
+        let eq = |var: &str, prop: &str, v: i64| PropertyPredicate::Eq {
+            variable: var.to_string(),
+            property: prop.to_string(),
+            value: AstNode::synthetic(ValueExpressionKind::Literal(Value::Int(v))),
+        };
+
+        // 1. Nested And / Or / Not over mixed graph nodes and column bindings succeeds.
+        let nested_ok = PropertyPredicate::And(vec![
+            eq("n", "a", 1),
+            PropertyPredicate::Or(vec![
+                PropertyPredicate::Not(Box::new(eq("m", "b", 2))),
+                eq("c", "x", 3),
+            ]),
+        ]);
+        let bound = bind_predicate(&nested_ok, &scope, &params).unwrap();
+        assert!(matches!(bound, Predicate::And(_)));
+
+        // 2. Error ordering matches validate_predicate(&scope.all_names(), ...):
+        //    lexicographically smallest unknown variable across the whole tree.
+        let nested_unknown = PropertyPredicate::And(vec![
+            eq("z", "a", 1),
+            PropertyPredicate::Or(vec![
+                PropertyPredicate::Not(Box::new(eq("a", "b", 2))),
+                eq("k", "c", 3),
+            ]),
+        ]);
+        let expected_err = validate_predicate(&all, &nested_unknown).unwrap_err();
+        let actual_err = bind_predicate(&nested_unknown, &scope, &params).unwrap_err();
+        assert_eq!(actual_err.to_string(), expected_err.to_string());
+        assert_eq!(
+            actual_err.to_string(),
+            "semantic error: unknown variable 'a' in predicate"
+        );
+
+        // 3. Expression* unknown variable participates in lexicographic min selection.
+        let expr_unknown = PropertyPredicate::And(vec![
+            eq("z", "a", 1),
+            PropertyPredicate::ExpressionEq {
+                expression: AstNode::synthetic(ScalarExpressionKind::Property {
+                    variable: "b".to_string(),
+                    property: "p".to_string(),
+                }),
+                value: AstNode::synthetic(ScalarExpressionKind::Value(AstNode::synthetic(
+                    ValueExpressionKind::Literal(Value::Int(1)),
+                ))),
+            },
+        ]);
+        let expected_expr_err = validate_predicate(&all, &expr_unknown).unwrap_err();
+        let actual_expr_err = bind_predicate(&expr_unknown, &scope, &params).unwrap_err();
+        assert_eq!(actual_expr_err.to_string(), expected_expr_err.to_string());
+        assert_eq!(
+            actual_expr_err.to_string(),
+            "semantic error: unknown variable 'b' in predicate"
+        );
+
+        // 4. UnmaterializedPath is rejected identically to all_names().
+        let unmat_err = bind_predicate(&eq("up", "p", 1), &scope, &params).unwrap_err();
+        assert_eq!(
+            unmat_err.to_string(),
+            "semantic error: unknown variable 'up' in predicate"
+        );
+
+        // 5. Column variables on graph-only leaves (IdEq and BoundRelationshipExists)
+        //    keep the exact graph-binding error message.
+        let id_col_err = bind_predicate(
+            &PropertyPredicate::IdEq {
+                variable: "c".to_string(),
+                value: AstNode::synthetic(ValueExpressionKind::Literal(Value::Int(1))),
+            },
+            &scope,
+            &params,
+        )
+        .unwrap_err();
+        assert_eq!(
+            id_col_err.to_string(),
+            "semantic error: predicate requires a graph binding for this operation"
+        );
+        let rel_col_err = bind_predicate(
+            &PropertyPredicate::BoundRelationshipExists {
+                source_variable: "n".to_string(),
+                rel_type: "KNOWS".to_string(),
+                direction: RelationshipDirection::Outgoing,
+                target_variable: "c".to_string(),
+            },
+            &scope,
+            &params,
+        )
+        .unwrap_err();
+        assert_eq!(
+            rel_col_err.to_string(),
+            "semantic error: predicate requires a graph binding for this operation"
+        );
     }
 }
