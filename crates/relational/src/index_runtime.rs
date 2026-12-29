@@ -27,7 +27,9 @@ use hawdb_storage::relational_index_view::{
     RelationalTransactionIndexView,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// Internal static-dispatch seam to the facade-selected committed index view.
 /// A missing view returns `None` without invoking the visitor. Implementations
@@ -263,7 +265,13 @@ impl RelationalIndexRuntimeContext {
     }
 
     pub(crate) fn evidence(&self) -> Vec<RelationalIndexExecutionEvidence> {
-        self.state.borrow().evidence.values().cloned().collect()
+        let mut evidence = self.state.borrow().evidence.clone();
+        evidence.sort_unstable_by(|left, right| {
+            left.table
+                .cmp(&right.table)
+                .then_with(|| left.index.cmp(&right.index))
+        });
+        evidence
     }
 }
 
@@ -273,7 +281,7 @@ struct RelationalIndexRuntimeState {
     logical_bytes: usize,
     rows_visited: usize,
     file_bytes: usize,
-    evidence: BTreeMap<(String, String), RelationalIndexExecutionEvidence>,
+    evidence: Vec<RelationalIndexExecutionEvidence>,
 }
 
 struct RelationalIndexProbe<'input> {
@@ -842,14 +850,24 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
         table: &str,
         index: &str,
     ) -> &'state mut RelationalIndexExecutionEvidence {
+        // Keep per-query index evidence in a flat `Vec` so repeated hits do
+        // zero `String` allocations; `evidence()` sorts by `(table, index)` (#2163).
+        if let Some(position) = state
+            .evidence
+            .iter()
+            .position(|entry| entry.table == table && entry.index == index)
+        {
+            return &mut state.evidence[position];
+        }
+        state.evidence.push(RelationalIndexExecutionEvidence {
+            table: table.to_string(),
+            index: index.to_string(),
+            ..RelationalIndexExecutionEvidence::default()
+        });
         state
             .evidence
-            .entry((table.to_string(), index.to_string()))
-            .or_insert_with(|| RelationalIndexExecutionEvidence {
-                table: table.to_string(),
-                index: index.to_string(),
-                ..RelationalIndexExecutionEvidence::default()
-            })
+            .last_mut()
+            .expect("just pushed index execution evidence")
     }
 
     fn record_fallback(&self, table: &str, index: &str, reason: &'static str) -> Result<()> {
