@@ -1338,19 +1338,18 @@ impl GraphStore {
         if self.canonical_base_out_of_core {
             return self.validate_out_of_core_record_changes(catalog, ops);
         }
-        let touched = wal_ops_touched_records(ops);
-        if touched.is_some()
-            && catalog.unique_constraints().next().is_none()
-            && catalog.relationship_unique_constraints().next().is_none()
-            && catalog.node_property_exists_constraints().next().is_none()
-            && catalog
+        let has_constraints = catalog.unique_constraints().next().is_some()
+            || catalog.relationship_unique_constraints().next().is_some()
+            || catalog.node_property_exists_constraints().next().is_some()
+            || catalog
                 .relationship_property_exists_constraints()
                 .next()
-                .is_none()
-            && catalog.property_descriptors().next().is_none()
-        {
+                .is_some()
+            || catalog.property_descriptors().next().is_some();
+        if !has_constraints && wal_ops_are_pure_data(ops) {
             return Ok(());
         }
+        let touched = wal_ops_touched_records(ops);
         let mut nodes = self.nodes.clone();
         let mut relationships = self.relationships.clone();
         for op in ops {
