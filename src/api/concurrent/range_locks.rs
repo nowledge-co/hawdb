@@ -422,6 +422,7 @@ impl ConcurrentDatabaseTransaction {
             }),
             parse_nanos: 0,
             bound_plan: None,
+            bound_mutation: None,
         };
         let caller_limits = super::super::config::relational_query_limits_with_payload(
             &self.runtime.config,

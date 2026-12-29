@@ -20,7 +20,7 @@ use crate::error::{HawDBError, Result};
 use crate::executor;
 use crate::relational_sql::{
     compile_prepared_append_explain_sql, compile_prepared_append_select_sql,
-    compile_prepared_append_statement_sql, compile_prepared_relational_statement_with_result,
+    compile_prepared_append_statement_sql, compile_prepared_relational_statement_cached,
     format_append_explain, project_append_rows,
 };
 use crate::sql::{
@@ -1023,8 +1023,8 @@ impl Database {
                         create.table.name
                     )));
                 }
-                let compiled = compile_prepared_relational_statement_with_result(
-                    &prepared.template,
+                let compiled = compile_prepared_relational_statement_cached(
+                    &prepared,
                     parameters,
                     self.runtime.get()?.store.relational_state(),
                 )?;
