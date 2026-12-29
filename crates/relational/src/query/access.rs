@@ -1442,60 +1442,68 @@ impl<'a> ProbeValue<'a> {
     }
 
     #[inline]
-    fn hash_into(self, state: &mut impl Hasher) {
-        use hawdb_storage::relational::RelationalValueRef as V;
-        match self.as_ref() {
-            V::Null => 0u8.hash(state),
-            V::Boolean(value) => {
-                1u8.hash(state);
-                value.hash(state);
-            }
-            V::BigInt(value) => {
-                2u8.hash(state);
-                value.hash(state);
-            }
-            V::DoublePrecision(value) => {
-                3u8.hash(state);
-                value.to_bits().hash(state);
-            }
-            V::Text(value) => {
-                4u8.hash(state);
-                value.hash(state);
-            }
-            V::Bytea(value) => {
-                5u8.hash(state);
-                value.hash(state);
-            }
-            V::Uuid(value) => {
-                6u8.hash(state);
-                value.hash(state);
-            }
-            V::Overflow(reference) => {
-                7u8.hash(state);
-                reference.hash(state);
-            }
-            V::Vector(value) => {
-                8u8.hash(state);
-                value.hash(state);
-            }
-            V::Decimal(value) => {
-                9u8.hash(state);
-                value.hash(state);
-            }
-            V::Timestamp(value) => {
-                10u8.hash(state);
-                value.hash(state);
-            }
-            V::TimestampTz(value) => {
-                11u8.hash(state);
-                value.hash(state);
-            }
-        }
+    pub(super) fn hash_into(self, state: &mut impl Hasher) {
+        hash_relational_value_ref(self.as_ref(), state);
     }
 
     #[inline]
     fn eq_owned(self, other: &RelationalValue) -> bool {
         self.as_ref() == other.as_ref()
+    }
+}
+
+#[inline]
+pub(super) fn hash_relational_value_ref(
+    value: hawdb_storage::relational::RelationalValueRef<'_>,
+    state: &mut impl Hasher,
+) {
+    use hawdb_storage::relational::RelationalValueRef as V;
+    match value {
+        V::Null => 0u8.hash(state),
+        V::Boolean(value) => {
+            1u8.hash(state);
+            value.hash(state);
+        }
+        V::BigInt(value) => {
+            2u8.hash(state);
+            value.hash(state);
+        }
+        V::DoublePrecision(value) => {
+            3u8.hash(state);
+            value.to_bits().hash(state);
+        }
+        V::Text(value) => {
+            4u8.hash(state);
+            value.hash(state);
+        }
+        V::Bytea(value) => {
+            5u8.hash(state);
+            value.hash(state);
+        }
+        V::Uuid(value) => {
+            6u8.hash(state);
+            value.hash(state);
+        }
+        V::Overflow(reference) => {
+            7u8.hash(state);
+            reference.hash(state);
+        }
+        V::Vector(value) => {
+            8u8.hash(state);
+            value.hash(state);
+        }
+        V::Decimal(value) => {
+            9u8.hash(state);
+            value.hash(state);
+        }
+        V::Timestamp(value) => {
+            10u8.hash(state);
+            value.hash(state);
+        }
+        V::TimestampTz(value) => {
+            11u8.hash(state);
+            value.hash(state);
+        }
     }
 }
 
@@ -1545,8 +1553,23 @@ impl<'a> ProbeJoinKey<'a> {
                 .zip(key.0.iter())
                 .all(|(left, right)| left.eq_owned(right))
     }
+
+    #[inline]
+    pub(super) fn to_owned_key(&self) -> RelationalKey {
+        RelationalKey(
+            self.as_slice()
+                .iter()
+                .map(|value| match value {
+                    ProbeValue::Ref(borrowed) => borrowed.to_owned_value(),
+                    ProbeValue::Decimal(value) => RelationalValue::Decimal(*value),
+                    ProbeValue::BigInt(value) => RelationalValue::BigInt(*value),
+                })
+                .collect(),
+        )
+    }
 }
 
+#[cfg(test)]
 pub(super) fn hash_relational_key_for_probe(key: &RelationalKey, state: &mut impl Hasher) {
     key.0.len().hash(state);
     for value in &key.0 {
