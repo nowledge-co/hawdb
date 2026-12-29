@@ -27,10 +27,7 @@ use crate::io::read_exact_at;
 use crate::relational::{
     encode_ordered_relational_key, encoded_row_len, protected_column_positions,
     relational_index_shadow_artifact_file, relational_index_shadow_manifest_generation_file,
-    relational_overflow_descriptor_file, relational_overflow_extent_file,
-    relational_overflow_manifest_generation_file, relational_row_page_artifact_file,
-    relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
-    relational_row_page_root_key_file, relational_schema_digest, validate_row, BulkTableRootInput,
+    relational_row_page_artifact_file, relational_schema_digest, validate_row, BulkTableRootInput,
     ImmutableRelationalRowPage, RelationalIndexGenerationArtifacts, RelationalIndexReadLimits,
     RelationalIndexRowSource, RelationalIndexShadowConfig, RelationalIndexShadowError,
     RelationalIndexShadowReader, RelationalIndexShadowWriter, RelationalKey,
@@ -242,7 +239,7 @@ impl RelationalBulkWriter {
 
         let overflow_writer = StreamingOverflowBulkWriter::create(
             &directory,
-            stage.captured_dir_arc(),
+            Arc::clone(&stage),
             BULK_IMPORT_GENERATION,
             BULK_IMPORT_COMMIT_EPOCH,
             options.overflow_publication_config,
@@ -251,7 +248,7 @@ impl RelationalBulkWriter {
         .map_err(HawDBError::from_storage_error)?;
         let page_writer = StreamingRowPageBulkWriter::create(
             &directory,
-            stage.captured_dir_arc(),
+            Arc::clone(&stage),
             BULK_IMPORT_GENERATION,
             BULK_IMPORT_COMMIT_EPOCH,
             options.row_page_config,
@@ -363,26 +360,10 @@ impl RelationalBulkWriter {
         let index_shadow_config = self.index_shadow_config;
         let validate_fks = self.validate_foreign_keys;
 
-        let overflow_extent = relational_overflow_extent_file(BULK_IMPORT_GENERATION);
-        let overflow_desc = relational_overflow_descriptor_file(BULK_IMPORT_GENERATION);
-        let overflow_manifest =
-            relational_overflow_manifest_generation_file(BULK_IMPORT_GENERATION);
-        let overflow_desc_tmp = with_tmp_extension(&overflow_desc);
-        let overflow_manifest_tmp = with_tmp_extension(&overflow_manifest);
-        let overflow_report = stage.run_tracked_artifacts(
-            &[
-                &overflow_extent,
-                &overflow_desc,
-                &overflow_manifest,
-                &overflow_desc_tmp,
-                &overflow_manifest_tmp,
-            ],
-            || {
-                self.overflow_writer
-                    .finish()
-                    .map_err(HawDBError::from_storage_error)
-            },
-        )?;
+        let overflow_report = self
+            .overflow_writer
+            .finish()
+            .map_err(HawDBError::from_storage_error)?;
         let overflow_root = RelationalOverflowRootReader::open_generation(
             &directory,
             BULK_IMPORT_GENERATION,
@@ -430,29 +411,10 @@ impl RelationalBulkWriter {
         }
 
         let row_page_file = relational_row_page_artifact_file(BULK_IMPORT_GENERATION);
-        let row_desc_file = relational_row_page_root_descriptor_file(BULK_IMPORT_GENERATION);
-        let row_key_file = relational_row_page_root_key_file(BULK_IMPORT_GENERATION);
-        let row_manifest_file =
-            relational_row_page_manifest_generation_file(BULK_IMPORT_GENERATION);
-        let row_desc_tmp = with_tmp_extension(&row_desc_file);
-        let row_key_tmp = with_tmp_extension(&row_key_file);
-        let row_manifest_tmp = with_tmp_extension(&row_manifest_file);
-        let row_report = stage.run_tracked_artifacts(
-            &[
-                &row_page_file,
-                &row_desc_file,
-                &row_key_file,
-                &row_manifest_file,
-                &row_desc_tmp,
-                &row_key_tmp,
-                &row_manifest_tmp,
-            ],
-            || {
-                self.page_writer
-                    .finish(table_inputs, &overflow_root)
-                    .map_err(HawDBError::from_storage_error)
-            },
-        )?;
+        let row_report = self
+            .page_writer
+            .finish(table_inputs, &overflow_root)
+            .map_err(HawDBError::from_storage_error)?;
         let row_root = RelationalRowPageRootReader::open_generation(
             &directory,
             BULK_IMPORT_GENERATION,

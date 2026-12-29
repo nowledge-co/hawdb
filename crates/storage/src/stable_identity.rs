@@ -393,15 +393,14 @@ impl StableIdentityMappingWriter {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct StableIdentityBulkStreamWriter {
     directory: PathBuf,
+    stage: Arc<crate::physical_bulk_import::PhysicalBulkImportStage>,
     captured_dir: Arc<crate::file_io::SourceDirectory>,
-    selector_path: PathBuf,
-    artifact_path: PathBuf,
+    selector_name: String,
+    artifact_name: String,
     temporary_name: String,
     temporary_id: Option<crate::native_file_identity::NativeIdentity>,
-    temporary_path: PathBuf,
     selector_tmp_name: String,
     selector_tmp_id: Option<crate::native_file_identity::NativeIdentity>,
-    selector_tmp_path: PathBuf,
     covered_commit_epoch: u64,
     config: StableIdentityMappingConfig,
     pages: Option<StableIdentityPageWriter<File>>,
@@ -412,7 +411,7 @@ pub(crate) struct StableIdentityBulkStreamWriter {
 impl StableIdentityBulkStreamWriter {
     pub(crate) fn new(
         directory: PathBuf,
-        captured_dir: Arc<crate::file_io::SourceDirectory>,
+        stage: Arc<crate::physical_bulk_import::PhysicalBulkImportStage>,
         selector_path: PathBuf,
         covered_commit_epoch: u64,
         config: StableIdentityMappingConfig,
@@ -422,6 +421,24 @@ impl StableIdentityBulkStreamWriter {
         let artifact_path = stable_identity_generation_artifact_path(&selector_path, generation)?;
         let artifact_tmp_path = temporary_path(&artifact_path, ".tmp")?;
         let selector_tmp_path = temporary_path(&selector_path, ".selector.tmp")?;
+        let selector_name = selector_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity selector filename".to_string(),
+                )
+            })?
+            .to_string();
+        let artifact_name = artifact_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity artifact filename".to_string(),
+                )
+            })?
+            .to_string();
         let temporary_name = artifact_tmp_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -440,26 +457,22 @@ impl StableIdentityBulkStreamWriter {
                 )
             })?
             .to_string();
+        let captured_dir = stage.captured_dir_arc();
         Ok(Self {
             directory,
+            stage,
             captured_dir,
-            selector_path,
-            artifact_path,
+            selector_name,
+            artifact_name,
             temporary_name,
             temporary_id: None,
-            temporary_path: artifact_tmp_path,
             selector_tmp_name,
             selector_tmp_id: None,
-            selector_tmp_path,
             covered_commit_epoch,
             config,
             pages: None,
             published: false,
         })
-    }
-
-    pub(crate) fn has_entries(&self) -> bool {
-        self.pages.is_some()
     }
 
     pub(crate) fn push(
@@ -523,7 +536,18 @@ impl StableIdentityBulkStreamWriter {
         }
         drop(file);
 
-        crate::durability::replace_file_without_dir_sync(&self.temporary_path, &self.artifact_path)
+        let temporary_id = self.temporary_id.ok_or_else(|| {
+            StableIdentityMappingError::Durability(
+                "stable identity candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.temporary_name,
+                temporary_id,
+                &self.artifact_name,
+                false,
+            )
             .map_err(|error| {
                 StableIdentityMappingError::Durability(format!(
                     "publish stable identity generation artifact: {error}"
@@ -554,15 +578,23 @@ impl StableIdentityBulkStreamWriter {
                 .sync_all()
                 .map_err(durability("sync stable identity selector candidate"))?;
         }
-        crate::durability::replace_file_without_dir_sync(
-            &self.selector_tmp_path,
-            &self.selector_path,
-        )
-        .map_err(|error| {
-            StableIdentityMappingError::Durability(format!(
-                "publish stable identity selector: {error}"
-            ))
+        let selector_tmp_id = self.selector_tmp_id.ok_or_else(|| {
+            StableIdentityMappingError::Durability(
+                "stable identity selector candidate identity missing".to_string(),
+            )
         })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.selector_tmp_name,
+                selector_tmp_id,
+                &self.selector_name,
+                false,
+            )
+            .map_err(|error| {
+                StableIdentityMappingError::Durability(format!(
+                    "publish stable identity selector: {error}"
+                ))
+            })?;
         self.selector_tmp_id = None;
         self.published = true;
         Ok(Some(StableIdentityMappingWriteOutput {

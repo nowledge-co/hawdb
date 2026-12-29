@@ -61,8 +61,7 @@ use crate::property_spill::{
     PropertySpillWriteOptions,
 };
 use crate::stable_identity::{
-    stable_identity_generation_artifact_path, StableIdentityBulkStreamWriter, StableIdentityKey,
-    StableIdentityMappingConfig,
+    StableIdentityBulkStreamWriter, StableIdentityKey, StableIdentityMappingConfig,
 };
 use crate::statistics::graph_statistics_from_basic;
 use crate::{NodeId, NodeRecord, RelId, RelRecord};
@@ -75,7 +74,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const GRAPH_UNIQUE_SUBDIR_NAME: &str = ".bulk-graph-unique";
@@ -172,7 +171,7 @@ impl GraphBulkWriter {
         );
         let stable_id_writer = StableIdentityBulkStreamWriter::new(
             directory.clone(),
-            stage.captured_dir_arc(),
+            Arc::clone(&stage),
             directory.join(STABLE_ID_MAPPING_FILE),
             BULK_IMPORT_COMMIT_EPOCH,
             StableIdentityMappingConfig::default(),
@@ -385,12 +384,8 @@ impl GraphBulkWriter {
         let digest = hash_graph_node(&label_names, &node.properties);
         self.ensure_canonical_absent_once()?;
         if let Err(error) = self.canonical.append_node(&node, &self.work) {
-            self.record_canonical_artifacts();
             self.poisoned = true;
             return Err(HawDBError::from_storage_error(error));
-        }
-        if self.next_node_id == 1 {
-            self.record_canonical_artifacts();
         }
         if let Some(stable) = stable_id.as_ref()
             && let Err(error) = self
@@ -518,12 +513,8 @@ impl GraphBulkWriter {
             .canonical
             .append_relationship(&relationship, &self.work)
         {
-            self.record_canonical_artifacts();
             self.poisoned = true;
             return Err(HawDBError::from_storage_error(error));
-        }
-        if self.next_rel_id == 1 {
-            self.record_canonical_artifacts();
         }
         if let Some(stable) = stable_id.as_ref()
             && let Err(error) = self
@@ -559,12 +550,11 @@ impl GraphBulkWriter {
         self.unique_checker.finish()?;
 
         self.ensure_canonical_absent_once()?;
-        let canonical_finish = self
+        let (canonical_manifest, spill_output) = self
             .canonical
             .finish(&self.work)
-            .map_err(HawDBError::from_storage_error);
+            .map_err(HawDBError::from_storage_error)?;
         self.record_canonical_artifacts();
-        let (canonical_manifest, spill_output) = canonical_finish?;
 
         let canonical_encoded = canonical_manifest
             .encode_with_work_context(&self.work)
@@ -585,33 +575,11 @@ impl GraphBulkWriter {
             spill_encoded.as_bytes(),
         )?;
 
-        // Finalize streamed stable-ID mapping (no-op if no stable IDs pushed).
-        if self.stable_id_writer.has_entries() {
-            let stable_gen_name = stable_identity_generation_artifact_path(
-                Path::new(STABLE_ID_MAPPING_FILE),
-                BULK_IMPORT_GENERATION,
-            )
-            .ok()
-            .and_then(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string)
-            });
-            let mut tracked_names = vec![STABLE_ID_MAPPING_FILE.to_string()];
-            if let Some(gen_name) = stable_gen_name {
-                tracked_names.push(gen_name);
-            }
-            let tracked_refs: Vec<&str> = tracked_names.iter().map(String::as_str).collect();
-            self.stage.run_tracked_artifacts(&tracked_refs, || {
-                self.stable_id_writer
-                    .finish()
-                    .map_err(HawDBError::from_storage_error)
-            })?;
-        } else {
-            self.stable_id_writer
-                .finish()
-                .map_err(HawDBError::from_storage_error)?;
-        }
+        // Finalize streamed stable-ID mapping (no-op if no stable IDs pushed;
+        // publishes via `stage.publish_verified_candidate` with original IDs).
+        self.stable_id_writer
+            .finish()
+            .map_err(HawDBError::from_storage_error)?;
 
         // Open the freshly written canonical segments directly from the in-memory
         // manifest to feed adjacency and required property projections.

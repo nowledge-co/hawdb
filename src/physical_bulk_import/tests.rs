@@ -919,6 +919,119 @@ fn hardening_empty_existing_dir_symlinks_session_mismatch_and_reopen_modes() {
         std::fs::remove_dir_all(&moved_unique).unwrap();
     }
 
+    // 2f. Replaced overflow candidate (`relational-overflow-1.extents.hawdb.tmp`):
+    //     `relational.finish()` must verify the candidate's original native
+    //     identity before moving it, refuse the swap, preserve the sentinel at
+    //     its original name after drop, and never emit final or manifest files.
+    #[cfg(unix)]
+    {
+        let target_dir = unique_test_dir("empty-existing-swapped-overflow-tmp");
+        let moved_orig = unique_test_dir("moved-overflow-orig-file");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let candidate_path = target_dir.join("relational-overflow-1.extents.hawdb.tmp");
+        {
+            let mut builder =
+                PhysicalBulkImportBuilder::new(&target_dir, PhysicalBulkImportOptions::default());
+            builder
+                .execute_sql_ddl("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL, v TEXT)")
+                .unwrap();
+            let (mut rel, _graph, _sealer) = builder.into_writers().unwrap();
+            let mut t = rel.begin_table_presorted("t").unwrap();
+            t.push_row(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::Text("A".repeat(6_000)),
+            ])
+            .unwrap();
+            t.finish().unwrap();
+
+            assert!(candidate_path.exists());
+            // Rename session's candidate aside and plant a different file at
+            // the same temporary name while leaving the directory unchanged.
+            std::fs::rename(&candidate_path, &moved_orig).unwrap();
+            std::fs::write(&candidate_path, b"overflow-tmp-sentinel").unwrap();
+
+            assert!(
+                rel.finish().is_err(),
+                "relational.finish() must refuse swapped overflow candidate"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&candidate_path).unwrap(),
+            b"overflow-tmp-sentinel",
+            "sentinel planted at overflow candidate name must survive finish() + drop"
+        );
+        assert!(
+            !target_dir
+                .join("relational-overflow-1.extents.hawdb")
+                .exists(),
+            "swapped overflow candidate must never be moved to final artifact name"
+        );
+        assert!(
+            !target_dir.join("manifest.hawdb").exists(),
+            "manifest.hawdb must not be written after candidate identity mismatch"
+        );
+        std::fs::remove_dir_all(&target_dir).unwrap();
+        let _ = std::fs::remove_file(&moved_orig);
+    }
+
+    // 2g. Replaced row-page candidate (`relational-row-pages-1.pages.hawdb.tmp`):
+    //     same original-identity verification contract for row-page moves; also
+    //     confirms earlier session-published overflow files are still cleaned up.
+    #[cfg(unix)]
+    {
+        let target_dir = unique_test_dir("empty-existing-swapped-rowpage-tmp");
+        let moved_orig = unique_test_dir("moved-rowpage-orig-file");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let candidate_path = target_dir.join("relational-row-pages-1.pages.hawdb.tmp");
+        {
+            let mut builder =
+                PhysicalBulkImportBuilder::new(&target_dir, PhysicalBulkImportOptions::default());
+            builder
+                .execute_sql_ddl("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL, v TEXT)")
+                .unwrap();
+            let (mut rel, _graph, _sealer) = builder.into_writers().unwrap();
+            let mut t = rel.begin_table_presorted("t").unwrap();
+            t.push_row(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::Text("B".repeat(6_000)),
+            ])
+            .unwrap();
+            t.finish().unwrap();
+
+            assert!(candidate_path.exists());
+            std::fs::rename(&candidate_path, &moved_orig).unwrap();
+            std::fs::write(&candidate_path, b"rowpage-tmp-sentinel").unwrap();
+
+            assert!(
+                rel.finish().is_err(),
+                "relational.finish() must refuse swapped row-page candidate"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&candidate_path).unwrap(),
+            b"rowpage-tmp-sentinel",
+            "sentinel planted at row-page candidate name must survive finish() + drop"
+        );
+        assert!(
+            !target_dir
+                .join("relational-row-pages-1.pages.hawdb")
+                .exists(),
+            "swapped row-page candidate must never be moved to final artifact name"
+        );
+        assert!(
+            !target_dir
+                .join("relational-overflow-1.extents.hawdb")
+                .exists(),
+            "earlier verified session-owned overflow file must still be cleaned on abort"
+        );
+        assert!(
+            !target_dir.join("manifest.hawdb").exists(),
+            "manifest.hawdb must not be written after row-page candidate swap"
+        );
+        std::fs::remove_dir_all(&target_dir).unwrap();
+        let _ = std::fs::remove_file(&moved_orig);
+    }
+
     // 3. Symlink to empty dir is refused on Unix.
     #[cfg(unix)]
     {

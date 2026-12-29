@@ -38,7 +38,7 @@ pub use sealer::PhysicalBulkImportSealer;
 
 use crate::artifact_files::MANIFEST_FILE;
 use crate::derived_repair::DerivedArtifactBuildConfig;
-use crate::durability::durable_replace_file_retrying;
+use crate::durability::{durable_replace_file_retrying, replace_file_without_dir_sync};
 use crate::durable_manifest::DurableManifest;
 use crate::file_io::{self as fs, File, SourceDirectory};
 use crate::native_file_identity::NativeIdentity;
@@ -528,24 +528,73 @@ impl PhysicalBulkImportStage {
     }
 
     /// Verifies that none of `names` already exist in the staging directory,
-    /// runs `op`, and records the exact native identities of whichever files in
-    /// `names` were created by `op` so abort cleanup only removes session-owned
-    /// files and never unlinks unrelated same-named files.
+    /// runs `op`, and—only if `op` succeeds—records the identities of the
+    /// finalized artifacts listed in `names`. Never adopts files after an error.
     pub(crate) fn run_tracked_artifacts<T>(
         &self,
         names: &[&str],
         op: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         self.ensure_absent_in_staging(names)?;
-        let result = op();
+        let value = op()?;
         self.record_existing_stage_files(names);
-        result
+        Ok(value)
+    }
+
+    /// Publishes an exclusively created session candidate `tmp_name` (pinned to
+    /// its original creation identity `expected_id`) to `final_name` inside the
+    /// verified staging directory.
+    ///
+    /// Fails closed before moving anything if the staging directory changed
+    /// identity, if `final_name` already exists, or if `tmp_name` no longer
+    /// refers to `expected_id`. On success, transfers `expected_id` directly to
+    /// `created_files[final_name]` without adopting any post-operation lookup.
+    pub(crate) fn publish_verified_candidate(
+        &self,
+        tmp_name: &str,
+        expected_id: NativeIdentity,
+        final_name: &str,
+        sync_directory_after_replace: bool,
+    ) -> Result<()> {
+        self.ensure_absent_in_staging(&[final_name])?;
+        let context = self.captured_staging_dir.operation_context();
+        let source = self
+            .captured_staging_dir
+            .open_child(&context, tmp_name)
+            .map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!(
+                        "bulk artifact candidate {tmp_name} is missing or unreadable before publish: {error}"
+                    ))
+                })
+            })?;
+        let observed_id = source.with_native(crate::native_file_identity::of_file)?;
+        // Close verification handle before renaming (required on Windows).
+        drop(source);
+        if observed_id != expected_id {
+            return Err(HawDBError::Storage(format!(
+                "bulk artifact candidate {tmp_name} changed native identity before publish to {final_name}"
+            )));
+        }
+        let tmp_path = self.staging_dir.join(tmp_name);
+        let final_path = self.staging_dir.join(final_name);
+        if sync_directory_after_replace {
+            durable_replace_file_retrying(&tmp_path, &final_path)?;
+        } else {
+            replace_file_without_dir_sync(&tmp_path, &final_path)?;
+        }
+        let mut created = self
+            .created_files
+            .lock()
+            .expect("created_files lock poisoned");
+        created.remove(tmp_name);
+        created.insert(final_name.to_string(), expected_id);
+        Ok(())
     }
 
     /// Writes `file_name` atomically via an exclusively created temporary file
-    /// through the captured staging directory handle, recording its native
-    /// identity for verified abort cleanup and refusing to overwrite any
-    /// pre-existing file of the same name.
+    /// through the captured staging directory handle, carrying its original
+    /// creation identity through verified publication and abort cleanup.
     pub(crate) fn write_atomic_artifact(&self, file_name: &str, bytes: &[u8]) -> Result<()> {
         let tmp_name = with_tmp_extension(file_name);
         self.ensure_absent_in_staging(&[file_name, &tmp_name])?;
@@ -574,18 +623,7 @@ impl PhysicalBulkImportStage {
         drop(tmp_file);
         write_result?;
 
-        self.ensure_absent_in_staging(&[file_name])?;
-        durable_replace_file_retrying(
-            &self.staging_dir.join(&tmp_name),
-            &self.staging_dir.join(file_name),
-        )?;
-        let mut created = self
-            .created_files
-            .lock()
-            .expect("created_files lock poisoned");
-        created.remove(&tmp_name);
-        created.insert(file_name.to_string(), tmp_identity);
-        Ok(())
+        self.publish_verified_candidate(&tmp_name, tmp_identity, file_name, true)
     }
 
     fn verify_session_subdir(&self, name: &str, expected: &SourceDirectory) -> Result<()> {

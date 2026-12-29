@@ -30,10 +30,11 @@ use super::{
     RelationalOverflowRootManifest,
 };
 use crate::compression::FrameEncoder;
-use crate::durability::replace_file_without_dir_sync;
 use crate::file_io::{File, SourceDirectory};
 use crate::native_file_identity::NativeIdentity;
-use crate::physical_bulk_import::{remove_verified_child_at, with_tmp_extension};
+use crate::physical_bulk_import::{
+    remove_verified_child_at, with_tmp_extension, PhysicalBulkImportStage,
+};
 use crate::relational::RelationalScalarType;
 use hawdb_integrity::{integrity_digest, IntegrityHasher, Sha256Digest};
 use std::collections::BTreeMap;
@@ -46,24 +47,22 @@ const STREAMING_IO_BUFFER_BYTES: usize = 256 * 1024;
 
 pub(crate) struct StreamingOverflowBulkWriter {
     directory: PathBuf,
+    stage: Arc<PhysicalBulkImportStage>,
     captured_dir: Arc<SourceDirectory>,
     generation: u64,
     source_commit_epoch: u64,
     config: RelationalOverflowPublicationConfig,
     overflow_config: RelationalOverflowConfig,
     max_extents_effective: u64,
+    extent_name: String,
     extent_tmp_name: String,
     extent_tmp_id: Option<NativeIdentity>,
-    extent_tmp_path: PathBuf,
-    extent_path: PathBuf,
+    descriptor_name: String,
     descriptor_tmp_name: String,
     descriptor_tmp_id: Option<NativeIdentity>,
-    descriptor_tmp_path: PathBuf,
-    descriptor_path: PathBuf,
+    manifest_name: String,
     manifest_tmp_name: String,
     manifest_tmp_id: Option<NativeIdentity>,
-    manifest_tmp_path: PathBuf,
-    manifest_path: PathBuf,
     extent_writer: Option<BufWriter<File>>,
     extent_hasher: IntegrityHasher,
     extent_bytes: u64,
@@ -77,7 +76,7 @@ pub(crate) struct StreamingOverflowBulkWriter {
 impl StreamingOverflowBulkWriter {
     pub(crate) fn create(
         directory: &Path,
-        captured_dir: Arc<SourceDirectory>,
+        stage: Arc<PhysicalBulkImportStage>,
         generation: u64,
         source_commit_epoch: u64,
         config: RelationalOverflowPublicationConfig,
@@ -103,13 +102,8 @@ impl StreamingOverflowBulkWriter {
         let extent_tmp_name = with_tmp_extension(&extent_name);
         let descriptor_tmp_name = with_tmp_extension(&descriptor_name);
         let manifest_tmp_name = with_tmp_extension(&manifest_name);
-        let extent_path = directory.join(&extent_name);
-        let descriptor_path = directory.join(&descriptor_name);
-        let manifest_path = directory.join(&manifest_name);
-        let extent_tmp_path = directory.join(&extent_tmp_name);
-        let descriptor_tmp_path = directory.join(&descriptor_tmp_name);
-        let manifest_tmp_path = directory.join(&manifest_tmp_name);
 
+        let captured_dir = stage.captured_dir_arc();
         let encoder = FrameEncoder::new(overflow_config.compression_level)
             .map_err(durability("initialize overflow zstd encoder"))?;
         let context = captured_dir.operation_context();
@@ -122,24 +116,22 @@ impl StreamingOverflowBulkWriter {
 
         Ok(Self {
             directory: directory.to_path_buf(),
+            stage,
             captured_dir,
             generation,
             source_commit_epoch,
             config,
             overflow_config,
             max_extents_effective,
+            extent_name,
             extent_tmp_name,
             extent_tmp_id: Some(extent_tmp_id),
-            extent_tmp_path,
-            extent_path,
+            descriptor_name,
             descriptor_tmp_name,
             descriptor_tmp_id: None,
-            descriptor_tmp_path,
-            descriptor_path,
+            manifest_name,
             manifest_tmp_name,
             manifest_tmp_id: None,
-            manifest_tmp_path,
-            manifest_path,
             extent_writer: Some(BufWriter::with_capacity(
                 STREAMING_IO_BUFFER_BYTES,
                 extent_file,
@@ -337,14 +329,45 @@ impl StreamingOverflowBulkWriter {
                 .map_err(durability("sync overflow manifest candidate"))?;
         }
         // Staging directory barrier runs once in `PhysicalBulkImportStage::publish_manifest`
-        // before `manifest.hawdb` is installed.
-        replace_file_without_dir_sync(&self.extent_tmp_path, &self.extent_path)
+        // before `manifest.hawdb` is installed. Each candidate's original creation
+        // identity is verified before moving and transferred directly to stage custody.
+        let extent_id = self.extent_tmp_id.ok_or_else(|| {
+            RelationalOverflowPublicationError::Durability(
+                "overflow extent candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(&self.extent_tmp_name, extent_id, &self.extent_name, false)
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
         self.extent_tmp_id = None;
-        replace_file_without_dir_sync(&self.descriptor_tmp_path, &self.descriptor_path)
+
+        let descriptor_id = self.descriptor_tmp_id.ok_or_else(|| {
+            RelationalOverflowPublicationError::Durability(
+                "overflow descriptor candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.descriptor_tmp_name,
+                descriptor_id,
+                &self.descriptor_name,
+                false,
+            )
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
         self.descriptor_tmp_id = None;
-        replace_file_without_dir_sync(&self.manifest_tmp_path, &self.manifest_path)
+
+        let manifest_id = self.manifest_tmp_id.ok_or_else(|| {
+            RelationalOverflowPublicationError::Durability(
+                "overflow manifest candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.manifest_tmp_name,
+                manifest_id,
+                &self.manifest_name,
+                false,
+            )
             .map_err(|error| RelationalOverflowPublicationError::Durability(error.to_string()))?;
         self.manifest_tmp_id = None;
         self.published = true;

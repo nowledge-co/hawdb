@@ -28,10 +28,11 @@ use super::{
     RelationalRowPagePublicationReport, RelationalRowPageRootDescriptor,
     RelationalRowPageRootManifest, RelationalRowPageTableRoot,
 };
-use crate::durability::replace_file_without_dir_sync;
 use crate::file_io::SourceDirectory;
 use crate::native_file_identity::NativeIdentity;
-use crate::physical_bulk_import::{remove_verified_child_at, with_tmp_extension};
+use crate::physical_bulk_import::{
+    remove_verified_child_at, with_tmp_extension, PhysicalBulkImportStage,
+};
 use crate::relational::{
     ImmutableRelationalRowPage, RelationalOverflowRootReader, RelationalTableSchema,
 };
@@ -55,26 +56,23 @@ pub(crate) struct BulkTableRootInput {
 
 pub(crate) struct StreamingRowPageBulkWriter {
     directory: PathBuf,
+    stage: Arc<PhysicalBulkImportStage>,
     captured_dir: Arc<SourceDirectory>,
     generation: u64,
     source_commit_epoch: u64,
     config: RelationalRowPagePublicationConfig,
+    page_name: String,
     page_tmp_name: String,
     page_tmp_id: Option<NativeIdentity>,
-    page_tmp_path: PathBuf,
-    page_path: PathBuf,
+    descriptor_name: String,
     descriptor_tmp_name: String,
     descriptor_tmp_id: Option<NativeIdentity>,
-    descriptor_tmp_path: PathBuf,
-    descriptor_path: PathBuf,
+    key_name: String,
     key_tmp_name: String,
     key_tmp_id: Option<NativeIdentity>,
-    key_tmp_path: PathBuf,
-    key_path: PathBuf,
+    manifest_name: String,
     manifest_tmp_name: String,
     manifest_tmp_id: Option<NativeIdentity>,
-    manifest_tmp_path: PathBuf,
-    manifest_path: PathBuf,
     page_writer: Option<root::PageArtifactWriter>,
     written_root_pages: u64,
     written_root_key_bytes: u64,
@@ -84,7 +82,7 @@ pub(crate) struct StreamingRowPageBulkWriter {
 impl StreamingRowPageBulkWriter {
     pub(crate) fn create(
         directory: &Path,
-        captured_dir: Arc<SourceDirectory>,
+        stage: Arc<PhysicalBulkImportStage>,
         generation: u64,
         source_commit_epoch: u64,
         config: RelationalRowPagePublicationConfig,
@@ -102,15 +100,8 @@ impl StreamingRowPageBulkWriter {
         let descriptor_tmp_name = with_tmp_extension(&descriptor_name);
         let key_tmp_name = with_tmp_extension(&key_name);
         let manifest_tmp_name = with_tmp_extension(&manifest_name);
-        let page_path = directory.join(&page_name);
-        let descriptor_path = directory.join(&descriptor_name);
-        let key_path = directory.join(&key_name);
-        let manifest_path = directory.join(&manifest_name);
-        let page_tmp_path = directory.join(&page_tmp_name);
-        let descriptor_tmp_path = directory.join(&descriptor_tmp_name);
-        let key_tmp_path = directory.join(&key_tmp_name);
-        let manifest_tmp_path = directory.join(&manifest_tmp_name);
 
+        let captured_dir = stage.captured_dir_arc();
         let context = captured_dir.operation_context();
         let page_file = captured_dir
             .create_child_new(&context, &page_tmp_name)
@@ -122,26 +113,23 @@ impl StreamingRowPageBulkWriter {
 
         Ok(Self {
             directory: directory.to_path_buf(),
+            stage,
             captured_dir,
             generation,
             source_commit_epoch,
             config,
+            page_name,
             page_tmp_name,
             page_tmp_id: Some(page_tmp_id),
-            page_tmp_path,
-            page_path,
+            descriptor_name,
             descriptor_tmp_name,
             descriptor_tmp_id: None,
-            descriptor_tmp_path,
-            descriptor_path,
+            key_name,
             key_tmp_name,
             key_tmp_id: None,
-            key_tmp_path,
-            key_path,
+            manifest_name,
             manifest_tmp_name,
             manifest_tmp_id: None,
-            manifest_tmp_path,
-            manifest_path,
             page_writer: Some(page_writer),
             written_root_pages: 0,
             written_root_key_bytes: 0,
@@ -442,17 +430,55 @@ impl StreamingRowPageBulkWriter {
         }
 
         // Staging directory barrier runs once in `PhysicalBulkImportStage::publish_manifest`
-        // before `manifest.hawdb` is installed.
-        replace_file_without_dir_sync(&self.page_tmp_path, &self.page_path)
+        // before `manifest.hawdb` is installed. Each candidate's original creation
+        // identity is verified before moving and transferred directly to stage custody.
+        let page_id = self.page_tmp_id.ok_or_else(|| {
+            RelationalRowPagePublicationError::Durability(
+                "row-page artifact candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(&self.page_tmp_name, page_id, &self.page_name, false)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
         self.page_tmp_id = None;
-        replace_file_without_dir_sync(&self.descriptor_tmp_path, &self.descriptor_path)
+
+        let descriptor_id = self.descriptor_tmp_id.ok_or_else(|| {
+            RelationalRowPagePublicationError::Durability(
+                "row-page descriptor candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.descriptor_tmp_name,
+                descriptor_id,
+                &self.descriptor_name,
+                false,
+            )
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
         self.descriptor_tmp_id = None;
-        replace_file_without_dir_sync(&self.key_tmp_path, &self.key_path)
+
+        let key_id = self.key_tmp_id.ok_or_else(|| {
+            RelationalRowPagePublicationError::Durability(
+                "row-page key candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(&self.key_tmp_name, key_id, &self.key_name, false)
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
         self.key_tmp_id = None;
-        replace_file_without_dir_sync(&self.manifest_tmp_path, &self.manifest_path)
+
+        let manifest_id = self.manifest_tmp_id.ok_or_else(|| {
+            RelationalRowPagePublicationError::Durability(
+                "row-page manifest candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.manifest_tmp_name,
+                manifest_id,
+                &self.manifest_name,
+                false,
+            )
             .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
         self.manifest_tmp_id = None;
         self.published = true;
