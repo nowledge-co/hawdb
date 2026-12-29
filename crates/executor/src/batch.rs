@@ -75,6 +75,7 @@ mod procedures;
 mod scan;
 mod scans;
 mod transforms;
+pub use transforms::try_stream_projection_output_rows;
 mod vector_index;
 
 use blocking::*;
