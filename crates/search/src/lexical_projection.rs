@@ -2401,7 +2401,7 @@ impl LexicalProjectionReader {
         inputs: ScoringInputs<'_>,
         allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<AccountedQueryReport> {
-        self.score_terms_with_filter(query_terms, inputs, false, None, allowed)
+        self.score_terms_with_filter(query_terms, inputs, false, None, None, allowed)
     }
 
     /// Internal predicates over a pinned view may reuse one result per document.
@@ -2422,7 +2422,25 @@ impl LexicalProjectionReader {
         floor: Option<f64>,
         allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<AccountedQueryReport> {
-        self.score_terms_with_filter(query_terms, inputs, true, floor, allowed)
+        self.score_terms_with_filter(query_terms, inputs, true, floor, None, allowed)
+    }
+
+    pub(super) fn score_terms_with_allowed_ordinals_and_floor<T: Borrow<str> + Ord>(
+        &self,
+        query_terms: &BTreeSet<T>,
+        inputs: ScoringInputs<'_>,
+        floor: Option<f64>,
+        allowed_ordinals: &[u64],
+        allowed: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<AccountedQueryReport> {
+        self.score_terms_with_filter(
+            query_terms,
+            inputs,
+            true,
+            floor,
+            Some(allowed_ordinals),
+            allowed,
+        )
     }
 
     fn score_terms_with_filter<T: Borrow<str> + Ord>(
@@ -2431,6 +2449,7 @@ impl LexicalProjectionReader {
         inputs: ScoringInputs<'_>,
         reuse_filter: bool,
         inherited_floor: Option<f64>,
+        allowed_ordinals: Option<&[u64]>,
         mut allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<AccountedQueryReport> {
         let ScoringInputs {
@@ -2655,6 +2674,7 @@ impl LexicalProjectionReader {
         // pruned queries and dynamic evictions are additionally bounded by
         // switching the remaining run to eager decoding on the first reload.
         let allow_cached_lazy = prune
+            || allowed_ordinals.is_some()
             || posting_cache
                 .is_some_and(|cache| cache.can_hold_distinct_blocks(self, distinct_block_bytes));
         for (term, range) in query_terms.iter().map(query_term).zip(ranges) {
@@ -2684,14 +2704,32 @@ impl LexicalProjectionReader {
         let mut documents = DocumentLookup::new(self, context.map(|context| context.task));
         let mut group: Vec<(usize, QueryPosting)> = Vec::new();
         let mut blocks_skipped = 0u64;
-        let mut frontier = (!prune && streams.len() >= 8)
+        let mut frontier = (!prune && allowed_ordinals.is_none() && streams.len() >= 8)
             .then(|| posting_merge::OrdinalFrontier::new(streams.len()));
         let mut order: Vec<(u64, usize)> = Vec::with_capacity(if prune && streams.len() > 1 {
             streams.len()
         } else {
             0
         });
-        if streams.len() == 1 {
+        let mut allowed_cursor = 0usize;
+        if let Some(allowed_ords) = allowed_ordinals {
+            if allowed_ords.is_empty() {
+                for stream in &streams {
+                    blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
+                }
+                streams.clear();
+            } else {
+                let first_target = allowed_ords[0];
+                if first_target > 0 {
+                    for stream in &mut streams {
+                        stream.skip_to(first_target)?;
+                    }
+                }
+            }
+        }
+        if streams.is_empty() {
+            // No matching ordinals remain after initial skip.
+        } else if streams.len() == 1 {
             let stream = &mut streams[0];
             let term_idf = stream_idf[0];
             let term_max_upper = stream_remaining_upper[0];
@@ -2700,6 +2738,22 @@ impl LexicalProjectionReader {
                 let Some(ordinal) = stream.peek_ordinal()? else {
                     break;
                 };
+                if let Some(allowed_ords) = allowed_ordinals {
+                    if allowed_cursor < allowed_ords.len() && allowed_ords[allowed_cursor] < ordinal
+                    {
+                        allowed_cursor += allowed_ords[allowed_cursor..]
+                            .partition_point(|&allowed_ord| allowed_ord < ordinal);
+                    }
+                    if allowed_cursor >= allowed_ords.len() {
+                        blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
+                        break;
+                    }
+                    let target = allowed_ords[allowed_cursor];
+                    if target > ordinal {
+                        stream.skip_to(target)?;
+                        continue;
+                    }
+                }
                 if prune
                     && let Some(floor) = match (collector.floor(), inherited_floor) {
                         (Some(local), Some(global)) => Some(local.max(global)),
@@ -2791,6 +2845,31 @@ impl LexicalProjectionReader {
                 let Some(ordinal) = ordinal else {
                     break;
                 };
+                if let Some(allowed_ords) = allowed_ordinals {
+                    if allowed_cursor < allowed_ords.len() && allowed_ords[allowed_cursor] < ordinal
+                    {
+                        allowed_cursor += allowed_ords[allowed_cursor..]
+                            .partition_point(|&allowed_ord| allowed_ord < ordinal);
+                    }
+                    if allowed_cursor >= allowed_ords.len() {
+                        for stream in &streams {
+                            blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
+                        }
+                        break;
+                    }
+                    let target = allowed_ords[allowed_cursor];
+                    if target > ordinal {
+                        for stream in &mut streams {
+                            if stream
+                                .peek_ordinal()?
+                                .is_some_and(|candidate| candidate < target)
+                            {
+                                stream.skip_to(target)?;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if let Some(floor) = floor {
                     // Block-Max WAND pivot over per-128-posting-frame upper bounds:
                     // cursors are already sorted in ordinal order, so one O(m)

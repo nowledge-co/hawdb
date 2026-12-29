@@ -566,6 +566,36 @@ impl SearchIndexReadSnapshot {
             .index
             .try_search_typed_candidates_with_report_context(request, execution)
     }
+
+    /// Prepares a consistency-fenced shared eligibility set on this retained generation (#2964).
+    pub fn prepare_shared_eligibility(
+        &self,
+        metadata_filters: &std::collections::BTreeMap<String, String>,
+        typed_predicates: &crate::TypedSearchPredicateSet,
+        external_ids: Option<&crate::candidate_evidence::ExternalEligibleIds>,
+        policy_epoch: Option<u64>,
+        task_context: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<crate::candidate_evidence::SharedSearchEligibility> {
+        self.generation.index.prepare_shared_eligibility(
+            metadata_filters,
+            typed_predicates,
+            external_ids,
+            policy_epoch,
+            task_context,
+        )
+    }
+
+    /// Executes a candidate request reusing a shared eligibility handle on this retained generation (#2964).
+    pub fn try_search_with_shared_eligibility_context(
+        &self,
+        request: &crate::candidate_evidence::SearchCandidateRequest,
+        shared: &crate::candidate_evidence::SharedSearchEligibility,
+        execution: VectorSearchExecutionOptions<'_>,
+    ) -> Result<crate::candidate_evidence::SearchCandidateOutput> {
+        self.generation
+            .index
+            .try_search_with_shared_eligibility_context(request, shared, execution)
+    }
 }
 
 #[cfg(test)]

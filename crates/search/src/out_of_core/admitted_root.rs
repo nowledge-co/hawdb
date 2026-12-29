@@ -259,6 +259,7 @@ impl OpenedRoot {
                 scratch: scratch.as_deref(),
                 output: Some(&output),
                 typed_predicates: None,
+                shared_eligibility: None,
             },
         )?;
         output.finish(result).map_err(Into::into)

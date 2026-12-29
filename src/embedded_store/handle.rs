@@ -599,6 +599,175 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         })
     }
 
+    /// Reads only lightweight document metadata for `document_ids` on the
+    /// pinned snapshot without reading or inflating text bodies or raw vectors
+    /// (#2964). Useful for evaluating residual predicates before calling
+    /// [`Self::lookup_search_projection_documents`] on the surviving top-k.
+    pub fn lookup_search_projection_metadata(
+        &mut self,
+        document_ids: &[String],
+    ) -> Result<SearchProjectionMetadataLookup> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        if document_ids.iter().collect::<BTreeSet<_>>().len() != document_ids.len() {
+            return Err(HawDBError::Semantic(
+                "search projection metadata lookup ids must be unique".to_string(),
+            ));
+        }
+        let usage = self.transaction.usage();
+        let remaining_rows = self.budget.max_rows.saturating_sub(usage.output_rows);
+        if document_ids.len() > remaining_rows {
+            return Err(HawDBError::read_budget_exceeded(
+                ReadBudgetResource::Rows,
+                self.budget.max_rows,
+                format!(
+                    "search projection metadata lookup requested {} ids, but the bounded read snapshot has {remaining_rows} rows left",
+                    document_ids.len()
+                ),
+            ));
+        }
+        let remaining_payload_bytes = self
+            .budget
+            .max_payload_bytes
+            .saturating_sub(usage.output_payload_bytes);
+        let (documents, missing_document_ids, metadata_bytes_read, lookup_batches, ooc_metrics) =
+            match self.external.projection {
+                Some(SearchProjectionRef::Resident(projection)) => {
+                    let mut documents = Vec::with_capacity(document_ids.len());
+                    let mut missing_document_ids = Vec::new();
+                    let mut payload_bytes = 0usize;
+                    for id in document_ids {
+                        let Some(document) = projection.document(id) else {
+                            missing_document_ids.push(id.clone());
+                            continue;
+                        };
+                        let meta = hawdb_search::SearchDocumentMetadata::from_document(document);
+                        payload_bytes = payload_bytes.saturating_add(meta.estimated_bytes());
+                        if payload_bytes > remaining_payload_bytes {
+                            return Err(HawDBError::read_budget_exceeded(
+                                ReadBudgetResource::PayloadBytes,
+                                self.budget.max_payload_bytes,
+                                "bounded read snapshot exhausted max_payload_bytes",
+                            ));
+                        }
+                        documents.push(meta);
+                    }
+                    (
+                        documents,
+                        missing_document_ids,
+                        payload_bytes as u64,
+                        usize::from(!document_ids.is_empty()),
+                        None,
+                    )
+                }
+                Some(SearchProjectionRef::OutOfCore(projection)) => {
+                    let output = projection
+                        .lookup_document_metadata(document_ids, Some(&self.task_context))?;
+                    (
+                        output.documents,
+                        output.missing_document_ids,
+                        output.metadata_bytes_read,
+                        output.lookup_batches,
+                        Some(output.metrics),
+                    )
+                }
+                None => return Err(missing_search_projection_error()),
+            };
+        let payload_bytes = documents
+            .iter()
+            .map(hawdb_search::SearchDocumentMetadata::estimated_bytes)
+            .fold(0usize, usize::saturating_add);
+        self.consume(documents.len(), payload_bytes)?;
+        Ok(SearchProjectionMetadataLookup {
+            documents,
+            missing_document_ids,
+            metadata_bytes_read,
+            lookup_batches,
+            out_of_core_metrics: ooc_metrics,
+        })
+    }
+
+    /// Computes a pinned-snapshot [`SharedSearchEligibility`] set once over
+    /// `metadata_filters`, optional `typed_predicates`, and optional batched
+    /// [`ExternalEligibleIds`] so vector and BM25 legs can share predicate work
+    /// without re-evaluating filters (#2964).
+    pub fn prepare_shared_search_eligibility(
+        &mut self,
+        metadata_filters: &BTreeMap<String, String>,
+        typed_predicates: Option<&hawdb_search::TypedSearchPredicateSet>,
+        external_ids: Option<&ExternalEligibleIds>,
+    ) -> Result<SharedSearchEligibility> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        let empty_typed = hawdb_search::TypedSearchPredicateSet::empty();
+        let typed = typed_predicates.unwrap_or(&empty_typed);
+        match self.external.projection {
+            Some(SearchProjectionRef::Resident(projection)) => projection
+                .prepare_shared_eligibility(
+                    metadata_filters,
+                    typed,
+                    external_ids,
+                    None,
+                    Some(&self.task_context),
+                ),
+            Some(SearchProjectionRef::OutOfCore(projection)) => projection
+                .prepare_shared_eligibility(
+                    metadata_filters,
+                    typed,
+                    external_ids,
+                    None,
+                    Some(&self.task_context),
+                ),
+            None => Err(missing_search_projection_error()),
+        }
+    }
+
+    /// Executes a vector, BM25, or hybrid candidate request reusing a pinned
+    /// [`SharedSearchEligibility`] handle (#2964). Fails closed if the
+    /// consistency fence (snapshot generation, commit epoch, policy, or
+    /// filters) does not match.
+    pub fn search_candidates_with_shared_eligibility(
+        &mut self,
+        request: &SearchCandidateRequest,
+        shared: &SharedSearchEligibility,
+    ) -> Result<SearchCandidateOutput> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        let _ = self.statement_row_budget(request.limit.max(1))?;
+        let _ = self.remaining_payload_bytes()?;
+        let max_working_bytes = self.admitted_working_bytes()?;
+        let execution =
+            VectorSearchExecutionOptions::admitted(max_working_bytes, &self.task_context)
+                .with_release_mapped_pages(
+                    self.transaction.config().release_mapped_pages_after_search,
+                );
+        let output = match self.external.projection {
+            Some(SearchProjectionRef::Resident(projection)) => {
+                projection.try_search_with_shared_eligibility_context(request, shared, execution)?
+            }
+            Some(SearchProjectionRef::OutOfCore(projection)) => projection
+                .search_candidates_with_shared_eligibility_admitted(
+                    request,
+                    shared,
+                    execution,
+                    self.permit,
+                )?,
+            None => return Err(missing_search_projection_error()),
+        };
+        let rows = output.accept_bounded().hits.len();
+        let payload_bytes = output
+            .accept_bounded()
+            .hits
+            .iter()
+            .map(search_hit_payload_bytes)
+            .fold(0usize, usize::saturating_add);
+        self.consume(rows, payload_bytes)?;
+        Ok(output)
+    }
+
     fn admitted_working_bytes(&self) -> Result<usize> {
         self.task_context
             .memory_reservation()

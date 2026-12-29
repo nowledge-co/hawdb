@@ -63,6 +63,18 @@ pub struct SearchProjectionDocumentLookup {
     pub out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
 }
 
+/// Deferred metadata-only lookup result for residual filtering before hydrating
+/// full document payloads (#2964).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SearchProjectionMetadataLookup {
+    pub documents: Vec<hawdb_search::SearchDocumentMetadata>,
+    pub missing_document_ids: Vec<String>,
+    pub metadata_bytes_read: u64,
+    pub lookup_batches: usize,
+    pub out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
+}
+
 impl OutOfCoreSearchProjection {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
@@ -203,6 +215,53 @@ impl OutOfCoreSearchProjection {
     ) -> Result<SearchOutOfCoreDocumentLookup> {
         self.reader
             .lookup_documents_with_overlay(self.pending_overlay.as_deref(), document_ids)
+    }
+
+    pub fn lookup_document_metadata(
+        &self,
+        document_ids: &[String],
+        task_context: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<hawdb_search::SearchOutOfCoreMetadataLookup> {
+        self.reader.lookup_document_metadata_with_overlay(
+            self.pending_overlay.as_deref(),
+            document_ids,
+            task_context,
+        )
+    }
+
+    pub fn prepare_shared_eligibility(
+        &self,
+        metadata_filters: &BTreeMap<String, String>,
+        typed_predicates: &hawdb_search::TypedSearchPredicateSet,
+        external_ids: Option<&ExternalEligibleIds>,
+        policy_epoch: Option<u64>,
+        task_context: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<SharedSearchEligibility> {
+        self.reader.prepare_shared_eligibility_with_overlay(
+            self.pending_overlay.as_deref(),
+            metadata_filters,
+            typed_predicates,
+            external_ids,
+            policy_epoch,
+            task_context,
+        )
+    }
+
+    pub fn search_candidates_with_shared_eligibility_admitted(
+        &self,
+        request: &SearchCandidateRequest,
+        shared: &SharedSearchEligibility,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+        permit: &RuntimePermit,
+    ) -> Result<OutOfCoreSearchCandidateOutput> {
+        self.reader
+            .search_candidates_with_shared_eligibility_overlay_admitted(
+                self.pending_overlay.as_deref(),
+                request,
+                shared,
+                vector_execution_options,
+                permit,
+            )
     }
 
     pub fn search_candidates(
@@ -444,6 +503,36 @@ impl SearchProjection {
     ) -> Result<SearchCandidateOutput> {
         self.index
             .try_search_typed_candidates_with_report_context(request, vector_execution_options)
+    }
+
+    pub fn prepare_shared_eligibility(
+        &self,
+        metadata_filters: &BTreeMap<String, String>,
+        typed_predicates: &hawdb_search::TypedSearchPredicateSet,
+        external_ids: Option<&ExternalEligibleIds>,
+        policy_epoch: Option<u64>,
+        task_context: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<SharedSearchEligibility> {
+        self.index.prepare_shared_eligibility(
+            metadata_filters,
+            typed_predicates,
+            external_ids,
+            policy_epoch,
+            task_context,
+        )
+    }
+
+    pub fn try_search_with_shared_eligibility_context(
+        &self,
+        request: &SearchCandidateRequest,
+        shared: &SharedSearchEligibility,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchCandidateOutput> {
+        self.index.try_search_with_shared_eligibility_context(
+            request,
+            shared,
+            vector_execution_options,
+        )
     }
 
     pub fn search_candidate_readiness(
