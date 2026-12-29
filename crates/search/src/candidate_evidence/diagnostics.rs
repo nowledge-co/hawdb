@@ -320,7 +320,7 @@ fn estimate_vector_distance_evaluations(retriever: &SearchRetrieverReport) -> u6
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full-text-search", feature = "vector-search"))]
 mod tests {
     use super::super::SearchCandidateRequest;
     use super::*;
