@@ -85,12 +85,24 @@ pub struct RelationalRowExecutionEvidence {
     pub projection_publication_commit_epoch: Option<u64>,
 }
 
+#[derive(Debug)]
+pub(crate) struct MappedMemoryFields {
+    sorted: bool,
+    fields: Box<[usize]>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum MemoryFieldSet {
     Prefix(usize),
-    Sorted(Arc<[usize]>),
-    Unsorted(Arc<[usize]>),
+    Mapped(Arc<MappedMemoryFields>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<MemoryFieldSet>() <= 16);
+    assert!(std::mem::size_of::<RelationalRowSource<'_>>() <= 32);
+    assert!(std::mem::size_of::<Option<RelationalRowSource<'_>>>() <= 32);
+};
 
 impl MemoryFieldSet {
     fn from_slice(fields: &[usize]) -> Self {
@@ -101,41 +113,46 @@ impl MemoryFieldSet {
         {
             return Self::Prefix(fields.len());
         }
-        let is_sorted = fields.windows(2).all(|window| window[0] < window[1]);
-        let shared: Arc<[usize]> = Arc::from(fields);
-        if is_sorted {
-            Self::Sorted(shared)
-        } else {
-            Self::Unsorted(shared)
-        }
+        let sorted = fields.windows(2).all(|window| window[0] < window[1]);
+        Self::Mapped(Arc::new(MappedMemoryFields {
+            sorted,
+            fields: fields.into(),
+        }))
     }
 
+    #[inline]
     fn as_ref(&self) -> MemoryFieldRef<'_> {
         match self {
             Self::Prefix(len) => MemoryFieldRef::Prefix(*len),
-            Self::Sorted(fields) => MemoryFieldRef::Sorted(fields),
-            Self::Unsorted(fields) => MemoryFieldRef::Unsorted(fields),
+            Self::Mapped(mapped) => {
+                if mapped.sorted {
+                    MemoryFieldRef::Sorted(&mapped.fields)
+                } else {
+                    MemoryFieldRef::Unsorted(&mapped.fields)
+                }
+            }
         }
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Prefix(len) => *len,
-            Self::Sorted(fields) | Self::Unsorted(fields) => fields.len(),
+            Self::Mapped(mapped) => mapped.fields.len(),
         }
     }
 
     fn is_exact_prefix(&self, expected: usize) -> bool {
         match self {
             Self::Prefix(len) => *len == expected,
-            Self::Sorted(fields) => {
-                fields.len() == expected
-                    && fields
+            Self::Mapped(mapped) => {
+                mapped.sorted
+                    && mapped.fields.len() == expected
+                    && mapped
+                        .fields
                         .iter()
                         .enumerate()
                         .all(|(position, &ordinal)| ordinal == position)
             }
-            Self::Unsorted(_) => false,
         }
     }
 
@@ -2201,4 +2218,79 @@ fn add_counter(counter: &mut usize, value: usize, name: &str) -> Result<()> {
         HawDBError::StorageIntegrity(format!("relational row {name} counter overflow"))
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod memory_field_set_tests {
+    use super::*;
+
+    #[test]
+    fn compact_memory_field_set_preserves_size_bounds_and_variant_equivalence() {
+        assert!(std::mem::size_of::<MemoryFieldSet>() <= 16);
+        assert!(std::mem::size_of::<RelationalRowSource<'_>>() <= 32);
+        assert!(std::mem::size_of::<Option<RelationalRowSource<'_>>>() <= 32);
+
+        let cases: &[(&[usize], &str)] = &[
+            (&[], "prefix"),
+            (&[0], "prefix"),
+            (&[0, 1, 2], "prefix"),
+            (&[1, 3, 5], "mapped_sorted"),
+            (&[0, 2, 4, 6, 8, u16::MAX as usize], "mapped_sorted"),
+            (&[3, 1, 2], "mapped_unsorted"),
+            (&[5, 0, 5], "mapped_unsorted"),
+            (&[1, 2, 3, 4, 5, 6, 7], "mapped_sorted"),
+            (&[7, 1, 4, 2, 8, 3, 5], "mapped_unsorted"),
+            (&[usize::from(u16::MAX) + 1], "mapped_sorted"),
+        ];
+
+        for &(expected, kind) in cases {
+            let set = MemoryFieldSet::from_slice(expected);
+            match kind {
+                "prefix" => assert!(matches!(set, MemoryFieldSet::Prefix(_))),
+                "mapped_sorted" => assert!(matches!(
+                    set,
+                    MemoryFieldSet::Mapped(ref mapped) if mapped.sorted
+                )),
+                "mapped_unsorted" => assert!(matches!(
+                    set,
+                    MemoryFieldSet::Mapped(ref mapped) if !mapped.sorted
+                )),
+                other => panic!("unexpected case kind {other}"),
+            }
+            assert_eq!(set.len(), expected.len());
+            assert_eq!(
+                set.iter_ordinals().collect::<Vec<_>>(),
+                expected.to_vec(),
+                "ordinal order mismatch for {expected:?}"
+            );
+            let is_prefix = expected
+                .iter()
+                .enumerate()
+                .all(|(position, &ordinal)| ordinal == position);
+            assert_eq!(set.is_exact_prefix(expected.len()), is_prefix);
+            assert!(!set.is_exact_prefix(expected.len() + 1));
+
+            for probe in [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                u16::MAX as usize,
+                usize::from(u16::MAX) + 1,
+                usize::from(u16::MAX) + 2,
+            ] {
+                assert_eq!(
+                    set.contains(probe),
+                    expected.contains(&probe),
+                    "contains({probe}) mismatch for {expected:?}"
+                );
+            }
+        }
+    }
 }
