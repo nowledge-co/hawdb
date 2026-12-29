@@ -91,17 +91,44 @@ fn dimagent_relational_only_migrations() -> SchemaMigrationRegistry {
     )
 }
 
-fn unique_example_root(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("hawdb_{label}_{}_{nanos}", std::process::id()))
+struct OwnedExampleDir(PathBuf);
+
+impl OwnedExampleDir {
+    fn create(label: &str) -> std::io::Result<Self> {
+        let parent = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for attempt in 0u64..1024 {
+            let candidate = parent.join(format!("hawdb_{label}_{pid}_{nanos}_{attempt}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self(candidate)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted exclusive example directory candidates",
+        ))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for OwnedExampleDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn main() -> Result<()> {
-    let root = unique_example_root("dimagent_hub");
+    let root_dir = OwnedExampleDir::create("dimagent_hub")?;
+    let root = root_dir.path();
     let hub_path = root.join("hub");
-    std::fs::create_dir_all(&root)?;
 
     // 1. Open database and apply versioned, checksum-verified schema migrations.
     let migrations = dimagent_hub_migrations();
@@ -284,6 +311,5 @@ fn main() -> Result<()> {
         export_report.table_row_count, import_report.table_row_count
     );
 
-    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }

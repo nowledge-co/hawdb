@@ -19,11 +19,24 @@ struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new(prefix: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("hawdb_{prefix}_{}_{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self::new_in_with_counter(&std::env::temp_dir(), prefix, &NEXT_ID)
+    }
+
+    fn new_in_with_counter(parent: &std::path::Path, prefix: &str, counter: &AtomicU64) -> Self {
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let id = counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!("hawdb_{prefix}_{pid}_{id}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Self(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!(
+                    "failed to exclusively create scratch directory {}: {error}",
+                    candidate.display()
+                ),
+            }
+        }
+        panic!("exhausted scratch directory candidates for prefix {prefix}");
     }
 
     fn path(&self) -> &std::path::Path {
@@ -438,4 +451,25 @@ fn dimagent_logical_dump_roundtrip_and_strict_append_boundary() {
         matches!(&err, HawDBError::Semantic(msg) if msg.contains("strict append tables")),
         "expected strict append logical dump boundary, got {err:?}"
     );
+}
+
+#[test]
+fn scratch_dir_collision_preserves_preexisting_directory_and_sentinel() {
+    let parent = ScratchDir::new("dimagent_collision_parent");
+    let pid = std::process::id();
+    let preexisting = parent.path().join(format!("hawdb_collision_{pid}_0"));
+    std::fs::create_dir(&preexisting).unwrap();
+    let sentinel = preexisting.join("sentinel.txt");
+    std::fs::write(&sentinel, b"do-not-delete").unwrap();
+
+    let counter = AtomicU64::new(0);
+    let acquired = ScratchDir::new_in_with_counter(parent.path(), "collision", &counter);
+    let acquired_path = acquired.path().to_path_buf();
+    assert_ne!(acquired_path, preexisting);
+    assert!(acquired_path.exists());
+
+    drop(acquired);
+    assert!(!acquired_path.exists());
+    assert!(preexisting.exists());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do-not-delete");
 }
