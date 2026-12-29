@@ -371,7 +371,7 @@ impl<'a> PredicateEvaluationContext<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PredicateTruth {
+pub(crate) enum PredicateTruth {
     True,
     False,
     Unknown,
@@ -386,7 +386,7 @@ impl PredicateTruth {
         }
     }
 
-    pub(super) const fn is_true(self) -> bool {
+    pub(crate) const fn is_true(self) -> bool {
         matches!(self, Self::True)
     }
 
@@ -433,7 +433,7 @@ pub(super) fn predicate_comparison_truth(
 /// `LocalDateTime`), otherwise HawDB's comparison. Every comparison form
 /// (property, parameter, folded literal or general expression) uses this, so
 /// `NOT` sees the same truth whether or not planning folded the operand.
-fn predicate_ordering_truth(
+pub(crate) fn predicate_ordering_truth(
     actual: Option<&Value>,
     op: ComparisonOp,
     expected: &Value,

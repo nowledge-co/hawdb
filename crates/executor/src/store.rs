@@ -349,6 +349,14 @@ impl AdjacencyReadMemory<'_> {
 
 /// The graph reads required by storage-independent execution operators.
 ///
+/// Parameters for [`GraphExecutionRead::visit_ordered_projected_relationships_filtered_with_lease`].
+#[derive(Clone, Copy)]
+pub struct OrderedProjectedRelationshipRead<'a> {
+    pub adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+    pub required_properties: &'a BTreeSet<String>,
+    pub memory: AdjacencyReadMemory<'a>,
+}
+
 /// Implementations own storage layout, residency, and pruning details. Owned
 /// records keep executor state independent from storage guard lifetimes and
 /// make memory accounting deterministic at the operator boundary.
@@ -1000,6 +1008,33 @@ pub trait GraphExecutionRead {
             &mut allocator,
             &mut |input| {
                 let (relationship, _allocation) = input.into_parts();
+                consumer(relationship)
+            },
+        )
+    }
+
+    /// Like [`Self::visit_ordered_projected_relationships_with_lease`], but
+    /// evaluates `filter` on the borrowed resident `&RelRecord` while the
+    /// permit is live so rejected relationships skip owned projection clones
+    /// (#2341).
+    fn visit_ordered_projected_relationships_filtered_with_lease(
+        &self,
+        read: OrderedProjectedRelationshipRead<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<ScopedNodeLease>>,
+        filter: &mut dyn FnMut(&RelRecord) -> Result<bool>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        self.visit_ordered_projected_relationships_with_lease(
+            read.adjacency,
+            read.required_properties,
+            read.memory,
+            task_context,
+            admit,
+            &mut |relationship| {
+                if !filter(&relationship)? {
+                    return Ok(ScanControl::Continue);
+                }
                 consumer(relationship)
             },
         )

@@ -132,6 +132,7 @@ mod graph_commit;
 mod graph_indexes;
 #[path = "store/graph_mutation.rs"]
 mod graph_mutation;
+pub use graph_read::OrderedProjectedRelationshipRead;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use graph_read::{record_reads_for_test, RecordReadsForTest};

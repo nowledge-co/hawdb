@@ -33,6 +33,14 @@ pub use resident_pruning::{
     EndpointCandidates, RelationshipEndpoints, RelationshipSeedConstraints,
 };
 
+/// Parameters for [`GraphStore::visit_ordered_projected_relationships_filtered_with_permit`].
+#[derive(Clone, Copy)]
+pub struct OrderedProjectedRelationshipRead<'a> {
+    pub selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+    pub required_properties: &'a BTreeSet<String>,
+    pub memory_budget_bytes: usize,
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ADJACENCY_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3863,6 +3871,38 @@ impl GraphStore {
         admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
         consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
     ) -> Result<GraphScanControl> {
+        self.visit_ordered_projected_relationships_filtered_with_permit(
+            OrderedProjectedRelationshipRead {
+                selection,
+                required_properties,
+                memory_budget_bytes,
+            },
+            task_context,
+            admit,
+            &mut |_| Ok(true),
+            consumer,
+        )
+    }
+
+    /// Like [`Self::visit_ordered_projected_relationships_with_permit`], but
+    /// runs `filter` against the borrowed resident `&RelRecord` while `permit`
+    /// is held, skipping `project_relationship_record_ref` allocations for
+    /// rejected relationships (#2341).
+    pub fn visit_ordered_projected_relationships_filtered_with_permit<
+        P: GraphReadAllocation + 'static,
+    >(
+        &self,
+        read: OrderedProjectedRelationshipRead<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        filter: &mut dyn FnMut(&RelRecord) -> Result<bool>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let OrderedProjectedRelationshipRead {
+            selection,
+            required_properties,
+            memory_budget_bytes,
+        } = read;
         let (node_id, rel_type, direction) = selection;
         if self.canonical_base.is_none()
             && let Some(rel_type) = rel_type
@@ -3874,6 +3914,7 @@ impl GraphStore {
                 .flat_map(AdjacencyPostingList::iter_copied)
             {
                 if let Some(task) = task_context {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
                     task.charge_work(1)?;
                 }
                 #[cfg(any(test, feature = "test-support"))]
@@ -3890,6 +3931,18 @@ impl GraphStore {
                         entry.relationship_id.0,
                     )));
                 };
+                let (endpoint, neighbor) = match direction {
+                    AdjacencyDirection::Outgoing => (relationship.source, relationship.target),
+                    AdjacencyDirection::Incoming => (relationship.target, relationship.source),
+                };
+                if endpoint != node_id
+                    || neighbor != entry.neighbor_id
+                    || relationship.rel_type != rel_type
+                {
+                    return Err(HawDBError::StorageIntegrity(
+                        "ordered relationship does not match its adjacency key".into(),
+                    ));
+                }
                 let bytes = hawdb_core::ids::projected_relationship_allocation_bytes(
                     relationship,
                     required_properties,
@@ -3902,22 +3955,13 @@ impl GraphStore {
                         "relationship admission returned an insufficient allocation permit".into(),
                     ));
                 }
+                if !filter(relationship)? {
+                    continue;
+                }
                 let record = hawdb_core::ids::project_relationship_record_ref(
                     relationship,
                     required_properties,
                 );
-                let (endpoint, neighbor) = match direction {
-                    AdjacencyDirection::Outgoing => (record.source, record.target),
-                    AdjacencyDirection::Incoming => (record.target, record.source),
-                };
-                if endpoint != node_id
-                    || neighbor != entry.neighbor_id
-                    || record.rel_type != rel_type
-                {
-                    return Err(HawDBError::StorageIntegrity(
-                        "ordered relationship does not match its adjacency key".into(),
-                    ));
-                }
                 if consumer(record)? == GraphScanControl::Stop {
                     return Ok(GraphScanControl::Stop);
                 }
@@ -3935,6 +3979,9 @@ impl GraphStore {
             &mut allocator,
             |admitted| {
                 let (record, _allocation) = admitted.into_parts();
+                if !filter(&record)? {
+                    return Ok(GraphScanControl::Continue);
+                }
                 consumer(record)
             },
         )
@@ -6532,6 +6579,127 @@ mod visit_projected_properties_tests {
             .unwrap();
         assert!(ok);
         assert!(!called.get());
+    }
+
+    #[test]
+    fn visit_ordered_projected_relationships_filtered_holds_permit_and_skips_rejected() {
+        use std::cell::Cell;
+
+        struct ProbePermit {
+            bytes: usize,
+            live: std::rc::Rc<Cell<usize>>,
+        }
+        impl GraphReadAllocation for ProbePermit {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                self.bytes = self.bytes.saturating_add(bytes);
+                Ok(())
+            }
+        }
+        impl Drop for ProbePermit {
+            fn drop(&mut self) {
+                self.live.set(self.live.get().saturating_sub(1));
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let a = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let c = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                b,
+                "WORK_AT",
+                BTreeMap::from([
+                    ("year".to_string(), Value::Int(2015)),
+                    ("extra".to_string(), Value::String("drop-me".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                c,
+                "WORK_AT",
+                BTreeMap::from([
+                    ("year".to_string(), Value::Int(2024)),
+                    ("extra".to_string(), Value::String("drop-me".into())),
+                ]),
+            )
+            .unwrap();
+        let rel_type = catalog.rel_type_id("WORK_AT").unwrap();
+        let required = BTreeSet::from(["year".to_string()]);
+        let live = std::rc::Rc::new(Cell::new(0usize));
+        let filter_calls = Cell::new(0usize);
+        let mut seen = Vec::new();
+        let control = store
+            .visit_ordered_projected_relationships_filtered_with_permit(
+                OrderedProjectedRelationshipRead {
+                    selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                    required_properties: &required,
+                    memory_budget_bytes: 64 * 1024,
+                },
+                None,
+                &mut |bytes| {
+                    live.set(live.get() + 1);
+                    Ok(Some(ProbePermit {
+                        bytes,
+                        live: std::rc::Rc::clone(&live),
+                    }))
+                },
+                &mut |rel| {
+                    assert_eq!(live.get(), 1, "permit must stay live during filter");
+                    filter_calls.set(filter_calls.get() + 1);
+                    Ok(matches!(rel.properties.get("year"), Some(Value::Int(y)) if *y >= 2022))
+                },
+                &mut |rel| {
+                    assert_eq!(live.get(), 1, "permit must stay live during consumer");
+                    assert!(!rel.properties.contains_key("extra"));
+                    seen.push((rel.target, rel.properties.get("year").cloned()));
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        assert_eq!(filter_calls.get(), 2);
+        assert_eq!(seen, vec![(c, Some(Value::Int(2024)))]);
+        assert_eq!(live.get(), 0);
+
+        // Pre-cancelled RuntimeTaskContext fails cleanly before admitting permits.
+        let token = hawdb_core::RuntimeCancellationToken::new();
+        token.cancel();
+        let stopped = hawdb_core::RuntimeTaskContext::new(token, None);
+        let err = store.visit_ordered_projected_relationships_filtered_with_permit(
+            OrderedProjectedRelationshipRead {
+                selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                required_properties: &required,
+                memory_budget_bytes: 64 * 1024,
+            },
+            Some(&stopped),
+            &mut |bytes| {
+                live.set(live.get() + 1);
+                Ok(Some(ProbePermit {
+                    bytes,
+                    live: std::rc::Rc::clone(&live),
+                }))
+            },
+            &mut |_| Ok(true),
+            &mut |_| Ok(GraphScanControl::Continue),
+        );
+        assert!(matches!(err, Err(HawDBError::RuntimeTaskStopped(_))));
+        assert_eq!(live.get(), 0);
     }
 }
 
