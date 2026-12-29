@@ -1405,7 +1405,7 @@ fn collect_referenced_variables(
                         hawdb_cypher::OrderExpression::Property { variable, .. }
                         | hawdb_cypher::OrderExpression::Id { variable }
                         | hawdb_cypher::OrderExpression::Column(variable) => {
-                            vars.insert(variable.clone());
+                            insert_unique_variable(&mut vars, variable);
                         }
                     }
                 }

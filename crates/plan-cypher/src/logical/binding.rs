@@ -1385,6 +1385,13 @@ pub(super) fn predicate_variables(predicate: &PropertyPredicate) -> BTreeSet<Str
     variables
 }
 
+#[inline]
+pub(super) fn insert_unique_variable(variables: &mut BTreeSet<String>, name: &str) {
+    if !variables.contains(name) {
+        variables.insert(name.to_owned());
+    }
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn collect_predicate_variables(
     predicate: &PropertyPredicate,
@@ -1400,15 +1407,15 @@ pub(super) fn collect_predicate_variables(
             collect_predicate_variables(predicate, variables);
         }
         PropertyPredicate::RelationshipExists { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         PropertyPredicate::BoundRelationshipExists {
             source_variable,
             target_variable,
             ..
         } => {
-            variables.insert(source_variable.clone());
-            variables.insert(target_variable.clone());
+            insert_unique_variable(variables, source_variable);
+            insert_unique_variable(variables, target_variable);
         }
         PropertyPredicate::ExpressionEq { expression, .. }
         | PropertyPredicate::ExpressionNotEq { expression, .. }
@@ -1432,7 +1439,7 @@ pub(super) fn collect_predicate_variables(
         }
         _ => {
             if let Some(variable) = predicate_variable(predicate) {
-                variables.insert(variable.to_string());
+                insert_unique_variable(variables, variable);
             }
         }
     }
@@ -1480,7 +1487,7 @@ pub(super) fn collect_value_variables(value: &ValueExpression, variables: &mut B
         ValueExpressionKind::Binding(variable)
         | ValueExpressionKind::BindingProperty { variable, .. }
         | ValueExpressionKind::BindingIndex { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ValueExpressionKind::List(values) => {
             for value in values {
@@ -1519,7 +1526,7 @@ pub(super) fn collect_scalar_expression_variables(
         | ScalarExpressionKind::RelationshipType(variable)
         | ScalarExpressionKind::Label { variable, .. }
         | ScalarExpressionKind::RelationshipEndpoint { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ScalarExpressionKind::Value(_) => {}
         ScalarExpressionKind::Reduce {
@@ -1555,23 +1562,23 @@ pub(super) fn collect_scalar_expression_variables(
             collect_scalar_expression_variables(expression, variables);
         }
         ScalarExpressionKind::DatePart { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ScalarExpressionKind::DefaultIfNullOrEq { variable, .. }
         | ScalarExpressionKind::DefaultIfNull { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ScalarExpressionKind::CasePropertyNotNullOrEq { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ScalarExpressionKind::CasePropertyEqualsRank { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ScalarExpressionKind::CaseLowerPropertyDefault { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ScalarExpressionKind::CaseCoalesceDifferenceFloorZero { variable, .. } => {
-            variables.insert(variable.clone());
+            insert_unique_variable(variables, variable);
         }
         ScalarExpressionKind::ListComprehension {
             variable,
@@ -1600,7 +1607,7 @@ pub(super) fn collect_scalar_expression_variables(
             variables.extend(body);
         }
         ScalarExpressionKind::Path(path) => {
-            variables.insert(path.path_variable().to_string());
+            insert_unique_variable(variables, path.path_variable());
         }
         // A pattern variable is either bound by the enclosing scope or
         // introduced by the pattern, which is not known here. Only the
@@ -1653,5 +1660,68 @@ pub(super) fn collect_scalar_expression_variables(
                 true
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_variables_deduplicates_without_changing_set_or_shadowing() {
+        let mut vars = BTreeSet::new();
+        insert_unique_variable(&mut vars, "p");
+        insert_unique_variable(&mut vars, "p");
+        insert_unique_variable(&mut vars, "c");
+        assert_eq!(vars, BTreeSet::from(["c".to_string(), "p".to_string()]));
+
+        let expr = AstNode::synthetic(ScalarExpressionKind::Coalesce(vec![
+            AstNode::synthetic(ScalarExpressionKind::Property {
+                variable: "p".into(),
+                property: "name".into(),
+            }),
+            AstNode::synthetic(ScalarExpressionKind::Property {
+                variable: "p".into(),
+                property: "email".into(),
+            }),
+            AstNode::synthetic(ScalarExpressionKind::ListComprehension {
+                variable: "x".into(),
+                list: Box::new(AstNode::synthetic(ScalarExpressionKind::Variable(
+                    "items".into(),
+                ))),
+                predicate: None,
+                projection: Some(Box::new(AstNode::synthetic(
+                    ScalarExpressionKind::Property {
+                        variable: "x".into(),
+                        property: "id".into(),
+                    },
+                ))),
+            }),
+        ]));
+        let mut collected = BTreeSet::new();
+        collect_scalar_expression_variables(&expr, &mut collected);
+        assert_eq!(
+            collected,
+            BTreeSet::from(["items".to_string(), "p".to_string()])
+        );
+
+        let pred = PropertyPredicate::And(vec![
+            PropertyPredicate::IsNotNull {
+                variable: "p".into(),
+                property: "id".into(),
+            },
+            PropertyPredicate::BoundRelationshipExists {
+                source_variable: "p".into(),
+                rel_type: "WORK_AT".into(),
+                direction: hawdb_cypher::RelationshipDirection::Outgoing,
+                target_variable: "c".into(),
+            },
+        ]);
+        let mut pred_vars = BTreeSet::new();
+        collect_predicate_variables(&pred, &mut pred_vars);
+        assert_eq!(
+            pred_vars,
+            BTreeSet::from(["c".to_string(), "p".to_string()])
+        );
     }
 }
