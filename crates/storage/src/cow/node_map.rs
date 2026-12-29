@@ -95,6 +95,15 @@ impl From<BTreeMap<NodeId, NodeRecord>> for CowNodeMap {
         ))
     }
 }
+// Keep `CowData<NodeRecord>` retained overhead strictly within the executor's
+// compile-time `MAX_SHARED_NODE_BACKING_OVERHEAD_BYTES` upper bound on every
+// pointer width (#2341).
+const _: () = assert!(
+    2 * std::mem::size_of::<usize>()
+        + (std::mem::size_of::<super::CowData<NodeRecord>>() - std::mem::size_of::<NodeRecord>())
+        <= hawdb_core::ids::MAX_SHARED_NODE_BACKING_OVERHEAD_BYTES
+);
+
 impl CowSegment<NodeRecord> {
     /// Share this immutable row owner without copying the record or allocating
     /// a second `Arc` control block. Subsequent mutations to [`CowNodeMap`]
