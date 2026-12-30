@@ -228,6 +228,9 @@ impl DatabaseTransactionState {
         &self,
         transaction: &hawdb_storage::relational::RelationalTransaction,
         statement_index_context: &hawdb_storage::relational_index_view::RelationalIndexReadContext,
+        shared_statement_context: Option<
+            &hawdb_storage::relational_index_view::RelationalIndexReadContext,
+        >,
         capture_mutation_rows: bool,
     ) -> Result<Option<SparseRelationalStatementStage>> {
         let rows = match &self.relational_rows {
@@ -240,7 +243,10 @@ impl DatabaseTransactionState {
             }
         };
         let index = self.authoritative_relational_index()?;
-        let constraint_index = statement_index_context.constraint_index(index);
+        let constraint_index = match shared_statement_context {
+            Some(outer) => statement_index_context.paired_constraint_index(index, outer),
+            None => statement_index_context.constraint_index(index),
+        };
         let store = self
             .graph_transaction
             .as_ref()
@@ -1062,6 +1068,9 @@ fn stage_relational_sql_transaction(
     transaction: &hawdb_storage::relational::RelationalTransaction,
     capture_mutation_rows: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    shared_statement_context: Option<
+        &hawdb_storage::relational_index_view::RelationalIndexReadContext,
+    >,
 ) -> Result<StagedRelationalSqlTransaction> {
     let mut index_capture = None;
     let mut row_capture = None;
@@ -1082,6 +1091,7 @@ fn stage_relational_sql_transaction(
                 .stage_sparse_authoritative_relational_statement(
                     transaction,
                     &statement_index_context,
+                    shared_statement_context,
                     capture_mutation_rows,
                 )?
                 .expect("sparse authoritative rows view was checked above");
@@ -1094,7 +1104,10 @@ fn stage_relational_sql_transaction(
             )));
         } else {
             let index = state.authoritative_relational_index()?;
-            let constraint_index = statement_index_context.constraint_index(index);
+            let constraint_index = match shared_statement_context {
+                Some(outer) => statement_index_context.paired_constraint_index(index, outer),
+                None => statement_index_context.constraint_index(index),
+            };
             let (next, capture, outcomes) = state
                 .relational_state
                 .stage_transaction_with_authoritative_index_outcomes_and_row_capture_ref(
@@ -1480,12 +1493,30 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 .store(),
         )?;
         let transaction = plan.transaction;
+        let outer_resources = relational_query_resource_context(
+            &runtime.config,
+            max_rows,
+            max_read_result_payload_bytes,
+            options.task_context,
+        )
+        .with_join_planning(options.join_planning);
+        let shared_statement_context = runtime
+            .config
+            .relational_index_mode
+            .requires_authoritative_indexes()
+            .then(|| {
+                hawdb_storage::relational_index_view::RelationalIndexReadContext::with_task(
+                    outer_resources.limits().index_read,
+                    options.task_context.cloned().unwrap_or_default(),
+                )
+            });
         let staged = stage_relational_sql_transaction(
             runtime,
             state,
             &transaction,
             true,
             options.task_context,
+            shared_statement_context.as_ref(),
         )?;
         if staged.mutation_outcomes.len() != plan.ctes.len() {
             return Err(HawDBError::StorageIntegrity(format!(
@@ -1518,19 +1549,17 @@ fn execute_database_transaction_prepared_sql_at_clock(
             bound_mutation: None,
         };
         let read_modes = transaction_relational_read_modes(runtime, state)?;
+        let outer_resources = match shared_statement_context.as_ref() {
+            Some(shared) => outer_resources.with_index_read_context(shared),
+            None => outer_resources,
+        };
         let output =
             crate::relational_sql::execute_prepared_relational_query_with_ephemeral_tables(
                 query,
                 parameters,
                 &state.relational_state,
                 read_modes,
-                relational_query_resource_context(
-                    &runtime.config,
-                    max_rows,
-                    max_read_result_payload_bytes,
-                    options.task_context,
-                )
-                .with_join_planning(options.join_planning),
+                outer_resources,
                 tables,
             )?;
         let returning = plan
@@ -1767,6 +1796,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
         &transaction,
         compiled.returning.is_some(),
         options.task_context,
+        None,
     )?;
     if staged.mutation_outcomes.len() > 1 {
         return Err(HawDBError::StorageIntegrity(

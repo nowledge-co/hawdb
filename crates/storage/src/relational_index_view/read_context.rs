@@ -277,6 +277,18 @@ impl RelationalIndexReadContext {
         RelationalTransactionConstraintIndex::new(view, self)
     }
 
+    /// Returns a statement-scoped authoritative constraint reader that pairs
+    /// this tighter DML constraint context with BOTH `outer_statement` (shared
+    /// with an outer query, such as a data-modifying CTE's outer SELECT) and
+    /// `view`'s transaction ledger (#3074).
+    pub fn paired_constraint_index<'a>(
+        &'a self,
+        view: &'a RelationalTransactionIndexView,
+        outer_statement: &'a RelationalIndexReadContext,
+    ) -> RelationalTransactionConstraintIndex<'a> {
+        RelationalTransactionConstraintIndex::with_outer_statement(view, self, outer_statement)
+    }
+
     pub(super) fn visit_exact_primary_keys(
         &self,
         view: &RelationalTransactionIndexView,
@@ -284,10 +296,47 @@ impl RelationalIndexReadContext {
         index: &str,
         key: &RelationalKey,
         visit: &mut dyn FnMut(&RelationalKey) -> bool,
+        outer_statement: Option<&RelationalIndexReadContext>,
     ) -> Result<RelationalIndexReadViewReport, RelationalIndexShadowError> {
-        self.read(self.limits, |limits, admission| {
-            view.visit_exact_primary_keys_admitted(table, index, key, limits, visit, admission)
-        })
+        match outer_statement {
+            None => self.read(self.limits, |limits, admission| {
+                view.visit_exact_primary_keys_admitted(table, index, key, limits, visit, admission)
+            }),
+            Some(outer) => outer.read(self.limits, |limits, outer_admission| {
+                self.read_with_outer(limits, outer_admission, |limits, admission| {
+                    view.visit_exact_primary_keys_admitted(
+                        table, index, key, limits, visit, admission,
+                    )
+                })
+            }),
+        }
+    }
+
+    fn read_with_outer(
+        &self,
+        limits: RelationalIndexReadLimits,
+        outer_admission: IndexReadAdmission<'_>,
+        read: impl FnOnce(
+            RelationalIndexReadLimits,
+            IndexReadAdmission<'_>,
+        ) -> Result<RelationalIndexReadViewReport, RelationalIndexShadowError>,
+    ) -> Result<RelationalIndexReadViewReport, RelationalIndexShadowError> {
+        self.checkpoint()?;
+        let attempt = self
+            .ledger
+            .begin_native_read()
+            .map_err(relational_read_error)?;
+        let limits = intersect_read_limits(limits, attempt.limits());
+        let local_observer = TaskIndexReadAdmission {
+            context: self,
+            inner: IndexReadAdmission::new(&attempt),
+        };
+        let paired = PairedIndexReadAdmission {
+            local: IndexReadAdmission::new(&local_observer),
+            outer: outer_admission,
+        };
+        let result = read(limits, IndexReadAdmission::new(&paired)).map(|report| ((), report));
+        attempt.finish(result).map(|(_, report)| report)
     }
 
     fn read(
@@ -394,6 +443,7 @@ impl IndexReadObserver for PairedIndexReadAdmission<'_> {
 pub struct RelationalTransactionConstraintIndex<'a> {
     view: &'a RelationalTransactionIndexView,
     context: &'a RelationalIndexReadContext,
+    outer_statement: Option<&'a RelationalIndexReadContext>,
 }
 
 impl<'a> RelationalTransactionConstraintIndex<'a> {
@@ -401,7 +451,23 @@ impl<'a> RelationalTransactionConstraintIndex<'a> {
         view: &'a RelationalTransactionIndexView,
         context: &'a RelationalIndexReadContext,
     ) -> Self {
-        Self { view, context }
+        Self {
+            view,
+            context,
+            outer_statement: None,
+        }
+    }
+
+    pub fn with_outer_statement(
+        view: &'a RelationalTransactionIndexView,
+        context: &'a RelationalIndexReadContext,
+        outer_statement: &'a RelationalIndexReadContext,
+    ) -> Self {
+        Self {
+            view,
+            context,
+            outer_statement: Some(outer_statement),
+        }
     }
 }
 
@@ -414,7 +480,7 @@ impl RelationalConstraintIndex for RelationalTransactionConstraintIndex<'_> {
         visit: &mut dyn FnMut(&RelationalKey) -> bool,
     ) -> Result<(), RelationalError> {
         self.context
-            .visit_exact_primary_keys(self.view, table, index, key, visit)
+            .visit_exact_primary_keys(self.view, table, index, key, visit, self.outer_statement)
             .map(|_| ())
             .map_err(map_constraint_read_error)
     }

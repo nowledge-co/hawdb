@@ -717,3 +717,155 @@ fn authoritative_transaction_dml_constraint_probes_enforce_statement_and_transac
         "dml-constraint-resident",
     );
 }
+
+#[test]
+fn authoritative_transaction_data_modifying_cte_shares_statement_budget_with_outer_select() {
+    let dir = TestDir::new("dml-cte-shared-budget");
+    let db_dir = build_authoritative_constraint_db(dir.path(), 20);
+    let cte_sql = "WITH added AS (INSERT INTO item_refs VALUES (101, 1) RETURNING id) \
+                   SELECT id FROM items WHERE code = 'code-000002'";
+
+    // 1. Row-budget parity in Materialized mode:
+    //    FK probe (items PK) + outer SELECT unique lookup (items.__unique_0)
+    //    consume 2 row visits in one statement. Both cap orders must refuse
+    //    the second visit and leave zero child rows staged.
+    for (stmt_rows, tx_rows, expected_scope) in [(1, 100, "statement"), (100, 1, "transaction")] {
+        let mut db = Database::open_with_config(
+            &db_dir,
+            DatabaseConfig {
+                relational_index_mode: RelationalIndexMode::Authoritative,
+                storage_residency_mode: StorageResidencyMode::Materialized,
+                max_read_intermediate_rows: Some(stmt_rows),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        let tx_opts = TransactionOptions::default().with_relational_index_read_limits(
+            RelationalIndexReadLimits {
+                max_rows: NonZeroUsize::new(tx_rows).unwrap(),
+                max_pages: NonZeroUsize::MAX,
+                max_bytes: NonZeroUsize::MAX,
+                max_file_bytes: 16 * 1024 * 1024,
+                ..RelationalIndexReadLimits::default()
+            },
+        );
+        let mut tx = db.begin_transaction_with_options(tx_opts).unwrap();
+        let err = tx.query_sql(cte_sql).unwrap_err().to_string();
+        assert!(
+            err.contains("items.__unique_0")
+                && err.contains(expected_scope)
+                && err.contains("rows")
+                && err.contains("requested=1")
+                && err.contains("used=1")
+                && err.contains("limit=1"),
+            "[rows stmt={stmt_rows} tx={tx_rows}] expected {expected_scope} rows exhaustion, got: {err}"
+        );
+        // Failed outer query must leave zero child rows staged in the transaction.
+        let in_tx = tx.query_sql("SELECT COUNT(*) FROM item_refs").unwrap();
+        assert_eq!(extract_seqs(&in_tx), vec![0]);
+        tx.rollback();
+
+        let mut verify_tx = db.begin_transaction().unwrap();
+        let after = verify_tx
+            .query_sql("SELECT COUNT(*) FROM item_refs")
+            .unwrap();
+        assert_eq!(extract_seqs(&after), vec![0]);
+        verify_tx.commit().unwrap();
+    }
+
+    // 2. Physical I/O parity in BOTH Materialized and OutOfCore modes:
+    //    256 KiB statement cap vs 16 MiB tx cap AND 16 MiB statement cap vs
+    //    256 KiB tx cap must both refuse the 5th cold page on the outer unique
+    //    lookup and leave zero child rows staged.
+    for (residency, label) in [
+        (StorageResidencyMode::Materialized, "resident"),
+        (StorageResidencyMode::OutOfCore, "ooc"),
+    ] {
+        for (stmt_io, tx_io, expected_scope) in [
+            (256 * 1024, 16 * 1024 * 1024, "statement"),
+            (16 * 1024 * 1024, 256 * 1024, "transaction"),
+        ] {
+            let mut db = Database::open_with_config(
+                &db_dir,
+                DatabaseConfig {
+                    relational_index_mode: RelationalIndexMode::Authoritative,
+                    storage_residency_mode: residency,
+                    max_read_intermediate_rows: Some(100),
+                    ..DatabaseConfig::default()
+                },
+            )
+            .unwrap();
+            db.config.max_relational_index_read_bytes = NonZeroUsize::new(stmt_io).unwrap();
+            let tx_opts = TransactionOptions::default().with_relational_index_read_limits(
+                RelationalIndexReadLimits {
+                    max_rows: NonZeroUsize::new(100).unwrap(),
+                    max_pages: NonZeroUsize::MAX,
+                    max_bytes: NonZeroUsize::MAX,
+                    max_file_bytes: tx_io,
+                    ..RelationalIndexReadLimits::default()
+                },
+            );
+            let mut tx = db.begin_transaction_with_options(tx_opts).unwrap();
+            let err = tx.query_sql(cte_sql).unwrap_err().to_string();
+            assert!(
+                err.contains("items.__unique_0")
+                    && err.contains(expected_scope)
+                    && err.contains("file_bytes")
+                    && err.contains("requested=65536")
+                    && err.contains("used=262144")
+                    && err.contains("limit=262144"),
+                "[{label} io stmt={stmt_io} tx={tx_io}] expected {expected_scope} file_bytes exhaustion, got: {err}"
+            );
+            tx.rollback();
+
+            // Restore I/O budget and verify zero child rows were staged or persisted.
+            db.config.max_relational_index_read_bytes =
+                NonZeroUsize::new(16 * 1024 * 1024).unwrap();
+            let mut verify_tx = db.begin_transaction().unwrap();
+            let after = verify_tx
+                .query_sql("SELECT COUNT(*) FROM item_refs")
+                .unwrap();
+            assert_eq!(extract_seqs(&after), vec![0]);
+            verify_tx.commit().unwrap();
+        }
+    }
+
+    // 3. Tighter DML-specific logical guards (256 pages) remain enforced during
+    //    data-modifying CTE staging even under default DatabaseConfig (where
+    //    outer SELECT has MAX logical pages).
+    {
+        let mut db = Database::open_with_config(
+            &db_dir,
+            DatabaseConfig {
+                relational_index_mode: RelationalIndexMode::Authoritative,
+                storage_residency_mode: StorageResidencyMode::OutOfCore,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        let warm = db
+            .query_sql("SELECT id FROM items WHERE code >= 'code-' ORDER BY code")
+            .unwrap();
+        assert_eq!(warm.rows.len(), 20);
+
+        let mut cte_batch = String::from("WITH added AS (INSERT INTO items VALUES ");
+        for i in 0..300i64 {
+            if i > 0 {
+                cte_batch.push(',');
+            }
+            let id = 300_000 + i;
+            cte_batch.push_str(&format!("({id}, 'cte-warm-{id}')"));
+        }
+        cte_batch.push_str(" RETURNING id) SELECT COUNT(*) FROM added");
+
+        let mut tx = db.begin_transaction().unwrap();
+        let err = tx.query_sql(&cte_batch).unwrap_err().to_string();
+        assert!(
+            err.contains("statement") && err.contains("pages") && err.contains("limit=256"),
+            "expected DML statement pages guard (limit=256) inside data-modifying CTE, got: {err}"
+        );
+        let in_tx = tx.query_sql("SELECT COUNT(*) FROM items").unwrap();
+        assert_eq!(extract_seqs(&in_tx), vec![20]);
+        tx.rollback();
+    }
+}
