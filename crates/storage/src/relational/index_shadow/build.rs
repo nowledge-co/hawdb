@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    encode_relational_key, IndexLeafEntry, RelationalIndexShadowConfig, RelationalIndexShadowError,
-    TreeWriter,
+    encode_relational_key, tick_index_work, tick_index_work_now, IndexLeafEntry,
+    RelationalIndexShadowConfig, RelationalIndexShadowError, TreeWriter,
 };
 use crate::file_io::{self as fs, File};
 use crate::relational::{
@@ -49,6 +49,7 @@ pub(super) struct IndexBuildInput<'a> {
     pub root_ordinal: usize,
     pub config: RelationalIndexShadowConfig,
     pub max_spill_bytes: u64,
+    pub work: Option<&'a crate::background::CheckpointWorkContext>,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -95,6 +96,7 @@ pub(super) fn write_index_from_rows(
         root_ordinal,
         config,
         max_spill_bytes,
+        work,
     } = input;
     debug_assert_ne!(definition.role, RelationalIndexRole::Primary);
     let positions = column_positions(schema, &definition.columns).map_err(|error| {
@@ -117,7 +119,10 @@ pub(super) fn write_index_from_rows(
         config,
         max_spill_bytes,
     );
+    let mut work_counter = 0usize;
+    tick_index_work_now(work)?;
     source.visit_rows(table, &mut |primary_key, row| {
+        tick_index_work(work, &mut work_counter)?;
         if !index_entry_includes_row(schema, definition, row, &positions).map_err(|error| {
             RelationalIndexShadowError::Corrupt(format!(
                 "cannot evaluate predicate for relational index {table}.{}: {error}",
@@ -139,8 +144,8 @@ pub(super) fn write_index_from_rows(
         })
     })?;
     sorter
-        .finish()?
-        .write(tree, definition.role, definition.columns.len())
+        .finish(work)?
+        .write(tree, definition.role, definition.columns.len(), work)
 }
 
 struct IndexEntrySorter {
@@ -204,8 +209,12 @@ impl IndexEntrySorter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<IndexEntrySource, RelationalIndexShadowError> {
+    fn finish(
+        mut self,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<IndexEntrySource, RelationalIndexShadowError> {
         if self.runs.paths.is_empty() {
+            tick_index_work_now(work)?;
             self.chunk.sort_unstable();
             return Ok(IndexEntrySource::Memory {
                 entries: self.chunk,
@@ -216,9 +225,10 @@ impl IndexEntrySorter {
             });
         }
         if !self.chunk.is_empty() {
+            tick_index_work_now(work)?;
             self.runs.spill(&mut self.chunk)?;
         }
-        self.runs.compact_to_one()?;
+        self.runs.compact_to_one(work)?;
         let report = IndexSortReport {
             spill_run_count: self.runs.next_run_sequence,
             spill_bytes: self.runs.spill_bytes,
@@ -252,20 +262,21 @@ impl IndexEntrySource {
         tree: &mut TreeWriter<'_>,
         role: RelationalIndexRole,
         key_column_count: usize,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) -> Result<IndexSortReport, RelationalIndexShadowError> {
         match self {
             Self::Memory { entries, report } => {
                 let mut cursor = MemoryCursor {
                     entries: entries.into_iter(),
                 };
-                write_sorted_entries(tree, role, key_column_count, &mut cursor)?;
+                write_sorted_entries(tree, role, key_column_count, &mut cursor, work)?;
                 Ok(report)
             }
             Self::Spilled { runs, report } => {
                 let path = runs.single_path()?;
                 let mut cursor =
                     RunReader::open(path, runs.config, final_reader_buffer_bytes(runs.config))?;
-                write_sorted_entries(tree, role, key_column_count, &mut cursor)?;
+                write_sorted_entries(tree, role, key_column_count, &mut cursor, work)?;
                 Ok(report)
             }
         }
@@ -291,11 +302,14 @@ fn write_sorted_entries(
     role: RelationalIndexRole,
     key_column_count: usize,
     cursor: &mut dyn SortedEntryCursor,
+    work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<(), RelationalIndexShadowError> {
     let mut pending = cursor.next_entry()?;
     let mut previous_unique_prefix = None;
     let mut prefix_ends = Vec::new();
+    let mut work_counter = 0usize;
     while let Some(first) = pending.take() {
+        tick_index_work(work, &mut work_counter)?;
         let index_key = first.index_key;
         if role.is_unique() {
             crate::relational::ordered_key::ordered_relational_key_prefix_ends(
@@ -421,7 +435,10 @@ impl SpillRuns {
         Ok(())
     }
 
-    fn compact_to_one(&mut self) -> Result<(), RelationalIndexShadowError> {
+    fn compact_to_one(
+        &mut self,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<(), RelationalIndexShadowError> {
         let fan_in = self.config.max_sort_merge_fan_in.get();
         if fan_in < 2 {
             return Err(RelationalIndexShadowError::Admission(
@@ -444,7 +461,7 @@ impl SpillRuns {
                     return Err(error);
                 }
                 let path = self.next_path();
-                let result = merge_run_group(group, &path, self.config);
+                let result = merge_run_group(group, &path, self.config, work);
                 let (bytes, peak_memory_bytes) = match result {
                     Ok(report) => report,
                     Err(error) => {
@@ -627,6 +644,7 @@ fn merge_run_group(
     sources: &[PathBuf],
     destination: &Path,
     config: RelationalIndexShadowConfig,
+    work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<(u64, usize), RelationalIndexShadowError> {
     let participant_count = sources.len().saturating_add(1);
     let io_buffer_bytes = merge_io_buffer_bytes(config, participant_count);
@@ -672,7 +690,10 @@ fn merge_run_group(
     writer.write_all(RUN_HEADER).map_err(spill_write_error)?;
     let mut written_bytes = RUN_HEADER.len() as u64;
     let mut previous: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut work_counter = 0usize;
+    tick_index_work_now(work)?;
     while let Some(Reverse((entry, run_index))) = heap.pop() {
+        tick_index_work(work, &mut work_counter)?;
         heap_entry_bytes = heap_entry_bytes.saturating_sub(entry.resident_bytes()?);
         if previous.as_ref().is_some_and(|(key, row_id)| {
             (key.as_slice(), row_id.as_slice())
@@ -957,7 +978,7 @@ mod tests {
         runs.spill(&mut vec![entry(2)]).expect("spill second run");
 
         let error = runs
-            .compact_to_one()
+            .compact_to_one(None)
             .expect_err("merge output must be admitted before it is created");
         assert!(matches!(
             error,

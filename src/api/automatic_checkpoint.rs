@@ -560,7 +560,10 @@ impl std::task::Wake for CancellationWake {
 /// - an explicit [`RuntimeAdmissionWait::Unbounded`] without a task deadline
 ///   waits without a cap, until the commit fits, the task is cancelled, or
 ///   the owner reports a memory stall (see [`Control::wait_for_headroom`]);
-/// - otherwise [`HEADROOM_DRAIN_WAIT_LIMIT`] (5 s) from the first wait.
+/// - otherwise a liveness-bounded wait while an active drain advances
+///   progress ([`HEADROOM_DRAIN_WAIT_LIMIT`], 5 s per progress tick, up to
+///   [`CAPACITY_WAIT_TOTAL_LIMIT`], 30 s) and [`HEADROOM_DRAIN_WAIT_LIMIT`]
+///   (5 s) across deferred/stalled retries without active progress.
 ///
 /// The bound is fixed at the first wait, so the clock is not read for a
 /// commit that never waits.
@@ -597,6 +600,14 @@ impl<'a> HeadroomDrainWait<'a> {
             self.policy(),
             Some(hawdb_core::RuntimeAdmissionWait::Refuse)
         )
+    }
+
+    /// Whether the caller explicitly asked to wait without a time bound.
+    fn is_unbounded(&self) -> bool {
+        matches!(
+            self.policy(),
+            Some(hawdb_core::RuntimeAdmissionWait::Unbounded)
+        ) && self.wait.caller_deadline().is_none()
     }
 
     /// The start of the first wait and the bound of all of them.
@@ -822,6 +833,7 @@ impl Control {
         let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         drain.wait.check()?;
         let (_, bound) = drain.bounds();
+        let explicit_bound = drain.wait.caller_deadline();
         let _cancellation = drain.wait.register_cancellation(self);
         if let Some((completed, _)) = drain.requested
             && drain.refuses()
@@ -837,10 +849,13 @@ impl Control {
         let mut state = self.lock()?;
         drain.requested = Some((state.report.completed_checkpoints, state.attempts_started));
         state.headroom_demand = Some(demand);
+        // Pass only an explicit caller deadline as a hard wall-clock bound so
+        // default callers inherit `wait_frontend`'s progress-renewable liveness
+        // window (#2163, #3084) while an active checkpoint advances.
         let waited = self.wait_frontend(
             state,
             FrontendWait {
-                bound,
+                bound: explicit_bound,
                 ..drain.wait
             },
         );
@@ -857,16 +872,20 @@ impl Control {
                 }
                 return match error {
                     // A bounded capacity wait expired while the drain still
-                    // runs. Within the caller's bound, the retry that follows
-                    // waits for it again; nothing was applied.
+                    // runs. Within an explicit longer caller bound (or an
+                    // explicit `Unbounded` wait), the retry that follows waits
+                    // for it again; nothing was applied.
                     HawDBError::BranchBusy {
                         resource: AUTOMATIC_CHECKPOINT_CAPACITY,
                         ..
                     } => {
                         drain.wait.check()?;
-                        if drain.refuses()
-                            || bound.is_some_and(|bound| bound <= hawdb_core::time::Instant::now())
-                        {
+                        let exhausted = drain.refuses()
+                            || match explicit_bound {
+                                Some(bound) => bound <= hawdb_core::time::Instant::now(),
+                                None => !drain.is_unbounded(),
+                            };
+                        if exhausted {
                             Err(drain.busy())
                         } else {
                             Ok(())
