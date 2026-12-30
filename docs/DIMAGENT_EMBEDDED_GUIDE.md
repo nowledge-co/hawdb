@@ -46,7 +46,7 @@ Auditing DimAgent's requirements against `main` identified the following concret
 4. **PostgreSQL 18.0 SQL parity items in companion PRs** (all targeting `main` directly):
    - `ALTER TABLE RENAME TO` / `RENAME COLUMN` / `DROP COLUMN` (PR `#2905`).
    - Composing `text_search()` and `vector_index_search()` with `JOIN`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates, and CTEs (PR `#2908`).
-   - Window functions `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG()`, `LEAD()` `OVER (...)` (PR `#2911`).
+   - Window functions `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG()`, `LEAD()` `OVER (...)` (PR `#2911`). New column names and column aliases matching `__hawdb_win_<digits>` are reserved. Existing columns remain readable and can be renamed with `ALTER TABLE ... RENAME COLUMN`.
    - `GENERATED { BY DEFAULT | ALWAYS } AS IDENTITY` and `BIGSERIAL`/`SERIAL` columns (PR `#2914`).
 
 ## 4. Verification Replay

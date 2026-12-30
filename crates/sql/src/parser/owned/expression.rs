@@ -105,6 +105,9 @@ impl Lowerer<'_> {
             return Err(semantic("expected a column reference"));
         };
         let parts: Vec<_> = name.parts.iter().map(|part| self.ident(part)).collect();
+        if parts.iter().any(|part| part.contains('\0')) {
+            return Err(semantic("column references cannot contain a null byte"));
+        }
         match parts.as_slice() {
             [name] => Ok(SqlColumnRef {
                 qualifier: None,

@@ -194,8 +194,8 @@ impl<'a> Lowerer<'a> {
                     .alias
                     .columns
                     .iter()
-                    .map(|column| self.ident(column))
-                    .collect();
+                    .map(|column| super::user_column_name(self.ident(column)))
+                    .collect::<Result<_>>()?;
                 Ok((
                     SqlTableName {
                         schema: None,
@@ -252,8 +252,8 @@ impl<'a> Lowerer<'a> {
                 let columns = cte
                     .columns
                     .iter()
-                    .map(|column| self.ident(column))
-                    .collect();
+                    .map(|column| super::user_column_name(self.ident(column)))
+                    .collect::<Result<_>>()?;
                 Ok(SqlCommonTableExpression {
                     name,
                     columns,
@@ -394,7 +394,11 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(SelectProjection::Expression {
                     expression: self.lower(&item.expression, ExpressionPosition::Scalar)?,
-                    alias: item.alias.as_ref().map(|alias| self.ident(alias)),
+                    alias: item
+                        .alias
+                        .as_ref()
+                        .map(|alias| super::user_column_name(self.ident(alias)))
+                        .transpose()?,
                 })
             })
             .collect::<Result<_>>()?;

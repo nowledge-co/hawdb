@@ -13,7 +13,9 @@ use hawdb_sql::{SqlWindowFunctionKind, SqlWindowSpec};
 use hawdb_storage::relational::RelationalColumnSchema;
 use std::cmp::Ordering;
 
-const WINDOW_BINDING_NAME: &str = "__hawdb_window";
+// Use the same private namespace as derived tables. Older schemas can
+// already contain the formerly generated names, including table aliases.
+const WINDOW_BINDING_NAME: &str = "\0hawdb_window";
 
 /// Returns true if any expression in `select.projection` contains a window call.
 pub(crate) fn select_contains_window(select: &SelectStatement) -> bool {
@@ -88,7 +90,7 @@ fn rewrite_window_expression(expr: &SqlExpression, calls: &mut Vec<WindowCall>) 
             window,
         } => {
             let idx = calls.len();
-            let column_name = format!("__hawdb_win_{idx}");
+            let column_name = format!("\0hawdb_win_{idx}");
             calls.push(WindowCall {
                 column_name: column_name.clone(),
                 function: *function,

@@ -32,6 +32,20 @@ mod search_index_tests;
 #[cfg(test)]
 mod timestamp_tests;
 
+// Validate declarations only. Existing schemas can still be queried and renamed.
+fn user_column_name(name: String) -> Result<String> {
+    if name.contains('\0')
+        || name
+            .strip_prefix("__hawdb_win_")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(HawDBError::Semantic(format!(
+            "column name {name:?} is reserved for internal use"
+        )));
+    }
+    Ok(name)
+}
+
 pub fn parse_postgres_sql(input: &str) -> Result<SqlStatement> {
     if let Some(statement) = branch::parse_branch_statement(input)? {
         return Ok(statement);
