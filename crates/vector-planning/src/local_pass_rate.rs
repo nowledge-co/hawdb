@@ -21,6 +21,7 @@
 //! global estimate, and statistics never alter eligibility or exactness.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Configuration bounds and shrinkage parameters for [`LocalPassRateEstimator`].
@@ -129,10 +130,14 @@ struct BucketKey {
 
 impl BucketKey {
     fn estimated_bytes(&self) -> usize {
+        // One shared `Arc<BucketKey>` owns the key strings, referenced by both
+        // `entries` and `insertion_order`.
         self.tenant_id
             .len()
             .saturating_add(self.predicate_signature.len())
             .saturating_add(std::mem::size_of::<BucketKey>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(2 * std::mem::size_of::<Arc<BucketKey>>())
             .saturating_add(std::mem::size_of::<BucketStats>())
             .saturating_add(64)
     }
@@ -155,8 +160,8 @@ pub struct LocalPassRateEstimator {
     snapshot_generation: u64,
     source_epoch: Option<u64>,
     query_tick: u64,
-    entries: BTreeMap<BucketKey, BucketStats>,
-    insertion_order: VecDeque<BucketKey>,
+    entries: BTreeMap<Arc<BucketKey>, BucketStats>,
+    insertion_order: VecDeque<Arc<BucketKey>>,
     current_memory_bytes: usize,
     invalidation_count: u64,
     eviction_count: u64,
@@ -387,17 +392,27 @@ impl LocalPassRateEstimator {
             return;
         };
         let passed = observation.passed.min(observation.probed);
-        let key = BucketKey {
+        let key = Arc::new(BucketKey {
             tenant_id: query.tenant_id.to_string(),
             predicate_signature: query.predicate_signature.to_string(),
             neighborhood_bucket: bucket,
-        };
+        });
         let decay = self.config.ewma_decay.clamp(0.05, 1.0);
         if let Some(existing) = self.entries.get_mut(&key) {
-            existing.ewma_probed = existing.ewma_probed * decay + observation.probed as f64;
-            existing.ewma_passed = existing.ewma_passed * decay + passed as f64;
-            existing.raw_probed = existing.raw_probed.saturating_add(observation.probed);
-            existing.raw_passed = existing.raw_passed.saturating_add(passed);
+            let age = self.query_tick.saturating_sub(existing.last_updated_tick);
+            if age > self.config.max_age_queries {
+                // Expired entry: reset counts and EWMA so one fresh probe
+                // never revives stale evidence.
+                existing.ewma_probed = observation.probed as f64;
+                existing.ewma_passed = passed as f64;
+                existing.raw_probed = observation.probed;
+                existing.raw_passed = passed;
+            } else {
+                existing.ewma_probed = existing.ewma_probed * decay + observation.probed as f64;
+                existing.ewma_passed = existing.ewma_passed * decay + passed as f64;
+                existing.raw_probed = existing.raw_probed.saturating_add(observation.probed);
+                existing.raw_passed = existing.raw_passed.saturating_add(passed);
+            }
             existing.last_updated_tick = self.query_tick;
             return;
         }
@@ -418,7 +433,7 @@ impl LocalPassRateEstimator {
             }
         }
         self.current_memory_bytes = self.current_memory_bytes.saturating_add(entry_bytes);
-        self.insertion_order.push_back(key.clone());
+        self.insertion_order.push_back(Arc::clone(&key));
         self.entries.insert(
             key,
             BucketStats {
@@ -758,6 +773,70 @@ mod tests {
             assert!(est.current_memory_bytes() <= cfg.max_memory_bytes);
         }
         assert!(est.eviction_count() > 0);
+    }
+
+    #[test]
+    fn expired_evidence_resets_before_new_observation_and_falls_back_to_sparse() {
+        let mut state = 0x2967_57A1_0000_0003u64;
+        let q = unit_vec(32, &mut state);
+        let cfg = LocalPassRateConfig {
+            max_age_queries: 2,
+            ..Default::default()
+        };
+        let mut est = LocalPassRateEstimator::new(cfg, 1, Some(1));
+        let query = LocalPassRateQuery {
+            tenant_id: "tenant_a",
+            predicate_signature: "space=s1",
+            query_vector: &q,
+            global_eligible_docs: 100,
+            total_vector_docs: 1_000,
+            snapshot_generation: 1,
+            source_epoch: Some(1),
+        };
+
+        // Record heavy positive evidence, then advance until the entry expires.
+        est.observe(
+            query,
+            LiveBatchObservation {
+                probed: 1_000,
+                passed: 1_000,
+            },
+        );
+        // Shared Arc<BucketKey> is referenced exactly twice (map + insertion_order).
+        assert_eq!(est.entries.len(), 1);
+        assert_eq!(est.insertion_order.len(), 1);
+        let key_arc = est.insertion_order.front().unwrap();
+        assert_eq!(Arc::strong_count(key_arc), 2);
+        assert_eq!(est.current_memory_bytes(), key_arc.estimated_bytes());
+
+        let mut stale_seen = false;
+        for _ in 0..4 {
+            let e = est.estimate(query, None);
+            if e.fallback_reason == Some(LocalPassRateFallbackReason::StaleEvidence) {
+                stale_seen = true;
+                break;
+            }
+        }
+        assert!(stale_seen, "entry must expire to StaleEvidence");
+
+        // Observing 0/1 after expiration must reset the expired 1000/1000 history
+        // instead of reviving it, so the next estimate falls back to SparseEvidence.
+        est.observe(
+            query,
+            LiveBatchObservation {
+                probed: 1,
+                passed: 0,
+            },
+        );
+        let refreshed = est.estimate(query, None);
+        assert_eq!(refreshed.observed_probed, 1);
+        assert_eq!(refreshed.observed_passed, 0);
+        assert_eq!(refreshed.observed_local_pass_rate, Some(0.0));
+        assert_eq!(
+            refreshed.fallback_reason,
+            Some(LocalPassRateFallbackReason::SparseEvidence)
+        );
+        assert!((refreshed.combined_pass_rate - 0.10).abs() < 1e-12);
     }
 
     #[test]
