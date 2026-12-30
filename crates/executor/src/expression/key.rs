@@ -4,9 +4,9 @@
 //! Admit scalar working memory and retain owned keys until operator handoff.
 
 use super::{
-    binding_id, binding_property, evaluate_projection_in_graph, Binding, Catalog, ExpressionGraph,
-    ProjectedValue, Projection, Result, RuntimeTaskContext, SortDirection, SortItem, SortKey,
-    Value,
+    binding_has_variable, binding_id, binding_property, evaluate_projection_in_graph, Binding,
+    Catalog, ExpressionGraph, ProjectedValue, Projection, Result, RuntimeTaskContext,
+    SortDirection, SortItem, SortKey, Value,
 };
 use crate::binding::{
     node_memory_bytes, relationship_memory_bytes, value_memory_bytes, SharedGraphRecord,
@@ -226,6 +226,142 @@ fn group_key_value_memory_bytes(value: &GroupKeyValue) -> usize {
         GroupKeyValue::Relationship(relationship) => std::mem::size_of::<GroupKeyValue>()
             .saturating_add(relationship.retained_overhead_bytes())
             .saturating_add(relationship_memory_bytes(relationship)),
+    }
+}
+
+/// Borrowed counterpart of [`GroupKeyValue`] with bit-identical `Hash` and
+/// equality semantics for probing [`GroupKey`] maps without cloning key
+/// payloads (#2341, #1615).
+#[derive(Clone, Copy)]
+pub(crate) enum BorrowedGroupKeyValue<'a> {
+    Value(&'a Value),
+    Int(i64),
+    Node { variable: &'a str, id: u64 },
+    Relationship { variable: &'a str, id: u64 },
+}
+
+impl BorrowedGroupKeyValue<'_> {
+    pub(crate) fn matches(&self, owned: &GroupKeyValue) -> bool {
+        match (*self, owned) {
+            (Self::Value(left), GroupKeyValue::Value(right)) => left == right,
+            (Self::Int(left), GroupKeyValue::Value(Value::Int(right))) => left == *right,
+            (Self::Node { id, .. }, GroupKeyValue::Node(right)) => id == right.id.0,
+            (Self::Relationship { id, .. }, GroupKeyValue::Relationship(right)) => id == right.id.0,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn memory_bytes(&self, binding: Option<&Binding>) -> usize {
+        match *self {
+            Self::Value(value) => value_memory_bytes(value),
+            Self::Int(value) => value_memory_bytes(&Value::Int(value)),
+            Self::Node { variable, .. } => binding
+                .and_then(|b| b.nodes.get_shared_record(variable))
+                .map_or(0, |node| {
+                    std::mem::size_of::<GroupKeyValue>()
+                        .saturating_add(node.retained_overhead_bytes())
+                        .saturating_add(node_memory_bytes(&node))
+                }),
+            Self::Relationship { variable, .. } => binding
+                .and_then(|b| b.relationships.get_shared_record(variable))
+                .map_or(0, |rel| {
+                    std::mem::size_of::<GroupKeyValue>()
+                        .saturating_add(rel.retained_overhead_bytes())
+                        .saturating_add(relationship_memory_bytes(&rel))
+                }),
+        }
+    }
+
+    fn to_owned_accounted(
+        self,
+        binding: Option<&Binding>,
+        allocation: &mut QueryMemoryLease,
+    ) -> Result<GroupKeyValue> {
+        Ok(match self {
+            Self::Value(value) => GroupKeyValue::Value(
+                ProjectedValue::borrowed(value).into_owned_accounted(allocation)?,
+            ),
+            Self::Int(value) => GroupKeyValue::Value(Value::Int(value)),
+            Self::Node { variable, .. } => GroupKeyValue::Node(
+                binding
+                    .and_then(|b| b.nodes.get_shared_record(variable))
+                    .expect("borrowed node key came from binding"),
+            ),
+            Self::Relationship { variable, .. } => GroupKeyValue::Relationship(
+                binding
+                    .and_then(|b| b.relationships.get_shared_record(variable))
+                    .expect("borrowed relationship key came from binding"),
+            ),
+        })
+    }
+
+    fn requires_materialization_checkpoint(self) -> bool {
+        match self {
+            Self::Value(value) => {
+                ProjectedValue::borrowed(value).requires_materialization_checkpoint()
+            }
+            Self::Int(_) | Self::Node { .. } | Self::Relationship { .. } => false,
+        }
+    }
+}
+
+impl Hash for BorrowedGroupKeyValue<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Self::Value(value) => {
+                state.write_u8(u8::MAX);
+                value.hash(state);
+            }
+            Self::Int(value) => {
+                state.write_u8(u8::MAX);
+                Value::Int(value).hash(state);
+            }
+            Self::Node { id, .. } => {
+                state.write_u8(0);
+                state.write_u64(id);
+            }
+            Self::Relationship { id, .. } => {
+                state.write_u8(1);
+                state.write_u64(id);
+            }
+        }
+    }
+}
+
+/// Inline borrowed grouping key covering 0..=4 columns without heap allocation,
+/// hashing bit-identically to `&GroupKey` via `slice::hash`.
+pub(crate) enum BorrowedGroupKey<'a> {
+    Inline {
+        values: [BorrowedGroupKeyValue<'a>; 4],
+        len: usize,
+    },
+    Heap(Vec<BorrowedGroupKeyValue<'a>>),
+}
+
+impl<'a> BorrowedGroupKey<'a> {
+    pub(crate) fn as_slice(&self) -> &[BorrowedGroupKeyValue<'a>] {
+        match self {
+            Self::Inline { values, len } => &values[..*len],
+            Self::Heap(values) => values.as_slice(),
+        }
+    }
+
+    pub(crate) fn matches(&self, owned: &GroupKey) -> bool {
+        let left = self.as_slice();
+        let right = owned.as_slice();
+        left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.matches(r))
+    }
+
+    pub(crate) fn memory_bytes(&self, binding: Option<&Binding>) -> usize {
+        self.as_slice().iter().fold(0usize, |total, value| {
+            total.saturating_add(value.memory_bytes(binding))
+        })
+    }
+}
+
+impl Hash for BorrowedGroupKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
     }
 }
 
@@ -496,64 +632,184 @@ impl KeyMemory {
         Ok(PreparedKey { values, allocation })
     }
 
-    /// Evaluates simple node-property / id / literal grouping keys straight
-    /// from a borrowed resident [`NodeRecord`] without cloning the node's
-    /// labels, property map, or property-name strings (#2341).
-    pub(crate) fn group_by_borrowed_node(
+    /// Evaluates simple node-property / id / literal grouping keys as borrowed
+    /// references without reserving preparation memory or cloning payloads.
+    /// Callers materialize an owned [`GroupKey`] via
+    /// [`Self::materialize_borrowed_group_key`] only on new-group insertion or
+    /// spill.
+    pub(crate) fn borrowed_group_by_node<'a>(
         &self,
-        items: &[Projection],
-        node: &hawdb_storage_contracts::NodeRecord,
+        items: &'a [Projection],
+        node: &'a hawdb_storage_contracts::NodeRecord,
         task_context: Option<&RuntimeTaskContext>,
-    ) -> Result<PreparedKey<GroupKey>> {
+    ) -> Result<BorrowedGroupKey<'a>> {
         runtime_checkpoint(task_context)?;
-        let mut allocation = self.preparation.reserve(
-            items
-                .len()
-                .saturating_mul(std::mem::size_of::<GroupKeyValue>()),
-        )?;
-        fn eval_simple<'a>(
-            expression: &'a ProjectionExpression,
-            node: &'a hawdb_storage_contracts::NodeRecord,
-        ) -> ProjectedValue<'a> {
-            match expression {
+        if items.len() <= 4 {
+            let mut values = [BorrowedGroupKeyValue::Value(&Value::Null); 4];
+            for (slot, item) in values.iter_mut().zip(items) {
+                runtime_checkpoint(task_context)?;
+                *slot = match &item.expression {
+                    ProjectionExpression::Property { property, .. } => node
+                        .properties
+                        .get(property)
+                        .map(BorrowedGroupKeyValue::Value)
+                        .unwrap_or(BorrowedGroupKeyValue::Value(&Value::Null)),
+                    ProjectionExpression::Id { .. } => BorrowedGroupKeyValue::Int(node.id.0 as i64),
+                    ProjectionExpression::Literal(value) => BorrowedGroupKeyValue::Value(value),
+                    _ => {
+                        unreachable!("fused resident node-scan aggregate checks simple expressions")
+                    }
+                };
+            }
+            return Ok(BorrowedGroupKey::Inline {
+                values,
+                len: items.len(),
+            });
+        }
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            runtime_checkpoint(task_context)?;
+            values.push(match &item.expression {
                 ProjectionExpression::Property { property, .. } => node
                     .properties
                     .get(property)
-                    .map(ProjectedValue::borrowed)
-                    .unwrap_or_else(|| ProjectedValue::scalar(Value::Null)),
-                ProjectionExpression::Id { .. } => {
-                    ProjectedValue::scalar(Value::Int(node.id.0 as i64))
-                }
-                ProjectionExpression::Literal(value) => ProjectedValue::borrowed(value),
+                    .map(BorrowedGroupKeyValue::Value)
+                    .unwrap_or(BorrowedGroupKeyValue::Value(&Value::Null)),
+                ProjectionExpression::Id { .. } => BorrowedGroupKeyValue::Int(node.id.0 as i64),
+                ProjectionExpression::Literal(value) => BorrowedGroupKeyValue::Value(value),
                 _ => unreachable!("fused resident node-scan aggregate checks simple expressions"),
-            }
+            });
         }
-        let values = match items {
+        Ok(BorrowedGroupKey::Heap(values))
+    }
+
+    /// Evaluates simple grouping keys (`Variable` entity identity, `Column`,
+    /// `Property`, `Id`, `Literal`) without cloning payloads or reserving
+    /// preparation memory. Returns `Ok(None)` when any key requires expression
+    /// evaluation (or legacy map-key mode is active in tests) so callers fall
+    /// back cleanly to [`Self::group_by_identity`].
+    pub(crate) fn try_borrowed_group_by_identity<'a>(
+        &self,
+        items: &'a [Projection],
+        binding: &'a Binding,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<Option<BorrowedGroupKey<'a>>> {
+        #[cfg(test)]
+        if LEGACY_MAP_KEYS.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        runtime_checkpoint(task_context)?;
+        let eval_borrowed =
+            |expression: &'a ProjectionExpression| -> Option<BorrowedGroupKeyValue<'a>> {
+                match expression {
+                    ProjectionExpression::Variable { variable } => binding
+                        .nodes
+                        .get(variable)
+                        .map(|node| BorrowedGroupKeyValue::Node {
+                            variable: variable.as_str(),
+                            id: node.id.0,
+                        })
+                        .or_else(|| {
+                            binding.relationships.get(variable).map(|rel| {
+                                BorrowedGroupKeyValue::Relationship {
+                                    variable: variable.as_str(),
+                                    id: rel.id.0,
+                                }
+                            })
+                        }),
+                    ProjectionExpression::Column(name) => {
+                        binding.values.get(name).map(BorrowedGroupKeyValue::Value)
+                    }
+                    ProjectionExpression::Property { variable, property } => {
+                        // Mirror evaluate_scoped's require_variable(binding, variable)?
+                        // (binding_declares_variable) so undeclared variables fall back
+                        // and raise the exact execution error instead of returning Null.
+                        if !binding_has_variable(binding, variable)
+                            && binding.values.get(variable) != Some(&Value::Null)
+                        {
+                            return None;
+                        }
+                        Some(
+                            binding_property(binding, variable, property)
+                                .map(BorrowedGroupKeyValue::Value)
+                                .unwrap_or(BorrowedGroupKeyValue::Value(&Value::Null)),
+                        )
+                    }
+                    ProjectionExpression::Id { variable } => match binding_id(binding, variable) {
+                        Some(Value::Int(id)) => Some(BorrowedGroupKeyValue::Int(id)),
+                        // OPTIONAL MATCH binds an unmatched entity variable to Value::Null
+                        // in binding.values without adding it to nodes/relationships.
+                        None if binding.values.get(variable) == Some(&Value::Null)
+                            && !binding_has_variable(binding, variable) =>
+                        {
+                            Some(BorrowedGroupKeyValue::Value(&Value::Null))
+                        }
+                        _ => None,
+                    },
+                    ProjectionExpression::Literal(value) => {
+                        Some(BorrowedGroupKeyValue::Value(value))
+                    }
+                    _ => None,
+                }
+            };
+        if items.len() <= 4 {
+            let mut values = [BorrowedGroupKeyValue::Value(&Value::Null); 4];
+            for (slot, item) in values.iter_mut().zip(items) {
+                let Some(value) = eval_borrowed(&item.expression) else {
+                    return Ok(None);
+                };
+                *slot = value;
+            }
+            return Ok(Some(BorrowedGroupKey::Inline {
+                values,
+                len: items.len(),
+            }));
+        }
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(value) = eval_borrowed(&item.expression) else {
+                return Ok(None);
+            };
+            values.push(value);
+        }
+        Ok(Some(BorrowedGroupKey::Heap(values)))
+    }
+
+    /// Materializes a borrowed grouping key into an accounted owned [`GroupKey`]
+    /// only when inserting a new group or spilling a row after eviction.
+    pub(crate) fn materialize_borrowed_group_key(
+        &self,
+        borrowed: &BorrowedGroupKey<'_>,
+        binding: Option<&Binding>,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<PreparedKey<GroupKey>> {
+        runtime_checkpoint(task_context)?;
+        let slice = borrowed.as_slice();
+        let mut allocation = self.preparation.reserve(
+            slice
+                .len()
+                .saturating_mul(std::mem::size_of::<GroupKeyValue>()),
+        )?;
+        let values = match slice {
             [] => GroupKey::Empty,
-            [item] => {
-                runtime_checkpoint(task_context)?;
-                let value = eval_simple(&item.expression, node);
-                if value.requires_materialization_checkpoint() {
+            [single] => {
+                if single.requires_materialization_checkpoint() {
                     runtime_checkpoint(task_context)?;
                 }
-                let key = GroupKeyValue::Value(value.into_owned_accounted(&mut allocation)?);
+                let owned = single.to_owned_accounted(binding, &mut allocation)?;
                 run_after_key_test_hook();
-                GroupKey::Single(key)
+                GroupKey::Single(owned)
             }
-            _ => {
-                let mut values = Vec::with_capacity(items.len());
-                for item in items {
-                    runtime_checkpoint(task_context)?;
-                    let value = eval_simple(&item.expression, node);
+            many => {
+                let mut owned = Vec::with_capacity(many.len());
+                for value in many {
                     if value.requires_materialization_checkpoint() {
                         runtime_checkpoint(task_context)?;
                     }
-                    values.push(GroupKeyValue::Value(
-                        value.into_owned_accounted(&mut allocation)?,
-                    ));
+                    owned.push(value.to_owned_accounted(binding, &mut allocation)?);
                     run_after_key_test_hook();
                 }
-                GroupKey::Many(values)
+                GroupKey::Many(owned)
             }
         };
         runtime_checkpoint(task_context)?;
@@ -1081,5 +1337,205 @@ mod tests {
             long_rel_bytes - short_rel_bytes,
             long_name.len() - short_name.len()
         );
+    }
+
+    #[test]
+    fn borrowed_group_key_matches_owned_hash_and_eq_across_all_value_kinds() {
+        use hawdb_core::Decimal;
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let hasher = RandomState::new();
+        let samples = [
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(1.0),
+            Value::Float(f64::NAN),
+            Value::Decimal(Decimal::new(100, 2).unwrap()),
+            Value::String("alpha".into()),
+            Value::Binary(vec![1, 2, 3]),
+            Value::List(vec![Value::Int(1), Value::String("x".into())]),
+            Value::Map(BTreeMap::from([("k".into(), Value::Int(42))])),
+        ];
+        // Single-column parity + exact cross-type non-equivalence.
+        for (i, left) in samples.iter().enumerate() {
+            let owned_left = GroupKey::Single(GroupKeyValue::Value(left.clone()));
+            let borrowed_left = BorrowedGroupKey::Inline {
+                values: [
+                    BorrowedGroupKeyValue::Value(left),
+                    BorrowedGroupKeyValue::Value(&Value::Null),
+                    BorrowedGroupKeyValue::Value(&Value::Null),
+                    BorrowedGroupKeyValue::Value(&Value::Null),
+                ],
+                len: 1,
+            };
+            assert!(
+                borrowed_left.matches(&owned_left),
+                "self-match failed at {i}"
+            );
+            assert_eq!(
+                hasher.hash_one(&borrowed_left),
+                hasher.hash_one(&owned_left),
+                "hash mismatch at {i}: {left:?}"
+            );
+            for (j, right) in samples.iter().enumerate() {
+                let owned_right = GroupKey::Single(GroupKeyValue::Value(right.clone()));
+                assert_eq!(
+                    borrowed_left.matches(&owned_right),
+                    owned_left == owned_right,
+                    "eq mismatch ({i},{j}): {left:?} vs {right:?}"
+                );
+            }
+        }
+        // Int variant parity.
+        let owned_int = GroupKey::Single(GroupKeyValue::Value(Value::Int(99)));
+        let borrowed_int = BorrowedGroupKey::Inline {
+            values: [
+                BorrowedGroupKeyValue::Int(99),
+                BorrowedGroupKeyValue::Value(&Value::Null),
+                BorrowedGroupKeyValue::Value(&Value::Null),
+                BorrowedGroupKeyValue::Value(&Value::Null),
+            ],
+            len: 1,
+        };
+        assert!(borrowed_int.matches(&owned_int));
+        assert_eq!(hasher.hash_one(&borrowed_int), hasher.hash_one(&owned_int));
+
+        // 0-column and 5-column (heap) composite keys match GroupKey.
+        let empty_owned = GroupKey::Empty;
+        let empty_borrowed = BorrowedGroupKey::Inline {
+            values: [BorrowedGroupKeyValue::Value(&Value::Null); 4],
+            len: 0,
+        };
+        assert!(empty_borrowed.matches(&empty_owned));
+        assert_eq!(
+            hasher.hash_one(&empty_borrowed),
+            hasher.hash_one(&empty_owned)
+        );
+
+        let five_owned = GroupKey::from_vec(
+            samples[..5]
+                .iter()
+                .cloned()
+                .map(GroupKeyValue::Value)
+                .collect(),
+        );
+        let five_borrowed = BorrowedGroupKey::Heap(
+            samples[..5]
+                .iter()
+                .map(BorrowedGroupKeyValue::Value)
+                .collect(),
+        );
+        assert!(five_borrowed.matches(&five_owned));
+        assert_eq!(
+            hasher.hash_one(&five_borrowed),
+            hasher.hash_one(&five_owned)
+        );
+    }
+
+    #[test]
+    fn borrowed_group_key_matches_missing_column_variable_and_optional_null_id_semantics() {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let budget = NonZeroUsize::new(4096).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let retained = ledger.account(QueryMemoryClass::BlockingState, "retained", budget);
+        let memory = KeyMemory::new(
+            &retained,
+            budget,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+            "evaluation",
+            "keys",
+        );
+        let catalog = Catalog::default();
+        let empty_binding = Binding::values(Default::default());
+        let non_null_scalar_binding =
+            Binding::values(std::iter::once(("n".to_string(), Value::Int(1))).collect());
+        let optional_null_binding =
+            Binding::values(std::iter::once(("n".to_string(), Value::Null)).collect());
+
+        let missing_col = [Projection {
+            expression: ProjectionExpression::Column("missing".into()),
+            name: "c".into(),
+        }];
+        assert!(memory
+            .try_borrowed_group_by_identity(&missing_col, &empty_binding, None)
+            .unwrap()
+            .is_none());
+        let col_err = memory
+            .group_by_identity(&missing_col, &catalog, &empty_binding, None, None)
+            .err()
+            .expect("expected missing column error")
+            .to_string();
+        assert!(
+            col_err.contains("missing column 'missing' during projection"),
+            "unexpected error: {col_err}"
+        );
+
+        let missing_prop = [Projection {
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "p".into(),
+            },
+            name: "p".into(),
+        }];
+        for binding in [&empty_binding, &non_null_scalar_binding] {
+            assert!(memory
+                .try_borrowed_group_by_identity(&missing_prop, binding, None)
+                .unwrap()
+                .is_none());
+            let prop_err = memory
+                .group_by_identity(&missing_prop, &catalog, binding, None, None)
+                .err()
+                .expect("expected missing variable error")
+                .to_string();
+            assert!(
+                prop_err.contains("missing variable 'n' during projection"),
+                "unexpected error: {prop_err}"
+            );
+        }
+
+        let missing_id = [Projection {
+            expression: ProjectionExpression::Id {
+                variable: "n".into(),
+            },
+            name: "id".into(),
+        }];
+        for binding in [&empty_binding, &non_null_scalar_binding] {
+            assert!(memory
+                .try_borrowed_group_by_identity(&missing_id, binding, None)
+                .unwrap()
+                .is_none());
+            let id_err = memory
+                .group_by_identity(&missing_id, &catalog, binding, None, None)
+                .err()
+                .expect("expected missing variable error")
+                .to_string();
+            assert!(
+                id_err.contains("missing variable 'n' during projection"),
+                "unexpected error: {id_err}"
+            );
+        }
+
+        let hasher = RandomState::new();
+        for items in [&missing_id[..], &missing_prop[..]] {
+            let borrowed = memory
+                .try_borrowed_group_by_identity(items, &optional_null_binding, None)
+                .unwrap()
+                .expect("OPTIONAL MATCH Value::Null binding must take borrowed fast path");
+            let owned = memory
+                .group_by_identity(items, &catalog, &optional_null_binding, None, None)
+                .unwrap();
+            assert!(borrowed.matches(&owned.values));
+            assert_eq!(hasher.hash_one(&borrowed), hasher.hash_one(&owned.values));
+            drop(owned);
+        }
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

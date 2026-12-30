@@ -158,26 +158,60 @@ impl RelationalSortKey {
     fn compare(&self, other: &Self) -> Ordering {
         debug_assert_eq!(self.direction, other.direction);
         debug_assert_eq!(self.nulls, other.nulls);
-        let left_null = matches!(self.value, RelationalValue::Null);
-        let right_null = matches!(other.value, RelationalValue::Null);
-        if left_null || right_null {
-            let nulls_first = match self.nulls {
-                SqlNullOrder::First => true,
-                SqlNullOrder::Last => false,
-                SqlNullOrder::DialectDefault => self.direction == SqlOrderDirection::Desc,
-            };
-            return match (left_null, right_null, nulls_first) {
-                (true, true, _) => Ordering::Equal,
-                (true, false, true) | (false, true, false) => Ordering::Less,
-                (true, false, false) | (false, true, true) => Ordering::Greater,
-                (false, false, _) => unreachable!("null branch requires at least one null"),
-            };
-        }
-        match self.direction {
-            SqlOrderDirection::Asc => self.value.cmp(&other.value),
-            SqlOrderDirection::Desc => self.value.cmp(&other.value).reverse(),
-        }
+        compare_sort_values(&self.value, &other.value, self.direction, self.nulls)
     }
+}
+
+fn compare_sort_values(
+    left: &RelationalValue,
+    right: &RelationalValue,
+    direction: SqlOrderDirection,
+    nulls: SqlNullOrder,
+) -> Ordering {
+    let left_null = matches!(left, RelationalValue::Null);
+    let right_null = matches!(right, RelationalValue::Null);
+    if left_null || right_null {
+        let nulls_first = match nulls {
+            SqlNullOrder::First => true,
+            SqlNullOrder::Last => false,
+            SqlNullOrder::DialectDefault => direction == SqlOrderDirection::Desc,
+        };
+        return match (left_null, right_null, nulls_first) {
+            (true, true, _) => Ordering::Equal,
+            (true, false, true) | (false, true, false) => Ordering::Less,
+            (true, false, false) | (false, true, true) => Ordering::Greater,
+            (false, false, _) => unreachable!("null branch requires at least one null"),
+        };
+    }
+    match direction {
+        SqlOrderDirection::Asc => left.cmp(right),
+        SqlOrderDirection::Desc => left.cmp(right).reverse(),
+    }
+}
+
+fn cloned_relational_key_allocated_bytes(key: &RelationalKey) -> usize {
+    key.0
+        .len()
+        .saturating_mul(std::mem::size_of::<RelationalValue>())
+        .saturating_add(
+            key.0
+                .iter()
+                .map(|value| match value {
+                    RelationalValue::Text(value) => value.len(),
+                    RelationalValue::Bytea(value) => value.len(),
+                    RelationalValue::Vector(value) => value.encoded().len(),
+                    RelationalValue::Null
+                    | RelationalValue::Boolean(_)
+                    | RelationalValue::BigInt(_)
+                    | RelationalValue::DoublePrecision(_)
+                    | RelationalValue::Decimal(_)
+                    | RelationalValue::Uuid(_)
+                    | RelationalValue::Timestamp(_)
+                    | RelationalValue::TimestampTz(_)
+                    | RelationalValue::Overflow(_) => 0,
+                })
+                .sum::<usize>(),
+        )
 }
 
 impl RelationalSortRecord {
@@ -190,6 +224,57 @@ impl RelationalSortRecord {
 
     pub fn into_locator(self) -> RelationalRowSetLocator {
         self.locator
+    }
+
+    /// Compares borrowed sort values against `other` in sort order without
+    /// cloning values or building a [`RelationalRowSetLocator`].
+    ///
+    /// Returns [`Ordering::Less`] when `sort_values` orders strictly before `other`.
+    pub fn compare_borrowed(
+        sort_values: &[&RelationalValue],
+        specs: &[(SqlOrderDirection, SqlNullOrder)],
+        other: &Self,
+    ) -> Ordering {
+        debug_assert_eq!(sort_values.len(), specs.len());
+        for ((value, &(direction, nulls)), right) in
+            sort_values.iter().zip(specs).zip(&other.sort_keys)
+        {
+            debug_assert_eq!(direction, right.direction);
+            debug_assert_eq!(nulls, right.nulls);
+            let ordering = compare_sort_values(value, &right.value, direction, nulls);
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        sort_values.len().cmp(&other.sort_keys.len())
+    }
+
+    /// Returns the exact [`ExternalOrderRecord::memory_bytes`] a record built
+    /// by cloning `sort_values` and `primary_keys` will report.
+    pub fn estimated_memory_bytes_borrowed(
+        sort_values: &[&RelationalValue],
+        primary_keys: &[Option<&RelationalKey>],
+    ) -> usize {
+        let sort_key_bytes = sort_values.iter().fold(0usize, |total, value| {
+            total
+                .saturating_add(std::mem::size_of::<RelationalSortKey>())
+                .saturating_add(value.estimated_payload_bytes())
+        });
+        let locator_bytes = primary_keys.iter().fold(
+            std::mem::size_of::<RelationalRowSetLocator>().saturating_add(
+                primary_keys
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Option<RelationalRowLocator>>()),
+            ),
+            |total, key| {
+                key.map_or(total, |key| {
+                    total.saturating_add(cloned_relational_key_allocated_bytes(key))
+                })
+            },
+        );
+        std::mem::size_of::<Self>()
+            .saturating_add(sort_key_bytes)
+            .saturating_add(locator_bytes)
     }
 }
 
@@ -900,6 +985,89 @@ mod tests {
             explicit_first.compare(&explicit_first_value),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn borrowed_compare_and_memory_estimate_match_owned_sort_record() {
+        let mut oversized_text = String::with_capacity(64);
+        oversized_text.push_str("abc");
+        let mut oversized_bytes = Vec::with_capacity(48);
+        oversized_bytes.extend_from_slice(&[1, 2, 3, 4]);
+        let uuid = hawdb_core::Uuid::from_bytes([7u8; 16]);
+        let decimal = hawdb_core::Decimal::new(12345, 2).unwrap();
+        let ts = 42i128.into();
+        let key = RelationalKey(vec![
+            RelationalValue::Boolean(true),
+            RelationalValue::BigInt(9),
+            RelationalValue::DoublePrecision(-0.0),
+            RelationalValue::Decimal(decimal),
+            RelationalValue::Text(oversized_text),
+            RelationalValue::Bytea(oversized_bytes),
+            RelationalValue::Uuid(uuid),
+            RelationalValue::Timestamp(ts),
+        ]);
+        let empty_key = RelationalKey(Vec::new());
+        let values = [
+            RelationalValue::Null,
+            RelationalValue::DoublePrecision(f64::NAN),
+            RelationalValue::DoublePrecision(-0.0),
+            RelationalValue::DoublePrecision(0.0),
+            RelationalValue::Decimal(decimal),
+            RelationalValue::Text("sort-me".to_string()),
+            RelationalValue::Bytea(vec![9, 8, 7]),
+            RelationalValue::BigInt(12),
+        ];
+        let specs = [
+            (SqlOrderDirection::Desc, SqlNullOrder::DialectDefault),
+            (SqlOrderDirection::Asc, SqlNullOrder::Last),
+            (SqlOrderDirection::Asc, SqlNullOrder::First),
+            (SqlOrderDirection::Desc, SqlNullOrder::First),
+            (SqlOrderDirection::Asc, SqlNullOrder::DialectDefault),
+            (SqlOrderDirection::Desc, SqlNullOrder::Last),
+            (SqlOrderDirection::Asc, SqlNullOrder::Last),
+            (SqlOrderDirection::Desc, SqlNullOrder::DialectDefault),
+        ];
+        let borrowed_values = values.iter().collect::<Vec<_>>();
+        let primary_keys = [Some(&key), None, Some(&empty_key)];
+        let estimated =
+            RelationalSortRecord::estimated_memory_bytes_borrowed(&borrowed_values, &primary_keys);
+        let owned = RelationalSortRecord::new(
+            values
+                .iter()
+                .zip(specs)
+                .map(|(value, (direction, nulls))| {
+                    RelationalSortKey::new(value.clone(), direction, nulls).unwrap()
+                })
+                .collect(),
+            RelationalRowSetLocator::new(vec![
+                Some(RelationalRowLocator::new(0, key.clone())),
+                None,
+                Some(RelationalRowLocator::new(2, empty_key)),
+            ]),
+        );
+        assert_eq!(estimated, owned.memory_bytes());
+        assert_eq!(
+            RelationalSortRecord::compare_borrowed(&borrowed_values, &specs, &owned),
+            Ordering::Equal
+        );
+
+        let mut other_values = values.clone();
+        other_values[0] = RelationalValue::BigInt(1);
+        let other = RelationalSortRecord::new(
+            other_values
+                .iter()
+                .zip(specs)
+                .map(|(value, (direction, nulls))| {
+                    RelationalSortKey::new(value.clone(), direction, nulls).unwrap()
+                })
+                .collect(),
+            RelationalRowSetLocator::new(Vec::new()),
+        );
+        assert_eq!(
+            RelationalSortRecord::compare_borrowed(&borrowed_values, &specs, &other),
+            owned.compare(&other)
+        );
+        assert_eq!(owned.compare(&other), Ordering::Less);
     }
 
     fn locator_schema(

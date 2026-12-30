@@ -161,7 +161,7 @@ impl DiskAnnResumableCursor {
             .saturating_mul(std::mem::size_of::<u64>())
             .saturating_mul(2);
         let allowlist_bytes = allowed_ids.as_ref().map_or(0, |ids| {
-            ids.len().saturating_mul(std::mem::size_of::<u64>())
+            ids.capacity().saturating_mul(std::mem::size_of::<u64>())
         });
         let query_bytes = query.len().saturating_mul(std::mem::size_of::<f32>());
         let base_bytes = bitset_bytes
@@ -202,29 +202,97 @@ impl DiskAnnResumableCursor {
             return Ok(cursor);
         }
 
+        let mut seed_budget_stopped = false;
         if let Some(entry) = graph.entry_point() {
-            cursor.visit_node(graph, &prepared, entry, task)?;
+            if cursor.can_admit_visit() {
+                cursor.visit_node(graph, &prepared, entry, task)?;
+            } else {
+                seed_budget_stopped = true;
+            }
         }
         // When an allowlist is supplied on a sorted-ID graph, also seed a small
-        // deterministic sample of eligible ordinals so disconnected filtered
-        // regions remain reachable even if the entry point lies far away.
-        if graph.ids_are_sorted()
-            && let Some(allowed) = cursor.allowed_ids.clone()
+        // deterministic sample of eligible ordinals using a fixed stack buffer
+        // (avoiding a full temporary clone of `allowed_ids`) so disconnected
+        // filtered regions remain reachable even if the entry point lies far away.
+        if !seed_budget_stopped
+            && graph.ids_are_sorted()
+            && let Some(allowed) = cursor.allowed_ids.as_deref()
         {
             let seed_budget = 8usize.min(allowed.len());
             let stride = (allowed.len() / seed_budget).max(1);
+            let mut seeds = [0u64; 8];
+            let mut seed_count = 0usize;
             let mut idx = 0usize;
-            while idx < allowed.len() && cursor.stats.visited_nodes < cursor.options.max_visited {
+            while idx < allowed.len() && seed_count < seed_budget {
+                seeds[seed_count] = allowed[idx];
+                seed_count += 1;
+                idx = idx.saturating_add(stride);
+            }
+            for &target_id in &seeds[..seed_count] {
+                if cursor.stats.visited_nodes >= cursor.options.max_visited {
+                    break;
+                }
+                if !cursor.can_admit_visit() {
+                    seed_budget_stopped = true;
+                    break;
+                }
                 checkpoint(task)?;
-                let target_id = allowed[idx];
                 if let Some(ord) = binary_search_ordinal_by_id(graph, target_id)? {
                     cursor.visit_node(graph, &prepared, ord, task)?;
                 }
-                idx = idx.saturating_add(stride);
             }
         }
         cursor.record_peak_bytes();
+        if seed_budget_stopped && cursor.ready.is_empty() && cursor.frontier.is_empty() {
+            cursor.stats.budget_stopped = true;
+            cursor.terminal_status = Some(DiskAnnCursorBatchStatus::BudgetStopped);
+        }
         Ok(cursor)
+    }
+
+    /// Updates the effective working-memory cap for subsequent advances so
+    /// multi-layer coordinators can enforce a shared aggregate budget across
+    /// concurrently open layer cursors (#2965).
+    pub fn set_max_working_bytes(&mut self, max_working_bytes: usize) {
+        self.options.max_working_bytes = max_working_bytes;
+    }
+
+    fn projected_heap_growth_bytes(len: usize, cap: usize) -> usize {
+        if len < cap {
+            0
+        } else {
+            let next_cap = if cap == 0 { 4 } else { cap.saturating_mul(2) };
+            next_cap
+                .saturating_sub(cap)
+                .saturating_mul(std::mem::size_of::<Reverse<CursorNode>>())
+        }
+    }
+
+    fn can_admit_visit(&self) -> bool {
+        let frontier_growth = if self.frontier.len() < self.options.max_frontier_entries {
+            Self::projected_heap_growth_bytes(self.frontier.len(), self.frontier.capacity())
+        } else {
+            0
+        };
+        let ready_growth =
+            Self::projected_heap_growth_bytes(self.ready.len(), self.ready.capacity());
+        // Reserve room for lazy distance scratch allocation before the first
+        // distance comparison; once a comparison has run, `allocated_bytes()`
+        // reflects the provider's actual scratch footprint (0 for f32).
+        let scratch_growth = if self.stats.distance_comparisons == 0
+            && self.distance_scratch.allocated_bytes() == 0
+        {
+            self.dimension.saturating_mul(
+                std::mem::size_of::<f32>().saturating_add(std::mem::size_of::<u32>()),
+            )
+        } else {
+            0
+        };
+        self.current_working_bytes()
+            .saturating_add(frontier_growth)
+            .saturating_add(ready_growth)
+            .saturating_add(scratch_growth)
+            <= self.options.max_working_bytes
     }
 
     pub fn snapshot_identity(&self) -> &str {
@@ -301,9 +369,7 @@ impl DiskAnnResumableCursor {
             // lookahead buffer (or until the frontier exhausts / hits budget).
             while self.ready.len() < target_ready_buffer && !self.frontier.is_empty() {
                 checkpoint(task)?;
-                if self.stats.visited_nodes >= self.options.max_visited
-                    || self.current_working_bytes() >= self.options.max_working_bytes
-                {
+                if self.stats.visited_nodes >= self.options.max_visited || !self.can_admit_visit() {
                     hit_budget_stop = true;
                     break;
                 }
@@ -323,7 +389,7 @@ impl DiskAnnResumableCursor {
                         continue;
                     }
                     if self.stats.visited_nodes >= self.options.max_visited
-                        || self.current_working_bytes() >= self.options.max_working_bytes
+                        || !self.can_admit_visit()
                     {
                         hit_budget_stop = true;
                         break;

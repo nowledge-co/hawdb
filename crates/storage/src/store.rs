@@ -244,7 +244,7 @@ use hawdb_storage::graph_constraints::{
     validate_relationship_property_exists_constraints_for_records,
     validate_relationship_record_constraints, validate_relationship_unique_constraints,
     validate_unique_constraints, validate_unique_property, validate_unique_relationship_property,
-    wal_ops_touched_records,
+    wal_ops_are_pure_data, wal_ops_touched_records,
 };
 use hawdb_storage::graph_index_metrics::GraphIndexReadMetrics;
 #[doc(hidden)]

@@ -24,9 +24,22 @@ use crate::store::{
     WAL_BINARY_FILE_HEADER_BYTES,
 };
 use crate::wal::binary::{
-    encode_binary_wal_batch, encode_binary_wal_single, split_encoded_batch_into_chunks,
+    encode_binary_wal_batch_into, encode_binary_wal_single_into, split_encoded_batch_into_chunks,
     EncodedWalCommit,
 };
+use crate::wal::frame::frame_binary_wal_record_into;
+
+/// Upper bound on each reusable WAL encoding/framing scratch buffer retained
+/// on [`DurableStore`] (#2161). Oversized operations are dropped immediately
+/// on return so they never pin resident memory.
+const MAX_RETAINED_WAL_SCRATCH_BYTES: usize = 2 * 1024 * 1024;
+
+fn restore_wal_scratch(slot: &mut Vec<u8>, mut buffer: Vec<u8>) {
+    if buffer.capacity() <= MAX_RETAINED_WAL_SCRATCH_BYTES {
+        buffer.clear();
+        *slot = buffer;
+    }
+}
 use hawdb_core::{WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError};
 use hawdb_storage::{
     config::DurabilityPolicy,
@@ -322,19 +335,32 @@ impl DurableStore {
         op: &WalOp,
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
-        let payload =
-            encode_binary_wal_single(self.next_lsn, op, self.wal_commit_epoch.saturating_add(1))?;
-        if self
-            .max_record_bytes
-            .is_some_and(|limit| payload.len() > limit)
-        {
-            return Err(wal_record_limit(
-                WalRecordLimit::RecordBytes,
-                payload.len(),
-                self.max_record_bytes.unwrap_or_default(),
-            ));
-        }
-        self.append_encoded_records(&[payload], 1, pressure_signals)
+        let mut payload = std::mem::take(&mut self.wal_payload_scratch);
+        let encode_result = encode_binary_wal_single_into(
+            self.next_lsn,
+            op,
+            self.wal_commit_epoch.saturating_add(1),
+            &mut payload,
+        );
+        let result = match encode_result {
+            Err(error) => Err(error),
+            Ok(()) => {
+                if self
+                    .max_record_bytes
+                    .is_some_and(|limit| payload.len() > limit)
+                {
+                    Err(wal_record_limit(
+                        WalRecordLimit::RecordBytes,
+                        payload.len(),
+                        self.max_record_bytes.unwrap_or_default(),
+                    ))
+                } else {
+                    self.append_single_encoded_record(&payload, 1, pressure_signals)
+                }
+            }
+        };
+        restore_wal_scratch(&mut self.wal_payload_scratch, payload);
+        result
     }
 
     pub(in crate::store) fn append_batch(
@@ -353,8 +379,27 @@ impl DurableStore {
                 self.max_batch_operations.unwrap_or_default(),
             ));
         }
-        let payload =
-            encode_binary_wal_batch(self.next_lsn, ops, self.wal_commit_epoch.saturating_add(1))?;
+        let mut payload = std::mem::take(&mut self.wal_payload_scratch);
+        if let Err(error) = encode_binary_wal_batch_into(
+            self.next_lsn,
+            ops,
+            self.wal_commit_epoch.saturating_add(1),
+            &mut payload,
+        ) {
+            restore_wal_scratch(&mut self.wal_payload_scratch, payload);
+            return Err(error);
+        }
+        if self
+            .max_record_bytes
+            .is_none_or(|limit| payload.len() <= limit)
+        {
+            let result =
+                self.append_single_encoded_record(&payload, operation_count, pressure_signals);
+            restore_wal_scratch(&mut self.wal_payload_scratch, payload);
+            return result;
+        }
+        // Oversized payloads take the chunking path, which consumes and drops
+        // `payload` without pinning its capacity in `wal_payload_scratch`.
         self.append_encoded_batch(payload, operation_count, pressure_signals)
     }
 
@@ -399,6 +444,28 @@ impl DurableStore {
         }
     }
 
+    fn append_single_encoded_record(
+        &mut self,
+        payload: &[u8],
+        operation_count: usize,
+        pressure_signals: StoragePressureSignals,
+    ) -> Result<()> {
+        let position = self
+            .wal_bytes
+            .saturating_sub(WAL_BINARY_FILE_HEADER_BYTES as u64);
+        let mut framed = std::mem::take(&mut self.wal_frame_scratch);
+        frame_binary_wal_record_into(self.wal_generation, payload, position, &mut framed);
+        let total_record_bytes = framed.len();
+        let result = self.write_framed_records(
+            &[framed.as_slice()],
+            total_record_bytes,
+            operation_count,
+            pressure_signals,
+        );
+        restore_wal_scratch(&mut self.wal_frame_scratch, framed);
+        result
+    }
+
     fn append_encoded_records(
         &mut self,
         payloads: &[Vec<u8>],
@@ -406,11 +473,13 @@ impl DurableStore {
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
         debug_assert!(!payloads.is_empty());
-        let initial_header_bytes = if self.wal_bytes == 0 {
-            WAL_BINARY_FILE_HEADER_BYTES as u64
-        } else {
-            0
-        };
+        if payloads.len() == 1 {
+            return self.append_single_encoded_record(
+                &payloads[0],
+                operation_count,
+                pressure_signals,
+            );
+        }
         let mut position = self
             .wal_bytes
             .saturating_sub(WAL_BINARY_FILE_HEADER_BYTES as u64);
@@ -422,6 +491,27 @@ impl DurableStore {
             total_record_bytes = total_record_bytes.saturating_add(framed.len());
             framed_records.push(framed);
         }
+        let slices: Vec<&[u8]> = framed_records.iter().map(Vec::as_slice).collect();
+        self.write_framed_records(
+            &slices,
+            total_record_bytes,
+            operation_count,
+            pressure_signals,
+        )
+    }
+
+    fn write_framed_records(
+        &mut self,
+        framed_records: &[&[u8]],
+        total_record_bytes: usize,
+        operation_count: usize,
+        pressure_signals: StoragePressureSignals,
+    ) -> Result<()> {
+        let initial_header_bytes = if self.wal_bytes == 0 {
+            WAL_BINARY_FILE_HEADER_BYTES as u64
+        } else {
+            0
+        };
         let started = std::time::Instant::now();
         let record_bytes = total_record_bytes as u64;
         let byte_count = record_bytes.saturating_add(initial_header_bytes);
@@ -488,7 +578,7 @@ impl DurableStore {
                                 .unwrap_or(total_record_bytes / 2)
                                 .min(total_record_bytes);
                             let mut remaining = cut;
-                            for framed in &framed_records {
+                            for framed in framed_records {
                                 if remaining == 0 {
                                     break;
                                 }
@@ -509,7 +599,7 @@ impl DurableStore {
                             )
                         ) {
                             let mut remaining = total_record_bytes / 2;
-                            for framed in &framed_records {
+                            for framed in framed_records {
                                 if remaining == 0 {
                                     break;
                                 }
@@ -527,7 +617,7 @@ impl DurableStore {
                             );
                         }
                     }
-                    for framed in &framed_records {
+                    for framed in framed_records {
                         writer.write_all(framed)?;
                     }
                     Ok(())
@@ -2376,5 +2466,31 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_scratch_retains_within_cap_and_drops_oversized_buffers() {
+        let mut slot = Vec::new();
+        let mut normal = Vec::with_capacity(1024);
+        normal.extend_from_slice(&[1, 2, 3, 4]);
+        let normal_ptr = normal.as_ptr();
+        restore_wal_scratch(&mut slot, normal);
+        assert!(slot.is_empty());
+        assert_eq!(slot.capacity(), 1024);
+        assert_eq!(slot.as_ptr(), normal_ptr);
+
+        let mut oversized = Vec::with_capacity(MAX_RETAINED_WAL_SCRATCH_BYTES + 1024);
+        oversized.push(7);
+        restore_wal_scratch(&mut slot, oversized);
+        assert!(slot.is_empty());
+        assert_eq!(slot.capacity(), 1024);
+        assert_eq!(slot.as_ptr(), normal_ptr);
+
+        let mut empty_slot = Vec::new();
+        let mut oversized2 = Vec::with_capacity(MAX_RETAINED_WAL_SCRATCH_BYTES + 1024);
+        oversized2.push(9);
+        restore_wal_scratch(&mut empty_slot, oversized2);
+        assert!(empty_slot.is_empty());
+        assert_eq!(empty_slot.capacity(), 0);
     }
 }

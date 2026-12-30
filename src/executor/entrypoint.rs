@@ -280,7 +280,37 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
                 output.emit_borrowed(row)?;
                 Ok(BatchControl::Continue)
             },
-        );
+        )
+        .or_else(|| {
+            hawdb_executor::batch::try_stream_distinct_compact_rows(
+                batch_plan,
+                batch_context,
+                execution_limit,
+                &mut |row| {
+                    match row {
+                        hawdb_executor::batch::DistinctOutputRow::OwnedProjected {
+                            columns,
+                            values,
+                        } => output.emit_owned_projected(columns, values)?,
+                        hawdb_executor::batch::DistinctOutputRow::Map(values) => {
+                            output.emit(hawdb_executor::binding::Binding::values(values))?
+                        }
+                    }
+                    Ok(BatchControl::Continue)
+                },
+            )
+        })
+        .or_else(|| {
+            hawdb_executor::batch::try_stream_projection_output_rows(
+                batch_plan,
+                batch_context,
+                execution_limit,
+                &mut |row| {
+                    output.emit_borrowed(row)?;
+                    Ok(BatchControl::Continue)
+                },
+            )
+        });
         if let Some(result) = native {
             result?;
         } else {

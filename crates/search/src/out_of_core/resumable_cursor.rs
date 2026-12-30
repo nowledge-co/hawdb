@@ -201,6 +201,46 @@ fn distance_from_ranking_score(
     }
 }
 
+#[cfg(feature = "vector-search")]
+fn seen_logical_ids_bytes(seen: &BTreeSet<String>) -> usize {
+    seen.iter()
+        .map(|id| id.len().saturating_add(32))
+        .fold(0usize, usize::saturating_add)
+}
+
+#[cfg(feature = "vector-search")]
+fn overlay_candidates_bytes(overlay_pending: &[ResumableVectorCandidate]) -> usize {
+    overlay_pending
+        .iter()
+        .map(|c| {
+            c.id.len()
+                .saturating_add(std::mem::size_of::<ResumableVectorCandidate>())
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+#[cfg(feature = "vector-search")]
+fn resumable_cursor_budget_refusal(
+    requested: usize,
+    used: usize,
+    budget: usize,
+    budget_option: hawdb_core::ResourceBudgetOption,
+    message: String,
+) -> HawDBError {
+    HawDBError::ResourceBudgetExceeded(Box::new(hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "resumable vector cursor".into(),
+        memory_class: None,
+        requested: requested as u64,
+        used: used as u64,
+        budget: budget as u64,
+        budget_option,
+        message,
+        retryable: false,
+    }))
+}
+
 fn compare_candidates(
     a: &ResumableVectorCandidate,
     b: &ResumableVectorCandidate,
@@ -233,6 +273,8 @@ impl SearchOutOfCoreReader {
         let snapshot_fingerprint = cursor_snapshot_fingerprint(self, overlay, options.policy_epoch);
         let metric = self.vector_metric()?;
         let scoring = self.vector_scoring();
+        let config_working_bytes = self.config.max_vector_search_working_bytes.get();
+        let effective_max_working_bytes = options.max_working_bytes.min(config_working_bytes);
 
         #[cfg(feature = "vector-search")]
         let use_diskann = !options.exact
@@ -275,7 +317,7 @@ impl SearchOutOfCoreReader {
                 )?;
                 let exec = VectorSearchExecutionOptions::bounded(
                     std::num::NonZeroUsize::MIN,
-                    options.max_working_bytes,
+                    effective_max_working_bytes,
                     task_context,
                 )
                 .with_exact_search();
@@ -342,7 +384,7 @@ impl SearchOutOfCoreReader {
                 },
                 default_batch_size: options.batch_size,
                 #[cfg(feature = "vector-search")]
-                max_working_bytes: options.max_working_bytes,
+                max_working_bytes: effective_max_working_bytes,
                 terminal_status: exhausted.then_some(ResumableVectorCursorStatus::Exhausted),
             });
         }
@@ -374,13 +416,31 @@ impl SearchOutOfCoreReader {
                 query_output::Memory(None),
             )?;
 
+            let budget_option = if options.max_working_bytes <= config_working_bytes {
+                hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes
+            } else {
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes
+            };
+            let retained_query_bytes = query_embedding
+                .len()
+                .saturating_mul(std::mem::size_of::<f32>());
+            if retained_query_bytes > effective_max_working_bytes {
+                return Err(resumable_cursor_budget_refusal(
+                    retained_query_bytes,
+                    0,
+                    effective_max_working_bytes,
+                    budget_option,
+                    format!(
+                        "resumable vector cursor query buffer requires {retained_query_bytes} bytes, exceeding shared cap {effective_max_working_bytes}"
+                    ),
+                ));
+            }
+
             let mut layer_cursors = Vec::new();
-            let mut peak_working_bytes = 0usize;
+            let mut shared_reserved_bytes = retained_query_bytes;
+            let mut peak_working_bytes = shared_reserved_bytes;
             let mut visited_nodes = 0usize;
             let mut distance_comparisons = 0usize;
-            let per_layer_budget = options
-                .max_working_bytes
-                .min(self.config.max_vector_search_working_bytes.get());
 
             for (layer, artifact) in self.segments.iter().enumerate() {
                 if let Some(task) = task_context {
@@ -392,20 +452,33 @@ impl SearchOutOfCoreReader {
                 let Some(projection) = artifact.rabitq_projection.as_ref() else {
                     continue;
                 };
+                let remaining_budget =
+                    effective_max_working_bytes.saturating_sub(shared_reserved_bytes);
+                let allowlist_decode_peak = candidate_set.vector_allowlist_required_bytes(layer)?;
                 let allowlist = candidate_set
                     .vector_ordinals_for_layer(
                         layer,
-                        per_layer_budget as u64,
-                        hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
+                        remaining_budget as u64,
+                        budget_option,
                         task_context,
                         &mut metrics,
-                    )?
-                    .map(|ords| ords.to_vec());
+                    )
+                    .map_err(|err| match err {
+                        HawDBError::ResourceBudgetExceeded(mut budget_err) => {
+                            budget_err.used = shared_reserved_bytes as u64;
+                            budget_err.budget = effective_max_working_bytes as u64;
+                            HawDBError::ResourceBudgetExceeded(budget_err)
+                        }
+                        other => other,
+                    })?
+                    .map(candidate_set::Ordinals::into_vec);
+                peak_working_bytes = peak_working_bytes
+                    .max(shared_reserved_bytes.saturating_add(allowlist_decode_peak));
                 let mut cursor_opts =
                     hawdb_vector_projection::diskann::DiskAnnResumableCursorOptions::default();
                 cursor_opts.initial_beam_width = options.initial_beam_width.max(1);
                 cursor_opts.max_visited = options.max_visited.max(1);
-                cursor_opts.max_working_bytes = per_layer_budget;
+                cursor_opts.max_working_bytes = remaining_budget;
                 cursor_opts.snapshot_identity = snapshot_fingerprint.clone();
 
                 let Some(cursor_res) = projection.open_diskann_resumable_cursor(
@@ -416,13 +489,32 @@ impl SearchOutOfCoreReader {
                 ) else {
                     continue;
                 };
-                let cursor = cursor_res.map_err(vector_projection_error)?;
+                let cursor = cursor_res.map_err(|err| match err {
+                    hawdb_vector_projection::ProjectionError::ResourceBudgetExceeded {
+                        required,
+                        ..
+                    } => resumable_cursor_budget_refusal(
+                        required,
+                        shared_reserved_bytes,
+                        effective_max_working_bytes,
+                        budget_option,
+                        format!(
+                            "resumable vector cursor layer {layer} requires {required} working bytes with {shared_reserved_bytes} already reserved, exceeding shared cap {effective_max_working_bytes}"
+                        ),
+                    ),
+                    other => vector_projection_error(other),
+                })?;
                 let st = cursor.stats();
-                peak_working_bytes = peak_working_bytes.saturating_add(st.peak_working_bytes);
+                peak_working_bytes = peak_working_bytes
+                    .max(shared_reserved_bytes.saturating_add(st.peak_working_bytes));
+                shared_reserved_bytes =
+                    shared_reserved_bytes.saturating_add(cursor.current_working_bytes());
                 visited_nodes = visited_nodes.saturating_add(st.visited_nodes);
                 distance_comparisons = distance_comparisons.saturating_add(st.distance_comparisons);
                 let init_status = if st.exhausted {
                     hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::Exhausted
+                } else if st.budget_stopped {
+                    hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::BudgetStopped
                 } else {
                     hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
                 };
@@ -468,9 +560,38 @@ impl SearchOutOfCoreReader {
                 overlay_pending.sort_by(compare_candidates);
             }
 
-            let all_done = layer_cursors.iter().all(|c| {
-                c.status == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::Exhausted
-            }) && overlay_pending.is_empty();
+            let overlay_bytes = overlay_candidates_bytes(&overlay_pending);
+            if shared_reserved_bytes.saturating_add(overlay_bytes) > effective_max_working_bytes {
+                return Err(resumable_cursor_budget_refusal(
+                    overlay_bytes,
+                    shared_reserved_bytes,
+                    effective_max_working_bytes,
+                    budget_option,
+                    format!(
+                        "resumable vector cursor overlay buffer requires {overlay_bytes} bytes with {shared_reserved_bytes} already reserved, exceeding shared cap {effective_max_working_bytes}"
+                    ),
+                ));
+            }
+            shared_reserved_bytes = shared_reserved_bytes.saturating_add(overlay_bytes);
+            peak_working_bytes = peak_working_bytes.max(shared_reserved_bytes);
+
+            let any_more = layer_cursors.iter().any(|c| {
+                c.status
+                    == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
+            });
+            let any_budget_stopped = layer_cursors.iter().any(|c| {
+                c.status
+                    == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::BudgetStopped
+            });
+            let terminal_status = if !any_more && overlay_pending.is_empty() {
+                if any_budget_stopped {
+                    Some(ResumableVectorCursorStatus::BudgetStopped)
+                } else {
+                    Some(ResumableVectorCursorStatus::Exhausted)
+                }
+            } else {
+                None
+            };
 
             Ok(SearchOutOfCoreResumableVectorCursor {
                 reader: self,
@@ -501,8 +622,8 @@ impl SearchOutOfCoreReader {
                     peak_working_bytes,
                 },
                 default_batch_size: options.batch_size,
-                max_working_bytes: options.max_working_bytes,
-                terminal_status: all_done.then_some(ResumableVectorCursorStatus::Exhausted),
+                max_working_bytes: effective_max_working_bytes,
+                terminal_status,
             })
         }
     }
@@ -594,16 +715,37 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                     });
                 }
                 let overlay = overlay.filter(|o| !o.is_empty());
+                let retained_query_bytes = query_embedding
+                    .len()
+                    .saturating_mul(std::mem::size_of::<f32>());
                 let mut batch = Vec::with_capacity(batch_size);
+                let mut hit_mem_budget = false;
                 if !*overlay_emitted {
                     *overlay_emitted = true;
+                    let all_layers_bytes: usize = layer_cursors
+                        .iter()
+                        .map(|c| c.cursor.current_working_bytes())
+                        .fold(0usize, usize::saturating_add);
+                    let mut seen_bytes = seen_logical_ids_bytes(&self.seen_logical_ids);
                     for cand in std::mem::take(overlay_pending) {
-                        if self.seen_logical_ids.insert(cand.id.clone()) {
-                            batch.push(cand);
-                        } else {
+                        if self.seen_logical_ids.contains(&cand.id) {
                             self.stats.duplicates_skipped =
                                 self.stats.duplicates_skipped.saturating_add(1);
+                            continue;
                         }
+                        let entry_bytes = cand.id.len().saturating_add(32);
+                        if retained_query_bytes
+                            .saturating_add(all_layers_bytes)
+                            .saturating_add(seen_bytes)
+                            .saturating_add(entry_bytes)
+                            > self.max_working_bytes
+                        {
+                            hit_mem_budget = true;
+                            break;
+                        }
+                        self.seen_logical_ids.insert(cand.id.clone());
+                        seen_bytes = seen_bytes.saturating_add(entry_bytes);
+                        batch.push(cand);
                     }
                 }
 
@@ -619,12 +761,23 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                 let mut total_visited = 0usize;
                 let mut total_expanded = 0usize;
                 let mut total_comparisons = 0usize;
-                let mut total_peak_bytes = 0usize;
 
-                for lc in layer_cursors.iter_mut() {
+                for idx in 0..layer_cursors.len() {
                     if let Some(task) = task_context {
                         crate::build_control::checkpoint(task)?;
                     }
+                    let other_layers_bytes: usize = layer_cursors
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != idx)
+                        .map(|(_, c)| c.cursor.current_working_bytes())
+                        .fold(0usize, usize::saturating_add);
+                    let mut seen_bytes = seen_logical_ids_bytes(&self.seen_logical_ids);
+                    let shared_other = retained_query_bytes
+                        .saturating_add(seen_bytes)
+                        .saturating_add(other_layers_bytes);
+
+                    let lc = &mut layer_cursors[idx];
                     if lc.status
                         != hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
                     {
@@ -633,7 +786,6 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         total_expanded = total_expanded.saturating_add(st.expanded_nodes);
                         total_comparisons =
                             total_comparisons.saturating_add(st.distance_comparisons);
-                        total_peak_bytes = total_peak_bytes.saturating_add(st.peak_working_bytes);
                         if lc.status
                             == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::BudgetStopped
                         {
@@ -641,6 +793,13 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         }
                         continue;
                     }
+
+                    // Enforce the shared effective working-memory budget before
+                    // advancing this layer's frontier so aggregate concurrent
+                    // memory across all open layers stays within the cap.
+                    let layer_allowed_bytes = self.max_working_bytes.saturating_sub(shared_other);
+                    lc.cursor.set_max_working_bytes(layer_allowed_bytes);
+
                     let artifact = &self.reader.segments[lc.layer];
                     let projection = artifact
                         .rabitq_projection
@@ -656,11 +815,16 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         .expect("checked DiskANN projection")
                         .map_err(vector_projection_error)?;
                     lc.status = pulled.status;
+                    let layer_current_bytes = lc.cursor.current_working_bytes();
+                    let all_layers_bytes = other_layers_bytes.saturating_add(layer_current_bytes);
+                    self.stats.peak_working_bytes = self
+                        .stats
+                        .peak_working_bytes
+                        .max(shared_other.saturating_add(layer_current_bytes));
                     let st = &pulled.stats;
                     total_visited = total_visited.saturating_add(st.visited_nodes);
                     total_expanded = total_expanded.saturating_add(st.expanded_nodes);
                     total_comparisons = total_comparisons.saturating_add(st.distance_comparisons);
-                    total_peak_bytes = total_peak_bytes.saturating_add(st.peak_working_bytes);
                     match pulled.status {
                         hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable => {
                             any_more = true;
@@ -717,11 +881,23 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         {
                             continue;
                         }
-                        if !self.seen_logical_ids.insert(id.clone()) {
+                        if self.seen_logical_ids.contains(&id) {
                             self.stats.duplicates_skipped =
                                 self.stats.duplicates_skipped.saturating_add(1);
                             continue;
                         }
+                        let entry_bytes = id.len().saturating_add(32);
+                        if retained_query_bytes
+                            .saturating_add(all_layers_bytes)
+                            .saturating_add(seen_bytes)
+                            .saturating_add(entry_bytes)
+                            > self.max_working_bytes
+                        {
+                            hit_mem_budget = true;
+                            break;
+                        }
+                        self.seen_logical_ids.insert(id.clone());
+                        seen_bytes = seen_bytes.saturating_add(entry_bytes);
                         let found = projection
                             .read_diskann_embedding(hit.id, &mut embedding_buf, task_context)
                             .expect("checked DiskANN projection")
@@ -749,23 +925,26 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                 // policies preserve raw distance order. Cross-batch global
                 // order is explicitly NOT claimed in approximate mode.
                 batch.sort_by(compare_candidates);
-                let seen_bytes = self
-                    .seen_logical_ids
-                    .iter()
-                    .map(|id| id.len() + 32)
-                    .fold(0usize, usize::saturating_add);
+                let final_aggregate_bytes = retained_query_bytes
+                    .saturating_add(overlay_candidates_bytes(overlay_pending))
+                    .saturating_add(seen_logical_ids_bytes(&self.seen_logical_ids))
+                    .saturating_add(
+                        layer_cursors
+                            .iter()
+                            .map(|c| c.cursor.current_working_bytes())
+                            .fold(0usize, usize::saturating_add),
+                    );
                 self.stats.batches_pulled = self.stats.batches_pulled.saturating_add(1);
                 self.stats.candidates_pulled =
                     self.stats.candidates_pulled.saturating_add(batch.len());
                 self.stats.visited_nodes = total_visited;
                 self.stats.expanded_nodes = total_expanded;
                 self.stats.distance_comparisons = total_comparisons;
-                self.stats.peak_working_bytes = self
-                    .stats
-                    .peak_working_bytes
-                    .max(total_peak_bytes.saturating_add(seen_bytes));
+                self.stats.peak_working_bytes =
+                    self.stats.peak_working_bytes.max(final_aggregate_bytes);
 
-                let hit_mem_budget = self.stats.peak_working_bytes > self.max_working_bytes;
+                let hit_mem_budget =
+                    hit_mem_budget || self.stats.peak_working_bytes > self.max_working_bytes;
                 let status = if hit_mem_budget || (any_budget_stopped && !any_more) {
                     self.terminal_status = Some(ResumableVectorCursorStatus::BudgetStopped);
                     ResumableVectorCursorStatus::BudgetStopped
@@ -1204,5 +1383,294 @@ mod tests {
                 "unexpected error for exact={exact}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn two_layer_shared_working_budget_enforces_aggregate_cap_for_both_request_and_config_limits() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "hawdb-cursor-two-layer-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let single_dir = base_dir.join("single");
+        let two_layer_dir = base_dir.join("two_layer");
+        std::fs::create_dir_all(&single_dir).unwrap();
+        std::fs::create_dir_all(&two_layer_dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base_dir);
+
+        let dim = 32usize;
+        let per_layer_docs = 256usize;
+        let make_emb = |seed: usize| {
+            let mut emb = vec![0.0_f32; dim];
+            let angle = ((seed % 512) as f64 / 512.0) * std::f64::consts::FRAC_PI_2;
+            emb[0] = angle.cos() as f32;
+            emb[1] = angle.sin() as f32;
+            emb[2 + (seed % (dim - 2))] = 0.05;
+            let norm: f64 = emb
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                .sqrt();
+            for x in &mut emb {
+                *x = (f64::from(*x) / norm) as f32;
+            }
+            emb
+        };
+
+        let make_layer_docs = |prefix: &str, seed_offset: usize| {
+            let mut docs = Vec::with_capacity(per_layer_docs);
+            for i in 0..per_layer_docs {
+                let mut metadata = BTreeMap::new();
+                metadata.insert(
+                    "bucket".to_string(),
+                    if i < 200 { "hot" } else { "cold" }.to_string(),
+                );
+                docs.push(SearchDocument {
+                    id: format!("memory:{prefix}_{i:04}"),
+                    title: String::new(),
+                    content: format!("{prefix} doc {i}"),
+                    embedding: Some(make_emb(seed_offset + i)),
+                    metadata,
+                });
+            }
+            docs.sort_by(|a, b| a.id.cmp(&b.id));
+            docs
+        };
+
+        let build_opts = SearchOutOfCoreGenerationBuildOptions::default();
+
+        // 1. Build a single-layer control index with the exact same per-layer shape.
+        let mut single_writer =
+            SearchOutOfCoreGenerationWriter::create(&single_dir, build_opts.clone())
+                .unwrap()
+                .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in make_layer_docs("l0", 0) {
+            single_writer.push(doc).unwrap();
+        }
+        single_writer.finish().unwrap();
+
+        // 2. Build a two-layer index: base layer 0 + flushed delta layer 1.
+        let mut two_writer =
+            SearchOutOfCoreGenerationWriter::create(&two_layer_dir, build_opts.clone())
+                .unwrap()
+                .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in make_layer_docs("l0", 0) {
+            two_writer.push(doc).unwrap();
+        }
+        two_writer.finish().unwrap();
+
+        let base_reader = SearchOutOfCoreReader::open(&two_layer_dir).unwrap();
+        let layer1_upserts: Vec<SearchProjectionRow> = (0..per_layer_docs)
+            .map(|i| {
+                let mut metadata = BTreeMap::new();
+                metadata.insert(
+                    "bucket".to_string(),
+                    if i < 200 { "hot" } else { "cold" }.to_string(),
+                );
+                SearchProjectionRow {
+                    kind: SearchProjectionKind::Memory,
+                    external_id: format!("l1_{i:04}"),
+                    title: String::new(),
+                    body: format!("l1 doc {i}"),
+                    embedding: Some(make_emb(per_layer_docs + i)),
+                    source_id: None,
+                    metadata,
+                }
+            })
+            .collect();
+        SearchOutOfCoreGenerationUpdate::prepare(
+            &base_reader,
+            SearchProjectionDelta {
+                upserts: layer1_upserts,
+                source_graph_commit_epoch: Some(2),
+                ..Default::default()
+            },
+            build_opts,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+
+        let single_reader = SearchOutOfCoreReader::open(&single_dir).unwrap();
+        let two_layer_reader = SearchOutOfCoreReader::open(&two_layer_dir).unwrap();
+        assert_eq!(single_reader.segments.len(), 1);
+        assert_eq!(two_layer_reader.segments.len(), 2);
+
+        let mut query = vec![0.0_f32; dim];
+        query[0] = 1.0;
+        let mut filters = BTreeMap::new();
+        filters.insert("bucket".to_string(), "hot".to_string());
+
+        // Measure unconstrained single-layer open vs two-layer open and advance footprints.
+        let base_opts = || ResumableVectorCursorOptions {
+            exact: false,
+            batch_size: 24,
+            initial_beam_width: 48,
+            metadata_filters: filters.clone(),
+            ..Default::default()
+        };
+
+        let single_open_peak = single_reader
+            .open_resumable_vector_cursor(None, &query, base_opts(), None)
+            .unwrap()
+            .stats()
+            .peak_working_bytes;
+        let mut two_unbounded = two_layer_reader
+            .open_resumable_vector_cursor(None, &query, base_opts(), None)
+            .unwrap();
+        assert_eq!(
+            two_unbounded.stats().mode,
+            ResumableVectorScanMode::ApproximateBestFirst
+        );
+        let two_open_peak = two_unbounded.stats().peak_working_bytes;
+        loop {
+            let b = two_unbounded.next_batch(None, 24, None).unwrap();
+            if b.status != ResumableVectorCursorStatus::MoreAvailable {
+                break;
+            }
+        }
+        let two_advance_peak = two_unbounded.stats().peak_working_bytes;
+        assert!(
+            single_open_peak < two_open_peak && two_open_peak < two_advance_peak,
+            "expected single_open ({single_open_peak}) < two_open ({two_open_peak}) < two_advance ({two_advance_peak})"
+        );
+
+        // Choose an open-time cap where ONE layer fits comfortably (including
+        // temporary allowlist decode), while TWO concurrent layers exceed it.
+        let open_cap = single_open_peak + (two_open_peak - single_open_peak) / 3;
+        assert!(open_cap > single_open_peak && open_cap < two_open_peak);
+
+        // Control: single-layer reader opens cleanly under `open_cap`.
+        let mut single_req_opts = base_opts();
+        single_req_opts.max_working_bytes = open_cap;
+        let single_under_cap = single_reader
+            .open_resumable_vector_cursor(None, &query, single_req_opts, None)
+            .expect("single layer must fit alone under open_cap");
+        assert!(single_under_cap.stats().peak_working_bytes <= open_cap);
+
+        // Case 1a: Request `max_working_bytes` is the tighter cap -> two-layer open refuses before allocating layer 2.
+        let mut two_req_opts = base_opts();
+        two_req_opts.max_working_bytes = open_cap;
+        let req_err = match two_layer_reader.open_resumable_vector_cursor(
+            None,
+            &query,
+            two_req_opts,
+            None,
+        ) {
+            Ok(_) => panic!("two layers must refuse when request cap {open_cap} is below pair footprint {two_open_peak}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                req_err,
+                HawDBError::ResourceBudgetExceeded(ref detail)
+                    if detail.budget_option
+                        == hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes
+                        && detail.budget == open_cap as u64
+            ),
+            "expected request-capped ResourceBudgetExceeded, got: {req_err:?}"
+        );
+
+        // Case 1b: Reader config `max_vector_search_working_bytes` is the tighter cap -> two-layer open refuses.
+        let tight_open_cfg = SearchOutOfCoreConfig {
+            max_vector_search_working_bytes: std::num::NonZeroUsize::new(open_cap).unwrap(),
+            ..Default::default()
+        };
+        let tight_open_reader =
+            SearchOutOfCoreReader::open_with_config(&two_layer_dir, tight_open_cfg).unwrap();
+        let cfg_err = match tight_open_reader.open_resumable_vector_cursor(
+            None,
+            &query,
+            base_opts(),
+            None,
+        ) {
+            Ok(_) => panic!("two layers must refuse when config cap {open_cap} is below pair footprint {two_open_peak}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                cfg_err,
+                HawDBError::ResourceBudgetExceeded(ref detail)
+                    if detail.budget_option
+                        == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes
+                        && detail.budget == open_cap as u64
+            ),
+            "expected config-capped ResourceBudgetExceeded, got: {cfg_err:?}"
+        );
+
+        // Case 2: Both layers fit at open, but advancing both frontiers exceeds `advance_cap`.
+        // Verify BOTH request-tighter and config-tighter stop with BudgetStopped strictly within `advance_cap`!
+        let advance_cap = two_open_peak + ((two_advance_peak - two_open_peak) / 4).max(256);
+        assert!(advance_cap > two_open_peak && advance_cap < two_advance_peak);
+
+        // Case 2a: Request `max_working_bytes` is tighter during advance.
+        let mut req_adv_opts = base_opts();
+        req_adv_opts.max_working_bytes = advance_cap;
+        let mut req_adv_cursor = two_layer_reader
+            .open_resumable_vector_cursor(None, &query, req_adv_opts, None)
+            .unwrap();
+        assert!(
+            req_adv_cursor.stats().peak_working_bytes <= advance_cap,
+            "open peak {} exceeded request advance cap {}",
+            req_adv_cursor.stats().peak_working_bytes,
+            advance_cap
+        );
+        let mut req_terminal = ResumableVectorCursorStatus::MoreAvailable;
+        for _ in 0..64 {
+            let batch = req_adv_cursor.next_batch(None, 24, None).unwrap();
+            assert!(
+                batch.stats.peak_working_bytes <= advance_cap,
+                "request-capped peak {} exceeded advance cap {}",
+                batch.stats.peak_working_bytes,
+                advance_cap
+            );
+            req_terminal = batch.status;
+            if req_terminal != ResumableVectorCursorStatus::MoreAvailable {
+                break;
+            }
+        }
+        assert_eq!(req_terminal, ResumableVectorCursorStatus::BudgetStopped);
+
+        // Case 2b: Reader config `max_vector_search_working_bytes` is tighter during advance.
+        let tight_adv_cfg = SearchOutOfCoreConfig {
+            max_vector_search_working_bytes: std::num::NonZeroUsize::new(advance_cap).unwrap(),
+            ..Default::default()
+        };
+        let tight_adv_reader =
+            SearchOutOfCoreReader::open_with_config(&two_layer_dir, tight_adv_cfg).unwrap();
+        let mut cfg_adv_cursor = tight_adv_reader
+            .open_resumable_vector_cursor(None, &query, base_opts(), None)
+            .unwrap();
+        assert!(
+            cfg_adv_cursor.stats().peak_working_bytes <= advance_cap,
+            "open peak {} exceeded config advance cap {}",
+            cfg_adv_cursor.stats().peak_working_bytes,
+            advance_cap
+        );
+        let mut cfg_terminal = ResumableVectorCursorStatus::MoreAvailable;
+        for _ in 0..64 {
+            let batch = cfg_adv_cursor.next_batch(None, 24, None).unwrap();
+            assert!(
+                batch.stats.peak_working_bytes <= advance_cap,
+                "config-capped peak {} exceeded advance cap {}",
+                batch.stats.peak_working_bytes,
+                advance_cap
+            );
+            cfg_terminal = batch.status;
+            if cfg_terminal != ResumableVectorCursorStatus::MoreAvailable {
+                break;
+            }
+        }
+        assert_eq!(cfg_terminal, ResumableVectorCursorStatus::BudgetStopped);
     }
 }

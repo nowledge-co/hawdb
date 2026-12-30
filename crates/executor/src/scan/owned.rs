@@ -52,6 +52,27 @@ struct ScanVisit {
     fallback_label: Option<Option<LabelId>>,
 }
 
+fn resident_shared_pruned_scan<'a>(
+    spec: NodeScanSpec<'_>,
+    context: NodeScanContext<'a>,
+) -> Result<Option<crate::store::SharedPrunedNodeScan<'a>>> {
+    let exact_label = exact_scan_label_id(context.catalog, spec.label);
+    if !context
+        .task_context
+        .is_some_and(RuntimeTaskContext::has_work_limit)
+        && !context.store.is_out_of_core()
+        && let Some(label_id) = exact_label
+        && context
+            .store
+            .node_count_for_label(label_id)
+            .saturating_mul(std::mem::size_of::<&NodeRecord>())
+            <= context.memory_account.budget_bytes().get()
+    {
+        return context.shared_pruned_scan(label_id, spec.property_filter);
+    }
+    Ok(None)
+}
+
 fn resident_pruned_scan<'a>(
     spec: NodeScanSpec<'_>,
     context: NodeScanContext<'a>,
@@ -224,15 +245,36 @@ impl OwnedNodeBatch<'_, '_, '_> {
     }
 
     fn push_leased(&mut self, node: NodeRecord, permit_bytes: usize) -> Result<ScanControl> {
+        let binding = node_binding_shared(&self.variable_key, node);
+        self.push_leased_binding(binding, permit_bytes)
+    }
+
+    fn push_leased_shared(
+        &mut self,
+        node: hawdb_core::ids::SharedNodeRecord,
+        permit_bytes: usize,
+    ) -> Result<ScanControl> {
+        let binding = node_binding_resident(&self.variable_key, node);
+        self.push_leased_binding(binding, permit_bytes)
+    }
+
+    fn push_leased_binding(
+        &mut self,
+        binding: Binding,
+        permit_bytes: usize,
+    ) -> Result<ScanControl> {
         if let Err(error) = runtime_checkpoint(self.context.task_context) {
             self.shrink_lease(permit_bytes);
             return Err(error);
         }
-        if !matches_scan(self.spec, self.label_ids.as_deref(), &node) {
+        let Some(node) = binding.nodes.get(self.spec.variable) else {
+            self.shrink_lease(permit_bytes);
+            return Ok(ScanControl::Continue);
+        };
+        if !matches_scan(self.spec, self.label_ids.as_deref(), node) {
             self.shrink_lease(permit_bytes);
             return Ok(ScanControl::Continue);
         }
-        let binding = node_binding_shared(&self.variable_key, node);
         match (self.predicate)(&binding) {
             Ok(true) => {}
             Ok(false) => {
@@ -356,6 +398,43 @@ pub(super) fn stream(
         ..context
     };
     let label_ids = label_ids_for_pattern(context.catalog, spec.label);
+    if let Some(scan) = resident_shared_pruned_scan(spec, context)? {
+        observer.record_scan_pruning_report(scan.report.clone());
+        let mut state = OwnedNodeBatch {
+            spec,
+            variable_key: std::sync::Arc::from(spec.variable),
+            label_ids,
+            context,
+            predicate,
+            emit,
+            batch: context.output_batch("NodeScanExec"),
+            batch_lease: None,
+            allocations: None,
+            held_permit_bytes: 0,
+            emitted: 0,
+            stopped: false,
+        };
+        let mut control = ScanControl::Continue;
+        for node in scan.nodes {
+            runtime_checkpoint(context.task_context)?;
+            let Some(permit_bytes) =
+                state.admit_lease(hawdb_core::ids::node_allocation_bytes(node.as_record()))?
+            else {
+                control = ScanControl::Stop;
+                break;
+            };
+            if state.push_leased_shared(node, permit_bytes)? == ScanControl::Stop {
+                control = ScanControl::Stop;
+                break;
+            }
+        }
+        state.flush()?;
+        return Ok(if state.stopped || control == ScanControl::Stop {
+            BatchControl::Stop
+        } else {
+            BatchControl::Continue
+        });
+    }
     if let Some(scan) = resident_pruned_scan(spec, context)? {
         observer.record_scan_pruning_report(scan.report.clone());
         let mut state = OwnedNodeBatch {

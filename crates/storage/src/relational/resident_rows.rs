@@ -75,6 +75,72 @@ pub(super) struct RelationalRowPages {
     last_page_bytes: Option<usize>,
 }
 
+/// Packs ordered rows directly into resident pages. Only the current page
+/// needs to be mutable, even when a table spans many on-disk pages.
+#[derive(Default)]
+pub(super) struct SortedRowPageBuilder {
+    pages: Vec<RelationalRowPage>,
+    per_page_bytes: Vec<usize>,
+    current: Vec<(Arc<RelationalKey>, RelationalRow)>,
+    current_bytes: usize,
+    len: usize,
+    entry_bytes: u128,
+}
+
+impl SortedRowPageBuilder {
+    pub(super) fn push(
+        &mut self,
+        key: RelationalKey,
+        row: RelationalRow,
+    ) -> Result<(), RelationalError> {
+        // Check before splitting so duplicates across page boundaries fail too.
+        if self
+            .current
+            .last()
+            .is_some_and(|(last, _)| last.as_ref() >= &key)
+        {
+            return Err(RelationalError::Corruption(
+                "resident rows have duplicate or unordered primary keys".into(),
+            ));
+        }
+        let bytes = relational_row_entry_bytes(&key, &row);
+        if !self.current.is_empty()
+            && (self.current.len() >= RELATIONAL_ROW_PAGE_MAX_ENTRIES
+                || self.current_bytes.saturating_add(bytes) > RELATIONAL_ROW_PAGE_TARGET_BYTES)
+        {
+            self.flush();
+        }
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.entry_bytes += bytes as u128;
+        self.len += 1;
+        self.current.push((Arc::new(key), row));
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        // Bulk-build one sorted BTreeMap instead of searching for the
+        // insertion point of every successive key. Reuse the bounded buffer.
+        let page: BTreeMap<_, _> = self.current.drain(..).collect();
+        self.pages.push(page.into());
+        self.per_page_bytes
+            .push(std::mem::take(&mut self.current_bytes));
+    }
+
+    pub(super) fn finish(mut self) -> RelationalRowPages {
+        if !self.current.is_empty() {
+            self.flush();
+        }
+        RelationalRowPages {
+            pages: self.pages.into(),
+            live_pages: None,
+            len: self.len,
+            entry_bytes: self.entry_bytes,
+            last_page_bytes: self.per_page_bytes.last().copied(),
+            page_bytes: Some(Arc::new(self.per_page_bytes)),
+        }
+    }
+}
+
 impl RelationalRowPages {
     /// Records one row-entry change. `removed` is the entry the map held for
     /// the affected key before the change and `added` the entry it holds after
@@ -528,39 +594,13 @@ impl RelationalRowPages {
     }
 
     pub(super) fn from_map(rows: BTreeMap<RelationalKey, RelationalRow>) -> Self {
-        let len = rows.len();
-        let mut pages = Vec::new();
-        let mut per_page_bytes = Vec::new();
-        let mut page = BTreeMap::new();
-        let mut page_bytes = 0usize;
-        let mut total_entry_bytes = 0u128;
+        let mut builder = SortedRowPageBuilder::default();
         for (key, row) in rows {
-            let entry_bytes = relational_row_entry_bytes(&key, &row);
-            total_entry_bytes += entry_bytes as u128;
-            if !page.is_empty()
-                && (page.len() >= RELATIONAL_ROW_PAGE_MAX_ENTRIES
-                    || page_bytes.saturating_add(entry_bytes) > RELATIONAL_ROW_PAGE_TARGET_BYTES)
-            {
-                pages.push(crate::cow::CowSegment::from(std::mem::take(&mut page)));
-                per_page_bytes.push(page_bytes);
-                page_bytes = 0;
-            }
-            page_bytes = page_bytes.saturating_add(entry_bytes);
-            page.insert(Arc::new(key), row);
+            builder
+                .push(key, row)
+                .expect("BTreeMap keys are strictly ordered");
         }
-        if !page.is_empty() {
-            pages.push(crate::cow::CowSegment::from(page));
-            per_page_bytes.push(page_bytes);
-        }
-        let last_page_bytes = per_page_bytes.last().copied();
-        Self {
-            pages: pages.into(),
-            live_pages: None,
-            len,
-            entry_bytes: total_entry_bytes,
-            page_bytes: Some(Arc::new(per_page_bytes)),
-            last_page_bytes,
-        }
+        builder.finish()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -1182,6 +1222,89 @@ impl RelationalRowPages {
         previous
     }
 
+    pub(super) fn replace_existing(
+        &mut self,
+        key: &RelationalKey,
+        row: RelationalRow,
+    ) -> Option<RelationalRow> {
+        if self.live_pages.is_some() {
+            let (index, slot, removed, added) = {
+                let live = self.live_pages.as_ref().expect("live pages initialized");
+                let index = live_page_index(live, key)?;
+                let subpage = &live[index].page;
+                let slot = subpage_slot(subpage, key).ok()?;
+                let (stored, previous) = &subpage[slot];
+                if rows_bit_identical(previous, &row) {
+                    return Some(previous.clone());
+                }
+                (
+                    index,
+                    slot,
+                    relational_row_entry_bytes(stored, previous),
+                    relational_row_entry_bytes(stored, &row),
+                )
+            };
+            let live = &mut **self.live_pages.as_mut().expect("live pages initialized");
+            let new_page_bytes = live[index]
+                .bytes
+                .saturating_sub(removed)
+                .saturating_add(added);
+            let previous = std::mem::replace(&mut live[index].page[slot].1, row);
+            let split_right_bytes = split_live_row_subpage(live, index, new_page_bytes);
+            if let Some(right_bytes) = split_right_bytes {
+                live[index].bytes = new_page_bytes.saturating_sub(right_bytes);
+            } else {
+                live[index].bytes = new_page_bytes;
+            }
+            self.last_page_bytes = live.last().map(|entry| entry.bytes);
+            #[cfg(debug_assertions)]
+            super::without_row_entry_byte_probe(|| {
+                debug_assert!(self.page_bytes.is_none());
+                debug_assert_eq!(live[index].bytes, live_page_entry_bytes(&live[index].page));
+            });
+            self.account_entry(Some(removed), Some(added));
+            return Some(previous);
+        }
+        if self.pages.is_empty() {
+            return None;
+        }
+        let index = self.page_index(key)?;
+        let (removed, added) = match Self::classify_insert(&self.pages[index], key, &row) {
+            InsertPlan::NoOp(previous) => return Some(previous),
+            InsertPlan::Mutate {
+                removed: Some(removed),
+                added,
+            } => (removed, added),
+            InsertPlan::Mutate { removed: None, .. } => return None,
+        };
+        let new_page_bytes = {
+            let pb = self.ensure_page_bytes();
+            pb[index].saturating_sub(removed).saturating_add(added)
+        };
+        let pages = &mut *self.pages;
+        let previous = std::mem::replace(
+            pages[index].get_mut(key).expect("classified existing key"),
+            row,
+        );
+        let split_right_bytes = split_relational_row_page(pages, index, new_page_bytes);
+        let pb = Arc::make_mut(self.page_bytes.as_mut().expect("initialized page_bytes"));
+        if let Some(right_bytes) = split_right_bytes {
+            let left_bytes = new_page_bytes.saturating_sub(right_bytes);
+            pb[index] = left_bytes;
+            pb.insert(index + 1, right_bytes);
+        } else {
+            pb[index] = new_page_bytes;
+        }
+        self.last_page_bytes = pb.last().copied();
+        #[cfg(debug_assertions)]
+        super::without_row_entry_byte_probe(|| {
+            debug_assert_eq!(pb.len(), self.pages.len());
+            debug_assert_eq!(pb[index], page_entry_bytes(&self.pages[index]));
+        });
+        self.account_entry(Some(removed), Some(added));
+        Some(previous)
+    }
+
     pub(super) fn remove(&mut self, key: &RelationalKey) -> Option<RelationalRow> {
         if self.live_pages.is_some() {
             let (index, slot) = {
@@ -1666,6 +1789,69 @@ mod tests {
         }
         assert_eq!(pages.entry_bytes(), pages.recomputed_entry_bytes());
         assert_eq!(snapshot.entry_bytes(), snapshot.recomputed_entry_bytes());
+    }
+
+    #[test]
+    fn replace_existing_preserves_key_and_accounts_bytes_across_live_and_paged_layouts() {
+        // 1. Empty pages return None without mutating state.
+        let mut empty = RelationalRowPages::default();
+        assert!(empty.replace_existing(&key(1), row(1, "x")).is_none());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.entry_bytes(), 0);
+
+        // 2. Live pages: missing returns None; bit-identical is no-op; updates
+        //    grow/shrink accurately while keeping the existing Arc<RelationalKey>.
+        let mut live = RelationalRowPages::default();
+        for id in 0..64i64 {
+            live.insert(key(id), row(id, "init"));
+        }
+        assert!(live.replace_existing(&key(999), row(999, "miss")).is_none());
+        let snap = live.clone();
+        assert_eq!(
+            live.replace_existing(&key(17), row(17, "init")).unwrap(),
+            row(17, "init")
+        );
+        assert_eq!(live.shared_page_count(&snap), live.page_count());
+
+        let prev = live
+            .replace_existing(&key(17), row(17, &"long".repeat(32)))
+            .unwrap();
+        assert_eq!(prev, row(17, "init"));
+        assert_eq!(live.get(&key(17)), Some(&row(17, &"long".repeat(32))));
+        assert_eq!(live.entry_bytes(), live.recomputed_entry_bytes());
+        let live_dir = live.live_pages.as_ref().unwrap();
+        let snap_dir = snap.live_pages.as_ref().unwrap();
+        for (live_sub, snap_sub) in live_dir.iter().zip(snap_dir.iter()) {
+            for ((lk, _), (sk, _)) in live_sub.page.iter().zip(snap_sub.page.iter()) {
+                assert!(Arc::ptr_eq(lk, sk));
+            }
+        }
+        live.replace_existing(&key(17), row(17, "s")).unwrap();
+        assert_eq!(live.get(&key(17)), Some(&row(17, "s")));
+        assert_eq!(live.entry_bytes(), live.recomputed_entry_bytes());
+
+        // 3. Materialized pages: same contract after forcing `pages` layout.
+        let mut paged = live;
+        paged.materialize_checkpoint_pages();
+        assert!(paged.live_pages.is_none());
+        assert!(paged
+            .replace_existing(&key(999), row(999, "miss"))
+            .is_none());
+        let paged_snap = paged.clone();
+        assert_eq!(
+            paged.replace_existing(&key(17), row(17, "s")).unwrap(),
+            row(17, "s")
+        );
+        assert_eq!(paged.shared_page_count(&paged_snap), paged.page_count());
+        let prev = paged
+            .replace_existing(&key(17), row(17, &"paged".repeat(24)))
+            .unwrap();
+        assert_eq!(prev, row(17, "s"));
+        assert_eq!(paged.get(&key(17)), Some(&row(17, &"paged".repeat(24))));
+        assert_eq!(paged.entry_bytes(), paged.recomputed_entry_bytes());
+        paged.replace_existing(&key(17), row(17, "z")).unwrap();
+        assert_eq!(paged.get(&key(17)), Some(&row(17, "z")));
+        assert_eq!(paged.entry_bytes(), paged.recomputed_entry_bytes());
     }
 
     #[test]

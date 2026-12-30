@@ -148,8 +148,63 @@ struct Collector<'a> {
     upserts: BTreeSet<NodeId>,
     deletes: BTreeSet<String>,
 }
+#[derive(Clone, Copy, Default)]
+struct NeededCreatedMaps {
+    nodes: bool,
+    relationships: bool,
+}
+
+impl NeededCreatedMaps {
+    fn complete(self) -> bool {
+        self.nodes && self.relationships
+    }
+}
+
+/// Scans `ops` to determine whether `Collector::collect` can ever read
+/// `created_nodes` or `created_relationships` (#2161). Returns `None` if
+/// nesting exceeds `MAX_DEPTH` so `Collector::created` emits the usual
+/// `CaptureError::Limit`.
+fn needed_created_maps(ops: &[WalOp], depth: usize, needed: &mut NeededCreatedMaps) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    for op in ops {
+        if needed.complete() {
+            return true;
+        }
+        match op {
+            WalOp::CreateRelationship { rel_type, .. } if rel_type == "HAS_LABEL" => {
+                needed.nodes = true;
+            }
+            WalOp::SetNodeProperty { property, .. }
+                if matches!(property.as_str(), "id" | "name" | "canonical_name") =>
+            {
+                needed.nodes = true;
+            }
+            WalOp::DeleteNode { .. } => {
+                needed.nodes = true;
+            }
+            WalOp::DeleteRelationship { .. } => {
+                needed.nodes = true;
+                needed.relationships = true;
+                return true;
+            }
+            WalOp::Batch(inner) if !needed_created_maps(inner, depth + 1, needed) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 impl<'a> Collector<'a> {
-    fn created(&mut self, ops: &'a [WalOp], depth: usize) -> CaptureResult<()> {
+    fn created(
+        &mut self,
+        ops: &'a [WalOp],
+        depth: usize,
+        needed: NeededCreatedMaps,
+    ) -> CaptureResult<()> {
         if depth > MAX_DEPTH {
             return Err(CaptureError::Limit);
         }
@@ -158,7 +213,9 @@ impl<'a> Collector<'a> {
             match op {
                 WalOp::CreateNode { id, label, .. } => {
                     self.budget.bytes(96)?;
-                    self.created_nodes.insert(*id, label);
+                    if needed.nodes {
+                        self.created_nodes.insert(*id, label);
+                    }
                 }
                 WalOp::CreateRelationship {
                     id,
@@ -168,10 +225,12 @@ impl<'a> Collector<'a> {
                     ..
                 } => {
                     self.budget.bytes(128)?;
-                    self.created_relationships
-                        .insert(*id, (*source, *target, rel_type));
+                    if needed.relationships {
+                        self.created_relationships
+                            .insert(*id, (*source, *target, rel_type));
+                    }
                 }
-                WalOp::Batch(ops) => self.created(ops, depth + 1)?,
+                WalOp::Batch(ops) => self.created(ops, depth + 1, needed)?,
                 _ => {}
             }
         }
@@ -453,8 +512,12 @@ impl GraphStore {
             upserts: BTreeSet::new(),
             deletes: BTreeSet::new(),
         };
+        let mut needed = NeededCreatedMaps::default();
+        if !needed_created_maps(ops, 0, &mut needed) {
+            return Ok(PreparedSearchProjectionChange::Gap(commit_epoch));
+        }
         let result = collector
-            .created(ops, 0)
+            .created(ops, 0, needed)
             .and_then(|()| collector.collect(ops, 0))
             .and_then(|()| {
                 // Observe cancellation during the last, possibly partial group.
@@ -1142,6 +1205,112 @@ mod tests {
         assert!(store.ensure_usable().is_err());
         assert!(snapshot.ensure_usable().is_err());
         drop(snapshot);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn collector_skips_dead_created_maps_and_preserves_budget_gaps() {
+        let path = directory();
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open(&path, &mut catalog).unwrap();
+
+        let pure_nodes = vec![WalOp::CreateNode {
+            id: NodeId(1),
+            label: "Person".into(),
+            properties: BTreeMap::new(),
+        }];
+        let mut needed = NeededCreatedMaps::default();
+        assert!(needed_created_maps(&pure_nodes, 0, &mut needed));
+        assert!(!needed.nodes && !needed.relationships);
+        let mut collector = Collector {
+            store: &store,
+            catalog: &catalog,
+            budget: Budget {
+                checkpoint: None,
+                until_checkpoint: 0,
+                bytes: MAX_BYTES,
+            },
+            created_nodes: BTreeMap::new(),
+            created_relationships: BTreeMap::new(),
+            upserts: BTreeSet::new(),
+            deletes: BTreeSet::new(),
+        };
+        assert!(collector.created(&pure_nodes, 0, needed).is_ok());
+        assert!(collector.collect(&pure_nodes, 0).is_ok());
+        assert!(collector.created_nodes.is_empty());
+        assert!(collector.created_relationships.is_empty());
+        assert_eq!(
+            collector.upserts.into_iter().collect::<Vec<_>>(),
+            vec![NodeId(1)]
+        );
+
+        // Even with zero readers, byte budget accounting still triggers Gap.
+        let pure_rels = vec![WalOp::CreateRelationship {
+            id: RelId(1),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type: "KNOWS".into(),
+            properties: BTreeMap::new(),
+        }];
+        let mut rel_needed = NeededCreatedMaps::default();
+        assert!(needed_created_maps(&pure_rels, 0, &mut rel_needed));
+        assert!(!rel_needed.nodes && !rel_needed.relationships);
+        let mut tiny_budget_collector = Collector {
+            store: &store,
+            catalog: &catalog,
+            budget: Budget {
+                checkpoint: None,
+                until_checkpoint: 0,
+                bytes: 64,
+            },
+            created_nodes: BTreeMap::new(),
+            created_relationships: BTreeMap::new(),
+            upserts: BTreeSet::new(),
+            deletes: BTreeSet::new(),
+        };
+        assert!(matches!(
+            tiny_budget_collector.created(&pure_rels, 0, rel_needed),
+            Err(CaptureError::Limit)
+        ));
+
+        // HAS_LABEL enables created_nodes (not created_relationships).
+        let has_label = vec![
+            WalOp::CreateNode {
+                id: NodeId(10),
+                label: "Label".into(),
+                properties: BTreeMap::new(),
+            },
+            WalOp::CreateNode {
+                id: NodeId(11),
+                label: "Memory".into(),
+                properties: BTreeMap::new(),
+            },
+            WalOp::CreateRelationship {
+                id: RelId(20),
+                source: NodeId(10),
+                target: NodeId(11),
+                rel_type: "HAS_LABEL".into(),
+                properties: BTreeMap::new(),
+            },
+        ];
+        let mut hl_needed = NeededCreatedMaps::default();
+        assert!(needed_created_maps(&has_label, 0, &mut hl_needed));
+        assert!(hl_needed.nodes && !hl_needed.relationships);
+        let prepared = store
+            .prepare_search_projection_changes_for_ops(&catalog, 1, &has_label, None)
+            .unwrap();
+        let PreparedSearchProjectionChange::Complete(Some(change)) = prepared else {
+            panic!("expected Complete(Some(_)) for HAS_LABEL batch");
+        };
+        assert!(change.upsert_node_ids.contains(&11));
+
+        // DeleteRelationship enables both maps so same-batch HAS_LABEL deletion resolves.
+        let delete_rel = vec![WalOp::DeleteRelationship { id: RelId(20) }];
+        let mut del_needed = NeededCreatedMaps::default();
+        assert!(needed_created_maps(&delete_rel, 0, &mut del_needed));
+        assert!(del_needed.nodes && del_needed.relationships);
+
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
     }

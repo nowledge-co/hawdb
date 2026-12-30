@@ -50,6 +50,7 @@ pub(crate) struct ReadFixture {
     pub(crate) node_owned_reads: Cell<usize>,
     pub(crate) supports_projected_node_scans: bool,
     pub(crate) projected_node_reads: Cell<usize>,
+    pub(crate) shared_nodes: Vec<hawdb_core::ids::SharedNodeRecord>,
 }
 
 impl ReadFixture {
@@ -654,5 +655,52 @@ impl GraphExecutionRead for ReadFixture {
                 filtered_out_count: self.nodes.len().saturating_sub(output_count),
             },
         })
+    }
+
+    fn scan_shared_nodes_with_filter_pruning_admitted<'a>(
+        &'a self,
+        _: &Catalog,
+        label_id: Option<LabelId>,
+        filter: Option<&PropertyFilter>,
+        admit: &mut dyn FnMut(
+            usize,
+        ) -> Result<
+            Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
+        >,
+    ) -> Result<Option<crate::store::SharedPrunedNodeScan<'a>>> {
+        if self.shared_nodes.is_empty() {
+            return Ok(None);
+        }
+        let admission = hawdb_storage_contracts::read_view::GraphReadAdmission::new(admit);
+        let mut nodes = hawdb_storage_contracts::read_view::AdmittedVec::new(&admission)?;
+        for node in &self.shared_nodes {
+            let record = node.as_record();
+            if label_id.is_none_or(|label| record.labels.contains(&label))
+                && filter.is_none_or(|filter| node_matches_property_filter(record, filter))
+            {
+                nodes.try_push(node)?;
+            }
+        }
+        let (nodes, allocation) = nodes.into_parts();
+        let output_count = nodes.len();
+        Ok(Some(crate::store::SharedPrunedNodeScan {
+            nodes: Box::new(nodes.into_iter().map(move |node| {
+                let _retained_allocation = &allocation;
+                node.clone()
+            })),
+            report: ScanPruningReport {
+                target_kind: ScanPruningTargetKind::Node,
+                label_id,
+                rel_type_id: None,
+                strategy: ScanPruningStrategy::FullLabelScan,
+                pruned: false,
+                exact_empty: output_count == 0,
+                candidate_count_before_pruning: self.shared_nodes.len(),
+                pruned_candidate_count: 0,
+                candidate_count_before_filter: self.shared_nodes.len(),
+                output_count,
+                filtered_out_count: self.shared_nodes.len().saturating_sub(output_count),
+            },
+        }))
     }
 }

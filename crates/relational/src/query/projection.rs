@@ -16,13 +16,13 @@ use super::{
     aggregate_filter_matches, bind_bound, order_by_uses_expression_alias, project_bound_row,
     project_typed_locator, relational_locator_layout, relational_physical_join_plan_locator_layout,
     resolve_column, resolve_relational_order_target, stream_distinct_batches, stream_top_n_batches,
-    typed_row_set_locator, visit_relational_rows, AccountedBindingBatch, BatchControl,
-    BindingBatch, BindingBatchSource, BlockingExecutionContext, BlockingOperatorMemoryReport,
-    BoundRow, Catalog, ExecutionLimit, ExecutionObserver, ExecutorBinding, ExternalTopN,
-    HawDBError, NonZeroUsize, PlannedJoin, QueryMemoryLedger, QueryRows, QuerySchema, RefCell,
-    RelationalBaseAccess, RelationalIndexRuntime, RelationalOrderTarget,
-    RelationalPhysicalJoinExecution, RelationalPipelineState, RelationalQueryLimits,
-    RelationalRowRuntime, RelationalSortKey, RelationalSortRecord, RelationalState,
+    visit_relational_rows, AccountedBindingBatch, BatchControl, BindingBatch, BindingBatchSource,
+    BlockingExecutionContext, BlockingOperatorMemoryReport, BoundRow, Catalog, ExecutionLimit,
+    ExecutionObserver, ExecutorBinding, ExternalTopN, HawDBError, NonZeroUsize, PlannedJoin,
+    QueryMemoryLedger, QueryRows, QuerySchema, RefCell, RelationalBaseAccess,
+    RelationalIndexRuntime, RelationalKey, RelationalOrderTarget, RelationalPhysicalJoinExecution,
+    RelationalPipelineState, RelationalQueryLimits, RelationalRowLocator, RelationalRowRuntime,
+    RelationalRowSetLocator, RelationalSortKey, RelationalSortRecord, RelationalState,
     RelationalTableSchema, RelationalValue, Result, Row, SelectProjection, SelectStatement,
     SortDirection, SortItem, SortKey, SqlColumnRef, SqlNullOrder, SqlOrderDirection, SqlPredicate,
     Value,
@@ -63,6 +63,7 @@ pub(super) struct ProjectedBatchSource<
     pub(super) base_access: &'a RelationalBaseAccess,
     pub(super) joins: &'a [PlannedJoin<'a>],
     pub(super) tree_execution: Option<&'pipeline RelationalPhysicalJoinExecution<'a>>,
+    pub(super) binding_metas: &'a super::BindingMetaTable<'a>,
     pub(super) pipeline: &'pipeline mut RelationalPipelineState<'a>,
     pub(super) index_runtime: &'pipeline RelationalIndexRuntime<'a, R>,
     pub(super) row_runtime: &'pipeline RelationalRowRuntime<'a>,
@@ -90,6 +91,7 @@ pub(super) struct DistinctAggregateValueBatchSource<
     pub(super) base_access: &'a RelationalBaseAccess,
     pub(super) joins: &'a [PlannedJoin<'a>],
     pub(super) tree_execution: Option<&'pipeline RelationalPhysicalJoinExecution<'a>>,
+    pub(super) binding_metas: &'a super::BindingMetaTable<'a>,
     pub(super) pipeline: &'pipeline mut RelationalPipelineState<'a>,
     pub(super) index_runtime: &'pipeline RelationalIndexRuntime<'a, R>,
     pub(super) row_runtime: &'pipeline RelationalRowRuntime<'a>,
@@ -126,6 +128,7 @@ impl<R: crate::index_runtime::RelationalIndexStoreReader> BindingBatchSource<()>
                 base_access: self.base_access,
                 joins: self.joins,
                 tree_execution: self.tree_execution,
+                binding_metas: self.binding_metas,
                 index_runtime: self.index_runtime,
                 row_runtime: self.row_runtime,
                 subquery_filter: self.subquery_filter,
@@ -192,6 +195,7 @@ impl<R: crate::index_runtime::RelationalIndexStoreReader> BindingBatchSource<()>
                 base_access: self.base_access,
                 joins: self.joins,
                 tree_execution: self.tree_execution,
+                binding_metas: self.binding_metas,
                 index_runtime: self.index_runtime,
                 row_runtime: self.row_runtime,
                 subquery_filter: self.subquery_filter,
@@ -351,6 +355,7 @@ pub(super) fn execute_blocking_projection<'a>(
         base_access,
         joins,
         tree_execution,
+        binding_metas,
         index_runtime,
         row_runtime,
         subquery_filter,
@@ -398,6 +403,7 @@ pub(super) fn execute_blocking_projection<'a>(
             base_access,
             joins,
             tree_execution,
+            binding_metas,
             pipeline,
             index_runtime,
             row_runtime,
@@ -496,6 +502,7 @@ pub(super) fn execute_blocking_projection<'a>(
             base_access,
             joins,
             tree_execution,
+            binding_metas,
             pipeline,
             index_runtime,
             row_runtime,
@@ -553,6 +560,21 @@ pub(super) fn execute_blocking_projection<'a>(
             memory_ledger,
             task_context,
         );
+        let mut order_columns = Vec::with_capacity(select.order_by.len());
+        let mut order_specs = Vec::with_capacity(select.order_by.len());
+        for item in &select.order_by {
+            let column = match resolve_relational_order_target(select, item)? {
+                RelationalOrderTarget::InputColumn(column)
+                | RelationalOrderTarget::ProjectionColumn { column, .. } => column,
+                RelationalOrderTarget::ProjectionExpression { .. } => {
+                    unreachable!("expression ORDER BY aliases use projected batch sorting")
+                }
+            };
+            order_columns.push(column);
+            order_specs.push((item.direction, item.nulls));
+        }
+        const INLINE_ORDER_KEYS: usize = 8;
+        const INLINE_LOCATOR_BINDINGS: usize = 8;
         visit_relational_rows(scan, pipeline, &mut |row| {
             let _copies = super::projection_memory::admit_sort_input(
                 select,
@@ -560,25 +582,81 @@ pub(super) fn execute_blocking_projection<'a>(
                 &copies,
                 memory.blocking_operator_bytes.get(),
             )?;
-            let mut sort_keys = Vec::with_capacity(select.order_by.len());
-            for item in &select.order_by {
-                let column = match resolve_relational_order_target(select, item)? {
-                    RelationalOrderTarget::InputColumn(column) => column,
-                    RelationalOrderTarget::ProjectionColumn { column, .. } => column,
-                    RelationalOrderTarget::ProjectionExpression { .. } => {
-                        unreachable!("expression ORDER BY aliases use projected batch sorting")
+            let mut inline_values = [&RelationalValue::Null; INLINE_ORDER_KEYS];
+            let mut overflow_values = Vec::new();
+            let sort_values: &[&RelationalValue] = if order_columns.len() <= INLINE_ORDER_KEYS {
+                for (slot, column) in inline_values.iter_mut().zip(&order_columns) {
+                    *slot = ensure_order_value_hydrated(resolve_column(&row, column)?)?;
+                }
+                &inline_values[..order_columns.len()]
+            } else {
+                overflow_values.reserve(order_columns.len());
+                for column in &order_columns {
+                    overflow_values
+                        .push(ensure_order_value_hydrated(resolve_column(&row, column)?)?);
+                }
+                overflow_values.as_slice()
+            };
+            let mut inline_pks = [None; INLINE_LOCATOR_BINDINGS];
+            let mut overflow_pks = Vec::new();
+            let primary_keys: &[Option<&RelationalKey>] =
+                if row.bindings.len() <= INLINE_LOCATOR_BINDINGS {
+                    for (table_id, (slot, binding)) in
+                        inline_pks.iter_mut().zip(&row.bindings).enumerate()
+                    {
+                        if let Some(primary_key) = binding.primary_key() {
+                            u32::try_from(table_id).map_err(|_| {
+                                HawDBError::Execution(
+                                    "typed relational locator table count exceeds u32".to_string(),
+                                )
+                            })?;
+                            *slot = Some(primary_key);
+                        }
                     }
+                    &inline_pks[..row.bindings.len()]
+                } else {
+                    overflow_pks.reserve(row.bindings.len());
+                    for (table_id, binding) in row.bindings.iter().enumerate() {
+                        let primary_key = binding.primary_key();
+                        if primary_key.is_some() {
+                            u32::try_from(table_id).map_err(|_| {
+                                HawDBError::Execution(
+                                    "typed relational locator table count exceeds u32".to_string(),
+                                )
+                            })?;
+                        }
+                        overflow_pks.push(primary_key);
+                    }
+                    overflow_pks.as_slice()
                 };
-                sort_keys.push(RelationalSortKey::new(
-                    resolve_column(&row, column)?.clone(),
-                    item.direction,
-                    item.nulls,
-                )?);
-            }
-            order.push(RelationalSortRecord::new(
-                sort_keys,
-                typed_row_set_locator(&row)?,
-            ))?;
+            let estimated_bytes =
+                RelationalSortRecord::estimated_memory_bytes_borrowed(sort_values, primary_keys);
+            order.push_lazy(
+                estimated_bytes,
+                |worst| {
+                    RelationalSortRecord::compare_borrowed(sort_values, &order_specs, worst)
+                        == std::cmp::Ordering::Less
+                },
+                || {
+                    let mut sort_keys = Vec::with_capacity(sort_values.len());
+                    for (&value, &(direction, nulls)) in sort_values.iter().zip(&order_specs) {
+                        sort_keys.push(RelationalSortKey::new(value.clone(), direction, nulls)?);
+                    }
+                    let mut locators = Vec::with_capacity(primary_keys.len());
+                    for (table_id, primary_key) in primary_keys.iter().enumerate() {
+                        let locator = primary_key.map(|primary_key| {
+                            let table_id =
+                                u32::try_from(table_id).expect("validated locator table id");
+                            RelationalRowLocator::new(table_id, primary_key.clone())
+                        });
+                        locators.push(locator);
+                    }
+                    Ok(RelationalSortRecord::new(
+                        sort_keys,
+                        RelationalRowSetLocator::new(locators),
+                    ))
+                },
+            )?;
             Ok(true)
         })?;
         let report = order.finish(|record| {
@@ -600,6 +678,15 @@ pub(super) fn execute_blocking_projection<'a>(
         rows: QueryRows::try_from_named_rows(output_schema.clone(), output)?,
         blocking_operator_memory_reports: observer.reports.into_inner(),
     })
+}
+
+fn ensure_order_value_hydrated(value: &RelationalValue) -> Result<&RelationalValue> {
+    if matches!(value, RelationalValue::Overflow(_)) {
+        return Err(HawDBError::Execution(
+            "ORDER BY requires overflow hydration before qualification".to_string(),
+        ));
+    }
+    Ok(value)
 }
 
 pub(super) fn consume_projected_batch(
@@ -779,4 +866,273 @@ pub(super) fn projected_order_columns(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        execute_select, physical::RelationalExecutionAdmission, prepare_relational_select,
+        RelationalIndexReadMode, RelationalJoinEnumerationConfig, RelationalJoinPlanningContext,
+        RelationalQueryReadModes, RelationalQueryResourceContext, RelationalRowReadMode,
+        RelationalSqlStageTimings, SqlStatement,
+    };
+    use super::*;
+    use crate::compile_relational_statement_sql;
+    use hawdb_executor::ExecutionMemoryConfig;
+    use hawdb_storage::relational::{
+        RelationalHydrationBudget, RelationalIndexReadLimits, RelationalMutationLimits,
+        RelationalOverflowConfig, RelationalRowPageSnapshotReadLimits,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn wide_limits() -> RelationalQueryLimits {
+        RelationalQueryLimits {
+            max_output_rows: 10_000,
+            max_intermediate_rows: 10_000,
+            max_output_payload_bytes: 16 * 1024 * 1024,
+            max_candidate_work: 100_000,
+            hydration: RelationalHydrationBudget::default(),
+            index_read: RelationalIndexReadLimits::default(),
+            row_read: RelationalRowPageSnapshotReadLimits::default(),
+        }
+    }
+
+    fn run_sql_with_memory(
+        state: &RelationalState,
+        sql: &str,
+        memory: &ExecutionMemoryConfig,
+    ) -> Result<super::super::RelationalQueryOutput> {
+        let prepared_sql = hawdb_sql::prepare_postgres_sql(sql).expect("parse sql");
+        let SqlStatement::Select(select) = prepared_sql.statement else {
+            panic!("expected SELECT");
+        };
+        let modes = RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        );
+        let prepared = prepare_relational_select(
+            select,
+            &[],
+            state,
+            modes,
+            wide_limits(),
+            RelationalJoinPlanningContext::default(),
+            RelationalSqlStageTimings::default(),
+        )?;
+        let execution = prepared.execution.admit(
+            state,
+            modes,
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                wide_limits(),
+                memory,
+                None,
+            ),
+        )?;
+        execute_select(&prepared, &[], execution)
+    }
+
+    fn seeded_state() -> RelationalState {
+        let mut state = RelationalState::default();
+        let create = "CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT, note TEXT)";
+        let tx = compile_relational_statement_sql(create, &[], &state).expect("create table");
+        state = state
+            .stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("stage create");
+        for id in 0..80i64 {
+            let grp = match id % 5 {
+                0 => "NULL".to_string(),
+                r => (r % 3).to_string(),
+            };
+            let sql = format!(
+                "INSERT INTO items (id, grp, note) VALUES ({id}, {grp}, 'item_note_{id:03}_padding_text')"
+            );
+            let tx = compile_relational_statement_sql(&sql, &[], &state).expect("insert");
+            state = state
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .expect("stage insert");
+        }
+        state
+    }
+
+    #[test]
+    fn order_by_limit_offset_preserves_nulls_direction_and_tie_stability() {
+        let state = seeded_state();
+        let memory = ExecutionMemoryConfig::default();
+
+        // Dialect default: DESC puts NULLs FIRST, ties preserve scan order (id ascending).
+        let out = run_sql_with_memory(
+            &state,
+            "SELECT id, grp FROM items ORDER BY grp DESC LIMIT 6 OFFSET 14",
+            &memory,
+        )
+        .expect("desc default");
+        let full = run_sql_with_memory(
+            &state,
+            "SELECT id, grp FROM items ORDER BY grp DESC",
+            &memory,
+        )
+        .expect("full desc default");
+        let got: Vec<_> = out
+            .rows
+            .iter()
+            .map(|r| (r["id"].clone(), r["grp"].clone()))
+            .collect();
+        let expected: Vec<_> = full
+            .rows
+            .iter()
+            .skip(14)
+            .take(6)
+            .map(|r| (r["id"].clone(), r["grp"].clone()))
+            .collect();
+        assert_eq!(got, expected);
+
+        // Explicit NULLS LAST with multi-column tie breaker.
+        let out_last = run_sql_with_memory(
+            &state,
+            "SELECT id, grp FROM items ORDER BY grp DESC NULLS LAST, id DESC LIMIT 10 OFFSET 60",
+            &memory,
+        )
+        .expect("desc nulls last");
+        let full_last = run_sql_with_memory(
+            &state,
+            "SELECT id, grp FROM items ORDER BY grp DESC NULLS LAST, id DESC",
+            &memory,
+        )
+        .expect("full desc nulls last");
+        let got_last: Vec<_> = out_last
+            .rows
+            .iter()
+            .map(|r| (r["id"].clone(), r["grp"].clone()))
+            .collect();
+        let expected_last: Vec<_> = full_last
+            .rows
+            .iter()
+            .skip(60)
+            .take(10)
+            .map(|r| (r["id"].clone(), r["grp"].clone()))
+            .collect();
+        assert_eq!(got_last, expected_last);
+        assert_eq!(got_last.last().unwrap().1, Value::Null);
+    }
+
+    #[test]
+    fn order_by_limit_lazy_spills_multi_run_with_exact_results() {
+        let state = seeded_state();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let mut memory = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(2048).unwrap(),
+            max_spill_bytes: std::num::NonZeroU64::new(4 * 1024 * 1024).unwrap(),
+            max_spill_runs: NonZeroUsize::new(128).unwrap(),
+            max_total_spill_bytes: std::num::NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+            max_total_spill_runs: NonZeroUsize::new(256).unwrap(),
+            min_spill_free_bytes: std::num::NonZeroU64::new(1).unwrap(),
+            spill_directory: std::env::temp_dir().join(format!(
+                "hawdb-sql-topn-lazy-spill-{}-{nonce}",
+                std::process::id()
+            )),
+            ..ExecutionMemoryConfig::default()
+        };
+        let wide = ExecutionMemoryConfig::default();
+        let expected = run_sql_with_memory(
+            &state,
+            "SELECT id, grp, note FROM items ORDER BY grp ASC NULLS FIRST, id DESC LIMIT 18 OFFSET 5",
+            &wide,
+        )
+        .expect("in-memory expected");
+        let spilled = run_sql_with_memory(
+            &state,
+            "SELECT id, grp, note FROM items ORDER BY grp ASC NULLS FIRST, id DESC LIMIT 18 OFFSET 5",
+            &memory,
+        )
+        .expect("spilled");
+
+        let got_rows: Vec<_> = spilled
+            .rows
+            .iter()
+            .map(|r| (r["id"].clone(), r["grp"].clone(), r["note"].clone()))
+            .collect();
+        let exp_rows: Vec<_> = expected
+            .rows
+            .iter()
+            .map(|r| (r["id"].clone(), r["grp"].clone(), r["note"].clone()))
+            .collect();
+        assert_eq!(got_rows, exp_rows);
+        assert!(
+            spilled
+                .blocking_operator_memory_reports
+                .iter()
+                .any(|report| report.spill_run_count > 0),
+            "expected TopNExec to spill under 2048-byte budget"
+        );
+        let _ = std::fs::remove_dir_all(&memory.spill_directory);
+        // Also ensure oversized single item fails cleanly with TopNExec refusal.
+        memory.blocking_operator_bytes = NonZeroUsize::new(64).unwrap();
+        let err = run_sql_with_memory(
+            &state,
+            "SELECT id, grp FROM items ORDER BY note ASC LIMIT 5",
+            &memory,
+        )
+        .expect_err("tiny budget must refuse");
+        assert!(err.to_string().contains("blocking_operator_bytes"));
+    }
+
+    #[test]
+    fn order_by_limit_rejects_unhydrated_overflow_even_for_discarded_rows() {
+        let mut state = RelationalState::default();
+        let tx = compile_relational_statement_sql(
+            "CREATE TABLE blobs (id BIGINT PRIMARY KEY, body TEXT)",
+            &[],
+            &state,
+        )
+        .expect("create blobs");
+        let overflow_cfg = RelationalOverflowConfig {
+            threshold_bytes: 32,
+            ..RelationalOverflowConfig::default()
+        };
+        state = state
+            .stage_transaction(tx, RelationalMutationLimits::default(), overflow_cfg)
+            .expect("stage create blobs");
+        let big = "z".repeat(256);
+        for (id, body) in [(1i64, "a".to_string()), (2, "b".to_string()), (3, big)] {
+            let sql = format!("INSERT INTO blobs (id, body) VALUES ({id}, '{body}')");
+            let tx = compile_relational_statement_sql(&sql, &[], &state).expect("insert blob");
+            state = state
+                .stage_transaction(tx, RelationalMutationLimits::default(), overflow_cfg)
+                .expect("stage blob");
+        }
+        let overflow =
+            RelationalValue::Overflow(hawdb_storage::relational::RelationalOverflowRef {
+                digest: "00".repeat(32).parse().unwrap(),
+                scalar_type: hawdb_storage::relational::RelationalScalarType::Text,
+                compressed_bytes: 64,
+                uncompressed_bytes: 256,
+            });
+        let err = ensure_order_value_hydrated(&overflow).expect_err("overflow must fail closed");
+        assert_eq!(
+            err.to_string(),
+            "execution error: ORDER BY requires overflow hydration before qualification"
+        );
+
+        let memory = ExecutionMemoryConfig::default();
+        let output = run_sql_with_memory(
+            &state,
+            "SELECT id, body FROM blobs ORDER BY body ASC LIMIT 1",
+            &memory,
+        )
+        .expect("sql ORDER BY hydrates overflow column before ordering");
+        assert_eq!(output.rows.len(), 1);
+        assert_eq!(output.rows.iter().next().unwrap()["id"], Value::Int(1));
+    }
 }

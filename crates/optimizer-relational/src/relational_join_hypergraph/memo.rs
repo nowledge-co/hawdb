@@ -26,8 +26,27 @@ use crate::{
     RelationalJoinRewriteEnumeration, RelationalJoinRewritePlan, RelationalJoinRewriteStep,
     RelationalJoinStep,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use hawdb_cascades::{Distribution, MemoryBudgetClass, ScanPruningSupport, VectorPrecision};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::sync::Arc;
+
+static DEFAULT_REQUIRED_PROPERTIES: RequiredProperties = RequiredProperties {
+    distribution: Distribution::Any,
+    ordering: Vec::new(),
+    covering_fields: Vec::new(),
+    requires_scan_pruning: false,
+    requires_raw_vector_rerank: false,
+};
+
+static DEFAULT_PHYSICAL_PROPERTIES: PhysicalProperties = PhysicalProperties {
+    distribution: Distribution::Any,
+    ordering: Vec::new(),
+    covering_fields: Vec::new(),
+    scan_pruning: ScanPruningSupport::Unknown,
+    vector_precision: VectorPrecision::NotVector,
+    memory_budget: MemoryBudgetClass::Unknown,
+};
 
 #[derive(Debug, Clone, Copy)]
 enum Connectivity<'a> {
@@ -73,8 +92,8 @@ enum JoinExpression {
 
 struct JoinMemo {
     memo: Memo<JoinExpression>,
-    groups: BTreeMap<SemanticKey, GroupId>,
-    keys: BTreeMap<GroupId, SemanticKey>,
+    groups: BTreeMap<Arc<SemanticKey>, GroupId>,
+    keys: Vec<Arc<SemanticKey>>,
     alternatives: Vec<RelationalCsgCmpAlternative>,
     expression_count: usize,
 }
@@ -84,10 +103,14 @@ impl JoinMemo {
         Self {
             memo: Memo::default(),
             groups: BTreeMap::new(),
-            keys: BTreeMap::new(),
+            keys: Vec::new(),
             alternatives: Vec::new(),
             expression_count: 0,
         }
+    }
+
+    fn key(&self, group: GroupId) -> &SemanticKey {
+        &self.keys[group.index()]
     }
 
     fn add(
@@ -117,8 +140,10 @@ impl JoinMemo {
                 });
             }
             let group = self.memo.insert_group(expression);
-            self.groups.insert(key.clone(), group);
-            self.keys.insert(group, key);
+            debug_assert_eq!(group.index(), self.keys.len());
+            let shared = Arc::new(key);
+            self.groups.insert(Arc::clone(&shared), group);
+            self.keys.push(shared);
         }
         self.expression_count = required_expressions;
         Ok(())
@@ -133,18 +158,27 @@ impl JoinMemo {
         collect_alternatives: bool,
         config: RelationalJoinEnumerationConfig,
     ) -> Result<(), RelationalJoinEnumerationError> {
-        let left_key = &self.keys[&left];
-        let right_key = &self.keys[&right];
-        let mut applied_operators = left_key
-            .applied_operators
-            .union(&right_key.applied_operators)
-            .copied()
-            .collect::<BTreeSet<_>>();
+        let left_key = self.key(left);
+        let right_key = self.key(right);
         let operator_id = operator.map(|descriptor| descriptor.operator_id);
         let operator_kind = operator.map_or(RelationalJoinOperatorKind::Inner, |descriptor| {
             descriptor.effective_kind
         });
-        applied_operators.extend(operator_id);
+        let applied_operators =
+            if left_key.applied_operators.is_empty() && right_key.applied_operators.is_empty() {
+                match operator_id {
+                    Some(id) => BTreeSet::from([id]),
+                    None => BTreeSet::new(),
+                }
+            } else {
+                let mut applied_operators = left_key
+                    .applied_operators
+                    .union(&right_key.applied_operators)
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                applied_operators.extend(operator_id);
+                applied_operators
+            };
         let alternative = operator.filter(|_| collect_alternatives).map(|descriptor| {
             RelationalCsgCmpAlternative {
                 left_bindings: left_key.bindings.clone(),
@@ -153,9 +187,10 @@ impl JoinMemo {
                 operator_kind,
             }
         });
+        let bindings = binding_union(&left_key.bindings, &right_key.bindings);
         self.add(
             SemanticKey {
-                bindings: binding_union(&left_key.bindings, &right_key.bindings),
+                bindings,
                 applied_operators,
             },
             JoinExpression::Join {
@@ -188,46 +223,69 @@ fn build_join_memo(
     let mut singleton_groups = BTreeMap::new();
     for binding in bindings {
         let key = SemanticKey::relation(binding);
-        memo.add(key.clone(), JoinExpression::Relation(binding), config)?;
-        singleton_groups.insert(binding, memo.groups[&key]);
+        let group = memo.groups.get(&key).copied();
+        let group = if let Some(group) = group {
+            memo.add(key, JoinExpression::Relation(binding), config)?;
+            group
+        } else {
+            memo.add(key, JoinExpression::Relation(binding), config)?;
+            GroupId::new(memo.keys.len() - 1)
+        };
+        singleton_groups.insert(binding, group);
     }
+    let mut groups = Vec::new();
+    let mut complements: Vec<(BindingId, Vec<RelationalJoinPredicateId>)> = Vec::new();
+    let mut pending = Vec::new();
     for target_size in 2..=relations.len() {
-        let groups = memo
-            .keys
-            .iter()
-            .filter(|(_, key)| match domain {
-                EnumerationDomain::CsgCmp => key.bindings.len() < target_size,
-                EnumerationDomain::Inner => key.bindings.len() == target_size - 1,
-                EnumerationDomain::Rewrite => {
-                    key.bindings.len() == 1 || key.bindings.len() == target_size - 1
-                }
-            })
-            .map(|(group, key)| (*group, key.clone()))
-            .collect::<Vec<_>>();
-        for (left_index, (left, left_key)) in groups.iter().enumerate() {
-            if domain != EnumerationDomain::CsgCmp && left_key.bindings.len() != target_size - 1 {
+        groups.clear();
+        groups.extend(
+            memo.keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| match domain {
+                    EnumerationDomain::CsgCmp => key.bindings.len() < target_size,
+                    EnumerationDomain::Inner => key.bindings.len() == target_size - 1,
+                    EnumerationDomain::Rewrite => {
+                        key.bindings.len() == 1 || key.bindings.len() == target_size - 1
+                    }
+                })
+                .map(|(index, _)| GroupId::new(index)),
+        );
+        for (left_index, &left) in groups.iter().enumerate() {
+            if domain != EnumerationDomain::CsgCmp
+                && memo.key(left).bindings.len() != target_size - 1
+            {
                 continue;
             }
             match connectivity {
                 Connectivity::Predicates(predicates) => {
                     // Only an edge missing exactly one binding can extend a
                     // connected prefix without introducing a Cartesian step.
-                    let mut complements: BTreeMap<BindingId, Vec<RelationalJoinPredicateId>> =
-                        BTreeMap::new();
+                    complements.clear();
                     for predicate in predicates {
+                        let left_bindings = &memo.key(left).bindings;
                         let mut missing = predicate
                             .bindings
                             .iter()
-                            .filter(|binding| !left_key.bindings.contains(*binding));
+                            .filter(|binding| !left_bindings.contains(*binding));
                         if let Some(right) = missing.next()
                             && missing.next().is_none()
                         {
-                            complements.entry(right).or_default().push(predicate.id);
+                            if let Some((_, ids)) = complements
+                                .iter_mut()
+                                .find(|(binding, _)| *binding == right)
+                            {
+                                ids.push(predicate.id);
+                            } else {
+                                complements.push((right, vec![predicate.id]));
+                            }
                         }
                     }
-                    for (right, predicate_ids) in complements {
+                    // Preserve ascending BindingId insertion order of BTreeMap.
+                    complements.sort_unstable_by_key(|(binding, _)| *binding);
+                    for (right, predicate_ids) in complements.drain(..) {
                         memo.add_join(
-                            *left,
+                            left,
                             singleton_groups[&right],
                             None,
                             predicate_ids,
@@ -242,62 +300,60 @@ fn build_join_memo(
                     } else {
                         &groups[..singleton_groups.len()]
                     };
-                    for (right, right_key) in right_groups {
-                        if left_key.bindings.len() + right_key.bindings.len() != target_size
-                            || left_key.bindings.intersects(&right_key.bindings)
-                            || !left_key
-                                .applied_operators
-                                .is_disjoint(&right_key.applied_operators)
-                        {
+                    for &right in right_groups {
+                        let compatible = {
+                            let left_key = memo.key(left);
+                            let right_key = memo.key(right);
+                            left_key.bindings.len() + right_key.bindings.len() == target_size
+                                && !left_key.bindings.intersects(&right_key.bindings)
+                                && left_key
+                                    .applied_operators
+                                    .is_disjoint(&right_key.applied_operators)
+                        };
+                        if !compatible {
                             continue;
                         }
-                        for descriptor in analysis.descriptors.values().filter(|descriptor| {
-                            !left_key.applied_operators.contains(&descriptor.operator_id)
-                                && !right_key
-                                    .applied_operators
-                                    .contains(&descriptor.operator_id)
-                        }) {
-                            let forward =
-                                descriptor.is_applicable(&left_key.bindings, &right_key.bindings);
-                            let reverse =
-                                descriptor.is_applicable(&right_key.bindings, &left_key.bindings);
-                            let commutative = descriptor.effective_kind.is_commutative();
-                            if domain != EnumerationDomain::CsgCmp {
-                                if forward || (commutative && reverse) {
-                                    memo.add_join(
-                                        *left,
-                                        *right,
-                                        Some(descriptor),
-                                        descriptor.predicate_ids.clone(),
-                                        false,
-                                        config,
-                                    )?;
-                                }
-                            } else if forward || reverse {
-                                let (first, second) = if forward {
-                                    (*left, *right)
-                                } else {
-                                    (*right, *left)
-                                };
-                                memo.add_join(
-                                    first,
-                                    second,
-                                    Some(descriptor),
-                                    descriptor.predicate_ids.clone(),
-                                    true,
-                                    config,
-                                )?;
-                                if commutative {
-                                    memo.add_join(
-                                        second,
-                                        first,
-                                        Some(descriptor),
-                                        descriptor.predicate_ids.clone(),
-                                        true,
-                                        config,
-                                    )?;
+                        pending.clear();
+                        {
+                            let left_key = memo.key(left);
+                            let right_key = memo.key(right);
+                            for descriptor in analysis.descriptors.values().filter(|descriptor| {
+                                !left_key.applied_operators.contains(&descriptor.operator_id)
+                                    && !right_key
+                                        .applied_operators
+                                        .contains(&descriptor.operator_id)
+                            }) {
+                                let forward = descriptor
+                                    .is_applicable(&left_key.bindings, &right_key.bindings);
+                                let reverse = descriptor
+                                    .is_applicable(&right_key.bindings, &left_key.bindings);
+                                let commutative = descriptor.effective_kind.is_commutative();
+                                if domain != EnumerationDomain::CsgCmp {
+                                    if forward || (commutative && reverse) {
+                                        pending.push((left, right, descriptor, false));
+                                    }
+                                } else if forward || reverse {
+                                    let (first, second) = if forward {
+                                        (left, right)
+                                    } else {
+                                        (right, left)
+                                    };
+                                    pending.push((first, second, descriptor, true));
+                                    if commutative {
+                                        pending.push((second, first, descriptor, true));
+                                    }
                                 }
                             }
+                        }
+                        for (first, second, descriptor, collect_alternatives) in pending.drain(..) {
+                            memo.add_join(
+                                first,
+                                second,
+                                Some(descriptor),
+                                descriptor.predicate_ids.clone(),
+                                collect_alternatives,
+                                config,
+                            )?;
                         }
                     }
                 }
@@ -324,57 +380,6 @@ enum SelectedNode {
 }
 
 impl SelectedNode {
-    fn stable_key(&self, domain: EnumerationDomain) -> String {
-        let mut key = String::new();
-        self.write_stable_key(&mut key, domain)
-            .expect("writing to a string cannot fail");
-        key
-    }
-
-    fn write_stable_key(&self, key: &mut String, domain: EnumerationDomain) -> std::fmt::Result {
-        match self {
-            Self::Relation {
-                binding,
-                access_path,
-            } => write!(key, "{}:{}", binding.get(), access_path.descriptor.name),
-            Self::Join {
-                operator_id,
-                implementation,
-                left,
-                right,
-                ..
-            } => {
-                // One buffer keeps flat-plan key construction linear after
-                // adopting the shared tree representation.
-                if domain == EnumerationDomain::CsgCmp {
-                    key.push('(');
-                }
-                left.write_stable_key(key, domain)?;
-                match domain {
-                    EnumerationDomain::Inner => key.push('/'),
-                    EnumerationDomain::Rewrite => write!(
-                        key,
-                        "/{}:",
-                        operator_id.expect("rewrite operator has an identity").get()
-                    )?,
-                    EnumerationDomain::CsgCmp => write!(
-                        key,
-                        ")/{}:{:?}:(",
-                        operator_id.expect("csg-cmp operator has an identity").get(),
-                        implementation
-                            .as_ref()
-                            .map(|implementation| implementation.algorithm)
-                    )?,
-                }
-                right.write_stable_key(key, domain)?;
-                if domain == EnumerationDomain::CsgCmp {
-                    key.push(')');
-                }
-                Ok(())
-            }
-        }
-    }
-
     fn into_csg_cmp(self) -> RelationalCsgCmpPlanNode {
         match self {
             Self::Relation {
@@ -483,17 +488,19 @@ pub(crate) fn enumerate_inner_graph(
         .groups
         .get(&root_key)
         .ok_or(RelationalJoinEnumerationError::Disconnected)?;
+    let mut cache = PlanCache::new(memo.memo.group_count(), required_properties);
     let plan = best_plan(
         &graph.relations,
         &memo,
         root,
-        required_properties,
+        true,
         RelationalCsgCmpRightInputPolicy::ProbeOnly,
         &[],
         EnumerationDomain::Inner,
         cost_contexts,
-        &mut HashMap::new(),
+        &mut cache,
     )
+    .map(|selected| materialize_plan(selected, &memo, &cache, true))
     .ok_or(RelationalJoinEnumerationError::RequiredPropertiesUnsatisfied)?;
     let mut steps = Vec::new();
     let (base_binding, base_access_path) = plan.root.into_left_deep(&mut steps);
@@ -538,17 +545,19 @@ pub(crate) fn enumerate_left_deep_rewrites(
         .groups
         .get(&root_key)
         .ok_or(RelationalJoinRewriteError::NoLegalRewrite)?;
+    let mut cache = PlanCache::new(memo.memo.group_count(), required_properties);
     let plan = best_plan(
         &problem.relations,
         &memo,
         root,
-        required_properties,
+        true,
         RelationalCsgCmpRightInputPolicy::ProbeOnly,
         &[],
         EnumerationDomain::Rewrite,
         cost_contexts,
-        &mut HashMap::new(),
+        &mut cache,
     )
+    .map(|selected| materialize_plan(selected, &memo, &cache, true))
     .ok_or(RelationalJoinEnumerationError::RequiredPropertiesUnsatisfied)?;
     let mut steps = Vec::new();
     let (base_binding, base_access_path) = plan.root.into_left_deep(&mut steps);
@@ -624,17 +633,19 @@ pub(super) fn enumerate_csg_cmp(
         .expect("root group exists")
         .expressions()
         .len();
+    let mut cache = PlanCache::new(memo.memo.group_count(), required_properties);
     let plan = best_plan(
         &problem.relations,
         &memo,
         root,
-        required_properties,
+        true,
         right_input_policy,
         implementations,
         EnumerationDomain::CsgCmp,
         cost_contexts,
-        &mut HashMap::new(),
+        &mut cache,
     )
+    .map(|selected| materialize_plan(selected, &memo, &cache, true))
     .ok_or(RelationalJoinEnumerationError::RequiredPropertiesUnsatisfied)?;
     Ok(RelationalCsgCmpEnumeration {
         plan: RelationalCsgCmpPlan {
@@ -650,28 +661,375 @@ pub(super) fn enumerate_csg_cmp(
     })
 }
 
+#[derive(Clone, Copy)]
+enum PlanChoice<'a> {
+    Relation {
+        binding: BindingId,
+        access: &'a RelationalJoinAccessPath,
+    },
+    JoinProbe {
+        group: GroupId,
+        expr_index: usize,
+        left_group: GroupId,
+        right_binding: BindingId,
+        right_access: &'a RelationalJoinAccessPath,
+    },
+    JoinMaterialized {
+        group: GroupId,
+        expr_index: usize,
+        left_group: GroupId,
+        right_group: GroupId,
+    },
+    JoinImplementation {
+        group: GroupId,
+        expr_index: usize,
+        implementation: &'a RelationalCsgCmpJoinImplementation,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct CachedPlan<'a> {
+    choice: PlanChoice<'a>,
+    cost_breakdown: PlanCostBreakdown,
+    properties: &'a PhysicalProperties,
+}
+
+/// Flat DP table indexed by `GroupId` and whether the caller requested the
+/// root's `RequiredProperties` (`true`) or `DEFAULT_REQUIRED_PROPERTIES`.
+struct PlanCache<'a> {
+    slots: Vec<[Option<Option<CachedPlan<'a>>>; 2]>,
+    root_required: &'a RequiredProperties,
+    root_is_default: bool,
+}
+
+impl<'a> PlanCache<'a> {
+    fn new(group_count: usize, root_required: &'a RequiredProperties) -> Self {
+        Self {
+            slots: vec![[None, None]; group_count],
+            root_required,
+            root_is_default: root_required == &DEFAULT_REQUIRED_PROPERTIES,
+        }
+    }
+
+    fn slot(&self, is_root_req: bool) -> usize {
+        usize::from(is_root_req && !self.root_is_default)
+    }
+
+    fn required(&self, is_root_req: bool) -> &'a RequiredProperties {
+        if is_root_req && !self.root_is_default {
+            self.root_required
+        } else {
+            &DEFAULT_REQUIRED_PROPERTIES
+        }
+    }
+
+    fn get(&self, group: GroupId, is_root_req: bool) -> Option<Option<CachedPlan<'a>>> {
+        self.slots[group.index()][self.slot(is_root_req)]
+    }
+
+    fn insert(&mut self, group: GroupId, is_root_req: bool, plan: Option<CachedPlan<'a>>) {
+        let slot = self.slot(is_root_req);
+        self.slots[group.index()][slot] = Some(plan);
+    }
+}
+
+fn materialize_plan(
+    selected: CachedPlan<'_>,
+    memo: &JoinMemo,
+    cache: &PlanCache<'_>,
+    is_root_req: bool,
+) -> SelectedPlan {
+    SelectedPlan {
+        root: materialize_choice(selected.choice, memo, cache, is_root_req),
+        cost_breakdown: selected.cost_breakdown,
+        properties: selected.properties.clone(),
+    }
+}
+
+fn materialize_choice(
+    choice: PlanChoice<'_>,
+    memo: &JoinMemo,
+    cache: &PlanCache<'_>,
+    is_root_req: bool,
+) -> SelectedNode {
+    match choice {
+        PlanChoice::Relation { binding, access } => SelectedNode::Relation {
+            binding,
+            access_path: access.clone(),
+        },
+        PlanChoice::JoinProbe {
+            group,
+            expr_index,
+            left_group,
+            right_binding,
+            right_access,
+        } => {
+            let JoinExpression::Join {
+                operator_id,
+                operator_kind,
+                predicate_ids,
+                ..
+            } = &memo
+                .memo
+                .group(group)
+                .expect("join memo group should exist")
+                .expressions()[expr_index]
+            else {
+                unreachable!("JoinProbe references a Join expression");
+            };
+            let left = cache
+                .get(left_group, is_root_req)
+                .flatten()
+                .expect("left DP state must be cached");
+            SelectedNode::Join {
+                operator_id: *operator_id,
+                operator_kind: *operator_kind,
+                predicate_ids: predicate_ids.clone(),
+                implementation: None,
+                left: Box::new(materialize_choice(left.choice, memo, cache, is_root_req)),
+                right: Box::new(SelectedNode::Relation {
+                    binding: right_binding,
+                    access_path: right_access.clone(),
+                }),
+            }
+        }
+        PlanChoice::JoinMaterialized {
+            group,
+            expr_index,
+            left_group,
+            right_group,
+        } => {
+            let JoinExpression::Join {
+                operator_id,
+                operator_kind,
+                predicate_ids,
+                ..
+            } = &memo
+                .memo
+                .group(group)
+                .expect("join memo group should exist")
+                .expressions()[expr_index]
+            else {
+                unreachable!("JoinMaterialized references a Join expression");
+            };
+            let left = cache
+                .get(left_group, is_root_req)
+                .flatten()
+                .expect("left DP state must be cached");
+            let right = cache
+                .get(right_group, false)
+                .flatten()
+                .expect("right DP state must be cached");
+            SelectedNode::Join {
+                operator_id: *operator_id,
+                operator_kind: *operator_kind,
+                predicate_ids: predicate_ids.clone(),
+                implementation: None,
+                left: Box::new(materialize_choice(left.choice, memo, cache, is_root_req)),
+                right: Box::new(materialize_choice(right.choice, memo, cache, false)),
+            }
+        }
+        PlanChoice::JoinImplementation {
+            group,
+            expr_index,
+            implementation,
+        } => {
+            let JoinExpression::Join {
+                operator_id,
+                operator_kind,
+                predicate_ids,
+                ..
+            } = &memo
+                .memo
+                .group(group)
+                .expect("join memo group should exist")
+                .expressions()[expr_index]
+            else {
+                unreachable!("JoinImplementation references a Join expression");
+            };
+            SelectedNode::Join {
+                operator_id: *operator_id,
+                operator_kind: *operator_kind,
+                predicate_ids: predicate_ids.clone(),
+                implementation: Some(Box::new(implementation.clone())),
+                left: Box::new(SelectedNode::Relation {
+                    binding: implementation.left_binding,
+                    access_path: implementation.left_access.clone(),
+                }),
+                right: Box::new(SelectedNode::Relation {
+                    binding: implementation.right_binding,
+                    access_path: implementation.right_access.clone(),
+                }),
+            }
+        }
+    }
+}
+
+fn write_choice_stable_key(
+    choice: PlanChoice<'_>,
+    memo: &JoinMemo,
+    cache: &PlanCache<'_>,
+    is_root_req: bool,
+    domain: EnumerationDomain,
+    key: &mut String,
+) -> std::fmt::Result {
+    match choice {
+        PlanChoice::Relation { binding, access } => {
+            write!(key, "{}:{}", binding.get(), access.descriptor.name)
+        }
+        PlanChoice::JoinProbe {
+            group,
+            expr_index,
+            left_group,
+            right_binding,
+            right_access,
+        } => {
+            let JoinExpression::Join { operator_id, .. } = &memo
+                .memo
+                .group(group)
+                .expect("join memo group should exist")
+                .expressions()[expr_index]
+            else {
+                unreachable!("JoinProbe references a Join expression");
+            };
+            if domain == EnumerationDomain::CsgCmp {
+                key.push('(');
+            }
+            let left = cache
+                .get(left_group, is_root_req)
+                .flatten()
+                .expect("left DP state must be cached");
+            write_choice_stable_key(left.choice, memo, cache, is_root_req, domain, key)?;
+            write_join_separator(*operator_id, None, domain, key)?;
+            write!(
+                key,
+                "{}:{}",
+                right_binding.get(),
+                right_access.descriptor.name
+            )?;
+            if domain == EnumerationDomain::CsgCmp {
+                key.push(')');
+            }
+            Ok(())
+        }
+        PlanChoice::JoinMaterialized {
+            group,
+            expr_index,
+            left_group,
+            right_group,
+        } => {
+            let JoinExpression::Join { operator_id, .. } = &memo
+                .memo
+                .group(group)
+                .expect("join memo group should exist")
+                .expressions()[expr_index]
+            else {
+                unreachable!("JoinMaterialized references a Join expression");
+            };
+            if domain == EnumerationDomain::CsgCmp {
+                key.push('(');
+            }
+            let left = cache
+                .get(left_group, is_root_req)
+                .flatten()
+                .expect("left DP state must be cached");
+            let right = cache
+                .get(right_group, false)
+                .flatten()
+                .expect("right DP state must be cached");
+            write_choice_stable_key(left.choice, memo, cache, is_root_req, domain, key)?;
+            write_join_separator(*operator_id, None, domain, key)?;
+            write_choice_stable_key(right.choice, memo, cache, false, domain, key)?;
+            if domain == EnumerationDomain::CsgCmp {
+                key.push(')');
+            }
+            Ok(())
+        }
+        PlanChoice::JoinImplementation {
+            group,
+            expr_index,
+            implementation,
+        } => {
+            let JoinExpression::Join { operator_id, .. } = &memo
+                .memo
+                .group(group)
+                .expect("join memo group should exist")
+                .expressions()[expr_index]
+            else {
+                unreachable!("JoinImplementation references a Join expression");
+            };
+            if domain == EnumerationDomain::CsgCmp {
+                key.push('(');
+            }
+            write!(
+                key,
+                "{}:{}",
+                implementation.left_binding.get(),
+                implementation.left_access.descriptor.name
+            )?;
+            write_join_separator(*operator_id, Some(implementation.algorithm), domain, key)?;
+            write!(
+                key,
+                "{}:{}",
+                implementation.right_binding.get(),
+                implementation.right_access.descriptor.name
+            )?;
+            if domain == EnumerationDomain::CsgCmp {
+                key.push(')');
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_join_separator(
+    operator_id: Option<RelationalJoinOperatorId>,
+    algorithm: Option<RelationalEquiJoinAlgorithm>,
+    domain: EnumerationDomain,
+    key: &mut String,
+) -> std::fmt::Result {
+    match domain {
+        EnumerationDomain::Inner => {
+            key.push('/');
+            Ok(())
+        }
+        EnumerationDomain::Rewrite => write!(
+            key,
+            "/{}:",
+            operator_id.expect("rewrite operator has an identity").get()
+        ),
+        EnumerationDomain::CsgCmp => write!(
+            key,
+            ")/{}:{algorithm:?}:(",
+            operator_id.expect("csg-cmp operator has an identity").get(),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn best_plan(
-    relations: &[RelationalJoinRelation],
+fn best_plan<'a>(
+    relations: &'a [RelationalJoinRelation],
     memo: &JoinMemo,
     group: GroupId,
-    required_properties: &RequiredProperties,
+    is_root_req: bool,
     right_input_policy: RelationalCsgCmpRightInputPolicy,
-    implementations: &[RelationalCsgCmpJoinImplementation],
+    implementations: &'a [RelationalCsgCmpJoinImplementation],
     domain: EnumerationDomain,
     cost_contexts: &RelationalJoinCostContexts,
-    cache: &mut HashMap<(GroupId, RequiredProperties), Option<SelectedPlan>>,
-) -> Option<SelectedPlan> {
-    let key = (group, required_properties.clone());
-    if let Some(plan) = cache.get(&key) {
-        return plan.clone();
+    cache: &mut PlanCache<'a>,
+) -> Option<CachedPlan<'a>> {
+    if let Some(plan) = cache.get(group, is_root_req) {
+        return plan;
     }
-    let mut selected = None;
-    for expression in memo
+    let required_properties = cache.required(is_root_req);
+    let mut selected: Option<CachedPlan<'a>> = None;
+    for (expr_index, expression) in memo
         .memo
         .group(group)
         .expect("csg-cmp memo group should exist")
         .expressions()
+        .iter()
+        .enumerate()
     {
         let candidate = match expression {
             JoinExpression::Relation(binding) => relations
@@ -683,18 +1041,20 @@ fn best_plan(
                         .iter()
                         .filter(|access| access.supports_base())
                         .filter(|access| access.properties.satisfies(required_properties))
-                        .map(|access| SelectedPlan {
-                            root: SelectedNode::Relation {
+                        .map(|access| CachedPlan {
+                            choice: PlanChoice::Relation {
                                 binding: *binding,
-                                access_path: access.clone(),
+                                access,
                             },
                             cost_breakdown: estimate_relational_access_path_cost_with_context(
                                 &access.descriptor,
                                 cost_contexts.for_relation(*binding),
                             ),
-                            properties: access.properties.clone(),
+                            properties: &access.properties,
                         })
-                        .min_by(|left, right| compare_plans(left, right, domain))
+                        .min_by(|left, right| {
+                            compare_plans(left, right, memo, cache, is_root_req, domain)
+                        })
                 }),
             JoinExpression::Join {
                 left,
@@ -709,93 +1069,89 @@ fn best_plan(
                     relations,
                     memo,
                     left_group,
-                    required_properties,
+                    is_root_req,
                     right_input_policy,
                     implementations,
                     domain,
                     cost_contexts,
                     cache,
                 );
-                let right_key = memo
-                    .keys
-                    .get(&right_group)
-                    .expect("csg-cmp memo tracks every right group");
+                let left_bindings = &memo.key(left_group).bindings;
+                let right_key = memo.key(right_group);
                 let probe = if right_key.bindings.len() == 1 {
                     let binding = right_key
                         .bindings
                         .iter()
                         .next()
                         .expect("singleton group has one binding");
-                    Some(best_probe_relation_plan(
+                    best_probe_relation_plan(
                         relations,
                         binding,
-                        &memo
-                            .keys
-                            .get(&left_group)
-                            .expect("csg-cmp memo tracks every left group")
-                            .bindings,
+                        left_bindings,
                         domain,
                         cost_contexts.for_relation(binding),
-                    ))
+                    )
                 } else {
                     None
                 };
-                let (right, materialized_right) = match probe.flatten() {
-                    Some(plan) => (Some(plan), false),
-                    None if matches!(
-                        right_input_policy,
-                        RelationalCsgCmpRightInputPolicy::AllowMaterialized
-                    ) =>
-                    {
-                        (
-                            best_plan(
-                                relations,
-                                memo,
-                                right_group,
-                                &RequiredProperties::default(),
-                                right_input_policy,
-                                implementations,
-                                domain,
-                                cost_contexts,
-                                cache,
-                            ),
-                            true,
-                        )
+                let cardinality = match operator_kind {
+                    RelationalJoinOperatorKind::Inner => RelationalJoinCardinality::Inner,
+                    RelationalJoinOperatorKind::LeftOuter => {
+                        RelationalJoinCardinality::PreserveLeft
                     }
-                    None => (None, true),
                 };
-                let structural = left.zip(right).map(|(left, right)| {
-                    let cardinality = match operator_kind {
-                        RelationalJoinOperatorKind::Inner => RelationalJoinCardinality::Inner,
-                        RelationalJoinOperatorKind::LeftOuter => {
-                            RelationalJoinCardinality::PreserveLeft
-                        }
-                    };
-                    let right_input = if materialized_right {
-                        RelationalJoinRightInput::Materialized
-                    } else {
-                        RelationalJoinRightInput::Probe
-                    };
-                    SelectedPlan {
-                        properties: left.properties.clone(),
+                let structural = if let Some((right_binding, right_access, right_cost)) = probe {
+                    left.map(|left| CachedPlan {
+                        properties: left.properties,
+                        cost_breakdown: estimate_relational_join_cost(
+                            left.cost_breakdown,
+                            right_cost,
+                            cardinality,
+                            RelationalJoinRightInput::Probe,
+                            RelationalJoinSelectivity::Unknown,
+                        ),
+                        choice: PlanChoice::JoinProbe {
+                            group,
+                            expr_index,
+                            left_group,
+                            right_binding,
+                            right_access,
+                        },
+                    })
+                } else if matches!(
+                    right_input_policy,
+                    RelationalCsgCmpRightInputPolicy::AllowMaterialized
+                ) {
+                    let right = best_plan(
+                        relations,
+                        memo,
+                        right_group,
+                        false,
+                        right_input_policy,
+                        implementations,
+                        domain,
+                        cost_contexts,
+                        cache,
+                    );
+                    left.zip(right).map(|(left, right)| CachedPlan {
+                        properties: left.properties,
                         cost_breakdown: estimate_relational_join_cost(
                             left.cost_breakdown,
                             right.cost_breakdown,
                             cardinality,
-                            right_input,
+                            RelationalJoinRightInput::Materialized,
                             RelationalJoinSelectivity::Unknown,
                         ),
-                        root: SelectedNode::Join {
-                            operator_id: *operator_id,
-                            operator_kind: *operator_kind,
-                            predicate_ids: predicate_ids.clone(),
-                            implementation: None,
-                            left: Box::new(left.root),
-                            right: Box::new(right.root),
+                        choice: PlanChoice::JoinMaterialized {
+                            group,
+                            expr_index,
+                            left_group,
+                            right_group,
                         },
-                    }
-                });
-                let left_bindings = &memo.keys.get(&left_group)?.bindings;
+                    })
+                } else {
+                    None
+                };
                 structural
                     .into_iter()
                     .chain(
@@ -816,15 +1172,15 @@ fn best_plan(
                                 let properties = match implementation.algorithm {
                                     // Grace partitioning does not preserve input ordering.
                                     RelationalEquiJoinAlgorithm::Hash => {
-                                        PhysicalProperties::default()
+                                        &DEFAULT_PHYSICAL_PROPERTIES
                                     }
                                     RelationalEquiJoinAlgorithm::Merge => {
-                                        implementation.left_access.properties.clone()
+                                        &implementation.left_access.properties
                                     }
                                 };
                                 properties
                                     .satisfies(required_properties)
-                                    .then(|| SelectedPlan {
+                                    .then(|| CachedPlan {
                                         properties,
                                         cost_breakdown: estimate_relational_join_cost_with_contexts(
                                             estimate_relational_access_path_cost_with_context(
@@ -837,59 +1193,45 @@ fn best_plan(
                                                 cost_contexts
                                                     .for_relation(implementation.right_binding),
                                             ),
-                                            match operator_kind {
-                                                RelationalJoinOperatorKind::Inner => {
-                                                    RelationalJoinCardinality::Inner
-                                                }
-                                                RelationalJoinOperatorKind::LeftOuter => {
-                                                    RelationalJoinCardinality::PreserveLeft
-                                                }
-                                            },
+                                            cardinality,
                                             implementation.algorithm.right_input(),
                                             implementation.selectivity,
                                             cost_contexts.for_relation(implementation.left_binding),
                                             cost_contexts
                                                 .for_relation(implementation.right_binding),
                                         ),
-                                        root: SelectedNode::Join {
-                                            operator_id: *operator_id,
-                                            operator_kind: *operator_kind,
-                                            predicate_ids: predicate_ids.clone(),
-                                            implementation: Some(Box::new(implementation.clone())),
-                                            left: Box::new(SelectedNode::Relation {
-                                                binding: implementation.left_binding,
-                                                access_path: implementation.left_access.clone(),
-                                            }),
-                                            right: Box::new(SelectedNode::Relation {
-                                                binding: implementation.right_binding,
-                                                access_path: implementation.right_access.clone(),
-                                            }),
+                                        choice: PlanChoice::JoinImplementation {
+                                            group,
+                                            expr_index,
+                                            implementation,
                                         },
                                     })
                             }),
                     )
-                    .min_by(|left, right| compare_plans(left, right, domain))
+                    .min_by(|left, right| {
+                        compare_plans(left, right, memo, cache, is_root_req, domain)
+                    })
             }
         };
         if let Some(candidate) = candidate
-            && selected
-                .as_ref()
-                .is_none_or(|current| compare_plans(&candidate, current, domain).is_lt())
+            && selected.as_ref().is_none_or(|current| {
+                compare_plans(&candidate, current, memo, cache, is_root_req, domain).is_lt()
+            })
         {
             selected = Some(candidate);
         }
     }
-    cache.insert(key, selected.clone());
+    cache.insert(group, is_root_req, selected);
     selected
 }
 
-fn best_probe_relation_plan(
-    relations: &[RelationalJoinRelation],
+fn best_probe_relation_plan<'a>(
+    relations: &'a [RelationalJoinRelation],
     binding: BindingId,
     outer_bindings: &BindingSet,
     domain: EnumerationDomain,
     context: RelationalAccessCostContext,
-) -> Option<SelectedPlan> {
+) -> Option<(BindingId, &'a RelationalJoinAccessPath, PlanCostBreakdown)> {
     let access = relations
         .iter()
         .find(|relation| relation.binding == binding)?
@@ -899,17 +1241,11 @@ fn best_probe_relation_plan(
             access.supports_probe() && access.required_bindings.is_subset(outer_bindings)
         })
         .min_by(|left, right| compare_probe_access_paths(left, right, domain, context))?;
-    Some(SelectedPlan {
-        root: SelectedNode::Relation {
-            binding,
-            access_path: access.clone(),
-        },
-        cost_breakdown: estimate_relational_access_path_cost_with_context(
-            &access.descriptor,
-            context,
-        ),
-        properties: access.properties.clone(),
-    })
+    Some((
+        binding,
+        access,
+        estimate_relational_access_path_cost_with_context(&access.descriptor, context),
+    ))
 }
 
 fn compare_probe_access_paths(
@@ -951,8 +1287,11 @@ fn compare_probe_access_paths(
 mod connected_tests;
 
 fn compare_plans(
-    left: &SelectedPlan,
-    right: &SelectedPlan,
+    left: &CachedPlan<'_>,
+    right: &CachedPlan<'_>,
+    memo: &JoinMemo,
+    cache: &PlanCache<'_>,
+    is_root_req: bool,
     domain: EnumerationDomain,
 ) -> std::cmp::Ordering {
     left.cost_breakdown
@@ -964,8 +1303,19 @@ fn compare_plans(
                 .cmp(&right.cost_breakdown.estimated_rows)
         })
         .then_with(|| {
-            left.root
-                .stable_key(domain)
-                .cmp(&right.root.stable_key(domain))
+            let mut left_key = String::new();
+            let mut right_key = String::new();
+            write_choice_stable_key(left.choice, memo, cache, is_root_req, domain, &mut left_key)
+                .expect("writing to a string cannot fail");
+            write_choice_stable_key(
+                right.choice,
+                memo,
+                cache,
+                is_root_req,
+                domain,
+                &mut right_key,
+            )
+            .expect("writing to a string cannot fail");
+            left_key.cmp(&right_key)
         })
 }

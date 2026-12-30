@@ -23,7 +23,8 @@ use crate::binding::{
     map_memory_bytes, Binding,
 };
 use crate::expression::{
-    prepare_borrowed_projection, PreparedProjectionExpressions, ProjectedValue,
+    prepare_borrowed_projection, PreparedProjectionExpressions, PreparedProjectionValues,
+    ProjectedValue,
 };
 use crate::pipeline::{
     runtime_checkpoint, BatchControl, BatchExecutionContext, BindingBatch, BindingBatchSource,
@@ -255,6 +256,156 @@ pub(crate) fn stream_projection_batches_with_liveness(
         context,
         execution_limit,
         emit,
+    )
+}
+
+/// Terminal `ProjectExec` fast path that evaluates unique non-variable
+/// projections into stack-backed [`InlineProjectedValues`] (up to 4 columns)
+/// and streams [`crate::RowRef::Projected`] directly to the output consumer,
+/// skipping per-row `BTreeMap<String, Value>` and column-name `String::clone()`
+/// allocations (#2341, #1615).
+///
+/// Returns `None` when the projection cannot safely take this path (e.g.
+/// `LIMIT 0` observer symmetry, graph-scoring annotations, empty projections,
+/// duplicate output names, or deferred whole-variable projections).
+pub(crate) fn try_stream_projection_output_rows(
+    operator: &PhysicalPlan,
+    source: &mut dyn BindingBatchSource,
+    context: BatchExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    let PhysicalPlan::ProjectExec { items, input } = operator else {
+        return None;
+    };
+    if execution_limit.output_rows == Some(0)
+        || context.observer.seed_graph_scoring_input().is_some()
+        || items.is_empty()
+    {
+        return None;
+    }
+    let unique_names = !items.iter().enumerate().any(|(index, item)| {
+        items[..index]
+            .iter()
+            .any(|previous| previous.name == item.name)
+    });
+    if !unique_names
+        || items
+            .iter()
+            .any(|item| matches!(item.expression, ProjectionExpression::Variable { .. }))
+    {
+        return None;
+    }
+    Some(stream_projection_output_rows_inner(
+        operator,
+        items,
+        input,
+        source,
+        context,
+        execution_limit,
+        emit,
+    ))
+}
+
+fn stream_projection_output_rows_inner(
+    operator: &PhysicalPlan,
+    items: &[Projection],
+    input: &PhysicalPlan,
+    source: &mut dyn BindingBatchSource,
+    context: BatchExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(crate::RowRef<'_>) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    runtime_checkpoint(context.task_context)?;
+    context.observer.record_operator_start(operator);
+    let prepared_account = context.source_account("ProjectExec CASE dispatch");
+    let prepared = PreparedProjectionExpressions::new(
+        items,
+        &prepared_account,
+        context.task_context,
+        context.observer,
+    )?;
+    let working = context.source_account("ProjectExec expressions");
+    let prep_bytes = crate::expression::projection_preparation_bytes(items, None);
+    let columns_bytes = std::mem::size_of::<Vec<(String, usize)>>().saturating_add(
+        items.iter().fold(0usize, |total, item| {
+            total
+                .saturating_add(std::mem::size_of::<(String, usize)>())
+                .saturating_add(item.name.len())
+        }),
+    );
+    let _columns_lease = prepared_account.reserve(columns_bytes)?;
+    let mut columns: Vec<(String, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.name.clone(), index))
+        .collect();
+    // Match `BTreeMap<String, Value>` column order and `ProjectedRowRef::get`
+    // binary search precondition (#2341, #1615).
+    columns.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let empty_live = std::collections::BTreeSet::new();
+    let graph = context.expression_graph();
+    let emitted = Cell::new(0usize);
+    let max_payload_bytes = context.memory.batch_payload_bytes.get();
+    let control = source.execute(input, execution_limit, &mut |batch| {
+        let mut batch_emitted = 0usize;
+        for binding in batch {
+            runtime_checkpoint(context.task_context)?;
+            let layout = working.reserve(prep_bytes)?;
+            let mut values = InlineProjectedValues::with_capacity(items.len());
+            for item in items {
+                values.push(prepared.evaluate_in_graph(
+                    &item.expression,
+                    context.catalog,
+                    &binding,
+                    Some(&working),
+                    context.observer,
+                    graph.as_ref(),
+                )?);
+            }
+            let bytes = projected_graph_binding_memory_bytes(
+                &binding,
+                Some(&empty_live),
+                items
+                    .iter()
+                    .zip(values.iter())
+                    .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+            );
+            if bytes > max_payload_bytes {
+                return Err(crate::pipeline::batch_row_budget_error(
+                    bytes,
+                    max_payload_bytes,
+                ));
+            }
+            let getter = |index: usize| values.get(index).as_ref().as_ref();
+            let control = emit(crate::RowRef::Projected(crate::profile::ProjectedRowRef {
+                columns: &columns,
+                value: &getter,
+            }))?;
+            drop(values);
+            drop(layout);
+            batch_emitted = batch_emitted.saturating_add(1);
+            emitted.set(emitted.get().saturating_add(1));
+            if control == BatchControl::Stop || execution_limit.is_reached(emitted.get()) {
+                context
+                    .observer
+                    .record_operator_output(operator, batch_emitted);
+                return Ok(BatchControl::Stop);
+            }
+        }
+        if batch_emitted > 0 {
+            context
+                .observer
+                .record_operator_output(operator, batch_emitted);
+        }
+        Ok(BatchControl::Continue)
+    })?;
+    Ok(
+        if control == BatchControl::Stop || execution_limit.is_reached(emitted.get()) {
+            BatchControl::Stop
+        } else {
+            BatchControl::Continue
+        },
     )
 }
 
@@ -728,9 +879,7 @@ pub(crate) fn stream_projection_batches_with_slot_policy(
                 let mut bytes = projected_graph_binding_memory_bytes(
                     &binding,
                     live_slots,
-                    values
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_ref())),
+                    values.iter().map(|(name, value)| (name, value.as_ref())),
                 );
                 if bytes <= context.memory.batch_payload_bytes.get()
                     && projected.would_exceed_payload(bytes)
@@ -749,9 +898,7 @@ pub(crate) fn stream_projection_batches_with_slot_policy(
                     bytes = projected_graph_binding_memory_bytes(
                         &binding,
                         live_slots,
-                        values
-                            .iter()
-                            .map(|(name, value)| (name.as_str(), value.as_ref())),
+                        values.iter().map(|(name, value)| (name, value.as_ref())),
                     );
                 }
                 if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
@@ -841,6 +988,17 @@ impl<'a> InlineProjectedValues<'a> {
         match self {
             Self::Inline { len, .. } => *len,
             Self::Heap(heap) => heap.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> &ProjectedValue<'a> {
+        match self {
+            Self::Inline { slots, len } if index < *len => slots[index]
+                .as_ref()
+                .expect("inline projected slot populated"),
+            Self::Heap(heap) => &heap[index],
+            _ => panic!("projected value index {index} out of bounds"),
         }
     }
 
@@ -1121,7 +1279,7 @@ enum ProjectedSource {
 /// with it (#1615). The output values, and so the admitted row bytes, are
 /// identical to copying every value.
 fn claim_projection_values(
-    values: BTreeMap<String, ProjectedValue<'_>>,
+    values: PreparedProjectionValues<'_>,
     input: &BTreeMap<String, Value>,
 ) -> Vec<(String, ProjectedSource)> {
     // Inline scalars cost the same to copy as to move.
@@ -1142,7 +1300,7 @@ fn claim_projection_values(
     };
     let mut claimed = Vec::new();
     values
-        .into_iter()
+        .into_pairs()
         .map(|(name, value)| {
             // A value is an input column itself only when it borrows that
             // column's own slot; a value nested inside a column, or a computed
@@ -1163,7 +1321,7 @@ fn claim_projection_values(
                 }
                 None => ProjectedSource::Owned(value.into_owned()),
             };
-            (name, source)
+            (name.into_owned(), source)
         })
         .collect()
 }
@@ -1248,7 +1406,7 @@ fn prepare_projection_values<'a>(
     context: BatchExecutionContext<'a>,
     working: &QueryMemoryAccount,
     prepared: &'a PreparedProjectionExpressions<'a>,
-) -> Result<(BTreeMap<String, ProjectedValue<'a>>, QueryMemoryLease)> {
+) -> Result<(PreparedProjectionValues<'a>, QueryMemoryLease)> {
     let graph = context.expression_graph();
     prepare_borrowed_projection(
         items,
@@ -1968,5 +2126,274 @@ mod inline_projected_values_tests {
         );
 
         run_project(&items[..2], &empty_live, vec![make_retry_row(9)], 64 * 1024);
+    }
+
+    #[test]
+    fn terminal_projection_output_streams_projected_rows_and_preserves_limits_and_errors() {
+        use crate::{ExecutionMemoryConfig, QueryMemoryLedger};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct VecSource(Option<Vec<Binding>>);
+        impl BindingBatchSource for VecSource {
+            fn execute(
+                &mut self,
+                _input: &PhysicalPlan,
+                _execution_limit: ExecutionLimit,
+                emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                if let Some(rows) = self.0.take() {
+                    emit(rows)
+                } else {
+                    Ok(BatchControl::Continue)
+                }
+            }
+        }
+
+        struct CountingObserver {
+            starts: AtomicUsize,
+            outputs: AtomicUsize,
+        }
+        impl crate::observer::ExecutionObserver for CountingObserver {
+            fn record_operator_start(&self, _plan: &PhysicalPlan) {
+                self.starts.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_operator_output(&self, _plan: &PhysicalPlan, rows: usize) {
+                self.outputs.fetch_add(rows, Ordering::Relaxed);
+            }
+        }
+
+        let catalog = Catalog::default();
+        let make_rows = || {
+            (0..3i64)
+                .map(|i| {
+                    Binding::values(BTreeMap::from([
+                        ("a".to_string(), Value::Int(i)),
+                        ("b".to_string(), Value::String(format!("row-{i}"))),
+                    ]))
+                })
+                .collect::<Vec<_>>()
+        };
+        // Use intentionally unsorted output names ("z" before "a") to lock
+        // sorted `ProjectedRowRef` column order and `ProjectedRowRef::get`
+        // binary-search lookup parity.
+        let items = vec![
+            Projection {
+                expression: ProjectionExpression::Column("a".to_string()),
+                name: "z".to_string(),
+            },
+            Projection {
+                expression: ProjectionExpression::Column("b".to_string()),
+                name: "a".to_string(),
+            },
+        ];
+        let plan = PhysicalPlan::ProjectExec {
+            items: items.clone(),
+            input: Box::new(PhysicalPlan::EmptyExec),
+        };
+        let memory = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(8).unwrap(),
+            batch_payload_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+            ..ExecutionMemoryConfig::default()
+        };
+
+        // 1. Emits RowRef::Projected (never Map) with exact column order, values,
+        //    observer counts, and zero leaked memory.
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+        let observer = CountingObserver {
+            starts: AtomicUsize::new(0),
+            outputs: AtomicUsize::new(0),
+        };
+        let context = BatchExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let mut source = VecSource(Some(make_rows()));
+        let mut collected = Vec::new();
+        let control = try_stream_projection_output_rows(
+            &plan,
+            &mut source,
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |row| {
+                let crate::RowRef::Projected(projected) = row else {
+                    panic!("expected RowRef::Projected");
+                };
+                assert_eq!(projected.column(0).map(|(name, _)| name), Some("a"));
+                assert_eq!(projected.column(1).map(|(name, _)| name), Some("z"));
+                assert!(projected.get("a").is_some());
+                assert!(projected.get("z").is_some());
+                collected.push(row.to_owned_row());
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("terminal projection fast path applies")
+        .expect("projection succeeds");
+        assert_eq!(control, BatchControl::Continue);
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[0].get("z"), Some(&Value::Int(0)));
+        assert_eq!(collected[2].get("a"), Some(&Value::String("row-2".into())));
+        assert_eq!(observer.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(observer.outputs.load(Ordering::Relaxed), 3);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. ExecutionLimit early-stop stops at cap (1 + 1 detection row) and records exact output.
+        let limit_obs = CountingObserver {
+            starts: AtomicUsize::new(0),
+            outputs: AtomicUsize::new(0),
+        };
+        let limit_ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+        let limit_ctx = BatchExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &limit_ledger,
+            task_context: None,
+            observer: &limit_obs,
+            graph: None,
+        };
+        let mut limit_src = VecSource(Some(make_rows()));
+        let mut seen = 0usize;
+        let stop = try_stream_projection_output_rows(
+            &plan,
+            &mut limit_src,
+            limit_ctx,
+            ExecutionLimit::from_user_max_rows(Some(1)).unwrap(),
+            &mut |_| {
+                seen += 1;
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("applies with user limit")
+        .expect("succeeds");
+        assert_eq!(stop, BatchControl::Stop);
+        assert_eq!(seen, 2);
+        assert_eq!(limit_obs.outputs.load(Ordering::Relaxed), 2);
+        assert_eq!(limit_ledger.snapshot().used_bytes, 0);
+
+        // 3. Fallback gates return None: LIMIT 0, empty items, duplicate names, Variable expr.
+        let fallbacks = [
+            (
+                plan.clone(),
+                ExecutionLimit {
+                    output_rows: Some(0),
+                },
+            ),
+            (
+                PhysicalPlan::ProjectExec {
+                    items: vec![],
+                    input: Box::new(PhysicalPlan::EmptyExec),
+                },
+                ExecutionLimit::unlimited(),
+            ),
+            (
+                PhysicalPlan::ProjectExec {
+                    items: vec![
+                        Projection {
+                            expression: ProjectionExpression::Column("a".to_string()),
+                            name: "dup".to_string(),
+                        },
+                        Projection {
+                            expression: ProjectionExpression::Column("b".to_string()),
+                            name: "dup".to_string(),
+                        },
+                    ],
+                    input: Box::new(PhysicalPlan::EmptyExec),
+                },
+                ExecutionLimit::unlimited(),
+            ),
+            (
+                PhysicalPlan::ProjectExec {
+                    items: vec![Projection {
+                        expression: ProjectionExpression::Variable {
+                            variable: "p".to_string(),
+                        },
+                        name: "p".to_string(),
+                    }],
+                    input: Box::new(PhysicalPlan::EmptyExec),
+                },
+                ExecutionLimit::unlimited(),
+            ),
+        ];
+        for (fb_plan, fb_limit) in &fallbacks {
+            let mut fb_src = VecSource(Some(make_rows()));
+            let fb_obs = CountingObserver {
+                starts: AtomicUsize::new(0),
+                outputs: AtomicUsize::new(0),
+            };
+            let fb_ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+            let fb_ctx = BatchExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &fb_ledger,
+                task_context: None,
+                observer: &fb_obs,
+                graph: None,
+            };
+            assert!(
+                try_stream_projection_output_rows(
+                    fb_plan,
+                    &mut fb_src,
+                    fb_ctx,
+                    *fb_limit,
+                    &mut |_| Ok(BatchControl::Continue),
+                )
+                .is_none(),
+                "expected fallback for {fb_plan:?} / {fb_limit:?}"
+            );
+            assert_eq!(fb_obs.starts.load(Ordering::Relaxed), 0);
+        }
+
+        // 4. Oversized row fails with budget error and releases memory cleanly.
+        let tiny_mem = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(8).unwrap(),
+            batch_payload_bytes: NonZeroUsize::new(16).unwrap(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let err_ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+        let err_ctx = BatchExecutionContext {
+            catalog: &catalog,
+            memory: &tiny_mem,
+            memory_ledger: &err_ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let mut err_src = VecSource(Some(make_rows()));
+        assert!(try_stream_projection_output_rows(
+            &plan,
+            &mut err_src,
+            err_ctx,
+            ExecutionLimit::unlimited(),
+            &mut |_| Ok(BatchControl::Continue),
+        )
+        .expect("applies")
+        .is_err());
+        assert_eq!(err_ledger.snapshot().used_bytes, 0);
+
+        // 5. Consumer error propagates cleanly and releases all leases.
+        let c_ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024 * 1024).unwrap());
+        let c_ctx = BatchExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &c_ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let mut c_src = VecSource(Some(make_rows()));
+        let err = try_stream_projection_output_rows(
+            &plan,
+            &mut c_src,
+            c_ctx,
+            ExecutionLimit::unlimited(),
+            &mut |_| Err(hawdb_core::HawDBError::Execution("boom".into())),
+        )
+        .expect("applies")
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert_eq!(c_ledger.snapshot().used_bytes, 0);
     }
 }
