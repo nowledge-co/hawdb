@@ -478,6 +478,48 @@ fn evaluate_scoped<'a>(
             evaluate_list_quantifier(quantifier, catalog, binding, locals, account, work, graph)
         }
         ProjectionExpression::ListComprehension(comprehension) => {
+            if let Some(range_args) = list::range_arguments(&comprehension.list) {
+                let Some(range) = list::eval_range(range_args, evaluate, account, work)? else {
+                    return Ok(ProjectedValue::scalar(Value::Null));
+                };
+                let mut output = list::ListBuilder::new(account, work, range.len())?;
+                for item in range.iter() {
+                    work.charge(1)?;
+                    let value = Value::Int(item);
+                    let frame = ListLocals {
+                        name: &comprehension.variable,
+                        value: &value,
+                        parent: locals,
+                    };
+                    if let Some(predicate) = &comprehension.predicate {
+                        let truth = evaluate_scoped(
+                            predicate,
+                            catalog,
+                            binding,
+                            Some(&frame),
+                            account,
+                            work,
+                            graph,
+                        )?;
+                        if !list_comprehension_where_keep(truth.as_ref(), account)? {
+                            continue;
+                        }
+                    }
+                    match &comprehension.projection {
+                        Some(projection) => output.push_projected(evaluate_scoped(
+                            projection,
+                            catalog,
+                            binding,
+                            Some(&frame),
+                            account,
+                            work,
+                            graph,
+                        )?)?,
+                        None => output.push_cloned(&value)?,
+                    }
+                }
+                return Ok(output.finish());
+            }
             let list = evaluate(&comprehension.list)?;
             let values = match list.as_ref() {
                 Value::Null => return Ok(ProjectedValue::scalar(Value::Null)),
@@ -507,17 +549,7 @@ fn evaluate_scoped<'a>(
                         work,
                         graph,
                     )?;
-                    let keep = match truth.as_ref() {
-                        Value::Bool(value) => *value,
-                        Value::Null => false,
-                        value => {
-                            return Err(HawDBError::Execution(format!(
-                                "list comprehension WHERE requires a boolean value, got {:?}",
-                                description(value, account)
-                            )))
-                        }
-                    };
-                    if !keep {
+                    if !list_comprehension_where_keep(truth.as_ref(), account)? {
                         continue;
                     }
                 }
@@ -1120,6 +1152,20 @@ fn expr_cannot_fail_boolean(
 /// without allocating a `ListBuilder` or cloning matches after the first.
 /// Short-circuits immediately on the first match whenever trailing elements are
 /// proven unable to raise predicate, projection, or list-work errors.
+fn list_comprehension_where_keep(
+    truth: &Value,
+    account: Option<&QueryMemoryAccount>,
+) -> Result<bool> {
+    match truth {
+        Value::Bool(value) => Ok(*value),
+        Value::Null => Ok(false),
+        value => Err(HawDBError::Execution(format!(
+            "list comprehension WHERE requires a boolean value, got {:?}",
+            description(value, account)
+        ))),
+    }
+}
+
 fn evaluate_list_comprehension_first<'a>(
     comprehension: &'a hawdb_plan_cypher::ListComprehensionProjection,
     catalog: &'a Catalog,
@@ -1129,6 +1175,90 @@ fn evaluate_list_comprehension_first<'a>(
     work: &ListWork,
     graph: Option<&ExpressionGraph<'_>>,
 ) -> Result<ProjectedValue<'a>> {
+    if let Some(range_args) = list::range_arguments(&comprehension.list) {
+        let Some(range) = list::eval_range(
+            range_args,
+            |expression| {
+                evaluate_scoped(expression, catalog, binding, locals, account, work, graph)
+            },
+            account,
+            work,
+        )?
+        else {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        };
+        let list_len = range.len();
+        if list_len == 0 {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        }
+        let pred_cannot_fail = comprehension.predicate.as_ref().is_none_or(|predicate| {
+            expr_cannot_fail_boolean(predicate, &comprehension.variable, binding)
+        });
+        let proj_cannot_fail = comprehension.projection.as_ref().is_none_or(|projection| {
+            expr_cannot_fail_scalar(projection, &comprehension.variable, binding)
+        });
+        let can_short_circuit =
+            pred_cannot_fail && proj_cannot_fail && list_len <= work.remaining();
+        let mut first: Option<ProjectedValue<'static>> = None;
+        for (index, item) in range.iter().enumerate() {
+            work.charge(1)?;
+            let value = Value::Int(item);
+            let frame = ListLocals {
+                name: &comprehension.variable,
+                value: &value,
+                parent: locals,
+            };
+            if let Some(predicate) = &comprehension.predicate {
+                let truth = evaluate_scoped(
+                    predicate,
+                    catalog,
+                    binding,
+                    Some(&frame),
+                    account,
+                    work,
+                    graph,
+                )?;
+                if !list_comprehension_where_keep(truth.as_ref(), account)? {
+                    continue;
+                }
+            }
+            if first.is_none() {
+                let matched = match &comprehension.projection {
+                    Some(projection) => {
+                        let projected = evaluate_scoped(
+                            projection,
+                            catalog,
+                            binding,
+                            Some(&frame),
+                            account,
+                            work,
+                            graph,
+                        )?;
+                        own_first_projected(projected, account, work)?
+                    }
+                    None => ProjectedValue::scalar(Value::Int(item)),
+                };
+                first = Some(matched);
+                if can_short_circuit {
+                    work.charge(list_len.saturating_sub(index + 1))?;
+                    break;
+                }
+            } else if let Some(projection) = &comprehension.projection
+                && !proj_cannot_fail
+            {
+                let _ = evaluate_scoped(
+                    projection,
+                    catalog,
+                    binding,
+                    Some(&frame),
+                    account,
+                    work,
+                    graph,
+                )?;
+            }
+        }
+        return Ok(first.unwrap_or_else(|| ProjectedValue::scalar(Value::Null)));
+    }
     let list = evaluate_scoped(
         &comprehension.list,
         catalog,
@@ -1344,6 +1474,60 @@ fn own_first_projected(
 /// to right. Each step owns its accumulator under the working-memory account
 /// (or the unaccounted-bytes limit), so a growing string or list stays
 /// charged; every element is one list work unit, as for comprehensions.
+fn update_quantifier_state(
+    quantifier: hawdb_core::ListQuantifier,
+    result: &Value,
+    account: Option<&QueryMemoryAccount>,
+    seen_null: &mut bool,
+    true_count: &mut usize,
+) -> Result<Option<Value>> {
+    use hawdb_core::ListQuantifier;
+
+    let matched = match result {
+        Value::Bool(value) => Some(*value),
+        Value::Null => None,
+        value => {
+            return Err(HawDBError::Execution(format!(
+                "{}() predicate requires a boolean value, got {:?}",
+                quantifier.function_name(),
+                description(value, account)
+            )))
+        }
+    };
+    Ok(match (quantifier, matched) {
+        (ListQuantifier::All, Some(false)) | (ListQuantifier::None, Some(true)) => {
+            Some(Value::Bool(false))
+        }
+        (ListQuantifier::Any, Some(true)) => Some(Value::Bool(true)),
+        (ListQuantifier::Single, Some(true)) => {
+            *true_count += 1;
+            (*true_count >= 2).then_some(Value::Bool(false))
+        }
+        (_, None) => {
+            *seen_null = true;
+            None
+        }
+        _ => None,
+    })
+}
+
+fn finish_list_quantifier(
+    quantifier: hawdb_core::ListQuantifier,
+    seen_null: bool,
+    true_count: usize,
+) -> Value {
+    use hawdb_core::ListQuantifier;
+
+    if seen_null {
+        return Value::Null;
+    }
+    match quantifier {
+        ListQuantifier::All | ListQuantifier::None => Value::Bool(true),
+        ListQuantifier::Any => Value::Bool(false),
+        ListQuantifier::Single => Value::Bool(true_count == 1),
+    }
+}
+
 fn evaluate_list_quantifier<'a>(
     quantifier: &'a hawdb_plan_cypher::ListQuantifierProjection,
     catalog: &'a Catalog,
@@ -1353,8 +1537,56 @@ fn evaluate_list_quantifier<'a>(
     work: &ListWork,
     graph: Option<&ExpressionGraph<'_>>,
 ) -> Result<ProjectedValue<'a>> {
-    use hawdb_core::ListQuantifier;
-
+    if let Some(range_args) = list::range_arguments(&quantifier.list) {
+        let Some(range) = list::eval_range(
+            range_args,
+            |expression| {
+                evaluate_scoped(expression, catalog, binding, locals, account, work, graph)
+            },
+            account,
+            work,
+        )?
+        else {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        };
+        let mut seen_null = false;
+        let mut true_count = 0usize;
+        for item in range.iter() {
+            if let Some(graph) = graph {
+                crate::pipeline::runtime_checkpoint(graph.context.task_context)?;
+            }
+            work.charge(1)?;
+            let value = Value::Int(item);
+            let frame = ListLocals {
+                name: &quantifier.variable,
+                value: &value,
+                parent: locals,
+            };
+            let result = evaluate_scoped(
+                &quantifier.predicate,
+                catalog,
+                binding,
+                Some(&frame),
+                account,
+                work,
+                graph,
+            )?;
+            if let Some(outcome) = update_quantifier_state(
+                quantifier.quantifier,
+                result.as_ref(),
+                account,
+                &mut seen_null,
+                &mut true_count,
+            )? {
+                return Ok(ProjectedValue::scalar(outcome));
+            }
+        }
+        return Ok(ProjectedValue::scalar(finish_list_quantifier(
+            quantifier.quantifier,
+            seen_null,
+            true_count,
+        )));
+    }
     let list = evaluate_scoped(
         &quantifier.list,
         catalog,
@@ -1396,61 +1628,21 @@ fn evaluate_list_quantifier<'a>(
             work,
             graph,
         )?;
-        let matched = match result.as_ref() {
-            Value::Bool(value) => Some(*value),
-            Value::Null => None,
-            value => {
-                return Err(HawDBError::Execution(format!(
-                    "{}() predicate requires a boolean value, got {:?}",
-                    quantifier.quantifier.function_name(),
-                    description(value, account)
-                )))
-            }
-        };
-        match (quantifier.quantifier, matched) {
-            (ListQuantifier::All, Some(false)) => {
-                return Ok(ProjectedValue::scalar(Value::Bool(false)));
-            }
-            (ListQuantifier::Any, Some(true)) => {
-                return Ok(ProjectedValue::scalar(Value::Bool(true)));
-            }
-            (ListQuantifier::None, Some(true)) => {
-                return Ok(ProjectedValue::scalar(Value::Bool(false)));
-            }
-            (ListQuantifier::Single, Some(true)) => {
-                true_count += 1;
-                if true_count >= 2 {
-                    return Ok(ProjectedValue::scalar(Value::Bool(false)));
-                }
-            }
-            (_, None) => seen_null = true,
-            _ => {}
+        if let Some(outcome) = update_quantifier_state(
+            quantifier.quantifier,
+            result.as_ref(),
+            account,
+            &mut seen_null,
+            &mut true_count,
+        )? {
+            return Ok(ProjectedValue::scalar(outcome));
         }
     }
-    let outcome = match quantifier.quantifier {
-        ListQuantifier::All | ListQuantifier::None => {
-            if seen_null {
-                Value::Null
-            } else {
-                Value::Bool(true)
-            }
-        }
-        ListQuantifier::Any => {
-            if seen_null {
-                Value::Null
-            } else {
-                Value::Bool(false)
-            }
-        }
-        ListQuantifier::Single => {
-            if seen_null {
-                Value::Null
-            } else {
-                Value::Bool(true_count == 1)
-            }
-        }
-    };
-    Ok(ProjectedValue::scalar(outcome))
+    Ok(ProjectedValue::scalar(finish_list_quantifier(
+        quantifier.quantifier,
+        seen_null,
+        true_count,
+    )))
 }
 
 fn evaluate_reduce<'a>(
@@ -1492,6 +1684,50 @@ fn evaluate_reduce<'a>(
         work,
         graph,
     )?;
+    if let Some(range_args) = list::range_arguments(&reduce.list) {
+        let Some(range) = list::eval_range(
+            range_args,
+            |expression| {
+                evaluate_scoped(expression, catalog, binding, locals, account, work, graph)
+            },
+            account,
+            work,
+        )?
+        else {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        };
+        let (mut accumulated, mut allocation) = own(initial)?;
+        for item in range.iter() {
+            work.charge(1)?;
+            let item_value = Value::Int(item);
+            let accumulator = ListLocals {
+                name: &reduce.accumulator,
+                value: &accumulated,
+                parent: locals,
+            };
+            let element = ListLocals {
+                name: &reduce.variable,
+                value: &item_value,
+                parent: Some(&accumulator),
+            };
+            let next = evaluate_scoped(
+                &reduce.expression,
+                catalog,
+                binding,
+                Some(&element),
+                account,
+                work,
+                graph,
+            )?;
+            let (value, lease) = own(next)?;
+            accumulated = value;
+            allocation = lease;
+        }
+        return Ok(ProjectedValue {
+            value: Cow::Owned(accumulated),
+            _allocation: allocation,
+        });
+    }
     let list = evaluate_scoped(&reduce.list, catalog, binding, locals, account, work, graph)?;
     let values = match list.as_ref() {
         Value::Null => return Ok(ProjectedValue::scalar(Value::Null)),
@@ -2078,11 +2314,18 @@ fn binary<'a>(
             },
         )));
     }
-    let right = evaluate(right)?;
     if op == ScalarBinaryOp::In {
+        if let Some(range_args) = list::range_arguments(right) {
+            let Some(range) = list::eval_range(range_args, evaluate, account, work)? else {
+                return Ok(ProjectedValue::scalar(Value::Null));
+            };
+            return list::contains_range(left.as_ref(), range, work).map(ProjectedValue::scalar);
+        }
+        let right = evaluate(right)?;
         return list::contains(left.as_ref(), right.as_ref(), account, work)
             .map(ProjectedValue::scalar);
     }
+    let right = evaluate(right)?;
     if op == ScalarBinaryOp::Add
         && let Some(bytes) = concatenation_bytes(left.as_ref(), right.as_ref())
     {
