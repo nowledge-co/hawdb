@@ -27,6 +27,7 @@ use hawdb_plan_cypher::execution_reports::ReadExecutionProfile;
 use hawdb_plan_cypher::{PhysicalPlan, PhysicalPlanChildren};
 use hawdb_qos::WorkRequest;
 use hawdb_storage_contracts::ScanPruningReport;
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter, Write};
 use unicode_width::UnicodeWidthStr;
 
@@ -75,10 +76,10 @@ impl Display for ExplainOutput {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         let rows = plan_rows(&self.physical_plan, |node, operator_id, _is_root| {
             ExplainRow {
-                id: String::new(),
+                id: Cow::Borrowed(""),
                 estimated_rows: estimated_rows(&self.trace, operator_id, node.kind()),
                 actual_rows: None,
-                task: "root".to_string(),
+                task: "root",
                 access_object: access_object(node),
                 execution_info: None,
                 operator_info: operator_info(node),
@@ -89,18 +90,16 @@ impl Display for ExplainOutput {
         write_table(
             formatter,
             &["id", "estRows", "task", "access object", "operator info"],
-            &rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.id.as_str(),
-                        optional_text(&row.estimated_rows),
-                        row.task.as_str(),
-                        row.access_object.as_str(),
-                        row.operator_info.as_str(),
-                    ]
-                })
-                .collect::<Vec<_>>(),
+            &rows,
+            |row| {
+                [
+                    row.id.as_ref(),
+                    optional_text(&row.estimated_rows),
+                    row.task,
+                    row.access_object.as_str(),
+                    row.operator_info.as_str(),
+                ]
+            },
         )?;
         write!(
             formatter,
@@ -124,10 +123,10 @@ impl<TOutput> Display for ExplainAnalyzeOutput<TOutput> {
                 .iter()
                 .find(|report| report.operator == node.kind().as_str());
             ExplainRow {
-                id: String::new(),
+                id: Cow::Borrowed(""),
                 estimated_rows: estimated_rows(&self.trace, operator_id, node.kind()),
                 actual_rows: actual_rows(&self.execution_profile, operator_id, node.kind()),
-                task: "root".to_string(),
+                task: "root",
                 access_object: access_object(node),
                 execution_info: if is_root {
                     Some(root_execution_info(&self.execution_profile))
@@ -180,22 +179,20 @@ impl<TOutput> Display for ExplainAnalyzeOutput<TOutput> {
                 "memory",
                 "disk",
             ],
-            &rows
-                .iter()
-                .map(|row| {
-                    vec![
-                        row.id.as_str(),
-                        optional_text(&row.estimated_rows),
-                        optional_text(&row.actual_rows),
-                        row.task.as_str(),
-                        row.access_object.as_str(),
-                        optional_text(&row.execution_info),
-                        row.operator_info.as_str(),
-                        optional_text(&row.memory),
-                        optional_text(&row.disk),
-                    ]
-                })
-                .collect::<Vec<_>>(),
+            &rows,
+            |row| {
+                [
+                    row.id.as_ref(),
+                    optional_text(&row.estimated_rows),
+                    optional_text(&row.actual_rows),
+                    row.task,
+                    row.access_object.as_str(),
+                    optional_text(&row.execution_info),
+                    row.operator_info.as_str(),
+                    optional_text(&row.memory),
+                    optional_text(&row.disk),
+                ]
+            },
         )?;
         write!(
             formatter,
@@ -212,10 +209,10 @@ impl<TOutput> Display for ExplainAnalyzeOutput<TOutput> {
 
 #[derive(Debug)]
 struct ExplainRow {
-    id: String,
+    id: Cow<'static, str>,
     estimated_rows: Option<String>,
     actual_rows: Option<String>,
-    task: String,
+    task: &'static str,
     access_object: String,
     execution_info: Option<String>,
     operator_info: String,
@@ -333,24 +330,22 @@ fn actual_rows(
 }
 
 fn tree_identifier(
-    kind: &str,
+    kind: &'static str,
     is_root: bool,
     ancestors_have_sibling: &[bool],
     is_last: bool,
-) -> String {
+) -> Cow<'static, str> {
     if is_root {
-        return kind.to_string();
+        return Cow::Borrowed(kind);
     }
-    let mut id = String::new();
-    for has_sibling in ancestors_have_sibling
-        .iter()
-        .take(ancestors_have_sibling.len().saturating_sub(1))
-    {
+    let prefix_len = ancestors_have_sibling.len().saturating_sub(1);
+    let mut id = String::with_capacity(prefix_len * 4 + 6 + kind.len());
+    for has_sibling in ancestors_have_sibling.iter().take(prefix_len) {
         id.push_str(if *has_sibling { "│ " } else { "  " });
     }
     id.push_str(if is_last { "└─" } else { "├─" });
     id.push_str(kind);
-    id
+    Cow::Owned(id)
 }
 
 fn access_object(plan: &PhysicalPlan) -> String {
@@ -425,17 +420,16 @@ fn operator_info(plan: &PhysicalPlan) -> String {
 
 fn root_execution_info(profile: &ReadExecutionProfile<ScanPruningReport>) -> String {
     let pipeline = &profile.pipeline_memory_report;
-    let mut fields = vec![
-        format!("output_rows={}", pipeline.output_rows),
-        format!("output_bytes={}", pipeline.output_payload_bytes),
-        format!("intermediate_rows={}", pipeline.intermediate_rows),
-        format!(
-            "query_memory={}/{}, completion={}",
-            format_bytes(pipeline.query_memory_peak_bytes as u64),
-            format_bytes(pipeline.query_memory_budget_bytes as u64),
-            format_bytes(pipeline.query_memory_completion_bytes as u64),
-        ),
-    ];
+    let mut fields = Vec::with_capacity(4);
+    fields.push(format!("output_rows={}", pipeline.output_rows));
+    fields.push(format!("output_bytes={}", pipeline.output_payload_bytes));
+    fields.push(format!("intermediate_rows={}", pipeline.intermediate_rows));
+    fields.push(format!(
+        "query_memory={}/{}, completion={}",
+        format_bytes(pipeline.query_memory_peak_bytes as u64),
+        format_bytes(pipeline.query_memory_budget_bytes as u64),
+        format_bytes(pipeline.query_memory_completion_bytes as u64),
+    ));
     if pipeline.columnar_batches > 0 {
         fields.push(format!(
             "columnar_batches={}, columnar_rows={}/{}, morsels={}, workers={}/{}, buffered_morsels={}/{}, reorder={}",
@@ -500,28 +494,29 @@ fn optional_text(value: &Option<String>) -> &str {
     value.as_deref().unwrap_or(NOT_AVAILABLE)
 }
 
-fn write_table(
+fn write_table<const N: usize, R>(
     formatter: &mut Formatter<'_>,
-    headers: &[&str],
-    rows: &[Vec<&str>],
+    headers: &[&str; N],
+    rows: &[R],
+    cells_of: impl Fn(&R) -> [&str; N],
 ) -> std::fmt::Result {
-    let widths = headers
-        .iter()
-        .enumerate()
-        .map(|(column, header)| {
-            rows.iter()
-                .map(|row| display_width(row[column]))
-                .max()
-                .unwrap_or_default()
-                .max(display_width(header))
-        })
-        .collect::<Vec<_>>();
+    let mut widths = [0usize; N];
+    for (column, header) in headers.iter().enumerate() {
+        widths[column] = display_width(header);
+    }
+    for row in rows {
+        let cells = cells_of(row);
+        for (column, cell) in cells.iter().enumerate() {
+            widths[column] = widths[column].max(display_width(cell));
+        }
+    }
 
     write_border(formatter, &widths)?;
     write_cells(formatter, headers, &widths)?;
     write_border(formatter, &widths)?;
     for row in rows {
-        write_cells(formatter, row, &widths)?;
+        let cells = cells_of(row);
+        write_cells(formatter, &cells, &widths)?;
     }
     write_border(formatter, &widths)
 }
@@ -529,29 +524,48 @@ fn write_table(
 fn write_border(formatter: &mut Formatter<'_>, widths: &[usize]) -> std::fmt::Result {
     formatter.write_char('+')?;
     for width in widths {
-        for _ in 0..width.saturating_add(2) {
-            formatter.write_char('-')?;
-        }
+        write_repeated(
+            formatter,
+            "--------------------------------",
+            width.saturating_add(2),
+        )?;
         formatter.write_char('+')?;
     }
     formatter.write_char('\n')
 }
 
-fn write_cells(
+fn write_cells<const N: usize>(
     formatter: &mut Formatter<'_>,
-    cells: &[impl AsRef<str>],
-    widths: &[usize],
+    cells: &[&str; N],
+    widths: &[usize; N],
 ) -> std::fmt::Result {
     formatter.write_char('|')?;
     for (cell, width) in cells.iter().zip(widths) {
-        let cell = cell.as_ref();
-        write!(
+        formatter.write_char(' ')?;
+        formatter.write_str(cell)?;
+        write_repeated(
             formatter,
-            " {cell}{} |",
-            " ".repeat(width.saturating_sub(display_width(cell)))
+            "                                ",
+            width.saturating_sub(display_width(cell)),
         )?;
+        formatter.write_str(" |")?;
     }
     formatter.write_char('\n')
+}
+
+fn write_repeated(
+    formatter: &mut Formatter<'_>,
+    chunk: &str,
+    mut count: usize,
+) -> std::fmt::Result {
+    while count >= chunk.len() {
+        formatter.write_str(chunk)?;
+        count -= chunk.len();
+    }
+    if count > 0 {
+        formatter.write_str(&chunk[..count])?;
+    }
+    Ok(())
 }
 
 fn display_width(value: &str) -> usize {
@@ -573,5 +587,57 @@ mod tests {
     fn aligns_wide_unicode_by_terminal_column_width() {
         assert_eq!(display_width("Memory"), 6);
         assert_eq!(display_width("记忆"), 4);
+    }
+
+    #[test]
+    fn table_formatter_aligns_wide_unicode_long_padding_and_preserves_borders() {
+        struct Render<'a> {
+            headers: &'a [&'a str; 3],
+            rows: &'a [[&'a str; 3]],
+        }
+        impl std::fmt::Display for Render<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                super::write_table(f, self.headers, self.rows, |row| *row)
+            }
+        }
+        let long_cell = "x".repeat(70);
+        let headers = ["id", "name", "info"];
+        let rows = [["root", "记忆", long_cell.as_str()], ["└─child", "ok", ""]];
+        let rendered = Render {
+            headers: &headers,
+            rows: &rows,
+        }
+        .to_string();
+        let expected = format!(
+            "+---------+------+------------------------------------------------------------------------+\n\
+             | id      | name | info                                                                   |\n\
+             +---------+------+------------------------------------------------------------------------+\n\
+             | root    | 记忆 | {long_cell} |\n\
+             | └─child | ok   |                                                                        |\n\
+             +---------+------+------------------------------------------------------------------------+\n"
+        );
+        assert_eq!(rendered, expected);
+
+        let empty = Render {
+            headers: &headers,
+            rows: &[],
+        }
+        .to_string();
+        assert_eq!(
+            empty,
+            "+----+------+------+\n| id | name | info |\n+----+------+------+\n+----+------+------+\n"
+        );
+        // Exercise exact chunk boundary widths for padding (31, 32, 33).
+        for width in [31usize, 32, 33] {
+            let wide = "a".repeat(width);
+            let b_rows = [["x", "y", wide.as_str()], ["x", "y", ""]];
+            let text = Render {
+                headers: &["a", "b", "c"],
+                rows: &b_rows,
+            }
+            .to_string();
+            assert!(text.contains(&format!("| x | y | {wide} |\n")));
+            assert!(text.contains(&format!("| x | y | {} |\n", " ".repeat(width))));
+        }
     }
 }
