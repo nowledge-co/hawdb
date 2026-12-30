@@ -167,9 +167,6 @@ struct PlacedPredicate<'a> {
 impl<'a> PlacedPredicate<'a> {
     fn new(program: &'a GraphMatchProgram) -> Result<Self> {
         let end = program.steps.len();
-        let mut early = vec![Vec::new(); end];
-        let mut last = Vec::new();
-        let mut edge = vec![Vec::new(); end];
         let invalid = || {
             HawDBError::Execution(
                 "MATCH predicate placement does not match its conjuncts and steps".to_string(),
@@ -179,9 +176,16 @@ impl<'a> PlacedPredicate<'a> {
             if !program.edge_predicates.is_empty() {
                 return Err(invalid());
             }
-            last.extend(program.predicate.as_ref());
-            return Ok(Self { early, last, edge });
+            let last = program.predicate.iter().collect();
+            return Ok(Self {
+                early: Vec::new(),
+                last,
+                edge: Vec::new(),
+            });
         }
+        let mut early = vec![Vec::new(); end];
+        let mut last = Vec::new();
+        let mut edge = vec![Vec::new(); end];
         let conjuncts = program.predicate_conjuncts();
         if conjuncts.len() != program.predicate_steps.len()
             || program.predicate_steps.iter().any(|step| *step > end)
@@ -403,7 +407,7 @@ pub(crate) fn stream_graph_match_spec(
         let control = runtime.visit_with_slot(
             0,
             &mut binding,
-            &mut BTreeSet::new(),
+            &mut UsedRelationships::Empty,
             &mut EmitSlot::Cow(&mut |row| {
                 matched = true;
                 append(row)
@@ -547,7 +551,7 @@ pub(crate) fn visit_correlated_matches(
             Some(account),
         )
     });
-    let resolved_labels = precompute_match_labels(context.catalog, program, account);
+    let resolved_labels = precompute_correlated_labels(context.catalog, program, account);
     let runtime = MatchRuntime {
         program,
         placed: PlacedPredicate::new(program)?,
@@ -565,12 +569,95 @@ pub(crate) fn visit_correlated_matches(
         memberships: membership::MembershipSets::default(),
     };
     let (mut binding, _leases) = runtime.prepare(Cow::Borrowed(input.row), input.identities)?;
-    runtime.visit(0, &mut binding, &mut BTreeSet::new(), emit)
+    let mut used = UsedRelationships::Empty;
+    runtime.visit_with_slot(0, &mut binding, &mut used, &mut EmitSlot::Borrowed(emit))
+}
+
+#[derive(Default)]
+enum UsedRelationships {
+    #[default]
+    Empty,
+    One(RelId),
+    Many(BTreeSet<RelId>),
+}
+
+impl UsedRelationships {
+    #[cfg(test)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: &RelId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(first) => first == id,
+            Self::Many(set) => set.contains(id),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: RelId) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(id);
+                true
+            }
+            Self::One(first) if *first == id => false,
+            Self::One(first) => {
+                let mut set = BTreeSet::new();
+                set.insert(*first);
+                set.insert(id);
+                *self = Self::Many(set);
+                true
+            }
+            Self::Many(set) => set.insert(id),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: &RelId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(first) if first == id => {
+                *self = Self::Empty;
+                true
+            }
+            Self::One(_) => false,
+            Self::Many(set) => set.remove(id),
+        }
+    }
+
+    fn extend<I: IntoIterator<Item = RelId>>(&mut self, iter: I) {
+        for id in iter {
+            self.insert(id);
+        }
+    }
+
+    fn to_btree_set(&self) -> BTreeSet<RelId> {
+        match self {
+            Self::Empty => BTreeSet::new(),
+            Self::One(first) => BTreeSet::from([*first]),
+            Self::Many(set) => set.clone(),
+        }
+    }
 }
 
 type CachedLabelEntry<'a> = (&'a str, Option<Vec<hawdb_core::LabelId>>);
+type InlineLabelEntry<'a> = (&'a str, Option<hawdb_core::LabelId>);
 
 pub(super) struct MatchLabelCache<'a> {
+    inline: [Option<InlineLabelEntry<'a>>; 2],
     entries: Vec<CachedLabelEntry<'a>>,
     _lease: Option<QueryMemoryLease>,
 }
@@ -584,10 +671,50 @@ impl MatchLabelCache<'_> {
         if label.is_empty() {
             return None;
         }
+        for entry in self.inline.iter().flatten() {
+            if entry.0 == label {
+                return Some(match &entry.1 {
+                    Some(id) => Cow::Borrowed(std::slice::from_ref(id)),
+                    None => Cow::Borrowed(&[]),
+                });
+            }
+        }
         if let Some((_, cached)) = self.entries.iter().find(|(cached, _)| *cached == label) {
             return cached.as_deref().map(Cow::Borrowed);
         }
         label_ids_for_pattern(catalog, label).map(Cow::Owned)
+    }
+}
+
+/// Resolves up to 2 single-label patterns into stack-inline slots for
+/// per-row correlated matches without heap allocation; falls back to
+/// `precompute_match_labels` for multi-label (`:`) patterns or >2 labels.
+fn precompute_correlated_labels<'a>(
+    catalog: &hawdb_core::Catalog,
+    program: &'a GraphMatchProgram,
+    account: &QueryMemoryAccount,
+) -> MatchLabelCache<'a> {
+    let mut inline: [Option<InlineLabelEntry<'a>>; 2] = [None, None];
+    let mut count = 0usize;
+    for step in &program.steps {
+        let label = match step {
+            GraphMatchStep::Node(pattern) => pattern.label.as_str(),
+            GraphMatchStep::Expand { target, .. } => target.label.as_str(),
+            GraphMatchStep::ShortestPath(_) => continue,
+        };
+        if label.is_empty() || inline[..count].iter().flatten().any(|(c, _)| *c == label) {
+            continue;
+        }
+        if label.contains(':') || count == inline.len() {
+            return precompute_match_labels(catalog, program, account);
+        }
+        inline[count] = Some((label, catalog.label_id(label)));
+        count += 1;
+    }
+    MatchLabelCache {
+        inline,
+        entries: Vec::new(),
+        _lease: None,
     }
 }
 
@@ -715,6 +842,7 @@ pub(super) fn precompute_match_labels<'a>(
     }
 
     MatchLabelCache {
+        inline: [None, None],
         entries,
         _lease: lease,
     }
@@ -1107,14 +1235,29 @@ impl MatchRuntime<'_> {
         used: &mut BTreeSet<RelId>,
         emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
-        self.visit_with_slot(index, row, used, &mut EmitSlot::Borrowed(emit))
+        let mut tracked = if used.is_empty() {
+            UsedRelationships::Empty
+        } else {
+            UsedRelationships::Many(std::mem::take(used))
+        };
+        let result = self.visit_with_slot(index, row, &mut tracked, &mut EmitSlot::Borrowed(emit));
+        match tracked {
+            UsedRelationships::Empty => {}
+            UsedRelationships::One(id) => {
+                used.insert(id);
+            }
+            UsedRelationships::Many(set) => {
+                *used = set;
+            }
+        }
+        result
     }
 
     fn visit_with_slot(
         &self,
         index: usize,
         row: &mut Binding,
-        used: &mut BTreeSet<RelId>,
+        used: &mut UsedRelationships,
         emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         runtime_checkpoint(self.context.task_context)?;
@@ -1188,7 +1331,7 @@ impl MatchRuntime<'_> {
         &self,
         index: usize,
         row: &mut Binding,
-        used: &mut BTreeSet<RelId>,
+        used: &mut UsedRelationships,
         emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         let Some(step) = self.program.steps.get(index) else {
@@ -1502,7 +1645,7 @@ impl MatchRuntime<'_> {
                     let _excluded = self
                         .account
                         .reserve(used.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
-                    let excluded = used.clone();
+                    let excluded = used.to_btree_set();
                     // Validation rejects untyped bounded steps before any row.
                     let Some(rel_type_ids) = rel_type_ids else {
                         return Err(HawDBError::Execution(
@@ -1567,7 +1710,7 @@ impl MatchRuntime<'_> {
                     struct BoundedHopVisitor<'a, 'b, 'r, 'u, 'e, 's> {
                         runtime: &'a MatchRuntime<'b>,
                         row: &'r mut Binding,
-                        used: &'u mut BTreeSet<RelId>,
+                        used: &'u mut UsedRelationships,
                         index: usize,
                         relationship: Option<&'a str>,
                         relationship_key: Option<std::sync::Arc<str>>,
@@ -2004,7 +2147,7 @@ impl MatchRuntime<'_> {
         &self,
         index: usize,
         row: &mut Binding,
-        used: &mut BTreeSet<RelId>,
+        used: &mut UsedRelationships,
         edge: EdgeTarget<'_, '_>,
         emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
@@ -2060,7 +2203,7 @@ impl MatchRuntime<'_> {
         &self,
         step: BoundNodeStep<'_>,
         row: &mut Binding,
-        used: &mut BTreeSet<RelId>,
+        used: &mut UsedRelationships,
         emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         let BoundNodeStep {
@@ -2103,7 +2246,7 @@ impl MatchRuntime<'_> {
         &self,
         index: usize,
         row: &mut Binding,
-        used: &mut BTreeSet<RelId>,
+        used: &mut UsedRelationships,
         step: &GraphMatchShortestPath,
         emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
@@ -2134,7 +2277,7 @@ impl MatchRuntime<'_> {
         let _excluded = self
             .account
             .reserve(used.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
-        let excluded = used.clone();
+        let excluded = used.to_btree_set();
         let spec = ShortestPathBfsSpec {
             source,
             target,
@@ -2307,7 +2450,7 @@ impl MatchRuntime<'_> {
         &self,
         index: usize,
         row: &mut Binding,
-        used: &mut BTreeSet<RelId>,
+        used: &mut UsedRelationships,
         visit: PathVisit<'_>,
         emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
@@ -2506,7 +2649,7 @@ impl MatchRuntime<'_> {
         &self,
         index: usize,
         row: &mut Binding,
-        used: &mut BTreeSet<RelId>,
+        used: &mut UsedRelationships,
         pattern: &GraphMatchNode,
         observed_target: (Target, usize),
         emit: &mut EmitSlot<'_>,
@@ -2981,7 +3124,7 @@ mod label_cache_tests {
                 projection,
             };
             let mut row = Binding::values(BTreeMap::new());
-            let mut used = BTreeSet::new();
+            let mut used = UsedRelationships::Empty;
             let mut captured = None;
             runtime
                 .visit_path(
@@ -3395,7 +3538,7 @@ mod label_cache_tests {
         );
         let mut seen_keys: Vec<std::sync::Arc<str>> = Vec::new();
         for node_id in [2u64, 3u64] {
-            let mut used = BTreeSet::new();
+            let mut used = UsedRelationships::Empty;
             runtime
                 .visit_bound(
                     BoundNodeStep {
@@ -3521,7 +3664,7 @@ mod label_cache_tests {
         let mut row = Binding::values(BTreeMap::from([("seed".to_string(), Value::Int(7))]));
         row.nodes.insert("a".to_string(), make_node(1));
         row.nodes.insert("b".to_string(), make_node(4));
-        let mut used = BTreeSet::new();
+        let mut used = UsedRelationships::Empty;
         let mut out = Vec::new();
         runtime
             .visit_with_slot(
@@ -3663,7 +3806,7 @@ mod label_cache_tests {
             memberships: membership::MembershipSets::default(),
         };
         let mut row = Binding::values(BTreeMap::from([("seed".to_string(), Value::Int(42))]));
-        let mut used = BTreeSet::new();
+        let mut used = UsedRelationships::Empty;
         let mut out = Vec::new();
         // Length 1 path rejected by final predicate.
         runtime
