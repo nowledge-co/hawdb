@@ -24,21 +24,24 @@ fn join_key<'a>(binding: &'a Binding, key: &HashJoinKey) -> Option<&'a Value> {
     binding_property(binding, &key.variable, &key.property).filter(|value| **value != Value::Null)
 }
 
-struct GraphHashJoinAdapter<'a, 'output> {
+pub type HashJoinPairFilter<'a> = &'a mut dyn FnMut(&Binding, &Binding) -> Result<bool>;
+
+struct GraphHashJoinAdapter<'a, 'output, 'filter> {
     keys: (&'a HashJoinKey, &'a HashJoinKey),
     hash_state: RandomState,
+    pair_filter: Option<HashJoinPairFilter<'filter>>,
     output: &'output mut CartesianOutput,
     emit: &'output mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 }
 
-impl GraphHashJoinAdapter<'_, '_> {
+impl GraphHashJoinAdapter<'_, '_, '_> {
     fn record(&self, binding: Binding, key: &HashJoinKey) -> Option<AdmittedHashJoinRecord> {
         let hash = self.hash_state.hash_one(join_key(&binding, key)?);
         Some(AdmittedHashJoinRecord { hash, binding })
     }
 }
 
-impl AdmittedHashJoinAdapter for GraphHashJoinAdapter<'_, '_> {
+impl AdmittedHashJoinAdapter for GraphHashJoinAdapter<'_, '_, '_> {
     fn validate_spill_record(
         &mut self,
         side: AdmittedHashJoinSide,
@@ -65,6 +68,11 @@ impl AdmittedHashJoinAdapter for GraphHashJoinAdapter<'_, '_> {
         if join_key(probe, self.keys.0) != join_key(build, self.keys.1) {
             return Ok(AdmittedHashJoinCandidate::rejected());
         }
+        if let Some(pair_filter) = self.pair_filter.as_deref_mut()
+            && !pair_filter(probe, build)?
+        {
+            return Ok(AdmittedHashJoinCandidate::rejected());
+        }
         let control = self.output.push(probe, build, self.emit)?;
         Ok(AdmittedHashJoinCandidate::matched(match control {
             BatchControl::Continue => AdmittedHashJoinControl::Continue,
@@ -80,7 +88,22 @@ pub fn stream_hash_join_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
-    execute_hash_join(plan, source, context, execution_limit, emit).map(|(control, _)| control)
+    stream_hash_join_batches_filtered(plan, source, context, execution_limit, None, emit)
+}
+
+/// Executes `HashJoinExec`, optionally evaluating `pair_filter(probe, build)`
+/// on key-matched candidates before charging `CartesianOutput` or allocating
+/// merged `GraphSlots` storage (#2341).
+pub fn stream_hash_join_batches_filtered(
+    plan: &PhysicalPlan,
+    source: &mut dyn BindingBatchSource,
+    context: BlockingExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    pair_filter: Option<HashJoinPairFilter<'_>>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    execute_hash_join(plan, source, context, execution_limit, pair_filter, emit)
+        .map(|(control, _)| control)
 }
 
 fn execute_hash_join(
@@ -88,6 +111,7 @@ fn execute_hash_join(
     source: &mut dyn BindingBatchSource,
     context: BlockingExecutionContext<'_>,
     execution_limit: ExecutionLimit,
+    pair_filter: Option<HashJoinPairFilter<'_>>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<(BatchControl, AdmittedHashJoinWork)> {
     let PhysicalPlan::HashJoinExec {
@@ -122,36 +146,39 @@ fn execute_hash_join(
         output_account,
         execution_limit,
     );
-    let mut adapter = GraphHashJoinAdapter {
-        keys: (left_key, right_key),
-        hash_state: RandomState::new(),
-        output: &mut output,
-        emit,
-    };
-    source.execute(right, ExecutionLimit::unlimited(), &mut |batch| {
-        join.push_build_batch(batch, |binding| {
-            join_key(binding, right_key).map(|value| adapter.hash_state.hash_one(value))
+    let control = {
+        let mut adapter = GraphHashJoinAdapter {
+            keys: (left_key, right_key),
+            hash_state: RandomState::new(),
+            pair_filter,
+            output: &mut output,
+            emit,
+        };
+        source.execute(right, ExecutionLimit::unlimited(), &mut |batch| {
+            join.push_build_batch(batch, |binding| {
+                join_key(binding, right_key).map(|value| adapter.hash_state.hash_one(value))
+            })?;
+            Ok(BatchControl::Continue)
         })?;
-        Ok(BatchControl::Continue)
-    })?;
-    join.finish_build()?;
-    let source_control = source.execute(left, ExecutionLimit::unlimited(), &mut |batch| {
-        for binding in batch {
-            let Some(record) = adapter.record(binding, left_key) else {
-                continue;
-            };
-            if join.push_probe(record, &mut adapter)? == AdmittedHashJoinControl::Stop {
-                return Ok(BatchControl::Stop);
+        join.finish_build()?;
+        let source_control = source.execute(left, ExecutionLimit::unlimited(), &mut |batch| {
+            for binding in batch {
+                let Some(record) = adapter.record(binding, left_key) else {
+                    continue;
+                };
+                if join.push_probe(record, &mut adapter)? == AdmittedHashJoinControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
             }
-        }
-        Ok(BatchControl::Continue)
-    })?;
-    let control = if source_control == BatchControl::Stop {
-        BatchControl::Stop
-    } else {
-        match join.finish(&mut adapter)? {
-            AdmittedHashJoinControl::Continue => BatchControl::Continue,
-            AdmittedHashJoinControl::Stop => BatchControl::Stop,
+            Ok(BatchControl::Continue)
+        })?;
+        if source_control == BatchControl::Stop {
+            BatchControl::Stop
+        } else {
+            match join.finish(&mut adapter)? {
+                AdmittedHashJoinControl::Continue => BatchControl::Continue,
+                AdmittedHashJoinControl::Stop => BatchControl::Stop,
+            }
         }
     };
     context
