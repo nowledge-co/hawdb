@@ -594,8 +594,12 @@ impl<'a> GroupAccumulator<'a> {
         Ok(delta)
     }
 
-    fn update_inputs(&mut self, inputs: GroupInputs) -> Result<MemoryDelta> {
-        if inputs.len() != self.states.len() {
+    fn update_inputs_iter(
+        &mut self,
+        len: usize,
+        inputs: impl Iterator<Item = AggregateInput>,
+    ) -> Result<MemoryDelta> {
+        if len != self.states.len() {
             return Err(HawDBError::Execution(
                 "AggregateExec compact input width mismatch".to_string(),
             ));
@@ -909,6 +913,98 @@ struct BufferedGroupEntry {
 }
 
 type BufferedGroups = HashGroups<GroupKey, BufferedGroupEntry>;
+
+/// Structure-of-arrays group buffer for non-distinct multi-aggregate queries
+/// (`items.len() >= 2`): avoids allocating one `Vec<AggregateInput>` per input
+/// row and shrinks per-row ordinal storage from 48 B to 8 B without inflating
+/// `GroupInputs` or `BufferedGroupEntry` (#2341).
+#[derive(Default)]
+struct FlatGroupEntry {
+    ordinals: Vec<u64>,
+    inputs: Vec<AggregateInput>,
+}
+
+type FlatBufferedGroups = HashGroups<GroupKey, FlatGroupEntry>;
+
+fn inputs_extra_bytes(inputs: &[AggregateInput]) -> usize {
+    inputs.iter().fold(0usize, |total, input| {
+        total.saturating_add(aggregate_input_extra_bytes(input))
+    })
+}
+
+fn inputs_memory_bytes(inputs: &[AggregateInput]) -> usize {
+    inputs.iter().fold(0usize, |total, input| {
+        total.saturating_add(aggregate_input_memory_bytes(input))
+    })
+}
+
+fn flat_row_insertion_bytes(entry: &FlatGroupEntry, width: usize, extra_bytes: usize) -> usize {
+    let ord_bytes = if entry.ordinals.len() == entry.ordinals.capacity() {
+        entry
+            .ordinals
+            .capacity()
+            .saturating_mul(2)
+            .max(1)
+            .saturating_mul(std::mem::size_of::<u64>())
+    } else {
+        0
+    };
+    let needed = entry.inputs.len().saturating_add(width);
+    let inp_bytes = if needed > entry.inputs.capacity() {
+        entry
+            .inputs
+            .capacity()
+            .saturating_mul(2)
+            .max(needed)
+            .saturating_mul(std::mem::size_of::<AggregateInput>())
+    } else {
+        0
+    };
+    ord_bytes
+        .saturating_add(inp_bytes)
+        .saturating_add(extra_bytes)
+}
+
+fn push_flat_group_row(
+    entry: &mut FlatGroupEntry,
+    ordinal: u64,
+    scratch: &mut Vec<AggregateInput>,
+    width: usize,
+    extra_bytes: usize,
+    tracker: &mut OperatorMemoryTracker,
+) -> Result<()> {
+    debug_assert_eq!(scratch.len(), width);
+    tracker.try_charge(flat_row_insertion_bytes(entry, width, extra_bytes))?;
+    if entry.ordinals.len() == entry.ordinals.capacity() {
+        let old_bytes = entry
+            .ordinals
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>());
+        let next_cap = entry.ordinals.capacity().saturating_mul(2).max(1);
+        entry
+            .ordinals
+            .reserve_exact(next_cap.saturating_sub(entry.ordinals.len()));
+        debug_assert_eq!(entry.ordinals.capacity(), next_cap);
+        tracker.release(old_bytes);
+    }
+    let needed = entry.inputs.len().saturating_add(width);
+    if needed > entry.inputs.capacity() {
+        let old_bytes = entry
+            .inputs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<AggregateInput>());
+        let next_cap = entry.inputs.capacity().saturating_mul(2).max(needed);
+        entry
+            .inputs
+            .reserve_exact(next_cap.saturating_sub(entry.inputs.len()));
+        debug_assert_eq!(entry.inputs.capacity(), next_cap);
+        tracker.release(old_bytes);
+    }
+    entry.ordinals.push(ordinal);
+    // `append` drains `scratch` while preserving its capacity for the next row.
+    entry.inputs.append(scratch);
+    Ok(())
+}
 
 /// Heap payload beyond `GroupEntry<GroupKey, BufferedGroupEntry>` (which
 /// already accounts for the inline `GroupKey::Single` slot inside
@@ -1498,6 +1594,7 @@ pub fn stream_grouped_aggregate_batches(
     );
     let mut spill_budget = SpillBudgetTracker::with_ledger("AggregateExec", memory, memory_ledger);
     let mut groups = BufferedGroups::default();
+    let mut flat_groups = FlatBufferedGroups::default();
     let key_hasher = RandomState::new();
     let mut runs = Vec::<spill::SpillRun>::new();
     let mut ordinal = 0u64;
@@ -1535,6 +1632,13 @@ pub fn stream_grouped_aggregate_batches(
             item.function == AggregateFunction::Count
                 && !matches!(item.target, AggregateTarget::All)
         });
+    let width = items.len();
+    let use_flat = width >= 2 && !can_dedup_distinct;
+    let mut scratch_inputs = if use_flat {
+        Vec::with_capacity(width)
+    } else {
+        Vec::new()
+    };
     let distinct_seen_budget = memory.blocking_operator_bytes.get() / 4;
     let mut distinct_seen_bytes = 0usize;
     let dedup_existing_group = |entry: &mut BufferedGroupEntry,
@@ -1730,6 +1834,94 @@ pub fn stream_grouped_aggregate_batches(
         *distinct_seen_bytes = 0;
         Ok(Some(row.inputs))
     };
+    let process_borrowed_hit_flat = |flat_groups: &mut FlatBufferedGroups,
+                                     ordinal: &mut u64,
+                                     group_idx: usize,
+                                     borrowed_key: &BorrowedGroupKey<'_>,
+                                     binding: Option<&Binding>,
+                                     scratch: &mut Vec<AggregateInput>,
+                                     tracker: &mut OperatorMemoryTracker,
+                                     runs: &mut Vec<spill::SpillRun>,
+                                     spill_budget: &mut SpillBudgetTracker|
+     -> Result<bool> {
+        let extra_bytes = inputs_extra_bytes(scratch);
+        let spill_bytes = std::mem::size_of::<GroupRunRow>()
+            .saturating_add(borrowed_key.memory_bytes(binding))
+            .saturating_add(inputs_memory_bytes(scratch));
+        ensure_operator_item_fits("AggregateExec", spill_bytes, tracker)?;
+        let insertion_bytes =
+            flat_row_insertion_bytes(flat_groups.value(group_idx), width, extra_bytes);
+        if !tracker.should_spill(insertion_bytes, task_context) || flat_groups.is_empty() {
+            push_flat_group_row(
+                flat_groups.value_mut(group_idx),
+                *ordinal,
+                scratch,
+                width,
+                extra_bytes,
+                tracker,
+            )?;
+            *ordinal = ordinal.saturating_add(1);
+            return Ok(true);
+        }
+        runs.push(spill_flat_group_run(
+            flat_groups,
+            width,
+            spill_budget,
+            task_context,
+        )?);
+        tracker.reset();
+        Ok(false)
+    };
+    let process_row_flat = |flat_groups: &mut FlatBufferedGroups,
+                            ordinal: &mut u64,
+                            key: HashedKey<GroupKey>,
+                            mut allocation: QueryMemoryLease,
+                            scratch: &mut Vec<AggregateInput>,
+                            tracker: &mut OperatorMemoryTracker,
+                            runs: &mut Vec<spill::SpillRun>,
+                            spill_budget: &mut SpillBudgetTracker|
+     -> Result<()> {
+        let extra_bytes = inputs_extra_bytes(scratch);
+        let spill_bytes = std::mem::size_of::<GroupRunRow>()
+            .saturating_add(spill_key_bytes(&key.key))
+            .saturating_add(inputs_memory_bytes(scratch));
+        ensure_operator_item_fits("AggregateExec", spill_bytes, tracker)?;
+        let key_bytes = buffered_key_bytes(&key.key);
+        let new_group_payload = key_bytes
+            .saturating_add(std::mem::size_of::<u64>())
+            .saturating_add(width.saturating_mul(std::mem::size_of::<AggregateInput>()))
+            .saturating_add(extra_bytes);
+        let insertion_bytes = if let Some(entry) = flat_groups.get(&key) {
+            flat_row_insertion_bytes(entry, width, extra_bytes)
+        } else {
+            flat_groups.insertion_bytes(new_group_payload)
+        };
+        if tracker.should_spill(insertion_bytes, task_context) && !flat_groups.is_empty() {
+            runs.push(spill_flat_group_run(
+                flat_groups,
+                width,
+                spill_budget,
+                task_context,
+            )?);
+            tracker.reset();
+        }
+        if let Some(entry) = flat_groups.get_mut(&key) {
+            push_flat_group_row(entry, *ordinal, scratch, width, extra_bytes, tracker)?;
+        } else {
+            let ordinals = vec![*ordinal];
+            let mut inputs = Vec::with_capacity(width);
+            inputs.append(scratch);
+            flat_groups.insert_prepared(
+                key,
+                FlatGroupEntry { ordinals, inputs },
+                new_group_payload,
+                tracker,
+                Some(&mut allocation),
+            )?;
+        }
+        *ordinal = ordinal.saturating_add(1);
+        Ok(())
+    };
     let process_row = |groups: &mut BufferedGroups,
                        ordinal: &mut u64,
                        key: HashedKey<GroupKey>,
@@ -1826,6 +2018,44 @@ pub fn stream_grouped_aggregate_batches(
             let node = node.as_ref();
             let borrowed_key = key_memory.borrowed_group_by_node(group_keys, node, task_context)?;
             let hash = key_hasher.hash_one(&borrowed_key);
+            if use_flat {
+                scratch_inputs.clear();
+                for item in items {
+                    scratch_inputs
+                        .push(borrowed_node_aggregate_input(item, node).into_owned_input());
+                }
+                if let Some(group_idx) =
+                    flat_groups.find_with_hash(hash, |owned| borrowed_key.matches(owned))
+                    && process_borrowed_hit_flat(
+                        &mut flat_groups,
+                        &mut ordinal,
+                        group_idx,
+                        &borrowed_key,
+                        None,
+                        &mut scratch_inputs,
+                        &mut tracker,
+                        &mut runs,
+                        &mut spill_budget,
+                    )?
+                {
+                    continue;
+                }
+                let PreparedKey {
+                    allocation,
+                    values: owned_key,
+                } = key_memory.materialize_borrowed_group_key(&borrowed_key, None, task_context)?;
+                process_row_flat(
+                    &mut flat_groups,
+                    &mut ordinal,
+                    HashedKey::with_hash(owned_key, hash),
+                    allocation,
+                    &mut scratch_inputs,
+                    &mut tracker,
+                    &mut runs,
+                    &mut spill_budget,
+                )?;
+                continue;
+            }
             let existing_idx = groups.find_with_hash(hash, |owned| borrowed_key.matches(owned));
             let inputs = if all_dedup_count_distinct && items.len() == 1 {
                 let borrowed = borrowed_node_aggregate_input(&items[0], node);
@@ -1892,6 +2122,52 @@ pub fn stream_grouped_aggregate_batches(
                     key_memory.try_borrowed_group_by_identity(group_keys, &binding, task_context)?
                 {
                     let hash = key_hasher.hash_one(&borrowed_key);
+                    if use_flat {
+                        scratch_inputs.clear();
+                        for item in items {
+                            scratch_inputs.push(aggregate_input(
+                                item,
+                                catalog,
+                                &binding,
+                                graph.as_ref(),
+                            )?);
+                        }
+                        if let Some(group_idx) =
+                            flat_groups.find_with_hash(hash, |owned| borrowed_key.matches(owned))
+                            && process_borrowed_hit_flat(
+                                &mut flat_groups,
+                                &mut ordinal,
+                                group_idx,
+                                &borrowed_key,
+                                Some(&binding),
+                                &mut scratch_inputs,
+                                &mut tracker,
+                                &mut runs,
+                                &mut spill_budget,
+                            )?
+                        {
+                            continue;
+                        }
+                        let PreparedKey {
+                            allocation,
+                            values: owned_key,
+                        } = key_memory.materialize_borrowed_group_key(
+                            &borrowed_key,
+                            Some(&binding),
+                            task_context,
+                        )?;
+                        process_row_flat(
+                            &mut flat_groups,
+                            &mut ordinal,
+                            HashedKey::with_hash(owned_key, hash),
+                            allocation,
+                            &mut scratch_inputs,
+                            &mut tracker,
+                            &mut runs,
+                            &mut spill_budget,
+                        )?;
+                        continue;
+                    }
                     let inputs = if items.len() == 1 {
                         GroupInputs::One(aggregate_input(
                             &items[0],
@@ -1961,6 +2237,28 @@ pub fn stream_grouped_aggregate_batches(
                     task_context,
                     graph.as_ref(),
                 )?;
+                if use_flat {
+                    scratch_inputs.clear();
+                    for item in items {
+                        scratch_inputs.push(aggregate_input(
+                            item,
+                            catalog,
+                            &binding,
+                            graph.as_ref(),
+                        )?);
+                    }
+                    process_row_flat(
+                        &mut flat_groups,
+                        &mut ordinal,
+                        HashedKey::new(key, &key_hasher),
+                        allocation,
+                        &mut scratch_inputs,
+                        &mut tracker,
+                        &mut runs,
+                        &mut spill_budget,
+                    )?;
+                    continue;
+                }
                 let inputs = if items.len() == 1 {
                     GroupInputs::One(aggregate_input(
                         &items[0],
@@ -2021,6 +2319,15 @@ pub fn stream_grouped_aggregate_batches(
             task_context,
             graph: None,
         };
+        if use_flat {
+            return aggregate_flat_buffered_groups(
+                flat_groups,
+                width,
+                tracker,
+                aggregate_context,
+                emit,
+            );
+        }
         return aggregate_buffered_groups(
             groups,
             tracker,
@@ -2029,7 +2336,17 @@ pub fn stream_grouped_aggregate_batches(
             emit,
         );
     }
-    if !groups.is_empty() {
+    if use_flat {
+        if !flat_groups.is_empty() {
+            runs.push(spill_flat_group_run(
+                &mut flat_groups,
+                width,
+                &mut spill_budget,
+                task_context,
+            )?);
+            tracker.reset();
+        }
+    } else if !groups.is_empty() {
         runs.push(spill_group_run(
             &mut groups,
             &mut spill_budget,
@@ -2068,6 +2385,134 @@ pub fn stream_grouped_aggregate_batches(
         graph: None,
     };
     merge_group_runs(&runs, &spill_budget, aggregate_context, emit)
+}
+
+fn spill_flat_group_run(
+    groups: &mut FlatBufferedGroups,
+    width: usize,
+    spill_budget: &mut SpillBudgetTracker,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<spill::SpillRun> {
+    runtime_checkpoint(task_context)?;
+    let (run, mut writer) = spill_budget.create_run("aggregate")?;
+    let (groups, _) = std::mem::take(groups).into_sorted();
+    for (mut key, entry) in groups {
+        let mut ordinals = entry.ordinals.into_iter();
+        let mut inputs = entry.inputs.into_iter();
+        while let Some(row_ordinal) = ordinals.next() {
+            runtime_checkpoint(task_context)?;
+            let row_key = if ordinals.len() == 0 {
+                std::mem::replace(&mut key, GroupKey::Empty)
+            } else {
+                key.clone()
+            };
+            let row = GroupRunRow {
+                key: row_key.into_vec(),
+                ordinal: row_ordinal,
+                inputs: inputs.by_ref().take(width).collect(),
+            };
+            writer.note_merge_record_bytes(row.memory_bytes());
+            let binding = encode_compact_group_binding(row.key, row.inputs);
+            writer.write(row.ordinal, &binding, spill_budget)?;
+        }
+    }
+    runtime_checkpoint(task_context)?;
+    writer.finish()?;
+    Ok(run)
+}
+
+fn aggregate_flat_buffered_groups(
+    groups: FlatBufferedGroups,
+    width: usize,
+    mut input_tracker: OperatorMemoryTracker,
+    context: AggregateExecutionContext<'_>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let AggregateExecutionContext {
+        group_keys,
+        items,
+        graph_keys,
+        catalog,
+        batch_rows,
+        memory_budget,
+        output_memory_budget,
+        memory_ledger,
+        execution_limit,
+        task_context,
+        graph: _,
+    } = context;
+    let group_output = GroupOutput {
+        group_keys,
+        items,
+        graph_keys,
+        catalog,
+    };
+    runtime_checkpoint(task_context)?;
+    let mut tracker = OperatorMemoryTracker::with_blocking_account(
+        memory_budget,
+        memory_ledger.account(
+            QueryMemoryClass::BlockingState,
+            "AggregateExec group state",
+            memory_budget,
+        ),
+    );
+    let mut output = AccountedBindingBatch::with_ledger(
+        "AggregateExec",
+        batch_rows,
+        output_memory_budget,
+        memory_ledger,
+    );
+    let (groups, group_array_bytes) = groups.into_output_order(graph_keys);
+    input_tracker.release(group_array_bytes);
+    let mut emitted = 0usize;
+    for (key, entry) in groups {
+        runtime_checkpoint(task_context)?;
+        if execution_limit.is_reached(emitted) {
+            break;
+        }
+        let key_bytes = buffered_key_bytes(&key);
+        let ord_array_bytes = entry
+            .ordinals
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>());
+        let inp_array_bytes = entry
+            .inputs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<AggregateInput>());
+        let row_count = entry.ordinals.len();
+        let mut accumulator = GroupAccumulator::new(key.into_vec(), group_output);
+        let base_bytes = accumulator.base_memory_bytes();
+        ensure_operator_item_fits("AggregateExec group state", base_bytes, &tracker)?;
+        input_tracker.transfer_to(key_bytes, &mut tracker, base_bytes)?;
+        let mut inputs = entry.inputs.into_iter();
+        for _ in 0..row_count {
+            runtime_checkpoint(task_context)?;
+            let extra_bytes = inputs_extra_bytes(&inputs.as_slice()[..width]);
+            update_group_accumulator_inputs_iter(
+                &mut accumulator,
+                width,
+                inputs.by_ref().take(width),
+                &mut tracker,
+            )?;
+            input_tracker.release(extra_bytes);
+        }
+        input_tracker.release(ord_array_bytes.saturating_add(inp_array_bytes));
+        let binding = accumulator.finish();
+        let source_bytes = tracker.used_bytes;
+        if output.transfer_from(&mut tracker, source_bytes, binding, emit)? == BatchControl::Stop {
+            return Ok(BatchControl::Stop);
+        }
+        emitted = emitted.saturating_add(1);
+        if flush_aggregate_batch(&mut output, emitted, execution_limit, emit)? == BatchControl::Stop
+        {
+            return Ok(BatchControl::Stop);
+        }
+    }
+    runtime_checkpoint(task_context)?;
+    if !output.is_empty() && output.emit(emit)? == BatchControl::Stop {
+        return Ok(BatchControl::Stop);
+    }
+    Ok(BatchControl::Continue)
 }
 
 fn spill_group_run(
@@ -2598,7 +3043,17 @@ fn update_group_accumulator_inputs(
     inputs: GroupInputs,
     tracker: &mut OperatorMemoryTracker,
 ) -> Result<()> {
-    let delta = accumulator.update_inputs(inputs)?;
+    let len = inputs.len();
+    update_group_accumulator_inputs_iter(accumulator, len, inputs.into_iter(), tracker)
+}
+
+fn update_group_accumulator_inputs_iter(
+    accumulator: &mut GroupAccumulator<'_>,
+    len: usize,
+    inputs: impl Iterator<Item = AggregateInput>,
+    tracker: &mut OperatorMemoryTracker,
+) -> Result<()> {
+    let delta = accumulator.update_inputs_iter(len, inputs)?;
     tracker.release(delta.released_bytes);
     if tracker.would_exceed(delta.added_bytes) {
         return Err(tracker.state_error(
@@ -3403,6 +3858,193 @@ mod tests {
         // Forced mid-stream spill (exercises existing-group-hit spill re-materialization).
         let spill_dir = std::env::temp_dir().join(format!(
             "hawdb-agg-borrow-spill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        run_and_check(ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(2048).unwrap(),
+            spill_directory: spill_dir.clone(),
+            ..ExecutionMemoryConfig::default()
+        });
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn flat_group_entry_multi_agg_accounts_growth_spill_and_zero_ledger_leak() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(std::mem::size_of::<GroupInputs>() <= 40);
+            assert!(std::mem::size_of::<BufferedGroupRow>() <= 48);
+            assert!(std::mem::size_of::<FlatGroupEntry>() <= 48);
+        }
+
+        // Verify scratch capacity reuse, exact bidirectional tracker accounting across
+        // Vec doublings, and atomic rejection when budget is exhausted.
+        let mut entry = FlatGroupEntry::default();
+        let mut scratch = Vec::with_capacity(2);
+        let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(8192).unwrap());
+        let mut expected_extra = 0usize;
+        for row_idx in 0..10u64 {
+            let s = format!("row-{row_idx}");
+            expected_extra = expected_extra.saturating_add(s.len());
+            scratch.push(AggregateInput::Value(Value::String(s)));
+            scratch.push(AggregateInput::Present);
+            let extra = inputs_extra_bytes(&scratch);
+            push_flat_group_row(&mut entry, row_idx, &mut scratch, 2, extra, &mut tracker).unwrap();
+            assert!(scratch.is_empty());
+            assert!(scratch.capacity() >= 2);
+            let expected_charged = entry
+                .ordinals
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u64>())
+                .saturating_add(
+                    entry
+                        .inputs
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<AggregateInput>()),
+                )
+                .saturating_add(expected_extra);
+            assert_eq!(tracker.used_bytes, expected_charged);
+        }
+        assert_eq!(entry.ordinals.len(), 10);
+        assert_eq!(entry.inputs.len(), 20);
+        let mut tight = OperatorMemoryTracker::new(NonZeroUsize::new(16).unwrap());
+        let mut denied_entry = FlatGroupEntry::default();
+        scratch.push(AggregateInput::Value(Value::String(
+            "too-large-for-budget".into(),
+        )));
+        scratch.push(AggregateInput::Present);
+        let denied_extra = inputs_extra_bytes(&scratch);
+        assert!(push_flat_group_row(
+            &mut denied_entry,
+            0,
+            &mut scratch,
+            2,
+            denied_extra,
+            &mut tight
+        )
+        .is_err());
+        assert!(denied_entry.ordinals.is_empty());
+        assert!(denied_entry.inputs.is_empty());
+        assert_eq!(tight.used_bytes, 0);
+
+        // End-to-end multi-aggregate stream (in-memory AND multi-run spill) keeps exact
+        // order, values, and zero leaked ledger bytes.
+        struct LocalVecSource(Option<Vec<Binding>>);
+        impl BindingBatchSource for LocalVecSource {
+            fn execute(
+                &mut self,
+                _plan: &PhysicalPlan,
+                _limit: ExecutionLimit,
+                emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                if let Some(rows) = self.0.take() {
+                    emit(rows)
+                } else {
+                    Ok(BatchControl::Continue)
+                }
+            }
+        }
+        let catalog = Catalog::default();
+        let group_keys = vec![Projection {
+            name: "g".into(),
+            expression: ProjectionExpression::Column("g".into()),
+        }];
+        let items = vec![
+            Aggregation {
+                name: "names".into(),
+                function: AggregateFunction::Collect,
+                target: AggregateTarget::Column("name".into()),
+                distinct: false,
+            },
+            Aggregation {
+                name: "cnt".into(),
+                function: AggregateFunction::Count,
+                target: AggregateTarget::All,
+                distinct: false,
+            },
+            Aggregation {
+                name: "total".into(),
+                function: AggregateFunction::Sum,
+                target: AggregateTarget::Column("v".into()),
+                distinct: false,
+            },
+        ];
+        let mut rows = Vec::new();
+        for i in 0..48i64 {
+            rows.push(Binding::values(BTreeMap::from([
+                ("g".to_string(), Value::String(format!("g{}", i % 4))),
+                ("name".to_string(), Value::String(format!("n{i:02}"))),
+                ("v".to_string(), Value::Int(i)),
+            ])));
+        }
+        let run_and_check = |memory: ExecutionMemoryConfig| {
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let observer = crate::observer::QueryExecutionObserver::default();
+            let mut out = Vec::new();
+            let mut src = LocalVecSource(Some(rows.clone()));
+            stream_grouped_aggregate_batches(
+                &PhysicalPlan::EmptyExec,
+                &group_keys,
+                &items,
+                GraphGroupKeys::Values,
+                &mut src,
+                BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                    task_context: None,
+                    observer: &observer,
+                    graph: None,
+                },
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    out.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .expect("flat multi-aggregate succeeds");
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert_eq!(out.len(), 4);
+            let by_group: BTreeMap<String, (Vec<Value>, i64, i64)> = out
+                .into_iter()
+                .map(|r| {
+                    let Value::String(g) = r.values["g"].clone() else {
+                        panic!("expected string group key");
+                    };
+                    let Value::List(names) = r.values["names"].clone() else {
+                        panic!("expected list names");
+                    };
+                    let Value::Int(cnt) = r.values["cnt"] else {
+                        panic!("expected int cnt");
+                    };
+                    let Value::Int(total) = r.values["total"] else {
+                        panic!("expected int total");
+                    };
+                    (g, (names, cnt, total))
+                })
+                .collect();
+            for g in 0..4i64 {
+                let expected_names: Vec<Value> = (0..48i64)
+                    .filter(|i| i % 4 == g)
+                    .map(|i| Value::String(format!("n{i:02}")))
+                    .collect();
+                let expected_sum: i64 = (0..48i64).filter(|i| i % 4 == g).sum();
+                let (names, cnt, total) = &by_group[&format!("g{g}")];
+                assert_eq!(names, &expected_names);
+                assert_eq!(*cnt, 12);
+                assert_eq!(*total, expected_sum);
+            }
+        };
+
+        run_and_check(ExecutionMemoryConfig::default());
+
+        let spill_dir = std::env::temp_dir().join(format!(
+            "hawdb-agg-flat-spill-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
