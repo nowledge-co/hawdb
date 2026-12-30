@@ -257,44 +257,38 @@ pub fn build(
     table: &CheckpointBlockTable,
 ) -> Result<BuiltCheckpointBlockDescriptor, CheckpointBlockDescriptorCodecError> {
     let table_reference = table.object_reference()?;
-    let entries: Vec<&CheckpointBlockEntry> = table
-        .entries()
-        .iter()
-        .filter(|entry| entry.kind == kind)
-        .collect();
-    validate_source_order(kind, &entries)?;
-
-    let mut pages = Vec::new();
-    let mut leaves = Vec::new();
-    for chunk in entries.chunks(MAX_CHECKPOINT_BLOCK_DESCRIPTOR_LEAF_ENTRIES) {
-        let page = LeafPage {
-            kind,
-            blocks: chunk
-                .iter()
-                .map(|entry| RangeEntry {
-                    first_key: entry.first_key,
-                    last_key: entry.last_key,
-                    reference: entry.block,
-                })
-                .collect(),
-        };
-        let encoded = encode_page(PageKind::Leaf, &page)?;
-        let reference = descriptor_reference(&encoded);
-        leaves.push(RangeEntry {
-            first_key: page.blocks[0].first_key,
-            last_key: page.blocks[page.blocks.len() - 1].last_key,
-            reference,
+    let entry_count = validate_source_order_and_count(kind, table.entries())?;
+    let leaf_count = entry_count.div_ceil(MAX_CHECKPOINT_BLOCK_DESCRIPTOR_LEAF_ENTRIES);
+    let dir_count = leaf_count.div_ceil(MAX_CHECKPOINT_BLOCK_DESCRIPTOR_DIRECTORY_ENTRIES);
+    if dir_count > MAX_CHECKPOINT_BLOCK_DESCRIPTOR_ROOT_ENTRIES {
+        return Err(CheckpointBlockDescriptorCodecError::TooManyEntries {
+            count: dir_count,
+            max: MAX_CHECKPOINT_BLOCK_DESCRIPTOR_ROOT_ENTRIES,
         });
-        pages.push((reference, encoded));
     }
 
-    let mut directories = Vec::new();
+    let mut pages = Vec::with_capacity(leaf_count + dir_count);
+    let mut leaves = Vec::with_capacity(leaf_count);
+    let mut leaf_buf =
+        Vec::with_capacity(entry_count.min(MAX_CHECKPOINT_BLOCK_DESCRIPTOR_LEAF_ENTRIES));
+    for entry in table.entries().iter().filter(|entry| entry.kind == kind) {
+        leaf_buf.push(RangeEntry {
+            first_key: entry.first_key,
+            last_key: entry.last_key,
+            reference: entry.block,
+        });
+        if leaf_buf.len() == MAX_CHECKPOINT_BLOCK_DESCRIPTOR_LEAF_ENTRIES {
+            flush_leaf_page(kind, &leaf_buf, &mut leaves, &mut pages)?;
+            leaf_buf.clear();
+        }
+    }
+    if !leaf_buf.is_empty() {
+        flush_leaf_page(kind, &leaf_buf, &mut leaves, &mut pages)?;
+    }
+
+    let mut directories = Vec::with_capacity(dir_count);
     for chunk in leaves.chunks(MAX_CHECKPOINT_BLOCK_DESCRIPTOR_DIRECTORY_ENTRIES) {
-        let page = DirectoryPage {
-            kind,
-            leaves: chunk.to_vec(),
-        };
-        let encoded = encode_page(PageKind::Directory, &page)?;
+        let encoded = encode_page_entries(PageKind::Directory, kind, None, chunk)?;
         let reference = descriptor_reference(&encoded);
         directories.push(RangeEntry {
             first_key: chunk[0].first_key,
@@ -303,19 +297,9 @@ pub fn build(
         });
         pages.push((reference, encoded));
     }
-    if directories.len() > MAX_CHECKPOINT_BLOCK_DESCRIPTOR_ROOT_ENTRIES {
-        return Err(CheckpointBlockDescriptorCodecError::TooManyEntries {
-            count: directories.len(),
-            max: MAX_CHECKPOINT_BLOCK_DESCRIPTOR_ROOT_ENTRIES,
-        });
-    }
 
-    let root = RootPage {
-        kind,
-        table: table_reference,
-        directories,
-    };
-    let root_encoded = encode_page(PageKind::Root, &root)?;
+    let root_encoded =
+        encode_page_entries(PageKind::Root, kind, Some(table_reference), &directories)?;
     let reference = descriptor_reference(&root_encoded);
     Ok(BuiltCheckpointBlockDescriptor {
         kind,
@@ -323,6 +307,46 @@ pub fn build(
         root_encoded,
         pages,
     })
+}
+
+fn flush_leaf_page(
+    kind: CheckpointBlockKind,
+    blocks: &[RangeEntry],
+    leaves: &mut Vec<RangeEntry>,
+    pages: &mut Vec<(ObjectReference, Vec<u8>)>,
+) -> Result<(), CheckpointBlockDescriptorCodecError> {
+    let encoded = encode_page_entries(PageKind::Leaf, kind, None, blocks)?;
+    let reference = descriptor_reference(&encoded);
+    leaves.push(RangeEntry {
+        first_key: blocks[0].first_key,
+        last_key: blocks[blocks.len() - 1].last_key,
+        reference,
+    });
+    pages.push((reference, encoded));
+    Ok(())
+}
+
+fn validate_source_order_and_count(
+    kind: CheckpointBlockKind,
+    entries: &[CheckpointBlockEntry],
+) -> Result<usize, CheckpointBlockDescriptorCodecError> {
+    let mut previous_last = None;
+    let mut count = 0usize;
+    for entry in entries.iter().filter(|entry| entry.kind == kind) {
+        if entry.first_key > entry.last_key {
+            return Err(CheckpointBlockDescriptorCodecError::Corrupt(
+                "checkpoint block descriptor source entry has an invalid key range",
+            ));
+        }
+        if previous_last.is_some_and(|previous| entry.first_key <= previous) {
+            return Err(CheckpointBlockDescriptorCodecError::Corrupt(
+                "checkpoint block descriptor source key ranges are not ordered",
+            ));
+        }
+        previous_last = Some(entry.last_key);
+        count += 1;
+    }
+    Ok(count)
 }
 
 #[doc(hidden)]
@@ -456,7 +480,15 @@ pub fn encode_page<T: PageBody>(
     page_kind: PageKind,
     page: &T,
 ) -> Result<Vec<u8>, CheckpointBlockDescriptorCodecError> {
-    let entries = page.entries();
+    encode_page_entries(page_kind, page.kind(), page.table(), page.entries())
+}
+
+fn encode_page_entries(
+    page_kind: PageKind,
+    kind: CheckpointBlockKind,
+    table: Option<ObjectReference>,
+    entries: &[RangeEntry],
+) -> Result<Vec<u8>, CheckpointBlockDescriptorCodecError> {
     if entries.len() > page_kind.max_entries() {
         return Err(CheckpointBlockDescriptorCodecError::TooManyEntries {
             count: entries.len(),
@@ -494,10 +526,10 @@ pub fn encode_page<T: PageBody>(
     encoded.extend_from_slice(BLOCK_DESCRIPTOR_MAGIC);
     encoded.extend_from_slice(&BLOCK_DESCRIPTOR_FORMAT_VERSION.to_le_bytes());
     encoded.push(page_kind.tag());
-    encoded.push(page.kind() as u8);
+    encoded.push(kind as u8);
     encoded.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     encoded.extend_from_slice(&0u16.to_le_bytes());
-    if let Some(table) = page.table() {
+    if let Some(table) = table {
         encoded.extend_from_slice(&table.format_version.to_le_bytes());
         encoded.extend_from_slice(&table.byte_length.to_le_bytes());
         encoded.extend_from_slice(table.sha256.as_bytes());
@@ -867,5 +899,125 @@ mod version_tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn build_streaming_matches_page_encoding_across_boundaries() {
+        let digest = |seed: u64| {
+            let mut bytes = [0u8; SHA256_BYTES];
+            let mut x = seed.wrapping_add(1);
+            for chunk in bytes.as_chunks_mut::<8>().0 {
+                x = x
+                    .wrapping_mul(0x9e3779b97f4a7c15)
+                    .wrapping_add(0xbf58476d1ce4e5b9);
+                chunk.copy_from_slice(&x.to_le_bytes());
+            }
+            if bytes == [0u8; SHA256_BYTES] {
+                bytes[0] = 1;
+            }
+            Sha256Digest::from_bytes(bytes)
+        };
+        let entry = |kind: CheckpointBlockKind, key: u64, seed: u64| CheckpointBlockEntry {
+            kind,
+            bucket_start: key,
+            bucket_end: key + 1,
+            first_key: key,
+            last_key: key + 1,
+            part: 0,
+            record_count: 1,
+            block: ObjectReference {
+                kind: ObjectKind::CheckpointBlock,
+                format_version: BLOCK_FORMAT_VERSION,
+                byte_length: MIN_CHECKPOINT_BLOCK_BYTES,
+                sha256: digest(seed),
+            },
+            spill_namespace: None,
+        };
+
+        for target_count in [0usize, 1, 128, 129, 128 * 128 + 1] {
+            let mut entries = Vec::with_capacity(target_count + 2);
+            for i in 0..target_count {
+                entries.push(entry(
+                    CheckpointBlockKind::CanonicalNodes,
+                    (i as u64) * 2,
+                    1_000 + i as u64,
+                ));
+            }
+            // Add another kind to confirm filtering ignores non-matching entries.
+            entries.push(entry(CheckpointBlockKind::CanonicalRelationships, 0, 99));
+            let table = CheckpointBlockTable::new(entries).unwrap();
+            let built = build(CheckpointBlockKind::CanonicalNodes, &table).unwrap();
+
+            let expected_entries: Vec<&CheckpointBlockEntry> = table
+                .entries()
+                .iter()
+                .filter(|e| e.kind == CheckpointBlockKind::CanonicalNodes)
+                .collect();
+            let mut expected_pages = Vec::new();
+            let mut leaves = Vec::new();
+            for chunk in expected_entries.chunks(MAX_CHECKPOINT_BLOCK_DESCRIPTOR_LEAF_ENTRIES) {
+                let leaf = LeafPage {
+                    kind: CheckpointBlockKind::CanonicalNodes,
+                    blocks: chunk
+                        .iter()
+                        .map(|e| RangeEntry {
+                            first_key: e.first_key,
+                            last_key: e.last_key,
+                            reference: e.block,
+                        })
+                        .collect(),
+                };
+                let enc = encode_page(PageKind::Leaf, &leaf).unwrap();
+                let r = descriptor_reference(&enc);
+                leaves.push(RangeEntry {
+                    first_key: leaf.blocks[0].first_key,
+                    last_key: leaf.blocks[leaf.blocks.len() - 1].last_key,
+                    reference: r,
+                });
+                expected_pages.push((r, enc));
+            }
+            let mut dirs = Vec::new();
+            for chunk in leaves.chunks(MAX_CHECKPOINT_BLOCK_DESCRIPTOR_DIRECTORY_ENTRIES) {
+                let dir = DirectoryPage {
+                    kind: CheckpointBlockKind::CanonicalNodes,
+                    leaves: chunk.to_vec(),
+                };
+                let enc = encode_page(PageKind::Directory, &dir).unwrap();
+                let r = descriptor_reference(&enc);
+                dirs.push(RangeEntry {
+                    first_key: chunk[0].first_key,
+                    last_key: chunk[chunk.len() - 1].last_key,
+                    reference: r,
+                });
+                expected_pages.push((r, enc));
+            }
+            let root = RootPage {
+                kind: CheckpointBlockKind::CanonicalNodes,
+                table: table.object_reference().unwrap(),
+                directories: dirs,
+            };
+            let root_enc = encode_page(PageKind::Root, &root).unwrap();
+            let root_ref = descriptor_reference(&root_enc);
+
+            assert_eq!(built.root(), root_ref, "count={target_count}");
+            assert_eq!(
+                built.root_encoded(),
+                root_enc.as_slice(),
+                "count={target_count}"
+            );
+            assert_eq!(
+                built.pages(),
+                expected_pages.as_slice(),
+                "count={target_count}"
+            );
+            assert_eq!(decode_root(built.root_encoded()).unwrap(), root);
+        }
+
+        // Verify out-of-order entries remain rejected by streaming validation.
+        let unordered = CheckpointBlockTable::from_validated_entries(vec![
+            entry(CheckpointBlockKind::CanonicalNodes, 10, 1),
+            entry(CheckpointBlockKind::CanonicalNodes, 10, 2),
+        ]);
+        assert!(build(CheckpointBlockKind::CanonicalNodes, &unordered).is_err());
     }
 }
