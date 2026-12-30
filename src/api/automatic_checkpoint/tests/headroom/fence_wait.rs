@@ -408,6 +408,8 @@ fn default_headroom_wait_renews_on_work_progress_past_5s_limit() {
                 max_row_resident_bytes: Some(64 * 1024 * 1024),
                 ..Default::default()
             },
+            append_live_bytes: 0,
+            max_append_live_bytes: None,
         });
     }
     let (waiting, entered) = mpsc::channel();
