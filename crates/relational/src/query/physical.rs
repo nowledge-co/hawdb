@@ -56,6 +56,7 @@ impl RelationalExecutionAdmission for PreparedRelationalExecutionDescriptor {
             execution_memory: resources.execution_memory,
             memory_ledger: resources.memory_ledger()?,
             task_context: resources.task_context,
+            index_read_context: resources.index_read_context,
             planning_snapshot: None,
         })
     }

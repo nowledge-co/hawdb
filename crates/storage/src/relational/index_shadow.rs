@@ -53,7 +53,8 @@ mod checkpoint;
 pub(super) use checkpoint::relational_schema_digest_with_work_context;
 mod demand_read;
 pub(crate) use demand_read::{
-    IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
+    IndexReadAdmission, IndexReadBudgetDimension, IndexReadBudgetExhausted, IndexReadBudgetScope,
+    IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
 mod recovery;
 
@@ -1823,6 +1824,7 @@ impl RelationalIndexShadowReader {
             });
         }
         if page_bytes > max_file_bytes {
+            read_admission.preflight_owner_budget(IndexReadCharge::FileBytes(page_bytes))?;
             return Err(RelationalIndexShadowError::Admission(format!(
                 "index lookup needs {page_bytes} file bytes, exceeding remaining file byte budget {max_file_bytes}"
             )));

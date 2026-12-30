@@ -45,7 +45,8 @@ pub use index_range::{RelationalIndexBound, RelationalIndexBounds};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use index_shadow::relational_schema_digest;
 pub(crate) use index_shadow::{
-    IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
+    IndexReadAdmission, IndexReadBudgetDimension, IndexReadBudgetExhausted, IndexReadBudgetScope,
+    IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
 pub(crate) use materialized_view::{
     decode_search_document_ordinal, search_index_bounds_key, search_index_bounds_upper_key,

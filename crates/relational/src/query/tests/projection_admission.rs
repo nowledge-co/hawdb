@@ -217,6 +217,7 @@ fn run(
             execution_memory: memory,
             memory_ledger: ledger.clone(),
             task_context: None,
+            index_read_context: None,
             planning_snapshot: snapshot.map(|reader| RelationalQueryPlanningSnapshot {
                 reader: Some(reader),
                 cost_contexts: Default::default(),

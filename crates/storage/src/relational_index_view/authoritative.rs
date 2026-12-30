@@ -14,7 +14,8 @@
 
 use super::*;
 use crate::relational::{
-    IndexReadObserver, IndexReadPreflightError, RelationalConstraintIndex, RelationalError,
+    IndexReadBudgetDimension, IndexReadBudgetExhausted, IndexReadBudgetScope, IndexReadObserver,
+    IndexReadPreflightError, RelationalConstraintIndex, RelationalError,
 };
 use std::cell::{Cell, RefCell};
 
@@ -29,13 +30,22 @@ struct AuthoritativeReadUsage {
 
 #[derive(Debug)]
 pub(super) struct AuthoritativeReadLedger {
+    scope: IndexReadBudgetScope,
     limits: RelationalIndexReadLimits,
     usage: RefCell<AuthoritativeReadUsage>,
 }
 
 impl AuthoritativeReadLedger {
     pub(super) fn new(limits: RelationalIndexReadLimits) -> Self {
+        Self::new_scoped(IndexReadBudgetScope::Transaction, limits)
+    }
+
+    pub(super) fn new_scoped(
+        scope: IndexReadBudgetScope,
+        limits: RelationalIndexReadLimits,
+    ) -> Self {
         Self {
+            scope,
             limits,
             usage: RefCell::new(AuthoritativeReadUsage::default()),
         }
@@ -61,6 +71,7 @@ impl AuthoritativeReadLedger {
     ) -> Result<RelationalIndexReadLimits, RelationalError> {
         self.check_health()?;
         let usage = self.usage.borrow();
+        let scope = self.scope.as_str();
         let positive_envelope = |limit: usize, used: usize, resource: &str| {
             limit
                 .checked_sub(used)
@@ -73,22 +84,25 @@ impl AuthoritativeReadLedger {
                 })
                 .ok_or_else(|| {
                     RelationalError::Admission(format!(
-                        "authoritative relational index {resource} budget is exhausted"
+                        "authoritative relational index {scope} {resource} budget exhausted (used={used}, limit={limit})"
                     ))
                 })
         };
         let max_pages =
-            positive_envelope(self.limits.max_pages.get(), usage.logical_pages, "page")?;
+            positive_envelope(self.limits.max_pages.get(), usage.logical_pages, "pages")?;
         // Native traversal and tombstone merge need a finite candidate window
         // independent of remaining output rows. Every final locator still
         // charges the unchanged cumulative owner before its visitor runs.
         let max_rows = if allow_zero_work {
             self.limits.max_rows
         } else {
-            positive_envelope(self.limits.max_rows.get(), usage.rows, "row")?
+            positive_envelope(self.limits.max_rows.get(), usage.rows, "rows")?
         };
-        let max_bytes =
-            positive_envelope(self.limits.max_bytes.get(), usage.logical_bytes, "byte")?;
+        let max_bytes = positive_envelope(
+            self.limits.max_bytes.get(),
+            usage.logical_bytes,
+            "logical_bytes",
+        )?;
         Ok(RelationalIndexReadLimits {
             max_pages,
             max_rows,
@@ -170,12 +184,41 @@ impl AuthoritativeReadLedger {
         let next = usage.add(delta).map_err(|error| {
             IndexReadPreflightError::Failed(super::transaction::relational_read_error(error))
         })?;
-        if next.logical_pages > self.limits.max_pages.get()
-            || next.logical_bytes > self.limits.max_bytes.get()
-            || next.rows > self.limits.max_rows.get()
-            || next.file_bytes > self.limits.max_file_bytes
-        {
-            return Err(IndexReadPreflightError::Budget);
+        if next.logical_pages > self.limits.max_pages.get() {
+            return Err(IndexReadPreflightError::Budget(IndexReadBudgetExhausted {
+                scope: self.scope,
+                dimension: IndexReadBudgetDimension::Pages,
+                requested: delta.logical_pages,
+                used: usage.logical_pages,
+                limit: self.limits.max_pages.get(),
+            }));
+        }
+        if next.rows > self.limits.max_rows.get() {
+            return Err(IndexReadPreflightError::Budget(IndexReadBudgetExhausted {
+                scope: self.scope,
+                dimension: IndexReadBudgetDimension::Rows,
+                requested: delta.rows,
+                used: usage.rows,
+                limit: self.limits.max_rows.get(),
+            }));
+        }
+        if next.logical_bytes > self.limits.max_bytes.get() {
+            return Err(IndexReadPreflightError::Budget(IndexReadBudgetExhausted {
+                scope: self.scope,
+                dimension: IndexReadBudgetDimension::LogicalBytes,
+                requested: delta.logical_bytes,
+                used: usage.logical_bytes,
+                limit: self.limits.max_bytes.get(),
+            }));
+        }
+        if next.file_bytes > self.limits.max_file_bytes {
+            return Err(IndexReadPreflightError::Budget(IndexReadBudgetExhausted {
+                scope: self.scope,
+                dimension: IndexReadBudgetDimension::FileBytes,
+                requested: delta.file_bytes,
+                used: usage.file_bytes,
+                limit: self.limits.max_file_bytes,
+            }));
         }
         Ok(next)
     }
@@ -360,7 +403,7 @@ impl IndexReadObserver for AuthoritativeReadAttempt<'_> {
     fn charge(&self, charge: IndexReadCharge) -> Result<(), RelationalIndexShadowError> {
         let delta = AuthoritativeReadUsage::from_charge(charge);
         let next = self.ledger.proposed_usage(delta).map_err(|error| {
-            self.set_budget_refusal(matches!(error, IndexReadPreflightError::Budget));
+            self.set_budget_refusal(matches!(error, IndexReadPreflightError::Budget(_)));
             error.into_error()
         })?;
         *self.ledger.usage.borrow_mut() = next;
