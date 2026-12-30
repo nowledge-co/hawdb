@@ -4,7 +4,7 @@
 //! Independent, post-measurement ledger reconstruction from complete paged rows.
 use crate::{
     backend::{integer, Cell, Error, Result, Session},
-    workload::Scale,
+    workload::{CommitInventory, Scale},
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +77,7 @@ pub fn validate(
     s: &mut dyn Session,
     scale: &Scale,
     tables: &[(&str, &str, &str)],
+    expected: Option<&CommitInventory>,
 ) -> Result<String> {
     let mut warehouses: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
     let mut districts: BTreeMap<Pair, District> = BTreeMap::new();
@@ -84,6 +85,8 @@ pub fn validate(
     let mut stocks: BTreeMap<Pair, Stock> = BTreeMap::new();
     let mut orders: BTreeMap<Triple, Order> = BTreeMap::new();
     let mut pending = BTreeSet::new();
+    let mut payments = BTreeSet::new();
+    let mut new_orders = BTreeSet::new();
     let mut item_count = 0;
     let mut hash = Sha256::new();
     for (table, _, order) in tables {
@@ -128,6 +131,8 @@ pub fn validate(
                         );
                     }
                     "history" => {
+                        let id = integer(&r, 0)?;
+                        require(id > 0 && payments.insert(id), "unique positive Payment ID")?;
                         let amount = integer(&r, 6)?;
                         let c = customers
                             .get_mut(&(integer(&r, 1)?, integer(&r, 2)?, integer(&r, 3)?))
@@ -164,6 +169,15 @@ pub fn validate(
                     }
                     "orders" => {
                         let key = triple(&r)?;
+                        let entry = integer(&r, 7)?;
+                        if key.2 > scale.customers {
+                            require(
+                                entry > 0 && new_orders.insert(entry),
+                                "unique positive New-Order request ID",
+                            )?;
+                        } else {
+                            require(entry == 0, "fixture order entry marker")?;
+                        }
                         let d = districts
                             .get_mut(&(key.0, key.1))
                             .ok_or_else(|| Error::fatal("order district absent"))?;
@@ -291,6 +305,13 @@ pub fn validate(
             (stock.quantity - 100 + stock.ytd) % 91 == 0,
             "stock quantity conservation",
         )?;
+    }
+    if let Some(expected) = expected {
+        require(
+            payments == expected.payments,
+            "committed Payment IDs differ from frozen requests (including warmup)",
+        )?;
+        require(new_orders == expected.new_orders, "committed New-Order IDs differ from frozen requests (including warmup, excluding expected aborts)")?;
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }

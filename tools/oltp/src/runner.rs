@@ -4,7 +4,7 @@
 use crate::{
     backend::{Cell, Error, Factory, Result, Session},
     tpcc::Tpcc,
-    workload::{requests, Outcome, Request, Scale, Workload},
+    workload::{requests, CommitInventory, Outcome, Request, Scale, Workload},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,6 +81,24 @@ impl Manifest {
             .collect();
         self.digest = self.identity()?;
         Ok(())
+    }
+    pub fn commit_inventory(&self) -> CommitInventory {
+        let mut expected = CommitInventory::default();
+        for (client, trace) in self.traces.iter().enumerate() {
+            for (index, request) in trace.iter().enumerate() {
+                let id = request_id(client, index);
+                match request {
+                    Request::Payment { .. } => {
+                        expected.payments.insert(id);
+                    }
+                    Request::NewOrder { .. } if !request.expected_rollback(&self.scale) => {
+                        expected.new_orders.insert(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        expected
     }
     pub fn validate(&self) -> Result<()> {
         self.check_config()?;
@@ -166,23 +184,34 @@ fn workload(name: &str) -> Result<&'static dyn Workload> {
         _ => Err(Error::fatal(format!("unsupported workload: {name}"))),
     }
 }
+fn request_id(client: usize, index: usize) -> i64 {
+    (client as i64 + 1) * 1000000 + index as i64 + 1
+}
 fn execute(
     session: &mut dyn Session,
     workload: &dyn Workload,
     trace: &[Request],
     client: usize,
     start_index: usize,
+    scale: &Scale,
 ) -> Result<Vec<Sample>> {
     let mut samples = vec![];
     for (index, request) in trace.iter().enumerate() {
         let index = start_index + index;
-        let id = (client as i64 + 1) * 1000000 + index as i64 + 1;
+        let id = request_id(client, index);
+        let expected_rollback = request.expected_rollback(scale);
         let start = Instant::now();
         let mut retries = 0;
         loop {
             let attempt: Result<(bool, Vec<Cell>)> = (|| {
                 session.begin(request.read_only())?;
-                match workload.execute(session, request, id)? {
+                let outcome = workload.execute(session, request, id, scale)?;
+                if matches!(outcome, Outcome::ExpectedRollback) != expected_rollback {
+                    return Err(Error::fatal(
+                        "transaction outcome differs from frozen request",
+                    ));
+                }
+                match outcome {
                     Outcome::ExpectedRollback => {
                         session.rollback()?;
                         Ok((true, vec![]))
@@ -237,6 +266,7 @@ fn phase(factory: &Factory, m: &Manifest) -> Result<Phase> {
     for client in 0..m.clients {
         let trace = m.traces[client].clone();
         let warmup = m.warmup;
+        let scale = m.scale.clone();
         let f = factory.clone();
         let ready = Arc::clone(&ready);
         let go = Arc::clone(&go);
@@ -244,14 +274,21 @@ fn phase(factory: &Factory, m: &Manifest) -> Result<Phase> {
             // Even a setup failure/panic must release both barriers.
             let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut session = f.connect()?;
-                execute(&mut *session, workload, &trace[..warmup], client, 0)?;
+                execute(&mut *session, workload, &trace[..warmup], client, 0, &scale)?;
                 Ok::<_, Error>(session)
             }))
             .unwrap_or_else(|_| Err(Error::fatal("warmup worker panicked")));
             ready.wait();
             go.wait();
             let mut session = setup?;
-            let samples = execute(&mut *session, workload, &trace[warmup..], client, warmup)?;
+            let samples = execute(
+                &mut *session,
+                workload,
+                &trace[warmup..],
+                client,
+                warmup,
+                &scale,
+            )?;
             Ok::<_, Error>((samples, session))
         }));
     }
@@ -328,7 +365,7 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
     let workload = workload(&m.workload)?;
     workload.load(&mut *factory.connect()?, &m.scale)?;
     let load_ns = ns(start);
-    workload.validate(&mut *factory.connect()?, &m.scale)?;
+    workload.validate(&mut *factory.connect()?, &m.scale, None)?;
     let Phase {
         elapsed_ns,
         samples,
@@ -337,13 +374,15 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
     if samples.len() != m.clients * m.transactions {
         return Err(Error::fatal("incomplete measured inventory"));
     }
-    let validation_digest = workload.validate(&mut *factory.connect()?, &m.scale)?;
+    let expected = m.commit_inventory();
+    let validation_digest =
+        workload.validate(&mut *factory.connect()?, &m.scale, Some(&expected))?;
     let store_files = store_files(&path, backend)?;
     let logical_store_bytes = store_files.iter().map(|(_, bytes)| bytes).sum();
     drop(sessions);
     drop(factory);
     let reopened = Factory::open(backend, &path)?;
-    let reopen_digest = workload.validate(&mut *reopened.connect()?, &m.scale)?;
+    let reopen_digest = workload.validate(&mut *reopened.connect()?, &m.scale, Some(&expected))?;
     if validation_digest != reopen_digest {
         return Err(Error::fatal("reopen changed logical contents"));
     }
@@ -491,10 +530,15 @@ mod boundary_tests {
         fn load(&self, _: &mut dyn Session, _: &Scale) -> Result<()> {
             Ok(())
         }
-        fn validate(&self, _: &mut dyn Session, _: &Scale) -> Result<String> {
+        fn validate(
+            &self,
+            _: &mut dyn Session,
+            _: &Scale,
+            _: Option<&CommitInventory>,
+        ) -> Result<String> {
             Ok(String::new())
         }
-        fn execute(&self, _: &mut dyn Session, _: &Request, _: i64) -> Result<Outcome> {
+        fn execute(&self, _: &mut dyn Session, _: &Request, _: i64, _: &Scale) -> Result<Outcome> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(Outcome::Committed(vec![]))
         }
@@ -541,7 +585,7 @@ mod boundary_tests {
             district: 1,
             threshold: 10,
         };
-        let result = execute(&mut s, &workload, &[input], 0, 0).unwrap();
+        let result = execute(&mut s, &workload, &[input], 0, 0, &Scale::default()).unwrap();
         assert_eq!(workload.0.load(Ordering::Relaxed), 2);
         assert_eq!(s.commits, 2);
         assert_eq!(s.rollbacks, 1);
@@ -561,9 +605,217 @@ mod boundary_tests {
             district: 1,
             threshold: 10,
         };
-        assert!(execute(&mut s, &workload, &[input], 0, 0).is_err());
+        assert!(execute(&mut s, &workload, &[input], 0, 0, &Scale::default()).is_err());
         assert_eq!(workload.0.load(Ordering::Relaxed), 1);
         assert_eq!(s.commits, 1);
         assert_eq!(s.rollbacks, 1);
+    }
+    struct WrongOutcome(bool);
+    impl Workload for WrongOutcome {
+        fn name(&self) -> &'static str {
+            "injected"
+        }
+        fn load(&self, _: &mut dyn Session, _: &Scale) -> Result<()> {
+            Ok(())
+        }
+        fn validate(
+            &self,
+            _: &mut dyn Session,
+            _: &Scale,
+            _: Option<&CommitInventory>,
+        ) -> Result<String> {
+            Ok(String::new())
+        }
+        fn execute(&self, _: &mut dyn Session, _: &Request, _: i64, _: &Scale) -> Result<Outcome> {
+            Ok(if self.0 {
+                Outcome::ExpectedRollback
+            } else {
+                Outcome::Committed(vec![])
+            })
+        }
+    }
+    fn new_order(sentinel: bool) -> Request {
+        Request::NewOrder {
+            warehouse: 1,
+            district: 1,
+            customer: 1,
+            lines: (1..=5)
+                .map(|item| crate::workload::Line {
+                    item: if sentinel && item == 5 { 16 } else { item },
+                    warehouse: 1,
+                    quantity: 5,
+                })
+                .collect(),
+        }
+    }
+    #[test]
+    fn outcome_mismatch_fails_before_commit_or_sample_publication() {
+        let scale = Scale {
+            warehouses: 1,
+            districts: 1,
+            customers: 10,
+            items: 15,
+        };
+        for sentinel in [false, true] {
+            let mut session = FakeSession {
+                commits: 0,
+                rollbacks: 0,
+                retryable: true,
+            };
+            let request = new_order(sentinel);
+            request.validate(&scale).unwrap();
+            let error = execute(
+                &mut session,
+                &WrongOutcome(!sentinel),
+                &[request],
+                0,
+                0,
+                &scale,
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("outcome differs from frozen request"));
+            assert_eq!(session.commits, 0);
+            assert_eq!(session.rollbacks, 1);
+        }
+    }
+    struct DroppedCommit {
+        inner: Box<dyn Session>,
+        commits: usize,
+        lose: Option<usize>,
+    }
+    impl Session for DroppedCommit {
+        fn begin(&mut self, read_only: bool) -> Result<()> {
+            self.inner.begin(read_only)
+        }
+        fn query(&mut self, sql: &str, params: &[Cell]) -> Result<Vec<Vec<Cell>>> {
+            self.inner.query(sql, params)
+        }
+        fn commit(&mut self) -> Result<()> {
+            let index = self.commits;
+            self.commits += 1;
+            if self.lose == Some(index) {
+                self.inner.rollback()
+            } else {
+                self.inner.commit()
+            }
+        }
+        fn rollback(&mut self) -> Result<()> {
+            self.inner.rollback()
+        }
+    }
+    #[test]
+    fn frozen_commit_ids_detect_whole_lost_acknowledged_transactions() {
+        for backend in ["sqlite", "hawdb"] {
+            for kind in ["payment", "new_order"] {
+                for lost_index in [0, 1] {
+                    let root = std::env::temp_dir().join(format!(
+                        "oltp-lost-{}-{}-{backend}-{kind}-{lost_index}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    std::fs::create_dir(&root).unwrap();
+                    let path = root.join("db");
+                    let factory = Factory::open(backend, &path).unwrap();
+                    let mut manifest = Manifest {
+                        scale: Scale {
+                            warehouses: 1,
+                            districts: 1,
+                            customers: 10,
+                            items: 15,
+                        },
+                        clients: 2,
+                        transactions: 2,
+                        warmup: 1,
+                        ..Manifest::default()
+                    };
+                    let request = if kind == "payment" {
+                        Request::Payment {
+                            warehouse: 1,
+                            district: 1,
+                            customer_warehouse: 1,
+                            customer_district: 1,
+                            customer: 1,
+                            by_name: false,
+                            amount: 123,
+                        }
+                    } else {
+                        new_order(false)
+                    };
+                    manifest.traces = vec![vec![request.clone(), request, new_order(true)]; 2];
+                    manifest.digest = manifest.identity().unwrap();
+                    manifest.validate().unwrap();
+                    let expected = manifest.commit_inventory();
+                    if kind == "payment" {
+                        assert_eq!(
+                            expected.payments.iter().copied().collect::<Vec<_>>(),
+                            vec![1000001, 1000002, 2000001, 2000002]
+                        );
+                        assert!(expected.new_orders.is_empty());
+                    } else {
+                        assert_eq!(
+                            expected.new_orders.iter().copied().collect::<Vec<_>>(),
+                            vec![1000001, 1000002, 2000001, 2000002]
+                        );
+                        assert!(expected.payments.is_empty());
+                    }
+                    Tpcc.load(&mut *factory.connect().unwrap(), &manifest.scale)
+                        .unwrap();
+                    for client in 0..2 {
+                        let mut session = DroppedCommit {
+                            inner: factory.connect().unwrap(),
+                            commits: 0,
+                            lose: if client == 1 { Some(lost_index) } else { None },
+                        };
+                        // All requests report success, including warmup, but one entire commit is absent.
+                        execute(
+                            &mut session,
+                            &Tpcc,
+                            &manifest.traces[client][..1],
+                            client,
+                            0,
+                            &manifest.scale,
+                        )
+                        .unwrap();
+                        let samples = execute(
+                            &mut session,
+                            &Tpcc,
+                            &manifest.traces[client][1..],
+                            client,
+                            1,
+                            &manifest.scale,
+                        )
+                        .unwrap();
+                        assert!(!samples[0].expected_rollback);
+                        assert!(samples[1].expected_rollback);
+                    }
+                    let mut session = factory.connect().unwrap();
+                    let digest = Tpcc.validate(&mut *session, &manifest.scale, None).unwrap();
+                    let error = Tpcc
+                        .validate(&mut *session, &manifest.scale, Some(&expected))
+                        .unwrap_err();
+                    assert!(error.to_string().contains(if kind == "payment" {
+                        "Payment IDs differ"
+                    } else {
+                        "New-Order IDs differ"
+                    }));
+                    drop(session);
+                    drop(factory);
+                    let reopened = Factory::open(backend, &path).unwrap();
+                    let mut session = reopened.connect().unwrap();
+                    assert_eq!(
+                        digest,
+                        Tpcc.validate(&mut *session, &manifest.scale, None).unwrap()
+                    );
+                    assert!(Tpcc
+                        .validate(&mut *session, &manifest.scale, Some(&expected))
+                        .is_err());
+                }
+            }
+        }
     }
 }

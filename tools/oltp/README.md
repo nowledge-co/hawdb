@@ -97,6 +97,10 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   mechanisms. Only typed HawDB transaction conflicts and SQLite BUSY/LOCKED
   outcomes allow whole-transaction retry (maximum 20 retries). Unknown commit
   outcomes and other engine errors stop the run. Rollback failure also stops it.
+  Expected rollback is derived independently from the frozen request and scale:
+  only the deliberate final `items + 1` sentinel qualifies. A missing valid item,
+  an unexpected rollback, or an attempted commit of a sentinel request fails the
+  run before any successful sample is published.
   No rejected or unexecuted request is counted as a committed transaction.
   A four-client reduced hot fixture has exhausted HawDB's 20-retry budget with
   `ReadRelationalTableDomain("tpcc_district")` conflicts. This is a retained failed
@@ -113,6 +117,12 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   customer balances, stock quantity bounds and stock quantity/order/remote
   counters against committed order lines. It reconstructs ledgers from complete ordered pages and computes a
   typed logical-content hash and repeats that check after closing/reopening.
+  In every backend mode, Payment `h_id` and generated New-Order `o_entry_d` IDs
+  must exactly match the inventory derived from all frozen client traces,
+  including warmup and excluding deliberate aborts. Unique positive request IDs
+  distinguish generated orders from fixture orders (entry marker zero). This
+  catches a whole lost acknowledged transaction even when all remaining table
+  ledgers agree; the ID inventory is independent of concurrent commit order.
   Ledger reconstruction retains compact keyed counters outside the
   reported throughput; it does not buffer complete tables of text rows. This is workload consistency evidence, not a proof of
   general serializability or crash safety.

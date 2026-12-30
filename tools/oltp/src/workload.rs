@@ -3,6 +3,7 @@
 
 use crate::backend::{Cell, Result, Session};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +145,12 @@ impl Request {
         }
     }
 
+    /// Derive the intended outcome from frozen input, never from database rows.
+    pub fn expected_rollback(&self, scale: &Scale) -> bool {
+        matches!(self, Self::NewOrder { lines, .. }
+            if lines.last().is_some_and(|line| line.item == scale.items + 1))
+    }
+
     pub fn read_only(&self) -> bool {
         matches!(self, Self::OrderStatus { .. } | Self::StockLevel { .. })
     }
@@ -163,12 +170,29 @@ pub enum Outcome {
     Committed(Vec<Cell>),
     ExpectedRollback,
 }
+#[derive(Default)]
+pub struct CommitInventory {
+    pub payments: BTreeSet<i64>,
+    pub new_orders: BTreeSet<i64>,
+}
+
 /// Pure workload logic is shared by every database adapter.
 pub trait Workload: Sync {
     fn name(&self) -> &'static str;
     fn load(&self, session: &mut dyn Session, scale: &Scale) -> Result<()>;
-    fn execute(&self, session: &mut dyn Session, request: &Request, id: i64) -> Result<Outcome>;
-    fn validate(&self, session: &mut dyn Session, scale: &Scale) -> Result<String>;
+    fn execute(
+        &self,
+        session: &mut dyn Session,
+        request: &Request,
+        id: i64,
+        scale: &Scale,
+    ) -> Result<Outcome>;
+    fn validate(
+        &self,
+        session: &mut dyn Session,
+        scale: &Scale,
+        expected: Option<&CommitInventory>,
+    ) -> Result<String>;
 }
 pub struct Rng(u64);
 impl Rng {

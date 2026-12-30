@@ -10,6 +10,12 @@ multi-client atomicity/ledger invariants, and both-adapter checks for expected
 New-Order rollback, remote stock effects, quantity/amount parameter positions,
 remote bad-credit Payment and Delivery, SQLite numbered/literal binding,
 commit-inclusive latency and safe-conflict versus unknown-commit retry boundaries.
+Missing early/final valid items and an early miss before a deliberate sentinel
+are fatal; only a missing final sentinel is an expected abort. An injected
+outcome mismatch is refused before commit/sample publication. Both adapters
+simulate whole lost acknowledged Payment/New-Order transactions in warmup and
+measurement across two client traces: internal ledgers/reopen hashes still agree,
+but exact frozen request-ID inventories must fail before and after reopen.
 An owned pathname collision verifies that a failed HawDB run retains its failure
 receipt and original bytes while SQLite still completes; overall qualification
 remains false. Both database adapters use synchronous

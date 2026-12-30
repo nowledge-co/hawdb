@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::backend::{integer, one, Cell, Error, Result, Session};
-use crate::workload::{Outcome, Request, Scale, Workload};
+use crate::workload::{CommitInventory, Outcome, Request, Scale, Workload};
 
 pub struct Tpcc;
 // Monetary amounts are exact integer cents; tax/discount are basis points.
@@ -171,7 +171,7 @@ impl Workload for Tpcc {
         }
         Ok(())
     }
-    fn execute(&self, s: &mut dyn Session, r: &Request, id: i64) -> Result<Outcome> {
+    fn execute(&self, s: &mut dyn Session, r: &Request, id: i64, scale: &Scale) -> Result<Outcome> {
         let output = match r {
             Request::NewOrder {
                 warehouse: w,
@@ -210,8 +210,19 @@ impl Workload for Tpcc {
                         "SELECT i_price FROM tpcc_item WHERE i_id=$1",
                         &[line.item],
                     )?;
+                    let sentinel = n + 1 == lines.len() && line.item == scale.items + 1;
                     if item.is_empty() {
-                        return Ok(Outcome::ExpectedRollback);
+                        if sentinel {
+                            return Ok(Outcome::ExpectedRollback);
+                        }
+                        return Err(Error::fatal(format!(
+                            "missing valid New-Order item {} at line {}",
+                            line.item,
+                            n + 1
+                        )));
+                    }
+                    if sentinel {
+                        return Err(Error::fatal("invalid final sentinel unexpectedly present"));
                     }
                     let stock = row(
                         s,
@@ -369,7 +380,12 @@ impl Workload for Tpcc {
         };
         Ok(Outcome::Committed(output))
     }
-    fn validate(&self, s: &mut dyn Session, scale: &Scale) -> Result<String> {
-        super::tpcc_validate::validate(s, scale, TABLES)
+    fn validate(
+        &self,
+        s: &mut dyn Session,
+        scale: &Scale,
+        expected: Option<&CommitInventory>,
+    ) -> Result<String> {
+        super::tpcc_validate::validate(s, scale, TABLES, expected)
     }
 }

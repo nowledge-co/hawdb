@@ -109,7 +109,7 @@ fn both_adapters_business_effects_and_expected_rollback() {
             items: 15,
         };
         Tpcc.load(&mut *s, &scale).unwrap();
-        let before = Tpcc.validate(&mut *s, &scale).unwrap();
+        let before = Tpcc.validate(&mut *s, &scale, None).unwrap();
         let invalid = Request::NewOrder {
             warehouse: 1,
             district: 1,
@@ -129,11 +129,11 @@ fn both_adapters_business_effects_and_expected_rollback() {
         };
         s.begin(false).unwrap();
         assert_eq!(
-            Tpcc.execute(&mut *s, &invalid, 1).unwrap(),
+            Tpcc.execute(&mut *s, &invalid, 1, &scale).unwrap(),
             Outcome::ExpectedRollback
         );
         s.rollback().unwrap();
-        assert_eq!(before, Tpcc.validate(&mut *s, &scale).unwrap());
+        assert_eq!(before, Tpcc.validate(&mut *s, &scale, None).unwrap());
         s.begin(false).unwrap();
         let outcome = Tpcc
             .execute(
@@ -149,6 +149,7 @@ fn both_adapters_business_effects_and_expected_rollback() {
                     }],
                 },
                 2,
+                &scale,
             )
             .unwrap();
         assert_eq!(outcome, Outcome::Committed(vec![11.into(), 575.into()]));
@@ -168,6 +169,7 @@ fn both_adapters_business_effects_and_expected_rollback() {
                 amount: 123,
             },
             3,
+            &scale,
         )
         .unwrap();
         s.commit().unwrap();
@@ -179,6 +181,7 @@ fn both_adapters_business_effects_and_expected_rollback() {
                 carrier: 5,
             },
             4,
+            &scale,
         )
         .unwrap();
         s.commit().unwrap();
@@ -198,7 +201,8 @@ fn both_adapters_business_effects_and_expected_rollback() {
                     district: 1,
                     threshold: 20
                 },
-                5
+                5,
+                &scale,
             )
             .unwrap(),
             Outcome::Committed(vec![1.into()])
@@ -212,7 +216,8 @@ fn both_adapters_business_effects_and_expected_rollback() {
                     customer: 1,
                     by_name: false
                 },
-                6
+                6,
+                &scale,
             )
             .unwrap(),
             Outcome::Committed(vec![
@@ -232,7 +237,7 @@ fn both_adapters_business_effects_and_expected_rollback() {
             &[],
         )
         .unwrap();
-        Tpcc.validate(&mut *s, &scale).unwrap();
+        Tpcc.validate(&mut *s, &scale, None).unwrap();
     }
 }
 
@@ -285,4 +290,60 @@ fn two_clients_share_storage_without_partial_transactions() {
     let report = runner::compare(&m, &root, "compare", 1).unwrap();
     assert_eq!(report.runs.len(), 2);
     assert!(report.runs.iter().all(|r| r.samples.len() == 40));
+}
+
+#[test]
+fn missing_valid_items_are_fatal_and_only_the_final_sentinel_can_abort() {
+    for backend in ["sqlite", "hawdb"] {
+        let root = directory();
+        let f = Factory::open(backend, &root.join("db")).unwrap();
+        let mut s = f.connect().unwrap();
+        let scale = Scale {
+            warehouses: 1,
+            districts: 1,
+            customers: 10,
+            items: 15,
+        };
+        Tpcc.load(&mut *s, &scale).unwrap();
+        let before = Tpcc.validate(&mut *s, &scale, None).unwrap();
+        for (missing, sentinel) in [
+            (Some(1), false),
+            (Some(5), false),
+            (Some(1), true),
+            (None, true),
+        ] {
+            let request = Request::NewOrder {
+                warehouse: 1,
+                district: 1,
+                customer: 1,
+                lines: (1..=5)
+                    .map(|item| Line {
+                        item: if sentinel && item == 5 {
+                            scale.items + 1
+                        } else {
+                            item
+                        },
+                        warehouse: 1,
+                        quantity: 5,
+                    })
+                    .collect(),
+            };
+            request.validate(&scale).unwrap();
+            s.begin(false).unwrap();
+            if let Some(item) = missing {
+                s.query("DELETE FROM tpcc_item WHERE i_id=$1", &[item.into()])
+                    .unwrap();
+            }
+            let outcome = Tpcc.execute(&mut *s, &request, 1000001, &scale);
+            if missing.is_some() {
+                let error = outcome.unwrap_err();
+                assert!(!error.retryable);
+                assert!(error.to_string().contains("missing valid New-Order item"));
+            } else {
+                assert_eq!(outcome.unwrap(), Outcome::ExpectedRollback);
+            }
+            s.rollback().unwrap();
+            assert_eq!(before, Tpcc.validate(&mut *s, &scale, None).unwrap());
+        }
+    }
 }
