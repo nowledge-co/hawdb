@@ -72,8 +72,9 @@ fn read_transaction_retains_carried_graph_base_until_release() {
         .durable_root_path()
         .unwrap()
         .to_path_buf();
-    let initial_row_checkpoint = initial_root
-        .join(hawdb_storage::relational::relational_row_page_root_descriptor_file(initial_graph));
+    let initial_row_checkpoint = initial_root.join(
+        hawdb_storage::relational::relational_row_page_manifest_generation_file(initial_graph),
+    );
     assert!(
         initial_row_checkpoint.exists(),
         "the row-G reclamation oracle needs a real source file"
@@ -106,7 +107,7 @@ fn read_transaction_retains_carried_graph_base_until_release() {
     let canonical = root
         .join(hawdb_storage::artifact_files::canonical_artifact_generation_file(graph_generation));
     let obsolete_row_checkpoint = root.join(
-        hawdb_storage::relational::relational_row_page_root_descriptor_file(graph_generation),
+        hawdb_storage::relational::relational_row_page_manifest_generation_file(graph_generation),
     );
     assert!(canonical.exists());
     assert!(

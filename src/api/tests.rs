@@ -225,6 +225,7 @@ mod relationship_value_point_reads;
 mod relationship_writes_from_rows;
 mod result_column_order;
 mod row_bound_pattern_properties;
+mod row_dir_auto_migrate;
 mod row_goal_planning;
 mod runtime_capabilities;
 mod scalar_math_reduce_endpoints;

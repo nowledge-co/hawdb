@@ -16,6 +16,8 @@
 
 #[path = "automatic_checkpoint/reclamation.rs"]
 mod reclamation;
+#[path = "automatic_checkpoint/row_dir_migration.rs"]
+mod row_dir_migration;
 
 mod policy;
 mod preparation;
@@ -358,6 +360,10 @@ pub(super) struct State {
     /// attempt does not trigger again until a checkpoint publishes a new
     /// base; the age and pressure triggers still apply (#2063).
     schema_checkpoint_attempted: Option<u64>,
+    /// Set by the cooperative background row-page directory migrator once
+    /// staged `SKRPDB01` blocks are complete for the current legacy snapshot,
+    /// waking the owner to publish `SKRPGM06` atomically without a rebuild.
+    row_dir_cutover_due: bool,
     debt: Option<CheckpointDebtSnapshot>,
     /// What the waiting frontend writer's next commit adds to a relational
     /// live overlay that cannot hold it beside the retained overlay (#1479).
@@ -2076,6 +2082,8 @@ fn run(
     static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
     let scheduler_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
     let reclamation_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+    let row_dir_migration_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+    let mut row_dir_custody = row_dir_migration::MigrationCustody::default();
     loop {
         let (mut source, pending, governor, task) = {
             let mut state = control
@@ -2084,6 +2092,7 @@ fn run(
                 .unwrap_or_else(|error| error.into_inner());
             loop {
                 if state.stopping {
+                    row_dir_custody.release_pin();
                     return;
                 }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -2254,8 +2263,10 @@ fn run(
                 // live-overlay headroom also makes the source due (#1479).
                 let projection_due = projection_build_due(&state);
                 let schema_due = schema_checkpoint_due(&state);
+                let cutover_due = state.row_dir_cutover_due;
                 let due = projection_due
                     || schema_due
+                    || cutover_due
                     || state.latest.as_ref().is_some_and(|source| {
                         due(source, max_age)
                             || state.debt.is_some_and(|debt| {
@@ -2333,6 +2344,9 @@ fn run(
                         state.schema_checkpoint_attempted =
                             state.debt.map(|debt| debt.checkpoint_commit_epoch);
                     }
+                    if cutover_due {
+                        state.row_dir_cutover_due = false;
+                    }
                     state.phase = Phase::Preparing;
                     state.report.preparing = true;
                     // Writers fenced until this drain starts re-evaluate now:
@@ -2353,6 +2367,55 @@ fn run(
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 if let Some(probe) = &state.owner_wait_probe {
                     let _ = probe.send(state.phase);
+                }
+                if state.phase == Phase::Idle
+                    && state.suspensions == 0
+                    && !state.sync_group_active
+                    && !state.report.operation_retry_exhausted
+                    && !row_dir_custody.is_done()
+                    && let (Some(governor), Some(latest)) =
+                        (state.governor.clone(), state.latest.take())
+                {
+                    let task = RuntimeTaskContext::default();
+                    drop(state);
+                    let outcome = row_dir_migration::scheduled_step(
+                        &execution_scheduler,
+                        row_dir_migration_key,
+                        &latest.store,
+                        &governor,
+                        &pins,
+                        &task,
+                        &mut row_dir_custody,
+                    );
+                    state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if state.latest.is_none() {
+                        state.latest = Some(latest);
+                    }
+                    if state.stopping || state.suspensions > 0 {
+                        row_dir_custody.release_pin();
+                        continue;
+                    }
+                    match outcome {
+                        row_dir_migration::MigrationOutcome::Ready => {
+                            state.row_dir_cutover_due = true;
+                            continue;
+                        }
+                        row_dir_migration::MigrationOutcome::Continue
+                        | row_dir_migration::MigrationOutcome::Deferred => {
+                            state = control
+                                .changed
+                                .wait_timeout(state, RETRY_DELAY)
+                                .unwrap_or_else(|error| error.into_inner())
+                                .0;
+                            continue;
+                        }
+                        row_dir_migration::MigrationOutcome::NotNeeded => {}
+                    }
+                } else if state.suspensions > 0 {
+                    row_dir_custody.release_pin();
                 }
                 state = match next_work_delay(&state, max_age, control.frontend_now()) {
                     Some(delay) => {

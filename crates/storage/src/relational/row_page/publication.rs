@@ -40,6 +40,10 @@ pub use hawdb_storage_codec::row_page_dir::{
 pub(crate) use publisher::acquire_publication_lock;
 pub use publisher::RelationalRowPagePublisher;
 pub use reader::RelationalRowPageRootReader;
+pub use root::dir_migrate::{
+    RowPageDirMigrateStep, RowPageDirMigrator, DEFAULT_MIGRATE_LEAVES_PER_STEP, ROW_DIR_MIGRATE_DIR,
+};
+pub use root::dir_tree::PrebuiltChunkedBase;
 
 pub const RELATIONAL_ROW_PAGE_MANIFEST_FILE: &str = "relational-row-pages.manifest.hawdb";
 const RELATIONAL_ROW_PAGE_PUBLICATION_LOCK_FILE: &str = "relational-row-pages.lock";

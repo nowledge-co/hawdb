@@ -53,4 +53,10 @@
 /// spill, and adjacency artifacts. Reads v1-v3 manifests; earlier binaries
 /// refuse v4 manifests with `HawDBError::UnsupportedStorageFormat` (code
 /// `"unsupported_storage_format"`, non-retryable).
-pub const PERSISTENT_FORMAT_VERSION: u32 = 11;
+/// Version 12 (#3081): new databases write `SKRPGM06` chunked COW row-page
+/// directories (`SKRPDB01`) by default and existing writable `SKRPGM02..=05`
+/// databases are automatically migrated in the background. Earlier binaries
+/// supporting only up to `SKRPGM05` refuse migrated/new stores with
+/// `HawDBError::UnsupportedStorageFormat` (`found: 6, supported: 5`) before
+/// any mutation.
+pub const PERSISTENT_FORMAT_VERSION: u32 = 12;

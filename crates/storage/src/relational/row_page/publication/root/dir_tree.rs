@@ -47,10 +47,24 @@ use std::num::NonZeroU64;
 pub(in crate::relational::row_page::publication) const CHUNKED_DIR_FORMAT_VERSION: u16 = 6;
 const ESTIMATED_DIR_BYTES_PER_PAGE: u64 = 200;
 const MIN_COMPACTION_THRESHOLD_BYTES: u64 = 16 * 1024;
+const SMALL_DIR_COMPACTION_BYTES: u64 = 64 * 1024;
+const MAX_SMALL_DIR_GENERATIONS_BEFORE_COMPACT: usize = 8;
+const MAX_DIR_GENERATIONS_BEFORE_COMPACT: usize = 32;
+
+/// Pre-built `SKRPDB01` directory tree staged incrementally from a legacy
+/// `SKRPGM02..=05` snapshot so cutover reuses every unchanged table without a
+/// synchronous rebuild.
+#[derive(Debug, Clone)]
+pub struct PrebuiltChunkedBase {
+    pub dir_generation: u64,
+    pub dir_bytes: u64,
+    pub table_roots: BTreeMap<String, Option<RowPageDirTableRoot>>,
+}
 
 pub(in crate::relational::row_page::publication) struct ChunkedRootBuildRequest<'a> {
     pub dir_file: File,
     pub base: Option<&'a RelationalRowPageRootReader>,
+    pub prebuilt_base: Option<&'a PrebuiltChunkedBase>,
     pub deltas: &'a mut BTreeMap<String, PreparedTableDelta>,
     pub generation: u64,
     pub source_commit_epoch: u64,
@@ -388,7 +402,9 @@ impl PhysicalOccupancyTracker {
     }
 }
 
-fn descriptor_to_leaf(descriptor: &RelationalRowPageRootDescriptor) -> RowPageDirLeafEntry {
+pub(super) fn descriptor_to_leaf(
+    descriptor: &RelationalRowPageRootDescriptor,
+) -> RowPageDirLeafEntry {
     RowPageDirLeafEntry {
         logical_page_id: descriptor.logical_page_id.get(),
         physical_generation: descriptor.physical_generation,
@@ -427,7 +443,7 @@ fn leaf_to_descriptor(
     })
 }
 
-fn leaf_bounds(entries: &[RowPageDirLeafEntry]) -> (Vec<u8>, Vec<u8>, u64, u64) {
+pub(super) fn leaf_bounds(entries: &[RowPageDirLeafEntry]) -> (Vec<u8>, Vec<u8>, u64, u64) {
     let lo = entries.first().expect("leaf non-empty").lower_bound.clone();
     let hi = entries.last().expect("leaf non-empty").upper_bound.clone();
     let pages = entries.len() as u64;
@@ -435,7 +451,7 @@ fn leaf_bounds(entries: &[RowPageDirLeafEntry]) -> (Vec<u8>, Vec<u8>, u64, u64) 
     (lo, hi, pages, rows)
 }
 
-fn interior_bounds(entries: &[RowPageDirInteriorEntry]) -> (Vec<u8>, Vec<u8>, u64, u64) {
+pub(super) fn interior_bounds(entries: &[RowPageDirInteriorEntry]) -> (Vec<u8>, Vec<u8>, u64, u64) {
     let lo = entries
         .first()
         .expect("interior non-empty")
@@ -1001,6 +1017,7 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
     let ChunkedRootBuildRequest {
         dir_file,
         base,
+        prebuilt_base,
         deltas,
         generation,
         source_commit_epoch,
@@ -1024,25 +1041,32 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
                 .any(|entry| rw.selects(entry))
         })
     });
-    let base_is_chunked =
-        base.is_some_and(|b| b.manifest.format_version == CHUNKED_DIR_FORMAT_VERSION);
-    let total_base_dir_bytes: u64 = base
-        .map(|b| {
+    let base_is_chunked = prebuilt_base.is_some()
+        || base.is_some_and(|b| b.manifest.format_version == CHUNKED_DIR_FORMAT_VERSION);
+    let total_base_dir_bytes: u64 = if let Some(pb) = prebuilt_base {
+        pb.dir_bytes
+    } else {
+        base.map(|b| {
             b.manifest
                 .dir_generations
                 .iter()
                 .map(|g| g.allocated_bytes)
                 .sum()
         })
-        .unwrap_or(0);
+        .unwrap_or(0)
+    };
     let base_pages: u64 = base.map_or(0, |b| b.manifest.root_page_count);
     let estimated_live_dir_bytes = base_pages
         .saturating_mul(ESTIMATED_DIR_BYTES_PER_PAGE)
         .max(MIN_COMPACTION_THRESHOLD_BYTES);
+    let dir_gen_count = base.map_or(0, |b| b.manifest.dir_generations.len());
     let should_compact = base_is_chunked
         && (force_compact_dirs
             || rewrite_active
-            || (base.is_some_and(|b| b.manifest.dir_generations.len() > 1)
+            || dir_gen_count >= MAX_DIR_GENERATIONS_BEFORE_COMPACT
+            || (dir_gen_count >= MAX_SMALL_DIR_GENERATIONS_BEFORE_COMPACT
+                && total_base_dir_bytes <= SMALL_DIR_COMPACTION_BYTES)
+            || (dir_gen_count > 1
                 && total_base_dir_bytes > estimated_live_dir_bytes.saturating_mul(2)));
 
     let full_rebuild_occupancy = !base_is_chunked || should_compact;
@@ -1194,16 +1218,23 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
             (None, None) => unreachable!("table came from base or delta"),
         };
 
+        let effective_dir_root = |bt: &RelationalRowPageTableRoot| -> Option<RowPageDirTableRoot> {
+            match prebuilt_base {
+                Some(pb) => pb.table_roots.get(&table_name).copied().flatten(),
+                None => bt.dir_root,
+            }
+        };
         let (dir_root, page_count, row_count, lower_bound, upper_bound) =
             match (base, effective_base, delta) {
                 // Unchanged table on SKRPGM06 without compaction/rewrite: 0 B written, 0 ms hashed.
                 (Some(_), Some(bt), None) if base_is_chunked && !should_compact => {
                     reused_pages += bt.page_count;
-                    if let Some(dir_root) = bt.dir_root {
+                    let reused_root = effective_dir_root(bt);
+                    if let Some(dir_root) = reused_root {
                         writer.record_external_root(dir_root);
                     }
                     (
-                        bt.dir_root,
+                        reused_root,
                         bt.page_count,
                         bt.row_count,
                         bt.lower_bound.clone(),
@@ -1216,19 +1247,20 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
                     if base_is_chunked && !should_compact && delta.deleted_page_ids.is_empty() =>
                 {
                     let dirty = validate_dirty_disjoint(&delta.dirty_pages)?;
+                    let reused_root = effective_dir_root(bt);
                     if dirty.is_empty() {
                         reused_pages += bt.page_count;
-                        if let Some(dir_root) = bt.dir_root {
+                        if let Some(dir_root) = reused_root {
                             writer.record_external_root(dir_root);
                         }
                         (
-                            bt.dir_root,
+                            reused_root,
                             bt.page_count,
                             bt.row_count,
                             bt.lower_bound.clone(),
                             bt.upper_bound.clone(),
                         )
-                    } else if let Some(existing_root) = bt.dir_root {
+                    } else if let Some(existing_root) = reused_root {
                         let dirty_page_ids: BTreeSet<u64> =
                             dirty.iter().map(|d| d.logical_page_id).collect();
                         let mut pending = PendingDirBlocks::new(generation, writer.byte_count);
@@ -1415,7 +1447,21 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
     let external_refs = std::mem::take(&mut writer.external_refs);
     let dir_artifact = writer.finish()?;
     let mut dir_generations = BTreeMap::new();
-    if base_is_chunked && !should_compact && !needs_full_dir_gen_scan {
+    if let Some(pb) = prebuilt_base {
+        if pb.dir_bytes > 0 && !should_compact {
+            if !needs_full_dir_gen_scan {
+                dir_generations.insert(pb.dir_generation, pb.dir_bytes);
+            } else if let Some(base) = base {
+                let mut live_gens = BTreeSet::new();
+                for (block_ref, height) in external_refs {
+                    collect_dir_generations(base, block_ref, height, &mut live_gens)?;
+                }
+                if live_gens.contains(&pb.dir_generation) {
+                    dir_generations.insert(pb.dir_generation, pb.dir_bytes);
+                }
+            }
+        }
+    } else if base_is_chunked && !should_compact && !needs_full_dir_gen_scan {
         if let Some(base) = base {
             for entry in &base.manifest.dir_generations {
                 dir_generations.insert(entry.generation, entry.allocated_bytes);

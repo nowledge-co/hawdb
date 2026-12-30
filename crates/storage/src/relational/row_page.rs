@@ -84,18 +84,19 @@ pub use mutation::{
 pub use publication::{
     relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
     relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
-    relational_row_page_root_key_file, RelationalRowPageArtifactMetadata,
+    relational_row_page_root_key_file, PrebuiltChunkedBase, RelationalRowPageArtifactMetadata,
     RelationalRowPageGenerationArtifacts, RelationalRowPageGenerationRequest,
     RelationalRowPageIntegrity, RelationalRowPagePhysicalGeneration,
     RelationalRowPagePublicationConfig, RelationalRowPagePublicationError,
     RelationalRowPagePublicationPhase, RelationalRowPagePublicationReport,
     RelationalRowPagePublisher, RelationalRowPageRewriteConfig, RelationalRowPageRootDescriptor,
     RelationalRowPageRootManifest, RelationalRowPageRootReader, RelationalRowPageTableDelta,
-    RelationalRowPageTableRoot, DEFAULT_RELATIONAL_ROW_PAGE_DIRTY_BYTES,
+    RelationalRowPageTableRoot, RowPageDirMigrateStep, RowPageDirMigrator,
+    DEFAULT_MIGRATE_LEAVES_PER_STEP, DEFAULT_RELATIONAL_ROW_PAGE_DIRTY_BYTES,
     DEFAULT_RELATIONAL_ROW_PAGE_DIRTY_PAGES, DEFAULT_RELATIONAL_ROW_PAGE_MANIFEST_BYTES,
     DEFAULT_RELATIONAL_ROW_PAGE_ROOT_KEY_BYTES, DEFAULT_RELATIONAL_ROW_PAGE_ROOT_PAGES,
     DEFAULT_RELATIONAL_ROW_PAGE_TABLES, DEFAULT_RELATIONAL_ROW_PAGE_TARGET_BYTES,
-    RELATIONAL_ROW_PAGE_MANIFEST_FILE,
+    RELATIONAL_ROW_PAGE_MANIFEST_FILE, ROW_DIR_MIGRATE_DIR,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use publication::{BulkTableRootInput, StreamingRowPageBulkWriter};

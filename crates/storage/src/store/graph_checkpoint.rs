@@ -76,6 +76,8 @@ struct PreparationStage {
     generation: u64,
     path: PathBuf,
     armed: bool,
+    clear_row_dir_migrate: bool,
+    staged_migrated_dir_gen: Option<u64>,
     unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
     // Last: Drop::drop discards `path` before this lease clears the slot.
     staging_lease: Option<durable::StagedDirectoryLease>,
@@ -84,6 +86,12 @@ struct PreparationStage {
 impl Drop for PreparationStage {
     fn drop(&mut self) {
         if self.armed {
+            if let Some(dir_gen) = self.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(self.durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             let _ = self
                 .durable
                 .discard_prepared_checkpoint(self.generation, &self.path);
@@ -598,6 +606,12 @@ impl GraphStore {
                 )
             })?;
         if let Err(error) = row_compaction_checkpoint(task) {
+            if let Some(dir_gen) = prepared.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path)?;
             return Err(error);
         }
@@ -1048,6 +1062,42 @@ impl GraphStore {
         )
     }
 
+    /// Returns the legacy `SKRPGM02..=05` row-page root reader for writable
+    /// stores that still need background migration to `SKRPGM06`. Always
+    /// returns `Ok(None)` on read-only, non-durable, or already-migrated stores.
+    #[doc(hidden)]
+    pub fn open_row_page_dir_migration_source(
+        &self,
+    ) -> Result<
+        Option<(
+            PathBuf,
+            hawdb_storage::relational::RelationalRowPageRootReader,
+            hawdb_storage::relational::RelationalRowPagePublicationConfig,
+        )>,
+    > {
+        let Some(durable) = self.durable.as_ref() else {
+            return Ok(None);
+        };
+        if durable.read_only || durable.relational_row_generation_artifacts.is_none() {
+            return Ok(None);
+        }
+        let Some(overflow) = durable
+            .relational_overflow_generation_artifacts
+            .map(|_| durable.open_bound_relational_overflow())
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let row_root =
+            durable.open_bound_relational_row_pages_with_work_context(&overflow, None)?;
+        if !hawdb_storage::relational::RowPageDirMigrator::needs_migration(row_root.manifest()) {
+            return Ok(None);
+        }
+        let config =
+            super::relational_row_pages::canonical_row_publication_config(durable.root_path());
+        Ok(Some((durable.root_path().to_path_buf(), row_root, config)))
+    }
+
     #[doc(hidden)]
     pub fn prepare_checkpoint_with_work_context(
         &self,
@@ -1391,6 +1441,8 @@ impl GraphStore {
                 generation,
                 path,
                 armed: true,
+                clear_row_dir_migrate: false,
+                staged_migrated_dir_gen: None,
                 unpublished,
                 staging_lease,
             });
@@ -1856,27 +1908,46 @@ impl GraphStore {
                     .map(|binding| binding.generation),
                 overflow_root: Some(&relational_overflow_root),
             };
-            let row_publisher =
-                RelationalRowPagePublisher::new(row_publication_config).with_work_context(work);
             if plan.row.is_none() {
-            let relational_row_report = match row_compaction.as_ref() {
-                Some(compaction) => {
-                    row_compaction_checkpoint(compaction.task)?;
-                    let result = row_publisher.persist_generation_compacting(
-                        row_request,
-                        row_plan.deltas,
-                        compaction.config.rewrite,
-                        compaction.task,
-                    );
-                    let report = result.map_err(row_compaction_publication_error)?;
-                    plan.row = Some(report.clone());
-                    row_compaction_checkpoint(compaction.task)?;
-                    report
-                }
-                None => row_publisher
-                    .persist_generation(row_request, row_plan.deltas)
+                let prebuilt_chunked_base = match row_plan.base.as_deref() {
+                    Some(base) => hawdb_storage::relational::RowPageDirMigrator::stage_ready_for_publish(
+                        durable.root_path(),
+                        base.manifest(),
+                    )
                     .map_err(HawDBError::from_storage_error)?,
-            };
+                    None => None,
+                };
+                if prebuilt_chunked_base.is_some()
+                    && let Some(stage) = plan.stage.as_mut()
+                {
+                    stage.clear_row_dir_migrate = true;
+                    stage.staged_migrated_dir_gen = prebuilt_chunked_base
+                        .as_ref()
+                        .filter(|pb| pb.dir_bytes > 0)
+                        .map(|pb| pb.dir_generation);
+                }
+                let row_publisher = RelationalRowPagePublisher::new(row_publication_config)
+                    .with_chunked_directory(row_plan.base.is_none())
+                    .with_prebuilt_chunked_base(prebuilt_chunked_base)
+                    .with_work_context(work);
+                let relational_row_report = match row_compaction.as_ref() {
+                    Some(compaction) => {
+                        row_compaction_checkpoint(compaction.task)?;
+                        let result = row_publisher.persist_generation_compacting(
+                            row_request,
+                            row_plan.deltas,
+                            compaction.config.rewrite,
+                            compaction.task,
+                        );
+                        let report = result.map_err(row_compaction_publication_error)?;
+                        plan.row = Some(report.clone());
+                        row_compaction_checkpoint(compaction.task)?;
+                        report
+                    }
+                    None => row_publisher
+                        .persist_generation(row_request, row_plan.deltas)
+                        .map_err(HawDBError::from_storage_error)?,
+                };
                 plan.row = Some(relational_row_report);
             }
             // Row deltas were consumed and dropped by publication above; release
@@ -2010,6 +2081,14 @@ impl GraphStore {
                     append: append_report.generation_artifacts,
                 },
                 staging_path: staging_path.clone(),
+                clear_row_dir_migrate: plan
+                    .stage
+                    .as_ref()
+                    .is_some_and(|stage| stage.clear_row_dir_migrate),
+                staged_migrated_dir_gen: plan
+                    .stage
+                    .as_ref()
+                    .and_then(|stage| stage.staged_migrated_dir_gen),
                 staging_lease: None,
             })
         });
@@ -2143,6 +2222,12 @@ impl GraphStore {
             || durable.wal_generation != prepared.source_wal_generation
             || durable.wal_bytes != prepared.source_wal_bytes
         {
+            if let Some(dir_gen) = prepared.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path)?;
             return Err(HawDBError::TransactionConflict {
                 read_epoch: prepared.source_commit_epoch,
@@ -2163,6 +2248,12 @@ impl GraphStore {
             prepared.publish_projected_graph_artifacts,
             prepared.source_scan_publication,
         ) {
+            if let Some(dir_gen) = prepared.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             let _ =
                 durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path);
             return Err(error);
@@ -2211,6 +2302,9 @@ impl GraphStore {
             oldest_reader_commit_epoch,
             prepared.source_scan_publication,
         )?;
+        if prepared.clear_row_dir_migrate {
+            let _ = hawdb_storage::relational::RowPageDirMigrator::discard(durable.root_path());
+        }
         let source_scan_manifest = prepared
             .source_scan_publication
             .map(|publication| {

@@ -1,0 +1,42 @@
+# Default `SKRPGM06` and Automatic Background Migration (#3081)
+
+Owner: `relational::row_page::publication::tests::chunked_dir` (hawdb-storage); `api::tests::row_dir_auto_migrate` (hawdb)
+Lane: `hawdb-storage` lib tests; `hawdb` lib tests; `hawdb` power-loss `checkpoint_leftovers`
+Replay: `cargo test --locked -p hawdb-storage --lib -- relational::row_page::publication::tests::chunked_dir`; `cargo test --locked -p hawdb --lib -- api::tests::row_dir_auto_migrate`; `cargo test --locked -p hawdb --features test-support --lib -- api::tests::power_loss::checkpoint_leftovers`
+
+## Coverage
+
+Protects B1 Phase 3B (`hawdb#3081`):
+
+- **Default `SKRPGM06` for new databases**:
+  `api::tests::row_dir_auto_migrate::new_database_writes_skrpgm06_chunked_directory_by_default`
+  verifies that a newly created `Database` writes `SKRPGM06` + `SKRPDB01`
+  (`relational-row-dir-<gen>.blocks.hawdb`) on its first checkpoint and reopens
+  read-only with `RecoveryMode::Strict` and zero mutation.
+- **Crash-resumable bounded migration**:
+  `chunked_dir_migrator_resumes_after_truncation_and_publishes_atomically`
+  advances `RowPageDirMigrator` one leaf at a time, appends partial crash bytes
+  beyond `dir_valid_bytes`, verifies truncation on resume, atomically publishes
+  `SKRPGM06` reusing all 70 physical pages with `dir_generations == [1]`, scrubs
+  all pages, and verifies the pinned base legacy snapshot remains readable.
+- **Concurrent commit retargeting**:
+  `chunked_dir_migrator_retargets_on_concurrent_commit_and_reuses_unchanged_tables`
+  advances the legacy root from gen 1 to gen 2 modifying only `alpha`, verifies
+  `beta`'s staged `RowPageDirTableRoot` is reused verbatim without rewriting its
+  blocks, and applies an in-flight delta on `alpha` during cutover to gen 3.
+- **Corrupt staging and empty tables**:
+  `chunked_dir_migrator_recovers_from_corrupt_state_and_handles_empty_tables`
+  verifies corrupt `state.bin` is safely discarded and empty tables publish
+  `SKRPGM06` with no 0-byte directory-block file.
+- **Transition benchmark** (`#[ignore]`):
+  `chunked_dir::bench_row_page_dir_migration_transition` measures cold open,
+  first read, first checkpoint (no sync rebuild), per-step latency (`p50`/`p99`/`max`),
+  foreground latency during migration, total migration time, cutover time, and
+  directory bytes on a 4,000-page legacy store.
+- **Reclamation oracle**:
+  `api::tests::read_transactions::read_transaction_retains_carried_graph_base_until_release`
+  checks reclamation of the unrelated row-page manifest while allowing `SKRPGM06`
+  COW directory blocks to be reused across checkpoints.
+- **Power-loss family inventory**:
+  `api::tests::power_loss::checkpoint_leftovers` tracks
+  `relational-row-dir-.blocks.hawdb` in `EXPECTED_FAMILIES`.

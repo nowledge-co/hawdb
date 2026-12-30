@@ -318,6 +318,8 @@ pub struct PreparedCheckpoint {
     pub(super) relational_row_compaction_report: Option<super::RelationalRowPageCompactionReport>,
     pub(super) manifest_artifacts: CheckpointManifestArtifacts,
     pub(super) staging_path: PathBuf,
+    pub(super) clear_row_dir_migrate: bool,
+    pub(super) staged_migrated_dir_gen: Option<u64>,
     // Last: cleared only after publication or discard removes staging_path.
     pub(super) staging_lease: Option<StagedDirectoryLease>,
 }

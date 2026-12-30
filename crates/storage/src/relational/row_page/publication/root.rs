@@ -31,6 +31,7 @@ use std::io::{BufWriter, Write};
 
 pub(super) mod checkpoint;
 mod codec;
+pub(super) mod dir_migrate;
 pub(super) mod dir_tree;
 
 use codec::validate_descriptor;
