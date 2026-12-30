@@ -2704,6 +2704,48 @@ impl CanonicalSegmentReader {
         result
     }
 
+    /// Scans canonical node ids while validating every record's framing, labels,
+    /// property keys/values, spill references, and trailing bytes without
+    /// allocating `BTreeSet<LabelId>` or per-node admission permits (#2161).
+    pub(crate) fn scan_node_ids_control(
+        &self,
+        mut consumer: impl FnMut(NodeId) -> Result<CanonicalScanControl, CanonicalSegmentError>,
+    ) -> Result<(CanonicalReadReport, CanonicalScanControl), CanonicalSegmentError> {
+        self.ensure_healthy()?;
+        let mut report = self.empty_read_report();
+        let property_keys = self.record_property_keys();
+        let property_spill_count = self
+            .record_property_spills()
+            .map(|reader| reader.manifest().value_count);
+        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, &mut |descriptor| {
+            report.segments_considered = report.segments_considered.saturating_add(1);
+            let read = self.read_segment_with_report(descriptor)?;
+            update_report_for_segment(&mut report, &read);
+            decode_segment_records_control(
+                &read.payload,
+                self.manifest.generation,
+                descriptor,
+                |id, payload| {
+                    validate_canonical_record_payload(
+                        CanonicalSegmentKind::Nodes,
+                        payload,
+                        property_keys,
+                        property_spill_count,
+                    )?;
+                    let control = consumer(NodeId(id))?;
+                    report.records_decoded = report.records_decoded.saturating_add(1);
+                    Ok(control)
+                },
+            )
+        });
+        let result = result.map(|(descriptor_report, control)| {
+            report.record_descriptor_read(descriptor_report);
+            (report, control)
+        });
+        self.poison_on_physical_failure(&result);
+        result
+    }
+
     pub fn scan_projected_nodes_control(
         &self,
         required_properties: &BTreeSet<String>,
@@ -9106,5 +9148,92 @@ mod tests {
             let map_buf = encode_nested_map(bad_keys);
             assert!(validate_encoded_value(&mut SliceCursor::new(&map_buf), 1, None).is_err());
         }
+    }
+
+    #[test]
+    fn scan_node_ids_control_matches_projected_scan_and_rejects_corruption() {
+        let path = unique_path("scan_node_ids_parity");
+        let nodes = (1u64..=10)
+            .map(|i| NodeRecord {
+                id: NodeId(i),
+                labels: BTreeSet::from([LabelId(1), LabelId(2)]),
+                properties: BTreeMap::from([
+                    ("id".to_string(), Value::Int(i as i64)),
+                    ("name".to_string(), Value::String(format!("n{i}"))),
+                ]),
+            })
+            .collect::<Vec<_>>();
+        let manifest = CanonicalSegmentWriter::new(CanonicalSegmentConfig {
+            target_segment_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+            max_record_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+        })
+        .write_fallible(
+            &path,
+            ManifestGeneration(1),
+            nodes.into_iter().map(Ok),
+            std::iter::empty(),
+        )
+        .unwrap();
+        let reader = CanonicalSegmentReader::open(
+            &path,
+            manifest,
+            Arc::new(SegmentCache::new(64 * 1024)),
+            StoreId(42),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        let empty = BTreeSet::new();
+        let mut expected = Vec::new();
+        reader
+            .scan_projected_nodes_control(&empty, |node| {
+                expected.push(node.id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        let mut actual = Vec::new();
+        let (report, control) = reader
+            .scan_node_ids_control(|id| {
+                actual.push(id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(control, CanonicalScanControl::Continue);
+        assert_eq!(actual, expected);
+        assert_eq!(report.records_decoded, expected.len() as u64);
+
+        // Early stop is honored.
+        let mut stopped = Vec::new();
+        let (_, control) = reader
+            .scan_node_ids_control(|id| {
+                stopped.push(id);
+                Ok(if stopped.len() == 3 {
+                    CanonicalScanControl::Stop
+                } else {
+                    CanonicalScanControl::Continue
+                })
+            })
+            .unwrap();
+        assert_eq!(control, CanonicalScanControl::Stop);
+        assert_eq!(stopped, vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+        // Trailing byte corruption fails closed identically to full validation.
+        let mut bad_payload = encode_node_with_property_spills(
+            &NodeRecord {
+                id: NodeId(1),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Int(1))]),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        bad_payload.push(0xaa);
+        assert!(matches!(
+            validate_canonical_record_payload(CanonicalSegmentKind::Nodes, &bad_payload, None, None),
+            Err(CanonicalSegmentError::Corrupt(ref msg)) if msg.contains("trailing")
+        ));
+
+        remove_fixture(&path, ManifestGeneration(1));
     }
 }
