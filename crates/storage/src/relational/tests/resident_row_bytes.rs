@@ -451,3 +451,49 @@ fn checkpoint_size_estimate_does_not_walk_resident_rows() {
     });
     assert!(row_entry_byte_probe::visits() >= before + 5_000);
 }
+
+#[test]
+fn sorted_recovery_builder_checks_boundaries_and_keeps_exact_totals() {
+    use super::super::resident_rows::SortedRowPageBuilder;
+
+    assert_pages_exact(&SortedRowPageBuilder::default().finish());
+    let mut builder = SortedRowPageBuilder::default();
+    let count = RELATIONAL_ROW_PAGE_MAX_ENTRIES as i64;
+    for id in 0..count {
+        builder.push(key(id), row(id, 5)).unwrap();
+    }
+    for id in [count - 1, 0] {
+        assert!(matches!(
+            builder.push(key(id), row(id, 5)),
+            Err(RelationalError::Corruption(_))
+        ));
+    }
+    builder
+        .push(key(count), row(count, RELATIONAL_ROW_PAGE_TARGET_BYTES))
+        .unwrap();
+    assert!(matches!(
+        builder.push(key(count), row(count, 1)),
+        Err(RelationalError::Corruption(_))
+    ));
+    builder.push(key(count + 1), row(count + 1, 5)).unwrap();
+    let rows = builder.finish();
+    assert_pages_exact(&rows);
+    assert_eq!(rows.len(), RELATIONAL_ROW_PAGE_MAX_ENTRIES + 2);
+    assert_eq!(rows.page_index(&key(count - 1)), Some(0));
+    assert_eq!(rows.page_index(&key(count)), Some(1));
+    assert_eq!(rows.page_index(&key(count + 1)), Some(2));
+    for (id, (actual_key, actual_row)) in (0..=count + 1).zip(rows.iter()) {
+        assert_eq!(actual_key, &key(id));
+        assert_eq!(
+            actual_row,
+            &row(
+                id,
+                if id == count {
+                    RELATIONAL_ROW_PAGE_TARGET_BYTES
+                } else {
+                    5
+                }
+            )
+        );
+    }
+}
