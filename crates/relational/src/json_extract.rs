@@ -214,28 +214,46 @@ pub(crate) fn evaluate_json_function(
             Ok(RelationalValue::BigInt(count))
         }
         JsonFunctionKind::ExtractPath | JsonFunctionKind::ExtractPathText => {
-            let mut steps = Vec::with_capacity(path_elems.len());
-            for elem in path_elems {
-                match elem {
-                    RelationalValueRef::Null => return Ok(RelationalValue::Null),
-                    RelationalValueRef::Text(text) => steps.push(PathStep::TextOrIndex(text)),
-                    RelationalValueRef::Overflow(_) => {
-                        return Err(HawDBError::Execution(format!(
-                            "{} reached an overflow path element without hydration",
-                            kind.sql_name()
-                        )));
-                    }
-                    _ => {
-                        return Err(HawDBError::Semantic(format!(
-                            "{} requires TEXT path elements",
-                            kind.sql_name()
-                        )));
-                    }
+            const INLINE_PATH_STEPS: usize = 8;
+            let matched = if path_elems.len() <= INLINE_PATH_STEPS {
+                let mut steps = [PathStep::TextOrIndex(""); INLINE_PATH_STEPS];
+                for (slot, elem) in steps.iter_mut().zip(path_elems) {
+                    let Some(step) = path_step_from_ref(kind, elem)? else {
+                        return Ok(RelationalValue::Null);
+                    };
+                    *slot = step;
                 }
-            }
-            let matched = extract_path(doc, &steps)?;
+                extract_path(doc, &steps[..path_elems.len()])?
+            } else {
+                let mut steps = Vec::with_capacity(path_elems.len());
+                for elem in path_elems {
+                    let Some(step) = path_step_from_ref(kind, elem)? else {
+                        return Ok(RelationalValue::Null);
+                    };
+                    steps.push(step);
+                }
+                extract_path(doc, &steps)?
+            };
             format_extracted_value(matched, kind == JsonFunctionKind::ExtractPathText)
         }
+    }
+}
+
+fn path_step_from_ref<'a>(
+    kind: JsonFunctionKind,
+    elem: &RelationalValueRef<'a>,
+) -> Result<Option<PathStep<'a>>> {
+    match elem {
+        RelationalValueRef::Null => Ok(None),
+        RelationalValueRef::Text(text) => Ok(Some(PathStep::TextOrIndex(text))),
+        RelationalValueRef::Overflow(_) => Err(HawDBError::Execution(format!(
+            "{} reached an overflow path element without hydration",
+            kind.sql_name()
+        ))),
+        _ => Err(HawDBError::Semantic(format!(
+            "{} requires TEXT path elements",
+            kind.sql_name()
+        ))),
     }
 }
 
@@ -1300,5 +1318,105 @@ mod tests {
             .unwrap(),
             RelationalValue::Text(r"\u0000".into())
         );
+    }
+
+    #[test]
+    fn extract_path_inline_and_heap_fallback_preserve_semantics_and_errors() {
+        // Depth 0 (empty path) returns root verbatim.
+        let doc = r#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":"deep"}}}}}}}}}"#;
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPath,
+                RelationalValueRef::Text(doc),
+                &[],
+            )
+            .unwrap(),
+            RelationalValue::Text(doc.into())
+        );
+        // Depth 8 hits exact inline ceiling.
+        let path8 = [
+            RelationalValueRef::Text("a"),
+            RelationalValueRef::Text("b"),
+            RelationalValueRef::Text("c"),
+            RelationalValueRef::Text("d"),
+            RelationalValueRef::Text("e"),
+            RelationalValueRef::Text("f"),
+            RelationalValueRef::Text("g"),
+            RelationalValueRef::Text("h"),
+        ];
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPath,
+                RelationalValueRef::Text(doc),
+                &path8,
+            )
+            .unwrap(),
+            RelationalValue::Text(r#"{"i":"deep"}"#.into())
+        );
+        // Depth 9 exercises heap Vec fallback for both ExtractPath and ExtractPathText.
+        let path9 = [
+            RelationalValueRef::Text("a"),
+            RelationalValueRef::Text("b"),
+            RelationalValueRef::Text("c"),
+            RelationalValueRef::Text("d"),
+            RelationalValueRef::Text("e"),
+            RelationalValueRef::Text("f"),
+            RelationalValueRef::Text("g"),
+            RelationalValueRef::Text("h"),
+            RelationalValueRef::Text("i"),
+        ];
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPathText,
+                RelationalValueRef::Text(doc),
+                &path9,
+            )
+            .unwrap(),
+            RelationalValue::Text("deep".into())
+        );
+        // NULL element before an invalid type short-circuits to NULL (left-to-right parity).
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPath,
+                RelationalValueRef::Text(doc),
+                &[RelationalValueRef::Null, RelationalValueRef::BigInt(1)],
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
+        // Non-TEXT element yields Semantic error on both inline and heap paths.
+        let err = evaluate_json_function(
+            JsonFunctionKind::ExtractPath,
+            RelationalValueRef::Text(doc),
+            &[RelationalValueRef::BigInt(1)],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requires TEXT path elements"));
+        let mut bad9 = path9;
+        bad9[8] = RelationalValueRef::BigInt(1);
+        let err = evaluate_json_function(
+            JsonFunctionKind::ExtractPath,
+            RelationalValueRef::Text(doc),
+            &bad9,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requires TEXT path elements"));
+        // Overflow element yields canonical Execution error.
+        let overflow =
+            RelationalValueRef::Overflow(hawdb_storage::relational::RelationalOverflowRef {
+                digest: "00".repeat(32).parse().unwrap(),
+                scalar_type: hawdb_storage::relational::RelationalScalarType::Text,
+                compressed_bytes: 64,
+                uncompressed_bytes: 256,
+            });
+        let err = evaluate_json_function(
+            JsonFunctionKind::ExtractPathText,
+            RelationalValueRef::Text(doc),
+            &[overflow],
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("reached an overflow path element without hydration"));
     }
 }
