@@ -186,23 +186,127 @@ pub(crate) fn compute_index_statistics_samples_counted(
     samples
 }
 
-pub fn full_text_index_tokens(value: &str) -> BTreeSet<String> {
-    let normalized = value.to_lowercase();
-    let chars = normalized.chars().collect::<Vec<_>>();
-    let mut tokens = BTreeSet::new();
-    for start in 0..chars.len() {
-        for width in 1..=3 {
-            let end = start + width;
-            if end > chars.len() {
-                break;
+fn normalize_for_full_text<'a>(
+    value: &'a str,
+    stack_buf: &'a mut [u8; 256],
+    owned: &'a mut String,
+) -> &'a str {
+    if value.is_ascii() {
+        if !value.bytes().any(|b| b.is_ascii_uppercase()) {
+            value
+        } else if value.len() <= stack_buf.len() {
+            let len = value.len();
+            stack_buf[..len].copy_from_slice(value.as_bytes());
+            stack_buf[..len].make_ascii_lowercase();
+            std::str::from_utf8(&stack_buf[..len]).unwrap_or(value)
+        } else {
+            *owned = value.to_ascii_lowercase();
+            owned.as_str()
+        }
+    } else {
+        *owned = value.to_lowercase();
+        owned.as_str()
+    }
+}
+
+fn full_text_ascii_tokens(bytes: &[u8]) -> BTreeSet<String> {
+    let needed = bytes.len().saturating_mul(3);
+    let mut stack_keys = [0_u32; 512];
+    let mut heap_keys = Vec::new();
+    let keys_buf: &mut [u32] = if needed <= stack_keys.len() {
+        &mut stack_keys[..needed]
+    } else {
+        heap_keys.resize(needed, 0);
+        &mut heap_keys[..]
+    };
+    let mut len = 0_usize;
+    for i in 0..bytes.len() {
+        let b0 = bytes[i];
+        let ws0 = b0.is_ascii_whitespace();
+        if !ws0 {
+            keys_buf[len] = (u32::from(b0) << 24) | 1;
+            len += 1;
+        }
+        if i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            let ws1 = b1.is_ascii_whitespace();
+            if !ws0 || !ws1 {
+                keys_buf[len] = (u32::from(b0) << 24) | (u32::from(b1) << 16) | 2;
+                len += 1;
             }
-            let token = chars[start..end].iter().collect::<String>();
-            if !token.chars().all(char::is_whitespace) {
-                tokens.insert(token);
+            if i + 2 < bytes.len() {
+                let b2 = bytes[i + 2];
+                let ws2 = b2.is_ascii_whitespace();
+                if !ws0 || !ws1 || !ws2 {
+                    keys_buf[len] =
+                        (u32::from(b0) << 24) | (u32::from(b1) << 16) | (u32::from(b2) << 8) | 3;
+                    len += 1;
+                }
             }
         }
     }
-    tokens
+    let slice = &mut keys_buf[..len];
+    slice.sort_unstable();
+    let mut write = 0_usize;
+    for read in 0..slice.len() {
+        if write == 0 || slice[read] != slice[write - 1] {
+            slice[write] = slice[read];
+            write += 1;
+        }
+    }
+    slice[..write]
+        .iter()
+        .map(|&key| {
+            let n = (key & 0xff) as usize;
+            let raw = [(key >> 24) as u8, (key >> 16) as u8, (key >> 8) as u8];
+            std::str::from_utf8(&raw[..n]).unwrap_or("").to_owned()
+        })
+        .collect()
+}
+
+pub fn full_text_index_tokens(value: &str) -> BTreeSet<String> {
+    let mut stack_buf = [0_u8; 256];
+    let mut owned = String::new();
+    let normalized = normalize_for_full_text(value, &mut stack_buf, &mut owned);
+    if normalized.is_ascii() {
+        return full_text_ascii_tokens(normalized.as_bytes());
+    }
+
+    let mut raw = Vec::with_capacity(normalized.len());
+    let mut iter = normalized
+        .char_indices()
+        .map(|(idx, ch)| (idx, ch.is_whitespace()));
+    let mut window = [None; 3];
+    for slot in &mut window {
+        *slot = iter.next();
+    }
+    while let Some((start, ws0)) = window[0] {
+        let end1 = window[1].map_or(normalized.len(), |(idx, _)| idx);
+        if !ws0 {
+            raw.push(&normalized[start..end1]);
+        }
+        if let Some((_, ws1)) = window[1] {
+            let end2 = window[2].map_or(normalized.len(), |(idx, _)| idx);
+            if !ws0 || !ws1 {
+                raw.push(&normalized[start..end2]);
+            }
+            if let Some((_, ws2)) = window[2] {
+                let next = iter.next();
+                let end3 = next.map_or(normalized.len(), |(idx, _)| idx);
+                if !ws0 || !ws1 || !ws2 {
+                    raw.push(&normalized[start..end3]);
+                }
+                window = [window[1], window[2], next];
+            } else {
+                window = [window[1], None, None];
+            }
+        } else {
+            break;
+        }
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    raw.into_iter().map(str::to_owned).collect()
 }
 
 pub fn full_text_query_tokens(query: &str) -> Vec<String> {
@@ -1257,6 +1361,58 @@ mod tests {
         assert!(
             !distributions.contains_key(&(label, "values_only_prop".to_string())),
             "unadmitted distribution group must not emit a fabricated CompressedHistogram"
+        );
+    }
+
+    #[test]
+    fn full_text_index_tokens_matches_reference_across_ascii_and_unicode() {
+        fn reference_tokens(value: &str) -> BTreeSet<String> {
+            let normalized = value.to_lowercase();
+            let chars = normalized.chars().collect::<Vec<_>>();
+            let mut tokens = BTreeSet::new();
+            for start in 0..chars.len() {
+                for width in 1..=3 {
+                    let end = start + width;
+                    if end > chars.len() {
+                        break;
+                    }
+                    let token = chars[start..end].iter().collect::<String>();
+                    if !token.chars().all(char::is_whitespace) {
+                        tokens.insert(token);
+                    }
+                }
+            }
+            tokens
+        }
+
+        let long_mixed_ascii = "Alpha Beta Gamma ".repeat(24);
+        let samples = [
+            "",
+            "   \t\n  ",
+            "a",
+            "ab",
+            "abc",
+            "a\0b\0\0",
+            "alpha beta alpha gamma delta",
+            "Alpha BETA  Gamma\tDelta",
+            long_mixed_ascii.as_str(),
+            "你好 世界 你好\u{3000}HawDB",
+            "Café İstanbul Straße Ωω Σσς",
+            "  a ",
+            "ab\ncd",
+        ];
+        for sample in samples {
+            assert_eq!(
+                full_text_index_tokens(sample),
+                reference_tokens(sample),
+                "token mismatch for sample {sample:?}"
+            );
+        }
+        assert_eq!(
+            full_text_query_tokens("Alpha  BETA"),
+            reference_tokens("Alpha  BETA")
+                .into_iter()
+                .collect::<Vec<_>>()
         );
     }
 }
