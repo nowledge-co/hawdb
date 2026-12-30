@@ -1125,6 +1125,49 @@ fn chunked_dir_migrator_recovers_from_corrupt_state_and_handles_empty_tables() {
 }
 
 #[test]
+fn chunked_dir_stage_ready_refuses_existing_tmp_without_truncating() {
+    use super::super::{RowPageDirMigrateStep, RowPageDirMigrator};
+
+    let directory = unique_test_dir("migrator-create-new");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=20).collect();
+    RelationalRowPagePublisher::new(config)
+        .publish(
+            &directory,
+            1,
+            10,
+            None,
+            vec![multi_page_delta("alpha", 1, 10, &ids)],
+        )
+        .unwrap();
+    let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+        .unwrap()
+        .unwrap();
+    while migrator.step(&base, 2, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
+    drop(migrator);
+
+    let dest_name = relational_row_page_dir_blocks_file(1);
+    let tmp_path = directory.join(format!("{dest_name}.tmp"));
+    fs::write(&tmp_path, b"existing-evidence").unwrap();
+
+    let err = RowPageDirMigrator::stage_ready_for_publish(&directory, base.manifest()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("create row-dir blocks publish temporary"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read(&tmp_path).unwrap(),
+        b"existing-evidence",
+        "create_new must not truncate an existing tmp file"
+    );
+    fs::remove_file(&tmp_path).unwrap();
+    RowPageDirMigrator::discard(&directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 #[ignore]
 fn bench_row_page_dir_migration_transition() {
     use super::super::{RowPageDirMigrateStep, RowPageDirMigrator};

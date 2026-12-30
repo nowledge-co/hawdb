@@ -136,10 +136,16 @@ pub(super) fn scheduled_step(
     if custody.completed_checked {
         return MigrationOutcome::NotNeeded;
     }
-    let Ok(Some((data_dir, row_root, config))) = store.open_row_page_dir_migration_source() else {
-        custody.release_pin();
-        custody.completed_checked = true;
-        return MigrationOutcome::NotNeeded;
+    let (data_dir, row_root, config) = match store.open_row_page_dir_migration_source() {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            custody.release_pin();
+            custody.completed_checked = true;
+            return MigrationOutcome::NotNeeded;
+        }
+        Err(_) => {
+            return MigrationOutcome::Deferred;
+        }
     };
     let base_gen = row_root.manifest().generation;
     if RowPageDirMigrator::is_ready_for_base(&data_dir, row_root.manifest()) {
@@ -168,19 +174,10 @@ pub(super) fn scheduled_step(
         drop(permit);
         return MigrationOutcome::Deferred;
     }
-    let result = loop {
-        match receiver.recv_timeout(SCHEDULED_PREPARATION_POLL) {
-            Ok(step) => break step,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break RowPageDirMigrateStep::Yield;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if task.checkpoint().is_err() {
-                    break RowPageDirMigrateStep::Yield;
-                }
-            }
-        }
-    };
+    // Always wait for the worker to exit so `.row-dir-migrate/` is never
+    // accessed after this step returns to `Phase::Idle`. Cancellation stops
+    // the worker at the next leaf boundary.
+    let result = receiver.recv().unwrap_or(RowPageDirMigrateStep::Yield);
     drop(permit);
     match result {
         RowPageDirMigrateStep::Ready => {

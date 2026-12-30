@@ -462,6 +462,16 @@ impl RowPageDirMigrator {
     }
 }
 
+struct MigrateTempFile(Option<PathBuf>);
+
+impl Drop for MigrateTempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn copy_exact_durably(
     source_path: &Path,
     expected_len: u64,
@@ -470,12 +480,13 @@ fn copy_exact_durably(
 ) -> Result<(), RelationalRowPagePublicationError> {
     let mut source =
         File::open(source_path).map_err(durability("open staged row-dir blocks file"))?;
+    let mut cleanup = MigrateTempFile(None);
     let mut dest = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(tmp_path)
         .map_err(durability("create row-dir blocks publish temporary"))?;
+    cleanup.0 = Some(tmp_path.to_path_buf());
     let mut remaining = expected_len;
     let mut buf = vec![0_u8; COPY_BUF_BYTES];
     while remaining > 0 {
@@ -484,7 +495,6 @@ fn copy_exact_durably(
             .read(&mut buf[..to_read])
             .map_err(durability("read staged row-dir blocks file"))?;
         if read == 0 {
-            let _ = fs::remove_file(tmp_path);
             return Err(RelationalRowPagePublicationError::Corrupt(
                 "staged row-dir blocks file truncated unexpectedly".to_string(),
             ));
@@ -497,7 +507,9 @@ fn copy_exact_durably(
         .map_err(durability("sync row-dir blocks publish temporary"))?;
     drop(dest);
     durable_replace_file(tmp_path, destination)
-        .map_err(durability("publish migrated row-dir blocks file"))
+        .map_err(durability("publish migrated row-dir blocks file"))?;
+    cleanup.0 = None;
+    Ok(())
 }
 
 fn retarget_state(

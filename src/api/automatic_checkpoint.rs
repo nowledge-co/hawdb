@@ -287,6 +287,9 @@ enum Phase {
     Retiring,
     // Published disk work is complete; old COW storage still owns admission.
     Releasing,
+    // Off-gate bounded background migration of legacy SKRPGM02..=05 row-page
+    // directories; manual work and shutdown wait for Idle.
+    MigratingRowDir,
 }
 
 #[derive(Debug)]
@@ -679,6 +682,7 @@ fn headroom_drain_wait_target(state: &State, backoff_active: bool) -> &'static s
             Phase::Handoff => "handoff",
             Phase::Retiring => "retiring",
             Phase::Releasing => "releasing",
+            Phase::MigratingRowDir => "migrating_row_dir",
         }
     }
 }
@@ -1718,6 +1722,14 @@ impl Control {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn set_row_dir_cutover_due_for_test(&self, due: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .row_dir_cutover_due = due;
+    }
+
     pub(super) fn release_suspended_source(&self) -> Result<()> {
         let mut state = self.lock()?;
         if state.enabled && (state.suspensions == 0 || state.phase != Phase::Idle) {
@@ -1729,6 +1741,7 @@ impl Control {
         // The following mutable frontend guard must recapture even if the
         // reclamation operation does not change the WAL/source identity.
         state.last_identity = None;
+        state.row_dir_cutover_due = false;
         drop(state);
         // Releasing snapshot/branch leases and old COW pages can scale with
         // the source. Never destroy them under the publication mutex.
@@ -1838,6 +1851,7 @@ impl Suspension {
         let mut state = self.control.lock()?;
         let source = state.latest.take();
         state.last_identity = None;
+        state.row_dir_cutover_due = false;
         drop(state);
         // Releasing snapshot/branch leases and old COW pages can scale with
         // the source. Never destroy them under the publication mutex.
@@ -2263,7 +2277,7 @@ fn run(
                 // live-overlay headroom also makes the source due (#1479).
                 let projection_due = projection_build_due(&state);
                 let schema_due = schema_checkpoint_due(&state);
-                let cutover_due = state.row_dir_cutover_due;
+                let cutover_due = state.row_dir_cutover_due && state.latest.is_some();
                 let due = projection_due
                     || schema_due
                     || cutover_due
@@ -2377,6 +2391,9 @@ fn run(
                         (state.governor.clone(), state.latest.take())
                 {
                     let task = RuntimeTaskContext::default();
+                    state.phase = Phase::MigratingRowDir;
+                    state.task = Some(task.clone());
+                    control.notify_all();
                     drop(state);
                     let outcome = row_dir_migration::scheduled_step(
                         &execution_scheduler,
@@ -2391,28 +2408,56 @@ fn run(
                         .state
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if state.latest.is_none() {
-                        state.latest = Some(latest);
-                    }
-                    if state.stopping || state.suspensions > 0 {
+                    state.phase = Phase::Idle;
+                    state.task = None;
+                    let discarded = if state.stopping || state.suspensions > 0 {
                         row_dir_custody.release_pin();
+                        state.row_dir_cutover_due = false;
+                        Some(latest)
+                    } else if state.latest.is_none() {
+                        state.latest = Some(latest);
+                        None
+                    } else {
+                        Some(latest)
+                    };
+                    control.notify_all();
+                    if state.stopping || state.suspensions > 0 {
+                        drop(state);
+                        drop(discarded);
+                        state = control
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
                         continue;
                     }
-                    match outcome {
-                        row_dir_migration::MigrationOutcome::Ready => {
-                            state.row_dir_cutover_due = true;
-                            continue;
-                        }
+                    let wait_for_retry = matches!(
+                        outcome,
                         row_dir_migration::MigrationOutcome::Continue
-                        | row_dir_migration::MigrationOutcome::Deferred => {
-                            state = control
-                                .changed
-                                .wait_timeout(state, RETRY_DELAY)
-                                .unwrap_or_else(|error| error.into_inner())
-                                .0;
-                            continue;
-                        }
-                        row_dir_migration::MigrationOutcome::NotNeeded => {}
+                            | row_dir_migration::MigrationOutcome::Deferred
+                    );
+                    if matches!(outcome, row_dir_migration::MigrationOutcome::Ready) {
+                        state.row_dir_cutover_due = true;
+                        drop(state);
+                        drop(discarded);
+                        state = control
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    }
+                    drop(state);
+                    drop(discarded);
+                    state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if wait_for_retry {
+                        state = control
+                            .changed
+                            .wait_timeout(state, RETRY_DELAY)
+                            .unwrap_or_else(|error| error.into_inner())
+                            .0;
+                        continue;
                     }
                 } else if state.suspensions > 0 {
                     row_dir_custody.release_pin();

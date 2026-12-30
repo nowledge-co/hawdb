@@ -2637,6 +2637,39 @@ impl GraphStore {
                 &durable.root_path,
                 durable.checkpoint_epoch,
             )?;
+            // A crashed SKRPGM02..=05 -> SKRPGM06 cutover can leave
+            // `relational-row-dir-{base_gen}.blocks.hawdb` with
+            // `base_gen <= checkpoint_epoch` unreferenced on disk.
+            if durable.relational_row_generation_artifacts.is_some()
+                && let Some(overflow) = durable
+                    .relational_overflow_generation_artifacts
+                    .map(|_| durable.open_bound_relational_overflow())
+                    .transpose()?
+                && let Ok(row_root) =
+                    durable.open_bound_relational_row_pages_with_work_context(&overflow, None)
+                && hawdb_storage::relational::RowPageDirMigrator::needs_migration(
+                    row_root.manifest(),
+                )
+            {
+                let mut removed = false;
+                for entry in fs::read_dir(&durable.root_path)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if entry.file_type()?.is_file()
+                        && parse_relational_row_page_dir_blocks_generation_file(name)
+                            .is_some_and(|gen_id| gen_id <= durable.checkpoint_epoch)
+                    {
+                        fs::remove_file(entry.path())?;
+                        removed = true;
+                    }
+                }
+                if removed {
+                    sync_parent_dir(durable.manifest_path())?;
+                }
+            }
         }
         let projection_generation_root = durable.root_path.join("projection-generations");
         let projection_generations = if durable.read_only {

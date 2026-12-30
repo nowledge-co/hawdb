@@ -102,3 +102,91 @@ fn new_database_writes_skrpgm06_chunked_directory_by_default() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn background_maintenance_suspend_and_manual_checkpoint_never_panic_or_corrupt() {
+    let dir = unique_test_dir("row_dir_suspend_race");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Database::open_with_config(
+        &dir,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            runtime_capabilities: hawdb_core::RuntimeCapabilities::shared_host(),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    for id in 0..100_i64 {
+        db.query_sql_with_params(
+            "INSERT INTO items (id, body) VALUES ($1, $2)",
+            &[Value::Int(id), Value::String("y".repeat(128))],
+        )
+        .unwrap();
+    }
+    db.checkpoint().unwrap();
+
+    // Exercise suspend + source discard + manual checkpoint + repeated idle wake
+    // (regression coverage for P1 #1 Phase::MigratingRowDir barrier & P1 #2 cutover_due guard).
+    for round in 0..5_i64 {
+        let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+        db.query_sql_with_params(
+            "INSERT INTO items (id, body) VALUES ($1, $2)",
+            &[Value::Int(100 + round), Value::String("z".repeat(64))],
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        drop(suspension);
+    }
+    let rows = db
+        .query_sql("SELECT COUNT(*) AS cnt FROM items")
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["cnt"], Value::Int(105));
+    assert_eq!(current_row_format_version(&db), 6);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cutover_due_with_discarded_source_does_not_panic() {
+    // Regression for P1 #2: clearing cached source while `row_dir_cutover_due`
+    // is set must clear the flag instead of panicking on `state.latest.take()`.
+    let dir = unique_test_dir("row_dir_cutover_discard");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Database::open_with_config(
+        &dir,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            runtime_capabilities: hawdb_core::RuntimeCapabilities::shared_host(),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    db.query_sql("INSERT INTO items VALUES (1, 'a')").unwrap();
+    db.checkpoint().unwrap();
+
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    db.runtime
+        .checkpoint_control_for_test()
+        .set_row_dir_cutover_due_for_test(true);
+    db.runtime
+        .checkpoint_control_for_test()
+        .release_suspended_source()
+        .unwrap();
+    drop(suspension);
+
+    // Wait briefly to confirm the owner wakes cleanly without panicking.
+    std::thread::sleep(Duration::from_millis(50));
+    let rows = db
+        .query_sql("SELECT COUNT(*) AS cnt FROM items")
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["cnt"], Value::Int(1));
+    assert!(db.automatic_checkpoint_report().unwrap().is_some());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

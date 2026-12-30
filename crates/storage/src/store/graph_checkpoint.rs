@@ -1909,22 +1909,29 @@ impl GraphStore {
                 overflow_root: Some(&relational_overflow_root),
             };
             if plan.row.is_none() {
-                let prebuilt_chunked_base = match row_plan.base.as_deref() {
-                    Some(base) => hawdb_storage::relational::RowPageDirMigrator::stage_ready_for_publish(
-                        durable.root_path(),
-                        base.manifest(),
-                    )
-                    .map_err(HawDBError::from_storage_error)?,
-                    None => None,
+                let prebuilt_chunked_base = if row_compaction.is_some() {
+                    None
+                } else {
+                    match row_plan.base.as_deref() {
+                        Some(base) => {
+                            hawdb_storage::relational::RowPageDirMigrator::stage_ready_for_publish(
+                                durable.root_path(),
+                                base.manifest(),
+                            )
+                            .map_err(HawDBError::from_storage_error)?
+                        }
+                        None => None,
+                    }
                 };
+                let staged_dir_gen = prebuilt_chunked_base
+                    .as_ref()
+                    .filter(|pb| pb.dir_bytes > 0)
+                    .map(|pb| pb.dir_generation);
                 if prebuilt_chunked_base.is_some()
                     && let Some(stage) = plan.stage.as_mut()
                 {
                     stage.clear_row_dir_migrate = true;
-                    stage.staged_migrated_dir_gen = prebuilt_chunked_base
-                        .as_ref()
-                        .filter(|pb| pb.dir_bytes > 0)
-                        .map(|pb| pb.dir_generation);
+                    stage.staged_migrated_dir_gen = staged_dir_gen;
                 }
                 let row_publisher = RelationalRowPagePublisher::new(row_publication_config)
                     .with_chunked_directory(row_plan.base.is_none())
@@ -1948,6 +1955,31 @@ impl GraphStore {
                         .persist_generation(row_request, row_plan.deltas)
                         .map_err(HawDBError::from_storage_error)?,
                 };
+                if let Some(dir_gen) = staged_dir_gen {
+                    let referenced = hawdb_storage::relational::RelationalRowPageRootReader::open_generation_with_work_context(
+                        durable.root_path(),
+                        generation,
+                        row_publication_config,
+                        Some(work),
+                    )
+                    .map_err(HawDBError::from_storage_error)?
+                    .manifest()
+                    .dir_generations
+                    .iter()
+                    .any(|entry| entry.generation == dir_gen);
+                    if !referenced {
+                        let _ = fs::remove_file(
+                            durable.root_path().join(
+                                hawdb_storage::relational::relational_row_page_dir_blocks_file(
+                                    dir_gen,
+                                ),
+                            ),
+                        );
+                        if let Some(stage) = plan.stage.as_mut() {
+                            stage.staged_migrated_dir_gen = None;
+                        }
+                    }
+                }
                 plan.row = Some(relational_row_report);
             }
             // Row deltas were consumed and dropped by publication above; release
