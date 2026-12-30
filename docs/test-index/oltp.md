@@ -1,0 +1,20 @@
+# OLTP workload laboratory
+
+Owner: `tools/oltp/src/tests.rs`
+Lane: Manual independent Cargo workspace; no CI, scheduled job or default suite.
+Replay: `cargo test --locked --manifest-path tools/oltp/Cargo.toml --all-targets`
+
+Owns frozen request identity/budget refusal, two-engine sequential output/content
+agreement across all five TPC-C-derived transaction types, persistent reopen,
+multi-client atomicity/ledger invariants, and both-adapter checks for expected
+New-Order rollback, remote stock effects, quantity/amount parameter positions,
+remote bad-credit Payment and Delivery, SQLite numbered/literal binding,
+commit-inclusive latency and safe-conflict versus unknown-commit retry boundaries. Both database adapters use synchronous
+commits. The smoke fixture uses one district/10 customers/15 items; the remote
+stock regression uses two warehouses. Tests retain their uniquely named temporary
+directories for diagnosis. No process-kill or power-loss safety claim is made.
+
+First builds compile the embedded HawDB dependency graph and bundled SQLite;
+keep compilation and fixture/validation cost distinct from measured transaction
+time. The full workload, deviations, concurrency/latency semantics, manual release
+commands and future adapter contract live in [tools/oltp/README.md](../../tools/oltp/README.md).

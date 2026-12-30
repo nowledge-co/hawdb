@@ -1,0 +1,521 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{
+    backend::{Cell, Error, Factory, Result, Session},
+    tpcc::Tpcc,
+    workload::{requests, Outcome, Request, Scale, Workload},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Barrier},
+    time::Instant,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub version: u32,
+    pub workload: String,
+    pub scale: Scale,
+    pub clients: usize,
+    pub transactions: usize,
+    pub warmup: usize,
+    pub seed: u64,
+    pub traces: Vec<Vec<Request>>,
+    pub digest: String,
+}
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            workload: "tpcc".into(),
+            scale: Scale::default(),
+            clients: 1,
+            transactions: 100,
+            warmup: 20,
+            seed: 7,
+            traces: vec![],
+            digest: String::new(),
+        }
+    }
+}
+impl Manifest {
+    fn check_config(&self) -> Result<()> {
+        self.scale.validate()?;
+        if self.version != 1
+            || self.workload != "tpcc"
+            || !(1..=64).contains(&self.clients)
+            || !(1..=100000).contains(&self.transactions)
+            || self.warmup > 100000
+            || self.clients * (self.transactions + self.warmup) > 200000
+            || self.scale.warehouses * self.scale.districts * self.scale.customers > 100000
+        {
+            return Err(Error::fatal("unsupported workload/version or run budget"));
+        }
+        Ok(())
+    }
+    fn identity(&self) -> Result<String> {
+        let mut copy = self.clone();
+        copy.digest.clear();
+        Ok(
+            Sha256::digest(serde_json::to_vec(&copy).map_err(Error::fatal)?)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+    pub fn freeze(&mut self) -> Result<()> {
+        self.check_config()?;
+        self.traces = (0..self.clients)
+            .map(|client| {
+                requests(
+                    &self.scale,
+                    self.seed.wrapping_add(client as u64),
+                    self.warmup + self.transactions,
+                )
+            })
+            .collect();
+        self.digest = self.identity()?;
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.check_config()?;
+        if self.identity()? != self.digest
+            || self.traces.len() != self.clients
+            || self
+                .traces
+                .iter()
+                .any(|t| t.len() != self.warmup + self.transactions)
+        {
+            return Err(Error::fatal("manifest identity/inventory mismatch"));
+        }
+        for trace in &self.traces {
+            for request in trace {
+                request.validate(&self.scale)?;
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct Sample {
+    pub client: usize,
+    pub index: usize,
+    pub kind: String,
+    pub elapsed_ns: u64,
+    pub retries: usize,
+    pub expected_rollback: bool,
+    pub output: Vec<Cell>,
+}
+#[derive(Debug, Serialize)]
+pub struct Stats {
+    pub committed: usize,
+    pub expected_rollbacks: usize,
+    pub retries: usize,
+    pub p50_ns: Option<u64>,
+    pub p95_ns: Option<u64>,
+    pub p99_ns: Option<u64>,
+}
+#[derive(Debug, Serialize)]
+pub struct Run {
+    pub backend: String,
+    pub round: usize,
+    pub load_ns: u64,
+    pub elapsed_ns: u64,
+    pub new_order_per_minute: f64,
+    pub stats: BTreeMap<String, Stats>,
+    pub samples: Vec<Sample>,
+    pub validation_digest: String,
+    pub reopen_digest: String,
+    pub logical_store_bytes: u64,
+    pub store_files: Vec<(String, u64)>,
+}
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub protocol: String,
+    pub manifest_digest: String,
+    pub source_revision: String,
+    pub platform: String,
+    pub profile: String,
+    pub durability: String,
+    pub sqlite_version: String,
+    pub hawdb_features: String,
+    pub sql_profile: String,
+    pub verified: bool,
+    pub runs: Vec<Run>,
+}
+fn ns(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+fn workload(name: &str) -> Result<&'static dyn Workload> {
+    match name {
+        "tpcc" => Ok(&Tpcc),
+        _ => Err(Error::fatal(format!("unsupported workload: {name}"))),
+    }
+}
+fn execute(
+    session: &mut dyn Session,
+    workload: &dyn Workload,
+    trace: &[Request],
+    client: usize,
+    start_index: usize,
+) -> Result<Vec<Sample>> {
+    let mut samples = vec![];
+    for (index, request) in trace.iter().enumerate() {
+        let index = start_index + index;
+        let id = (client as i64 + 1) * 1000000 + index as i64 + 1;
+        let start = Instant::now();
+        let mut retries = 0;
+        loop {
+            let attempt: Result<(bool, Vec<Cell>)> = (|| {
+                session.begin(request.read_only())?;
+                match workload.execute(session, request, id)? {
+                    Outcome::ExpectedRollback => {
+                        session.rollback()?;
+                        Ok((true, vec![]))
+                    }
+                    Outcome::Committed(output) => {
+                        session.commit()?;
+                        Ok((false, output))
+                    }
+                }
+            })();
+            match attempt {
+                Ok((expected_rollback, output)) => {
+                    samples.push(Sample {
+                        client,
+                        index,
+                        kind: request.name().into(),
+                        elapsed_ns: ns(start),
+                        retries,
+                        expected_rollback,
+                        output,
+                    });
+                    break;
+                }
+                Err(e) => {
+                    session.rollback().map_err(|rollback| {
+                        Error::fatal(format!("rollback failed after {e}: {rollback}"))
+                    })?;
+                    if !e.retryable || retries >= 20 {
+                        return Err(Error::fatal(format!(
+                            "client={client} index={index} kind={} retries={retries}: {e}",
+                            request.name()
+                        )));
+                    }
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(100 * (retries as u64)));
+                }
+            }
+        }
+    }
+    Ok(samples)
+}
+fn phase(factory: &Factory, m: &Manifest) -> Result<(u64, Vec<Sample>)> {
+    let workload = workload(&m.workload)?;
+    let ready = Arc::new(Barrier::new(m.clients + 1));
+    let go = Arc::new(Barrier::new(m.clients + 1));
+    let mut workers = vec![];
+    for client in 0..m.clients {
+        let trace = m.traces[client].clone();
+        let warmup = m.warmup;
+        let f = factory.clone();
+        let ready = Arc::clone(&ready);
+        let go = Arc::clone(&go);
+        workers.push(std::thread::spawn(move || {
+            // Even a setup failure/panic must release both barriers.
+            let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut session = f.connect()?;
+                execute(&mut *session, workload, &trace[..warmup], client, 0)?;
+                Ok::<_, Error>(session)
+            }))
+            .unwrap_or_else(|_| Err(Error::fatal("warmup worker panicked")));
+            ready.wait();
+            go.wait();
+            let mut session = setup?;
+            execute(&mut *session, workload, &trace[warmup..], client, warmup)
+        }));
+    }
+    ready.wait();
+    let start = Instant::now();
+    go.wait();
+    let mut samples = vec![];
+    let mut failure = None;
+    for worker in workers {
+        match worker.join() {
+            Ok(Ok(mut output)) => samples.append(&mut output),
+            Ok(Err(e)) => failure = Some(e),
+            Err(_) => failure = Some(Error::fatal("benchmark worker panicked")),
+        }
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    samples.sort_by_key(|s| (s.client, s.index));
+    Ok((ns(start), samples))
+}
+
+fn stats(samples: &[Sample]) -> BTreeMap<String, Stats> {
+    [
+        "new_order",
+        "payment",
+        "order_status",
+        "delivery",
+        "stock_level",
+    ]
+    .into_iter()
+    .map(|name| {
+        let selected = samples
+            .iter()
+            .filter(|s| s.kind == name)
+            .collect::<Vec<_>>();
+        let mut latencies = selected.iter().map(|s| s.elapsed_ns).collect::<Vec<_>>();
+        latencies.sort_unstable();
+        let percentile = |p: usize| {
+            if latencies.is_empty() {
+                None
+            } else {
+                Some(latencies[(latencies.len() * p).div_ceil(100) - 1])
+            }
+        };
+        let rollbacks = selected.iter().filter(|s| s.expected_rollback).count();
+        (
+            name.into(),
+            Stats {
+                committed: selected.len() - rollbacks,
+                expected_rollbacks: rollbacks,
+                retries: selected.iter().map(|s| s.retries).sum(),
+                p50_ns: percentile(50),
+                p95_ns: percentile(95),
+                p99_ns: percentile(99),
+            },
+        )
+    })
+    .collect()
+}
+fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
+    let path = root.join(format!("{backend}-{round}"));
+    let start = Instant::now();
+    let factory = Factory::open(backend, &path)?;
+    let workload = workload(&m.workload)?;
+    workload.load(&mut *factory.connect()?, &m.scale)?;
+    let load_ns = ns(start);
+    workload.validate(&mut *factory.connect()?, &m.scale)?;
+    let (elapsed_ns, samples) = phase(&factory, m)?;
+    if samples.len() != m.clients * m.transactions {
+        return Err(Error::fatal("incomplete measured inventory"));
+    }
+    let validation_digest = workload.validate(&mut *factory.connect()?, &m.scale)?;
+    let store_files = store_files(&path, backend)?;
+    let logical_store_bytes = store_files.iter().map(|(_, bytes)| bytes).sum();
+    drop(factory);
+    let reopened = Factory::open(backend, &path)?;
+    let reopen_digest = workload.validate(&mut *reopened.connect()?, &m.scale)?;
+    if validation_digest != reopen_digest {
+        return Err(Error::fatal("reopen changed logical contents"));
+    }
+    let stats = stats(&samples);
+    let new_order_per_minute =
+        stats["new_order"].committed as f64 * 60e9 / (elapsed_ns.max(1) as f64);
+    Ok(Run {
+        backend: backend.into(),
+        round,
+        load_ns,
+        elapsed_ns,
+        new_order_per_minute,
+        stats,
+        samples,
+        validation_digest,
+        reopen_digest,
+        logical_store_bytes,
+        store_files,
+    })
+}
+fn store_files(path: &Path, backend: &str) -> Result<Vec<(String, u64)>> {
+    fn collect(path: &Path, root: &Path, files: &mut Vec<(String, u64)>) -> Result<()> {
+        let metadata = std::fs::symlink_metadata(path).map_err(Error::fatal)?;
+        if metadata.file_type().is_symlink() {
+            return Err(Error::fatal(
+                "unexpected symlink in private benchmark store",
+            ));
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).map_err(Error::fatal)? {
+                collect(&entry.map_err(Error::fatal)?.path(), root, files)?;
+            }
+        } else if metadata.is_file() {
+            files.push((
+                path.strip_prefix(root)
+                    .map_err(Error::fatal)?
+                    .to_string_lossy()
+                    .into_owned(),
+                metadata.len(),
+            ));
+        }
+        Ok(())
+    }
+    let mut files = vec![];
+    if backend == "sqlite" {
+        let root = path
+            .parent()
+            .ok_or_else(|| Error::fatal("store has no parent"))?;
+        collect(path, root, &mut files)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            let file = std::path::PathBuf::from(name);
+            if file.exists() {
+                collect(&file, root, &mut files)?;
+            }
+        }
+    } else {
+        collect(path, path, &mut files)?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Result<Report> {
+    m.validate()?;
+    let mut runs = vec![];
+    for round in 0..rounds {
+        let backends = if backend == "compare" {
+            if round % 2 == 0 {
+                vec!["hawdb", "sqlite"]
+            } else {
+                vec!["sqlite", "hawdb"]
+            }
+        } else {
+            vec![backend]
+        };
+        let mut pair = vec![];
+        for backend in backends {
+            let result = run(m, root, backend, round)?;
+            crate::write_new(&root.join(format!("{backend}-{round}.json")), &result)?;
+            pair.push(result);
+        }
+        if m.clients == 1 && pair.len() == 2 {
+            let a = &pair[0];
+            let b = &pair[1];
+            if a.validation_digest != b.validation_digest
+                || a.samples
+                    .iter()
+                    .map(|s| (&s.kind, s.expected_rollback, &s.output))
+                    .collect::<Vec<_>>()
+                    != b.samples
+                        .iter()
+                        .map(|s| (&s.kind, s.expected_rollback, &s.output))
+                        .collect::<Vec<_>>()
+            {
+                return Err(Error::fatal("sequential database results differ; retained run receipts are not performance-qualified"));
+            }
+        }
+        runs.extend(pair);
+    }
+    Ok(Report {
+        protocol: format!("oltp-v1/{}", workload(&m.workload)?.name()),
+        manifest_digest: m.digest.clone(),
+        source_revision: option_env!("OLTP_SOURCE_REVISION").unwrap_or("unattested; retain build revision with binary").into(),
+        platform: format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
+        profile: if cfg!(debug_assertions){"checked"}else{"release"}.into(),
+        durability: "hawdb SyncOnEveryWrite; sqlite WAL/FULL; serializable optimistic conflicts vs write BEGIN IMMEDIATE/read BEGIN; commit included in latency".into(),
+        sqlite_version: rusqlite::version().into(),
+        hawdb_features: "no-default-features,test-zstd".into(),
+        sql_profile: "portable bounded-row aggregates inside serializable transactions".into(),
+        verified: true,
+        runs,
+    })
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct FakeWorkload(AtomicUsize);
+    impl Workload for FakeWorkload {
+        fn name(&self) -> &'static str {
+            "boundary"
+        }
+        fn load(&self, _: &mut dyn Session, _: &Scale) -> Result<()> {
+            Ok(())
+        }
+        fn validate(&self, _: &mut dyn Session, _: &Scale) -> Result<String> {
+            Ok(String::new())
+        }
+        fn execute(&self, _: &mut dyn Session, _: &Request, _: i64) -> Result<Outcome> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Outcome::Committed(vec![]))
+        }
+    }
+    struct FakeSession {
+        commits: usize,
+        rollbacks: usize,
+        retryable: bool,
+    }
+    impl Session for FakeSession {
+        fn begin(&mut self, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn query(&mut self, _: &str, _: &[Cell]) -> Result<Vec<Vec<Cell>>> {
+            Ok(vec![])
+        }
+        fn commit(&mut self) -> Result<()> {
+            self.commits += 1;
+            if self.commits == 1 {
+                Err(Error {
+                    retryable: self.retryable,
+                    message: "injected commit outcome".into(),
+                })
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                Ok(())
+            }
+        }
+        fn rollback(&mut self) -> Result<()> {
+            self.rollbacks += 1;
+            Ok(())
+        }
+    }
+    #[test]
+    fn known_conflict_replays_whole_request_and_latency_includes_commit() {
+        let workload = FakeWorkload(AtomicUsize::new(0));
+        let mut s = FakeSession {
+            commits: 0,
+            rollbacks: 0,
+            retryable: true,
+        };
+        let input = Request::StockLevel {
+            warehouse: 1,
+            district: 1,
+            threshold: 10,
+        };
+        let result = execute(&mut s, &workload, &[input], 0, 0).unwrap();
+        assert_eq!(workload.0.load(Ordering::Relaxed), 2);
+        assert_eq!(s.commits, 2);
+        assert_eq!(s.rollbacks, 1);
+        assert_eq!(result[0].retries, 1);
+        assert!(result[0].elapsed_ns >= 3_000_000);
+    }
+    #[test]
+    fn unknown_commit_outcome_is_never_retried() {
+        let workload = FakeWorkload(AtomicUsize::new(0));
+        let mut s = FakeSession {
+            commits: 0,
+            rollbacks: 0,
+            retryable: false,
+        };
+        let input = Request::StockLevel {
+            warehouse: 1,
+            district: 1,
+            threshold: 10,
+        };
+        assert!(execute(&mut s, &workload, &[input], 0, 0).is_err());
+        assert_eq!(workload.0.load(Ordering::Relaxed), 1);
+        assert_eq!(s.commits, 1);
+        assert_eq!(s.rollbacks, 1);
+    }
+}
