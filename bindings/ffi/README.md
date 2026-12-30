@@ -320,6 +320,8 @@ before the database path is touched.
 | `max_read_result_rows` | integer >= 0, or `null` | `null` (no ceiling) | `DatabaseConfig::max_read_result_rows` |
 | `max_read_intermediate_rows` | integer >= 0, or `null` | `null` (inherit `max_read_result_rows`) | `DatabaseConfig::max_read_intermediate_rows` |
 | `max_read_result_payload_bytes` | integer > 0 | `67108864` (64 MiB) | `DatabaseConfig::max_read_result_payload_bytes` |
+| `relational_index_mode` | `materialized`, `shadow`, `demand_paged`, `authoritative` | `materialized` | `DatabaseConfig::relational_index_mode` |
+| `storage_residency_mode` | `auto`, `materialized`, `out_of_core` | `auto` | `DatabaseConfig::storage_residency_mode` |
 | `relational_monotonic_append_fast_path` | bool | `false` | `DatabaseConfig::relational_monotonic_append_fast_path` |
 | `release_mapped_pages_after_search` | bool | `false` | `DatabaseConfig::release_mapped_pages_after_search` |
 | `disk_capacity_policy` | `{"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?}` or `null` | `null` (disabled) | `DatabaseConfig::disk_capacity_policy` |
@@ -465,3 +467,15 @@ arrays and then fail with errno 22 on a later sparse selection. Those arrays
 remain readable but are an incomplete result. No pre-scan or gather occurs.
 Errno 12 covers retryable pressure and terminal capacity/budget errors; use the
 diagnostic or the native typed retained statuses to classify the failure.
+
+### Import with persistent indexes
+
+`hawdb_import_with_options` takes the same arguments as `hawdb_import` with
+`const char *options_json, uintptr_t options_len` immediately before the two
+output buffers. Pass NULL and zero for the original defaults. The only option
+is `relational_index_mode`, with the same values as `hawdb_open`. For example,
+`{"relational_index_mode":"authoritative"}` builds persistent indexes and
+verifies the staged checkpoint with a strict reader before publication.
+Select `authoritative` again on open and set `storage_residency_mode` to
+`out_of_core` for page-backed rows. Writable authoritative recovery can upgrade an existing unindexed
+checkpoint on first access. A read-only handle can use resident indexes instead. See the [Bun example](../bun/README.md#persistent-relational-indexes).

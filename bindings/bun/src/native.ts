@@ -110,5 +110,21 @@ const symbols = {
 } as const;
 
 export function openNativeLibrary(path: string) {
-  return dlopen(path, symbols);
+  // Older libraries can still serve all original operations. Only imports
+  // that explicitly request an index mode require the additional symbol.
+  try {
+    const library = dlopen(path, {
+      ...symbols,
+      hawdb_import_with_options: {
+        args: [
+          "buffer", "buffer_length", "buffer", "buffer_length",
+          "buffer", "buffer_length", "buffer", "buffer",
+        ],
+        returns: "bool",
+      },
+    } as const);
+    return Object.assign(library, { importWithOptions: library.symbols.hawdb_import_with_options });
+  } catch {
+    return Object.assign(dlopen(path, symbols), { importWithOptions: undefined });
+  }
 }

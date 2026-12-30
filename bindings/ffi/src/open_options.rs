@@ -21,7 +21,7 @@ use hawdb::{
 use super::FfiError;
 
 /// Keys accepted by `hawdb_open`, in documentation order.
-pub(crate) const OPEN_OPTION_KEYS: [&str; 11] = [
+pub(crate) const OPEN_OPTION_KEYS: [&str; 13] = [
     "deployment_profile",
     "namespace_durability_anchor",
     "read_only",
@@ -29,6 +29,8 @@ pub(crate) const OPEN_OPTION_KEYS: [&str; 11] = [
     "max_read_result_rows",
     "max_read_intermediate_rows",
     "max_read_result_payload_bytes",
+    "relational_index_mode",
+    "storage_residency_mode",
     "relational_monotonic_append_fast_path",
     "release_mapped_pages_after_search",
     "disk_capacity_policy",
@@ -41,6 +43,19 @@ const DISK_CAPACITY_POLICY_KEYS: [&str; 4] = [
     "recovery_percent",
     "max_bytes",
 ];
+
+pub(crate) fn index_mode(
+    value: &serde_json::Value,
+) -> Result<hawdb::RelationalIndexMode, FfiError> {
+    use hawdb::RelationalIndexMode;
+    match value.as_str() {
+        Some("materialized") => Ok(RelationalIndexMode::Materialized),
+        Some("shadow") => Ok(RelationalIndexMode::Shadow),
+        Some("demand_paged") => Ok(RelationalIndexMode::DemandPaged),
+        Some("authoritative") => Ok(RelationalIndexMode::Authoritative),
+        _ => Err(FfiError::invalid("hawdb: relational_index_mode must be materialized, shadow, demand_paged or authoritative")),
+    }
+}
 
 /// Apply a parsed `options_json` object to `options`.
 pub(crate) fn apply_open_options(
@@ -87,6 +102,22 @@ pub(crate) fn apply_open_options(
                     )
                 })?;
             Some(PathBuf::from(anchor))
+        };
+    }
+    if let Some(value) = object.get("relational_index_mode") {
+        options.config.relational_index_mode = index_mode(value)?;
+    }
+    if let Some(value) = object.get("storage_residency_mode") {
+        use hawdb::StorageResidencyMode;
+        options.config.storage_residency_mode = match value.as_str() {
+            Some("auto") => StorageResidencyMode::Auto,
+            Some("materialized") => StorageResidencyMode::Materialized,
+            Some("out_of_core") => StorageResidencyMode::OutOfCore,
+            _ => {
+                return Err(FfiError::invalid(
+                    "hawdb: storage_residency_mode must be auto, materialized or out_of_core",
+                ))
+            }
         };
     }
     if let Some(value) = object.get("read_only") {
