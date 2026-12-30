@@ -121,7 +121,7 @@ if grep -q -- '--test_arg=--nocapture' "$fixture/search/consumer-publication-ref
 fi
 # Every non-recovery Rust selection uses --quiet; only consumers-recovery-*
 # retains --nocapture so vector_recovery_cases.py --validate-log can inspect stdout.
-[[ "$(grep -c -- '--test_arg=--quiet' "$fixture/commands.txt")" == 35 ]]
+[[ "$(grep -c -- '--test_arg=--quiet' "$fixture/commands.txt")" == 36 ]]
 [[ "$(grep -c -- '--test_arg=--nocapture' "$fixture/commands.txt")" == 7 ]]
 [[ "$(grep -c -- '--test_arg=api::tests::power_loss::consumer_vector_incremental::faults::recovery::vector_index_.*--test_arg=--nocapture' "$fixture/commands.txt")" == 7 ]]
 # Repeated filtered invocations must retain their own XML before overwrite.
@@ -129,8 +129,9 @@ grep -qx instance-identity-default-views "$fixture/snapshots/testlogs/instance-i
 grep -qx instance-identity-minimal-views "$fixture/snapshots/testlogs/instance-identity-minimal-views/test.xml"
 # Preserve every original selection, seven isolated vector recovery selections,
 # three first-crash vector publication cases, both default WAL recovery families,
-# and the Windows legacy bootstrap retirement case (#2170).
-[[ "$(wc -l <"$fixture/commands.txt" | tr -d ' ')" == 43 ]]
+# the Windows legacy bootstrap retirement case (#2170), and store path identity.
+[[ "$(wc -l <"$fixture/commands.txt" | tr -d ' ')" == 44 ]]
+grep -q -- '--test_arg=artifact_files::tests::windows_store_id_preserves_native_names_and_utf8_compatibility --test_arg=--exact' "$fixture/storage/store-path-identity.command.txt"
 grep -q -- '--test_arg=api::tests::object_reclamation::legacy_file_held_without_share_delete_is_reported_in_use' "$fixture/commands.txt"
 grep -q -- '--test_arg=recovery_995' "$fixture/commands.txt"
 grep -q -- '--test_arg=api::tests::storage_recovery::wal_tail::' "$fixture/commands.txt"
