@@ -1025,6 +1025,11 @@ pub fn stream_node_projection_scan_batches_filtered(
         });
     }
     let small_projection = SmallBorrowedProjection::new(spec.items);
+    let small_unique_projection = if small_projection.is_none() {
+        SmallBorrowedProjection::new_unique(spec.items)
+    } else {
+        None
+    };
     let prepared = PreparedProjectionExpressions::new(
         spec.items,
         context.memory_account,
@@ -1085,6 +1090,24 @@ pub fn stream_node_projection_scan_batches_filtered(
                     context.task_context,
                     emit,
                 )?
+            } else if let Some(projection) = &small_unique_projection {
+                projection.push_filtered(
+                    &mut batch,
+                    context.memory_account,
+                    |expression| {
+                        prepared.evaluate_in_graph(
+                            expression,
+                            context.catalog,
+                            &binding,
+                            Some(context.memory_account),
+                            observer,
+                            Some(&graph),
+                        )
+                    },
+                    filter,
+                    context.task_context,
+                    emit,
+                )?
             } else {
                 push_borrowed_projection_filtered(
                     &mut batch,
@@ -1123,6 +1146,23 @@ pub fn stream_node_projection_scan_batches_filtered(
                             context.catalog,
                             &binding,
                             Some(context.memory_account),
+                            Some(&graph),
+                        )
+                    },
+                    context.task_context,
+                    emit,
+                )?
+            } else if let Some(projection) = &small_unique_projection {
+                projection.push(
+                    &mut batch,
+                    context.memory_account,
+                    |expression| {
+                        prepared.evaluate_in_graph(
+                            expression,
+                            context.catalog,
+                            &binding,
+                            Some(context.memory_account),
+                            observer,
                             Some(&graph),
                         )
                     },
