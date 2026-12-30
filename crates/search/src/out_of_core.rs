@@ -690,6 +690,9 @@ pub struct SearchOutOfCoreReader {
     content_cache: content_blocks::ContentCache,
     /// Bounded single-slot Zstd decompression context shared across queries (#1918).
     metadata_decoder_pool: metadata_blocks::MetadataDecoderPool,
+    /// Bounded single-slot DiskANN traversal scratch shared across queries (#1918).
+    #[cfg(feature = "vector-search")]
+    diskann_scratch_pool: vector_serving::DiskAnnScratchPool,
     /// Verified lexical dictionary/posting blocks shared across queries on this
     /// immutable reader generation (#2581). Replaced on refresh, freed on Drop.
     posting_cache: crate::lexical_projection::SharedPostingBlockCache,
@@ -3290,6 +3293,8 @@ impl SearchOutOfCoreReader {
                 runtime_capabilities: reader.runtime_capabilities,
                 content_cache: reader.content_cache.clone(),
                 metadata_decoder_pool: reader.metadata_decoder_pool.clone(),
+                #[cfg(feature = "vector-search")]
+                diskann_scratch_pool: reader.diskann_scratch_pool.clone(),
                 posting_cache: crate::lexical_projection::SharedPostingBlockCache::new(
                     posting_cache_bytes(&reader.config),
                 ),

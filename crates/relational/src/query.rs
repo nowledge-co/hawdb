@@ -119,9 +119,8 @@ use expression::{
 
 mod join;
 use join::{
-    batched_index_probe_key, bound_relation_join_key, bound_row_resident_bytes,
-    null_extended_tree_row, relational_key_resident_bytes, visit_tree_relation_entries,
-    RelationalPhysicalJoinExecution,
+    bound_relation_join_key, bound_row_resident_bytes, null_extended_tree_row,
+    relational_key_resident_bytes, visit_tree_relation_entries, RelationalPhysicalJoinExecution,
 };
 
 mod join_hash;
@@ -148,11 +147,13 @@ use physical::{
 
 mod pipeline;
 use pipeline::{
-    project_typed_locator, relational_locator_layout, relational_physical_join_plan_locator_layout,
-    typed_row_set_locator, visit_prepared_physical_join_plan_node, visit_relational_rows,
-    with_typed_locator_bound_row_for_scan, with_typed_locator_bound_row_mode,
-    AccountedRelationalLocatorBatch, PhysicalJoinTreeContext, PlannedJoin, RelationalExecutionEnv,
-    RelationalPipelineState, RelationalQueryScanContext, RELATIONAL_ROW_LOCATOR_SLOT,
+    build_binding_metas, project_typed_locator, relational_locator_layout,
+    relational_physical_join_plan_locator_layout, typed_row_set_locator,
+    visit_prepared_physical_join_plan_node, visit_relational_rows,
+    with_typed_locator_bound_row_for_scan, with_typed_locator_bound_row_for_scan_with_metas,
+    with_typed_locator_bound_row_mode, AccountedRelationalLocatorBatch, BindingMetaTable,
+    PhysicalJoinTreeContext, PlannedJoin, RelationalExecutionEnv, RelationalPipelineState,
+    RelationalQueryScanContext, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
 mod preparation;
@@ -800,16 +801,52 @@ pub fn execute_relational_query_sql_with_runtime<'a, R: RelationalQueryStoreRead
     )
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BindingMeta<'a> {
+    pub(super) binding: BindingId,
+    pub(super) qualifier: &'a str,
+    pub(super) schema: &'a RelationalTableSchema,
+}
+
+impl<'a> BindingMeta<'a> {
+    #[inline]
+    pub(super) fn table(&self) -> &'a str {
+        self.schema.name.as_str()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Binding<'a> {
-    binding: BindingId,
-    table: &'a str,
-    qualifier: &'a str,
-    schema: &'a RelationalTableSchema,
+    meta: &'a BindingMeta<'a>,
     row: Option<RelationalRowSource<'a>>,
 }
 
-impl Binding<'_> {
+impl<'a> Binding<'a> {
+    #[inline]
+    pub(super) fn new(meta: &'a BindingMeta<'a>, row: Option<RelationalRowSource<'a>>) -> Self {
+        Self { meta, row }
+    }
+
+    #[inline]
+    pub(super) fn binding(&self) -> BindingId {
+        self.meta.binding
+    }
+
+    #[inline]
+    pub(super) fn qualifier(&self) -> &'a str {
+        self.meta.qualifier
+    }
+
+    #[inline]
+    pub(super) fn schema(&self) -> &'a RelationalTableSchema {
+        self.meta.schema
+    }
+
+    #[inline]
+    pub(super) fn table(&self) -> &'a str {
+        self.meta.table()
+    }
+
     fn primary_key(&self) -> Option<&RelationalKey> {
         self.row.as_ref().map(RelationalRowSource::primary_key)
     }
@@ -829,6 +866,15 @@ pub(super) struct BoundRowBindings<'a> {
     inline: [Option<Binding<'a>>; INLINE_BOUND_ROW_BINDINGS],
     extra: Vec<Binding<'a>>,
 }
+
+// Keep `BindingMeta` compact (`<= 32 B`) and share it by reference inside `Binding`
+// (`<= 48 B`), shrinking `inline-2` `BoundRowBindings` to `<= 120 B` (#2163).
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<BindingMeta<'_>>() <= 32);
+    assert!(std::mem::size_of::<Binding<'_>>() <= 48);
+    assert!(std::mem::size_of::<BoundRowBindings<'_>>() <= 120);
+};
 
 impl<'a> BoundRowBindings<'a> {
     pub(super) fn new() -> Self {
@@ -1109,9 +1155,9 @@ impl BoundRow<'_> {
     {
         self.bindings.iter().map(|binding| {
             crate::physical_plan::RelationalPhysicalOutputBindingRef {
-                binding: binding.binding,
-                table: binding.table,
-                qualifier: binding.qualifier,
+                binding: binding.binding(),
+                table: binding.table(),
+                qualifier: binding.qualifier(),
             }
         })
     }

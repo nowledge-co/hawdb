@@ -850,16 +850,30 @@ fn visit_one_hop_relationships_selected(
             admit_relationship(relationship)
         };
         if let Some(filter) = relationship_filter.as_ref() {
-            let (control, report) = store.visit_filtered_ordered_relationships_with_allocation(
-                (spec.source, spec.rel_type_id, adjacency_direction),
-                filter,
-                memory,
-                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                    &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
+            let mut admit = |bytes| memory.admit_node(bytes, 0, task_context).map(Some);
+            let mut allocator =
+                hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut admit,
                     task_context,
-                ),
-                &mut visit,
-            )?;
+                );
+            let (control, report) = if let Some(rel_props) = rel_properties_projected {
+                store.visit_filtered_ordered_relationships_projected_with_allocation(
+                    (spec.source, spec.rel_type_id, adjacency_direction),
+                    filter,
+                    rel_props,
+                    memory,
+                    &mut allocator,
+                    &mut visit,
+                )?
+            } else {
+                store.visit_filtered_ordered_relationships_with_allocation(
+                    (spec.source, spec.rel_type_id, adjacency_direction),
+                    filter,
+                    memory,
+                    &mut allocator,
+                    &mut visit,
+                )?
+            };
             if let Some(report) = report {
                 observer.record_scan_pruning_report(report);
             }
@@ -1023,13 +1037,24 @@ pub(crate) fn visit_one_hop_relationship_records_filtered(
             task_context,
         );
         if let Some(filter) = relationship_filter.as_ref() {
-            let (control, report) = store.visit_filtered_ordered_relationships_with_allocation(
-                selection,
-                filter,
-                memory,
-                &mut allocator,
-                &mut visit,
-            )?;
+            let (control, report) = if let Some(projection) = spec.projection {
+                store.visit_filtered_ordered_relationships_projected_with_allocation(
+                    selection,
+                    filter,
+                    projection,
+                    memory,
+                    &mut allocator,
+                    &mut visit,
+                )?
+            } else {
+                store.visit_filtered_ordered_relationships_with_allocation(
+                    selection,
+                    filter,
+                    memory,
+                    &mut allocator,
+                    &mut visit,
+                )?
+            };
             if let Some(report) = report {
                 observer.record_scan_pruning_report(report);
             }

@@ -146,7 +146,7 @@ impl Transformer<'_> {
                 }
                 Some("x_comparisons") => {
                     let comparisons = self.named_children(tail, rule_id!("x_comparison"));
-                    let mut links = Vec::with_capacity(comparisons.len());
+                    let mut combined: Option<ReturnExpression> = None;
                     let mut previous = expression;
                     for comparison in comparisons {
                         let op = self.comparison_operator(
@@ -166,32 +166,37 @@ impl Transformer<'_> {
                                 start: l.start,
                                 end: r.end,
                             });
-                        links.push(combine_return_binary(
-                            previous,
-                            op,
-                            right_expr.clone(),
-                            link_span,
-                        ));
+                        let link =
+                            combine_return_binary(previous, op, right_expr.clone(), link_span);
+                        combined = Some(match combined {
+                            Some(left) => {
+                                let and_span = left.span.zip(link.span).map(|(l, r)| SourceSpan {
+                                    start: l.start,
+                                    end: r.end,
+                                });
+                                combine_return_binary(left, ScalarBinaryOp::And, link, and_span)
+                            }
+                            None => link,
+                        });
                         previous = right_expr;
                     }
-                    let mut iter = links.into_iter();
-                    let mut combined = iter.next().expect("comparison");
-                    for link in iter {
-                        let link_span = combined.span.zip(link.span).map(|(l, r)| SourceSpan {
-                            start: l.start,
-                            end: r.end,
-                        });
-                        combined =
-                            combine_return_binary(combined, ScalarBinaryOp::And, link, link_span);
-                    }
-                    combined
+                    combined.expect("comparison")
                 }
                 _ => unreachable!("projection condition tail"),
             };
         }
+        // Fast path: avoid copying child `NodeId`s or allocating a
+        // `Vec<ReturnExpression>` when no trailing `AND` / `OR` exists (#2341).
+        let has_connective =
+            self.tree.children(node).iter().any(|&child| {
+                matches!(self.tree.node(child).name, Some("x_and_rest" | "x_or_rest"))
+            });
+        if !has_connective {
+            return Ok(expression);
+        }
         // Fold trailing `AND` / `OR` boolean connectives with standard
-        // precedence (`AND` binds tighter than `OR`).
-        let mut or_terms = Vec::new();
+        // precedence (`AND` binds tighter than `OR`, left-associative).
+        let mut pending_or: Option<ReturnExpression> = None;
         let mut current_and = expression;
         for child in self.tree.children(node).to_vec() {
             match self.tree.node(child).name {
@@ -216,7 +221,16 @@ impl Transformer<'_> {
                         combine_return_binary(current_and, ScalarBinaryOp::And, rhs_expr, span);
                 }
                 Some("x_or_rest") => {
-                    or_terms.push(current_and);
+                    pending_or = Some(match pending_or {
+                        Some(prev) => {
+                            let span = prev.span.zip(current_and.span).map(|(l, r)| SourceSpan {
+                                start: l.start,
+                                end: r.end,
+                            });
+                            combine_return_binary(prev, ScalarBinaryOp::Or, current_and, span)
+                        }
+                        None => current_and,
+                    });
                     let rhs =
                         self.case_and(self.tree.required(child, rule_id!("x_and")), depth + 1)?;
                     let rhs_span = rhs.span;
@@ -228,17 +242,16 @@ impl Transformer<'_> {
                 _ => {}
             }
         }
-        or_terms.push(current_and);
-        let mut iter = or_terms.into_iter();
-        let mut combined = iter.next().expect("projection term");
-        for term in iter {
-            let span = combined.span.zip(term.span).map(|(l, r)| SourceSpan {
-                start: l.start,
-                end: r.end,
-            });
-            combined = combine_return_binary(combined, ScalarBinaryOp::Or, term, span);
-        }
-        Ok(combined)
+        Ok(match pending_or {
+            Some(prev) => {
+                let span = prev.span.zip(current_and.span).map(|(l, r)| SourceSpan {
+                    start: l.start,
+                    end: r.end,
+                });
+                combine_return_binary(prev, ScalarBinaryOp::Or, current_and, span)
+            }
+            None => current_and,
+        })
     }
     pub(super) fn return_expression(
         &mut self,

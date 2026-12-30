@@ -4883,9 +4883,8 @@ fn filtered_node_projection_scan_admits_repeated_large_value_before_copying() {
                     );
                     let copies = window.allocations();
                     drop(window);
-                    let expected_copies = usize::from(with_scan_predicate);
                     assert_eq!(
-                        copies, expected_copies,
+                        copies, 0,
                         "filtered projection copied unadmitted payload (with_scan_predicate={with_scan_predicate}, dup_alias={dup_alias}, filter_matches={filter_matches}, tight_ledger_only={tight_ledger_only})"
                     );
                     assert!(

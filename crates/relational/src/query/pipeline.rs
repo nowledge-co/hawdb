@@ -16,9 +16,9 @@ use super::{
     account_intermediate, bound_row_resident_bytes, null_extended_tree_row, predicate_truth,
     project_bound_row, visit_base_entries, visit_batched_index_nested_loop, visit_hash_join,
     visit_index_merge_join, visit_join_entries, visit_tree_relation_entries, Arc, BatchControl,
-    Binding, BindingId, BindingSchema, BoundRow, ColumnVector, ColumnarBatch, HawDBError,
-    NonZeroUsize, OperatorMemoryTracker, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger,
-    RefCell, RelationalBaseAccess, RelationalIndexRuntime, RelationalJoinAccess,
+    Binding, BindingId, BindingMeta, BindingSchema, BoundRow, ColumnVector, ColumnarBatch,
+    HawDBError, NonZeroUsize, OperatorMemoryTracker, QueryMemoryClass, QueryMemoryLease,
+    QueryMemoryLedger, RefCell, RelationalBaseAccess, RelationalIndexRuntime, RelationalJoinAccess,
     RelationalLocatorLayout, RelationalOperatorCardinalityProfile, RelationalOperatorId,
     RelationalPhysicalAccess, RelationalPhysicalJoinAlgorithm, RelationalPhysicalJoinExecution,
     RelationalPhysicalJoinNode, RelationalPhysicalJoinPlan, RelationalQueryLimits,
@@ -293,6 +293,102 @@ impl<'a> RelationalPipelineState<'a> {
     }
 }
 
+const INLINE_BINDING_METAS: usize = 4;
+
+/// Query-scoped binding metadata storage keeping up to
+/// [`INLINE_BINDING_METAS`] entries inline on the stack (zero heap allocations
+/// for 1–4 table queries) so [`Binding`] can carry a shared
+/// `&'a BindingMeta<'a>` reference (#2163).
+pub(super) struct BindingMetaTable<'a> {
+    inline: [Option<BindingMeta<'a>>; INLINE_BINDING_METAS],
+    extra: Vec<BindingMeta<'a>>,
+}
+
+impl<'a> BindingMetaTable<'a> {
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [None; INLINE_BINDING_METAS],
+            extra: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, meta: BindingMeta<'a>) {
+        for slot in &mut self.inline {
+            if slot.is_none() {
+                *slot = Some(meta);
+                return;
+            }
+        }
+        self.extra.push(meta);
+    }
+
+    #[inline]
+    pub(super) fn get(&self, binding: BindingId) -> Option<&BindingMeta<'a>> {
+        self.inline
+            .iter()
+            .flatten()
+            .chain(self.extra.iter())
+            .find(|meta| meta.binding == binding)
+    }
+
+    #[inline]
+    fn get_at(&self, index: usize) -> Option<&BindingMeta<'a>> {
+        if index < INLINE_BINDING_METAS {
+            self.inline[index].as_ref()
+        } else {
+            self.extra.get(index - INLINE_BINDING_METAS)
+        }
+    }
+}
+
+pub(super) fn build_binding_metas<'a>(
+    state: &'a RelationalState,
+    base_schema: &'a RelationalTableSchema,
+    base_qualifier: &'a str,
+    joins: &'a [PlannedJoin<'a>],
+    tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
+) -> Result<BindingMetaTable<'a>> {
+    let mut table = BindingMetaTable::new();
+    if let Some(execution) = tree_execution {
+        let mut error = None;
+        execution.tree.root.visit_relations(&mut |relation| {
+            if error.is_some() {
+                return;
+            }
+            match state.table_schema(&relation.table) {
+                Some(schema) => table.push(BindingMeta {
+                    binding: relation.binding,
+                    qualifier: relation.qualifier.as_str(),
+                    schema,
+                }),
+                None => {
+                    error = Some(HawDBError::Semantic(format!(
+                        "unknown relational table {}",
+                        relation.table
+                    )));
+                }
+            }
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+        return Ok(table);
+    }
+    table.push(BindingMeta {
+        binding: BindingId::new(0),
+        qualifier: base_qualifier,
+        schema: base_schema,
+    });
+    for planned in joins {
+        table.push(BindingMeta {
+            binding: planned.binding,
+            qualifier: planned.qualifier.as_str(),
+            schema: planned.schema,
+        });
+    }
+    Ok(table)
+}
+
 pub(super) struct RelationalQueryScanContext<'a, 'b, 'c, R> {
     pub(super) select: &'a SelectStatement,
     pub(super) parameters: &'a [Value],
@@ -302,6 +398,7 @@ pub(super) struct RelationalQueryScanContext<'a, 'b, 'c, R> {
     pub(super) base_access: &'a RelationalBaseAccess,
     pub(super) joins: &'a [PlannedJoin<'a>],
     pub(super) tree_execution: Option<&'b RelationalPhysicalJoinExecution<'a>>,
+    pub(super) binding_metas: &'a BindingMetaTable<'a>,
     pub(super) index_runtime: &'b RelationalIndexRuntime<'a, R>,
     pub(super) row_runtime: &'b RelationalRowRuntime<'a>,
     pub(super) subquery_filter: Option<&'b super::RelationalSubqueryFilter<'c>>,
@@ -320,6 +417,7 @@ pub(super) struct PhysicalJoinTreeContext<'a, 'b, 'p, R> {
     pub(super) state: &'a RelationalState,
     pub(super) profiled_base_binding: BindingId,
     pub(super) execution: &'b RelationalPhysicalJoinExecution<'a>,
+    pub(super) binding_metas: &'a BindingMetaTable<'a>,
     pub(super) pipeline: &'b RefCell<&'b mut RelationalPipelineState<'p>>,
     pub(super) index_runtime: &'b RelationalIndexRuntime<'a, R>,
     pub(super) row_runtime: &'b RelationalRowRuntime<'a>,
@@ -356,6 +454,7 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
         state,
         profiled_base_binding,
         execution,
+        binding_metas,
         pipeline,
         index_runtime,
         row_runtime,
@@ -396,6 +495,12 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     .collect::<Result<Vec<_>>>()
                     .ok()
             };
+            let meta = binding_metas.get(relation.binding).ok_or_else(|| {
+                HawDBError::Execution(format!(
+                    "binding metadata missing for relation {}",
+                    relation.qualifier
+                ))
+            })?;
             visit_tree_relation_entries(
                 state,
                 index_runtime,
@@ -422,13 +527,7 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                             }
                         }
                     }
-                    let bound = BoundRow::single(Binding {
-                        binding: relation.binding,
-                        table: &relation.table,
-                        qualifier: &relation.qualifier,
-                        schema,
-                        row: Some(row),
-                    });
+                    let bound = BoundRow::single(Binding::new(meta, Some(row)));
                     if bound_pushed.is_none() {
                         for predicate in &relation.pushed_predicates {
                             if predicate_truth(predicate, &bound, parameters)? != Some(true) {
@@ -566,7 +665,7 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                 Some(&predicate_account),
             );
             let null_right = (*kind == SqlJoinKind::Left)
-                .then(|| null_extended_tree_row(right, state))
+                .then(|| null_extended_tree_row(right, state, binding_metas))
                 .transpose()?;
             visit_prepared_physical_join_plan_node(left, outer, context, &mut |left_row| {
                 let mut matched = false;
@@ -643,10 +742,9 @@ pub(super) fn visit_relational_rows<'a>(
         select,
         parameters,
         state,
-        base_schema,
-        base_qualifier,
         base_access,
         tree_execution,
+        binding_metas,
         index_runtime,
         row_runtime,
         subquery_filter,
@@ -679,6 +777,7 @@ pub(super) fn visit_relational_rows<'a>(
                     state,
                     profiled_base_binding,
                     execution,
+                    binding_metas,
                     pipeline: &tree_pipeline,
                     index_runtime,
                     row_runtime,
@@ -714,6 +813,9 @@ pub(super) fn visit_relational_rows<'a>(
         pipeline.finish_operator_pipeline(fully_consumed);
         return Ok(fully_consumed);
     }
+    let base_meta = binding_metas.get(BindingId::new(0)).ok_or_else(|| {
+        HawDBError::Execution("binding metadata missing for base relation".to_string())
+    })?;
     let fully_consumed = visit_base_entries(
         state,
         index_runtime,
@@ -726,13 +828,7 @@ pub(super) fn visit_relational_rows<'a>(
             visit_joined_row(
                 scan,
                 0,
-                BoundRow::single(Binding {
-                    binding: BindingId::new(0),
-                    table: &select.from_table().name,
-                    qualifier: base_qualifier,
-                    schema: base_schema,
-                    row: Some(row),
-                }),
+                BoundRow::single(Binding::new(base_meta, Some(row))),
                 pipeline,
                 visit,
             )
@@ -759,6 +855,7 @@ pub(super) fn visit_joined_row<'a>(
         parameters,
         state,
         joins,
+        binding_metas,
         index_runtime,
         row_runtime,
         subquery_filter,
@@ -782,6 +879,12 @@ pub(super) fn visit_joined_row<'a>(
         return visit(row);
     };
 
+    let meta = binding_metas.get(planned.binding).ok_or_else(|| {
+        HawDBError::Execution(format!(
+            "binding metadata missing for join relation {}",
+            planned.qualifier
+        ))
+    })?;
     let mut matched = false;
     pipeline.account_candidate_work()?;
     let completed = visit_join_entries(
@@ -793,13 +896,10 @@ pub(super) fn visit_joined_row<'a>(
         &mut |candidate| {
             pipeline.account_candidate_work()?;
             let mut combined = row.clone();
-            combined.bindings.push(Binding {
-                binding: planned.binding,
-                table: &planned.join.table.name,
-                qualifier: &planned.qualifier,
-                schema: planned.schema,
-                row: Some(RelationalRowSource::Owned(candidate)),
-            });
+            combined.bindings.push(Binding::new(
+                meta,
+                Some(RelationalRowSource::Owned(candidate)),
+            ));
             if predicate_truth(&planned.join.on, &combined, parameters)? != Some(true) {
                 return Ok(true);
             }
@@ -815,13 +915,7 @@ pub(super) fn visit_joined_row<'a>(
     }
     if !matched && planned.join.kind == SqlJoinKind::Left {
         let mut combined = row;
-        combined.bindings.push(Binding {
-            binding: planned.binding,
-            table: &planned.join.table.name,
-            qualifier: &planned.qualifier,
-            schema: planned.schema,
-            row: None,
-        });
+        combined.bindings.push(Binding::new(meta, None));
         pipeline.account_operator_row(RelationalOperatorId::from_plan_index(
             join_index.saturating_add(1),
         ))?;
@@ -920,7 +1014,7 @@ pub(super) fn with_typed_locator_bound_row<'a, T>(
     locator: &RelationalRowSetLocator,
     locator_layout: &RelationalLocatorLayout<'a>,
     row_runtime: &RelationalRowRuntime<'a>,
-    visit: impl FnOnce(&BoundRow<'a>) -> Result<T>,
+    visit: impl FnOnce(&BoundRow<'_>) -> Result<T>,
 ) -> Result<T> {
     with_typed_locator_bound_row_mode(locator, locator_layout, row_runtime, true, visit)
 }
@@ -929,7 +1023,7 @@ pub(super) fn with_typed_locator_bound_row_for_scan<'a, T>(
     locator: &RelationalRowSetLocator,
     locator_layout: &RelationalLocatorLayout<'a>,
     row_runtime: &RelationalRowRuntime<'a>,
-    visit: impl FnOnce(&BoundRow<'a>) -> Result<T>,
+    visit: impl FnOnce(&BoundRow<'_>) -> Result<T>,
 ) -> Result<T> {
     with_typed_locator_bound_row_mode(locator, locator_layout, row_runtime, false, visit)
 }
@@ -939,13 +1033,26 @@ pub(super) fn with_typed_locator_bound_row_mode<'a, T>(
     locator_layout: &RelationalLocatorLayout<'a>,
     row_runtime: &RelationalRowRuntime<'a>,
     output_fields: bool,
-    visit: impl FnOnce(&BoundRow<'a>) -> Result<T>,
+    visit: impl FnOnce(&BoundRow<'_>) -> Result<T>,
 ) -> Result<T> {
     locator_layout.validate(locator)?;
+    let mut metas = BindingMetaTable::new();
+    for binding in &locator_layout.bindings {
+        metas.push(BindingMeta {
+            binding: binding.binding,
+            qualifier: binding.qualifier,
+            schema: binding.schema,
+        });
+    }
     let mut bound = BoundRow {
         bindings: super::BoundRowBindings::with_capacity(locator.rows().len()),
     };
-    for (binding, locator) in locator_layout.bindings.iter().zip(locator.rows()) {
+    for (index, (binding, locator)) in locator_layout
+        .bindings
+        .iter()
+        .zip(locator.rows())
+        .enumerate()
+    {
         let row = match locator {
             Some(locator) => (if output_fields {
                 row_runtime
@@ -962,13 +1069,49 @@ pub(super) fn with_typed_locator_bound_row_mode<'a, T>(
             })?,
             None => None,
         };
-        bound.bindings.push(Binding {
-            binding: binding.binding,
-            table: binding.table,
-            qualifier: binding.qualifier,
-            schema: binding.schema,
-            row: row.map(RelationalRowSource::Owned),
-        });
+        let meta = metas
+            .get_at(index)
+            .expect("locator layout binding metadata present");
+        bound
+            .bindings
+            .push(Binding::new(meta, row.map(RelationalRowSource::Owned)));
+    }
+    visit(&bound)
+}
+
+pub(super) fn with_typed_locator_bound_row_for_scan_with_metas<'a, T>(
+    locator: &RelationalRowSetLocator,
+    locator_layout: &RelationalLocatorLayout<'a>,
+    row_runtime: &RelationalRowRuntime<'a>,
+    binding_metas: &'a BindingMetaTable<'a>,
+    visit: impl FnOnce(&BoundRow<'a>) -> Result<T>,
+) -> Result<T> {
+    locator_layout.validate(locator)?;
+    let mut bound = BoundRow {
+        bindings: super::BoundRowBindings::with_capacity(locator.rows().len()),
+    };
+    for (binding, locator) in locator_layout.bindings.iter().zip(locator.rows()) {
+        let row = match locator {
+            Some(locator) => row_runtime
+                .read_point(binding.table, locator.primary_key())?
+                .map(Some)
+                .ok_or_else(|| {
+                    HawDBError::StorageIntegrity(format!(
+                        "typed relational locator references a missing row in table {}",
+                        binding.table
+                    ))
+                })?,
+            None => None,
+        };
+        let meta = binding_metas.get(binding.binding).ok_or_else(|| {
+            HawDBError::Execution(format!(
+                "binding metadata missing for locator binding {}",
+                binding.qualifier
+            ))
+        })?;
+        bound
+            .bindings
+            .push(Binding::new(meta, row.map(RelationalRowSource::Owned)));
     }
     visit(&bound)
 }

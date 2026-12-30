@@ -22,7 +22,7 @@ use crate::checkpoint_block::{
     MIN_CHECKPOINT_BLOCK_BYTES,
 };
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
-use hawdb_storage_contracts::{ObjectKind, ObjectReference};
+use hawdb_storage_contracts::{identity_hasher, ObjectKind, ObjectReference};
 use std::fmt::{self, Display, Formatter};
 
 pub const BLOCK_TABLE_MAGIC: &[u8; 8] = b"SKNBLT01";
@@ -93,12 +93,53 @@ impl CheckpointBlockTable {
     }
 
     pub fn object_reference(&self) -> Result<ObjectReference, CheckpointBlockTableError> {
-        let encoded = encode(self)?;
-        Ok(ObjectReference::for_bytes(
+        const STREAM_CHUNK_ENTRIES: usize = 64;
+        let (entry_count, total) = self.validated_encoded_layout()?;
+        let header = encode_header(entry_count);
+        let mut content_hasher = IntegrityHasher::new();
+        let mut object_hasher = identity_hasher(
             ObjectKind::CheckpointBlockTable,
             BLOCK_TABLE_FORMAT_VERSION,
-            &encoded,
-        ))
+            total as u64,
+        );
+        if self.entries.is_empty() {
+            content_hasher.update(&header);
+            object_hasher.update(&header);
+        } else {
+            let mut buf = [0u8; STREAM_CHUNK_ENTRIES * BLOCK_TABLE_ENTRY_BYTES];
+            let mut used = BLOCK_TABLE_HEADER_BYTES;
+            buf[..BLOCK_TABLE_HEADER_BYTES].copy_from_slice(&header);
+            for entry in &self.entries {
+                if used + BLOCK_TABLE_ENTRY_BYTES > buf.len() {
+                    content_hasher.update(&buf[..used]);
+                    object_hasher.update(&buf[..used]);
+                    used = 0;
+                }
+                let dst: &mut [u8; BLOCK_TABLE_ENTRY_BYTES] = (&mut buf
+                    [used..used + BLOCK_TABLE_ENTRY_BYTES])
+                    .try_into()
+                    .expect("fixed entry chunk slice");
+                encode_entry_into(entry, dst);
+                used += BLOCK_TABLE_ENTRY_BYTES;
+            }
+            if used > 0 {
+                content_hasher.update(&buf[..used]);
+                object_hasher.update(&buf[..used]);
+            }
+        }
+        let trailer = content_hasher.finish().sha256;
+        object_hasher.update(trailer.as_bytes());
+        Ok(ObjectReference {
+            kind: ObjectKind::CheckpointBlockTable,
+            format_version: BLOCK_TABLE_FORMAT_VERSION,
+            byte_length: total as u64,
+            sha256: object_hasher.finish().sha256,
+        })
+    }
+
+    fn validated_encoded_layout(&self) -> Result<(u32, usize), CheckpointBlockTableError> {
+        self.validate()?;
+        checked_encoded_len(self.entries.len())
     }
 
     fn validate(&self) -> Result<(), CheckpointBlockTableError> {
@@ -247,45 +288,19 @@ pub fn validate_capacity(entry_count: usize) -> Result<(), CheckpointBlockTableE
     Ok(())
 }
 
-#[doc(hidden)]
-pub fn append_entry(entry: &CheckpointBlockEntry, encoded: &mut Vec<u8>) {
-    encoded.push(entry.kind as u8);
-    encoded.push(u8::from(entry.spill_namespace.is_some()) * FLAG_SPILL_NAMESPACE);
-    encoded.extend_from_slice(&entry.bucket_start.to_le_bytes());
-    encoded.extend_from_slice(&entry.bucket_end.to_le_bytes());
-    encoded.extend_from_slice(&entry.first_key.to_le_bytes());
-    encoded.extend_from_slice(&entry.last_key.to_le_bytes());
-    encoded.extend_from_slice(&entry.part.to_le_bytes());
-    encoded.extend_from_slice(&entry.record_count.to_le_bytes());
-    encoded.extend_from_slice(&entry.block.format_version.to_le_bytes());
-    encoded.extend_from_slice(&entry.block.byte_length.to_le_bytes());
-    encoded.extend_from_slice(entry.block.sha256.as_bytes());
-    encoded.extend_from_slice(
-        &entry
-            .spill_namespace
-            .map_or([0; SHA256_BYTES], |digest| *digest.as_bytes()),
-    );
-}
-
-pub fn encode(table: &CheckpointBlockTable) -> Result<Vec<u8>, CheckpointBlockTableError> {
-    table.validate()?;
-    let entry_count = u32::try_from(table.entries.len()).map_err(|_| {
-        CheckpointBlockTableError::TooManyEntries {
-            count: table.entries.len(),
+fn checked_encoded_len(entry_count: usize) -> Result<(u32, usize), CheckpointBlockTableError> {
+    let encoded_count =
+        u32::try_from(entry_count).map_err(|_| CheckpointBlockTableError::TooManyEntries {
+            count: entry_count,
             max: u32::MAX as usize,
-        }
-    })?;
+        })?;
     let total = BLOCK_TABLE_HEADER_BYTES
-        .checked_add(
-            table
-                .entries
-                .len()
-                .checked_mul(BLOCK_TABLE_ENTRY_BYTES)
-                .ok_or(CheckpointBlockTableError::TooLarge {
-                    bytes: u64::MAX,
-                    max: MAX_CHECKPOINT_BLOCK_TABLE_BYTES,
-                })?,
-        )
+        .checked_add(entry_count.checked_mul(BLOCK_TABLE_ENTRY_BYTES).ok_or(
+            CheckpointBlockTableError::TooLarge {
+                bytes: u64::MAX,
+                max: MAX_CHECKPOINT_BLOCK_TABLE_BYTES,
+            },
+        )?)
         .and_then(|bytes| bytes.checked_add(BLOCK_TABLE_DIGEST_BYTES))
         .ok_or(CheckpointBlockTableError::TooLarge {
             bytes: u64::MAX,
@@ -297,12 +312,47 @@ pub fn encode(table: &CheckpointBlockTable) -> Result<Vec<u8>, CheckpointBlockTa
             max: MAX_CHECKPOINT_BLOCK_TABLE_BYTES,
         });
     }
+    Ok((encoded_count, total))
+}
 
+fn encode_header(entry_count: u32) -> [u8; BLOCK_TABLE_HEADER_BYTES] {
+    let mut header = [0u8; BLOCK_TABLE_HEADER_BYTES];
+    header[..8].copy_from_slice(BLOCK_TABLE_MAGIC);
+    header[8..10].copy_from_slice(&BLOCK_TABLE_FORMAT_VERSION.to_le_bytes());
+    header[10..14].copy_from_slice(&entry_count.to_le_bytes());
+    header[14..16].copy_from_slice(&0u16.to_le_bytes());
+    header
+}
+
+fn encode_entry_into(entry: &CheckpointBlockEntry, buf: &mut [u8; BLOCK_TABLE_ENTRY_BYTES]) {
+    buf[0] = entry.kind as u8;
+    buf[1] = u8::from(entry.spill_namespace.is_some()) * FLAG_SPILL_NAMESPACE;
+    buf[2..10].copy_from_slice(&entry.bucket_start.to_le_bytes());
+    buf[10..18].copy_from_slice(&entry.bucket_end.to_le_bytes());
+    buf[18..26].copy_from_slice(&entry.first_key.to_le_bytes());
+    buf[26..34].copy_from_slice(&entry.last_key.to_le_bytes());
+    buf[34..38].copy_from_slice(&entry.part.to_le_bytes());
+    buf[38..42].copy_from_slice(&entry.record_count.to_le_bytes());
+    buf[42..44].copy_from_slice(&entry.block.format_version.to_le_bytes());
+    buf[44..52].copy_from_slice(&entry.block.byte_length.to_le_bytes());
+    buf[52..84].copy_from_slice(entry.block.sha256.as_bytes());
+    let spill = entry
+        .spill_namespace
+        .map_or([0; SHA256_BYTES], |digest| *digest.as_bytes());
+    buf[84..116].copy_from_slice(&spill);
+}
+
+#[doc(hidden)]
+pub fn append_entry(entry: &CheckpointBlockEntry, encoded: &mut Vec<u8>) {
+    let mut buf = [0u8; BLOCK_TABLE_ENTRY_BYTES];
+    encode_entry_into(entry, &mut buf);
+    encoded.extend_from_slice(&buf);
+}
+
+pub fn encode(table: &CheckpointBlockTable) -> Result<Vec<u8>, CheckpointBlockTableError> {
+    let (entry_count, total) = table.validated_encoded_layout()?;
     let mut encoded = Vec::with_capacity(total);
-    encoded.extend_from_slice(BLOCK_TABLE_MAGIC);
-    encoded.extend_from_slice(&BLOCK_TABLE_FORMAT_VERSION.to_le_bytes());
-    encoded.extend_from_slice(&entry_count.to_le_bytes());
-    encoded.extend_from_slice(&0u16.to_le_bytes());
+    encoded.extend_from_slice(&encode_header(entry_count));
     for entry in &table.entries {
         append_entry(entry, &mut encoded);
     }
@@ -524,6 +574,146 @@ mod version_tests {
                     supported: 1,
                 }
             ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod object_reference_tests {
+    use super::*;
+
+    fn sample_entry(
+        bucket: (u64, u64),
+        keys: (u64, u64),
+        part: u32,
+        seed: u64,
+        spill_namespace: Option<Sha256Digest>,
+    ) -> CheckpointBlockEntry {
+        let mut payload = [0u8; 128];
+        payload[..8].copy_from_slice(&seed.to_le_bytes());
+        CheckpointBlockEntry {
+            kind: CheckpointBlockKind::CanonicalNodes,
+            bucket_start: bucket.0,
+            bucket_end: bucket.1,
+            first_key: keys.0,
+            last_key: keys.1,
+            part,
+            record_count: 10,
+            block: ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 2, &payload),
+            spill_namespace,
+        }
+    }
+
+    fn expected_reference(table: &CheckpointBlockTable) -> ObjectReference {
+        let encoded = encode(table).unwrap();
+        assert_eq!(decode(&encoded).unwrap(), *table);
+        ObjectReference::for_bytes(
+            ObjectKind::CheckpointBlockTable,
+            BLOCK_TABLE_FORMAT_VERSION,
+            &encoded,
+        )
+    }
+
+    #[test]
+    fn streaming_object_reference_matches_encoded_bytes_across_shapes() {
+        let empty = CheckpointBlockTable::new(Vec::new()).unwrap();
+        assert_eq!(
+            empty.object_reference().unwrap(),
+            expected_reference(&empty)
+        );
+
+        let single =
+            CheckpointBlockTable::new(vec![sample_entry((0, 99), (1, 42), 0, 1, None)]).unwrap();
+        assert_eq!(
+            single.object_reference().unwrap(),
+            expected_reference(&single)
+        );
+
+        let spill = Sha256Digest::from_bytes([0x5a; SHA256_BYTES]);
+        let single_spill = CheckpointBlockTable::new(vec![sample_entry(
+            (100, 199),
+            (100, 199),
+            0,
+            2,
+            Some(spill),
+        )])
+        .unwrap();
+        assert_eq!(
+            single_spill.object_reference().unwrap(),
+            expected_reference(&single_spill)
+        );
+
+        let multi = CheckpointBlockTable::new(vec![
+            sample_entry((0, 99), (0, 49), 0, 3, None),
+            sample_entry((0, 99), (50, 99), 1, 4, Some(spill)),
+            sample_entry((100, 199), (100, 199), 0, 5, None),
+        ])
+        .unwrap();
+        assert_eq!(
+            multi.object_reference().unwrap(),
+            expected_reference(&multi)
+        );
+
+        // Exceeds STREAM_CHUNK_ENTRIES (64) to exercise the multi-chunk flush path.
+        let multi_chunk = CheckpointBlockTable::new(
+            (0..70u64)
+                .map(|i| {
+                    sample_entry(
+                        (i * 100, i * 100 + 99),
+                        (i * 100, i * 100 + 99),
+                        0,
+                        100 + i,
+                        (i % 7 == 0).then_some(spill),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            multi_chunk.object_reference().unwrap(),
+            expected_reference(&multi_chunk)
+        );
+    }
+
+    #[test]
+    fn streaming_object_reference_matches_encode_validation_and_size_errors() {
+        let bad_part = CheckpointBlockTable::from_validated_entries(vec![sample_entry(
+            (0, 99),
+            (0, 99),
+            1,
+            7,
+            None,
+        )]);
+        assert_eq!(
+            bad_part.object_reference().unwrap_err(),
+            encode(&bad_part).unwrap_err()
+        );
+
+        let too_many_for_size = MAX_CHECKPOINT_BLOCK_TABLE_ENTRIES + 1;
+        assert_eq!(
+            checked_encoded_len(too_many_for_size),
+            Err(CheckpointBlockTableError::TooLarge {
+                bytes: (BLOCK_TABLE_HEADER_BYTES
+                    + too_many_for_size * BLOCK_TABLE_ENTRY_BYTES
+                    + BLOCK_TABLE_DIGEST_BYTES) as u64,
+                max: MAX_CHECKPOINT_BLOCK_TABLE_BYTES,
+            })
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            checked_encoded_len(usize::MAX),
+            Err(CheckpointBlockTableError::TooManyEntries {
+                count: usize::MAX,
+                max: u32::MAX as usize,
+            })
+        );
+        #[cfg(not(target_pointer_width = "64"))]
+        assert_eq!(
+            checked_encoded_len(usize::MAX),
+            Err(CheckpointBlockTableError::TooLarge {
+                bytes: u64::MAX,
+                max: MAX_CHECKPOINT_BLOCK_TABLE_BYTES,
+            })
         );
     }
 }

@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use super::{
-    bound_join_key, visit_base_entries, Binding, BlockingOperatorMemoryReport, BoundRow,
-    HawDBError, QueryMemoryLedger, RefCell, RelationalEquiJoinKeys, RelationalIndexRuntime,
-    RelationalJoinAccess, RelationalKey, RelationalPhysicalAccess, RelationalPhysicalJoinNode,
-    RelationalPhysicalJoinPlan, RelationalPhysicalRelation, RelationalRowRuntime,
-    RelationalRowSource, RelationalState, RelationalValue, Result,
+    bound_join_key, visit_base_entries, Binding, BindingMetaTable, BlockingOperatorMemoryReport,
+    BoundRow, HawDBError, QueryMemoryLedger, RefCell, RelationalEquiJoinKeys,
+    RelationalIndexRuntime, RelationalJoinAccess, RelationalKey, RelationalPhysicalAccess,
+    RelationalPhysicalJoinNode, RelationalPhysicalJoinPlan, RelationalPhysicalRelation,
+    RelationalRowRuntime, RelationalRowSource, RelationalState, RelationalValue, Result,
 };
 
 pub(super) struct RelationalPhysicalJoinExecution<'a> {
@@ -158,6 +158,7 @@ pub(super) fn visit_tree_relation_entries<'a>(
 pub(super) fn null_extended_tree_row<'a>(
     node: &'a RelationalPhysicalJoinNode,
     state: &'a RelationalState,
+    binding_metas: &'a BindingMetaTable<'a>,
 ) -> Result<BoundRow<'a>> {
     let mut bindings = super::BoundRowBindings::new();
     let mut error = None;
@@ -165,21 +166,21 @@ pub(super) fn null_extended_tree_row<'a>(
         if error.is_some() {
             return;
         }
-        match state.table_schema(&relation.table) {
-            Some(schema) => bindings.push(Binding {
-                binding: relation.binding,
-                table: &relation.table,
-                qualifier: &relation.qualifier,
-                schema,
-                row: None,
-            }),
-            None => {
-                error = Some(HawDBError::Semantic(format!(
-                    "unknown relational table {}",
-                    relation.table
-                )));
-            }
+        if state.table_schema(&relation.table).is_none() {
+            error = Some(HawDBError::Semantic(format!(
+                "unknown relational table {}",
+                relation.table
+            )));
+            return;
         }
+        let Some(meta) = binding_metas.get(relation.binding) else {
+            error = Some(HawDBError::Execution(format!(
+                "binding metadata missing for relation {}",
+                relation.qualifier
+            )));
+            return;
+        };
+        bindings.push(Binding::new(meta, None));
     });
     if let Some(error) = error {
         return Err(error);
@@ -187,34 +188,6 @@ pub(super) fn null_extended_tree_row<'a>(
     let row = BoundRow { bindings };
     node.output_schema().ensure_matches(row.schema_bindings())?;
     Ok(row)
-}
-
-pub(super) fn batched_index_probe_key(
-    state: &RelationalState,
-    relation: &RelationalPhysicalRelation,
-    outer: &BoundRow<'_>,
-) -> Result<Option<RelationalKey>> {
-    let RelationalPhysicalAccess::Probe(candidate) = &relation.access else {
-        return Err(HawDBError::Execution(format!(
-            "batched index join relation {} is not a probe input",
-            relation.qualifier
-        )));
-    };
-    let columns = match &candidate.access {
-        RelationalJoinAccess::PrimaryKey(columns) | RelationalJoinAccess::Index { columns, .. } => {
-            columns
-        }
-        RelationalJoinAccess::FullScan => {
-            return Err(HawDBError::Execution(format!(
-                "batched index join relation {} has a full-scan probe",
-                relation.qualifier
-            )));
-        }
-    };
-    let schema = state.table_schema(&relation.table).ok_or_else(|| {
-        HawDBError::Semantic(format!("unknown relational table {}", relation.table))
-    })?;
-    bound_join_key(outer, schema, columns)
 }
 
 pub(super) fn bound_relation_join_key(
@@ -225,7 +198,7 @@ pub(super) fn bound_relation_join_key(
     let binding = row
         .bindings
         .iter()
-        .find(|binding| binding.binding == relation.binding)
+        .find(|binding| binding.binding() == relation.binding)
         .ok_or_else(|| {
             HawDBError::Execution(format!(
                 "equi-join relation {} is missing from its row",
@@ -234,7 +207,7 @@ pub(super) fn bound_relation_join_key(
         })?;
     let mut values = Vec::with_capacity(keys.columns.len());
     for (column, _) in &keys.columns {
-        let position = binding.schema.column_position(column).ok_or_else(|| {
+        let position = binding.schema().column_position(column).ok_or_else(|| {
             HawDBError::Semantic(format!(
                 "equi-join relation {} has no column {column}",
                 relation.table

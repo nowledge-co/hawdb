@@ -40,6 +40,15 @@
     },
     {
       "kind": "field",
+      "path": "crates/search/src/candidate_evidence/diagnostics.rs",
+      "name": "truncation_reason_codes",
+      "count": 1,
+      "classification": "diagnostic",
+      "stage": "search-evidence",
+      "rationale": "Copies Search result page truncation codes into hybrid execution diagnostics without imposing a second result cap."
+    },
+    {
+      "kind": "field",
       "path": "crates/search/src/candidate_evidence/report.rs",
       "name": "truncated",
       "count": 1,
