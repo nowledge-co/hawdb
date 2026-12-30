@@ -356,7 +356,7 @@ pub(super) fn execute_graph_transaction_plan(
         runtime.ensure_writable(transaction.store())?;
         let is_mutation_return =
             hawdb_executor::mutation::mutation_returns_rows(&optimized.physical_plan);
-        let mut mutation_limits = match &optimized.physical_plan {
+        let mut mutation_limits = match &*optimized.physical_plan {
             PhysicalPlan::SetNodePropertiesReturn {
                 returns: crate::planner::SetNodePropertiesReturnMode::Count { .. },
                 ..
@@ -419,7 +419,7 @@ pub(super) fn execute_graph_transaction_plan(
             ))
         };
         let execute = || {
-            if let PhysicalPlan::MatchSetExec(set) = &optimized.physical_plan {
+            if let PhysicalPlan::MatchSetExec(set) = &*optimized.physical_plan {
                 let mut outcome = executor::resolve_match_set(
                     set,
                     parameters,
@@ -483,7 +483,7 @@ pub(super) fn execute_graph_transaction_plan(
                     )?;
                     let (mutations, _charge) = staged.into_parts();
                     if matches!(
-                        &optimized.physical_plan,
+                        &*optimized.physical_plan,
                         PhysicalPlan::MutationReturn { .. }
                     ) {
                         transaction.stage_mutations_without_commit_rows(
@@ -498,7 +498,7 @@ pub(super) fn execute_graph_transaction_plan(
                 }
                 None => {
                     let command = if let PhysicalPlan::MutationReturn { mutation, .. } =
-                        &optimized.physical_plan
+                        &*optimized.physical_plan
                     {
                         let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
                             transaction.store(),
@@ -558,7 +558,7 @@ pub(super) fn execute_graph_transaction_plan(
                     }
                 }
             };
-            let returned_rows = match &optimized.physical_plan {
+            let returned_rows = match &*optimized.physical_plan {
                 PhysicalPlan::CreateNodes { .. } => Some(summary.rows.clone()),
                 PhysicalPlan::MutationReturn { .. } => {
                     let before_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
@@ -776,7 +776,7 @@ impl<'a> PreparedGraphTransactionRequest<'a> {
             .total_bytes
         };
         let mut required_io_slots = 0;
-        hawdb_plan_cypher::visit_plan(&self.optimized.physical_plan, &mut |node| {
+        hawdb_plan_cypher::visit_plan(self.optimized.physical_plan.as_ref(), &mut |node| {
             if node.kind() == hawdb_plan_cypher::PhysicalPlanKind::SourceSegmentScan {
                 required_io_slots =
                     required_io_slots.max(crate::executor::SOURCE_SEGMENT_SCAN_IO_DEPTH);
@@ -2582,7 +2582,7 @@ impl DatabaseSession<'_> {
                 .optimized_explain_query_plan(cypher_text, &statement, parameters)?;
         let trace = optimized.take_trace();
         Ok(ExplainOutput {
-            physical_plan: optimized.physical_plan,
+            physical_plan: Arc::unwrap_or_clone(optimized.physical_plan),
             trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,

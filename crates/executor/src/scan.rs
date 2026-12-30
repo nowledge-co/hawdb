@@ -142,6 +142,21 @@ impl<'a> NodeScanContext<'a> {
         )
     }
 
+    fn shared_pruned_scan(
+        self,
+        label_id: Option<LabelId>,
+        filter: Option<&PropertyFilter>,
+    ) -> Result<Option<crate::store::SharedPrunedNodeScan<'a>>> {
+        self.store.scan_shared_nodes_with_filter_pruning_admitted(
+            self.catalog,
+            label_id,
+            filter,
+            &mut |bytes| {
+                crate::store::admit_graph_read(self.memory_account, self.task_context, bytes)
+            },
+        )
+    }
+
     fn output_batch(self, operator: &'static str) -> AccountedBindingBatch {
         AccountedBindingBatch::with_account(
             operator,
@@ -855,27 +870,25 @@ pub fn stream_node_projection_scan_batches_filtered(
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
-    let mut resident_scan = if !context
+    let resident_eligible = !context
         .task_context
         .is_some_and(RuntimeTaskContext::has_work_limit)
         && spec.access.is_label_scan()
         && !context.store.is_out_of_core()
-        && let Some(label_id) = exact_label
-        && context
-            .store
-            .node_count_for_label(label_id)
-            .saturating_mul(std::mem::size_of::<&NodeRecord>())
-            <= context.memory_account.budget_bytes().get()
-    {
-        let property_filter = spec
-            .predicate
-            .and_then(|predicate| property_filter_from_predicate(predicate).ok());
-        Some(context.pruned_scan(label_id, property_filter.as_ref())?)
+        && exact_label.is_some_and(|label_id| {
+            context
+                .store
+                .node_count_for_label(label_id)
+                .saturating_mul(std::mem::size_of::<&NodeRecord>())
+                <= context.memory_account.budget_bytes().get()
+        });
+    let property_filter = if resident_eligible && exact_label.is_some() {
+        spec.predicate
+            .and_then(|predicate| property_filter_from_predicate(predicate).ok())
     } else {
         None
     };
-    if resident_scan.is_some()
-        && spec.predicate.is_none()
+    let simple_only_no_predicate = spec.predicate.is_none()
         && !spec.items.is_empty()
         && spec.items.iter().all(|item| match &item.expression {
             ProjectionExpression::Property { variable, property } => {
@@ -884,7 +897,35 @@ pub fn stream_node_projection_scan_batches_filtered(
             ProjectionExpression::Id { variable } => variable == spec.variable,
             ProjectionExpression::Literal(_) => true,
             _ => false,
-        })
+        });
+    let predicate_projected_only = spec.predicate.is_none_or(|predicate| {
+        predicate_reads_only_projected_node_fields(predicate, spec.variable, &required_properties)
+    });
+    let items_projected_only = spec.items.iter().all(|item| {
+        expr_reads_only_projected_node_fields(&item.expression, spec.variable, &required_properties)
+    });
+    let shared_whole_node_eligible = spec.items.is_empty() && post_filter.is_none();
+    let shared_projected_items_eligible =
+        !spec.items.is_empty() && !simple_only_no_predicate && items_projected_only;
+    let mut resident_shared_scan = if resident_eligible
+        && predicate_projected_only
+        && (shared_whole_node_eligible || shared_projected_items_eligible)
+        && let Some(label_id) = exact_label
+    {
+        context.shared_pruned_scan(label_id, property_filter.as_ref())?
+    } else {
+        None
+    };
+    let mut resident_scan = if resident_shared_scan.is_none()
+        && resident_eligible
+        && let Some(label_id) = exact_label
+    {
+        Some(context.pruned_scan(label_id, property_filter.as_ref())?)
+    } else {
+        None
+    };
+    if resident_scan.is_some()
+        && simple_only_no_predicate
         && let Some(scan) = resident_scan.take()
     {
         return stream_simple_node_projection_scan(
@@ -900,6 +941,89 @@ pub fn stream_node_projection_scan_batches_filtered(
     let mut batch = context.output_batch("NodeProjectionScanExec");
     let mut emitted = 0usize;
     let mut visited = 0usize;
+    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(spec.variable);
+    let prepared_spec_predicate = spec.predicate.map(|predicate| {
+        crate::expression::PreparedPredicate::with_memory_account(
+            predicate,
+            context.catalog,
+            Some(context.memory_account),
+        )
+    });
+    if shared_whole_node_eligible && let Some(shared_scan) = resident_shared_scan.take() {
+        observer.record_scan_pruning_report(shared_scan.report.clone());
+        let mut control = ScanControl::Continue;
+        // Share immutable resident NodeRecord handles while evaluating predicates
+        // and emitting whole-node rows; strict subsets fall back to
+        // `project_node_record_ref` only after passing the predicate so filtered
+        // rows allocate nothing and unprojected properties never leak (#2341).
+        for node in shared_scan.nodes {
+            let record = node.as_record();
+            runtime_checkpoint(context.task_context)?;
+            let input_bytes =
+                projected_node_binding_memory_bytes(spec.variable, record, &required_properties);
+            let _input_memory = context.memory_account.reserve(input_bytes)?;
+            visited = visited.saturating_add(1);
+            let has_unprojected = record
+                .properties
+                .keys()
+                .any(|key| !required_properties.contains(key));
+            let binding = node_binding_resident(&variable_key, node);
+            if let Some(predicate) = prepared_spec_predicate.as_ref()
+                && !predicate.evaluate_with_context(
+                    context.catalog,
+                    context.store,
+                    &binding,
+                    observer,
+                    AdjacencyReadMemory {
+                        budget_bytes: context.memory_account.budget_bytes().get(),
+                        account: Some(context.memory_account),
+                    },
+                    context.task_context,
+                )?
+            {
+                continue;
+            }
+            let binding = if has_unprojected {
+                let record = binding
+                    .nodes
+                    .get(spec.variable)
+                    .expect("resident node slot");
+                let projected =
+                    hawdb_core::ids::project_node_record_ref(record, &required_properties);
+                node_binding_shared(
+                    &variable_key,
+                    NodeRecord {
+                        id: projected.id,
+                        labels: projected.labels,
+                        properties: projected.properties,
+                    },
+                )
+            } else {
+                binding
+            };
+            if batch.push(binding, emit)? == BatchControl::Stop {
+                control = ScanControl::Stop;
+                break;
+            }
+            emitted = emitted.saturating_add(1);
+            if batch.is_full() && batch.emit(emit)? == BatchControl::Stop {
+                control = ScanControl::Stop;
+                break;
+            }
+            if context.execution_limit.is_reached(emitted) {
+                control = ScanControl::Stop;
+                break;
+            }
+        }
+        if batch.emit(emit)? == BatchControl::Stop {
+            return Ok(BatchControl::Stop);
+        }
+        return Ok(if control == ScanControl::Stop {
+            BatchControl::Stop
+        } else {
+            BatchControl::Continue
+        });
+    }
     let small_projection = SmallBorrowedProjection::new(spec.items);
     let prepared = PreparedProjectionExpressions::new(
         spec.items,
@@ -908,26 +1032,17 @@ pub fn stream_node_projection_scan_batches_filtered(
         observer,
     )?;
     let graph = context.expression_graph(observer);
-    let prepared_spec_predicate = spec.predicate.map(|predicate| {
-        crate::expression::PreparedPredicate::with_memory_account(
-            predicate,
-            context.catalog,
-            Some(context.memory_account),
-        )
-    });
-    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(spec.variable);
-    let mut visit = |node: ProjectedNodeRecord| {
+    let mut visit_binding = |binding: Binding| {
         runtime_checkpoint(context.task_context)?;
         visited = visited.saturating_add(1);
-        let node = NodeRecord {
-            id: node.id,
-            labels: node.labels,
-            properties: node.properties,
-        };
-        if exact_label.is_none() && !node_matches_label_pattern(&node, label_ids.as_deref()) {
+        if exact_label.is_none()
+            && binding
+                .nodes
+                .get(spec.variable)
+                .is_some_and(|node| !node_matches_label_pattern(node, label_ids.as_deref()))
+        {
             return Ok(ScanControl::Continue);
         }
-        let binding = node_binding_shared(&variable_key, node);
         if let Some(predicate) = prepared_spec_predicate.as_ref()
             && !predicate.evaluate_with_context(
                 context.catalog,
@@ -1058,6 +1173,40 @@ pub fn stream_node_projection_scan_batches_filtered(
         } else {
             ScanControl::Continue
         })
+    };
+    if let Some(shared_scan) = resident_shared_scan.take() {
+        observer.record_scan_pruning_report(shared_scan.report.clone());
+        let mut control = ScanControl::Continue;
+        // Borrow immutable resident NodeRecord handles directly when both the
+        // predicate and all projections are allow-listed to read only projected
+        // fields of `spec.variable`, avoiding per-row `project_node_record_ref`
+        // clones before filtering/projection (#2341).
+        for node in shared_scan.nodes {
+            let record = node.as_record();
+            let input_bytes =
+                projected_node_binding_memory_bytes(spec.variable, record, &required_properties);
+            let _input_memory = context.memory_account.reserve(input_bytes)?;
+            control = visit_binding(node_binding_resident(&variable_key, node))?;
+            if control == ScanControl::Stop {
+                break;
+            }
+        }
+        if batch.emit(emit)? == BatchControl::Stop {
+            return Ok(BatchControl::Stop);
+        }
+        return Ok(if control == ScanControl::Stop {
+            BatchControl::Stop
+        } else {
+            BatchControl::Continue
+        });
+    }
+    let mut visit = |node: ProjectedNodeRecord| {
+        let node = NodeRecord {
+            id: node.id,
+            labels: node.labels,
+            properties: node.properties,
+        };
+        visit_binding(node_binding_shared(&variable_key, node))
     };
     if let Some(scan) = resident_scan {
         observer.record_scan_pruning_report(scan.report.clone());
@@ -2260,6 +2409,201 @@ fn node_binding_shared(variable: &std::sync::Arc<str>, node: NodeRecord) -> Bind
     }
 }
 
+fn node_binding_resident(
+    variable: &std::sync::Arc<str>,
+    node: hawdb_core::ids::SharedNodeRecord,
+) -> Binding {
+    Binding {
+        values: BTreeMap::new(),
+        nodes: GraphSlots::singleton_resident(std::sync::Arc::clone(variable), node.into_raw_arc()),
+        relationships: GraphSlots::new(),
+    }
+}
+
+/// Returns `true` only when `expression` provably reads exclusively `id`,
+/// `labels`, or properties in `required_properties` from `scan_variable`, so
+/// evaluating it against an immutable resident `NodeRecord` cannot observe
+/// unprojected properties (#2341).
+fn expr_reads_only_projected_node_fields(
+    expression: &ProjectionExpression,
+    scan_variable: &str,
+    required_properties: &BTreeSet<String>,
+) -> bool {
+    match expression {
+        ProjectionExpression::Property { variable, property }
+        | ProjectionExpression::DatePart {
+            variable, property, ..
+        }
+        | ProjectionExpression::DefaultIfNullOrEq {
+            variable, property, ..
+        }
+        | ProjectionExpression::DefaultIfNull {
+            variable, property, ..
+        }
+        | ProjectionExpression::CasePropertyNotNullOrEq {
+            variable, property, ..
+        }
+        | ProjectionExpression::CasePropertyEqualsRank {
+            variable, property, ..
+        }
+        | ProjectionExpression::CaseLowerPropertyDefault {
+            variable, property, ..
+        } => variable == scan_variable && required_properties.contains(property),
+        ProjectionExpression::CaseCoalesceDifferenceFloorZero { variable, terms } => {
+            variable == scan_variable
+                && terms
+                    .iter()
+                    .all(|term| required_properties.contains(&term.property))
+        }
+        ProjectionExpression::Id { variable } | ProjectionExpression::Label { variable, .. } => {
+            variable == scan_variable
+        }
+        ProjectionExpression::Literal(_) => true,
+        ProjectionExpression::Coalesce(expressions)
+        | ProjectionExpression::List(expressions)
+        | ProjectionExpression::ListFunction {
+            arguments: expressions,
+            ..
+        }
+        | ProjectionExpression::StringFunction {
+            arguments: expressions,
+            ..
+        }
+        | ProjectionExpression::TemporalFunction {
+            arguments: expressions,
+            ..
+        } => expressions.iter().all(|expr| {
+            expr_reads_only_projected_node_fields(expr, scan_variable, required_properties)
+        }),
+        ProjectionExpression::MapLiteral(entries) => entries.iter().all(|(_, expr)| {
+            expr_reads_only_projected_node_fields(expr, scan_variable, required_properties)
+        }),
+        ProjectionExpression::VectorDistance { left, right, .. }
+        | ProjectionExpression::Binary { left, right, .. }
+        | ProjectionExpression::ListIndex {
+            list: left,
+            index: right,
+        } => {
+            expr_reads_only_projected_node_fields(left, scan_variable, required_properties)
+                && expr_reads_only_projected_node_fields(right, scan_variable, required_properties)
+        }
+        ProjectionExpression::JsonString { expression, .. }
+        | ProjectionExpression::JsonValue { expression, .. }
+        | ProjectionExpression::Left { expression, .. }
+        | ProjectionExpression::Lower(expression)
+        | ProjectionExpression::Not(expression)
+        | ProjectionExpression::IsNull { expression, .. }
+        | ProjectionExpression::Conversion {
+            argument: expression,
+            ..
+        }
+        | ProjectionExpression::PropertyAccess { expression, .. }
+        | ProjectionExpression::NumericFunction {
+            argument: expression,
+            ..
+        } => expr_reads_only_projected_node_fields(expression, scan_variable, required_properties),
+        ProjectionExpression::ListSlice { list, start, end } => {
+            expr_reads_only_projected_node_fields(list, scan_variable, required_properties)
+                && start.as_deref().is_none_or(|expr| {
+                    expr_reads_only_projected_node_fields(expr, scan_variable, required_properties)
+                })
+                && end.as_deref().is_none_or(|expr| {
+                    expr_reads_only_projected_node_fields(expr, scan_variable, required_properties)
+                })
+        }
+        ProjectionExpression::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            operand.as_deref().is_none_or(|expr| {
+                expr_reads_only_projected_node_fields(expr, scan_variable, required_properties)
+            }) && branches.iter().all(|(condition, result)| {
+                expr_reads_only_projected_node_fields(condition, scan_variable, required_properties)
+                    && expr_reads_only_projected_node_fields(
+                        result,
+                        scan_variable,
+                        required_properties,
+                    )
+            }) && otherwise.as_deref().is_none_or(|expr| {
+                expr_reads_only_projected_node_fields(expr, scan_variable, required_properties)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` only when `predicate` provably reads exclusively `id`,
+/// `labels`, or properties in `required_properties` from `scan_variable`
+/// (#2341).
+fn predicate_reads_only_projected_node_fields(
+    predicate: &Predicate,
+    scan_variable: &str,
+    required_properties: &BTreeSet<String>,
+) -> bool {
+    match predicate {
+        Predicate::And(predicates) | Predicate::Or(predicates) => predicates.iter().all(|pred| {
+            predicate_reads_only_projected_node_fields(pred, scan_variable, required_properties)
+        }),
+        Predicate::Not(predicate) => predicate_reads_only_projected_node_fields(
+            predicate,
+            scan_variable,
+            required_properties,
+        ),
+        Predicate::ConstantBool(_) => true,
+        Predicate::IdEq { variable, .. }
+        | Predicate::IdNotEq { variable, .. }
+        | Predicate::IdCompare { variable, .. }
+        | Predicate::IdIn { variable, .. } => variable == scan_variable,
+        Predicate::PropertyEq {
+            variable, property, ..
+        }
+        | Predicate::PropertyNotEq {
+            variable, property, ..
+        }
+        | Predicate::PropertyCompare {
+            variable, property, ..
+        }
+        | Predicate::PropertyListContains {
+            variable, property, ..
+        }
+        | Predicate::PropertyListContainsLower {
+            variable, property, ..
+        }
+        | Predicate::PropertyContains {
+            variable, property, ..
+        }
+        | Predicate::PropertyStartsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyEndsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyRegexMatch {
+            variable, property, ..
+        }
+        | Predicate::PropertyIsNull { variable, property }
+        | Predicate::PropertyIsNotNull { variable, property }
+        | Predicate::PropertyIn {
+            variable, property, ..
+        } => variable == scan_variable && required_properties.contains(property),
+        Predicate::ExpressionEq { expression, value }
+        | Predicate::ExpressionNotEq { expression, value }
+        | Predicate::ExpressionCompare {
+            expression, value, ..
+        }
+        | Predicate::ExpressionContains { expression, value } => {
+            expr_reads_only_projected_node_fields(expression, scan_variable, required_properties)
+                && expr_reads_only_projected_node_fields(value, scan_variable, required_properties)
+        }
+        Predicate::ExpressionRegexMatch { expression, .. }
+        | Predicate::ExpressionIn { expression, .. } => {
+            expr_reads_only_projected_node_fields(expression, scan_variable, required_properties)
+        }
+        Predicate::RelationshipExists { .. } | Predicate::BoundRelationshipExists { .. } => false,
+    }
+}
+
 pub(crate) fn exact_scan_label_id(catalog: &Catalog, label: &str) -> Option<Option<LabelId>> {
     if label.is_empty() {
         return Some(None);
@@ -2917,5 +3261,554 @@ mod tests {
             drop(collected);
             assert_eq!(ledger.snapshot().used_bytes, 0);
         }
+    }
+
+    #[test]
+    fn resident_shared_projection_scan_isolates_unprojected_properties_and_enforces_budget() {
+        use std::sync::Arc;
+
+        struct WrapNode(NodeRecord);
+        impl AsRef<NodeRecord> for WrapNode {
+            fn as_ref(&self) -> &NodeRecord {
+                &self.0
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let n1 = Arc::new(WrapNode(NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([person]),
+            properties: BTreeMap::from([("id".to_string(), Value::Int(1))]),
+        }));
+        let n2 = Arc::new(WrapNode(NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([person]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::Int(2)),
+                ("secret".to_string(), Value::String("hidden".to_string())),
+            ]),
+        }));
+        let store = crate::batch::tests::store::ReadFixture {
+            shared_nodes: vec![
+                hawdb_core::ids::SharedNodeRecord::from_shared(Arc::clone(&n1)),
+                hawdb_core::ids::SharedNodeRecord::from_shared(Arc::clone(&n2)),
+            ],
+            ..Default::default()
+        };
+        let req = vec!["id".to_string()];
+        let access = NodeProjectionAccess::LabelScan;
+
+        // 1. All-projected node shares exact snapshot pointer; strict-subset
+        //    node falls back to projected copy and never leaks "secret".
+        let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let memory_account = ledger.account(crate::QueryMemoryClass::ExternalRead, "scan", budget);
+        let batch_account =
+            ledger.account(crate::QueryMemoryClass::PipelineBatch, "scan out", budget);
+        let mut collected = Vec::new();
+        stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable: "p",
+                label: "Person",
+                access: &access,
+                required_properties: &req,
+                predicate: None,
+                items: &[],
+            },
+            NodeScanContext {
+                catalog: &catalog,
+                store: &store,
+                execution_limit: ExecutionLimit::unlimited(),
+                memory_budget: budget,
+                memory_account: &memory_account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            },
+            &NoopExecutionObserver,
+            None,
+            &mut |batch| {
+                collected.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("shared projection scan");
+        assert_eq!(collected.len(), 2);
+        let p1 = collected[0].nodes.get("p").expect("node 1");
+        let p2 = collected[1].nodes.get("p").expect("node 2");
+        assert!(
+            std::ptr::eq(p1, &n1.0),
+            "fully-projected node shares snapshot"
+        );
+        assert!(!std::ptr::eq(p2, &n2.0), "strict-subset node must copy");
+        assert!(
+            !p2.properties.contains_key("secret"),
+            "unprojected property must not leak"
+        );
+        assert_eq!(p2.properties.get("id"), Some(&Value::Int(2)));
+        drop(collected);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Tight memory budget fails closed and returns used_bytes to 0.
+        let tight = std::num::NonZeroUsize::new(64).unwrap();
+        let tight_ledger = crate::QueryMemoryLedger::new(tight);
+        let tight_mem = tight_ledger.account(crate::QueryMemoryClass::ExternalRead, "scan", tight);
+        let tight_batch =
+            tight_ledger.account(crate::QueryMemoryClass::PipelineBatch, "scan out", tight);
+        let err = stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable: "p",
+                label: "Person",
+                access: &access,
+                required_properties: &req,
+                predicate: None,
+                items: &[],
+            },
+            NodeScanContext {
+                catalog: &catalog,
+                store: &store,
+                execution_limit: ExecutionLimit::unlimited(),
+                memory_budget: tight,
+                memory_account: &tight_mem,
+                batch_memory_budget: tight,
+                batch_memory_account: &tight_batch,
+                batch_rows: 16,
+                task_context: None,
+            },
+            &NoopExecutionObserver,
+            None,
+            &mut |_| Ok(BatchControl::Continue),
+        );
+        assert!(err.is_err());
+        assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn resident_shared_predicate_whole_node_filters_before_projecting_and_isolates_properties() {
+        use std::sync::Arc;
+
+        struct WrapNode(NodeRecord);
+        impl AsRef<NodeRecord> for WrapNode {
+            fn as_ref(&self) -> &NodeRecord {
+                &self.0
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let n1 = Arc::new(WrapNode(NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([person]),
+            properties: BTreeMap::from([("id".to_string(), Value::Int(1))]),
+        }));
+        let n2 = Arc::new(WrapNode(NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([person]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::Int(2)),
+                ("secret".to_string(), Value::String("hidden".to_string())),
+            ]),
+        }));
+        let n3 = Arc::new(WrapNode(NodeRecord {
+            id: NodeId(0),
+            labels: BTreeSet::from([person]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::Int(0)),
+                ("secret".to_string(), Value::String("filtered".to_string())),
+            ]),
+        }));
+        let raw_nodes = vec![n1.0.clone(), n2.0.clone(), n3.0.clone()];
+        let shared_nodes = vec![
+            hawdb_core::ids::SharedNodeRecord::from_shared(Arc::clone(&n1)),
+            hawdb_core::ids::SharedNodeRecord::from_shared(Arc::clone(&n2)),
+            hawdb_core::ids::SharedNodeRecord::from_shared(Arc::clone(&n3)),
+        ];
+        let req = vec!["id".to_string()];
+        let access = NodeProjectionAccess::LabelScan;
+
+        // 1. Projected-only predicate takes resident shared scan (empty `nodes`):
+        //    matching all-projected row keeps exact pointer, matching strict-subset
+        //    row strips unprojected property, and filtered row is dropped before copy.
+        let shared_only_store = crate::batch::tests::store::ReadFixture {
+            shared_nodes: shared_nodes.clone(),
+            ..Default::default()
+        };
+        let predicate = Predicate::PropertyCompare {
+            variable: "p".to_string(),
+            property: "id".to_string(),
+            op: ComparisonOp::Gte,
+            value: Value::Int(1),
+        };
+        let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let memory_account = ledger.account(crate::QueryMemoryClass::ExternalRead, "scan", budget);
+        let batch_account =
+            ledger.account(crate::QueryMemoryClass::PipelineBatch, "scan out", budget);
+        let mut collected = Vec::new();
+        stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable: "p",
+                label: "Person",
+                access: &access,
+                required_properties: &req,
+                predicate: Some(&predicate),
+                items: &[],
+            },
+            NodeScanContext {
+                catalog: &catalog,
+                store: &shared_only_store,
+                execution_limit: ExecutionLimit::unlimited(),
+                memory_budget: budget,
+                memory_account: &memory_account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            },
+            &NoopExecutionObserver,
+            None,
+            &mut |batch| {
+                collected.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("shared whole-node predicate scan");
+        assert_eq!(collected.len(), 2);
+        let p1 = collected[0].nodes.get("p").expect("node 1");
+        let p2 = collected[1].nodes.get("p").expect("node 2");
+        assert!(std::ptr::eq(p1, &n1.0));
+        assert!(!std::ptr::eq(p2, &n2.0));
+        assert!(!p2.properties.contains_key("secret"));
+        assert_eq!(p2.properties.get("id"), Some(&Value::Int(2)));
+        drop(collected);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Non-pushable predicate reading unprojected `secret` must fall back
+        //    to `resident_scan` so `prepared_spec_predicate` sees only projected
+        //    properties (0 rows match instead of leaking `n2`).
+        let fallback_store = crate::batch::tests::store::ReadFixture {
+            nodes: raw_nodes,
+            shared_nodes,
+            ..Default::default()
+        };
+        let secret_eq_hidden = Predicate::ExpressionEq {
+            expression: ProjectionExpression::Property {
+                variable: "p".to_string(),
+                property: "secret".to_string(),
+            },
+            value: ProjectionExpression::Literal(Value::String("hidden".to_string())),
+        };
+        let mut collected = Vec::new();
+        stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable: "p",
+                label: "Person",
+                access: &access,
+                required_properties: &req,
+                predicate: Some(&secret_eq_hidden),
+                items: &[],
+            },
+            NodeScanContext {
+                catalog: &catalog,
+                store: &fallback_store,
+                execution_limit: ExecutionLimit::unlimited(),
+                memory_budget: budget,
+                memory_account: &memory_account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            },
+            &NoopExecutionObserver,
+            None,
+            &mut |batch| {
+                collected.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("fallback whole-node predicate scan");
+        assert!(
+            collected.is_empty(),
+            "unprojected property leaked into non-pushable predicate"
+        );
+        drop(collected);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn resident_shared_projected_items_with_predicate_and_post_filter() {
+        use std::sync::Arc;
+
+        struct WrapNode(NodeRecord);
+        impl AsRef<NodeRecord> for WrapNode {
+            fn as_ref(&self) -> &NodeRecord {
+                &self.0
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let make = |id: i64, score: i64| {
+            Arc::new(WrapNode(NodeRecord {
+                id: NodeId(id as u64),
+                labels: BTreeSet::from([person]),
+                properties: BTreeMap::from([
+                    ("id".to_string(), Value::Int(id)),
+                    ("score".to_string(), Value::Int(score)),
+                    ("secret".to_string(), Value::String(format!("s-{id}"))),
+                ]),
+            }))
+        };
+        let store = crate::batch::tests::store::ReadFixture {
+            shared_nodes: vec![
+                hawdb_core::ids::SharedNodeRecord::from_shared(make(1, 20)),
+                hawdb_core::ids::SharedNodeRecord::from_shared(make(2, 80)),
+                hawdb_core::ids::SharedNodeRecord::from_shared(make(3, 95)),
+            ],
+            ..Default::default()
+        };
+        let req = vec!["id".to_string(), "score".to_string()];
+        let predicate = Predicate::PropertyCompare {
+            variable: "p".to_string(),
+            property: "score".to_string(),
+            op: ComparisonOp::Gt,
+            value: Value::Int(50),
+        };
+        let items = vec![
+            Projection {
+                name: "id".to_string(),
+                expression: ProjectionExpression::Property {
+                    variable: "p".to_string(),
+                    property: "id".to_string(),
+                },
+            },
+            Projection {
+                name: "tier".to_string(),
+                expression: ProjectionExpression::Case {
+                    operand: None,
+                    branches: vec![(
+                        ProjectionExpression::Binary {
+                            left: Box::new(ProjectionExpression::Property {
+                                variable: "p".to_string(),
+                                property: "score".to_string(),
+                            }),
+                            op: hawdb_plan_cypher::ScalarBinaryOp::Gte,
+                            right: Box::new(ProjectionExpression::Literal(Value::Int(90))),
+                        },
+                        ProjectionExpression::Literal(Value::String("top".to_string())),
+                    )],
+                    otherwise: Some(Box::new(ProjectionExpression::Literal(Value::String(
+                        "mid".to_string(),
+                    )))),
+                },
+            },
+        ];
+        let access = NodeProjectionAccess::LabelScan;
+        let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let memory_account = ledger.account(crate::QueryMemoryClass::ExternalRead, "scan", budget);
+        let batch_account =
+            ledger.account(crate::QueryMemoryClass::PipelineBatch, "scan out", budget);
+        let mut collected = Vec::new();
+        let mut post_filter =
+            |binding: &Binding| Ok(binding.values.get("id") != Some(&Value::Int(2)));
+        stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable: "p",
+                label: "Person",
+                access: &access,
+                required_properties: &req,
+                predicate: Some(&predicate),
+                items: &items,
+            },
+            NodeScanContext {
+                catalog: &catalog,
+                store: &store,
+                execution_limit: ExecutionLimit::unlimited(),
+                memory_budget: budget,
+                memory_account: &memory_account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            },
+            &NoopExecutionObserver,
+            Some(&mut post_filter),
+            &mut |batch| {
+                collected.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("shared projected items scan");
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].values.get("id"), Some(&Value::Int(3)));
+        assert_eq!(
+            collected[0].values.get("tier"),
+            Some(&Value::String("top".to_string()))
+        );
+        assert!(!collected[0].values.contains_key("secret"));
+        assert!(collected[0].nodes.is_empty());
+        drop(collected);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn projected_field_allow_list_rejects_unprojected_and_whole_node_expressions() {
+        use std::sync::Arc;
+
+        struct WrapNode(NodeRecord);
+        impl AsRef<NodeRecord> for WrapNode {
+            fn as_ref(&self) -> &NodeRecord {
+                &self.0
+            }
+        }
+
+        let req = BTreeSet::from(["id".to_string(), "score".to_string()]);
+        let allowed_expr = ProjectionExpression::PropertyAccess {
+            expression: Box::new(ProjectionExpression::MapLiteral(vec![(
+                "k".to_string(),
+                ProjectionExpression::Property {
+                    variable: "p".to_string(),
+                    property: "id".to_string(),
+                },
+            )])),
+            key: "k".to_string(),
+        };
+        assert!(expr_reads_only_projected_node_fields(
+            &allowed_expr,
+            "p",
+            &req
+        ));
+        assert!(expr_reads_only_projected_node_fields(
+            &ProjectionExpression::Label {
+                function: hawdb_core::LabelFunction::Labels,
+                variable: "p".to_string(),
+            },
+            "p",
+            &req
+        ));
+        for rejected in [
+            ProjectionExpression::Property {
+                variable: "p".to_string(),
+                property: "secret".to_string(),
+            },
+            ProjectionExpression::Property {
+                variable: "other".to_string(),
+                property: "id".to_string(),
+            },
+            ProjectionExpression::Variable {
+                variable: "p".to_string(),
+            },
+            ProjectionExpression::List(vec![ProjectionExpression::Variable {
+                variable: "p".to_string(),
+            }]),
+            ProjectionExpression::PropertyAccess {
+                expression: Box::new(ProjectionExpression::Variable {
+                    variable: "p".to_string(),
+                }),
+                key: "secret".to_string(),
+            },
+        ] {
+            assert!(!expr_reads_only_projected_node_fields(&rejected, "p", &req));
+        }
+        assert!(predicate_reads_only_projected_node_fields(
+            &Predicate::IdEq {
+                variable: "p".to_string(),
+                value: Value::Int(1),
+            },
+            "p",
+            &req
+        ));
+        for rejected in [
+            Predicate::PropertyEq {
+                variable: "p".to_string(),
+                property: "secret".to_string(),
+                value: Value::String("x".to_string()),
+            },
+            Predicate::RelationshipExists {
+                variable: "p".to_string(),
+                rel_type: "KNOWS".to_string(),
+                direction: RelationshipDirection::Outgoing,
+                target_label: "Person".to_string(),
+            },
+            Predicate::BoundRelationshipExists {
+                source_variable: "p".to_string(),
+                rel_type: "KNOWS".to_string(),
+                direction: RelationshipDirection::Outgoing,
+                target_variable: "q".to_string(),
+            },
+        ] {
+            assert!(!predicate_reads_only_projected_node_fields(
+                &rejected, "p", &req
+            ));
+        }
+
+        // Verify fallback for `List([Variable("p")])` hides unprojected `secret`.
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let node = NodeRecord {
+            id: NodeId(7),
+            labels: BTreeSet::from([person]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::Int(7)),
+                ("secret".to_string(), Value::String("hidden".to_string())),
+            ]),
+        };
+        let store = crate::batch::tests::store::ReadFixture {
+            nodes: vec![node.clone()],
+            shared_nodes: vec![hawdb_core::ids::SharedNodeRecord::from_shared(Arc::new(
+                WrapNode(node),
+            ))],
+            ..Default::default()
+        };
+        let items = vec![Projection {
+            name: "wrapped".to_string(),
+            expression: ProjectionExpression::List(vec![ProjectionExpression::Variable {
+                variable: "p".to_string(),
+            }]),
+        }];
+        let req_vec = vec!["id".to_string()];
+        let access = NodeProjectionAccess::LabelScan;
+        let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let memory_account = ledger.account(crate::QueryMemoryClass::ExternalRead, "scan", budget);
+        let batch_account =
+            ledger.account(crate::QueryMemoryClass::PipelineBatch, "scan out", budget);
+        let mut collected = Vec::new();
+        stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable: "p",
+                label: "Person",
+                access: &access,
+                required_properties: &req_vec,
+                predicate: None,
+                items: &items,
+            },
+            NodeScanContext {
+                catalog: &catalog,
+                store: &store,
+                execution_limit: ExecutionLimit::unlimited(),
+                memory_budget: budget,
+                memory_account: &memory_account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            },
+            &NoopExecutionObserver,
+            None,
+            &mut |batch| {
+                collected.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("fallback list-of-variable scan");
+        assert_eq!(collected.len(), 1);
+        let rendered = format!("{:?}", collected[0].values.get("wrapped"));
+        assert!(!rendered.contains("hidden"), "unprojected property leaked");
+        drop(collected);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

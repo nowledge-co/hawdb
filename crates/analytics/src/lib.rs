@@ -216,19 +216,15 @@ impl<'a> NodeIndexLookup<'a> {
     }
 }
 
-enum UndirectedNeighborIndexes<'a> {
-    Projected(std::iter::Copied<std::slice::Iter<'a, usize>>),
-    Materialized(std::iter::Copied<std::collections::btree_set::Iter<'a, usize>>),
+struct UndirectedCsr {
+    offsets: Vec<usize>,
+    neighbors: Vec<usize>,
 }
 
-impl Iterator for UndirectedNeighborIndexes<'_> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Projected(iter) => iter.next(),
-            Self::Materialized(iter) => iter.next(),
-        }
+impl UndirectedCsr {
+    #[inline]
+    fn row(&self, index: usize) -> &[usize] {
+        &self.neighbors[self.offsets[index]..self.offsets[index + 1]]
     }
 }
 
@@ -942,40 +938,47 @@ impl ProjectedGraph {
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<Self> {
         algorithm_checkpoint(task_context)?;
-        let nodes = assignments
+        #[cfg(debug_assertions)]
+        {
+            let original_positions = self
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (*node, index))
+                .collect::<BTreeMap<_, _>>();
+            for assignment in assignments {
+                debug_assert!(original_positions.contains_key(&assignment.node));
+            }
+        }
+        let mut nodes: Vec<_> = assignments
             .iter()
             .map(|assignment| assignment.community)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let node_positions = nodes
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let node_count = nodes.len();
+        let assignment_positions: Vec<usize> = assignments
             .iter()
-            .enumerate()
-            .map(|(index, node)| (*node, index))
-            .collect::<BTreeMap<_, _>>();
-        let original_positions = self
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| (*node, index))
-            .collect::<BTreeMap<_, _>>();
-        let mut adjacency = vec![Vec::new(); nodes.len()];
-        let mut incoming = self
-            .layout
-            .stores_incoming()
-            .then(|| vec![Vec::new(); nodes.len()]);
+            .map(|assignment| {
+                nodes
+                    .binary_search(&assignment.community)
+                    .expect("community present in deduplicated nodes")
+            })
+            .collect();
 
-        let mut add_edge = |source: usize, target: usize| {
-            let source_community = assignments[source].community;
-            let target_community = assignments[target].community;
-            if source_community == target_community {
+        let store_incoming = self.layout.stores_incoming();
+        let mut offsets = vec![0usize; node_count + 1];
+        let mut incoming_offsets = store_incoming.then(|| vec![0usize; node_count + 1]);
+
+        let mut count_edge = |source: usize, target: usize| {
+            let source_position = assignment_positions[source];
+            let target_position = assignment_positions[target];
+            if source_position == target_position {
                 return;
             }
-            let source_position = node_positions[&source_community];
-            let target_position = node_positions[&target_community];
-            adjacency[source_position].push(target_position);
-            if let Some(incoming) = incoming.as_mut() {
-                incoming[target_position].push(source_position);
+            offsets[source_position + 1] += 1;
+            if let Some(in_offsets) = incoming_offsets.as_mut() {
+                in_offsets[target_position + 1] += 1;
             }
         };
         if self.layout == ProjectionLayout::Incoming {
@@ -983,7 +986,7 @@ impl ProjectedGraph {
                 algorithm_checkpoint_periodically(task_context, target)?;
                 for (edge_ordinal, source) in self.incoming_source_indexes(target).enumerate() {
                     algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
-                    add_edge(source, target);
+                    count_edge(source, target);
                 }
             }
         } else {
@@ -991,18 +994,58 @@ impl ProjectedGraph {
                 algorithm_checkpoint_periodically(task_context, source)?;
                 for (edge_ordinal, target) in self.outgoing_target_indexes(source).enumerate() {
                     algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
-                    add_edge(source, target);
+                    count_edge(source, target);
                 }
             }
         }
-        for assignment in assignments {
-            debug_assert!(original_positions.contains_key(&assignment.node));
+
+        let target_count = prefix_sum_offsets(&mut offsets);
+        let mut targets = vec![0usize; target_count];
+        let mut incoming_sources = incoming_offsets
+            .as_mut()
+            .map(|in_offsets| vec![0usize; prefix_sum_offsets(in_offsets)]);
+
+        let mut fill_edge = |source: usize, target: usize| {
+            let source_position = assignment_positions[source];
+            let target_position = assignment_positions[target];
+            if source_position == target_position {
+                return;
+            }
+            let out_slot = offsets[source_position];
+            targets[out_slot] = target_position;
+            offsets[source_position] = out_slot + 1;
+            if let (Some(in_offsets), Some(in_sources)) =
+                (incoming_offsets.as_mut(), incoming_sources.as_mut())
+            {
+                let in_slot = in_offsets[target_position];
+                in_sources[in_slot] = source_position;
+                in_offsets[target_position] = in_slot + 1;
+            }
+        };
+        if self.layout == ProjectionLayout::Incoming {
+            for target in 0..self.nodes.len() {
+                algorithm_checkpoint_periodically(task_context, target)?;
+                for (edge_ordinal, source) in self.incoming_source_indexes(target).enumerate() {
+                    algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
+                    fill_edge(source, target);
+                }
+            }
+        } else {
+            for source in 0..self.nodes.len() {
+                algorithm_checkpoint_periodically(task_context, source)?;
+                for (edge_ordinal, target) in self.outgoing_target_indexes(source).enumerate() {
+                    algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
+                    fill_edge(source, target);
+                }
+            }
         }
-        let (offsets, targets) = build_compressed_adjacency(adjacency);
-        let (incoming_offsets, incoming_sources) = incoming
-            .map(build_compressed_adjacency)
-            .map(|(offsets, sources)| (Some(offsets), Some(sources)))
-            .unwrap_or((None, None));
+
+        finalize_csr(node_count, &mut offsets, &mut targets);
+        if let (Some(in_offsets), Some(in_sources)) =
+            (incoming_offsets.as_mut(), incoming_sources.as_mut())
+        {
+            finalize_csr(node_count, in_offsets, in_sources);
+        }
         let edge_count = if self.layout == ProjectionLayout::Undirected {
             let mut edge_count = 0usize;
             for source in 0..nodes.len() {
@@ -1057,59 +1100,91 @@ impl ProjectedGraph {
     fn undirected_adjacency(
         &self,
         task_context: Option<&RuntimeTaskContext>,
-    ) -> Result<Vec<BTreeSet<usize>>> {
-        let mut adjacency = vec![BTreeSet::new(); self.nodes.len()];
+    ) -> Result<UndirectedCsr> {
+        let node_count = self.nodes.len();
+        let mut offsets = vec![0usize; node_count + 1];
         if self.layout == ProjectionLayout::Incoming {
-            for target in 0..self.nodes.len() {
+            for target in 0..node_count {
                 algorithm_checkpoint_periodically(task_context, target)?;
                 for (edge_ordinal, source) in self.incoming_source_indexes(target).enumerate() {
                     algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
                     if source == target {
                         continue;
                     }
-                    adjacency[source].insert(target);
-                    adjacency[target].insert(source);
+                    offsets[source + 1] += 1;
+                    offsets[target + 1] += 1;
                 }
             }
-            return Ok(adjacency);
-        }
-        for source in 0..self.nodes.len() {
-            algorithm_checkpoint_periodically(task_context, source)?;
-            for (edge_ordinal, target) in self.outgoing_target_indexes(source).enumerate() {
-                algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
-                if source == target {
-                    continue;
+        } else {
+            for source in 0..node_count {
+                algorithm_checkpoint_periodically(task_context, source)?;
+                for (edge_ordinal, target) in self.outgoing_target_indexes(source).enumerate() {
+                    algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
+                    if source == target {
+                        continue;
+                    }
+                    offsets[source + 1] += 1;
+                    offsets[target + 1] += 1;
                 }
-                adjacency[source].insert(target);
-                adjacency[target].insert(source);
             }
         }
-        Ok(adjacency)
+        let total = prefix_sum_offsets(&mut offsets);
+        let mut neighbors = vec![0usize; total];
+        if self.layout == ProjectionLayout::Incoming {
+            for target in 0..node_count {
+                algorithm_checkpoint_periodically(task_context, target)?;
+                for (edge_ordinal, source) in self.incoming_source_indexes(target).enumerate() {
+                    algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
+                    if source == target {
+                        continue;
+                    }
+                    let source_slot = offsets[source];
+                    neighbors[source_slot] = target;
+                    offsets[source] = source_slot + 1;
+                    let target_slot = offsets[target];
+                    neighbors[target_slot] = source;
+                    offsets[target] = target_slot + 1;
+                }
+            }
+        } else {
+            for source in 0..node_count {
+                algorithm_checkpoint_periodically(task_context, source)?;
+                for (edge_ordinal, target) in self.outgoing_target_indexes(source).enumerate() {
+                    algorithm_checkpoint_periodically(task_context, edge_ordinal)?;
+                    if source == target {
+                        continue;
+                    }
+                    let source_slot = offsets[source];
+                    neighbors[source_slot] = target;
+                    offsets[source] = source_slot + 1;
+                    let target_slot = offsets[target];
+                    neighbors[target_slot] = source;
+                    offsets[target] = target_slot + 1;
+                }
+            }
+        }
+        finalize_csr(node_count, &mut offsets, &mut neighbors);
+        Ok(UndirectedCsr { offsets, neighbors })
     }
 
+    #[inline]
     fn undirected_neighbor_indexes<'a>(
         &'a self,
         index: usize,
-        materialized: Option<&'a [BTreeSet<usize>]>,
-    ) -> UndirectedNeighborIndexes<'a> {
+        materialized: Option<&'a UndirectedCsr>,
+    ) -> &'a [usize] {
         if self.layout == ProjectionLayout::Undirected {
-            return UndirectedNeighborIndexes::Projected(
-                self.targets[self.offsets[index]..self.offsets[index + 1]]
-                    .iter()
-                    .copied(),
-            );
+            return &self.targets[self.offsets[index]..self.offsets[index + 1]];
         }
-        UndirectedNeighborIndexes::Materialized(
-            materialized.expect("directed projection requires an undirected view")[index]
-                .iter()
-                .copied(),
-        )
+        materialized
+            .expect("directed projection requires an undirected view")
+            .row(index)
     }
 }
 
 struct ResidentEdgeSource<'a> {
     graph: &'a ProjectedGraph,
-    materialized: Option<Vec<BTreeSet<usize>>>,
+    materialized: Option<UndirectedCsr>,
 }
 
 impl AnalyticsEdgeSource for ResidentEdgeSource<'_> {
@@ -1123,9 +1198,9 @@ impl AnalyticsEdgeSource for ResidentEdgeSource<'_> {
             self.graph.nodes.binary_search(&node).map_err(|_| {
                 HawDBError::Execution("resident analytics lost node identity".into())
             })?;
-        for target in self
+        for &target in self
             .graph
-            .undirected_neighbor_indexes(index, self.materialized.as_deref())
+            .undirected_neighbor_indexes(index, self.materialized.as_ref())
         {
             visitor(self.graph.nodes[target])?;
         }
@@ -1135,7 +1210,7 @@ impl AnalyticsEdgeSource for ResidentEdgeSource<'_> {
 
 struct ResidentAdjacency<'a> {
     graph: &'a ProjectedGraph,
-    materialized: Option<Vec<BTreeSet<usize>>>,
+    materialized: Option<UndirectedCsr>,
     undirected: bool,
 }
 
@@ -1147,12 +1222,14 @@ impl GraphAdjacency for ResidentAdjacency<'_> {
     fn read_neighbors(&self, index: usize, neighbors: &mut Vec<usize>) -> Result<()> {
         neighbors.clear();
         if self.undirected {
-            neighbors.extend(
+            neighbors.extend_from_slice(
                 self.graph
-                    .undirected_neighbor_indexes(index, self.materialized.as_deref()),
+                    .undirected_neighbor_indexes(index, self.materialized.as_ref()),
             );
         } else {
-            neighbors.extend(self.graph.outgoing_target_indexes(index));
+            neighbors.extend_from_slice(
+                &self.graph.targets[self.graph.offsets[index]..self.graph.offsets[index + 1]],
+            );
         }
         Ok(())
     }
@@ -1349,18 +1426,19 @@ fn compact_csr_adjacency(offsets: &mut [usize], neighbors: &mut Vec<usize>) {
     neighbors.truncate(write_pos);
 }
 
-fn build_compressed_adjacency(mut adjacency: Vec<Vec<usize>>) -> (Vec<usize>, Vec<usize>) {
-    let mut offsets = Vec::with_capacity(adjacency.len() + 1);
-    let neighbor_count = adjacency.iter().map(Vec::len).sum();
-    let mut neighbors = Vec::with_capacity(neighbor_count);
-    offsets.push(0);
-    for neighbors_for_node in &mut adjacency {
-        neighbors_for_node.sort_unstable();
-        neighbors_for_node.dedup();
-        neighbors.extend(neighbors_for_node.iter().copied());
-        offsets.push(neighbors.len());
+fn prefix_sum_offsets(offsets: &mut [usize]) -> usize {
+    for index in 0..offsets.len().saturating_sub(1) {
+        offsets[index + 1] += offsets[index];
     }
-    (offsets, neighbors)
+    offsets.last().copied().unwrap_or(0)
+}
+
+/// Restores CSR row boundaries after cursor-based filling, then sorts and
+/// deduplicates each row in place.
+fn finalize_csr(node_count: usize, offsets: &mut [usize], neighbors: &mut Vec<usize>) {
+    offsets.copy_within(0..node_count, 1);
+    offsets[0] = 0;
+    compact_csr_adjacency(offsets, neighbors);
 }
 
 fn validate_offsets(
@@ -2124,6 +2202,255 @@ mod tests {
             }
         }
         assert_eq!(sum_linear, sum_indexed);
+    }
+
+    #[test]
+    fn flat_undirected_csr_and_contraction_match_reference_across_layouts() {
+        use hawdb_core::projection::CommunityAssignment;
+        use hawdb_core::RelTypeId;
+
+        struct TestSource {
+            nodes: Vec<NodeRecord>,
+            relationships: Vec<RelRecord>,
+        }
+        impl ProjectionSource for TestSource {
+            fn visit_projection_nodes(
+                &self,
+                visitor: &mut dyn FnMut(NodeRecord) -> ProjectionScanControl,
+            ) -> std::result::Result<ProjectionScanControl, String> {
+                for node in &self.nodes {
+                    if visitor(node.clone()) == ProjectionScanControl::Stop {
+                        return Ok(ProjectionScanControl::Stop);
+                    }
+                }
+                Ok(ProjectionScanControl::Continue)
+            }
+            fn visit_projection_relationships(
+                &self,
+                visitor: &mut dyn FnMut(RelRecord) -> ProjectionScanControl,
+            ) -> std::result::Result<ProjectionScanControl, String> {
+                for rel in &self.relationships {
+                    if visitor(rel.clone()) == ProjectionScanControl::Stop {
+                        return Ok(ProjectionScanControl::Stop);
+                    }
+                }
+                Ok(ProjectionScanControl::Continue)
+            }
+        }
+
+        let nodes = [NodeId(10), NodeId(20), NodeId(30), NodeId(40), NodeId(50)];
+        let raw_edges = [
+            (0usize, 1usize),
+            (0, 1), // parallel edge
+            (1, 0), // reverse edge
+            (1, 1), // self-loop
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (4, 2),
+            (4, 4), // self-loop
+        ];
+        let source = TestSource {
+            nodes: nodes
+                .iter()
+                .map(|&id| NodeRecord {
+                    id,
+                    labels: BTreeSet::new(),
+                    properties: BTreeMap::new(),
+                })
+                .collect(),
+            relationships: raw_edges
+                .iter()
+                .enumerate()
+                .map(|(i, &(s, t))| RelRecord {
+                    id: RelId(i as u64),
+                    rel_type: RelTypeId(1),
+                    source: nodes[s],
+                    target: nodes[t],
+                    properties: BTreeMap::new(),
+                })
+                .collect(),
+        };
+        let mut expected_undir = vec![BTreeSet::new(); nodes.len()];
+        for &(s, t) in &raw_edges {
+            if s != t {
+                expected_undir[s].insert(t);
+                expected_undir[t].insert(s);
+            }
+        }
+        let assignments = vec![
+            CommunityAssignment {
+                node: nodes[0],
+                community: nodes[0],
+            },
+            CommunityAssignment {
+                node: nodes[1],
+                community: nodes[0],
+            },
+            CommunityAssignment {
+                node: nodes[2],
+                community: nodes[2],
+            },
+            CommunityAssignment {
+                node: nodes[3],
+                community: nodes[2],
+            },
+            CommunityAssignment {
+                node: nodes[4],
+                community: nodes[4],
+            },
+        ];
+        for layout in [
+            ProjectionLayout::Bidirectional,
+            ProjectionLayout::Outgoing,
+            ProjectionLayout::Incoming,
+            ProjectionLayout::Undirected,
+        ] {
+            let graph = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &source,
+                None,
+                |_| true,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap();
+            if layout != ProjectionLayout::Undirected {
+                let csr = graph.undirected_adjacency(None).unwrap();
+                for (index, expected) in expected_undir.iter().enumerate() {
+                    let expected_vec: Vec<usize> = expected.iter().copied().collect();
+                    assert_eq!(csr.row(index), expected_vec.as_slice());
+                }
+            }
+            let contracted = graph.contract_by_communities(&assignments, None).unwrap();
+            assert_eq!(contracted.nodes(), &[nodes[0], nodes[2], nodes[4]]);
+            // Verify contracted edges between supernodes (0={0,1}, 1={2,3}, 2={4}).
+            if layout == ProjectionLayout::Undirected {
+                // Undirected super-edges: (0, 1) and (1, 2) (3-4 and 4-2 collapse).
+                assert_eq!(contracted.edge_count(), 2);
+                assert_eq!(
+                    contracted.csr_targets()
+                        [contracted.csr_offsets()[0]..contracted.csr_offsets()[1]],
+                    [1]
+                );
+                assert_eq!(
+                    contracted.csr_targets()
+                        [contracted.csr_offsets()[1]..contracted.csr_offsets()[2]],
+                    [0, 2]
+                );
+                assert_eq!(
+                    contracted.csr_targets()
+                        [contracted.csr_offsets()[2]..contracted.csr_offsets()[3]],
+                    [1]
+                );
+            } else {
+                // Directed super-edges: 0->1 (from 1->2), 1->2 (from 3->4), 2->1 (from 4->2).
+                assert_eq!(contracted.edge_count(), 3);
+                assert_eq!(
+                    contracted.csr_targets()
+                        [contracted.csr_offsets()[0]..contracted.csr_offsets()[1]],
+                    [1]
+                );
+                assert_eq!(
+                    contracted.csr_targets()
+                        [contracted.csr_offsets()[1]..contracted.csr_offsets()[2]],
+                    [2]
+                );
+                assert_eq!(
+                    contracted.csr_targets()
+                        [contracted.csr_offsets()[2]..contracted.csr_offsets()[3]],
+                    [1]
+                );
+                if layout.stores_incoming() {
+                    assert_eq!(
+                        contracted.csc_sources()
+                            [contracted.csc_offsets()[0]..contracted.csc_offsets()[1]],
+                        [] as [usize; 0]
+                    );
+                    assert_eq!(
+                        contracted.csc_sources()
+                            [contracted.csc_offsets()[1]..contracted.csc_offsets()[2]],
+                        [0, 2]
+                    );
+                    assert_eq!(
+                        contracted.csc_sources()
+                            [contracted.csc_offsets()[2]..contracted.csc_offsets()[3]],
+                        [1]
+                    );
+                }
+            }
+            // Empty graph contraction and undirected CSR must remain valid.
+            let empty = ProjectedGraph::empty();
+            assert_eq!(
+                empty.undirected_adjacency(None).unwrap().neighbors,
+                [] as [usize; 0]
+            );
+            let empty_contracted = empty.contract_by_communities(&[], None).unwrap();
+            assert_eq!(empty_contracted.node_count(), 0);
+            assert_eq!(empty_contracted.edge_count(), 0);
+        }
+
+        // Cross-layout hierarchical Louvain equality:
+        // - With self-loops, Bidirectional == Outgoing == Incoming (undirected_adjacency
+        //   strips self-loops, while pre-existing Undirected projection retains them).
+        let base = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+            &source,
+            None,
+            |_| true,
+            ProjectionLayout::Bidirectional,
+            ProjectionMemoryBudget::unlimited(),
+        )
+        .unwrap()
+        .hierarchical_louvain_communities(LouvainOptions::default());
+        for layout in [ProjectionLayout::Outgoing, ProjectionLayout::Incoming] {
+            let got = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &source,
+                None,
+                |_| true,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap()
+            .hierarchical_louvain_communities(LouvainOptions::default());
+            assert_eq!(got, base, "layout mismatch for {layout:?}");
+        }
+        // - Without self-loops, all 4 layouts produce identical communities.
+        let loopless_source = TestSource {
+            nodes: source.nodes.clone(),
+            relationships: source
+                .relationships
+                .iter()
+                .filter(|rel| rel.source != rel.target)
+                .cloned()
+                .collect(),
+        };
+        let loopless_base = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+            &loopless_source,
+            None,
+            |_| true,
+            ProjectionLayout::Bidirectional,
+            ProjectionMemoryBudget::unlimited(),
+        )
+        .unwrap()
+        .hierarchical_louvain_communities(LouvainOptions::default());
+        for layout in [
+            ProjectionLayout::Outgoing,
+            ProjectionLayout::Incoming,
+            ProjectionLayout::Undirected,
+        ] {
+            let got = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &loopless_source,
+                None,
+                |_| true,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap()
+            .hierarchical_louvain_communities(LouvainOptions::default());
+            assert_eq!(
+                got, loopless_base,
+                "loopless layout mismatch for {layout:?}"
+            );
+        }
     }
 
     fn properties(values: &[(&str, i64)]) -> BTreeMap<String, Value> {

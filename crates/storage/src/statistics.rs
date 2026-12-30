@@ -511,16 +511,32 @@ pub fn recompute_node_property_index(
 ) -> NodePropertyIndex {
     let mut index = NodePropertyIndex::default();
     let interner = crate::graph_index::PropertyNameInterner::default();
+    let has_scalar_index = catalog.property_indexes().any(|idx| {
+        matches!(
+            idx.kind,
+            crate::schema::IndexKind::Equality | crate::schema::IndexKind::Range
+        )
+    });
+    if !has_scalar_index {
+        return index;
+    }
     for node in nodes.values() {
-        for label_id in &node.labels {
-            for (property, value) in &node.properties {
-                if !catalog.has_scalar_property_index(*label_id, property) {
-                    continue;
-                }
-                index
-                    .entry_or_default((*label_id, interner.intern(property), value.clone()))
-                    .insert(node.id);
+        // Iterate declared scalar indexes directly so recomputation never
+        // allocates a lookup `String` per property (#2161).
+        for idx in catalog.property_indexes() {
+            if !matches!(
+                idx.kind,
+                crate::schema::IndexKind::Equality | crate::schema::IndexKind::Range
+            ) || !node.labels.contains(&idx.label_id)
+            {
+                continue;
             }
+            let Some(value) = node.properties.get(&idx.property) else {
+                continue;
+            };
+            index
+                .entry_or_default((idx.label_id, interner.intern(&idx.property), value.clone()))
+                .insert(node.id);
         }
     }
     index
@@ -811,5 +827,76 @@ mod tests {
             stats.target_distinct_counts[&(label, rel_type, label, 3)],
             1
         );
+    }
+
+    #[test]
+    fn recompute_node_property_index_matches_scalar_indexes_only() {
+        use crate::schema::{IndexId, IndexKind};
+
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let note = catalog.get_or_create_label("Note");
+        let mut nodes = CowSegmentedMap::default();
+        nodes.insert(
+            NodeId(1),
+            NodeRecord {
+                id: NodeId(1),
+                labels: BTreeSet::from([person]),
+                properties: BTreeMap::from([
+                    ("p_eq".into(), Value::String("a".into())),
+                    ("p_rng".into(), Value::Int(7)),
+                    ("p_ft".into(), Value::String("hello".into())),
+                    ("unindexed".into(), Value::Int(9)),
+                ]),
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeRecord {
+                id: NodeId(2),
+                labels: BTreeSet::from([note]),
+                properties: BTreeMap::from([("p_eq".into(), Value::String("a".into()))]),
+            },
+        );
+
+        assert!(recompute_node_property_index(&nodes, &catalog).is_empty());
+
+        catalog.import_property_index_with_kind(
+            IndexId(1),
+            person,
+            "p_eq".into(),
+            IndexKind::Equality,
+        );
+        catalog.import_property_index_with_kind(
+            IndexId(2),
+            person,
+            "p_rng".into(),
+            IndexKind::Range,
+        );
+        catalog.import_property_index_with_kind(
+            IndexId(3),
+            person,
+            "p_ft".into(),
+            IndexKind::FullText,
+        );
+        let built = recompute_node_property_index(&nodes, &catalog);
+        let interner = crate::graph_index::PropertyNameInterner::default();
+        assert_eq!(built.len(), 2);
+        assert!(built
+            .get(&(person, interner.intern("p_eq"), Value::String("a".into())))
+            .is_some_and(|ids| ids.contains(&NodeId(1))));
+        assert!(built
+            .get(&(person, interner.intern("p_rng"), Value::Int(7)))
+            .is_some_and(|ids| ids.contains(&NodeId(1))));
+        assert!(built
+            .get(&(
+                person,
+                interner.intern("p_ft"),
+                Value::String("hello".into())
+            ))
+            .is_none());
+        assert!(built
+            .get(&(note, interner.intern("p_eq"), Value::String("a".into())))
+            .is_none());
     }
 }

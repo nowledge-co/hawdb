@@ -15,13 +15,13 @@
 use super::{
     bind_bound, map_payload_bytes, project_bound_row,
     projection_uses_non_aggregate_scalar_function, visit_relational_rows,
-    AccountedRelationalLocatorBatch, BatchControl, Binding, BindingId, BoundRow,
+    AccountedRelationalLocatorBatch, BatchControl, Binding, BindingId, BindingMeta, BoundRow,
     BoundStreamingPredicate, BoundStreamingProjection, ColumnarBatch, HawDBError, PlannedJoin,
     QueryMemoryClass, QueryMemoryLedger, QueryRows, QueryRowsBuilder, QuerySchema,
     RelationalBaseAccess, RelationalOperatorId, RelationalPhysicalJoinExecution,
     RelationalPipelineState, RelationalQueryLimits, RelationalRowLocator, RelationalRowRuntime,
-    RelationalState, RelationalTableSchema, Result, SelectStatement, StreamingProjectionOutput,
-    Value, RELATIONAL_ROW_LOCATOR_SLOT,
+    RelationalRowSource, RelationalState, RelationalTableSchema, Result, SelectStatement,
+    StreamingProjectionOutput, Value, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
 use std::borrow::Cow;
@@ -163,15 +163,13 @@ pub(super) fn execute_ordered_index_projection<'a>(
                 fast_output_rows = fast_output_rows.saturating_add(1);
                 continue;
             }
-            let bound = BoundRow {
-                bindings: vec![Binding {
-                    binding: BindingId::new(0),
-                    table: &select.from_table().name,
-                    qualifier: base_qualifier,
-                    schema: base_schema,
-                    row: Some(row),
-                }],
+            let meta = BindingMeta {
+                binding: BindingId::new(0),
+                qualifier: base_qualifier,
+                schema: base_schema,
             };
+            let bound =
+                BoundRow::single(Binding::new(&meta, Some(RelationalRowSource::Owned(row))));
             let _copies = super::projection_memory::admit_ordinary(
                 select,
                 &bound,

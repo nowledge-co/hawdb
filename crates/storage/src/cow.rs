@@ -56,6 +56,13 @@ pub(crate) struct CowData<T> {
     _memory: crate::background::CheckpointAllocationOwner,
 }
 
+impl<T> AsRef<T> for CowData<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.value
+    }
+}
+
 impl<T: Clone> Clone for CowData<T> {
     fn clone(&self) -> Self {
         Self {

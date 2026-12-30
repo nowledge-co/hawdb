@@ -101,6 +101,7 @@ impl SearchIndex {
         #[cfg(feature = "vector-search")]
         self.resident_diskann.reset();
         self.vector_scoring = scoring;
+        self.documents.bump_state_id();
         Ok(())
     }
 

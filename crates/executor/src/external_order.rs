@@ -211,6 +211,74 @@ impl<'runtime, R: ExternalOrderRecord> ExternalTopN<'runtime, R> {
         Ok(())
     }
 
+    /// Inserts a candidate into the TopN heap, constructing `R` only when the
+    /// candidate enters or displaces the heap top.
+    ///
+    /// Callers must pass the exact [`ExternalOrderRecord::memory_bytes`] the
+    /// constructed record will report and must run any per-row validation that
+    /// applies to discarded rows before calling this method.
+    pub fn push_lazy(
+        &mut self,
+        estimated_bytes: usize,
+        is_better_than_worst: impl FnOnce(&R) -> bool,
+        build: impl FnOnce() -> Result<R>,
+    ) -> Result<()> {
+        if self.retained == 0 {
+            return Ok(());
+        }
+        runtime_checkpoint(self.task_context)?;
+        let ordinal = self.input_rows;
+        self.input_rows = self.input_rows.saturating_add(1);
+        let bytes = std::mem::size_of::<u64>().saturating_add(estimated_bytes);
+        ensure_operator_item_fits(self.operator, bytes, &self.tracker)?;
+        if self.heap.len() < self.retained {
+            let record = build()?;
+            debug_assert_eq!(record.memory_bytes(), estimated_bytes);
+            let candidate = StableOrderRecord { ordinal, record };
+            let actual_bytes = candidate.memory_bytes();
+            if actual_bytes > bytes {
+                ensure_operator_item_fits(self.operator, actual_bytes, &self.tracker)?;
+            }
+            if self.tracker.would_exceed(actual_bytes) {
+                self.spill_heap()?;
+            }
+            self.tracker.try_charge(actual_bytes)?;
+            self.heap.push(candidate);
+        } else if self
+            .heap
+            .peek()
+            .is_some_and(|worst| is_better_than_worst(&worst.record))
+        {
+            let record = build()?;
+            debug_assert_eq!(record.memory_bytes(), estimated_bytes);
+            let candidate = StableOrderRecord { ordinal, record };
+            let actual_bytes = candidate.memory_bytes();
+            if actual_bytes > bytes {
+                ensure_operator_item_fits(self.operator, actual_bytes, &self.tracker)?;
+            }
+            let worst_bytes = self
+                .heap
+                .peek()
+                .map(StableOrderRecord::memory_bytes)
+                .unwrap_or(0);
+            if self
+                .tracker
+                .used_bytes
+                .saturating_sub(worst_bytes)
+                .saturating_add(actual_bytes)
+                > self.tracker.budget_bytes
+            {
+                self.spill_heap()?;
+            } else {
+                self.heap.pop();
+                self.tracker.release(worst_bytes);
+            }
+            self.tracker.try_charge(actual_bytes)?;
+            self.heap.push(candidate);
+        }
+        Ok(())
+    }
+
     pub fn finish(
         mut self,
         mut visit: impl FnMut(R) -> Result<bool>,
@@ -594,5 +662,141 @@ mod tests {
     fn typed_record_codec_rejects_truncation() {
         let error = TestRecord::decode(&[0; 11]).unwrap_err();
         assert!(error.to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn push_lazy_skips_build_for_discarded_and_tied_rows() {
+        let memory = test_memory("lazy-skip", 64 * 1024);
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let mut order = ExternalTopN::new("TypedTopN", "typed-topn", 1, 2, &memory, &ledger, None);
+        let mut built = 0usize;
+        for (key, marker) in [
+            (1, 0u8),
+            (2, 1),
+            (3, 2),
+            (3, 3),
+            (4, 4),
+            (1, 5),
+            (2, 6),
+            (5, 7),
+        ] {
+            let payload_len = 32usize;
+            let estimated = std::mem::size_of::<TestRecord>().saturating_add(payload_len);
+            order
+                .push_lazy(
+                    estimated,
+                    |worst: &TestRecord| key < worst.key,
+                    || {
+                        built += 1;
+                        Ok(TestRecord {
+                            key,
+                            payload: vec![marker; payload_len],
+                        })
+                    },
+                )
+                .unwrap();
+        }
+        // Only initial 3 rows plus (1, 5) enter or displace the heap;
+        // (3, 3), (4, 4), tied (2, 6), and (5, 7) are rejected without calling build().
+        assert_eq!(built, 4);
+        let mut output = Vec::new();
+        let report = order
+            .finish(|record| {
+                output.push((record.key, record.payload[0]));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(output, [(1, 5), (2, 1)]);
+        assert_eq!(report.spill_run_count, 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn push_lazy_respects_zero_retained_and_oversized_item_refusal() {
+        let memory = test_memory("lazy-bounds", 64);
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let mut zero = ExternalTopN::<TestRecord>::new(
+            "TypedTopN",
+            "typed-topn",
+            0,
+            0,
+            &memory,
+            &ledger,
+            None,
+        );
+        let mut built = 0usize;
+        zero.push_lazy(
+            1024,
+            |_| true,
+            || {
+                built += 1;
+                Ok(TestRecord {
+                    key: 0,
+                    payload: vec![0; 1024],
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(built, 0);
+
+        let mut bounded = ExternalTopN::<TestRecord>::new(
+            "TypedTopN",
+            "typed-topn",
+            0,
+            2,
+            &memory,
+            &ledger,
+            None,
+        );
+        let err = bounded
+            .push_lazy(
+                1024,
+                |_| true,
+                || {
+                    built += 1;
+                    Ok(TestRecord {
+                        key: 0,
+                        payload: vec![0; 1024],
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("TypedTopN"));
+        assert_eq!(built, 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn push_lazy_spills_preserves_stability_and_releases_query_memory() {
+        let mut memory = test_memory("lazy-spill", 256);
+        memory.spill_free_space_probe_interval_bytes = NonZeroU64::new(1024).unwrap();
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let mut order = ExternalTopN::new("TypedTopN", "typed-topn", 1, 3, &memory, &ledger, None);
+        for (key, marker) in [(5, 0u8), (1, 1), (1, 2), (4, 3), (2, 4), (3, 5)] {
+            let estimated = std::mem::size_of::<TestRecord>().saturating_add(80);
+            order
+                .push_lazy(
+                    estimated,
+                    |worst: &TestRecord| key < worst.key,
+                    || {
+                        Ok(TestRecord {
+                            key,
+                            payload: vec![marker; 80],
+                        })
+                    },
+                )
+                .unwrap();
+        }
+        let mut output = Vec::new();
+        let report = order
+            .finish(|record| {
+                output.push((record.key, record.payload[0]));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(output, [(1, 2), (2, 4), (3, 5)]);
+        assert!(report.spill_run_count > 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        std::fs::remove_dir_all(&memory.spill_directory).unwrap();
     }
 }

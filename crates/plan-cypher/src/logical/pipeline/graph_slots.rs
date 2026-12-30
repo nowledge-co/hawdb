@@ -89,7 +89,7 @@ pub(super) fn slot_names(
         _ => false,
     };
     // Runtime suffixes duplicate names; keep those projections unchanged.
-    if !has_candidate || planned.names() != names {
+    if !has_candidate || !planned.names_eq(names) {
         return slots;
     }
     match planned {

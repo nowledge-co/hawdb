@@ -104,3 +104,87 @@ fn out_of_core_endpoint_validation_rejects_missing_endpoint() {
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn out_of_core_endpoint_validation_respects_tombstones_and_delta_overrides() {
+    let (_directory, mut store, nodes) = fixture();
+    let missing = nodes[1];
+    let fallback = nodes[8];
+    let rel_id = RelId(1);
+    let mut catalog = Catalog::default();
+    let rel_type = catalog.get_or_create_rel_type("LINK");
+    store.node_tombstones.insert(missing);
+
+    // RelId(1) connects nodes[0] -> nodes[1]; tombstoning it must skip it.
+    store.relationship_tombstones.insert(rel_id);
+    // Remaining base relationships referencing `missing` must still fail unless tombstoned.
+    let err = store
+        .validate_relationship_endpoints()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("node {}", missing.0))
+            && !err.contains(&format!("relationship {} ", rel_id.0)),
+        "tombstoned relationship should be skipped: {err}"
+    );
+
+    // Clear node tombstone and verify delta override of a base relationship fails closed.
+    store.node_tombstones.remove(&missing);
+    store.relationship_tombstones.remove(&rel_id);
+    store.relationships.insert(
+        rel_id,
+        RelRecord {
+            id: rel_id,
+            source: NodeId(999_999),
+            target: fallback,
+            rel_type,
+            properties: BTreeMap::new(),
+        },
+    );
+    let err = store
+        .validate_relationship_endpoints()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("relationship 1 references missing source node 999999"),
+        "delta override must be validated: {err}"
+    );
+
+    // Fix override and verify a trailing delta relationship (id > base max) fails closed.
+    store.relationships.insert(
+        rel_id,
+        RelRecord {
+            id: rel_id,
+            source: nodes[0],
+            target: fallback,
+            rel_type,
+            properties: BTreeMap::new(),
+        },
+    );
+    let tail_id = RelId((NODES * 4) as u64 + 10);
+    store.relationships.insert(
+        tail_id,
+        RelRecord {
+            id: tail_id,
+            source: nodes[0],
+            target: NodeId(888_888),
+            rel_type,
+            properties: BTreeMap::new(),
+        },
+    );
+    let err = store
+        .validate_relationship_endpoints()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "relationship {} references missing target node 888888",
+            tail_id.0
+        )),
+        "trailing delta relationship must be validated: {err}"
+    );
+
+    // Valid override + tombstoned trailing delta passes.
+    store.relationship_tombstones.insert(tail_id);
+    store.validate_relationship_endpoints().unwrap();
+}

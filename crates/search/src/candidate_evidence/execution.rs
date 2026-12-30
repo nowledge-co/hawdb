@@ -114,7 +114,13 @@ impl SearchIndex {
             .source_graph_commit_epoch
             .map_or_else(|| "none".to_string(), |e| e.to_string());
         let pol = policy_epoch.map_or_else(|| "none".to_string(), |p| p.to_string());
-        format!("res:docs={}:src={}:pol={}", self.documents.len(), src, pol)
+        format!(
+            "res:state={}:docs={}:src={}:pol={}",
+            self.documents.state_id(),
+            self.documents.len(),
+            src,
+            pol
+        )
     }
 
     /// Computes a consistency-fenced [`SharedSearchEligibility`] handle over
@@ -800,5 +806,214 @@ mod tests {
                 .expect_err("different policy epoch must fail closed");
             assert!(err_other.to_string().contains("fence mismatch"));
         }
+    }
+
+    #[test]
+    fn shared_eligibility_rejects_same_id_upsert_independent_equal_size_indexes_and_divergent_ooc_overlays(
+    ) {
+        use crate::{
+            RuntimeTaskContext, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreGenerationBuildOptions,
+            SearchOutOfCoreGenerationWriter, SearchOutOfCoreReader, SearchOutOfCoreStorageFormat,
+            SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow,
+        };
+
+        // 1. Same-ID upsert keeping identical document count and source epoch MUST fail closed
+        //    on the mutated index, while an immutable read_snapshot captured prior to upsert succeeds.
+        let mut index = test_resident_index();
+        let filters = BTreeMap::new();
+        let typed = TypedSearchPredicateSet::empty();
+        let ext = ExternalEligibleIds::from_projection_ids(vec!["memory:doc_a".into()]);
+        let pinned_snapshot = index.read_snapshot();
+        let shared = index
+            .prepare_shared_eligibility(&filters, &typed, Some(&ext), None, None)
+            .expect("prepare resident shared eligibility");
+
+        index
+            .upsert(SearchDocument {
+                id: "memory:doc_a".to_string(),
+                title: "memory:doc_a".to_string(),
+                content: "replacement".to_string(),
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                metadata: BTreeMap::new(),
+            })
+            .expect("same-id replacement upsert");
+        assert_eq!(index.source_graph_commit_epoch, Some(5));
+        assert_eq!(index.documents.len(), 2);
+
+        let req = SearchCandidateRequest::text("replacement", 10);
+        let err = index
+            .try_search_with_shared_eligibility_context(
+                &req,
+                &shared,
+                None,
+                VectorSearchExecutionOptions::default(),
+            )
+            .expect_err("same-ID upsert must invalidate resident shared eligibility handle");
+        assert!(err.to_string().contains("fence mismatch"));
+
+        // Immutable snapshot captured before mutation still accepts the handle cleanly.
+        let snap_out = pinned_snapshot
+            .try_search_with_shared_eligibility_context(
+                &SearchCandidateRequest::text("alpha", 10),
+                &shared,
+                None,
+                VectorSearchExecutionOptions::default(),
+            )
+            .expect("immutable pre-mutation snapshot must still accept pinned handle");
+        assert_eq!(snap_out.accept_bounded().hits.len(), 1);
+        assert_eq!(snap_out.accept_bounded().hits[0].id, "memory:doc_a");
+
+        // 2. Equal-size independent resident indexes with identical epochs MUST fail closed.
+        let independent = test_resident_index();
+        assert_eq!(independent.documents.len(), 2);
+        assert_eq!(independent.source_graph_commit_epoch, Some(5));
+        let cross_err = independent
+            .try_search_with_shared_eligibility_context(
+                &SearchCandidateRequest::text("alpha", 10),
+                &shared,
+                None,
+                VectorSearchExecutionOptions::default(),
+            )
+            .expect_err(
+                "handle from one resident index must fail closed on independent equal-size index",
+            );
+        assert!(cross_err.to_string().contains("fence mismatch"));
+
+        // 3. Same-revision divergent OOC overlays and equal-size independent OOC readers MUST fail closed.
+        let make_ooc_dir = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "hawdb-shared-elig-fence-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut docs = vec![
+                SearchDocument {
+                    id: "memory:doc_a".to_string(),
+                    title: String::new(),
+                    content: "alpha doc_a".to_string(),
+                    embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                    metadata: BTreeMap::new(),
+                },
+                SearchDocument {
+                    id: "memory:doc_b".to_string(),
+                    title: String::new(),
+                    content: "alpha doc_b".to_string(),
+                    embedding: Some(vec![0.8, 0.6, 0.0, 0.0]),
+                    metadata: BTreeMap::new(),
+                },
+            ];
+            docs.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut writer = SearchOutOfCoreGenerationWriter::create(
+                &dir,
+                SearchOutOfCoreGenerationBuildOptions::default(),
+            )
+            .unwrap()
+            .with_storage_format(SearchOutOfCoreStorageFormat::default());
+            for doc in docs {
+                writer.push(doc).unwrap();
+            }
+            writer.finish().unwrap();
+            dir
+        };
+
+        let dir_a = make_ooc_dir("a");
+        let dir_b = make_ooc_dir("b");
+        struct Cleanup(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(dir_a.clone(), dir_b.clone());
+
+        let reader_a = SearchOutOfCoreReader::open(&dir_a).unwrap();
+        let reader_b = SearchOutOfCoreReader::open(&dir_b).unwrap();
+        let build_opts = SearchOutOfCoreGenerationBuildOptions::default();
+
+        let make_overlay = |ext_id: &str, body: &str| {
+            let mut ov = SearchOutOfCoreDeltaOverlay::default();
+            ov.validate_and_apply(
+                SearchProjectionDelta {
+                    upserts: vec![SearchProjectionRow {
+                        kind: SearchProjectionKind::Memory,
+                        external_id: ext_id.to_string(),
+                        title: String::new(),
+                        body: body.to_string(),
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        source_id: None,
+                        metadata: BTreeMap::new(),
+                    }],
+                    source_graph_commit_epoch: Some(2),
+                    ..Default::default()
+                },
+                &reader_a,
+                &build_opts,
+                &RuntimeTaskContext::default(),
+            )
+            .unwrap();
+            ov
+        };
+
+        let ov_a = make_overlay("doc_a", "replacement_a");
+        let ov_b = make_overlay("doc_b", "replacement_b");
+        assert_eq!(ov_a.revision(), 1);
+        assert_eq!(ov_b.revision(), 1);
+        assert_eq!(ov_a.entry_count(), 1);
+        assert_eq!(ov_b.entry_count(), 1);
+        assert_eq!(ov_a.source_graph_commit_epoch(), Some(2));
+        assert_eq!(ov_b.source_graph_commit_epoch(), Some(2));
+        assert_ne!(ov_a.state_id(), ov_b.state_id());
+
+        let ooc_shared_ov = reader_a
+            .prepare_shared_eligibility_with_overlay(
+                Some(&ov_a),
+                &filters,
+                &typed,
+                None,
+                None,
+                None,
+            )
+            .expect("prepare OOC shared eligibility on ov_a");
+        let ok_ov = reader_a
+            .search_candidates_with_shared_eligibility_overlay_context(
+                Some(&ov_a.clone()),
+                &SearchCandidateRequest::text("replacement_a", 10),
+                &ooc_shared_ov,
+                None,
+                VectorSearchExecutionOptions::default(),
+            )
+            .expect("immutable clone of ov_a must succeed");
+        assert_eq!(ok_ov.accept_bounded().hits.len(), 1);
+
+        let err_ov = reader_a
+            .search_candidates_with_shared_eligibility_overlay_context(
+                Some(&ov_b),
+                &SearchCandidateRequest::text("replacement_b", 10),
+                &ooc_shared_ov,
+                None,
+                VectorSearchExecutionOptions::default(),
+            )
+            .expect_err("divergent same-revision overlay must fail closed");
+        assert!(err_ov.to_string().contains("fence mismatch"));
+
+        // Equal-size independent OOC reader MUST fail closed.
+        let ooc_shared_base = reader_a
+            .prepare_shared_eligibility_with_overlay(None, &filters, &typed, None, None, None)
+            .expect("prepare OOC shared eligibility on reader_a");
+        let err_reader = reader_b
+            .search_candidates_with_shared_eligibility_overlay_context(
+                None,
+                &SearchCandidateRequest::text("alpha", 10),
+                &ooc_shared_base,
+                None,
+                VectorSearchExecutionOptions::default(),
+            )
+            .expect_err("independent equal-size OOC reader must fail closed");
+        assert!(err_reader.to_string().contains("fence mismatch"));
     }
 }

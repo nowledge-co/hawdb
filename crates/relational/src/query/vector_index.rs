@@ -402,15 +402,12 @@ pub fn collect_vector_eligible_domain<'query, R: RelationalQueryStoreReader>(
             .saturating_add(qualifier.len())
             .saturating_add(4096),
     )?;
-    let empty = BoundRow {
-        bindings: vec![Binding {
-            binding: BindingId::new(0),
-            table,
-            qualifier,
-            schema,
-            row: None,
-        }],
+    let meta = BindingMeta {
+        binding: BindingId::new(0),
+        qualifier,
+        schema,
     };
+    let empty = BoundRow::single(Binding::new(&meta, None));
     let (source_selection, _) =
         partition_candidate_selection(select, schema, qualifier, execution.state);
     // The generated distance column does not exist in this input schema.
@@ -449,15 +446,7 @@ pub fn collect_vector_eligible_domain<'query, R: RelationalQueryStoreReader>(
         domain.observe_input()?;
         let _row_memory =
             account.reserve(row.resident_bytes().saturating_mul(4).saturating_add(4096))?;
-        let binding = BoundRow {
-            bindings: vec![Binding {
-                binding: BindingId::new(0),
-                table,
-                qualifier,
-                schema,
-                row: Some(row),
-            }],
-        };
+        let binding = BoundRow::single(Binding::new(&meta, Some(RelationalRowSource::Owned(row))));
         let _scratch = source_selection
             .as_ref()
             .map(|predicate| {
@@ -699,7 +688,7 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
                 .ok_or_else(|| HawDBError::Execution("candidate SQL schema size overflow".into()))
         })?;
     let _schema_memory = account.reserve(schema_bytes)?;
-    let ephemeral_schema = candidate_table_schema(
+    let mut ephemeral_schema = candidate_table_schema(
         canonical_schema,
         &ephemeral_name,
         score.column,
@@ -720,16 +709,19 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
     } else {
         partition_candidate_selection(select, &ephemeral_schema, qualifier, execution.state)
     };
+    // Temporarily expose the source table name on `ephemeral_schema.name` so
+    // `Binding::table()` matches qualified predicates (`docs.col`) during
+    // hydration without cloning the schema (#2163).
+    let saved_ephemeral_name = hydration_selection
+        .is_some()
+        .then(|| std::mem::replace(&mut ephemeral_schema.name, table.to_owned()));
     if let Some(predicate) = hydration_selection.as_ref() {
-        let empty = BoundRow {
-            bindings: vec![Binding {
-                binding: BindingId::new(0),
-                table,
-                qualifier,
-                schema: &ephemeral_schema,
-                row: None,
-            }],
+        let empty_meta = BindingMeta {
+            binding: BindingId::new(0),
+            qualifier,
+            schema: &ephemeral_schema,
         };
+        let empty = BoundRow::single(Binding::new(&empty_meta, None));
         let _memory = projection_memory::admit_predicate(predicate, &empty, parameters, &account)?;
         let _bound = BoundStreamingPredicate::bind(
             predicate,
@@ -785,15 +777,13 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
         let row_bytes = row.resident_bytes().saturating_mul(2).saturating_add(256);
         let row = row.with_vector_distance(distance_ordinal, distance);
         if let Some(predicate) = hydration_selection.as_ref() {
-            let binding = BoundRow {
-                bindings: vec![Binding {
-                    binding: BindingId::new(0),
-                    table,
-                    qualifier,
-                    schema: &ephemeral_schema,
-                    row: Some(row),
-                }],
+            let meta = BindingMeta {
+                binding: BindingId::new(0),
+                qualifier,
+                schema: &ephemeral_schema,
             };
+            let binding =
+                BoundRow::single(Binding::new(&meta, Some(RelationalRowSource::Owned(row))));
             let _scratch = projection_memory::admit_predicate(
                 predicate,
                 &binding,
@@ -808,6 +798,7 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
                 .into_iter()
                 .next()
                 .and_then(|binding| binding.row)
+                .map(RelationalRowSource::into_owned)
                 .expect("hydrated candidate row");
             ephemeral_memory.grow(row_bytes)?;
             hydrated_rows.push(row.into_relational_row(ephemeral_schema.columns.len())?);
@@ -816,6 +807,9 @@ pub(super) fn execute_composed_ranked_select<R: RelationalQueryStoreReader>(
             hydrated_rows.push(row.into_relational_row(ephemeral_schema.columns.len())?);
         }
         accepted += 1;
+    }
+    if let Some(name) = saved_ephemeral_name {
+        ephemeral_schema.name = name;
     }
     let hydration_evidence = row_runtime.evidence();
     let mut overlay_state = execution.state.clone();
@@ -915,15 +909,12 @@ pub(super) fn execute_ranked_select<R: RelationalQueryStoreReader>(
     let qualifier = select.from_alias.as_deref().unwrap_or(score.function);
     // Bind even when the candidate stream is empty; invalid names must not
     // become data-dependent successes.
-    let empty = BoundRow {
-        bindings: vec![Binding {
-            binding: BindingId::new(0),
-            table,
-            qualifier,
-            schema: &schema,
-            row: None,
-        }],
+    let empty_meta = BindingMeta {
+        binding: BindingId::new(0),
+        qualifier,
+        schema: &schema,
     };
+    let empty = BoundRow::single(Binding::new(&empty_meta, None));
     {
         let _memory = projection_memory::admit(select, &empty, parameters, &account)?;
         let mut empty_projection = project_bound_row(&empty, &select.projection, parameters)?;
@@ -1065,6 +1056,11 @@ impl BindingBatchSource<()> for CandidateRows<'_> {
             memory.batch_payload_bytes,
             self.ledger,
         );
+        let row_meta = BindingMeta {
+            binding: BindingId::new(0),
+            qualifier: self.qualifier,
+            schema: self.schema,
+        };
         let mut accepted = 0usize;
         for ordinal in 0.. {
             if self
@@ -1090,15 +1086,10 @@ impl BindingBatchSource<()> for CandidateRows<'_> {
             let _row_memory =
                 account.reserve(row.resident_bytes().saturating_mul(2).saturating_add(8192))?;
             let row = row.with_vector_distance(self.schema.columns.len() - 1, distance);
-            let binding = BoundRow {
-                bindings: vec![Binding {
-                    binding: BindingId::new(0),
-                    table: self.table,
-                    qualifier: self.qualifier,
-                    schema: self.schema,
-                    row: Some(row),
-                }],
-            };
+            let binding = BoundRow::single(Binding::new(
+                &row_meta,
+                Some(RelationalRowSource::Owned(row)),
+            ));
             let _projection_memory =
                 projection_memory::admit(self.select, &binding, self.parameters, &account)?;
             if let Some(predicate) = residual_selection(self.select)
@@ -1232,5 +1223,114 @@ mod tests {
             }
             assert_eq!(ledger.snapshot().used_bytes, 0);
         }
+    }
+
+    struct VecCandidates(Vec<(Vec<u8>, f64)>);
+
+    impl CandidateSource for VecCandidates {
+        fn candidate(&mut self, position: usize) -> Result<Option<(CandidateIdentity<'_>, f64)>> {
+            Ok(self
+                .0
+                .get(position)
+                .map(|(encoded, distance)| (CandidateIdentity::Encoded(encoded), *distance)))
+        }
+    }
+
+    #[test]
+    fn composed_ranked_select_resolves_source_table_qualified_hydration_predicate() {
+        let mut state = RelationalState::default();
+        for sql in [
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY, tag TEXT)",
+            "INSERT INTO docs (id, tag) VALUES (1, 'keep'), (2, 'drop')",
+        ] {
+            let transaction = crate::compile_relational_statement_sql(sql, &[], &state).unwrap();
+            state = state
+                .stage_transaction(transaction, Default::default(), Default::default())
+                .unwrap();
+        }
+        let select =
+            match hawdb_sql::prepare_postgres_sql("SELECT id FROM docs WHERE docs.tag = 'keep'")
+                .expect("parse SELECT")
+                .statement
+            {
+                hawdb_sql::SqlStatement::Select(select) => select,
+                other => panic!("expected SELECT, got {other:?}"),
+            };
+        let encoded_1 = hawdb_storage::relational::encode_relational_primary_key(
+            &hawdb_storage::relational::RelationalKey(vec![
+                hawdb_storage::relational::RelationalValue::BigInt(1),
+            ]),
+        )
+        .unwrap();
+        let encoded_2 = hawdb_storage::relational::encode_relational_primary_key(
+            &hawdb_storage::relational::RelationalKey(vec![
+                hawdb_storage::relational::RelationalValue::BigInt(2),
+            ]),
+        )
+        .unwrap();
+        let execution_memory = hawdb_executor::ExecutionMemoryConfig::default();
+        let limits = RelationalQueryLimits {
+            max_output_rows: 100,
+            max_output_payload_bytes: 1024 * 1024,
+            max_intermediate_rows: 100,
+            max_candidate_work: 100,
+            hydration: Default::default(),
+            index_read: Default::default(),
+            row_read: Default::default(),
+        };
+        let read_modes = RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        );
+        let resources = RelationalQueryResourceContext::new(
+            crate::query::RelationalJoinEnumerationConfig::default(),
+            limits,
+            &execution_memory,
+            None,
+        );
+        let ledger = QueryMemoryLedger::new(execution_memory.query_memory_bytes);
+        let mut candidates = VecCandidates(vec![(encoded_1.clone(), 0.1), (encoded_2, 0.2)]);
+        let output = execute_composed_ranked_select(
+            &select,
+            &[],
+            "docs",
+            &mut candidates,
+            VectorIndexSqlExecution {
+                state: &state,
+                read_modes,
+                resources,
+                memory_ledger: &ledger,
+            },
+            VECTOR_DISTANCE,
+            RelationalSqlStageTimings::default(),
+        )
+        .expect("table-qualified hydration predicate should resolve against source table name");
+        assert_eq!(output.rows.len(), 1);
+        assert_eq!(output.rows[0].get("id"), Some(&Value::Int(1)));
+        assert!(state
+            .table_schema("__hawdb_vector_index_search_0")
+            .is_none());
+
+        // Early error during hydration must leave the caller snapshot untouched.
+        let mut invalid_candidates = VecCandidates(vec![(encoded_1, 9.0)]);
+        let err = execute_composed_ranked_select(
+            &select,
+            &[],
+            "docs",
+            &mut invalid_candidates,
+            VectorIndexSqlExecution {
+                state: &state,
+                read_modes,
+                resources,
+                memory_ledger: &ledger,
+            },
+            VECTOR_DISTANCE,
+            RelationalSqlStageTimings::default(),
+        )
+        .expect_err("invalid distance should fail closed");
+        assert!(matches!(err, HawDBError::StorageIntegrity(_)));
+        assert!(state
+            .table_schema("__hawdb_vector_index_search_0")
+            .is_none());
     }
 }

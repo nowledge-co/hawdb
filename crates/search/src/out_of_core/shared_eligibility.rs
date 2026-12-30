@@ -83,21 +83,25 @@ impl SearchOutOfCoreReader {
         overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         policy_epoch: Option<u64>,
     ) -> String {
+        let overlay = overlay.filter(|o| !o.is_empty());
         let overlay_rev = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::revision);
         let overlay_entries = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::entry_count);
+        let overlay_state = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::state_id);
         let source_epoch = overlay
             .and_then(SearchOutOfCoreDeltaOverlay::source_graph_commit_epoch)
             .or(self.manifest.source_graph_commit_epoch)
             .map_or_else(|| "none".to_string(), |e| e.to_string());
         let policy = policy_epoch.map_or_else(|| "none".to_string(), |p| p.to_string());
         format!(
-            "ooc:gen={}:layers={}:docs={}:src={}:ov_rev={}:ov_cnt={}:pol={}",
+            "ooc:reader={}:gen={}:layers={}:docs={}:src={}:ov_rev={}:ov_cnt={}:ov_state={}:pol={}",
+            self.reader_id,
             self.manifest.generation,
             self.segments.len(),
             self.manifest.document_count,
             source_epoch,
             overlay_rev,
             overlay_entries,
+            overlay_state,
             policy
         )
     }

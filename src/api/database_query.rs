@@ -117,7 +117,7 @@ impl Database {
         )?;
         let trace = optimized.take_trace();
         Ok(ExplainOutput {
-            physical_plan: optimized.physical_plan,
+            physical_plan: Arc::unwrap_or_clone(optimized.physical_plan),
             trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
@@ -197,7 +197,7 @@ impl Database {
         Ok(ExplainAnalyzeOutput {
             output: QueryOutput::from_query_rows(profiled.rows),
             execution_profile: profiled.profile,
-            physical_plan: optimized.physical_plan,
+            physical_plan: Arc::unwrap_or_clone(optimized.physical_plan),
             trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,

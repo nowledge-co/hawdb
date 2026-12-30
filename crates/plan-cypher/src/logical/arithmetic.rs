@@ -172,19 +172,21 @@ impl ComposedReturnBinder<'_> {
                     &item,
                     self.parameters,
                 )?;
-                let name = aggregation.name.clone();
                 if let Some(existing) = self.aggregations.iter().find(|candidate| {
                     candidate.function == aggregation.function
                         && candidate.target == aggregation.target
                         && candidate.distinct == aggregation.distinct
                 }) {
-                    return Ok((ProjectionExpression::Column(existing.name.clone()), name));
+                    return Ok((
+                        ProjectionExpression::Column(existing.name.clone()),
+                        aggregation.name,
+                    ));
                 }
                 // Internal columns cannot collide with Cypher identifiers or public aliases.
-                aggregation.name = format!("\0aggregate.{}", self.aggregations.len());
-                let column = ProjectionExpression::Column(aggregation.name.clone());
+                let internal_name = format!("\0aggregate.{}", self.aggregations.len());
+                let name = std::mem::replace(&mut aggregation.name, internal_name.clone());
                 self.aggregations.push(aggregation);
-                Ok((column, name))
+                Ok((ProjectionExpression::Column(internal_name), name))
             }
             ReturnExpressionKind::Coalesce(arguments) => {
                 let mut bound = Vec::with_capacity(arguments.len());

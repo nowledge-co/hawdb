@@ -18,6 +18,7 @@
 //! retrieval execution here; this module does not control production activation.
 
 mod consumption;
+mod diagnostics;
 mod eligibility;
 mod execution;
 mod probe;
@@ -27,6 +28,7 @@ mod shadow;
 pub use consumption::{
     BoundedSearchCandidateOutput, ExhaustiveSearchCandidates, SearchCandidateExhaustionError,
 };
+pub use diagnostics::HybridExecutionDiagnostics;
 pub use eligibility::{ExternalEligibleIds, SharedSearchEligibility, SharedSearchEligibilityStats};
 pub(crate) use eligibility::{
     SharedCandidateBlock, SharedEligibilityBacking, SharedEligibilityFence,

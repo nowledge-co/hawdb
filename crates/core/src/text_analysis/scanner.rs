@@ -726,6 +726,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["あい"]
         );
+        assert_eq!(
+            scan_tokens(SearchLanguage::Japanese, "ン\u{FF9E}ア", true)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>(),
+            vec!["ンア"]
+        );
     }
 
     #[test]

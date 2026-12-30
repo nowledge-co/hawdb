@@ -2209,6 +2209,7 @@ impl SearchIndex {
         }
         self.lexical_config.max_term_bytes = policy.max_term_bytes();
         self.lexical_config.oversized_term_policy = policy.oversized_term_policy();
+        self.documents.bump_state_id();
         self.sync_lexical_projection_query_config();
         Ok(())
     }
@@ -2233,6 +2234,7 @@ impl SearchIndex {
     pub fn with_analyzer_lexicon(mut self, analyzer_lexicon: SearchAnalyzerLexicon) -> Self {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
         self
     }
@@ -2240,6 +2242,7 @@ impl SearchIndex {
     pub fn set_analyzer_lexicon(&mut self, analyzer_lexicon: SearchAnalyzerLexicon) {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
     }
 

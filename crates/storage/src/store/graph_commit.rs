@@ -652,14 +652,14 @@ impl GraphStore {
                             && !pre.state.has_overflow_segments()
                     });
                 if can_fast_adopt {
-                    let mut pre = pre_staged_relational
+                    let pre = pre_staged_relational
                         .take()
                         .expect("pre-staged relational state checked");
                     let primary_key_changes =
-                        hawdb_storage::relational::capture_primary_key_changes_from_keys(
+                        hawdb_storage::relational::capture_primary_key_changes_from_owned_keys(
                             &self.relational_state,
                             &pre.state,
-                            &mut pre.changed_keys,
+                            pre.changed_keys,
                             self.search_projection_primary_key_capture_limits,
                         );
                     let encoded =
@@ -1592,7 +1592,7 @@ impl GraphStore {
         for relationship in relationship_changes.values().flatten() {
             validate_relationship_record_constraints(catalog, relationship)?;
         }
-        if wal_ops_touched_records(ops).is_none() {
+        if !wal_ops_are_pure_data(ops) {
             self.validate_out_of_core_ddl_constraints(
                 catalog,
                 &node_changes,
