@@ -471,14 +471,20 @@ struct FilteredHashJoinSpec<'a> {
     prepared_predicate: &'a crate::expression::PreparedPredicate<'a>,
 }
 
-fn stream_filtered_hash_join_batches(
-    spec: FilteredHashJoinSpec<'_>,
-    context: BatchReadContext<'_>,
-    execution_limit: ExecutionLimit,
-    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
-) -> Result<BatchControl> {
-    let mut conjuncts = Vec::new();
-    flatten_and_conjuncts(spec.predicate, &mut conjuncts);
+fn single_scan_variable(mut plan: &PhysicalPlan) -> Option<&str> {
+    while let PhysicalPlan::FilterExec { input, .. } = plan {
+        plan = input;
+    }
+    match plan {
+        PhysicalPlan::SeqNodeScan { variable, .. } => Some(variable.as_str()),
+        _ => None,
+    }
+}
+
+fn partition_hash_join_conjuncts<'a>(
+    spec: &FilteredHashJoinSpec<'a>,
+    conjuncts: Vec<&'a Predicate>,
+) -> (Vec<&'a Predicate>, Vec<&'a Predicate>, Vec<&'a Predicate>) {
     let mut left_conjuncts = Vec::new();
     let mut right_conjuncts = Vec::new();
     let mut residual_conjuncts = Vec::new();
@@ -489,9 +495,18 @@ fn stream_filtered_hash_join_batches(
         ) if lvar != rvar => Some((lvar.as_str(), rvar.as_str())),
         _ => None,
     };
+    let can_strip_join_key = spec.left_key.variable != spec.right_key.variable
+        && matches!(
+            (single_scan_variable(spec.left), single_scan_variable(spec.right)),
+            (Some(lvar), Some(rvar))
+                if lvar != rvar
+                    && lvar == spec.left_key.variable
+                    && rvar == spec.right_key.variable
+        );
     if let Some((lvar, rvar)) = disjoint_scans {
         for conjunct in conjuncts {
-            if matches_hash_join_key(conjunct, spec.left_key, spec.right_key) {
+            if can_strip_join_key && matches_hash_join_key(conjunct, spec.left_key, spec.right_key)
+            {
                 continue;
             }
             if predicate_references_only_variable(conjunct, lvar) {
@@ -503,8 +518,27 @@ fn stream_filtered_hash_join_batches(
             }
         }
     } else {
-        residual_conjuncts = conjuncts;
+        for conjunct in conjuncts {
+            if can_strip_join_key && matches_hash_join_key(conjunct, spec.left_key, spec.right_key)
+            {
+                continue;
+            }
+            residual_conjuncts.push(conjunct);
+        }
     }
+    (left_conjuncts, right_conjuncts, residual_conjuncts)
+}
+
+fn stream_filtered_hash_join_batches(
+    spec: FilteredHashJoinSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let mut conjuncts = Vec::new();
+    flatten_and_conjuncts(spec.predicate, &mut conjuncts);
+    let (left_conjuncts, right_conjuncts, residual_conjuncts) =
+        partition_hash_join_conjuncts(&spec, conjuncts);
     let left_pred = combine_conjuncts(left_conjuncts);
     let left_pf = left_pred
         .as_ref()
@@ -733,4 +767,249 @@ pub(super) fn stream_scoring_program_batches(
         execution_limit,
         emit,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::tests::store::ReadFixture;
+    use crate::expression::PreparedPredicate;
+    use crate::external::seed::BatchExternalReadAdapter;
+    use crate::external::NoExternalReadOperator;
+    use crate::observer::QueryExecutionObserver;
+    use hawdb_plan_cypher::{ComparisonOp, HashJoinKey, ProjectionExpression};
+    use hawdb_storage_contracts::{NodeId, NodeRecord};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn eq_key_pred(lvar: &str, lprop: &str, rvar: &str, rprop: &str) -> Predicate {
+        Predicate::ExpressionEq {
+            expression: ProjectionExpression::Property {
+                variable: lvar.into(),
+                property: lprop.into(),
+            },
+            value: ProjectionExpression::Property {
+                variable: rvar.into(),
+                property: rprop.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn filtered_hash_join_strips_redundant_join_key_with_filter_child_and_matches_oracle() {
+        let left_key = HashJoinKey {
+            variable: "a".into(),
+            property: "tag".into(),
+        };
+        let right_key = HashJoinKey {
+            variable: "b".into(),
+            property: "tag".into(),
+        };
+        let filter_left = PhysicalPlan::FilterExec {
+            predicate: Predicate::PropertyCompare {
+                variable: "a".into(),
+                property: "id".into(),
+                op: ComparisonOp::Lt,
+                value: Value::Int(50),
+            },
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "a".into(),
+                label: "N".into(),
+            }),
+        };
+        let scan_right = PhysicalPlan::SeqNodeScan {
+            variable: "b".into(),
+            label: "N".into(),
+        };
+        let join_eq = eq_key_pred("a", "tag", "b", "tag");
+        let join_eq_rev = eq_key_pred("b", "tag", "a", "tag");
+        let residual = Predicate::PropertyNotEq {
+            variable: "b".into(),
+            property: "id".into(),
+            value: Value::Int(99),
+        };
+        let plan = PhysicalPlan::HashJoinExec {
+            left_key: left_key.clone(),
+            right_key: right_key.clone(),
+            left: Box::new(filter_left.clone()),
+            right: Box::new(scan_right.clone()),
+        };
+        let prepared = PreparedPredicate::new(&join_eq, &Catalog::default());
+
+        // Redundant join-key equality (either operand order) is stripped even when left is FilterExec.
+        for pred in [&join_eq, &join_eq_rev] {
+            let spec = FilteredHashJoinSpec {
+                plan: &plan,
+                left_key: &left_key,
+                right_key: &right_key,
+                left: &filter_left,
+                right: &scan_right,
+                predicate: pred,
+                prepared_predicate: &prepared,
+            };
+            let (l, r, res) = partition_hash_join_conjuncts(&spec, vec![pred]);
+            assert!(l.is_empty() && r.is_empty() && res.is_empty());
+        }
+
+        // Extra conjuncts stay in residual when a child is wrapped in FilterExec.
+        let spec_res = FilteredHashJoinSpec {
+            plan: &plan,
+            left_key: &left_key,
+            right_key: &right_key,
+            left: &filter_left,
+            right: &scan_right,
+            predicate: &join_eq,
+            prepared_predicate: &prepared,
+        };
+        let (_, _, res) = partition_hash_join_conjuncts(&spec_res, vec![&join_eq, &residual]);
+        assert_eq!(res.len(), 1);
+
+        // Same variable on both join sides is never stripped (guards against shadowing).
+        let self_right = HashJoinKey {
+            variable: "a".into(),
+            property: "tag".into(),
+        };
+        let self_eq = eq_key_pred("a", "tag", "a", "tag");
+        let spec_self = FilteredHashJoinSpec {
+            plan: &plan,
+            left_key: &left_key,
+            right_key: &self_right,
+            left: &filter_left,
+            right: &scan_right,
+            predicate: &self_eq,
+            prepared_predicate: &prepared,
+        };
+        let (_, _, res_self) = partition_hash_join_conjuncts(&spec_self, vec![&self_eq]);
+        assert_eq!(res_self.len(), 1);
+
+        // Multi-variable subplans (e.g., nested HashJoinExec) are never stripped
+        // because the right side could shadow `left_key.variable` on merge.
+        let nested_right = PhysicalPlan::HashJoinExec {
+            left_key: left_key.clone(),
+            right_key: right_key.clone(),
+            left: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "a".into(),
+                label: "N".into(),
+            }),
+            right: Box::new(scan_right.clone()),
+        };
+        let spec_nested = FilteredHashJoinSpec {
+            plan: &plan,
+            left_key: &left_key,
+            right_key: &right_key,
+            left: &filter_left,
+            right: &nested_right,
+            predicate: &join_eq,
+            prepared_predicate: &prepared,
+        };
+        let (_, _, res_nested) = partition_hash_join_conjuncts(&spec_nested, vec![&join_eq]);
+        assert_eq!(res_nested.len(), 1);
+
+        // End-to-end equivalence over NULL, missing property, Int vs Float, and NaN bit patterns.
+        let mut catalog = Catalog::default();
+        let label = catalog.get_or_create_label("N");
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+        let mk_node = |id: u64, tag: Option<Value>| {
+            let mut properties = BTreeMap::from([("id".into(), Value::Int(id as i64))]);
+            if let Some(tag) = tag {
+                properties.insert("tag".into(), tag);
+            }
+            NodeRecord {
+                id: NodeId(id),
+                labels: BTreeSet::from([label]),
+                properties,
+            }
+        };
+        let nodes = vec![
+            mk_node(1, Some(Value::Int(1))),
+            mk_node(2, Some(Value::Float(1.0))),
+            mk_node(3, Some(Value::Null)),
+            mk_node(4, None),
+            mk_node(5, Some(Value::Float(nan_a))),
+            mk_node(6, Some(Value::Float(nan_b))),
+            mk_node(7, Some(Value::Int(1))),
+            mk_node(8, Some(Value::Float(nan_a))),
+        ];
+        let store = ReadFixture {
+            nodes,
+            ..ReadFixture::default()
+        };
+        let memory = crate::ExecutionMemoryConfig::default();
+        let ledger = crate::QueryMemoryLedger::new(memory.query_memory_bytes);
+        let parameters = BTreeMap::new();
+        let observer = QueryExecutionObserver::default();
+        let mut raw_external = NoExternalReadOperator;
+        let external = BatchExternalReadAdapter::new(&mut raw_external);
+        let context = BatchReadContext {
+            catalog: &catalog,
+            store: &store,
+            parameters: &parameters,
+            memory: &memory,
+            memory_ledger: &ledger,
+            observer: &observer,
+            external: &external,
+            host_scorer: None,
+            task_context: None,
+        };
+        let mut actual = Vec::new();
+        let prepared_eq = PreparedPredicate::new(&join_eq, &catalog);
+        stream_filtered_hash_join_batches(
+            FilteredHashJoinSpec {
+                plan: &plan,
+                left_key: &left_key,
+                right_key: &right_key,
+                left: &filter_left,
+                right: &scan_right,
+                predicate: &join_eq,
+                prepared_predicate: &prepared_eq,
+            },
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                for b in batch {
+                    actual.push((b.nodes["a"].id.0, b.nodes["b"].id.0));
+                }
+                Ok(BatchControl::Continue)
+            },
+        )
+        .expect("filtered hash join");
+        actual.sort_unstable();
+
+        // Oracle: exact `evaluate_with_context` on every pair with `a.id < 50`.
+        let mut expected = Vec::new();
+        for left_node in &store.nodes {
+            if left_node.id.0 >= 50 {
+                continue;
+            }
+            for right_node in &store.nodes {
+                let merged = Binding {
+                    values: BTreeMap::new(),
+                    nodes: BTreeMap::from([
+                        ("a".into(), left_node.clone()),
+                        ("b".into(), right_node.clone()),
+                    ])
+                    .into(),
+                    relationships: BTreeMap::new().into(),
+                };
+                if prepared_eq
+                    .evaluate_with_context(
+                        &catalog,
+                        &store,
+                        &merged,
+                        &observer,
+                        crate::store::AdjacencyReadMemory {
+                            budget_bytes: memory.query_memory_bytes.get(),
+                            account: None,
+                        },
+                        None,
+                    )
+                    .expect("oracle eval")
+                {
+                    expected.push((left_node.id.0, right_node.id.0));
+                }
+            }
+        }
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
 }
