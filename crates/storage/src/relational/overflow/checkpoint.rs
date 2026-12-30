@@ -286,6 +286,20 @@ pub(in crate::relational) fn generation_inputs(
         .map_err(work_error)
 }
 
+impl RelationalState {
+    /// Collects overflow references carried by bounded dirty row pages from a
+    /// materialized relational state whose pinned base retains all existing
+    /// file-backed extents. Missing digests fail closed with corruption.
+    #[doc(hidden)]
+    pub fn overflow_materialized_delta_generation_inputs_with_work_context(
+        &self,
+        deltas: &[RelationalRowPageTableDelta],
+        work: &CheckpointWorkContext,
+    ) -> Result<RelationalOverflowInputs, RelationalError> {
+        collect_delta_inputs(self, deltas, work)
+    }
+}
+
 pub(in crate::relational) fn delta_inputs(
     state: &RelationalState,
     deltas: &[RelationalRowPageTableDelta],
@@ -294,6 +308,14 @@ pub(in crate::relational) fn delta_inputs(
     cpu(work, || {
         state.require_sparse_workspace_source("relational overflow delta checkpoint")
     })?;
+    collect_delta_inputs(state, deltas, work)
+}
+
+fn collect_delta_inputs(
+    state: &RelationalState,
+    deltas: &[RelationalRowPageTableDelta],
+    work: &CheckpointWorkContext,
+) -> Result<RelationalOverflowInputs, RelationalError> {
     let mut capacity = 0;
     for delta in deltas {
         cpu(work, || Ok(()))?;
@@ -318,24 +340,28 @@ pub(in crate::relational) fn delta_inputs(
     let mut inputs = CheckpointValues::new(sorted.len(), work).map_err(work_error)?;
     for &reference in sorted {
         let digest = reference.digest;
-        let input = cpu(work, || {
-            Ok(match state.overflow_segments.get(&digest) {
-                Some(RelationalOverflowSegment::Inline(encoded)) => {
-                    RelationalOverflowExtentInput::Write {
-                        reference,
-                        encoded: Arc::clone(encoded),
-                    }
-                }
-                Some(RelationalOverflowSegment::CheckpointInline(encoded)) => {
-                    RelationalOverflowExtentInput::CheckpointWrite {
-                        reference,
-                        encoded: encoded.clone(),
-                    }
-                }
-                Some(RelationalOverflowSegment::FileRange { .. }) | None => {
-                    RelationalOverflowExtentInput::Reuse(reference)
-                }
-            })
+        let input = cpu(work, || match state.overflow_segments.get(&digest) {
+            Some(RelationalOverflowSegment::Inline(encoded)) => {
+                Ok(RelationalOverflowExtentInput::Write {
+                    reference,
+                    encoded: Arc::clone(encoded),
+                })
+            }
+            Some(RelationalOverflowSegment::CheckpointInline(encoded)) => {
+                Ok(RelationalOverflowExtentInput::CheckpointWrite {
+                    reference,
+                    encoded: encoded.clone(),
+                })
+            }
+            Some(RelationalOverflowSegment::FileRange { .. }) => {
+                Ok(RelationalOverflowExtentInput::Reuse(reference))
+            }
+            None if state.canonical_row_metadata_only => {
+                Ok(RelationalOverflowExtentInput::Reuse(reference))
+            }
+            None => Err(RelationalError::Corruption(format!(
+                "missing overflow segment for reachable digest {digest}"
+            ))),
         })?;
         inputs.push(input, work).map_err(work_error)?;
     }

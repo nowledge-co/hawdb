@@ -1735,17 +1735,30 @@ impl GraphStore {
                         report.publication
                     })
                     .map_err(exact_overflow_publication_error)
-            } else if metadata_only_rows {
+            } else if metadata_only_rows
+                || previous_overflow.as_ref().is_some_and(|base| {
+                    row_plan.base.is_some()
+                        && self.relational_state.file_backed_overflow_segment_count()
+                            == base.manifest().extent_count as usize
+                })
+            {
                 let base = previous_overflow.as_ref().ok_or_else(|| {
                     HawDBError::StorageIntegrity(
                         "metadata-only relational checkpoint requires a pinned overflow root"
                             .to_string(),
                     )
                 })?;
-                let overflow_inputs = self
-                    .relational_state
-                    .overflow_delta_generation_inputs_with_work_context(&row_plan.deltas, work)
-                    .map_err(HawDBError::from_storage_error)?;
+                let overflow_inputs = if metadata_only_rows {
+                    self.relational_state
+                        .overflow_delta_generation_inputs_with_work_context(&row_plan.deltas, work)
+                } else {
+                    self.relational_state
+                        .overflow_materialized_delta_generation_inputs_with_work_context(
+                            &row_plan.deltas,
+                            work,
+                        )
+                }
+                .map_err(HawDBError::from_storage_error)?;
                 overflow_publisher
                     .persist_checkpoint_generation_retaining_base(
                         durable.root_path(),

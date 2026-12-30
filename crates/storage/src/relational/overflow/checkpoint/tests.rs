@@ -1160,3 +1160,27 @@ fn owned_file_backed_hydration_admits_envelope_before_read_and_keeps_only_output
     drop(state);
     crate::file_io::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn materialized_delta_inputs_handles_inline_file_range_and_missing_digest() {
+    let state = source(2);
+    let deltas = deltas(&state);
+    let work = CheckpointWorkContext::default();
+    let inputs = state
+        .overflow_materialized_delta_generation_inputs_with_work_context(&deltas, &work)
+        .unwrap();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs
+        .iter()
+        .all(|input| matches!(input, RelationalOverflowExtentInput::Write { .. })));
+
+    let mut missing = state.clone();
+    missing.overflow_segments.clear();
+    let err = missing
+        .overflow_materialized_delta_generation_inputs_with_work_context(&deltas, &work)
+        .unwrap_err();
+    assert!(
+        matches!(err, RelationalError::Corruption(ref message) if message.contains("missing overflow segment for reachable digest")),
+        "{err:?}"
+    );
+}
