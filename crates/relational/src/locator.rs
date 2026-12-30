@@ -173,6 +173,149 @@ struct MultiTableSortRecord {
     locator: RelationalRowSetLocator,
 }
 
+/// Compact 32-byte single-allocation payload for 2-table sorts (table ids `0` and `1`)
+/// with 1–2 compact scalar sort keys and 1-column compact scalar (or `None`) primary keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TwoTableScalarRecord {
+    flags: u8,
+    meta: [u8; 4],
+    vals: [u64; 3],
+}
+
+impl TwoTableScalarRecord {
+    fn try_from_borrowed(
+        sort_values: &[&RelationalValue],
+        specs: &[(SqlOrderDirection, SqlNullOrder)],
+        primary_keys: &[Option<&RelationalKey>],
+    ) -> Option<Self> {
+        if primary_keys.len() != 2 || !(1..=2).contains(&sort_values.len()) {
+            return None;
+        }
+        let pk0 = match primary_keys[0] {
+            None => None,
+            Some(pk) if pk.0.len() == 1 => Some(encode_compact_scalar(&pk.0[0])?),
+            Some(_) => return None,
+        };
+        let pk1 = match primary_keys[1] {
+            None => None,
+            Some(pk) if pk.0.len() == 1 => Some(encode_compact_scalar(&pk.0[0])?),
+            Some(_) => return None,
+        };
+        let (k0_kind, k0_bits) = encode_compact_scalar(sort_values[0])?;
+        let mut meta = [
+            pack_sort_meta(k0_kind, specs[0].0, specs[0].1),
+            NO_SECOND_KEY_META,
+            0,
+            0,
+        ];
+        let mut vals = [k0_bits, 0, 0];
+        let last_val = *sort_values.last()?;
+        let mut flags = 0u8;
+        let alias0 = if let Some(pk) = primary_keys[0] {
+            flags |= 0b0001;
+            let a = pk.0[0] == *last_val;
+            if a {
+                flags |= 0b0100;
+            }
+            a
+        } else {
+            false
+        };
+        let alias1 = if let Some(pk) = primary_keys[1] {
+            flags |= 0b0010;
+            let a = pk.0[0] == *last_val;
+            if a {
+                flags |= 0b1000;
+            }
+            a
+        } else {
+            false
+        };
+        if sort_values.len() == 2 {
+            if !alias0 && !alias1 && pk0.is_some() && pk1.is_some() {
+                return None;
+            }
+            let (k1_kind, k1_bits) = encode_compact_scalar(sort_values[1])?;
+            meta[1] = pack_sort_meta(k1_kind, specs[1].0, specs[1].1);
+            vals[1] = k1_bits;
+            if !alias0 && let Some((kind, bits)) = pk0 {
+                meta[2] = kind;
+                vals[2] = bits;
+            } else if !alias1 && let Some((kind, bits)) = pk1 {
+                meta[3] = kind;
+                vals[2] = bits;
+            }
+        } else {
+            let mut slot = 1usize;
+            if !alias0 && let Some((kind, bits)) = pk0 {
+                meta[2] = kind;
+                vals[slot] = bits;
+                slot += 1;
+            }
+            if !alias1 && let Some((kind, bits)) = pk1 {
+                meta[3] = kind;
+                vals[slot] = bits;
+            }
+        }
+        Some(Self { flags, meta, vals })
+    }
+
+    #[inline]
+    fn sort_key_count(&self) -> usize {
+        if self.meta[1] == NO_SECOND_KEY_META {
+            1
+        } else {
+            2
+        }
+    }
+
+    #[inline]
+    fn pk_pair(&self) -> (Option<RelationalValue>, Option<RelationalValue>) {
+        let alias0 = self.flags & 0b0100 != 0;
+        let alias1 = self.flags & 0b1000 != 0;
+        let sort_len = self.sort_key_count();
+        let last_meta = if sort_len == 2 {
+            self.meta[1]
+        } else {
+            self.meta[0]
+        };
+        let last_bits = if sort_len == 2 {
+            self.vals[1]
+        } else {
+            self.vals[0]
+        };
+        let last_kind = unpack_sort_meta(last_meta).0;
+        let p0 = if self.flags & 0b0001 != 0 {
+            if alias0 {
+                Some(decode_compact_scalar(last_kind, last_bits))
+            } else if sort_len == 2 {
+                Some(decode_compact_scalar(self.meta[2], self.vals[2]))
+            } else {
+                Some(decode_compact_scalar(self.meta[2], self.vals[1]))
+            }
+        } else {
+            None
+        };
+        let p1 = if self.flags & 0b0010 != 0 {
+            if alias1 {
+                Some(decode_compact_scalar(last_kind, last_bits))
+            } else if sort_len == 2 {
+                Some(decode_compact_scalar(self.meta[3], self.vals[2]))
+            } else {
+                let slot = if self.flags & 0b0001 != 0 && !alias0 {
+                    2
+                } else {
+                    1
+                };
+                Some(decode_compact_scalar(self.meta[3], self.vals[slot]))
+            }
+        } else {
+            None
+        };
+        (p0, p1)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum SortRecordRepr {
     /// Zero-allocation representation for a single table with a 1-column
@@ -194,7 +337,26 @@ enum SortRecordRepr {
         table_id: u32,
         entries: Box<[RelationalSortKey]>,
     },
-    /// General fallback for multi-table or empty-locator sort records.
+    /// Single-allocation 32-byte representation for 2-table compact scalar sorts.
+    TwoTableScalar(Box<TwoTableScalarRecord>),
+    /// Single-allocation representation for a 2-table sort (table ids `0` and `1`).
+    ///
+    /// `flags`:
+    /// - bit 0 (`0b0001`): table 0 is `Some(_)`
+    /// - bit 1 (`0b0010`): table 1 is `Some(_)`
+    /// - bit 2 (`0b0100`): table 0's 1-column PK aliases `entries[sort_key_len - 1]`
+    /// - bit 3 (`0b1000`): table 1's 1-column PK aliases `entries[sort_key_len - 1]`
+    ///
+    /// `entries[..sort_key_len]` stores the sort keys. Non-aliased primary-key
+    /// values follow in table order (`pk0` then `pk1`).
+    TwoTableFlat {
+        flags: u8,
+        pk0_len: u8,
+        pk1_len: u8,
+        sort_key_len: u16,
+        entries: Box<[RelationalSortKey]>,
+    },
+    /// General fallback for 3+-table, non-canonical table-id, or empty-locator sort records.
     MultiTable(Box<MultiTableSortRecord>),
 }
 
@@ -219,6 +381,11 @@ impl PartialEq for RelationalSortRecord {
         ) = (&self.repr, &other.repr)
         {
             return lm == rm && lt == rt && lv == rv;
+        }
+        if let (SortRecordRepr::TwoTableScalar(left), SortRecordRepr::TwoTableScalar(right)) =
+            (&self.repr, &other.repr)
+        {
+            return left == right;
         }
         if self.sort_key_count() != other.sort_key_count() {
             return false;
@@ -500,6 +667,98 @@ impl RelationalSortRecord {
                 },
             };
         }
+        if rows.len() == 2
+            && let Ok(sort_key_len) = u16::try_from(sort_keys.len())
+            && rows[0].as_ref().is_none_or(|loc| loc.table_id() == 0)
+            && rows[1].as_ref().is_none_or(|loc| loc.table_id() == 1)
+            && let Ok(pk0_len) =
+                u8::try_from(rows[0].as_ref().map_or(0, |l| l.primary_key().0.len()))
+            && let Ok(pk1_len) =
+                u8::try_from(rows[1].as_ref().map_or(0, |l| l.primary_key().0.len()))
+        {
+            let mut inline_vals = [&RelationalValue::Null; 2];
+            let mut inline_specs = [(SqlOrderDirection::Asc, SqlNullOrder::DialectDefault); 2];
+            if (1..=2).contains(&sort_keys.len()) {
+                for (i, k) in sort_keys.iter().enumerate() {
+                    inline_vals[i] = &k.value;
+                    inline_specs[i] = (k.direction, k.nulls);
+                }
+                let pks = [
+                    rows[0].as_ref().map(RelationalRowLocator::primary_key),
+                    rows[1].as_ref().map(RelationalRowLocator::primary_key),
+                ];
+                if let Some(scalar) = TwoTableScalarRecord::try_from_borrowed(
+                    &inline_vals[..sort_keys.len()],
+                    &inline_specs[..sort_keys.len()],
+                    &pks,
+                ) {
+                    return Self {
+                        repr: SortRecordRepr::TwoTableScalar(Box::new(scalar)),
+                    };
+                }
+            }
+            let last_sort = sort_keys.last().map(|k| &k.value);
+            let mut flags = 0u8;
+            if rows[0].is_some() {
+                flags |= 0b0001;
+                if pk0_len == 1
+                    && last_sort == rows[0].as_ref().and_then(|l| l.primary_key().0.first())
+                {
+                    flags |= 0b0100;
+                }
+            }
+            if rows[1].is_some() {
+                flags |= 0b0010;
+                if pk1_len == 1
+                    && last_sort == rows[1].as_ref().and_then(|l| l.primary_key().0.first())
+                {
+                    flags |= 0b1000;
+                }
+            }
+            let stored0 = if flags & 0b0100 != 0 {
+                0
+            } else {
+                usize::from(pk0_len)
+            };
+            let stored1 = if flags & 0b1000 != 0 {
+                0
+            } else {
+                usize::from(pk1_len)
+            };
+            let mut entries = sort_keys;
+            entries.reserve_exact(stored0 + stored1);
+            if stored0 > 0
+                && let Some(loc) = &rows[0]
+            {
+                for value in &loc.primary_key().0 {
+                    entries.push(RelationalSortKey {
+                        value: value.clone(),
+                        direction: SqlOrderDirection::Asc,
+                        nulls: SqlNullOrder::DialectDefault,
+                    });
+                }
+            }
+            if stored1 > 0
+                && let Some(loc) = &rows[1]
+            {
+                for value in &loc.primary_key().0 {
+                    entries.push(RelationalSortKey {
+                        value: value.clone(),
+                        direction: SqlOrderDirection::Asc,
+                        nulls: SqlNullOrder::DialectDefault,
+                    });
+                }
+            }
+            return Self {
+                repr: SortRecordRepr::TwoTableFlat {
+                    flags,
+                    pk0_len,
+                    pk1_len,
+                    sort_key_len,
+                    entries: entries.into_boxed_slice(),
+                },
+            };
+        }
         Self {
             repr: SortRecordRepr::MultiTable(Box::new(MultiTableSortRecord {
                 sort_keys: sort_keys.into_boxed_slice(),
@@ -567,6 +826,82 @@ impl RelationalSortRecord {
                 },
             });
         }
+        if let Some(scalar) =
+            TwoTableScalarRecord::try_from_borrowed(sort_values, specs, primary_keys)
+        {
+            return Ok(Self {
+                repr: SortRecordRepr::TwoTableScalar(Box::new(scalar)),
+            });
+        }
+        if primary_keys.len() == 2
+            && let Ok(sort_key_len) = u16::try_from(sort_values.len())
+            && let Ok(pk0_len) = u8::try_from(primary_keys[0].map_or(0, |pk| pk.0.len()))
+            && let Ok(pk1_len) = u8::try_from(primary_keys[1].map_or(0, |pk| pk.0.len()))
+        {
+            let last_sort = sort_values.last().copied();
+            let mut flags = 0u8;
+            if primary_keys[0].is_some() {
+                flags |= 0b0001;
+                if pk0_len == 1 && last_sort == primary_keys[0].and_then(|pk| pk.0.first()) {
+                    flags |= 0b0100;
+                }
+            }
+            if primary_keys[1].is_some() {
+                flags |= 0b0010;
+                if pk1_len == 1 && last_sort == primary_keys[1].and_then(|pk| pk.0.first()) {
+                    flags |= 0b1000;
+                }
+            }
+            let stored0 = if flags & 0b0100 != 0 {
+                0
+            } else {
+                usize::from(pk0_len)
+            };
+            let stored1 = if flags & 0b1000 != 0 {
+                0
+            } else {
+                usize::from(pk1_len)
+            };
+            let mut entries = Vec::with_capacity(sort_values.len() + stored0 + stored1);
+            for (&value, &(direction, nulls)) in sort_values.iter().zip(specs) {
+                entries.push(RelationalSortKey {
+                    value: value.clone(),
+                    direction,
+                    nulls,
+                });
+            }
+            if stored0 > 0
+                && let Some(pk) = primary_keys[0]
+            {
+                for value in &pk.0 {
+                    entries.push(RelationalSortKey {
+                        value: value.clone(),
+                        direction: SqlOrderDirection::Asc,
+                        nulls: SqlNullOrder::DialectDefault,
+                    });
+                }
+            }
+            if stored1 > 0
+                && let Some(pk) = primary_keys[1]
+            {
+                for value in &pk.0 {
+                    entries.push(RelationalSortKey {
+                        value: value.clone(),
+                        direction: SqlOrderDirection::Asc,
+                        nulls: SqlNullOrder::DialectDefault,
+                    });
+                }
+            }
+            return Ok(Self {
+                repr: SortRecordRepr::TwoTableFlat {
+                    flags,
+                    pk0_len,
+                    pk1_len,
+                    sort_key_len,
+                    entries: entries.into_boxed_slice(),
+                },
+            });
+        }
         let mut sort_keys = Vec::with_capacity(sort_values.len());
         for (&value, &(direction, nulls)) in sort_values.iter().zip(specs) {
             sort_keys.push(RelationalSortKey::new(value.clone(), direction, nulls)?);
@@ -619,6 +954,78 @@ impl RelationalSortRecord {
                     RelationalKey(pk_values),
                 ))])
             }
+            SortRecordRepr::TwoTableScalar(inner) => {
+                let (p0, p1) = inner.pk_pair();
+                let slot0 = p0.map(|v| RelationalRowLocator::new(0, RelationalKey(vec![v])));
+                let slot1 = p1.map(|v| RelationalRowLocator::new(1, RelationalKey(vec![v])));
+                RelationalRowSetLocator::new(vec![slot0, slot1])
+            }
+            SortRecordRepr::TwoTableFlat {
+                flags,
+                pk0_len,
+                pk1_len,
+                sort_key_len,
+                entries,
+            } => {
+                let sort_len = usize::from(sort_key_len);
+                let alias0 = flags & 0b0100 != 0;
+                let alias1 = flags & 0b1000 != 0;
+                let stored0 = if alias0 { 0 } else { usize::from(pk0_len) };
+                let stored1 = if alias1 { 0 } else { usize::from(pk1_len) };
+                let mut vec = entries.into_vec();
+                let mut tail = vec.drain(sort_len..);
+                let slot0_stored = if flags & 0b0001 != 0 && !alias0 {
+                    let mut vals = Vec::with_capacity(stored0);
+                    for entry in tail.by_ref().take(stored0) {
+                        vals.push(entry.value);
+                    }
+                    Some(vals)
+                } else {
+                    None
+                };
+                let slot1_stored = if flags & 0b0010 != 0 && !alias1 {
+                    let mut vals = Vec::with_capacity(stored1);
+                    for entry in tail.by_ref().take(stored1) {
+                        vals.push(entry.value);
+                    }
+                    Some(vals)
+                } else {
+                    None
+                };
+                drop(tail);
+                let mut aliased = if alias0 || alias1 {
+                    vec.drain(sort_len - 1..sort_len).next().map(|k| k.value)
+                } else {
+                    None
+                };
+                let slot0 = if flags & 0b0001 != 0 {
+                    let vals = if alias0 {
+                        let v = if alias1 {
+                            aliased.clone()
+                        } else {
+                            aliased.take()
+                        }
+                        .expect("aliased sort key");
+                        vec![v]
+                    } else {
+                        slot0_stored.expect("stored pk0")
+                    };
+                    Some(RelationalRowLocator::new(0, RelationalKey(vals)))
+                } else {
+                    None
+                };
+                let slot1 = if flags & 0b0010 != 0 {
+                    let vals = if alias1 {
+                        vec![aliased.expect("aliased sort key")]
+                    } else {
+                        slot1_stored.expect("stored pk1")
+                    };
+                    Some(RelationalRowLocator::new(1, RelationalKey(vals)))
+                } else {
+                    None
+                };
+                RelationalRowSetLocator::new(vec![slot0, slot1])
+            }
             SortRecordRepr::MultiTable(inner) => inner.locator,
         }
     }
@@ -633,7 +1040,9 @@ impl RelationalSortRecord {
                     2
                 }
             }
-            SortRecordRepr::SingleTableFlat { sort_key_len, .. } => usize::from(*sort_key_len),
+            SortRecordRepr::TwoTableScalar(inner) => inner.sort_key_count(),
+            SortRecordRepr::SingleTableFlat { sort_key_len, .. }
+            | SortRecordRepr::TwoTableFlat { sort_key_len, .. } => usize::from(*sort_key_len),
             SortRecordRepr::MultiTable(inner) => inner.sort_keys.len(),
         }
     }
@@ -653,7 +1062,21 @@ impl RelationalSortRecord {
                     nulls,
                 }
             }
-            SortRecordRepr::SingleTableFlat { entries, .. } => entries[index].clone(),
+            SortRecordRepr::TwoTableScalar(inner) => {
+                let (m, b) = if index == 0 {
+                    (inner.meta[0], inner.vals[0])
+                } else {
+                    (inner.meta[1], inner.vals[1])
+                };
+                let (kind, direction, nulls) = unpack_sort_meta(m);
+                RelationalSortKey {
+                    value: decode_compact_scalar(kind, b),
+                    direction,
+                    nulls,
+                }
+            }
+            SortRecordRepr::SingleTableFlat { entries, .. }
+            | SortRecordRepr::TwoTableFlat { entries, .. } => entries[index].clone(),
             SortRecordRepr::MultiTable(inner) => inner.sort_keys[index].clone(),
         }
     }
@@ -674,7 +1097,18 @@ impl RelationalSortRecord {
                 let value = decode_compact_scalar(kind, b);
                 visit(&value, direction, nulls)
             }
-            SortRecordRepr::SingleTableFlat { entries, .. } => {
+            SortRecordRepr::TwoTableScalar(inner) => {
+                let (m, b) = if index == 0 {
+                    (inner.meta[0], inner.vals[0])
+                } else {
+                    (inner.meta[1], inner.vals[1])
+                };
+                let (kind, direction, nulls) = unpack_sort_meta(m);
+                let value = decode_compact_scalar(kind, b);
+                visit(&value, direction, nulls)
+            }
+            SortRecordRepr::SingleTableFlat { entries, .. }
+            | SortRecordRepr::TwoTableFlat { entries, .. } => {
                 let key = &entries[index];
                 visit(&key.value, key.direction, key.nulls)
             }
@@ -721,6 +1155,61 @@ impl RelationalSortRecord {
                 };
                 l_slice.len() == r_slice.len()
                     && l_slice.iter().zip(r_slice).all(|(l, r)| l.value == r.value)
+            }
+            (
+                SortRecordRepr::TwoTableFlat {
+                    flags: lf,
+                    pk0_len: lp0,
+                    pk1_len: lp1,
+                    sort_key_len: ll,
+                    entries: le,
+                },
+                SortRecordRepr::TwoTableFlat {
+                    flags: rf,
+                    pk0_len: rp0,
+                    pk1_len: rp1,
+                    sort_key_len: rl,
+                    entries: re,
+                },
+            ) => {
+                if lf & 0b0011 != rf & 0b0011 || lp0 != rp0 || lp1 != rp1 {
+                    return false;
+                }
+                let l_sl = usize::from(*ll);
+                let r_sl = usize::from(*rl);
+                let l_a0 = lf & 0b0100 != 0;
+                let r_a0 = rf & 0b0100 != 0;
+                let l_s0 = if l_a0 { 0 } else { usize::from(*lp0) };
+                let r_s0 = if r_a0 { 0 } else { usize::from(*rp0) };
+                let l_pk0 = if l_a0 {
+                    &le[l_sl - 1..l_sl]
+                } else {
+                    &le[l_sl..l_sl + l_s0]
+                };
+                let r_pk0 = if r_a0 {
+                    &re[r_sl - 1..r_sl]
+                } else {
+                    &re[r_sl..r_sl + r_s0]
+                };
+                if l_pk0.len() != r_pk0.len()
+                    || !l_pk0.iter().zip(r_pk0).all(|(l, r)| l.value == r.value)
+                {
+                    return false;
+                }
+                let l_a1 = lf & 0b1000 != 0;
+                let r_a1 = rf & 0b1000 != 0;
+                let l_pk1 = if l_a1 {
+                    &le[l_sl - 1..l_sl]
+                } else {
+                    &le[l_sl + l_s0..]
+                };
+                let r_pk1 = if r_a1 {
+                    &re[r_sl - 1..r_sl]
+                } else {
+                    &re[r_sl + r_s0..]
+                };
+                l_pk1.len() == r_pk1.len()
+                    && l_pk1.iter().zip(r_pk1).all(|(l, r)| l.value == r.value)
             }
             _ => self.clone().into_locator() == other.clone().into_locator(),
         }
@@ -776,7 +1265,51 @@ impl RelationalSortRecord {
                 }
                 sort_values.len().cmp(&right_len)
             }
+            SortRecordRepr::TwoTableScalar(inner) => {
+                let right_len = inner.sort_key_count();
+                let limit = sort_values.len().min(right_len);
+                for i in 0..limit {
+                    let (m, b) = if i == 0 {
+                        (inner.meta[0], inner.vals[0])
+                    } else {
+                        (inner.meta[1], inner.vals[1])
+                    };
+                    let (rkind, rdir, rnulls) = unpack_sort_meta(m);
+                    let ord = if let Some((lkind, lbits)) = encode_compact_scalar(sort_values[i])
+                        && lkind == rkind
+                        && lkind != COMPACT_KIND_NULL
+                    {
+                        debug_assert_eq!(specs[i].0, rdir);
+                        debug_assert_eq!(specs[i].1, rnulls);
+                        let raw = compare_compact_scalar(lkind, lbits, b);
+                        if rdir == SqlOrderDirection::Desc {
+                            raw.reverse()
+                        } else {
+                            raw
+                        }
+                    } else {
+                        let rval = decode_compact_scalar(rkind, b);
+                        compare_sort_key_borrowed(
+                            sort_values[i],
+                            specs[i].0,
+                            specs[i].1,
+                            &rval,
+                            rdir,
+                            rnulls,
+                        )
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                sort_values.len().cmp(&right_len)
+            }
             SortRecordRepr::SingleTableFlat {
+                sort_key_len,
+                entries,
+                ..
+            }
+            | SortRecordRepr::TwoTableFlat {
                 sort_key_len,
                 entries,
                 ..
@@ -841,6 +1374,47 @@ impl RelationalSortRecord {
                 acc.saturating_add(value.estimated_payload_bytes())
             });
             if pk_alias_tail == 0 {
+                payload = pk.0.iter().fold(payload, |acc, value| {
+                    acc.saturating_add(value.estimated_payload_bytes())
+                });
+            }
+            return std::mem::size_of::<Self>()
+                .saturating_add(
+                    entry_count.saturating_mul(std::mem::size_of::<RelationalSortKey>()),
+                )
+                .saturating_add(payload);
+        }
+        if TwoTableScalarRecord::try_from_borrowed(sort_values, specs, primary_keys).is_some() {
+            return std::mem::size_of::<Self>()
+                .saturating_add(std::mem::size_of::<TwoTableScalarRecord>());
+        }
+        if primary_keys.len() == 2
+            && u16::try_from(sort_values.len()).is_ok()
+            && let Ok(pk0_len) = u8::try_from(primary_keys[0].map_or(0, |pk| pk.0.len()))
+            && let Ok(pk1_len) = u8::try_from(primary_keys[1].map_or(0, |pk| pk.0.len()))
+        {
+            let last_sort = sort_values.last().copied();
+            let alias0 = pk0_len == 1 && last_sort == primary_keys[0].and_then(|pk| pk.0.first());
+            let alias1 = pk1_len == 1 && last_sort == primary_keys[1].and_then(|pk| pk.0.first());
+            let stored0 = if alias0 { 0 } else { usize::from(pk0_len) };
+            let stored1 = if alias1 { 0 } else { usize::from(pk1_len) };
+            let entry_count = sort_values
+                .len()
+                .saturating_add(stored0)
+                .saturating_add(stored1);
+            let mut payload = sort_values.iter().fold(0usize, |acc, value| {
+                acc.saturating_add(value.estimated_payload_bytes())
+            });
+            if stored0 > 0
+                && let Some(pk) = primary_keys[0]
+            {
+                payload = pk.0.iter().fold(payload, |acc, value| {
+                    acc.saturating_add(value.estimated_payload_bytes())
+                });
+            }
+            if stored1 > 0
+                && let Some(pk) = primary_keys[1]
+            {
                 payload = pk.0.iter().fold(payload, |acc, value| {
                     acc.saturating_add(value.estimated_payload_bytes())
                 });
@@ -949,7 +1523,10 @@ impl ExternalOrderRecord for RelationalSortRecord {
     fn memory_bytes(&self) -> usize {
         match &self.repr {
             SortRecordRepr::InlineScalar { .. } => std::mem::size_of::<Self>(),
-            SortRecordRepr::SingleTableFlat { entries, .. } => std::mem::size_of::<Self>()
+            SortRecordRepr::TwoTableScalar(_) => std::mem::size_of::<Self>()
+                .saturating_add(std::mem::size_of::<TwoTableScalarRecord>()),
+            SortRecordRepr::SingleTableFlat { entries, .. }
+            | SortRecordRepr::TwoTableFlat { entries, .. } => std::mem::size_of::<Self>()
                 .saturating_add(
                     entries
                         .len()
@@ -1159,6 +1736,53 @@ fn typed_record_encoded_len(record: &RelationalSortRecord) -> Result<usize> {
                 )?;
             }
         }
+        SortRecordRepr::TwoTableScalar(inner) => {
+            let (p0, p1) = inner.pk_pair();
+            for value_opt in [p0.as_ref(), p1.as_ref()] {
+                len = checked_add(len, 1, "locator presence")?;
+                let Some(value) = value_opt else {
+                    continue;
+                };
+                len = checked_add(len, 8, "locator metadata")?;
+                len = checked_add(len, relational_value_encoded_len(value)?, "primary key")?;
+            }
+        }
+        SortRecordRepr::TwoTableFlat {
+            flags,
+            pk0_len,
+            pk1_len: _,
+            sort_key_len,
+            entries,
+        } => {
+            let sort_len = usize::from(*sort_key_len);
+            let alias0 = flags & 0b0100 != 0;
+            let alias1 = flags & 0b1000 != 0;
+            let s0 = if alias0 { 0 } else { usize::from(*pk0_len) };
+            let pk0_slice = if alias0 {
+                &entries[sort_len - 1..sort_len]
+            } else {
+                &entries[sort_len..sort_len + s0]
+            };
+            let pk1_slice = if alias1 {
+                &entries[sort_len - 1..sort_len]
+            } else {
+                &entries[sort_len + s0..]
+            };
+            for (bit, slice) in [(0b0001u8, pk0_slice), (0b0010u8, pk1_slice)] {
+                len = checked_add(len, 1, "locator presence")?;
+                if flags & bit == 0 {
+                    continue;
+                }
+                len = checked_add(len, 8, "locator metadata")?;
+                for entry in slice {
+                    len = checked_add(
+                        len,
+                        relational_value_encoded_len(&entry.value)?,
+                        "primary key",
+                    )?;
+                }
+            }
+        }
         SortRecordRepr::MultiTable(inner) => {
             for locator in &inner.locator.rows {
                 len = checked_add(len, 1, "locator presence")?;
@@ -1224,6 +1848,56 @@ fn encode_typed_record(record: &RelationalSortRecord, output: &mut Vec<u8>) -> R
             write_len(output, pk_slice.len())?;
             for entry in pk_slice {
                 write_relational_value(output, &entry.value, false)?;
+            }
+        }
+        SortRecordRepr::TwoTableScalar(inner) => {
+            write_len(output, 2)?;
+            let (p0, p1) = inner.pk_pair();
+            for (table_id, value_opt) in [(0u32, p0.as_ref()), (1u32, p1.as_ref())] {
+                let Some(value) = value_opt else {
+                    output.push(0);
+                    continue;
+                };
+                output.push(1);
+                output.extend_from_slice(&table_id.to_le_bytes());
+                write_len(output, 1)?;
+                write_relational_value(output, value, false)?;
+            }
+        }
+        SortRecordRepr::TwoTableFlat {
+            flags,
+            pk0_len,
+            pk1_len: _,
+            sort_key_len,
+            entries,
+        } => {
+            write_len(output, 2)?;
+            let sort_len = usize::from(*sort_key_len);
+            let alias0 = flags & 0b0100 != 0;
+            let alias1 = flags & 0b1000 != 0;
+            let s0 = if alias0 { 0 } else { usize::from(*pk0_len) };
+            let pk0_slice = if alias0 {
+                &entries[sort_len - 1..sort_len]
+            } else {
+                &entries[sort_len..sort_len + s0]
+            };
+            let pk1_slice = if alias1 {
+                &entries[sort_len - 1..sort_len]
+            } else {
+                &entries[sort_len + s0..]
+            };
+            for (table_id, bit, slice) in [(0u32, 0b0001u8, pk0_slice), (1u32, 0b0010u8, pk1_slice)]
+            {
+                if flags & bit == 0 {
+                    output.push(0);
+                    continue;
+                }
+                output.push(1);
+                output.extend_from_slice(&table_id.to_le_bytes());
+                write_len(output, slice.len())?;
+                for entry in slice {
+                    write_relational_value(output, &entry.value, false)?;
+                }
             }
         }
         SortRecordRepr::MultiTable(inner) => {
@@ -1956,7 +2630,7 @@ mod tests {
         );
         assert_eq!(
             rec_t0.into_locator(),
-            RelationalRowSetLocator::new(vec![Some(RelationalRowLocator::new(0, pk_code))])
+            RelationalRowSetLocator::new(vec![Some(RelationalRowLocator::new(0, pk_code.clone()))])
         );
 
         // SingleTableFlat with pk_alias_tail = 2 (composite (BIGINT, TEXT) PK).
@@ -1994,14 +2668,196 @@ mod tests {
             RelationalRowSetLocator::new(vec![Some(RelationalRowLocator::new(0, pk_comp))])
         );
 
-        // MultiTable fallback.
-        let est_m = RelationalSortRecord::estimated_memory_bytes_for_build(
+        // TwoTableScalar (32 B heap payload, 56 B total accounted):
+        // LEFT OUTER (Some, None), 2-key aliased pk0 + separate pk1, and NULL ordering.
+        assert_eq!(std::mem::size_of::<TwoTableScalarRecord>(), 32);
+        let est_2t_left = RelationalSortRecord::estimated_memory_bytes_for_build(
             &[&v_qty],
             &specs1,
             &[Some(&pk_id), None],
         );
-        let rec_m = RelationalSortRecord::from_borrowed(&[&v_qty], &specs1, &[Some(&pk_id), None])
-            .expect("multi-table");
+        let rec_2t_left =
+            RelationalSortRecord::from_borrowed(&[&v_qty], &specs1, &[Some(&pk_id), None])
+                .expect("two-table left outer");
+        assert!(matches!(
+            rec_2t_left.repr,
+            SortRecordRepr::TwoTableScalar(_)
+        ));
+        assert_eq!(est_2t_left, rec_2t_left.memory_bytes());
+        assert_eq!(rec_2t_left.memory_bytes(), 56);
+        let v_id2 = RelationalValue::BigInt(99);
+        let pk_id2 = RelationalKey(vec![v_id2.clone()]);
+        let est_2t_sc = RelationalSortRecord::estimated_memory_bytes_for_build(
+            &[&v_qty, &v_id],
+            &specs2,
+            &[Some(&pk_id), Some(&pk_id2)],
+        );
+        let rec_2t_sc = RelationalSortRecord::from_borrowed(
+            &[&v_qty, &v_id],
+            &specs2,
+            &[Some(&pk_id), Some(&pk_id2)],
+        )
+        .expect("two-table scalar alias pk0");
+        assert!(matches!(rec_2t_sc.repr, SortRecordRepr::TwoTableScalar(_)));
+        assert_eq!(est_2t_sc, rec_2t_sc.memory_bytes());
+        assert_eq!(rec_2t_sc.memory_bytes(), 56);
+        assert_eq!(
+            RelationalSortRecord::compare_borrowed(&[&v_qty, &v_id], &specs2, &rec_2t_sc),
+            Ordering::Equal
+        );
+        assert_eq!(
+            RelationalSortRecord::decode(&encode_rec(&rec_2t_sc)).expect("decode 2t scalar"),
+            rec_2t_sc
+        );
+        assert_eq!(
+            rec_2t_sc.into_locator(),
+            RelationalRowSetLocator::new(vec![
+                Some(RelationalRowLocator::new(0, pk_id.clone())),
+                Some(RelationalRowLocator::new(1, pk_id2)),
+            ])
+        );
+        assert!(
+            rec_2t_left.memory_bytes()
+                < std::mem::size_of::<MultiTableSortRecord>().saturating_add(
+                    RelationalSortRecord::estimated_memory_bytes_borrowed(
+                        &[&v_qty],
+                        &[Some(&pk_id), None]
+                    )
+                )
+        );
+        let dec_2t_left =
+            RelationalSortRecord::decode(&encode_rec(&rec_2t_left)).expect("decode 2t left");
+        assert_eq!(dec_2t_left, rec_2t_left);
+        assert_eq!(
+            dec_2t_left.into_locator(),
+            RelationalRowSetLocator::new(vec![
+                Some(RelationalRowLocator::new(0, pk_id.clone())),
+                None,
+            ])
+        );
+
+        let empty_key = RelationalKey(Vec::new());
+        let rec_2t_empty = RelationalSortRecord::from_borrowed(
+            &[&null_v, &v_code],
+            &specs2,
+            &[None, Some(&empty_key)],
+        )
+        .expect("two-table empty key");
+        assert!(matches!(
+            rec_2t_empty.repr,
+            SortRecordRepr::TwoTableFlat {
+                flags: 0b0010,
+                pk0_len: 0,
+                pk1_len: 0,
+                sort_key_len: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            RelationalSortRecord::estimated_memory_bytes_for_build(
+                &[&null_v, &v_code],
+                &specs2,
+                &[None, Some(&empty_key)],
+            ),
+            rec_2t_empty.memory_bytes()
+        );
+        let dec_2t_empty =
+            RelationalSortRecord::decode(&encode_rec(&rec_2t_empty)).expect("decode 2t empty");
+        assert_eq!(dec_2t_empty, rec_2t_empty);
+        assert_eq!(
+            dec_2t_empty.into_locator(),
+            RelationalRowSetLocator::new(vec![
+                None,
+                Some(RelationalRowLocator::new(1, empty_key.clone())),
+            ])
+        );
+
+        let rec_2t_both = RelationalSortRecord::from_borrowed(
+            &[&v_qty, &v_code],
+            &specs2,
+            &[Some(&pk_id), Some(&pk_code)],
+        )
+        .expect("two-table both");
+        let rec_2t_both_alt = RelationalSortRecord::from_borrowed(
+            &[&null_v, &v_code],
+            &specs2,
+            &[Some(&pk_id), Some(&pk_code)],
+        )
+        .expect("two-table both null");
+        assert!(matches!(
+            rec_2t_both.repr,
+            SortRecordRepr::TwoTableFlat {
+                flags: 0b1011,
+                pk0_len: 1,
+                pk1_len: 1,
+                sort_key_len: 2,
+                ..
+            }
+        ));
+        // Aliased pk0 (ORDER BY qty DESC, id ASC) saves one RelationalSortKey slot.
+        let est_2t_alias = RelationalSortRecord::estimated_memory_bytes_for_build(
+            &[&v_qty, &v_id],
+            &specs2,
+            &[Some(&pk_id), Some(&pk_code)],
+        );
+        let rec_2t_alias = RelationalSortRecord::from_borrowed(
+            &[&v_qty, &v_id],
+            &specs2,
+            &[Some(&pk_id), Some(&pk_code)],
+        )
+        .expect("two-table alias pk0");
+        assert!(matches!(
+            rec_2t_alias.repr,
+            SortRecordRepr::TwoTableFlat {
+                flags: 0b0111,
+                pk0_len: 1,
+                pk1_len: 1,
+                sort_key_len: 2,
+                ..
+            }
+        ));
+        assert_eq!(est_2t_alias, rec_2t_alias.memory_bytes());
+        assert_eq!(
+            RelationalSortRecord::decode(&encode_rec(&rec_2t_alias)).expect("decode 2t alias"),
+            rec_2t_alias
+        );
+        assert_eq!(
+            rec_2t_alias.into_locator(),
+            RelationalRowSetLocator::new(vec![
+                Some(RelationalRowLocator::new(0, pk_id.clone())),
+                Some(RelationalRowLocator::new(1, pk_code.clone())),
+            ])
+        );
+        assert_eq!(
+            RelationalSortRecord::compare_borrowed(&[&v_qty, &v_code], &specs2, &rec_2t_both_alt),
+            rec_2t_both.compare(&rec_2t_both_alt)
+        );
+        assert_eq!(
+            RelationalSortRecord::decode(&encode_rec(&rec_2t_both)).expect("decode 2t both"),
+            rec_2t_both
+        );
+
+        // Non-canonical table_id and 3-table joins still use MultiTable fallback.
+        let rec_noncanon = RelationalSortRecord::new(
+            vec![RelationalSortKey::new(v_qty.clone(), specs1[0].0, specs1[0].1).unwrap()],
+            RelationalRowSetLocator::new(vec![
+                Some(RelationalRowLocator::new(5, pk_id.clone())),
+                None,
+            ]),
+        );
+        assert!(matches!(rec_noncanon.repr, SortRecordRepr::MultiTable(_)));
+
+        let est_m = RelationalSortRecord::estimated_memory_bytes_for_build(
+            &[&v_qty],
+            &specs1,
+            &[Some(&pk_id), None, Some(&empty_key)],
+        );
+        let rec_m = RelationalSortRecord::from_borrowed(
+            &[&v_qty],
+            &specs1,
+            &[Some(&pk_id), None, Some(&empty_key)],
+        )
+        .expect("multi-table");
         assert!(matches!(rec_m.repr, SortRecordRepr::MultiTable(_)));
         assert_eq!(est_m, rec_m.memory_bytes());
         assert_eq!(
