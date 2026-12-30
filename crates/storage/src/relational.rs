@@ -4672,17 +4672,15 @@ impl RelationalState {
                 let primary_key =
                     small_column_positions_with_allocations(&schema, &schema.primary_key, None)?;
                 let key = row_key_with_allocations(&row, primary_key.as_slice(), None)?;
-                let mut prepared_index_inserts: Vec<(std::borrow::Cow<'_, str>, RelationalKey)> =
-                    if has_secondary_indexes {
-                        Vec::with_capacity(
-                            schema
-                                .unique_constraints
-                                .len()
-                                .saturating_add(schema.indexes.len()),
-                        )
-                    } else {
-                        Vec::new()
-                    };
+                let max_extra_index_inserts = schema
+                    .unique_constraints
+                    .len()
+                    .saturating_add(schema.indexes.len())
+                    .saturating_sub(1);
+                let mut first_index_insert: Option<(std::borrow::Cow<'_, str>, RelationalKey)> =
+                    None;
+                let mut extra_index_inserts: Vec<(std::borrow::Cow<'_, str>, RelationalKey)> =
+                    Vec::new();
                 {
                     let segment = self.segments.get(table).ok_or_else(|| {
                         RelationalError::Schema(format!("missing row segment for table {table}"))
@@ -4696,16 +4694,17 @@ impl RelationalState {
                         for (ordinal, columns) in schema.unique_constraints.iter().enumerate() {
                             let name = relational_unique_index_name(ordinal);
                             let positions =
-                                column_positions_with_allocations(&schema, columns, None)?;
+                                small_column_positions_with_allocations(&schema, columns, None)?;
                             let postings = segment.indexes.get(&name).ok_or_else(|| {
                                 RelationalError::Corruption(format!(
                                     "table {table} is missing materialized index {name}"
                                 ))
                             })?;
-                            if !unique_row_included(&row, &positions) {
+                            if !unique_row_included(&row, positions.as_slice()) {
                                 continue;
                             }
-                            let index_key = row_key_with_allocations(&row, &positions, None)?;
+                            let index_key =
+                                row_key_with_allocations(&row, positions.as_slice(), None)?;
                             if postings
                                 .prefix_primary_keys(&index_key, 2)
                                 .into_iter()
@@ -4715,12 +4714,23 @@ impl RelationalState {
                                     "unique index {name} on table {table} has a duplicate key"
                                 )));
                             }
-                            prepared_index_inserts.push((std::borrow::Cow::Owned(name), index_key));
+                            let entry = (std::borrow::Cow::Owned(name), index_key);
+                            if first_index_insert.is_none() {
+                                first_index_insert = Some(entry);
+                            } else {
+                                if extra_index_inserts.is_empty() {
+                                    extra_index_inserts.reserve_exact(max_extra_index_inserts);
+                                }
+                                extra_index_inserts.push(entry);
+                            }
                         }
                         for index in &schema.indexes {
-                            let positions =
-                                column_positions_with_allocations(&schema, &index.columns, None)?;
-                            let included_positions = column_positions_with_allocations(
+                            let positions = small_column_positions_with_allocations(
+                                &schema,
+                                &index.columns,
+                                None,
+                            )?;
+                            let included_positions = small_column_positions_with_allocations(
                                 &schema,
                                 &index.included_columns,
                                 None,
@@ -4732,10 +4742,11 @@ impl RelationalState {
                                 ))
                             })?;
                             if index.unique {
-                                if !unique_row_included(&row, &positions) {
+                                if !unique_row_included(&row, positions.as_slice()) {
                                     continue;
                                 }
-                                let logical_key = row_key_with_allocations(&row, &positions, None)?;
+                                let logical_key =
+                                    row_key_with_allocations(&row, positions.as_slice(), None)?;
                                 if postings
                                     .prefix_primary_keys(&logical_key, 2)
                                     .into_iter()
@@ -4746,31 +4757,43 @@ impl RelationalState {
                                         index.name
                                     )));
                                 }
-                                let index_key = if included_positions.is_empty() {
+                                let index_key = if included_positions.as_slice().is_empty() {
                                     logical_key
                                 } else {
                                     index_storage_key_with_allocations(
                                         &row,
-                                        &positions,
-                                        &included_positions,
+                                        positions.as_slice(),
+                                        included_positions.as_slice(),
                                         None,
                                     )?
                                 };
-                                prepared_index_inserts.push((
-                                    std::borrow::Cow::Borrowed(index.name.as_str()),
-                                    index_key,
-                                ));
+                                let entry =
+                                    (std::borrow::Cow::Borrowed(index.name.as_str()), index_key);
+                                if first_index_insert.is_none() {
+                                    first_index_insert = Some(entry);
+                                } else {
+                                    if extra_index_inserts.is_empty() {
+                                        extra_index_inserts.reserve_exact(max_extra_index_inserts);
+                                    }
+                                    extra_index_inserts.push(entry);
+                                }
                             } else {
                                 let index_key = index_storage_key_with_allocations(
                                     &row,
-                                    &positions,
-                                    &included_positions,
+                                    positions.as_slice(),
+                                    included_positions.as_slice(),
                                     None,
                                 )?;
-                                prepared_index_inserts.push((
-                                    std::borrow::Cow::Borrowed(index.name.as_str()),
-                                    index_key,
-                                ));
+                                let entry =
+                                    (std::borrow::Cow::Borrowed(index.name.as_str()), index_key);
+                                if first_index_insert.is_none() {
+                                    first_index_insert = Some(entry);
+                                } else {
+                                    if extra_index_inserts.is_empty() {
+                                        extra_index_inserts.reserve_exact(max_extra_index_inserts);
+                                    }
+                                    extra_index_inserts.push(entry);
+                                }
                             }
                         }
                     }
@@ -4782,12 +4805,9 @@ impl RelationalState {
                     RelationalError::Schema(format!("missing row segment for table {table}"))
                 })?;
                 let segment = Arc::make_mut(segment);
-                let changed_key = if prepared_index_inserts.is_empty() {
-                    let saved = track_key.then(|| key.clone());
-                    segment.rows.insert(key, row);
-                    saved.map_or(InPlaceChangedKey::None, InPlaceChangedKey::One)
-                } else {
-                    for (name, _) in &prepared_index_inserts {
+                let changed_key = if let Some(first) = first_index_insert {
+                    let index_count = 1 + extra_index_inserts.len();
+                    for (name, _) in std::iter::once(&first).chain(extra_index_inserts.iter()) {
                         if !segment.indexes.contains_key(name.as_ref()) {
                             return Err(RelationalError::Corruption(format!(
                                 "table {table} is missing materialized index {name}"
@@ -4796,18 +4816,30 @@ impl RelationalState {
                     }
                     let row_key = key.clone();
                     segment.rows.insert(row_key, row);
-                    for (name, index_key) in prepared_index_inserts {
+                    let mut remaining = index_count;
+                    let mut key_slot = Some(key);
+                    for (name, index_key) in std::iter::once(first).chain(extra_index_inserts) {
+                        remaining -= 1;
                         let postings = segment
                             .indexes
                             .get_mut(name.as_ref())
                             .expect("validated materialized index exists");
-                        let _ = postings.insert_posting(index_key, key.clone());
+                        let pk = if remaining == 0 && !track_key {
+                            key_slot.take().expect("key available for final posting")
+                        } else {
+                            key_slot.as_ref().expect("key retained").clone()
+                        };
+                        let _ = postings.insert_posting(index_key, pk);
                     }
                     if track_key {
-                        InPlaceChangedKey::One(key)
+                        InPlaceChangedKey::One(key_slot.expect("key retained for changed_key"))
                     } else {
                         InPlaceChangedKey::None
                     }
+                } else {
+                    let saved = track_key.then(|| key.clone());
+                    segment.rows.insert(key, row);
+                    saved.map_or(InPlaceChangedKey::None, InPlaceChangedKey::One)
                 };
                 Ok(Some((
                     vec![RelationalMutationOutcome {
@@ -4864,15 +4896,16 @@ impl RelationalState {
                     TransactionIndexMode::Materialized,
                     None,
                 );
-                type InPlaceIndexOp = (
-                    String,
+                type InPlaceIndexOp<'a> = (
+                    std::borrow::Cow<'a, str>,
                     Option<RelationalKey>,
                     Option<RelationalKey>,
                     RelationalKey,
                 );
                 let mut updates = SmallUpdateEntries::Empty;
                 let mut matched_count = 0usize;
-                let mut index_ops: Vec<InPlaceIndexOp> = Vec::new();
+                let mut index_ops_inline: Option<InPlaceIndexOp<'_>> = None;
+                let mut index_ops_heap: Vec<InPlaceIndexOp<'_>> = Vec::new();
                 {
                     let segment = self
                         .segments
@@ -4973,25 +5006,36 @@ impl RelationalState {
                                 return Ok(None);
                             }
                             if has_secondary_indexes {
-                                let check_index = |name: &str,
-                                                   columns: &[String],
-                                                   included: &[String],
-                                                   unique: bool,
-                                                   index_ops: &mut Vec<InPlaceIndexOp>|
+                                let max_extra_index_ops = schema
+                                    .unique_constraints
+                                    .len()
+                                    .saturating_add(schema.indexes.len())
+                                    .saturating_mul(matched_count)
+                                    .saturating_sub(1);
+                                let mut check_index = |name: &str,
+                                                       schema_index: Option<usize>,
+                                                       columns: &[String],
+                                                       included: &[String],
+                                                       unique: bool|
                                  -> Result<(), RelationalError> {
-                                    let positions =
-                                        column_positions_with_allocations(&schema, columns, None)?;
+                                    let positions = small_column_positions_with_allocations(
+                                        &schema, columns, None,
+                                    )?;
                                     let included_positions =
-                                        column_positions_with_allocations(&schema, included, None)?;
-                                    let old_included = !unique || unique_row_included(row, &positions);
-                                    let new_included =
-                                        !unique || unique_row_included(&updated, &positions);
+                                        small_column_positions_with_allocations(
+                                            &schema, included, None,
+                                        )?;
+                                    let old_included =
+                                        !unique || unique_row_included(row, positions.as_slice());
+                                    let new_included = !unique
+                                        || unique_row_included(&updated, positions.as_slice());
                                     if !old_included && !new_included {
                                         return Ok(());
                                     }
                                     let unchanged = positions
+                                        .as_slice()
                                         .iter()
-                                        .chain(included_positions.iter())
+                                        .chain(included_positions.as_slice().iter())
                                         .all(|&pos| {
                                             matches!(
                                                 (row.values().get(pos), updated.values().get(pos)),
@@ -5002,14 +5046,18 @@ impl RelationalState {
                                     if old_included && new_included && unchanged {
                                         return Ok(());
                                     }
-                                    let postings = segment.indexes.get(name).ok_or_else(|| {
-                                        RelationalError::Corruption(format!(
-                                            "table {table} is missing materialized index {name}"
-                                        ))
-                                    })?;
+                                    let postings =
+                                        segment.indexes.get(name).ok_or_else(|| {
+                                            RelationalError::Corruption(format!(
+                                                "table {table} is missing materialized index {name}"
+                                            ))
+                                        })?;
                                     if unique && new_included {
-                                        let logical_key =
-                                            row_key_with_allocations(&updated, &positions, None)?;
+                                        let logical_key = row_key_with_allocations(
+                                            &updated,
+                                            positions.as_slice(),
+                                            None,
+                                        )?;
                                         if postings
                                             .prefix_primary_keys(&logical_key, 2)
                                             .into_iter()
@@ -5023,8 +5071,8 @@ impl RelationalState {
                                     let old_idx_key = if old_included {
                                         Some(index_storage_key_with_allocations(
                                             row,
-                                            &positions,
-                                            &included_positions,
+                                            positions.as_slice(),
+                                            included_positions.as_slice(),
                                             None,
                                         )?)
                                     } else {
@@ -5033,34 +5081,43 @@ impl RelationalState {
                                     let new_idx_key = if new_included {
                                         Some(index_storage_key_with_allocations(
                                             &updated,
-                                            &positions,
-                                            &included_positions,
+                                            positions.as_slice(),
+                                            included_positions.as_slice(),
                                             None,
                                         )?)
                                     } else {
                                         None
                                     };
-                                    index_ops.push((
-                                        name.to_string(),
-                                        old_idx_key,
-                                        new_idx_key,
-                                        old_key.clone(),
-                                    ));
+                                    let op_name = match schema_index {
+                                        Some(idx) => {
+                                            std::borrow::Cow::Borrowed(schema.indexes[idx].name.as_str())
+                                        }
+                                        None => std::borrow::Cow::Owned(name.to_string()),
+                                    };
+                                    let op = (op_name, old_idx_key, new_idx_key, old_key.clone());
+                                    if index_ops_inline.is_none() {
+                                        index_ops_inline = Some(op);
+                                    } else {
+                                        if index_ops_heap.is_empty() {
+                                            index_ops_heap.reserve_exact(max_extra_index_ops.max(1));
+                                        }
+                                        index_ops_heap.push(op);
+                                    }
                                     Ok(())
                                 };
                                 for (ordinal, columns) in
                                     schema.unique_constraints.iter().enumerate()
                                 {
                                     let name = relational_unique_index_name(ordinal);
-                                    check_index(&name, columns, &[], true, &mut index_ops)?;
+                                    check_index(&name, None, columns, &[], true)?;
                                 }
-                                for index in &schema.indexes {
+                                for (idx, index) in schema.indexes.iter().enumerate() {
                                     check_index(
                                         &index.name,
+                                        Some(idx),
                                         &index.columns,
                                         &index.included_columns,
                                         index.unique,
-                                        &mut index_ops,
                                     )?;
                                 }
                             }
@@ -5097,7 +5154,14 @@ impl RelationalState {
                 } else {
                     InPlaceChangedKey::None
                 };
-                if index_ops.is_empty() {
+                if let Some(first_op) = index_ops_inline {
+                    for (name, _, _, _) in std::iter::once(&first_op).chain(index_ops_heap.iter()) {
+                        if !segment.indexes.contains_key(name.as_ref()) {
+                            return Err(RelationalError::Corruption(format!(
+                                "table {table} is missing materialized index {name}"
+                            )));
+                        }
+                    }
                     for entry in updates.into_entries() {
                         let replaced = segment.rows.replace_existing(&entry.new_key, entry.row);
                         debug_assert!(replaced.is_some());
@@ -5105,69 +5169,27 @@ impl RelationalState {
                             changed_key = InPlaceChangedKey::One(entry.new_key);
                         }
                     }
-                } else {
-                    let mut old_rows: Vec<(RelationalKey, RelationalRow)> =
-                        Vec::with_capacity(matched_count);
-                    for entry in updates.into_entries() {
-                        let prev = segment.rows.replace_existing(&entry.new_key, entry.row);
-                        debug_assert!(prev.is_some());
-                        if track_key && matched_count == 1 {
-                            changed_key = InPlaceChangedKey::One(entry.new_key.clone());
-                        }
-                        if let Some(prev) = prev {
-                            old_rows.push((entry.new_key, prev));
-                        }
-                    }
-                    let mut applied_count = 0usize;
-                    let mut index_err = None;
-                    for (name, old_idx_key, new_idx_key, pk) in &index_ops {
-                        let Some(postings) = segment.indexes.get_mut(name) else {
-                            index_err = Some(RelationalError::Corruption(format!(
-                                "table {table} is missing materialized index {name}"
-                            )));
-                            break;
-                        };
+                    for (name, old_idx_key, new_idx_key, pk) in
+                        std::iter::once(first_op).chain(index_ops_heap)
+                    {
+                        let postings = segment
+                            .indexes
+                            .get_mut(name.as_ref())
+                            .expect("validated materialized index exists");
                         if let Some(old_key) = old_idx_key {
-                            postings.remove_posting(old_key, pk);
+                            postings.remove_posting(&old_key, &pk);
                         }
-                        if let Some(new_key) = new_idx_key
-                            && let Err(err) = postings.insert_posting_with_allocations(
-                                new_key.clone(),
-                                pk.clone(),
-                                None,
-                            )
-                        {
-                            if let Some(old_key) = old_idx_key {
-                                let _ = postings.insert_posting_with_allocations(
-                                    old_key.clone(),
-                                    pk.clone(),
-                                    None,
-                                );
-                            }
-                            index_err = Some(err);
-                            break;
+                        if let Some(new_key) = new_idx_key {
+                            let _ = postings.insert_posting(new_key, pk);
                         }
-                        applied_count += 1;
                     }
-                    if let Some(err) = index_err {
-                        for (name, old_idx_key, new_idx_key, pk) in &index_ops[..applied_count] {
-                            if let Some(postings) = segment.indexes.get_mut(name) {
-                                if let Some(new_key) = new_idx_key {
-                                    postings.remove_posting(new_key, pk);
-                                }
-                                if let Some(old_key) = old_idx_key {
-                                    let _ = postings.insert_posting_with_allocations(
-                                        old_key.clone(),
-                                        pk.clone(),
-                                        None,
-                                    );
-                                }
-                            }
+                } else {
+                    for entry in updates.into_entries() {
+                        let replaced = segment.rows.replace_existing(&entry.new_key, entry.row);
+                        debug_assert!(replaced.is_some());
+                        if track_key && matched_count == 1 {
+                            changed_key = InPlaceChangedKey::One(entry.new_key);
                         }
-                        for (k, prev) in old_rows {
-                            segment.rows.insert(k, prev);
-                        }
-                        return Err(err);
                     }
                 }
                 Ok(Some((
@@ -17010,6 +17032,259 @@ mod segments_arc_key_tests {
         };
         let allocated = clone_arc_str_with_allocations("orders", Some(&ctx)).unwrap();
         assert_eq!(allocated.as_ref(), "orders");
+    }
+
+    #[test]
+    fn in_place_stage_single_and_multi_index_updates_preserve_keys_and_postings() {
+        let mut state = RelationalState::default();
+        let schema = RelationalTableSchema {
+            name: "items".into(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".into(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "cat".into(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "qty".into(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "c3".into(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "c4".into(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "c5".into(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".into()],
+            unique_constraints: vec![],
+            foreign_keys: vec![],
+            indexes: vec![
+                RelationalIndexSchema {
+                    name: "idx_cat".into(),
+                    columns: vec!["cat".into()],
+                    included_columns: vec![],
+                    unique: false,
+                    predicate: None,
+                },
+                RelationalIndexSchema {
+                    name: "idx_qty".into(),
+                    columns: vec!["qty".into()],
+                    included_columns: vec![],
+                    unique: false,
+                    predicate: None,
+                },
+                RelationalIndexSchema {
+                    name: "idx_wide".into(),
+                    columns: vec![
+                        "cat".into(),
+                        "qty".into(),
+                        "c3".into(),
+                        "c4".into(),
+                        "c5".into(),
+                    ],
+                    included_columns: vec![],
+                    unique: false,
+                    predicate: None,
+                },
+            ],
+            materialized_view: None,
+        };
+        state = state
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::CreateTable(schema)],
+                },
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+        let limits = RelationalMutationLimits::default();
+        let overflow = RelationalOverflowConfig::default();
+        let ins_plan = Arc::new(BoundWritePlan::Insert {
+            table: Arc::from("items"),
+            mode: RelationalInsertMode::Error,
+        });
+        for (id, cat, qty, track) in [(1, "a", 10, false), (2, "a", 20, true)] {
+            let pending = PendingRelationalWrite::Bound(BoundRelationalWrite {
+                plan: Arc::clone(&ins_plan),
+                params: BoundParams::empty(),
+                insert_row: Some(RelationalRow::new(vec![
+                    RelationalValue::BigInt(id),
+                    RelationalValue::Text(cat.into()),
+                    RelationalValue::BigInt(qty),
+                    RelationalValue::BigInt(id),
+                    RelationalValue::BigInt(id),
+                    RelationalValue::BigInt(id),
+                ])),
+            });
+            let (_, changed) = state
+                .try_stage_pending_write_in_place_with_changed_key(
+                    &pending, limits, overflow, None, None, track,
+                )
+                .unwrap()
+                .expect("in-place insert should apply");
+            if track {
+                assert_eq!(
+                    changed,
+                    InPlaceChangedKey::One(RelationalKey(vec![RelationalValue::BigInt(id)]))
+                );
+            } else {
+                assert_eq!(changed, InPlaceChangedKey::None);
+            }
+        }
+
+        // Single-row UPDATE modifying 2 indexes + wide index (5 > SMALL_COLUMN_POSITIONS_INLINE).
+        let upd_plan = Arc::new(BoundWritePlan::UpdateWhere {
+            table: Arc::from("items"),
+            assignments: Arc::from([
+                BoundUpdateAssignment {
+                    column: Arc::from("cat"),
+                    value: BoundUpdateValue::Param(0),
+                },
+                BoundUpdateAssignment {
+                    column: Arc::from("qty"),
+                    value: BoundUpdateValue::Param(1),
+                },
+            ]),
+            predicate: Arc::new(BoundPredicate::CompareParam {
+                column: Arc::from("id"),
+                op: RelationalComparisonOp::Eq,
+                slot: 2,
+            }),
+        });
+        let upd = PendingRelationalWrite::Bound(BoundRelationalWrite {
+            plan: upd_plan,
+            params: BoundParams::from_vec(vec![
+                RelationalValue::Text("b".into()),
+                RelationalValue::BigInt(99),
+                RelationalValue::BigInt(1),
+            ]),
+            insert_row: None,
+        });
+        let (_, changed) = state
+            .try_stage_pending_write_in_place_with_changed_key(
+                &upd, limits, overflow, None, None, true,
+            )
+            .unwrap()
+            .expect("in-place update should apply");
+        assert_eq!(
+            changed,
+            InPlaceChangedKey::One(RelationalKey(vec![RelationalValue::BigInt(1)]))
+        );
+        let seg = state.segments.get("items").unwrap();
+        let cat_b = RelationalKey(vec![RelationalValue::Text("b".into())]);
+        let cat_a = RelationalKey(vec![RelationalValue::Text("a".into())]);
+        let qty_99 = RelationalKey(vec![RelationalValue::BigInt(99)]);
+        let qty_10 = RelationalKey(vec![RelationalValue::BigInt(10)]);
+        assert_eq!(
+            seg.indexes["idx_cat"].prefix_primary_keys(&cat_b, 4),
+            vec![&RelationalKey(vec![RelationalValue::BigInt(1)])]
+        );
+        assert_eq!(
+            seg.indexes["idx_cat"].prefix_primary_keys(&cat_a, 4),
+            vec![&RelationalKey(vec![RelationalValue::BigInt(2)])]
+        );
+        assert_eq!(
+            seg.indexes["idx_qty"].prefix_primary_keys(&qty_99, 4),
+            vec![&RelationalKey(vec![RelationalValue::BigInt(1)])]
+        );
+        assert!(seg.indexes["idx_qty"]
+            .prefix_primary_keys(&qty_10, 4)
+            .is_empty());
+
+        // Single-row UPDATE touching 1 index only (stack-inlined index_ops_inline, track_key=false).
+        let upd_one = PendingRelationalWrite::Bound(BoundRelationalWrite {
+            plan: Arc::new(BoundWritePlan::UpdateWhere {
+                table: Arc::from("items"),
+                assignments: Arc::from([BoundUpdateAssignment {
+                    column: Arc::from("qty"),
+                    value: BoundUpdateValue::Value(RelationalValue::BigInt(42)),
+                }]),
+                predicate: Arc::new(BoundPredicate::CompareConst {
+                    column: Arc::from("id"),
+                    op: RelationalComparisonOp::Eq,
+                    value: RelationalValue::BigInt(2),
+                }),
+            }),
+            params: BoundParams::empty(),
+            insert_row: None,
+        });
+        let (_, changed) = state
+            .try_stage_pending_write_in_place_with_changed_key(
+                &upd_one, limits, overflow, None, None, false,
+            )
+            .unwrap()
+            .expect("single-index update should apply");
+        assert_eq!(changed, InPlaceChangedKey::None);
+        assert_eq!(
+            state.segments["items"].indexes["idx_qty"]
+                .prefix_primary_keys(&RelationalKey(vec![RelationalValue::BigInt(42)]), 4),
+            vec![&RelationalKey(vec![RelationalValue::BigInt(2)])]
+        );
+
+        // Multi-row UPDATE reports InPlaceChangedKey::Multiple.
+        let upd_all = PendingRelationalWrite::Bound(BoundRelationalWrite {
+            plan: Arc::new(BoundWritePlan::UpdateWhere {
+                table: Arc::from("items"),
+                assignments: Arc::from([BoundUpdateAssignment {
+                    column: Arc::from("cat"),
+                    value: BoundUpdateValue::Value(RelationalValue::Text("z".into())),
+                }]),
+                predicate: Arc::new(BoundPredicate::CompareConst {
+                    column: Arc::from("id"),
+                    op: RelationalComparisonOp::Gte,
+                    value: RelationalValue::BigInt(1),
+                }),
+            }),
+            params: BoundParams::empty(),
+            insert_row: None,
+        });
+        let (outcomes, changed) = state
+            .try_stage_pending_write_in_place_with_changed_key(
+                &upd_all, limits, overflow, None, None, true,
+            )
+            .unwrap()
+            .expect("multi-row update should apply");
+        assert_eq!(outcomes[0].affected_rows, 2);
+        assert_eq!(changed, InPlaceChangedKey::Multiple);
+
+        // Missing materialized index fails atomically without mutating segment.rows.
+        Arc::make_mut(state.segments.get_mut("items").unwrap())
+            .indexes
+            .remove("idx_cat");
+        let err = state
+            .try_stage_pending_write_in_place_with_changed_key(
+                &upd, limits, overflow, None, None, true,
+            )
+            .unwrap_err();
+        assert!(matches!(err, RelationalError::Corruption(_)));
+        let row1 = state.segments["items"]
+            .rows
+            .get(&RelationalKey(vec![RelationalValue::BigInt(1)]))
+            .unwrap();
+        assert_eq!(row1.values()[1], RelationalValue::Text("z".into()));
     }
 }
 

@@ -783,6 +783,118 @@ impl<T> SlotStorage<T> {
     }
 }
 
+/// Operator-local pool that recycles uniquely owned `PairResident` `Arc`
+/// allocations across non-retaining pipeline batches (`#2341`).
+///
+/// Safety relies strictly on `Arc::get_mut` (`strong_count == 1 && weak_count == 0`):
+/// any handle still referenced by a downstream consumer is dropped from the
+/// pool instead of being mutated or overwritten.
+pub(crate) struct GraphSlotPairPool<T> {
+    slots: Vec<Arc<SlotStorage<T>>>,
+    may_have_pairs: bool,
+    disabled: bool,
+}
+
+impl<T> GraphSlotPairPool<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            may_have_pairs: false,
+            disabled: false,
+        }
+    }
+
+    #[inline]
+    fn acquire_pair(
+        &mut self,
+        first_k: &Arc<str>,
+        first_h: &SharedResident<T>,
+        second_k: &Arc<str>,
+        second_h: &SharedResident<T>,
+    ) -> Arc<SlotStorage<T>> {
+        if !self.disabled {
+            self.may_have_pairs = true;
+            while let Some(mut recycled) = self.slots.pop() {
+                if let Some(SlotStorage::PairResident(pair)) = Arc::get_mut(&mut recycled) {
+                    if !Arc::ptr_eq(&pair[0].0, first_k) {
+                        pair[0].0 = Arc::clone(first_k);
+                    }
+                    pair[0].1 = first_h.clone();
+                    if !Arc::ptr_eq(&pair[1].0, second_k) {
+                        pair[1].0 = Arc::clone(second_k);
+                    }
+                    pair[1].1 = second_h.clone();
+                    return recycled;
+                }
+            }
+        }
+        Arc::new(SlotStorage::PairResident([
+            (Arc::clone(first_k), first_h.clone()),
+            (Arc::clone(second_k), second_h.clone()),
+        ]))
+    }
+
+    pub(crate) fn track_batch<'a>(
+        &mut self,
+        slots: impl Iterator<Item = &'a GraphSlots<T>>,
+    ) -> Option<usize>
+    where
+        T: 'a,
+    {
+        if self.disabled || !self.may_have_pairs {
+            self.may_have_pairs = false;
+            return None;
+        }
+        self.may_have_pairs = false;
+        let pending_start = self.slots.len();
+        for slot in slots {
+            if let Some(arc) = slot.slots.as_ref()
+                && matches!(arc.as_ref(), SlotStorage::PairResident(_))
+            {
+                self.slots.push(Arc::clone(arc));
+            }
+        }
+        (self.slots.len() > pending_start).then_some(pending_start)
+    }
+
+    pub(crate) fn reclaim_batch(&mut self, pending_start: usize) {
+        let pushed = self.slots.len().saturating_sub(pending_start);
+        let mut reclaimed = 0usize;
+        let mut idx = self.slots.len();
+        while idx > pending_start {
+            idx -= 1;
+            if Arc::get_mut(&mut self.slots[idx]).is_some() {
+                reclaimed += 1;
+            } else {
+                self.slots.swap_remove(idx);
+            }
+        }
+        if pushed > 0 && reclaimed == 0 {
+            // Downstream retained every pair in this batch; stop pooling and
+            // free the side vector so retaining queries pay no further churn.
+            self.disabled = true;
+            self.slots = Vec::new();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.may_have_pairs = false;
+        self.slots.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphSlots<T> {
     slots: Option<Arc<SlotStorage<T>>>,
@@ -1954,6 +2066,37 @@ impl<T: Clone> GraphSlots<T> {
             value,
         ));
     }
+    /// Like [`Self::extend_shared`], but recycles uniquely owned
+    /// `PairResident` `Arc` allocations through `pool` on `(OneResident,
+    /// OneResident)` joins (#2341).
+    pub(crate) fn extend_shared_pooled(&mut self, other: &Self, pool: &mut GraphSlotPairPool<T>) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.slots = other.slots.clone();
+            return;
+        }
+        if let (Some(left_arc), Some(right_arc)) = (self.slots.as_ref(), other.slots.as_ref())
+            && let (SlotStorage::OneResident(lk, lh), SlotStorage::OneResident(rk, rh)) =
+                (left_arc.as_ref(), right_arc.as_ref())
+        {
+            match lk.as_ref().cmp(rk.as_ref()) {
+                std::cmp::Ordering::Equal => {
+                    self.slots = Some(Arc::clone(right_arc));
+                }
+                std::cmp::Ordering::Less => {
+                    self.slots = Some(pool.acquire_pair(lk, lh, rk, rh));
+                }
+                std::cmp::Ordering::Greater => {
+                    self.slots = Some(pool.acquire_pair(rk, rh, lk, lh));
+                }
+            }
+            return;
+        }
+        self.extend_shared(other);
+    }
+
     /// Join graph slots without converting shared records back to owned values.
     pub(crate) fn extend_shared(&mut self, other: &Self) {
         if other.is_empty() {
@@ -3649,5 +3792,91 @@ mod tests {
         .collect();
         assert_eq!(owned_entries, vec![("a".to_string(), 42)]);
         assert_eq!(external.value, 42);
+    }
+
+    #[test]
+    fn pair_resident_pool_reuses_unique_arc_and_detaches_retained_handles() {
+        #[derive(Debug)]
+        struct TestResident(u64);
+        impl AsRef<u64> for TestResident {
+            fn as_ref(&self) -> &u64 {
+                &self.0
+            }
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                std::mem::size_of::<GraphSlots<hawdb_storage_contracts::NodeRecord>>(),
+                8
+            );
+            assert_eq!(
+                std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>(),
+                80
+            );
+        }
+
+        let key_a: Arc<str> = Arc::from("a");
+        let key_b: Arc<str> = Arc::from("b");
+        let key_c: Arc<str> = Arc::from("c");
+        let mk = |value: u64| Arc::new(TestResident(value)) as Arc<dyn SharedRecordBacking<u64>>;
+        let a1 = GraphSlots::singleton_resident(Arc::clone(&key_a), mk(1));
+        let b1 = GraphSlots::singleton_resident(Arc::clone(&key_b), mk(2));
+        let a2 = GraphSlots::singleton_resident(Arc::clone(&key_a), mk(10));
+        let b2 = GraphSlots::singleton_resident(Arc::clone(&key_b), mk(20));
+        let c1 = GraphSlots::singleton_resident(Arc::clone(&key_c), mk(30));
+
+        let mut pool = GraphSlotPairPool::<u64>::new();
+
+        // Batch 1: allocate a fresh PairResident, track it, and drop it (non-retaining).
+        let mut pair1 = a1.clone();
+        pair1.extend_shared_pooled(&b1, &mut pool);
+        let pair1_ptr = Arc::as_ptr(pair1.slots.as_ref().expect("pair1"));
+        let pending = pool.track_batch(std::iter::once(&pair1)).expect("tracked");
+        drop(pair1);
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 1);
+        assert!(!pool.is_disabled());
+
+        // Batch 2 (reversed key order): reuses the exact same PairResident Arc allocation.
+        let mut pair2 = b2.clone();
+        pair2.extend_shared_pooled(&a2, &mut pool);
+        let pair2_ptr = Arc::as_ptr(pair2.slots.as_ref().expect("pair2"));
+        assert_eq!(pair1_ptr, pair2_ptr);
+        assert_eq!(pair2.get("a"), Some(&10));
+        assert_eq!(pair2.get("b"), Some(&20));
+
+        // Retaining consumer keeps a clone of pair2: pool must drop its handle,
+        // disable itself (0 reclaimed), and never mutate the retained binding.
+        let retained = pair2.clone();
+        let pending = pool.track_batch(std::iter::once(&pair2)).expect("tracked");
+        drop(pair2);
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 0);
+        assert!(pool.is_disabled());
+
+        // Subsequent join allocates an independent PairResident; retained stays untouched.
+        let mut pair3 = a1.clone();
+        pair3.extend_shared_pooled(&c1, &mut pool);
+        let pair3_ptr = Arc::as_ptr(pair3.slots.as_ref().expect("pair3"));
+        assert_ne!(pair3_ptr, pair2_ptr);
+        assert_eq!(retained.get("a"), Some(&10));
+        assert_eq!(retained.get("b"), Some(&20));
+        assert_eq!(pair3.get("a"), Some(&1));
+        assert_eq!(pair3.get("c"), Some(&30));
+
+        // Weak-ref safety: Arc::get_mut also refuses recycling when a Weak handle exists.
+        let mut weak_pool = GraphSlotPairPool::<u64>::new();
+        let mut pair_w = a1.clone();
+        pair_w.extend_shared_pooled(&b1, &mut weak_pool);
+        let weak = Arc::downgrade(pair_w.slots.as_ref().expect("pair_w"));
+        let pending_w = weak_pool
+            .track_batch(std::iter::once(&pair_w))
+            .expect("tracked");
+        drop(pair_w);
+        weak_pool.reclaim_batch(pending_w);
+        assert_eq!(weak_pool.pooled_len(), 0);
+        assert!(weak_pool.is_disabled());
+        assert!(weak.upgrade().is_none());
     }
 }

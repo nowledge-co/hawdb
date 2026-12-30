@@ -1671,10 +1671,27 @@ impl GraphStore {
             // Ids come from the monotonic allocator, so the compressed
             // bitmap stays a few bits per node rather than 8 bytes.
             let mut node_ids = roaring::RoaringTreemap::new();
-            self.visit_projected_nodes_owned(None, &BTreeSet::new(), |node| {
-                node_ids.insert(node.id.0);
-                GraphScanControl::Continue
-            })?;
+            if let Some(reader) = &self.canonical_base {
+                // Validate node record integrity without allocating per-node
+                // `BTreeSet<LabelId>` or projection admission permits (#2161).
+                reader
+                    .scan_node_ids_control(|base_id| {
+                        if !self.node_tombstones.contains(&base_id) {
+                            node_ids.insert(base_id.0);
+                        }
+                        Ok(CanonicalScanControl::Continue)
+                    })
+                    .map_err(canonical_segment_error)?;
+                for id in self.nodes.keys() {
+                    if !self.node_tombstones.contains(id) {
+                        node_ids.insert(id.0);
+                    }
+                }
+            } else {
+                for id in self.nodes.keys() {
+                    node_ids.insert(id.0);
+                }
+            }
             let check = |id: RelId, source: NodeId, target: NodeId| -> Result<()> {
                 for (kind, node_id) in [("source", source), ("target", target)] {
                     if !node_ids.contains(node_id.0) {
