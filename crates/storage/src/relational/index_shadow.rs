@@ -899,7 +899,7 @@ pub(super) fn tick_index_work_now(
     let Some(work) = work else {
         return Ok(());
     };
-    let unit = work.start_unit().map_err(map_index_work_error)?;
+    let unit = work.start_unit().map_err(work_error)?;
     unit.finish();
     Ok(())
 }
@@ -915,13 +915,11 @@ pub(super) fn tick_index_work(
     Ok(())
 }
 
-fn map_index_work_error(
-    error: crate::background::CheckpointWorkError,
-) -> RelationalIndexShadowError {
+fn work_error(error: crate::background::CheckpointWorkError) -> RelationalIndexShadowError {
+    if let Some(reason) = error.stop_reason() {
+        return RelationalIndexShadowError::Stopped(reason);
+    }
     match error {
-        crate::background::CheckpointWorkError::Stopped(reason) => {
-            RelationalIndexShadowError::Stopped(reason)
-        }
         crate::background::CheckpointWorkError::FileDescriptors(error) => {
             RelationalIndexShadowError::FileDescriptors(error)
         }
@@ -3763,5 +3761,35 @@ mod lock_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_error_preserves_nested_stop_reasons_and_file_descriptors() {
+        let reason = hawdb_core::RuntimeCancellationReason::Cancelled;
+        for err in [
+            crate::background::CheckpointWorkError::Stopped(reason),
+            crate::background::CheckpointWorkError::Io(hawdb_core::RuntimeIoWaveError::Stopped(
+                reason,
+            )),
+            crate::background::CheckpointWorkError::Memory(
+                hawdb_core::RuntimeMemoryError::Stopped(reason),
+            ),
+        ] {
+            assert!(
+                matches!(work_error(err), RelationalIndexShadowError::Stopped(got) if got == reason),
+                "expected typed Stopped({reason:?})"
+            );
+        }
+        let fd_err = hawdb_core::error::FileDescriptorError::BudgetExceeded {
+            requested: 1,
+            available: 0,
+            limit: 4,
+        };
+        assert!(matches!(
+            work_error(crate::background::CheckpointWorkError::FileDescriptors(
+                fd_err
+            )),
+            RelationalIndexShadowError::FileDescriptors(_)
+        ));
     }
 }
