@@ -364,12 +364,13 @@ impl JsonScanner<'_> {
             }
             b'-' | b'0'..=b'9' => {
                 let (start, end, needs_range_check) = parse_number(self.bytes, &mut self.pos)?;
-                if capture {
-                    self.selected = Some(SelectedSpan::Number { start, end });
-                } else if needs_range_check
+                if needs_range_check
                     && serde_json::from_str::<serde_json::Number>(&self.json[start..end]).is_err()
                 {
                     return Err("number out of range");
+                }
+                if capture {
+                    self.selected = Some(SelectedSpan::Number { start, end });
                 }
                 Ok(())
             }
@@ -600,6 +601,7 @@ mod tests {
             r#"{"a":1,"b":"\uD800"}"#,
             "{\"a\":1,\"b\":\"\n\"}",
             r#"{"a":1,"b":1e500}"#,
+            r#"{"a":1e500,"a":1}"#,
             huge_int_doc.as_str(),
             r#"{"a":{"nested":1}} garbage"#,
         ] {
@@ -612,6 +614,16 @@ mod tests {
                 Value::Null
             );
         }
+        // Overflowing number on the selected path must still reject in JSON_STRING
+        // (before Selection::String filters out non-strings).
+        let str_overflow = eval(r#"{"a":1e500}"#, "$.a", Selection::String, false)
+            .expect_err("JSON_STRING on invalid overflowing number must fail")
+            .to_string();
+        assert!(str_overflow.contains("invalid JSON"), "{str_overflow}");
+        assert_eq!(
+            eval(r#"{"a":1e500}"#, "$.a", Selection::String, true).unwrap(),
+            Value::Null
+        );
 
         // u64 > i64::MAX and non-scalar checks.
         let u64_err = eval(
