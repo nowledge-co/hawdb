@@ -102,6 +102,13 @@ pub(super) fn chunked_root_set_digest(
     root_set_digest_inner(tables, IndexSchemaLayout::Combined, true)
 }
 
+pub(super) fn chunked_root_set_digest_with_work_context(
+    tables: &[RelationalRowPageTableRoot],
+    work: &crate::background::CheckpointWorkContext,
+) -> Result<Sha256Digest, RelationalRowPagePublicationError> {
+    checkpoint::root_set_digest_for_layout(tables, work, IndexSchemaLayout::Combined, true)
+}
+
 fn root_set_digest_inner(
     tables: &[RelationalRowPageTableRoot],
     layout: IndexSchemaLayout,

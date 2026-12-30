@@ -312,6 +312,40 @@ impl DurableStore {
                     "relational row-page directory blocks artifact",
                 )?;
             }
+            for entry in &row_root.manifest().dir_generations {
+                if entry.generation == row_binding.generation {
+                    continue;
+                }
+                let dir_path = self.root_path.join(
+                    hawdb_storage::relational::relational_row_page_dir_blocks_file(
+                        entry.generation,
+                    ),
+                );
+                let metadata = fs::metadata(&dir_path).map_err(|error| {
+                    HawDBError::StorageIntegrity(format!(
+                        "missing historical relational row-page directory blocks {}: {error}",
+                        dir_path.display()
+                    ))
+                })?;
+                if metadata.len() != entry.allocated_bytes {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "historical relational row-page directory blocks length mismatch for {}: expected {}, got {}",
+                        dir_path.display(),
+                        entry.allocated_bytes,
+                        metadata.len()
+                    )));
+                }
+            }
+            for table in &row_root.manifest().tables {
+                row_root
+                    .visit_table_pages(&table.table, |_| Ok(()))
+                    .map_err(|error| {
+                        HawDBError::StorageIntegrity(format!(
+                            "corrupt chunked row-page directory for table {}: {error}",
+                            table.table
+                        ))
+                    })?;
+            }
         } else {
             for (path, metadata, artifact) in [
                 (

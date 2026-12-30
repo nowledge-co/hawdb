@@ -999,9 +999,17 @@ fn validate_backup_relational_roots(
                 )));
             }
         }
-        for dir_gen in row.dir_block_generations() {
-            expected_row_files
-                .insert(hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen));
+        for entry in &row.manifest().dir_generations {
+            let name =
+                hawdb_storage::relational::relational_row_page_dir_blocks_file(entry.generation);
+            let file = require(&name)?;
+            if file.encoded_len != entry.allocated_bytes {
+                return Err(HawDBError::Storage(format!(
+                    "backup relational row-page directory block file length mismatch: {name} (expected {}, got {})",
+                    entry.allocated_bytes, file.encoded_len
+                )));
+            }
+            expected_row_files.insert(name);
         }
     } else {
         for (name, metadata) in [

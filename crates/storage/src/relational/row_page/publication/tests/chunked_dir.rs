@@ -165,7 +165,7 @@ fn chunked_dir_incremental_update_reuses_unchanged_tables_and_disjoint_subtrees(
     let beta_root_1 = r1.table_root("beta").unwrap().dir_root;
 
     // Update a single page in alpha (page 32, keys 320..=325); beta is untouched.
-    let mut updated_page = page(65, 2, 11, 320, 325);
+    let mut updated_page = page(32, 2, 11, 320, 325);
     updated_page.schema_digest = table_digest("alpha");
     let update = RelationalRowPageTableDelta {
         last_row_id: 0,
@@ -173,7 +173,7 @@ fn chunked_dir_incremental_update_reuses_unchanged_tables_and_disjoint_subtrees(
         schema: None,
         schema_digest: table_digest("alpha"),
         column_count: NonZeroU32::new(2).unwrap(),
-        next_page_id: NonZeroU64::new(66).unwrap(),
+        next_page_id: NonZeroU64::new(65).unwrap(),
         dirty_pages: vec![updated_page],
         deleted_page_ids: Vec::new(),
         replaces_base: false,
@@ -231,7 +231,7 @@ fn chunked_dir_incremental_update_reuses_unchanged_tables_and_disjoint_subtrees(
         .unwrap()
         .unwrap();
     assert_eq!(new_32.physical_generation, 2);
-    assert_eq!(new_32.logical_page_id.get(), 65);
+    assert_eq!(new_32.logical_page_id.get(), 32);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -403,5 +403,346 @@ fn chunked_dir_deleted_ids_compaction_and_tamper_detection() {
         fresh_r3.visit_table_pages("documents", |_| Ok(())),
         Err(RelationalRowPagePublicationError::Corrupt(_))
     ));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn chunked_dir_retains_historical_dir_gens_across_mixed_delete_and_incremental_tables() {
+    let directory = unique_test_dir("chunked-mixed-dir-gens");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=16).collect();
+    RelationalRowPagePublisher::new(config)
+        .with_chunked_directory(true)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 1,
+                source_commit_epoch: 10,
+                base: None,
+                expected_previous_generation: None,
+                overflow_root: None,
+            },
+            vec![
+                multi_page_delta("alpha", 1, 10, &ids),
+                multi_page_delta("beta", 1, 10, &ids),
+            ],
+        )
+        .unwrap();
+    let r1 = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+
+    // Generation 2: alpha deletes page 4 (triggers needs_full_dir_gen_scan = true)
+    // while beta performs an incremental update on its tail page ONLY, keeping
+    // its earlier subtrees pinned inside dir_gen 1!
+    let mut beta_page_16 = page(16, 2, 11, 160, 166);
+    beta_page_16.schema_digest = table_digest("beta");
+    let mut alpha_page_17 = page(17, 2, 11, 170, 175);
+    alpha_page_17.schema_digest = table_digest("alpha");
+    RelationalRowPagePublisher::new(config)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 2,
+                source_commit_epoch: 11,
+                base: Some(&r1),
+                expected_previous_generation: Some(1),
+                overflow_root: None,
+            },
+            vec![
+                RelationalRowPageTableDelta {
+                    last_row_id: 0,
+                    table: "alpha".to_string(),
+                    schema: None,
+                    schema_digest: table_digest("alpha"),
+                    column_count: NonZeroU32::new(2).unwrap(),
+                    next_page_id: NonZeroU64::new(18).unwrap(),
+                    dirty_pages: vec![alpha_page_17],
+                    deleted_page_ids: vec![page_id(4)],
+                    replaces_base: false,
+                },
+                RelationalRowPageTableDelta {
+                    last_row_id: 0,
+                    table: "beta".to_string(),
+                    schema: None,
+                    schema_digest: table_digest("beta"),
+                    column_count: NonZeroU32::new(2).unwrap(),
+                    next_page_id: NonZeroU64::new(17).unwrap(),
+                    dirty_pages: vec![beta_page_16],
+                    deleted_page_ids: Vec::new(),
+                    replaces_base: false,
+                },
+            ],
+        )
+        .unwrap();
+    let r2 = RelationalRowPageRootReader::open_generation(&directory, 2, config).unwrap();
+    let gens = r2.dir_block_generations();
+    assert!(
+        gens.contains(&1) && gens.contains(&2),
+        "gen 1 must remain retained for beta's reused subtrees, got {gens:?}"
+    );
+    let beta_desc = collect_descriptors(&r2, "beta");
+    assert_eq!(beta_desc.len(), 16);
+    assert_eq!(beta_desc.last().unwrap().physical_generation, 2);
+    let alpha_desc = collect_descriptors(&r2, "alpha");
+    assert_eq!(alpha_desc.len(), 16);
+    assert!(!alpha_desc.iter().any(|d| d.logical_page_id.get() == 4));
+    // Verify 1-bit flip in beta's retained historical dir_gen 1 block is caught.
+    let beta_root = r2.table_root("beta").unwrap().dir_root.unwrap();
+    let beta_block = r2.read_dir_block(beta_root.root).unwrap();
+    let gen1_child = match beta_block {
+        hawdb_storage_codec::row_page_dir::RowPageDirBlock::Interior(children) => {
+            children
+                .into_iter()
+                .find(|c| c.child.generation == 1)
+                .expect("beta must retain at least one gen-1 child subtree")
+                .child
+        }
+        _ => panic!("expected interior root block for beta"),
+    };
+    let gen1_path = directory.join(relational_row_page_dir_blocks_file(1));
+    let mut bytes = fs::read(&gen1_path).unwrap();
+    bytes[gen1_child.offset as usize + 16] ^= 1;
+    fs::write(&gen1_path, bytes).unwrap();
+    let fresh_r2 = RelationalRowPageRootReader::open_generation(&directory, 2, config).unwrap();
+    assert!(matches!(
+        fresh_r2.visit_table_pages("beta", |_| Ok(())),
+        Err(RelationalRowPagePublicationError::Corrupt(_))
+    ));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn chunked_dir_handles_cross_subtree_bounds_shifted_ids_and_overlap_rejection() {
+    let directory = unique_test_dir("chunked-bounds-semantics");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=16).collect();
+    RelationalRowPagePublisher::new(config)
+        .with_chunked_directory(true)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 1,
+                source_commit_epoch: 10,
+                base: None,
+                expected_previous_generation: None,
+                overflow_root: None,
+            },
+            vec![multi_page_delta("documents", 1, 10, &ids)],
+        )
+        .unwrap();
+    let r1 = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+
+    // 1. Overlapping distinct logical_page_id (new page 17 overlapping page 5) MUST be rejected.
+    let mut overlapping = page(17, 2, 11, 52, 54);
+    overlapping.schema_digest = table_digest("documents");
+    let err = RelationalRowPagePublisher::new(config)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 2,
+                source_commit_epoch: 11,
+                base: Some(&r1),
+                expected_previous_generation: Some(1),
+                overflow_root: None,
+            },
+            vec![RelationalRowPageTableDelta {
+                last_row_id: 0,
+                table: "documents".to_string(),
+                schema: None,
+                schema_digest: table_digest("documents"),
+                column_count: NonZeroU32::new(2).unwrap(),
+                next_page_id: NonZeroU64::new(18).unwrap(),
+                dirty_pages: vec![overlapping],
+                deleted_page_ids: Vec::new(),
+                replaces_base: false,
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RelationalRowPagePublicationError::Admission(_)
+    ));
+
+    // 2. Shifted logical_page_id (page 4 moved past page 16 to [170, 175]) must
+    // remove the old [40, 45] entry rather than duplicating logical_page_id 4!
+    let mut shifted = page(4, 2, 11, 170, 175);
+    shifted.schema_digest = table_digest("documents");
+    RelationalRowPagePublisher::new(config)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 2,
+                source_commit_epoch: 11,
+                base: Some(&r1),
+                expected_previous_generation: Some(1),
+                overflow_root: None,
+            },
+            vec![RelationalRowPageTableDelta {
+                last_row_id: 0,
+                table: "documents".to_string(),
+                schema: None,
+                schema_digest: table_digest("documents"),
+                column_count: NonZeroU32::new(2).unwrap(),
+                next_page_id: NonZeroU64::new(17).unwrap(),
+                dirty_pages: vec![shifted],
+                deleted_page_ids: Vec::new(),
+                replaces_base: false,
+            }],
+        )
+        .unwrap();
+    let r2 = RelationalRowPageRootReader::open_generation(&directory, 2, config).unwrap();
+    let d2 = collect_descriptors(&r2, "documents");
+    assert_eq!(d2.len(), 16, "shifted page_id must not duplicate");
+    assert_eq!(
+        d2.iter().filter(|d| d.logical_page_id.get() == 4).count(),
+        1
+    );
+    assert_eq!(d2.last().unwrap().logical_page_id.get(), 4);
+
+    // 3. Cross-leaf boundary dirty page (page 4 moved across old leaf 0..leaf 1
+    // boundary) colliding with non-dirty page 5 MUST be rejected as Admission.
+    let mut cross_boundary = page(4, 3, 12, 35, 52);
+    cross_boundary.schema_digest = table_digest("documents");
+    let cross_err = RelationalRowPagePublisher::new(config)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 3,
+                source_commit_epoch: 12,
+                base: Some(&r1),
+                expected_previous_generation: Some(1),
+                overflow_root: None,
+            },
+            vec![RelationalRowPageTableDelta {
+                last_row_id: 0,
+                table: "documents".to_string(),
+                schema: None,
+                schema_digest: table_digest("documents"),
+                column_count: NonZeroU32::new(2).unwrap(),
+                next_page_id: NonZeroU64::new(17).unwrap(),
+                dirty_pages: vec![cross_boundary],
+                deleted_page_ids: Vec::new(),
+                replaces_base: false,
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        cross_err,
+        RelationalRowPagePublicationError::Admission(_)
+    ));
+
+    // 4. Schema mismatch check on incremental SKRPGM06 update.
+    let wrong_schema = crate::relational::row_page::test_row_page_schema("documents", 3);
+    let schema_err = RelationalRowPagePublisher::new(config)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 3,
+                source_commit_epoch: 12,
+                base: Some(&r2),
+                expected_previous_generation: Some(2),
+                overflow_root: None,
+            },
+            vec![RelationalRowPageTableDelta {
+                last_row_id: 0,
+                table: "documents".to_string(),
+                schema: Some(wrong_schema),
+                schema_digest: table_digest("documents"),
+                column_count: NonZeroU32::new(2).unwrap(),
+                next_page_id: NonZeroU64::new(17).unwrap(),
+                dirty_pages: Vec::new(),
+                deleted_page_ids: Vec::new(),
+                replaces_base: false,
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        schema_err,
+        RelationalRowPagePublicationError::Admission(_)
+    ));
+
+    // 5. start_ordinal read count and last-ordinal early return checks.
+    let mut session = r2.descriptor_session();
+    let beyond_end =
+        crate::relational::ordered_key::encode_ordered_relational_key(&RelationalKey(vec![
+            RelationalValue::BigInt(999),
+        ]))
+        .unwrap();
+    let (found, reads) = r2
+        .find_table_page_descriptor_from_ordinal("documents", &beyond_end, 15, &mut session)
+        .unwrap();
+    assert_eq!(found.unwrap().0, 15);
+    assert_eq!(reads, 1);
+    let (found2, reads2) = r2
+        .find_table_page_descriptor_from_ordinal("documents", &beyond_end, 1, &mut session)
+        .unwrap();
+    assert!(found2.unwrap().0 >= 1);
+    assert!(reads2 >= 2, "must count initial start_ordinal probe read");
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn chunked_dir_physical_rewrite_relocates_pages_and_respects_work_context() {
+    let directory = unique_test_dir("chunked-rewrite");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=8).collect();
+    RelationalRowPagePublisher::new(config)
+        .with_chunked_directory(true)
+        .with_dir_leaf_fanout(4)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 1,
+                source_commit_epoch: 10,
+                base: None,
+                expected_previous_generation: None,
+                overflow_root: None,
+            },
+            vec![multi_page_delta("documents", 1, 10, &ids)],
+        )
+        .unwrap();
+    let r1 = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+    let rewrite = RelationalRowPageRewriteConfig {
+        max_live_ratio_percent: 100,
+        ..RelationalRowPageRewriteConfig::default()
+    };
+    let task = hawdb_core::RuntimeTaskContext::default();
+    RelationalRowPagePublisher::new(config)
+        .with_dir_leaf_fanout(4)
+        .persist_generation_compacting(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 2,
+                source_commit_epoch: 11,
+                base: Some(&r1),
+                expected_previous_generation: Some(1),
+                overflow_root: None,
+            },
+            Vec::new(),
+            rewrite,
+            &task,
+        )
+        .unwrap();
+    let r2 = RelationalRowPageRootReader::open_generation(&directory, 2, config).unwrap();
+    assert_eq!(r2.manifest().relocated_page_count, 8);
+    assert_eq!(
+        r2.manifest()
+            .physical_generations
+            .iter()
+            .map(|g| g.generation)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    let d2 = collect_descriptors(&r2, "documents");
+    assert_eq!(d2.len(), 8);
+    assert!(d2.iter().all(|d| d.physical_generation == 2));
+    r2.scrub_physical_pages().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

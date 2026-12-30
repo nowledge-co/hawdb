@@ -23,4 +23,13 @@ Verifies:
 - Deleted page IDs, forced directory compaction (`dir_generations` shrinking to
   the current generation), gap/boundary lookup parity, and fail-closed `Corrupt`
   rejection on a flipped directory-block bit.
+- Mixed same-generation table deletion (`alpha`) + incremental update (`beta`)
+  retains historical `dir_gen` files via transitive external-reference closure
+  and catches 1-bit flips inside historical blocks.
+- Overlapping distinct `logical_page_id` rejection, shifted `logical_page_id`
+  deduplication, cross-subtree dirty boundary rejection, schema-mismatch
+  rejection, and `start_ordinal > 0` read-count/bounds checks.
+- Physical page rewrite (`persist_generation_compacting`) under `SKRPGM06`
+  propagates `CheckpointWorkContext` and updates `relocated_page_count` and
+  `physical_generations`.
 No default-format break; `SKRPGM02..=05` remain directly readable and writable.

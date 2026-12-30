@@ -605,6 +605,7 @@ impl RelationalRowPageRootReader {
         }
 
         if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let mut reads = 0usize;
             if start_ordinal > 0 {
                 let descriptor = self.read_table_page_descriptor_cached_with_root(
                     table,
@@ -612,8 +613,12 @@ impl RelationalRowPageRootReader {
                     start_ordinal,
                     session,
                 )?;
+                reads = 1;
                 if descriptor.upper_bound.as_slice() >= encoded_key {
-                    return Ok((Some((start_ordinal, descriptor)), 1));
+                    return Ok((Some((start_ordinal, descriptor)), reads));
+                }
+                if start_ordinal.saturating_add(1) == table_root.page_count {
+                    return Ok((Some((start_ordinal, descriptor)), reads));
                 }
             }
             let dir_root = table_root.dir_root.ok_or_else(|| {
@@ -621,8 +626,22 @@ impl RelationalRowPageRootReader {
                     "chunked table {table} has page_count > 0 without dir_root"
                 ))
             })?;
-            let (found, reads) = root::dir_tree::find_descriptor(self, dir_root, encoded_key)?;
-            return Ok((found.map(|(ord, d)| (ord, Arc::new(d))), reads));
+            let (found, sub_reads) = root::dir_tree::find_descriptor(self, dir_root, encoded_key)?;
+            let total_reads = reads.checked_add(sub_reads).ok_or_else(|| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page descriptor read counter overflow".to_string(),
+                )
+            })?;
+            if let Some((ord, _)) = found.as_ref()
+                && start_ordinal > 0
+                && *ord <= start_ordinal
+            {
+                return Err(RelationalRowPagePublicationError::Corrupt(
+                    "chunked row-page directory returned ordinal preceding start_ordinal"
+                        .to_string(),
+                ));
+            }
+            return Ok((found.map(|(ord, d)| (ord, Arc::new(d))), total_reads));
         }
         let mut lower = start_ordinal;
         let mut upper = table_root.page_count;

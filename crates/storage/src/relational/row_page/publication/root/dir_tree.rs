@@ -28,7 +28,10 @@ use super::super::{
     RelationalRowPageRootDescriptor, RelationalRowPageRootReader, RelationalRowPageTableRoot,
     RowPageDirBlockRef, RowPageDirTableRoot, DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
 };
-use super::checkpoint;
+use super::{
+    checkpoint, prepare_dirty_page_with_work_context, PageArtifactWriter, RowPageRewriteControls,
+};
+use crate::background::CheckpointWorkContext;
 use crate::file_io::File;
 use crate::io::read_exact_at;
 use crate::relational::RelationalRowPageId;
@@ -50,21 +53,100 @@ pub(in crate::relational::row_page::publication) struct ChunkedRootBuildRequest<
     pub base: Option<&'a RelationalRowPageRootReader>,
     pub deltas: &'a mut BTreeMap<String, PreparedTableDelta>,
     pub generation: u64,
-    pub written_page_count: u64,
-    pub written_page_bytes: u64,
+    pub source_commit_epoch: u64,
     pub config: RelationalRowPagePublicationConfig,
     pub leaf_fanout: usize,
     pub interior_fanout: usize,
     pub force_compact_dirs: bool,
+    pub work: Option<CheckpointWorkContext>,
 }
 
 pub(in crate::relational::row_page::publication) struct ChunkedRootBuildOutput {
     pub tables: Vec<RelationalRowPageTableRoot>,
     pub root_page_count: u64,
     pub reused_page_count: u64,
+    pub relocated_page_count: u64,
     pub dir_artifact: RelationalRowPageArtifactMetadata,
     pub physical_generations: Vec<RelationalRowPagePhysicalGeneration>,
     pub dir_generations: Vec<RelationalRowPageDirGeneration>,
+}
+
+struct EncodedPendingBlock {
+    encoded: Vec<u8>,
+    crc32c: u32,
+    sha256: Sha256Digest,
+    external_refs: Vec<(RowPageDirBlockRef, u8)>,
+}
+
+struct PendingDirBlocks {
+    generation: u64,
+    base_offset: u64,
+    byte_count: u64,
+    blocks: Vec<EncodedPendingBlock>,
+}
+
+impl PendingDirBlocks {
+    fn new(generation: u64, base_offset: u64) -> Self {
+        Self {
+            generation,
+            base_offset,
+            byte_count: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn push_block(
+        &mut self,
+        block: &RowPageDirBlock,
+        height: u8,
+    ) -> Result<RowPageDirBlockRef, RelationalRowPagePublicationError> {
+        let (encoded, crc32c, sha256) = encode_block(block)
+            .map_err(|error| RelationalRowPagePublicationError::Admission(error.to_string()))?;
+        let offset = self
+            .base_offset
+            .checked_add(self.byte_count)
+            .ok_or_else(|| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page directory file length overflow".to_string(),
+                )
+            })?;
+        let len = u32::try_from(encoded.len()).map_err(|_| {
+            RelationalRowPagePublicationError::Admission(
+                "row-page directory block length exceeds u32".to_string(),
+            )
+        })?;
+        let mut external_refs = Vec::new();
+        if height > 1
+            && let RowPageDirBlock::Interior(children) = block
+        {
+            for child in children {
+                if child.child.generation != self.generation {
+                    external_refs.push((child.child, height - 1));
+                }
+            }
+        }
+        self.byte_count = self
+            .byte_count
+            .checked_add(encoded.len() as u64)
+            .ok_or_else(|| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page directory file length overflow".to_string(),
+                )
+            })?;
+        self.blocks.push(EncodedPendingBlock {
+            encoded,
+            crc32c,
+            sha256,
+            external_refs,
+        });
+        Ok(RowPageDirBlockRef {
+            generation: self.generation,
+            offset,
+            len,
+            crc32c,
+            sha256,
+        })
+    }
 }
 
 struct DirBlockWriter {
@@ -72,33 +154,39 @@ struct DirBlockWriter {
     hasher: IntegrityHasher,
     byte_count: u64,
     generation: u64,
-    work: Option<crate::background::CheckpointWorkContext>,
+    work: Option<CheckpointWorkContext>,
+    /// Every referenced block belonging to an older `dir_gen` (with its tree height).
+    external_refs: Vec<(RowPageDirBlockRef, u8)>,
 }
 
 impl DirBlockWriter {
-    fn new(
-        file: File,
-        generation: u64,
-        work: Option<crate::background::CheckpointWorkContext>,
-    ) -> Self {
+    fn new(file: File, generation: u64, work: Option<CheckpointWorkContext>) -> Self {
         Self {
             writer: BufWriter::new(file),
             hasher: IntegrityHasher::new(),
             byte_count: 0,
             generation,
             work,
+            external_refs: Vec::new(),
         }
     }
 
-    fn write_block(
+    fn record_external_root(&mut self, dir_root: RowPageDirTableRoot) {
+        if dir_root.root.generation != self.generation {
+            self.external_refs.push((dir_root.root, dir_root.height));
+        }
+    }
+
+    fn write_encoded(
         &mut self,
-        block: &RowPageDirBlock,
+        encoded: &[u8],
+        crc32c: u32,
+        sha256: Sha256Digest,
+        external_refs: Vec<(RowPageDirBlockRef, u8)>,
     ) -> Result<RowPageDirBlockRef, RelationalRowPagePublicationError> {
         if let Some(work) = &self.work {
             work.checkpoint().map_err(checkpoint::work_error)?;
         }
-        let (encoded, crc32c, sha256) = encode_block(block)
-            .map_err(|error| RelationalRowPagePublicationError::Admission(error.to_string()))?;
         let offset = self.byte_count;
         let len = u32::try_from(encoded.len()).map_err(|_| {
             RelationalRowPagePublicationError::Admission(
@@ -109,15 +197,15 @@ impl DirBlockWriter {
             checkpoint::write_bytes(
                 &mut self.writer,
                 &mut self.hasher,
-                &encoded,
+                encoded,
                 "write row-page directory block",
                 work,
             )?;
         } else {
             self.writer
-                .write_all(&encoded)
+                .write_all(encoded)
                 .map_err(durability("write row-page directory block"))?;
-            self.hasher.update(&encoded);
+            self.hasher.update(encoded);
         }
         self.byte_count = self
             .byte_count
@@ -127,6 +215,7 @@ impl DirBlockWriter {
                     "row-page directory file length overflow".to_string(),
                 )
             })?;
+        self.external_refs.extend(external_refs);
         Ok(RowPageDirBlockRef {
             generation: self.generation,
             offset,
@@ -134,6 +223,45 @@ impl DirBlockWriter {
             crc32c,
             sha256,
         })
+    }
+
+    fn write_block(
+        &mut self,
+        block: &RowPageDirBlock,
+        height: u8,
+    ) -> Result<RowPageDirBlockRef, RelationalRowPagePublicationError> {
+        if let Some(work) = &self.work {
+            work.checkpoint().map_err(checkpoint::work_error)?;
+        }
+        let (encoded, crc32c, sha256) = encode_block(block)
+            .map_err(|error| RelationalRowPagePublicationError::Admission(error.to_string()))?;
+        let mut external_refs = Vec::new();
+        if height > 1
+            && let RowPageDirBlock::Interior(children) = block
+        {
+            for child in children {
+                if child.child.generation != self.generation {
+                    external_refs.push((child.child, height - 1));
+                }
+            }
+        }
+        self.write_encoded(&encoded, crc32c, sha256, external_refs)
+    }
+
+    fn commit_pending(
+        &mut self,
+        pending: PendingDirBlocks,
+    ) -> Result<(), RelationalRowPagePublicationError> {
+        debug_assert_eq!(pending.base_offset, self.byte_count);
+        for block in pending.blocks {
+            self.write_encoded(
+                &block.encoded,
+                block.crc32c,
+                block.sha256,
+                block.external_refs,
+            )?;
+        }
+        Ok(())
     }
 
     fn finish(
@@ -177,30 +305,23 @@ struct PhysicalOccupancyTracker {
 }
 
 impl PhysicalOccupancyTracker {
-    fn from_base(
-        base: Option<&RelationalRowPageRootReader>,
-        current_generation: u64,
-        written_pages: u64,
-        written_bytes: u64,
-    ) -> Self {
+    fn from_base(base: Option<&RelationalRowPageRootReader>, current_generation: u64) -> Self {
         let mut entries = BTreeMap::new();
         if let Some(base) = base {
             for entry in &base.manifest.physical_generations {
                 entries.insert(entry.generation, entry.clone());
             }
         }
-        if written_pages > 0 {
-            entries.insert(
-                current_generation,
-                RelationalRowPagePhysicalGeneration {
-                    generation: current_generation,
-                    allocated_pages: written_pages,
-                    allocated_bytes: written_bytes,
-                    live_pages: 0,
-                    live_bytes: 0,
-                },
-            );
-        }
+        entries.insert(
+            current_generation,
+            RelationalRowPagePhysicalGeneration {
+                generation: current_generation,
+                allocated_pages: 0,
+                allocated_bytes: 0,
+                live_pages: 0,
+                live_bytes: 0,
+            },
+        );
         Self { entries }
     }
 
@@ -255,7 +376,11 @@ impl PhysicalOccupancyTracker {
         Ok(())
     }
 
-    fn finish(self) -> Vec<RelationalRowPagePhysicalGeneration> {
+    fn finish(mut self, current_generation: u64) -> Vec<RelationalRowPagePhysicalGeneration> {
+        if let Some(entry) = self.entries.get_mut(&current_generation) {
+            entry.allocated_pages = entry.live_pages;
+            entry.allocated_bytes = entry.live_bytes;
+        }
         self.entries
             .into_values()
             .filter(|entry| entry.live_pages > 0)
@@ -354,7 +479,7 @@ fn build_tree_from_leaves(
     let mut level: Vec<RowPageDirInteriorEntry> = Vec::new();
     for chunk in leaves.chunks(leaf_fanout) {
         let block = RowPageDirBlock::Leaf(chunk.to_vec());
-        let child = writer.write_block(&block)?;
+        let child = writer.write_block(&block, 1)?;
         let (first_lower_bound, last_upper_bound, subtree_page_count, subtree_row_count) =
             leaf_bounds(chunk);
         level.push(RowPageDirInteriorEntry {
@@ -375,7 +500,7 @@ fn build_tree_from_leaves(
         let mut next_level = Vec::new();
         for chunk in level.chunks(interior_fanout) {
             let block = RowPageDirBlock::Interior(chunk.to_vec());
-            let child = writer.write_block(&block)?;
+            let child = writer.write_block(&block, height + 1)?;
             let (first_lower_bound, last_upper_bound, subtree_page_count, subtree_row_count) =
                 interior_bounds(chunk);
             next_level.push(RowPageDirInteriorEntry {
@@ -402,17 +527,40 @@ fn build_tree_from_leaves(
     )))
 }
 
-fn write_leaf_chunks(
-    writer: &mut DirBlockWriter,
+fn push_leaf_chunks(
+    pending: &mut PendingDirBlocks,
     leaves: Vec<RowPageDirLeafEntry>,
     leaf_fanout: usize,
 ) -> Result<Vec<RowPageDirInteriorEntry>, RelationalRowPagePublicationError> {
     let chunk_size = leaf_fanout.max(2);
     let mut out = Vec::new();
     for chunk in leaves.chunks(chunk_size) {
-        let child = writer.write_block(&RowPageDirBlock::Leaf(chunk.to_vec()))?;
+        let child = pending.push_block(&RowPageDirBlock::Leaf(chunk.to_vec()), 1)?;
         let (first_lower_bound, last_upper_bound, subtree_page_count, subtree_row_count) =
             leaf_bounds(chunk);
+        out.push(RowPageDirInteriorEntry {
+            child,
+            subtree_page_count,
+            subtree_row_count,
+            first_lower_bound,
+            last_upper_bound,
+        });
+    }
+    Ok(out)
+}
+
+fn push_interior_chunks(
+    pending: &mut PendingDirBlocks,
+    entries: Vec<RowPageDirInteriorEntry>,
+    interior_fanout: usize,
+    height: u8,
+) -> Result<Vec<RowPageDirInteriorEntry>, RelationalRowPagePublicationError> {
+    let chunk_size = interior_fanout.max(2);
+    let mut out = Vec::new();
+    for chunk in entries.chunks(chunk_size) {
+        let child = pending.push_block(&RowPageDirBlock::Interior(chunk.to_vec()), height)?;
+        let (first_lower_bound, last_upper_bound, subtree_page_count, subtree_row_count) =
+            interior_bounds(chunk);
         out.push(RowPageDirInteriorEntry {
             child,
             subtree_page_count,
@@ -428,11 +576,12 @@ fn write_interior_chunks(
     writer: &mut DirBlockWriter,
     entries: Vec<RowPageDirInteriorEntry>,
     interior_fanout: usize,
+    height: u8,
 ) -> Result<Vec<RowPageDirInteriorEntry>, RelationalRowPagePublicationError> {
     let chunk_size = interior_fanout.max(2);
     let mut out = Vec::new();
     for chunk in entries.chunks(chunk_size) {
-        let child = writer.write_block(&RowPageDirBlock::Interior(chunk.to_vec()))?;
+        let child = writer.write_block(&RowPageDirBlock::Interior(chunk.to_vec()), height)?;
         let (first_lower_bound, last_upper_bound, subtree_page_count, subtree_row_count) =
             interior_bounds(chunk);
         out.push(RowPageDirInteriorEntry {
@@ -446,23 +595,54 @@ fn write_interior_chunks(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct OccupancyDelta {
+    is_inc: bool,
+    generation: u64,
+    encoded_len: u32,
+}
+
 struct SubtreeUpdateContext<'a> {
     base: &'a RelationalRowPageRootReader,
-    writer: &'a mut DirBlockWriter,
-    occupancy: &'a mut PhysicalOccupancyTracker,
+    pending: &'a mut PendingDirBlocks,
+    occupancy_deltas: &'a mut Vec<OccupancyDelta>,
+    dirty_page_ids: &'a BTreeSet<u64>,
+    base_next_page_id: u64,
     leaf_fanout: usize,
     interior_fanout: usize,
 }
 
+fn push_non_overlapping(
+    merged: &mut Vec<RowPageDirLeafEntry>,
+    entry: RowPageDirLeafEntry,
+    dirty_page_ids: &BTreeSet<u64>,
+) -> Result<bool, RelationalRowPagePublicationError> {
+    if let Some(prev) = merged.last()
+        && prev.upper_bound >= entry.lower_bound
+    {
+        if dirty_page_ids.contains(&prev.logical_page_id)
+            || dirty_page_ids.contains(&entry.logical_page_id)
+        {
+            return Ok(false);
+        }
+        return Err(RelationalRowPagePublicationError::Admission(
+            "row-page root bounds overlap or are unordered".to_string(),
+        ));
+    }
+    merged.push(entry);
+    Ok(true)
+}
+
 /// Applies `dirty` (sorted by `lower_bound`, non-overlapping) to an existing
-/// `SKRPDB01` subtree, returning 1 or more replacement interior entries while
-/// reusing every disjoint child block verbatim.
+/// `SKRPDB01` subtree, returning `Ok(None)` if any dirty page crosses a child
+/// boundary, shifts `logical_page_id` out of its original leaf, or touches a
+/// relocated `logical_page_id` (caller safely falls back to full-table merge).
 fn update_subtree(
     ctx: &mut SubtreeUpdateContext<'_>,
     block_ref: RowPageDirBlockRef,
     height: u8,
     dirty: &[RowPageDirLeafEntry],
-) -> Result<(Vec<RowPageDirInteriorEntry>, u64), RelationalRowPagePublicationError> {
+) -> Result<Option<(Vec<RowPageDirInteriorEntry>, u64)>, RelationalRowPagePublicationError> {
     let block = ctx.base.read_dir_block(block_ref)?;
     match (height, block) {
         (1, RowPageDirBlock::Leaf(existing)) => {
@@ -474,38 +654,89 @@ fn update_subtree(
                 let e = &existing[ei];
                 let d = &dirty[di];
                 if e.upper_bound < d.lower_bound {
-                    merged.push(e.clone());
+                    if ctx.dirty_page_ids.contains(&e.logical_page_id) {
+                        // Existing page ID is being updated at shifted bounds elsewhere.
+                        return Ok(None);
+                    }
+                    if !push_non_overlapping(&mut merged, e.clone(), ctx.dirty_page_ids)? {
+                        return Ok(None);
+                    }
                     ei += 1;
                 } else if d.upper_bound < e.lower_bound {
-                    ctx.occupancy.inc(d.physical_generation, d.encoded_len)?;
-                    merged.push(d.clone());
+                    if d.logical_page_id < ctx.base_next_page_id {
+                        // Unmatched pre-existing logical_page_id may live in another leaf.
+                        return Ok(None);
+                    }
+                    if !push_non_overlapping(&mut merged, d.clone(), ctx.dirty_page_ids)? {
+                        return Ok(None);
+                    }
+                    ctx.occupancy_deltas.push(OccupancyDelta {
+                        is_inc: true,
+                        generation: d.physical_generation,
+                        encoded_len: d.encoded_len,
+                    });
                     di += 1;
-                } else {
-                    // Overlap: dirty page replaces existing page(s).
-                    ctx.occupancy.dec(e.physical_generation, e.encoded_len)?;
+                } else if e.logical_page_id == d.logical_page_id {
+                    // Exact logical_page_id replacement matching root.rs semantics.
+                    if !push_non_overlapping(&mut merged, d.clone(), ctx.dirty_page_ids)? {
+                        return Ok(None);
+                    }
+                    ctx.occupancy_deltas.push(OccupancyDelta {
+                        is_inc: false,
+                        generation: e.physical_generation,
+                        encoded_len: e.encoded_len,
+                    });
+                    ctx.occupancy_deltas.push(OccupancyDelta {
+                        is_inc: true,
+                        generation: d.physical_generation,
+                        encoded_len: d.encoded_len,
+                    });
                     replaced_pages += 1;
                     ei += 1;
+                    di += 1;
+                } else if ctx.dirty_page_ids.contains(&e.logical_page_id) {
+                    // Shifted existing page collides with another dirty page; let full merge decide.
+                    return Ok(None);
+                } else {
+                    return Err(RelationalRowPagePublicationError::Admission(
+                        "row-page root bounds overlap or are unordered".to_string(),
+                    ));
                 }
             }
             while ei < existing.len() {
-                merged.push(existing[ei].clone());
+                let e = &existing[ei];
+                if ctx.dirty_page_ids.contains(&e.logical_page_id) {
+                    return Ok(None);
+                }
+                if !push_non_overlapping(&mut merged, e.clone(), ctx.dirty_page_ids)? {
+                    return Ok(None);
+                }
                 ei += 1;
             }
             while di < dirty.len() {
                 let d = &dirty[di];
-                ctx.occupancy.inc(d.physical_generation, d.encoded_len)?;
-                merged.push(d.clone());
+                if d.logical_page_id < ctx.base_next_page_id {
+                    return Ok(None);
+                }
+                if !push_non_overlapping(&mut merged, d.clone(), ctx.dirty_page_ids)? {
+                    return Ok(None);
+                }
+                ctx.occupancy_deltas.push(OccupancyDelta {
+                    is_inc: true,
+                    generation: d.physical_generation,
+                    encoded_len: d.encoded_len,
+                });
                 di += 1;
             }
-            let new_entries = write_leaf_chunks(ctx.writer, merged, ctx.leaf_fanout)?;
-            Ok((new_entries, replaced_pages))
+            let new_entries = push_leaf_chunks(ctx.pending, merged, ctx.leaf_fanout)?;
+            Ok(Some((new_entries, replaced_pages)))
         }
         (h, RowPageDirBlock::Interior(children)) if h > 1 => {
             let mut new_children = Vec::with_capacity(children.len() + dirty.len());
             let mut di = 0_usize;
             let mut replaced_pages = 0_u64;
             let last_idx = children.len() - 1;
-            for (idx, child) in children.into_iter().enumerate() {
+            for (idx, child) in children.iter().enumerate() {
                 let start = di;
                 while di < dirty.len() {
                     let d = &dirty[di];
@@ -515,6 +746,10 @@ fn update_subtree(
                         d.lower_bound <= child.last_upper_bound
                     };
                     if belongs_here {
+                        if idx < last_idx && d.upper_bound >= children[idx + 1].first_lower_bound {
+                            // Dirty page crosses into sibling subtree: fall back to full merge.
+                            return Ok(None);
+                        }
                         di += 1;
                     } else {
                         break;
@@ -522,11 +757,14 @@ fn update_subtree(
                 }
                 if start == di {
                     // Disjoint subtree: reuse verbatim without reading or hashing.
-                    new_children.push(child);
+                    new_children.push(child.clone());
                     continue;
                 }
                 let sub_dirty = &dirty[start..di];
-                let (updated, replaced) = update_subtree(ctx, child.child, h - 1, sub_dirty)?;
+                let Some((updated, replaced)) = update_subtree(ctx, child.child, h - 1, sub_dirty)?
+                else {
+                    return Ok(None);
+                };
                 replaced_pages += replaced;
                 new_children.extend(updated);
             }
@@ -537,8 +775,8 @@ fn update_subtree(
             }
             let out = if new_children.len() <= ctx.interior_fanout.max(2) {
                 let child = ctx
-                    .writer
-                    .write_block(&RowPageDirBlock::Interior(new_children.clone()))?;
+                    .pending
+                    .push_block(&RowPageDirBlock::Interior(new_children.clone()), h)?;
                 let (first_lower_bound, last_upper_bound, subtree_page_count, subtree_row_count) =
                     interior_bounds(&new_children);
                 vec![RowPageDirInteriorEntry {
@@ -549,9 +787,9 @@ fn update_subtree(
                     last_upper_bound,
                 }]
             } else {
-                write_interior_chunks(ctx.writer, new_children, ctx.interior_fanout)?
+                push_interior_chunks(ctx.pending, new_children, ctx.interior_fanout, h)?
             };
-            Ok((out, replaced_pages))
+            Ok(Some((out, replaced_pages)))
         }
         _ => Err(RelationalRowPagePublicationError::Corrupt(
             "row-page directory block kind does not match tree height".to_string(),
@@ -581,18 +819,25 @@ fn validate_dirty_disjoint(
     Ok(leaves)
 }
 
+/// Aligns 100% with `root.rs::write_merged_table`: removes base entries by
+/// `deleted_ids` OR `dirty` `logical_page_id`, then rejects any overlap between
+/// remaining base pages and dirty pages. Returns `(merged, reused_base_pages)`.
 fn merge_leaves_with_delta(
-    existing: Vec<RowPageDirLeafEntry>,
+    existing: &[RowPageDirLeafEntry],
     dirty: Vec<RowPageDirLeafEntry>,
     deleted_ids: &BTreeSet<u64>,
-) -> Result<Vec<RowPageDirLeafEntry>, RelationalRowPagePublicationError> {
+) -> Result<(Vec<RowPageDirLeafEntry>, u64), RelationalRowPagePublicationError> {
+    let dirty_page_ids: BTreeSet<u64> = dirty.iter().map(|d| d.logical_page_id).collect();
     let mut remaining_deleted = deleted_ids.clone();
     let mut filtered = Vec::with_capacity(existing.len());
     for entry in existing {
         if remaining_deleted.remove(&entry.logical_page_id) {
             continue;
         }
-        filtered.push(entry);
+        if dirty_page_ids.contains(&entry.logical_page_id) {
+            continue;
+        }
+        filtered.push(entry.clone());
     }
     if !remaining_deleted.is_empty() {
         return Err(RelationalRowPagePublicationError::Admission(format!(
@@ -600,6 +845,7 @@ fn merge_leaves_with_delta(
             remaining_deleted
         )));
     }
+    let reused_pages = filtered.len() as u64;
     let mut merged = Vec::with_capacity(filtered.len() + dirty.len());
     let mut ei = 0_usize;
     let mut di = 0_usize;
@@ -613,13 +859,71 @@ fn merge_leaves_with_delta(
             merged.push(d.clone());
             di += 1;
         } else {
-            // Overlap: dirty replaces old entry.
-            ei += 1;
+            return Err(RelationalRowPagePublicationError::Admission(
+                "row-page root bounds overlap or are unordered".to_string(),
+            ));
         }
     }
     merged.extend(filtered.into_iter().skip(ei));
     merged.extend(dirty.into_iter().skip(di));
-    Ok(merged)
+    Ok((merged, reused_pages))
+}
+
+struct RewriteRelocationContext<'a, 'b> {
+    base: &'a RelationalRowPageRootReader,
+    generation: u64,
+    config: RelationalRowPagePublicationConfig,
+    pages: &'a mut PageArtifactWriter,
+    rewrite: Option<RowPageRewriteControls<'b>>,
+    relocated_page_count: &'a mut u64,
+    relocated_bytes: &'a mut u64,
+}
+
+fn relocate_leaf_if_selected(
+    ctx: &mut RewriteRelocationContext<'_, '_>,
+    leaf: RowPageDirLeafEntry,
+) -> Result<(RowPageDirLeafEntry, bool), RelationalRowPagePublicationError> {
+    let selected = ctx.rewrite.filter(|rw| {
+        ctx.base
+            .manifest
+            .physical_generations
+            .binary_search_by_key(&leaf.physical_generation, |entry| entry.generation)
+            .is_ok_and(|index| rw.selects(&ctx.base.manifest.physical_generations[index]))
+    });
+    let Some(rw) = selected else {
+        return Ok((leaf, false));
+    };
+    rw.checkpoint()?;
+    let next_count = ctx.relocated_page_count.checked_add(1).ok_or_else(|| {
+        RelationalRowPagePublicationError::Admission(
+            "row-page relocation count overflow".to_string(),
+        )
+    })?;
+    let next_bytes = ctx
+        .relocated_bytes
+        .checked_add(u64::from(leaf.encoded_len))
+        .ok_or_else(|| {
+            RelationalRowPagePublicationError::Admission(
+                "row-page relocation byte count overflow".to_string(),
+            )
+        })?;
+    if next_bytes > rw.config.max_rewrite_bytes.get() {
+        return Err(RelationalRowPagePublicationError::Admission(
+            "row-page relocation exceeds the rewrite byte limit".to_string(),
+        ));
+    }
+    let descriptor = leaf_to_descriptor(&leaf)?;
+    let mut page = ctx.base.read_page(&descriptor)?;
+    page.generation = ctx.generation;
+    let mut prepared = prepare_dirty_page_with_work_context(
+        page,
+        ctx.config.page_limits,
+        ctx.pages.work.as_ref(),
+    )?;
+    ctx.pages.write(&mut prepared)?;
+    *ctx.relocated_page_count = next_count;
+    *ctx.relocated_bytes = next_bytes;
+    Ok((descriptor_to_leaf(&prepared.descriptor), true))
 }
 
 fn wrap_root_entries(
@@ -635,7 +939,7 @@ fn wrap_root_entries(
                 "row-page directory tree exceeds maximum height".to_string(),
             ));
         }
-        level = write_interior_chunks(writer, level, interior_fanout)?;
+        level = write_interior_chunks(writer, level, interior_fanout, height + 1)?;
         height += 1;
     }
     let root_entry = level.pop().expect("non-empty root level");
@@ -691,25 +995,35 @@ fn collect_dir_generations(
 
 pub(in crate::relational::row_page::publication) fn build_chunked_root(
     request: ChunkedRootBuildRequest<'_>,
+    pages: &mut PageArtifactWriter,
+    rewrite: Option<RowPageRewriteControls<'_>>,
 ) -> Result<ChunkedRootBuildOutput, RelationalRowPagePublicationError> {
     let ChunkedRootBuildRequest {
         dir_file,
         base,
         deltas,
         generation,
-        written_page_count,
-        written_page_bytes,
+        source_commit_epoch,
         config,
         leaf_fanout,
         interior_fanout,
         force_compact_dirs,
+        work,
     } = request;
+    let _ = source_commit_epoch;
     let interior_fanout = if interior_fanout == 0 {
         DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT
     } else {
         interior_fanout
     };
-    let work = None;
+    let rewrite_active = rewrite.is_some_and(|rw| {
+        base.is_some_and(|b| {
+            b.manifest
+                .physical_generations
+                .iter()
+                .any(|entry| rw.selects(entry))
+        })
+    });
     let base_is_chunked =
         base.is_some_and(|b| b.manifest.format_version == CHUNKED_DIR_FORMAT_VERSION);
     let total_base_dir_bytes: u64 = base
@@ -727,16 +1041,12 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
         .max(MIN_COMPACTION_THRESHOLD_BYTES);
     let should_compact = base_is_chunked
         && (force_compact_dirs
+            || rewrite_active
             || (base.is_some_and(|b| b.manifest.dir_generations.len() > 1)
                 && total_base_dir_bytes > estimated_live_dir_bytes.saturating_mul(2)));
 
     let full_rebuild_occupancy = !base_is_chunked || should_compact;
-    let mut occupancy = PhysicalOccupancyTracker::from_base(
-        base,
-        generation,
-        written_page_count,
-        written_page_bytes,
-    );
+    let mut occupancy = PhysicalOccupancyTracker::from_base(base, generation);
     if full_rebuild_occupancy {
         occupancy.reset_live_counts();
     }
@@ -757,13 +1067,18 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
         )));
     }
 
-    let mut writer = DirBlockWriter::new(dir_file, generation, work);
+    let mut writer = DirBlockWriter::new(dir_file, generation, work.clone());
     let mut tables = Vec::with_capacity(table_names.len());
     let mut total_pages = 0_u64;
     let mut reused_pages = 0_u64;
+    let mut relocated_page_count = 0_u64;
+    let mut relocated_bytes = 0_u64;
     let mut needs_full_dir_gen_scan = false;
 
     for table_name in table_names {
+        if let Some(work) = &work {
+            work.checkpoint().map_err(checkpoint::work_error)?;
+        }
         let base_table = base.and_then(|reader| {
             reader
                 .manifest
@@ -775,12 +1090,28 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
         let delta = deltas.remove(&table_name);
         let replaces_base = delta.as_ref().is_some_and(|d| d.replaces_base);
         let effective_base = if replaces_base {
+            if let (Some(base_table), Some(delta)) = (base_table, delta.as_ref()) {
+                if delta.next_page_id < base_table.next_page_id
+                    || delta.dirty_pages.iter().any(|page| {
+                        page.descriptor.logical_page_id.get() < base_table.next_page_id.get()
+                    })
+                {
+                    return Err(RelationalRowPagePublicationError::Admission(format!(
+                        "replacement of table {table_name} reuses page ids below its allocator {}",
+                        base_table.next_page_id
+                    )));
+                }
+                if delta.last_row_id < base_table.last_row_id {
+                    return Err(RelationalRowPagePublicationError::Admission(format!(
+                        "replacement of table {table_name} regresses its hidden row ID allocator"
+                    )));
+                }
+            }
             if let (Some(base), Some(bt)) = (base, base_table)
                 && !full_rebuild_occupancy
                 && bt.page_count > 0
             {
-                // Decrement replaced table's physical generation counts.
-                for leaf in collect_table_leaves_from_base(base, &table_name, None)? {
+                for leaf in collect_table_leaves_from_base(base, &table_name, work.as_ref())? {
                     occupancy.dec(leaf.physical_generation, leaf.encoded_len)?;
                 }
                 needs_full_dir_gen_scan = true;
@@ -789,38 +1120,88 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
         } else {
             base_table
         };
-        let schema = delta
-            .as_ref()
-            .and_then(|d| d.schema.as_ref())
-            .or_else(|| effective_base.map(|bt| &bt.schema))
-            .ok_or_else(|| {
-                RelationalRowPagePublicationError::Admission(format!(
+        let schema_source = match (
+            effective_base,
+            delta.as_ref().and_then(|d| d.schema.as_ref()),
+        ) {
+            (Some(bt), Some(schema)) => {
+                let same = match &work {
+                    Some(work) => checkpoint::same_schema(&bt.schema, schema, work)?,
+                    None => checkpoint::same_incremental_schema(&bt.schema, schema),
+                };
+                if !same {
+                    return Err(RelationalRowPagePublicationError::Admission(format!(
+                        "table {table_name} schema changed during incremental row-page publication"
+                    )));
+                }
+                schema
+            }
+            (Some(bt), None) => &bt.schema,
+            (None, Some(schema)) => schema,
+            (None, None) => {
+                return Err(RelationalRowPagePublicationError::Admission(format!(
                     "row-page table {table_name} is missing its schema"
-                ))
-            })?
-            .clone();
-        let schema_digest = effective_base
-            .map(|bt| bt.schema_digest)
-            .or_else(|| delta.as_ref().map(|d| d.schema_digest))
-            .expect("table came from base or delta");
-        let column_count = effective_base
-            .map(|bt| bt.column_count)
-            .or_else(|| delta.as_ref().map(|d| d.column_count))
-            .expect("table came from base or delta");
+                )));
+            }
+        };
+        let schema = match &work {
+            Some(work) => checkpoint::clone_schema(schema_source, work)?,
+            None => schema_source.clone(),
+        };
+        let schema_digest = match (effective_base, delta.as_ref()) {
+            (Some(bt), Some(d)) if bt.schema_digest != d.schema_digest => {
+                return Err(RelationalRowPagePublicationError::Admission(format!(
+                    "table {table_name} schema digest changed during incremental row-page publication"
+                )));
+            }
+            (Some(bt), _) => bt.schema_digest,
+            (None, Some(d)) => d.schema_digest,
+            (None, None) => unreachable!("table came from base or delta"),
+        };
+        let column_count = match (effective_base, delta.as_ref()) {
+            (Some(bt), Some(d)) if bt.column_count != d.column_count => {
+                return Err(RelationalRowPagePublicationError::Admission(format!(
+                    "table {table_name} column count changed during incremental row-page publication"
+                )));
+            }
+            (Some(bt), _) => bt.column_count,
+            (None, Some(d)) => d.column_count,
+            (None, None) => unreachable!("table came from base or delta"),
+        };
         let last_row_id = delta.as_ref().map_or_else(
             || effective_base.map_or(0, |bt| bt.last_row_id),
             |d| d.last_row_id,
         );
-        let next_page_id = delta.as_ref().map_or_else(
-            || effective_base.map_or(NonZeroU64::MIN, |bt| bt.next_page_id),
-            |d| d.next_page_id,
-        );
+        if last_row_id < effective_base.map_or(0, |bt| bt.last_row_id)
+            || (!schema.primary_key.is_empty() && last_row_id != 0)
+        {
+            return Err(RelationalRowPagePublicationError::Admission(format!(
+                "table {table_name} has an invalid hidden row ID allocator"
+            )));
+        }
+        let next_page_id = match (effective_base, delta.as_ref()) {
+            (Some(bt), Some(d)) => {
+                if d.next_page_id < bt.next_page_id {
+                    return Err(RelationalRowPagePublicationError::Admission(format!(
+                        "table {table_name} next page id {} precedes published allocator {}",
+                        d.next_page_id, bt.next_page_id
+                    )));
+                }
+                d.next_page_id
+            }
+            (Some(bt), None) => bt.next_page_id,
+            (None, Some(d)) => d.next_page_id,
+            (None, None) => unreachable!("table came from base or delta"),
+        };
 
         let (dir_root, page_count, row_count, lower_bound, upper_bound) =
             match (base, effective_base, delta) {
-                // Unchanged table on SKRPGM06 without compaction: 0 B written, 0 ms hashed.
+                // Unchanged table on SKRPGM06 without compaction/rewrite: 0 B written, 0 ms hashed.
                 (Some(_), Some(bt), None) if base_is_chunked && !should_compact => {
                     reused_pages += bt.page_count;
+                    if let Some(dir_root) = bt.dir_root {
+                        writer.record_external_root(dir_root);
+                    }
                     (
                         bt.dir_root,
                         bt.page_count,
@@ -829,17 +1210,36 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
                         bt.upper_bound.clone(),
                     )
                 }
-                // Incremental update on SKRPGM06 with zero deleted_page_ids (pure O(dirty log P)).
+                // Incremental update on SKRPGM06 with zero deleted_page_ids (pure O(dirty log P)
+                // when safe; falls back cleanly to full merge if bounds cross/shift).
                 (Some(base), Some(bt), Some(delta))
                     if base_is_chunked && !should_compact && delta.deleted_page_ids.is_empty() =>
                 {
                     let dirty = validate_dirty_disjoint(&delta.dirty_pages)?;
-                    if let Some(existing_root) = bt.dir_root {
-                        let (updated, replaced_pages) = {
+                    if dirty.is_empty() {
+                        reused_pages += bt.page_count;
+                        if let Some(dir_root) = bt.dir_root {
+                            writer.record_external_root(dir_root);
+                        }
+                        (
+                            bt.dir_root,
+                            bt.page_count,
+                            bt.row_count,
+                            bt.lower_bound.clone(),
+                            bt.upper_bound.clone(),
+                        )
+                    } else if let Some(existing_root) = bt.dir_root {
+                        let dirty_page_ids: BTreeSet<u64> =
+                            dirty.iter().map(|d| d.logical_page_id).collect();
+                        let mut pending = PendingDirBlocks::new(generation, writer.byte_count);
+                        let mut occupancy_deltas = Vec::new();
+                        let fast_result = {
                             let mut ctx = SubtreeUpdateContext {
                                 base,
-                                writer: &mut writer,
-                                occupancy: &mut occupancy,
+                                pending: &mut pending,
+                                occupancy_deltas: &mut occupancy_deltas,
+                                dirty_page_ids: &dirty_page_ids,
+                                base_next_page_id: bt.next_page_id.get(),
                                 leaf_fanout,
                                 interior_fanout,
                             };
@@ -850,14 +1250,49 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
                                 &dirty,
                             )?
                         };
-                        let (new_root, lo, hi, pages, rows) = wrap_root_entries(
-                            &mut writer,
-                            updated,
-                            existing_root.height,
-                            interior_fanout,
-                        )?;
-                        reused_pages += bt.page_count.saturating_sub(replaced_pages);
-                        (Some(new_root), pages, rows, lo, hi)
+                        if let Some((updated, replaced_pages)) = fast_result {
+                            writer.commit_pending(pending)?;
+                            for delta in occupancy_deltas {
+                                if delta.is_inc {
+                                    occupancy.inc(delta.generation, delta.encoded_len)?;
+                                } else {
+                                    occupancy.dec(delta.generation, delta.encoded_len)?;
+                                }
+                            }
+                            let (new_root, lo, hi, pages, rows) = wrap_root_entries(
+                                &mut writer,
+                                updated,
+                                existing_root.height,
+                                interior_fanout,
+                            )?;
+                            reused_pages += bt.page_count.saturating_sub(replaced_pages);
+                            (Some(new_root), pages, rows, lo, hi)
+                        } else {
+                            // Safe full-table merge fallback preserving root.rs semantics verbatim.
+                            let existing =
+                                collect_table_leaves_from_base(base, &table_name, work.as_ref())?;
+                            let (merged, reused) =
+                                merge_leaves_with_delta(&existing, dirty, &BTreeSet::new())?;
+                            for old in &existing {
+                                occupancy.dec(old.physical_generation, old.encoded_len)?;
+                            }
+                            for leaf in &merged {
+                                occupancy.inc(leaf.physical_generation, leaf.encoded_len)?;
+                            }
+                            needs_full_dir_gen_scan = true;
+                            reused_pages += reused;
+                            match build_tree_from_leaves(
+                                &mut writer,
+                                merged,
+                                leaf_fanout,
+                                interior_fanout,
+                            )? {
+                                Some((new_root, lo, hi, pages, rows)) => {
+                                    (Some(new_root), pages, rows, lo, hi)
+                                }
+                                None => (None, 0, 0, Vec::new(), Vec::new()),
+                            }
+                        }
                     } else {
                         for d in &dirty {
                             occupancy.inc(d.physical_generation, d.encoded_len)?;
@@ -875,29 +1310,52 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
                         }
                     }
                 }
-                // Migration from SKRPGM02..=05, compaction, or update with deleted_page_ids.
+                // Migration from SKRPGM02..=05, compaction/rewrite, or update with deleted_page_ids.
                 (Some(base), Some(_), delta_opt) => {
-                    let existing = collect_table_leaves_from_base(base, &table_name, None)?;
-                    let merged = if let Some(delta) = delta_opt {
+                    let existing =
+                        collect_table_leaves_from_base(base, &table_name, work.as_ref())?;
+                    let (mut merged, reused) = if let Some(delta) = delta_opt {
                         let dirty = validate_dirty_disjoint(&delta.dirty_pages)?;
                         let deleted_ids: BTreeSet<u64> =
                             delta.deleted_page_ids.iter().map(|id| id.get()).collect();
-                        let dirty_count = dirty.len() as u64;
-                        let m = merge_leaves_with_delta(existing, dirty, &deleted_ids)?;
-                        reused_pages += (m.len() as u64).saturating_sub(dirty_count);
-                        m
+                        merge_leaves_with_delta(&existing, dirty, &deleted_ids)?
                     } else {
-                        reused_pages += existing.len() as u64;
-                        existing
+                        (existing.clone(), existing.len() as u64)
                     };
+                    let mut table_reused = reused;
+                    if rewrite_active {
+                        let mut relocated_here = Vec::with_capacity(merged.len());
+                        let mut rewrite_ctx = RewriteRelocationContext {
+                            base,
+                            generation,
+                            config,
+                            pages,
+                            rewrite,
+                            relocated_page_count: &mut relocated_page_count,
+                            relocated_bytes: &mut relocated_bytes,
+                        };
+                        for leaf in merged {
+                            if leaf.physical_generation == generation {
+                                relocated_here.push(leaf);
+                                continue;
+                            }
+                            let (updated_leaf, relocated) =
+                                relocate_leaf_if_selected(&mut rewrite_ctx, leaf)?;
+                            if relocated {
+                                table_reused = table_reused.saturating_sub(1);
+                            }
+                            relocated_here.push(updated_leaf);
+                        }
+                        merged = relocated_here;
+                    }
+                    reused_pages += table_reused;
                     if full_rebuild_occupancy {
                         for leaf in &merged {
                             occupancy.inc(leaf.physical_generation, leaf.encoded_len)?;
                         }
                     } else {
                         // Deleted-ID rebuild on non-compacting SKRPGM06: recount exact delta.
-                        let old_leaves = collect_table_leaves_from_base(base, &table_name, None)?;
-                        for old in &old_leaves {
+                        for old in &existing {
                             occupancy.dec(old.physical_generation, old.encoded_len)?;
                         }
                         for leaf in &merged {
@@ -954,6 +1412,7 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
         });
     }
 
+    let external_refs = std::mem::take(&mut writer.external_refs);
     let dir_artifact = writer.finish()?;
     let mut dir_generations = BTreeMap::new();
     if base_is_chunked && !should_compact && !needs_full_dir_gen_scan {
@@ -968,12 +1427,8 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
         && let Some(base) = base
     {
         let mut live_gens = BTreeSet::new();
-        for table in &tables {
-            if let Some(dir_root) = table.dir_root
-                && dir_root.root.generation != generation
-            {
-                collect_dir_generations(base, dir_root.root, dir_root.height, &mut live_gens)?;
-            }
+        for (block_ref, height) in external_refs {
+            collect_dir_generations(base, block_ref, height, &mut live_gens)?;
         }
         for entry in &base.manifest.dir_generations {
             if live_gens.contains(&entry.generation) {
@@ -989,8 +1444,9 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
         tables,
         root_page_count: total_pages,
         reused_page_count: reused_pages,
+        relocated_page_count,
         dir_artifact,
-        physical_generations: occupancy.finish(),
+        physical_generations: occupancy.finish(generation),
         dir_generations: dir_generations
             .into_iter()
             .map(

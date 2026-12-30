@@ -339,21 +339,38 @@ impl RelationalRowPagePublisher {
                 "create row-page directory blocks",
                 self.work.as_ref(),
             )?;
-            let (page_artifact, written_pages) = pages.finish()?;
-            let chunked_root =
-                root::dir_tree::build_chunked_root(root::dir_tree::ChunkedRootBuildRequest {
+            let chunked_root = root::dir_tree::build_chunked_root(
+                root::dir_tree::ChunkedRootBuildRequest {
                     dir_file,
                     base: build.base,
                     deltas: build.deltas,
                     generation: build.generation,
-                    written_page_count: written_pages,
-                    written_page_bytes: page_artifact.encoded_len,
+                    source_commit_epoch: build.source_commit_epoch,
                     config: self.config,
                     leaf_fanout: self.dir_leaf_fanout,
                     interior_fanout: self.dir_interior_fanout,
                     force_compact_dirs: self.force_compact_dirs,
-                })?;
+                    work: self.work.clone(),
+                },
+                &mut pages,
+                build.rewrite,
+            )?;
+            let (page_artifact, written_pages) = pages.finish()?;
+            if written_pages != dirty_page_count + chunked_root.relocated_page_count {
+                return Err(RelationalRowPagePublicationError::Corrupt(
+                    "row-page rewrite lost its allocation accounting".to_string(),
+                ));
+            }
+            if let Some(rewrite) = build.rewrite {
+                rewrite.checkpoint()?;
+            }
             let has_dir_file = chunked_root.dir_artifact.encoded_len > 0;
+            let root_set_digest = match self.work.as_ref() {
+                Some(work) => {
+                    manifest::chunked_root_set_digest_with_work_context(&chunked_root.tables, work)?
+                }
+                None => manifest::chunked_root_set_digest(&chunked_root.tables)?,
+            };
             let manifest = RelationalRowPageRootManifest {
                 format_version: root::dir_tree::CHUNKED_DIR_FORMAT_VERSION,
                 generation: build.generation,
@@ -367,12 +384,12 @@ impl RelationalRowPagePublisher {
                     as u64,
                 max_page_bytes: self.config.page_limits.max_page_bytes.get() as u64,
                 dirty_page_count,
-                relocated_page_count: 0,
+                relocated_page_count: chunked_root.relocated_page_count,
                 root_page_count: chunked_root.root_page_count,
                 page_artifact,
                 root_descriptor_artifact: chunked_root.dir_artifact,
                 root_key_artifact: root::dir_tree::empty_artifact_metadata(),
-                root_set_digest: manifest::chunked_root_set_digest(&chunked_root.tables)?,
+                root_set_digest,
                 overflow_root: build.overflow_root,
                 tables: chunked_root.tables,
                 physical_generations: chunked_root.physical_generations,
@@ -381,7 +398,7 @@ impl RelationalRowPagePublisher {
             (
                 manifest,
                 Some(has_dir_file),
-                0,
+                chunked_root.relocated_page_count,
                 chunked_root.reused_page_count,
             )
         } else {
