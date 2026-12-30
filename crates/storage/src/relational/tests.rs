@@ -9431,3 +9431,61 @@ fn relational_index_live_pages_2level_split_merge_range_cow_and_checkpoint_parit
     assert!(live.pages.is_empty());
     assert_eq!(live.prefix_cardinality(&key1(0)), 0);
 }
+
+#[test]
+fn row_root_secondary_index_initializes_per_snapshot_then_tracks_deltas() {
+    let insert = |state: &RelationalState, id| {
+        state
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "orders".into(),
+                        rows: vec![make_apply_update_small_row(id, 100, "note")],
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap()
+    };
+    let mut schema = make_apply_update_small_schema();
+    schema
+        .unique_constraints
+        .push(vec!["c1".into(), "id".into()]);
+    let empty = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema)],
+            },
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let mut old = insert(&empty, 1);
+    prepare_indexes(&mut old, "orders", true).unwrap();
+    let pages = |state: &RelationalState| {
+        state.segments["orders"].indexes["idx_grp"]
+            .deferred
+            .as_ref()
+            .map(|d| d.built.get().is_some())
+    };
+    assert!(
+        old.segments["orders"].indexes[&relational_unique_index_name(0)]
+            .deferred
+            .is_none()
+    );
+    let current = insert(&old, 2);
+    assert_eq!(pages(&current), Some(false));
+    let group = RelationalKey(vec![RelationalValue::BigInt(100)]);
+    let count =
+        |state: &RelationalState| state.index_prefix_cardinality("orders", "idx_grp", &group);
+    assert_eq!(count(&current), Some(2));
+    assert_eq!(pages(&current), Some(true));
+    assert_eq!(pages(&old), Some(false));
+    assert_eq!(count(&old), Some(1));
+    let next = insert(&current, 3);
+    assert_eq!(pages(&next), None);
+    assert_eq!(count(&next), Some(3));
+    assert_eq!(count(&current), Some(2));
+}

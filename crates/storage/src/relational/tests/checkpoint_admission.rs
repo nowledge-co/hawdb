@@ -4559,6 +4559,7 @@ fn controlled_live_pages_conversion_handles_split_empty_cancel_and_wide_refusal(
             .collect::<Vec<_>>(),
     )];
     let live_source = RelationalIndexPages {
+        deferred: None,
         pages: RelationalIndexDirectory::default(),
         live_pages: Some(LiveIndexDirectory::from(vec![
             LiveIndexBucket::from(bucket_0),
