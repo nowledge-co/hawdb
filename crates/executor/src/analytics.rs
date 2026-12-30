@@ -159,6 +159,8 @@ impl GraphAlgorithmSpec<'_> {
             .as_ref()
             .map(crate::traversal::property_filter_required_properties)
             .unwrap_or_default();
+        let required_rel_properties =
+            collect_projected_relationship_properties(&definition.relationship_predicates);
         let retained_account = context.memory_ledger.account(
             QueryMemoryClass::BlockingState,
             "GraphAlgorithm",
@@ -173,6 +175,7 @@ impl GraphAlgorithmSpec<'_> {
             context.store,
             context.task_context,
             Some(&required_properties),
+            Some(&required_rel_properties),
             source_account.clone(),
             Some(std::cell::RefCell::new(
                 OperatorMemoryTracker::with_account(
@@ -247,7 +250,7 @@ impl GraphAlgorithmSpec<'_> {
         };
         runtime_checkpoint(context.task_context)?;
         let mut tracker = source
-            .4
+            .5
             .take()
             .expect("query projection owns its retained reservation")
             .into_inner();
@@ -261,120 +264,120 @@ impl GraphAlgorithmSpec<'_> {
                 context.memory.query_memory_bytes,
             ),
         );
-        let execution_result: Result<Vec<Binding>> = (|| {
-            let mut bindings = Vec::new();
-            match algorithm {
-                GraphAlgorithmKind::PageRank => {
-                    let options = self.page_rank_options()?;
-                    let estimate = graph.page_rank_memory_estimate();
-                    charge_graph_algorithm_memory(
-                        "PageRank",
-                        "scratch and result state",
-                        &mut tracker,
-                        estimate.algorithm_peak_bytes,
-                    )?;
-                    let scores =
-                        graph.page_rank_procedure_with_context(options, context.task_context)?;
-                    tracker.release(estimate.algorithm_peak_bytes);
-                    let result_bytes =
-                        estimated_vec_memory_bytes::<hawdb_analytics::PageRankScore>(scores.len());
-                    charge_graph_algorithm_memory(
-                        "PageRank",
-                        "materialized result",
-                        &mut tracker,
-                        result_bytes,
-                    )?;
-                    for score in scores.into_iter().take(output_limit) {
-                        let mut values = BTreeMap::from([
-                            ("node".to_string(), Value::Int(score.node.0 as i64)),
-                            (score_column.to_owned(), Value::Float(score.score)),
-                        ]);
-                        let hydration = if !identity.is_empty() {
-                            Some(append_node_identity(
-                                &mut values,
-                                context,
-                                score.node,
-                                &definition.node_labels,
-                                identity,
-                                &source_account,
-                            )?)
-                        } else {
-                            None
-                        };
-                        let push_result = push_bounded_operator_binding(
-                            "GraphAlgorithm",
-                            &mut bindings,
-                            Binding {
-                                values,
-                                nodes: BTreeMap::new().into(),
-                                relationships: BTreeMap::new().into(),
-                            },
-                            &mut output_tracker,
-                        );
-                        drop(hydration);
-                        push_result?;
-                    }
-                    tracker.release(result_bytes);
+        let execution_result: Result<Vec<Binding>> = (|| match algorithm {
+            GraphAlgorithmKind::PageRank => {
+                let options = self.page_rank_options()?;
+                let estimate = graph.page_rank_memory_estimate();
+                charge_graph_algorithm_memory(
+                    "PageRank",
+                    "scratch and result state",
+                    &mut tracker,
+                    estimate.algorithm_peak_bytes,
+                )?;
+                let scores =
+                    graph.page_rank_procedure_with_context(options, context.task_context)?;
+                tracker.release(estimate.algorithm_peak_bytes);
+                let result_bytes =
+                    estimated_vec_memory_bytes::<hawdb_analytics::PageRankScore>(scores.len());
+                charge_graph_algorithm_memory(
+                    "PageRank",
+                    "materialized result",
+                    &mut tracker,
+                    result_bytes,
+                )?;
+                let mut bindings = Vec::with_capacity(scores.len().min(output_limit));
+                for score in scores.into_iter().take(output_limit) {
+                    let mut values = BTreeMap::from([
+                        ("node".to_string(), Value::Int(score.node.0 as i64)),
+                        (score_column.to_owned(), Value::Float(score.score)),
+                    ]);
+                    let hydration = if !identity.is_empty() {
+                        Some(append_node_identity(
+                            &mut values,
+                            context,
+                            score.node,
+                            &definition.node_labels,
+                            identity,
+                            &source_account,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let push_result = push_bounded_operator_binding(
+                        "GraphAlgorithm",
+                        &mut bindings,
+                        Binding {
+                            values,
+                            nodes: BTreeMap::new().into(),
+                            relationships: BTreeMap::new().into(),
+                        },
+                        &mut output_tracker,
+                    );
+                    drop(hydration);
+                    push_result?;
                 }
-                GraphAlgorithmKind::Louvain => {
-                    let options = self.louvain_options()?;
-                    let estimate = graph.louvain_procedure_memory_estimate(options);
-                    charge_graph_algorithm_memory(
-                        "Louvain",
-                        "scratch and result state",
-                        &mut tracker,
-                        estimate.algorithm_peak_bytes,
-                    )?;
-                    let assignments =
-                        graph.louvain_procedure_with_context(options, context.task_context)?;
-                    tracker.release(estimate.algorithm_peak_bytes);
-                    let result_bytes = estimated_vec_memory_bytes::<
-                        hawdb_analytics::HierarchicalCommunityAssignment,
-                    >(assignments.len());
-                    charge_graph_algorithm_memory(
-                        "Louvain",
-                        "materialized result",
-                        &mut tracker,
-                        result_bytes,
-                    )?;
-                    for assignment in assignments.into_iter().take(output_limit) {
-                        let mut values = BTreeMap::from([
-                            ("node".to_string(), Value::Int(assignment.node.0 as i64)),
-                            ("level".to_string(), Value::Int(assignment.level as i64)),
-                            (
-                                "louvain_id".to_string(),
-                                Value::Int(assignment.community.0 as i64),
-                            ),
-                        ]);
-                        let hydration = if !identity.is_empty() {
-                            Some(append_node_identity(
-                                &mut values,
-                                context,
-                                assignment.node,
-                                &definition.node_labels,
-                                identity,
-                                &source_account,
-                            )?)
-                        } else {
-                            None
-                        };
-                        let push_result = push_bounded_operator_binding(
-                            "GraphAlgorithm",
-                            &mut bindings,
-                            Binding {
-                                values,
-                                nodes: BTreeMap::new().into(),
-                                relationships: BTreeMap::new().into(),
-                            },
-                            &mut output_tracker,
-                        );
-                        drop(hydration);
-                        push_result?;
-                    }
-                    tracker.release(result_bytes);
-                }
+                tracker.release(result_bytes);
+                Ok(bindings)
             }
-            Ok(bindings)
+            GraphAlgorithmKind::Louvain => {
+                let options = self.louvain_options()?;
+                let estimate = graph.louvain_procedure_memory_estimate(options);
+                charge_graph_algorithm_memory(
+                    "Louvain",
+                    "scratch and result state",
+                    &mut tracker,
+                    estimate.algorithm_peak_bytes,
+                )?;
+                let assignments =
+                    graph.louvain_procedure_with_context(options, context.task_context)?;
+                tracker.release(estimate.algorithm_peak_bytes);
+                let result_bytes = estimated_vec_memory_bytes::<
+                    hawdb_analytics::HierarchicalCommunityAssignment,
+                >(assignments.len());
+                charge_graph_algorithm_memory(
+                    "Louvain",
+                    "materialized result",
+                    &mut tracker,
+                    result_bytes,
+                )?;
+                let mut bindings = Vec::with_capacity(assignments.len().min(output_limit));
+                for assignment in assignments.into_iter().take(output_limit) {
+                    let mut values = BTreeMap::from([
+                        ("node".to_string(), Value::Int(assignment.node.0 as i64)),
+                        ("level".to_string(), Value::Int(assignment.level as i64)),
+                        (
+                            "louvain_id".to_string(),
+                            Value::Int(assignment.community.0 as i64),
+                        ),
+                    ]);
+                    let hydration = if !identity.is_empty() {
+                        Some(append_node_identity(
+                            &mut values,
+                            context,
+                            assignment.node,
+                            &definition.node_labels,
+                            identity,
+                            &source_account,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let push_result = push_bounded_operator_binding(
+                        "GraphAlgorithm",
+                        &mut bindings,
+                        Binding {
+                            values,
+                            nodes: BTreeMap::new().into(),
+                            relationships: BTreeMap::new().into(),
+                        },
+                        &mut output_tracker,
+                    );
+                    drop(hydration);
+                    push_result?;
+                }
+                tracker.release(result_bytes);
+                Ok(bindings)
+            }
         })();
         context
             .observer
@@ -597,12 +600,15 @@ pub fn try_projected_graph_with_filters(
 ) -> Result<ProjectedGraph> {
     // This standalone API bounds projection output; query execution instead
     // provides a bounded shared root account for source and retained graph.
+    let required_rel_properties =
+        collect_projected_relationship_properties(filters.relationship_predicates);
     try_projected_graph_with_filters_admitted(
         catalog,
         &GraphExecutionProjectionSource(
             store,
             None,
             None,
+            Some(&required_rel_properties),
             QueryMemoryLedger::new(std::num::NonZeroUsize::new(usize::MAX).unwrap()).account(
                 QueryMemoryClass::BlockingState,
                 "GraphAlgorithm standalone source",
@@ -782,9 +788,47 @@ fn bind_projected_relationship_predicate(
     }
 }
 
+fn collect_predicate_properties(
+    predicate: &hawdb_storage_contracts::projection::ProjectedRelationshipPredicate,
+    out: &mut BTreeSet<String>,
+) {
+    use hawdb_storage_contracts::projection::ProjectedRelationshipPredicate as P;
+    match predicate {
+        P::And(predicates) | P::Or(predicates) => {
+            for child in predicates {
+                collect_predicate_properties(child, out);
+            }
+        }
+        P::Eq { property, .. }
+        | P::Ne { property, .. }
+        | P::Lt { property, .. }
+        | P::Lte { property, .. }
+        | P::Gt { property, .. }
+        | P::Gte { property, .. }
+        | P::IsNull { property }
+        | P::IsNotNull { property } => {
+            out.insert(property.clone());
+        }
+    }
+}
+
+fn collect_projected_relationship_properties(
+    predicates: &BTreeMap<
+        String,
+        hawdb_storage_contracts::projection::ProjectedRelationshipPredicate,
+    >,
+) -> BTreeSet<String> {
+    let mut properties = BTreeSet::new();
+    for predicate in predicates.values() {
+        collect_predicate_properties(predicate, &mut properties);
+    }
+    properties
+}
+
 struct GraphExecutionProjectionSource<'a>(
     &'a dyn GraphExecutionRead,
     Option<&'a RuntimeTaskContext>,
+    Option<&'a BTreeSet<String>>,
     Option<&'a BTreeSet<String>>,
     crate::QueryMemoryAccount,
     Option<std::cell::RefCell<OperatorMemoryTracker>>,
@@ -793,7 +837,7 @@ struct GraphExecutionProjectionSource<'a>(
 impl hawdb_analytics::ProjectionSource for GraphExecutionProjectionSource<'_> {
     fn admit_projection_memory(&self, total_bytes: usize) -> std::result::Result<(), String> {
         runtime_checkpoint(self.1).map_err(|error| error.to_string())?;
-        if let Some(tracker) = &self.4 {
+        if let Some(tracker) = &self.5 {
             let mut tracker = tracker.borrow_mut();
             let additional = total_bytes.saturating_sub(tracker.used_bytes);
             tracker
@@ -818,33 +862,38 @@ impl hawdb_analytics::ProjectionSource for GraphExecutionProjectionSource<'_> {
                 hawdb_analytics::ProjectionScanControl::Stop => ScanControl::Stop,
             })
         };
-        let mut admit = |bytes| crate::store::admit_graph_read(&self.3, self.1, bytes).map(Some);
         let control = match self.2 {
-            Some(properties) => self.0.visit_projected_nodes_with_allocation(
-                None,
-                properties,
-                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                    &mut admit, self.1,
-                ),
-                &mut |input| {
-                    let (node, _allocation) = input.into_parts();
-                    consume(NodeRecord {
-                        id: node.id,
-                        labels: node.labels,
-                        properties: node.properties,
-                    })
-                },
-            ),
-            None => self.0.visit_nodes_with_allocation(
-                None,
-                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                    &mut admit, self.1,
-                ),
-                &mut |input| {
-                    let (node, _allocation) = input.into_parts();
-                    consume(node)
-                },
-            ),
+            Some(properties) => {
+                let mut admit_lease =
+                    |bytes| crate::store::admit_graph_read_lease(&self.4, self.1, bytes).map(Some);
+                self.0.visit_projected_nodes_with_lease(
+                    None,
+                    properties,
+                    self.1,
+                    &mut admit_lease,
+                    &mut |node| {
+                        consume(NodeRecord {
+                            id: node.id,
+                            labels: node.labels,
+                            properties: node.properties,
+                        })
+                    },
+                )
+            }
+            None => {
+                let mut admit =
+                    |bytes| crate::store::admit_graph_read(&self.4, self.1, bytes).map(Some);
+                self.0.visit_nodes_with_allocation(
+                    None,
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                        &mut admit, self.1,
+                    ),
+                    &mut |input| {
+                        let (node, _allocation) = input.into_parts();
+                        consume(node)
+                    },
+                )
+            }
         };
         control
             .map(|control| match control {
@@ -859,25 +908,44 @@ impl hawdb_analytics::ProjectionSource for GraphExecutionProjectionSource<'_> {
         visitor: &mut dyn FnMut(RelRecord) -> hawdb_analytics::ProjectionScanControl,
     ) -> std::result::Result<hawdb_analytics::ProjectionScanControl, String> {
         let mut ordinal = 0usize;
-        let mut admit = |bytes| crate::store::admit_graph_read(&self.3, self.1, bytes).map(Some);
-        self.0
-            .visit_relationships_with_allocation(
-                None,
-                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                    &mut admit, self.1,
-                ),
-                &mut |input| {
-                    let (relationship, _allocation) = input.into_parts();
-                    if ordinal.is_multiple_of(1024) {
-                        runtime_checkpoint(self.1)?;
-                    }
-                    ordinal = ordinal.saturating_add(1);
-                    Ok(match visitor(relationship) {
-                        hawdb_analytics::ProjectionScanControl::Continue => ScanControl::Continue,
-                        hawdb_analytics::ProjectionScanControl::Stop => ScanControl::Stop,
-                    })
-                },
-            )
+        let mut consume = |relationship| {
+            if ordinal.is_multiple_of(1024) {
+                runtime_checkpoint(self.1)?;
+            }
+            ordinal = ordinal.saturating_add(1);
+            Ok(match visitor(relationship) {
+                hawdb_analytics::ProjectionScanControl::Continue => ScanControl::Continue,
+                hawdb_analytics::ProjectionScanControl::Stop => ScanControl::Stop,
+            })
+        };
+        let control = match self.3 {
+            Some(properties) => {
+                let mut admit_lease =
+                    |bytes| crate::store::admit_graph_read_lease(&self.4, self.1, bytes).map(Some);
+                self.0.visit_projected_relationships_with_lease(
+                    None,
+                    properties,
+                    self.1,
+                    &mut admit_lease,
+                    &mut consume,
+                )
+            }
+            None => {
+                let mut admit =
+                    |bytes| crate::store::admit_graph_read(&self.4, self.1, bytes).map(Some);
+                self.0.visit_relationships_with_allocation(
+                    None,
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                        &mut admit, self.1,
+                    ),
+                    &mut |input| {
+                        let (relationship, _allocation) = input.into_parts();
+                        consume(relationship)
+                    },
+                )
+            }
+        };
+        control
             .map(|control| match control {
                 ScanControl::Continue => hawdb_analytics::ProjectionScanControl::Continue,
                 ScanControl::Stop => hawdb_analytics::ProjectionScanControl::Stop,

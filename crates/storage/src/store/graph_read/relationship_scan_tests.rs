@@ -305,3 +305,139 @@ fn filtered_adjacency_charges_rejected_edges_before_emission() {
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn visit_projected_relationships_with_permit_projects_resident_and_ooc() {
+    struct TestPermit {
+        bytes: usize,
+        held: std::rc::Rc<Cell<usize>>,
+    }
+    impl TestPermit {
+        fn new(bytes: usize, held: std::rc::Rc<Cell<usize>>) -> Self {
+            held.set(held.get() + 1);
+            Self { bytes, held }
+        }
+    }
+    impl Drop for TestPermit {
+        fn drop(&mut self) {
+            self.held.set(self.held.get() - 1);
+        }
+    }
+    impl GraphReadAllocation for TestPermit {
+        fn bytes(&self) -> usize {
+            self.bytes
+        }
+        fn grow(&mut self, bytes: usize) -> Result<()> {
+            self.bytes += bytes;
+            Ok(())
+        }
+    }
+
+    let (path, mut store, catalog, _source) = fixture();
+    let held = std::rc::Rc::new(Cell::new(0));
+    let rel_type = catalog.rel_type_id("LINK");
+    let empty = BTreeSet::new();
+    let rank_only = BTreeSet::from(["rank".to_string()]);
+
+    // Add one resident delta relationship with an extra property on top of the OOC base.
+    let delta_id = RelId(999);
+    store.relationships.insert(
+        delta_id,
+        RelRecord {
+            id: delta_id,
+            source: NodeId(1),
+            target: NodeId(1),
+            rel_type: rel_type.unwrap(),
+            properties: BTreeMap::from([
+                ("rank".into(), Value::Int(77)),
+                ("unused".into(), Value::String("drop_me".into())),
+            ]),
+        },
+    );
+
+    // Empty projection yields zero properties across both OOC base and resident delta,
+    // while keeping each concrete permit alive throughout the callback.
+    let mut empty_count = 0usize;
+    let mut saw_delta = false;
+    store
+        .visit_projected_relationships_with_permit(
+            rel_type,
+            &empty,
+            None,
+            &mut |bytes| Ok(Some(TestPermit::new(bytes, std::rc::Rc::clone(&held)))),
+            &mut |record, _permit| {
+                assert_eq!(held.get(), 1);
+                assert!(record.properties.is_empty());
+                if record.id == delta_id {
+                    saw_delta = true;
+                }
+                empty_count += 1;
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(empty_count, 33);
+    assert!(saw_delta);
+    assert_eq!(held.get(), 0);
+
+    // Projected scan keeps only requested `rank` property on both OOC base and resident delta.
+    let mut seen_delta_props = None;
+    let mut full_bytes = 0usize;
+    let mut proj_bytes = 0usize;
+    store
+        .visit_projected_relationships_with_permit(
+            rel_type,
+            &rank_only,
+            None,
+            &mut |bytes| {
+                proj_bytes += bytes;
+                Ok(Some(TestPermit::new(bytes, std::rc::Rc::clone(&held))))
+            },
+            &mut |record, _permit| {
+                assert!(record.properties.keys().all(|k| k == "rank"));
+                if record.id == delta_id {
+                    seen_delta_props = Some(record.properties);
+                }
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        seen_delta_props,
+        Some(BTreeMap::from([("rank".into(), Value::Int(77))]))
+    );
+    store
+        .visit_relationships_with_allocation(
+            rel_type,
+            &mut crate::read_view::ControlledGraphReadAllocator::new(
+                &mut |bytes| {
+                    full_bytes += bytes;
+                    Ok(Some(
+                        Box::new(TestPermit::new(bytes, std::rc::Rc::clone(&held)))
+                            as Box<dyn GraphReadAllocation>,
+                    ))
+                },
+                None,
+            ),
+            &mut |_| Ok(GraphScanControl::Continue),
+        )
+        .unwrap();
+    assert!(proj_bytes < full_bytes);
+    assert_eq!(held.get(), 0);
+
+    // Insufficient permit fails closed with zero leaked permits.
+    let err = store
+        .visit_projected_relationships_with_permit(
+            rel_type,
+            &empty,
+            None,
+            &mut |_| Ok(Some(TestPermit::new(0, std::rc::Rc::clone(&held)))),
+            &mut |_, _| panic!("insufficient permit must not invoke consumer"),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("insufficient allocation permit"));
+    assert_eq!(held.get(), 0);
+
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}

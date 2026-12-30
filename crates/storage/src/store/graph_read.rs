@@ -1236,6 +1236,151 @@ impl GraphStore {
         }
     }
 
+    /// Stream live relationships in ID order keeping only `required_properties`,
+    /// holding each concrete permit `P` on the stack across the consumer callback.
+    /// When `required_properties` is empty, resident records construct empty
+    /// `BTreeMap`s with zero property-map allocation.
+    pub fn visit_projected_relationships_with_permit<P: GraphReadAllocation>(
+        &self,
+        rel_type: Option<RelTypeId>,
+        required_properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(RelRecord, P) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let project_resident = |record: &RelRecord| {
+            if required_properties.is_empty() {
+                RelRecord {
+                    id: record.id,
+                    source: record.source,
+                    target: record.target,
+                    rel_type: record.rel_type,
+                    properties: BTreeMap::new(),
+                }
+            } else {
+                hawdb_core::ids::project_relationship_record_ref(record, required_properties)
+            }
+        };
+        let visit_resident =
+            |record: &RelRecord,
+             admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+             consumer: &mut dyn FnMut(RelRecord, P) -> Result<GraphScanControl>|
+             -> Result<GraphScanControl> {
+                let bytes = hawdb_core::ids::projected_relationship_allocation_bytes(
+                    record,
+                    required_properties,
+                );
+                let Some(permit) = admit(bytes)? else {
+                    return Ok(GraphScanControl::Stop);
+                };
+                if permit.bytes() < bytes {
+                    return Err(HawDBError::Execution(
+                        "relationship admission returned an insufficient allocation permit".into(),
+                    ));
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                record_read(|reads| reads.projected_relationships += 1);
+                consumer(project_resident(record), permit)
+            };
+        let mut delta = self.relationships.iter().peekable();
+        if let Some(reader) = &self.canonical_base {
+            let mut stopped = false;
+            let mut callback_error = None;
+            reader
+                .scan_projected_relationship_inputs_control(required_properties, |input| {
+                    let id = input.id;
+                    let result = (|| {
+                        if let Some(task) = task_context {
+                            task.charge_work(1)?;
+                        }
+                        while delta.peek().is_some_and(|(next, _)| **next < id) {
+                            let (next, record) = delta.next().expect("peeked delta exists");
+                            if let Some(task) = task_context {
+                                task.charge_work(1)?;
+                            }
+                            if !self.relationship_tombstones.contains(next)
+                                && self.relationship_matches_type(record, rel_type)
+                                && visit_resident(record, admit, consumer)?
+                                    == GraphScanControl::Stop
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        if delta.peek().is_some_and(|(next, _)| **next == id) {
+                            let (next, record) = delta.next().expect("matching delta exists");
+                            if let Some(task) = task_context {
+                                task.charge_work(1)?;
+                            }
+                            if !self.relationship_tombstones.contains(next)
+                                && self.relationship_matches_type(record, rel_type)
+                                && visit_resident(record, admit, consumer)?
+                                    == GraphScanControl::Stop
+                            {
+                                return Ok(None);
+                            }
+                            return Ok(Some(None));
+                        }
+                        if !self.relationship_tombstones.contains(&id)
+                            && rel_type.is_none_or(|selected| selected == input.layout.rel_type)
+                        {
+                            let bytes = input.layout.allocation_bytes;
+                            let Some(permit) = admit(bytes)? else {
+                                return Ok(None);
+                            };
+                            if permit.bytes() < bytes {
+                                return Err(HawDBError::Execution(
+                                    "relationship admission returned an insufficient allocation permit".into(),
+                                ));
+                            }
+                            return Ok(Some(Some(permit)));
+                        }
+                        Ok(Some(None))
+                    })();
+                    let result = match result {
+                        Ok(None) => Ok(GraphScanControl::Stop),
+                        Ok(Some(None)) => Ok(GraphScanControl::Continue),
+                        Ok(Some(Some(permit))) => {
+                            let relationship = input.decode_projected(required_properties)?;
+                            #[cfg(any(test, feature = "test-support"))]
+                            record_read(|reads| reads.projected_relationships += 1);
+                            consumer(relationship, permit)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(GraphScanControl::Continue) => Ok(CanonicalScanControl::Continue),
+                        Ok(GraphScanControl::Stop) => {
+                            stopped = true;
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                        Err(error) => {
+                            callback_error = Some(error);
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                    }
+                })
+                .map_err(canonical_segment_error)?;
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            if stopped {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        for (id, record) in delta {
+            if let Some(task) = task_context {
+                task.charge_work(1)?;
+            }
+            if !self.relationship_tombstones.contains(id)
+                && self.relationship_matches_type(record, rel_type)
+                && visit_resident(record, admit, consumer)? == GraphScanControl::Stop
+            {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        Ok(GraphScanControl::Continue)
+    }
+
     /// Stream live relationships in ID order, admitting each full record before
     /// cloning or decoding. Callback errors and normal Stop keep the reader healthy.
     pub fn visit_relationships_with_allocation(

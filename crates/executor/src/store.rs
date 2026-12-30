@@ -740,6 +740,48 @@ pub trait GraphExecutionRead {
         ))
     }
 
+    /// Like [`Self::visit_relationships_with_allocation`], projecting only
+    /// `required_properties` and keeping each `QueryMemoryLease` on the stack
+    /// when the reader supports unboxed permits. Fallback readers preserve full
+    /// boxed admission and filter properties in memory.
+    fn visit_projected_relationships_with_lease(
+        &self,
+        rel_type: Option<RelTypeId>,
+        required_properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<crate::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        let mut box_admit = |bytes: usize| {
+            let Some(lease) = admit(bytes)? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(QueryGraphReadAllocation {
+                allocation: lease,
+                task_context: task_context.cloned(),
+                retained_state: None,
+            })
+                as Box<
+                    dyn hawdb_storage_contracts::read_view::GraphReadAllocation,
+                >))
+        };
+        let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut box_admit,
+            task_context,
+        );
+        self.visit_relationships_with_allocation(rel_type, &mut allocator, &mut |input| {
+            let (mut relationship, _allocation) = input.into_parts();
+            if required_properties.is_empty() {
+                relationship.properties.clear();
+            } else {
+                relationship
+                    .properties
+                    .retain(|name, _| required_properties.contains(name));
+            }
+            consumer(relationship)
+        })
+    }
+
     /// Admit owned input before cloning/decoding; retain its allocation through
     /// the consumer call. An unsupported reader must refuse this contract.
     fn visit_projected_nodes_admitted(
