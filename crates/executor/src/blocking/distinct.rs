@@ -740,33 +740,85 @@ fn run_fused_distinct_project(
     let graph = context.expression_graph();
     context.observer.record_operator_start(project_plan);
     let mut projected_rows = 0usize;
+    let use_stack_probe = items.len() <= 8
+        && !matches!(
+            items.last().map(|item| &item.expression),
+            Some(hawdb_plan_cypher::ProjectionExpression::Variable { .. })
+        );
     source.execute(inner, ExecutionLimit::unlimited(), &mut |batch| {
         for mut binding in batch {
             runtime_checkpoint(context.task_context)?;
             let layout = working.reserve(prep_bytes)?;
-            let mut owned_values = vec![Value::Null; items.len()];
-            // Evaluate strictly left-to-right in original `items` order so
-            // error precedence is unchanged, then place each value into its
-            // sorted `Compact` column slot.
-            for (orig_idx, item) in items.iter().enumerate() {
-                let value = if orig_idx + 1 == items.len()
-                    && let hawdb_plan_cypher::ProjectionExpression::Variable { variable } =
-                        &item.expression
-                {
-                    if let Some(node) = binding.nodes.take_shared_record(variable) {
-                        let _value_lease = working
-                            .reserve(crate::expression::node_value_bytes(&node, context.catalog))?;
-                        match node.try_unwrap() {
-                            Ok(record) => {
-                                crate::expression::node_value_record_owned(record, context.catalog)
-                            }
-                            Err(shared) => crate::expression::node_value(&shared, context.catalog),
+            let (duplicate, precomputed_hash, owned_values) = if use_stack_probe {
+                let mut stack_slots: [Option<crate::expression::ProjectedValue<'_>>; 8] =
+                    [const { None }; 8];
+                for (orig_idx, item) in items.iter().enumerate() {
+                    let projected = prepared.evaluate_in_graph(
+                        &item.expression,
+                        context.catalog,
+                        &binding,
+                        Some(&working),
+                        context.observer,
+                        graph.as_ref(),
+                    )?;
+                    stack_slots[orig_idx] = Some(projected);
+                }
+                let mut refs: [&Value; 8] = [&Value::Null; 8];
+                for (orig_idx, slot) in stack_slots.iter().enumerate().take(items.len()) {
+                    refs[dest_slot[orig_idx]] = slot.as_ref().expect("evaluated slot").as_ref();
+                }
+                match operator.probe_borrowed(&refs[..items.len()]) {
+                    BorrowedProbe::Duplicate => (true, None, None),
+                    BorrowedProbe::Miss(hash) => {
+                        let mut materialized = vec![Value::Null; items.len()];
+                        for (orig_idx, slot) in stack_slots.iter_mut().enumerate().take(items.len())
+                        {
+                            materialized[dest_slot[orig_idx]] =
+                                slot.take().expect("evaluated slot").into_owned();
                         }
-                    } else if let Some(rel) = binding.relationships.remove(variable) {
-                        let _value_lease = working.reserve(
-                            crate::expression::relationship_value_bytes(&rel, context.catalog),
-                        )?;
-                        crate::expression::relationship_value_owned(rel, context.catalog)
+                        (false, hash, Some(materialized))
+                    }
+                }
+            } else {
+                let mut owned_values = vec![Value::Null; items.len()];
+                // Evaluate strictly left-to-right in original `items` order so
+                // error precedence is unchanged, then place each value into its
+                // sorted `Compact` column slot.
+                for (orig_idx, item) in items.iter().enumerate() {
+                    let value = if orig_idx + 1 == items.len()
+                        && let hawdb_plan_cypher::ProjectionExpression::Variable { variable } =
+                            &item.expression
+                    {
+                        if let Some(node) = binding.nodes.take_shared_record(variable) {
+                            let _value_lease = working.reserve(
+                                crate::expression::node_value_bytes(&node, context.catalog),
+                            )?;
+                            match node.try_unwrap() {
+                                Ok(record) => crate::expression::node_value_record_owned(
+                                    record,
+                                    context.catalog,
+                                ),
+                                Err(shared) => {
+                                    crate::expression::node_value(&shared, context.catalog)
+                                }
+                            }
+                        } else if let Some(rel) = binding.relationships.remove(variable) {
+                            let _value_lease = working.reserve(
+                                crate::expression::relationship_value_bytes(&rel, context.catalog),
+                            )?;
+                            crate::expression::relationship_value_owned(rel, context.catalog)
+                        } else {
+                            prepared
+                                .evaluate_in_graph(
+                                    &item.expression,
+                                    context.catalog,
+                                    &binding,
+                                    Some(&working),
+                                    context.observer,
+                                    graph.as_ref(),
+                                )?
+                                .into_owned()
+                        }
                     } else {
                         prepared
                             .evaluate_in_graph(
@@ -778,25 +830,21 @@ fn run_fused_distinct_project(
                                 graph.as_ref(),
                             )?
                             .into_owned()
-                    }
-                } else {
-                    prepared
-                        .evaluate_in_graph(
-                            &item.expression,
-                            context.catalog,
-                            &binding,
-                            Some(&working),
-                            context.observer,
-                            graph.as_ref(),
-                        )?
-                        .into_owned()
-                };
-                owned_values[dest_slot[orig_idx]] = value;
-            }
+                    };
+                    owned_values[dest_slot[orig_idx]] = value;
+                }
+                (false, None, Some(owned_values))
+            };
             drop(layout);
             drop(binding);
             projected_rows = projected_rows.saturating_add(1);
-            operator.push_owned(sorted_items, owned_values)?;
+            if !duplicate {
+                operator.push_owned_with_hash(
+                    sorted_items,
+                    owned_values.expect("non-duplicate row must be materialized"),
+                    precomputed_hash,
+                )?;
+            }
             if let Some(limit) = output_limit
                 && operator.runs.is_empty()
                 && operator.entries.len() >= limit
@@ -922,6 +970,11 @@ pub(crate) fn stream_distinct_batches_plan(
         Ok(BatchControl::Continue)
     })?;
     operator.finish(execution_limit, emit)
+}
+
+enum BorrowedProbe {
+    Duplicate,
+    Miss(Option<u64>),
 }
 
 impl<'a> DistinctOperator<'a> {
@@ -1160,26 +1213,52 @@ impl<'a> DistinctOperator<'a> {
         }
     }
 
-    fn push_owned(&mut self, sorted_items: &[&Projection], values: Vec<Value>) -> Result<()> {
+    /// Probes the dedup table using borrowed projected values without
+    /// allocating a `Vec<Value>` or cloning borrowed payloads on duplicates.
+    fn probe_borrowed(&mut self, values: &[&Value]) -> BorrowedProbe {
+        let Some(schema_id) = self.last_schema_id else {
+            return BorrowedProbe::Miss(None);
+        };
+        let hash = self.hash_borrowed(schema_id, values);
+        if self.contains_borrowed(hash, schema_id, values) {
+            self.input_rows = self.input_rows.saturating_add(1);
+            BorrowedProbe::Duplicate
+        } else {
+            BorrowedProbe::Miss(Some(hash))
+        }
+    }
+
+    fn push_owned_with_hash(
+        &mut self,
+        sorted_items: &[&Projection],
+        values: Vec<Value>,
+        precomputed_hash: Option<u64>,
+    ) -> Result<()> {
         let existing_schema_id = self.last_schema_id;
         let schema_id = existing_schema_id.unwrap_or(0);
         debug_assert_eq!(
             existing_schema_id.is_some(),
             !self.schemas.schemas.is_empty()
         );
-        let hash = {
-            let mut hasher = self.key_hasher.build_hasher();
-            schema_id.hash(&mut hasher);
-            values.len().hash(&mut hasher);
-            for value in &values {
-                value.hash(&mut hasher);
+        let hash = match precomputed_hash {
+            Some(hash) => hash,
+            None => {
+                let mut hasher = self.key_hasher.build_hasher();
+                schema_id.hash(&mut hasher);
+                values.len().hash(&mut hasher);
+                for value in &values {
+                    value.hash(&mut hasher);
+                }
+                let hash = hasher.finish();
+                if existing_schema_id.is_some()
+                    && self.contains_owned_slice(hash, schema_id, &values)
+                {
+                    self.input_rows = self.input_rows.saturating_add(1);
+                    return Ok(());
+                }
+                hash
             }
-            hasher.finish()
         };
-        if existing_schema_id.is_some() && self.contains_owned_slice(hash, schema_id, &values) {
-            self.input_rows = self.input_rows.saturating_add(1);
-            return Ok(());
-        }
         let schema_bytes = if existing_schema_id.is_none() {
             DistinctSchemaInterner::sorted_names_memory_bytes(sorted_items)
         } else {
@@ -2108,5 +2187,158 @@ mod tests {
         assert_eq!(tight_out, vec![make_row(1)]);
         assert_eq!(tight_ledger.snapshot().used_bytes, 0);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn fused_distinct_project_borrowed_probe_handles_dups_types_wide_rows_and_spills() {
+        use hawdb_plan_cypher::ProjectionExpression;
+
+        struct VecSource(Vec<Binding>);
+        impl BindingBatchSource for VecSource {
+            fn execute(
+                &mut self,
+                _plan: &PhysicalPlan,
+                _limit: ExecutionLimit,
+                consumer: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                if self.0.is_empty() {
+                    return Ok(BatchControl::Continue);
+                }
+                consumer(std::mem::take(&mut self.0))
+            }
+        }
+
+        let catalog = Catalog::default();
+        let observer = crate::observer::NoopExecutionObserver;
+        let dummy_input = PhysicalPlan::EmptyExec;
+        let run_case = |rows: Vec<Binding>, items: Vec<Projection>, budget_bytes: usize| {
+            let temp_dir = std::env::temp_dir().join(format!(
+                "hawdb-distinct-probe-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            let memory = ExecutionMemoryConfig {
+                blocking_operator_bytes: NonZeroUsize::new(budget_bytes).unwrap(),
+                query_memory_bytes: NonZeroUsize::new(budget_bytes.max(128 * 1024)).unwrap(),
+                batch_rows: NonZeroUsize::new(16).unwrap(),
+                spill_directory: temp_dir.clone(),
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let ctx = BlockingExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                graph: None,
+            };
+            let distinct_plan = PhysicalPlan::DistinctExec {
+                input: Box::new(dummy_input.clone()),
+            };
+            let project_plan = PhysicalPlan::ProjectExec {
+                input: Box::new(dummy_input.clone()),
+                items: items.clone(),
+            };
+            let mut source = VecSource(rows);
+            let mut out = Vec::new();
+            let result = try_stream_distinct_project_compact_rows(
+                &distinct_plan,
+                &project_plan,
+                &items,
+                &mut source,
+                ctx,
+                ExecutionLimit::unlimited(),
+                &mut |row| {
+                    let map = match row {
+                        DistinctOutputRow::OwnedProjected { columns, values } => columns
+                            .iter()
+                            .map(|(name, idx)| (name.clone(), values[*idx].clone()))
+                            .collect::<BTreeMap<_, _>>(),
+                        DistinctOutputRow::Map(map) => map,
+                    };
+                    out.push(map);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .expect("fused distinct project must apply")
+            .unwrap();
+            assert_eq!(result, BatchControl::Continue);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            out
+        };
+
+        let col = |name: &str| Projection {
+            name: name.to_string(),
+            expression: ProjectionExpression::Column(name.to_string()),
+        };
+        let row2 = |a: Value, b: Value| {
+            Binding::values(BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]))
+        };
+
+        // 1. Duplicates + NULL + -0.0/0.0 + NaN + nested List/Map equality parity.
+        let nested_list = Value::List(vec![Value::Int(1), Value::String("x".into())]);
+        let nested_map = Value::Map(BTreeMap::from([("k".to_string(), Value::Int(2))]));
+        let mixed_rows = vec![
+            row2(Value::String("paris".into()), Value::Int(1)),
+            row2(Value::String("paris".into()), Value::Int(1)),
+            row2(Value::Null, Value::Float(0.0)),
+            row2(Value::Null, Value::Float(-0.0)),
+            row2(Value::Null, Value::Float(f64::NAN)),
+            row2(Value::Null, Value::Float(f64::NAN)),
+            row2(nested_list.clone(), nested_map.clone()),
+            row2(nested_list.clone(), nested_map.clone()),
+        ];
+        let mixed_out = run_case(mixed_rows, vec![col("b"), col("a")], 64 * 1024);
+        assert_eq!(mixed_out.len(), 5, "unexpected dedup count: {mixed_out:?}");
+        assert_eq!(
+            mixed_out[0],
+            BTreeMap::from([
+                ("a".to_string(), Value::String("paris".into())),
+                ("b".to_string(), Value::Int(1)),
+            ])
+        );
+        assert_eq!(
+            mixed_out[4],
+            BTreeMap::from([
+                ("a".to_string(), nested_list),
+                ("b".to_string(), nested_map)
+            ])
+        );
+
+        // 2. Wide row (> 8 columns) exercises Vec fallback cleanly.
+        let wide_names: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+        let wide_items: Vec<Projection> = wide_names.iter().map(|n| col(n)).collect();
+        let make_wide = |tag: i64| {
+            Binding::values(
+                wide_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.clone(), Value::Int(tag + i as i64)))
+                    .collect(),
+            )
+        };
+        let wide_out = run_case(
+            vec![make_wide(0), make_wide(0), make_wide(100)],
+            wide_items,
+            64 * 1024,
+        );
+        assert_eq!(wide_out.len(), 2);
+
+        // 3. Spill path preserves exact dedup results and zeroes the ledger.
+        let mut spill_rows = Vec::new();
+        for i in 0..80_i64 {
+            spill_rows.push(row2(
+                Value::String(format!("city_{:02}_{}", i % 20, "x".repeat(32))),
+                Value::Int(i % 20),
+            ));
+        }
+        let spill_out = run_case(spill_rows, vec![col("a"), col("b")], 1024);
+        assert_eq!(spill_out.len(), 20);
     }
 }
