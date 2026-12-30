@@ -64,7 +64,8 @@ pub struct StreamingGraph<'a, S: AnalyticsEdgeSource + ?Sized> {
     source: &'a S,
     originals: Arc<[NodeId]>,
     nodes: Vec<NodeId>,
-    groups: Vec<Vec<usize>>,
+    group_offsets: Vec<usize>,
+    group_members: Vec<usize>,
     original_to_current: Vec<usize>,
     undirected: bool,
     contracted: bool,
@@ -83,20 +84,27 @@ impl<'a, S: AnalyticsEdgeSource + ?Sized> StreamingGraph<'a, S> {
                 "streaming analytics requires strictly ordered unique node IDs".into(),
             ));
         }
+        let count = nodes.len();
         Ok(Self {
             source,
             originals: Arc::from(nodes.as_slice()),
-            groups: (0..nodes.len()).map(|index| vec![index]).collect(),
-            original_to_current: (0..nodes.len()).collect(),
-            original_marks: RefCell::new(vec![0; nodes.len()]),
+            group_offsets: (0..=count).collect(),
+            group_members: (0..count).collect(),
+            original_to_current: (0..count).collect(),
+            original_marks: RefCell::new(vec![0; count]),
             original_generation: Cell::new(0),
-            accumulated_weights: RefCell::new(vec![0.0; nodes.len()]),
-            marks: RefCell::new(vec![0; nodes.len()]),
+            accumulated_weights: RefCell::new(vec![0.0; count]),
+            marks: RefCell::new(vec![0; count]),
             nodes,
             undirected,
             contracted: false,
             generation: Cell::new(0),
         })
+    }
+
+    #[inline]
+    fn group(&self, index: usize) -> &[usize] {
+        &self.group_members[self.group_offsets[index]..self.group_offsets[index + 1]]
     }
 
     pub fn page_rank(
@@ -193,8 +201,10 @@ impl<'a, S: AnalyticsEdgeSource + ?Sized> StreamingGraph<'a, S> {
         let mut nodes: Vec<_> = assignments.iter().map(|row| row.community).collect();
         nodes.sort_unstable();
         nodes.dedup();
-        let mut groups = vec![Vec::new(); nodes.len()];
-        let mut original_to_current = vec![0; self.originals.len()];
+        let node_count = nodes.len();
+        let original_count = self.originals.len();
+        let mut group_offsets = vec![0usize; node_count + 1];
+        let mut original_to_current = vec![0usize; original_count];
         for (original, current) in self.original_to_current.iter().copied().enumerate() {
             algorithm_checkpoint_periodically(context, original)?;
             let target = nodes
@@ -202,19 +212,29 @@ impl<'a, S: AnalyticsEdgeSource + ?Sized> StreamingGraph<'a, S> {
                 .map_err(|_| {
                     HawDBError::Execution("analytics contraction lost community identity".into())
                 })?;
-            groups[target].push(original);
             original_to_current[original] = target;
+            group_offsets[target + 1] += 1;
         }
+        prefix_sum_offsets(&mut group_offsets);
+        let mut group_members = vec![0usize; original_count];
+        for (original, &target) in original_to_current.iter().enumerate() {
+            let slot = group_offsets[target];
+            group_members[slot] = original;
+            group_offsets[target] = slot + 1;
+        }
+        group_offsets.copy_within(0..node_count, 1);
+        group_offsets[0] = 0;
         Ok(Self {
             source: self.source,
             originals: Arc::clone(&self.originals),
-            original_marks: RefCell::new(vec![0; self.originals.len()]),
+            original_marks: RefCell::new(vec![0; original_count]),
             original_generation: Cell::new(0),
-            accumulated_weights: RefCell::new(vec![0.0; nodes.len()]),
-            marks: RefCell::new(vec![0; nodes.len()]),
+            accumulated_weights: RefCell::new(vec![0.0; node_count]),
+            marks: RefCell::new(vec![0; node_count]),
             generation: Cell::new(0),
             nodes,
-            groups,
+            group_offsets,
+            group_members,
             original_to_current,
             undirected: self.undirected,
             contracted: true,
@@ -240,7 +260,7 @@ impl<S: AnalyticsEdgeSource + ?Sized> GraphAdjacency for StreamingGraph<'_, S> {
             }
         };
         self.generation.set(generation);
-        for original in &self.groups[index] {
+        for original in self.group(index) {
             self.source.visit_neighbors(
                 self.originals[*original],
                 self.undirected,
@@ -269,7 +289,7 @@ impl<S: AnalyticsEdgeSource + ?Sized> GraphAdjacency for StreamingGraph<'_, S> {
         weights.clear();
         let mut original_marks = self.original_marks.borrow_mut();
         let mut accumulated = self.accumulated_weights.borrow_mut();
-        for &original in &self.groups[index] {
+        for &original in self.group(index) {
             let generation = match self.original_generation.get().checked_add(1) {
                 Some(next) => next,
                 None => {
@@ -511,31 +531,66 @@ fn single_level_louvain_internal(
     weighted: bool,
     context: Option<&RuntimeTaskContext>,
 ) -> Result<Vec<CommunityAssignment>> {
+    let mut neighbors = Vec::new();
+    let mut weights = Vec::new();
+    single_level_louvain_with_neighbors(
+        graph.nodes(),
+        options,
+        weighted,
+        context,
+        |index, visit| {
+            if weighted {
+                graph.read_weighted_neighbors(index, &mut neighbors, &mut weights)?;
+                for (&neighbor, &weight) in neighbors.iter().zip(&weights) {
+                    visit(neighbor, weight)?;
+                }
+            } else {
+                graph.read_neighbors(index, &mut neighbors)?;
+                for &neighbor in &neighbors {
+                    visit(neighbor, 1.0)?;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn single_level_louvain_with_neighbors<F>(
+    nodes: &[NodeId],
+    options: LouvainProcedureOptions,
+    weighted: bool,
+    context: Option<&RuntimeTaskContext>,
+    mut for_each_neighbor: F,
+) -> Result<Vec<CommunityAssignment>>
+where
+    F: FnMut(usize, &mut dyn FnMut(usize, f64) -> Result<()>) -> Result<()>,
+{
     algorithm_checkpoint(context)?;
-    let count = graph.nodes().len();
+    let count = nodes.len();
     if count == 0 {
         return Ok(Vec::new());
     }
-    let mut neighbors = Vec::with_capacity(count);
-    let mut weights = Vec::with_capacity(count);
     let mut degrees = Vec::with_capacity(count);
+    let mut max_row_len = 0usize;
     for index in 0..count {
         algorithm_checkpoint_periodically(context, index)?;
-        if weighted {
-            graph.read_weighted_neighbors(index, &mut neighbors, &mut weights)?;
-            degrees.push(weights.iter().sum());
-        } else {
-            graph.read_neighbors(index, &mut neighbors)?;
-            degrees.push(neighbors.len() as f64);
-        }
+        let mut degree = 0.0;
+        let mut row_len = 0usize;
+        for_each_neighbor(index, &mut |_neighbor, weight| {
+            degree += weight;
+            row_len += 1;
+            Ok(())
+        })?;
+        max_row_len = max_row_len.max(row_len);
+        degrees.push(degree);
     }
     let total = degrees.iter().sum::<f64>();
     let mut communities: Vec<_> = (0..count).collect();
     if total != 0.0 {
         let mut community_degrees = degrees.clone();
         let mut links = vec![0.0; count];
-        let mut candidates = Vec::with_capacity(count);
-        let mut members = CommunityMembers::singletons(graph.nodes());
+        let mut candidates = Vec::with_capacity(max_row_len.saturating_add(1).min(count));
+        let mut members = CommunityMembers::singletons(nodes);
         for _ in 0..options.max_iterations {
             algorithm_checkpoint(context)?;
             let mut changed = false;
@@ -544,27 +599,25 @@ fn single_level_louvain_internal(
                 let current = communities[node];
                 let degree = degrees[node];
                 community_degrees[current] -= degree;
-                if weighted {
-                    graph.read_weighted_neighbors(node, &mut neighbors, &mut weights)?;
-                } else {
-                    graph.read_neighbors(node, &mut neighbors)?;
-                }
                 for candidate in &candidates {
                     links[*candidate] = 0.0;
                 }
                 candidates.clear();
                 candidates.push(current);
-                for (ordinal, neighbor) in neighbors.iter().copied().enumerate() {
+                let mut ordinal = 0usize;
+                for_each_neighbor(node, &mut |neighbor, weight| {
                     algorithm_checkpoint_periodically(context, ordinal)?;
+                    ordinal += 1;
                     if weighted && neighbor == node {
-                        continue;
+                        return Ok(());
                     }
                     let community = communities[neighbor];
                     if links[community] == 0.0 && community != current {
                         candidates.push(community);
                     }
-                    links[community] += if weighted { weights[ordinal] } else { 1.0 };
-                }
+                    links[community] += weight;
+                    Ok(())
+                })?;
                 candidates.sort_unstable();
                 let mut best = current;
                 let mut best_gain = 0.0;
@@ -601,10 +654,9 @@ fn single_level_louvain_internal(
     let mut representatives = vec![NodeId(u64::MAX); count];
     for (index, community) in communities.iter().copied().enumerate() {
         algorithm_checkpoint_periodically(context, index)?;
-        representatives[community] = representatives[community].min(graph.nodes()[index]);
+        representatives[community] = representatives[community].min(nodes[index]);
     }
-    let output = graph
-        .nodes()
+    let output = nodes
         .iter()
         .copied()
         .enumerate()
@@ -613,6 +665,234 @@ fn single_level_louvain_internal(
             community: representatives[communities[index]],
         })
         .collect();
+    algorithm_checkpoint(context)?;
+    Ok(output)
+}
+
+struct WeightedCsr {
+    offsets: Vec<usize>,
+    neighbors: Vec<usize>,
+    weights: Vec<f64>,
+}
+
+fn contract_weighted_csr(
+    current_len: usize,
+    next_nodes: &[NodeId],
+    assignments: &[CommunityAssignment],
+    visit_row: impl Fn(usize, &mut dyn FnMut(usize, f64) -> Result<()>) -> Result<()>,
+    context: Option<&RuntimeTaskContext>,
+) -> Result<(Vec<usize>, WeightedCsr)> {
+    let next_len = next_nodes.len();
+    let mut node_to_next = vec![0usize; current_len];
+    let mut group_offsets = vec![0usize; next_len + 1];
+    for (index, row) in assignments.iter().enumerate() {
+        algorithm_checkpoint_periodically(context, index)?;
+        let target = next_nodes.binary_search(&row.community).map_err(|_| {
+            HawDBError::Execution("analytics contraction lost community identity".into())
+        })?;
+        node_to_next[index] = target;
+        group_offsets[target + 1] += 1;
+    }
+    prefix_sum_offsets(&mut group_offsets);
+    let mut group_members = vec![0usize; current_len];
+    for (index, &target) in node_to_next.iter().enumerate() {
+        let slot = group_offsets[target];
+        group_members[slot] = index;
+        group_offsets[target] = slot + 1;
+    }
+    group_offsets.copy_within(0..next_len, 1);
+    group_offsets[0] = 0;
+
+    let mut offsets = Vec::with_capacity(next_len + 1);
+    offsets.push(0);
+    let mut neighbors = Vec::new();
+    let mut weights = Vec::new();
+    let mut accumulated = vec![0.0; next_len];
+    let mut touched = Vec::new();
+
+    for community in 0..next_len {
+        algorithm_checkpoint_periodically(context, community)?;
+        let start = group_offsets[community];
+        let end = group_offsets[community + 1];
+        for &member in &group_members[start..end] {
+            visit_row(member, &mut |neighbor, weight| {
+                let target = node_to_next[neighbor];
+                if accumulated[target] == 0.0 {
+                    touched.push(target);
+                }
+                accumulated[target] += weight;
+                Ok(())
+            })?;
+        }
+        touched.sort_unstable();
+        for &target in &touched {
+            neighbors.push(target);
+            weights.push(accumulated[target]);
+            accumulated[target] = 0.0;
+        }
+        touched.clear();
+        offsets.push(neighbors.len());
+    }
+
+    Ok((
+        node_to_next,
+        WeightedCsr {
+            offsets,
+            neighbors,
+            weights,
+        },
+    ))
+}
+
+/// Runs the weighted Louvain procedure directly over a resident flat
+/// undirected CSR without `StreamingGraph` indirection, per-node `Vec` groups,
+/// binary searches, or redundant level-0 sorting.
+pub(crate) fn resident_louvain_procedure(
+    originals: &[NodeId],
+    level0_offsets: &[usize],
+    level0_neighbors: &[usize],
+    options: LouvainProcedureOptions,
+    context: Option<&RuntimeTaskContext>,
+) -> Result<Vec<HierarchicalCommunityAssignment>> {
+    algorithm_checkpoint(context)?;
+    let original_count = originals.len();
+    if original_count == 0 {
+        return Ok(Vec::new());
+    }
+    let max_levels = options.max_levels.max(1);
+    let mut output: Vec<HierarchicalCommunityAssignment> = Vec::new();
+    let mut current_nodes: Option<Vec<NodeId>> = None;
+    let mut contracted: Option<WeightedCsr> = None;
+    let mut original_to_current: Option<Vec<usize>> = None;
+
+    for level in 0..max_levels {
+        let assignments = match &contracted {
+            None => single_level_louvain_with_neighbors(
+                originals,
+                options,
+                true,
+                context,
+                |index, visit| {
+                    let row = &level0_neighbors[level0_offsets[index]..level0_offsets[index + 1]];
+                    for &neighbor in row {
+                        let weight = if neighbor == index { 2.0 } else { 1.0 };
+                        visit(neighbor, weight)?;
+                    }
+                    Ok(())
+                },
+            )?,
+            Some(csr) => single_level_louvain_with_neighbors(
+                current_nodes.as_deref().expect("contracted nodes present"),
+                options,
+                true,
+                context,
+                |index, visit| {
+                    let start = csr.offsets[index];
+                    let end = csr.offsets[index + 1];
+                    for (&neighbor, &weight) in csr.neighbors[start..end]
+                        .iter()
+                        .zip(&csr.weights[start..end])
+                    {
+                        visit(neighbor, weight)?;
+                    }
+                    Ok(())
+                },
+            )?,
+        };
+        if assignments.is_empty() {
+            break;
+        }
+        if level != 0 {
+            let map = original_to_current
+                .as_deref()
+                .expect("contracted mapping present");
+            if map.iter().enumerate().all(|(original, &current)| {
+                output[output.len() - original_count + original].community
+                    == assignments[current].community
+            }) {
+                break;
+            }
+        }
+        if !options.hierarchy {
+            output.clear();
+        }
+        match original_to_current.as_deref() {
+            None => {
+                for (original, row) in assignments.iter().enumerate() {
+                    algorithm_checkpoint_periodically(context, original)?;
+                    output.push(HierarchicalCommunityAssignment {
+                        level,
+                        node: originals[original],
+                        community: row.community,
+                    });
+                }
+            }
+            Some(map) => {
+                for (original, &current) in map.iter().enumerate() {
+                    algorithm_checkpoint_periodically(context, original)?;
+                    output.push(HierarchicalCommunityAssignment {
+                        level,
+                        node: originals[original],
+                        community: assignments[current].community,
+                    });
+                }
+            }
+        }
+        if level + 1 == max_levels {
+            break;
+        }
+        let mut next_nodes: Vec<_> = assignments.iter().map(|row| row.community).collect();
+        next_nodes.sort_unstable();
+        next_nodes.dedup();
+        if next_nodes.len() == assignments.len() {
+            break;
+        }
+        let (node_to_next, next_csr) = match &contracted {
+            None => contract_weighted_csr(
+                assignments.len(),
+                &next_nodes,
+                &assignments,
+                |index, visit| {
+                    let row = &level0_neighbors[level0_offsets[index]..level0_offsets[index + 1]];
+                    for &neighbor in row {
+                        let weight = if neighbor == index { 2.0 } else { 1.0 };
+                        visit(neighbor, weight)?;
+                    }
+                    Ok(())
+                },
+                context,
+            )?,
+            Some(csr) => contract_weighted_csr(
+                assignments.len(),
+                &next_nodes,
+                &assignments,
+                |index, visit| {
+                    let start = csr.offsets[index];
+                    let end = csr.offsets[index + 1];
+                    for (&neighbor, &weight) in csr.neighbors[start..end]
+                        .iter()
+                        .zip(&csr.weights[start..end])
+                    {
+                        visit(neighbor, weight)?;
+                    }
+                    Ok(())
+                },
+                context,
+            )?,
+        };
+        match &mut original_to_current {
+            None => {
+                original_to_current = Some(node_to_next);
+            }
+            Some(map) => {
+                for slot in map.iter_mut() {
+                    *slot = node_to_next[*slot];
+                }
+            }
+        }
+        current_nodes = Some(next_nodes);
+        contracted = Some(next_csr);
+    }
     algorithm_checkpoint(context)?;
     Ok(output)
 }
