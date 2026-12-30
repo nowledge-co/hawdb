@@ -5,9 +5,7 @@
 //! batched residual predicate evaluation (#2965).
 
 use super::*;
-#[cfg(feature = "vector-search")]
-use crate::SearchVectorScoring;
-use crate::{RuntimeTaskContext, SearchFusionWeights, DEFAULT_VECTOR_SEARCH_WORKING_BYTES};
+use crate::{RuntimeTaskContext, DEFAULT_VECTOR_SEARCH_WORKING_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Execution ordering semantics of a [`SearchOutOfCoreResumableVectorCursor`].
@@ -129,7 +127,7 @@ enum CursorBackend {
         overlay_emitted: bool,
         query_embedding: Vec<f32>,
         metric: hawdb_core::VectorDistance,
-        scoring: SearchVectorScoring,
+        scoring: crate::SearchVectorScoring,
         max_batches: usize,
     },
 }
@@ -181,17 +179,34 @@ fn cursor_snapshot_fingerprint(
     )
 }
 
-fn distance_from_score(metric: hawdb_core::VectorDistance, score: f64) -> f64 {
+fn distance_from_ranking_score(
+    scoring: crate::SearchVectorScoring,
+    metric: hawdb_core::VectorDistance,
+    ranking_score: f64,
+) -> f64 {
+    if let Some(squared_distance) = scoring.decoded_squared_distance(ranking_score) {
+        return squared_distance;
+    }
     match metric {
-        hawdb_core::VectorDistance::Cosine => (1.0 - score).max(0.0),
+        hawdb_core::VectorDistance::Cosine => (1.0 - ranking_score).max(0.0),
         hawdb_core::VectorDistance::Euclidean => {
-            if score <= 0.0 {
-                (-score).sqrt()
+            if ranking_score <= 0.0 {
+                f64::INFINITY
             } else {
-                ((1.0 / score) - 1.0).max(0.0)
+                ((1.0 / ranking_score) - 1.0).max(0.0)
             }
         }
     }
+}
+
+fn compare_candidates(
+    a: &ResumableVectorCandidate,
+    b: &ResumableVectorCandidate,
+) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.distance.total_cmp(&b.distance))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 impl SearchOutOfCoreReader {
@@ -215,7 +230,6 @@ impl SearchOutOfCoreReader {
         let overlay = overlay.filter(|o| !o.is_empty());
         let snapshot_fingerprint = cursor_snapshot_fingerprint(self, overlay, options.policy_epoch);
         let metric = self.vector_metric()?;
-        #[cfg(feature = "vector-search")]
         let scoring = self.vector_scoring();
 
         #[cfg(feature = "vector-search")]
@@ -226,60 +240,83 @@ impl SearchOutOfCoreReader {
         let use_diskann = false;
 
         if !use_diskann {
-            // Exact mode: exhaustively score the complete eligible domain once
-            // and stream deterministically sorted `(score desc, id asc)` batches.
-            let mut search_opts = SearchQueryOptions {
-                limit: self
-                    .effective_document_count(overlay)
-                    .max(1)
-                    .min(self.config.max_score_entries.get()),
-                offset: 0,
-                rank_window: None,
-                fusion_weights: SearchFusionWeights::default(),
-                metadata_filters: options.metadata_filters.clone(),
-                policy_epoch: options.policy_epoch,
+            // Exact mode: exhaustively score the complete eligible domain
+            // (base layers + overlay) using the internal lossless ranking key
+            // so ordering matches ordinary exact search even under clipped
+            // scoring policies such as `LinearSquaredL2`.
+            let effective_embedding_dimension = self
+                .manifest
+                .embedding_dimension
+                .or_else(|| overlay.and_then(SearchOutOfCoreDeltaOverlay::embedding_dimension));
+            let vector_available =
+                effective_embedding_dimension.is_some_and(|dim| dim == query_embedding.len());
+
+            let (sorted, visited) = if vector_available {
+                let mut predicate_pushdown =
+                    query_memory::Predicates::new(&options.metadata_filters, None)?;
+                let mut typed_report = crate::TypedSearchPredicateReport::default();
+                let mut metrics = SearchOutOfCoreMetrics::default();
+                let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
+                let candidate_set = self.build_candidate_set_typed(
+                    candidate_set::CandidateFilter {
+                        predicates: &predicate_pushdown.predicates,
+                        typed_predicates: Some(&empty_typed),
+                        eligible: None,
+                        overlay,
+                    },
+                    &mut predicate_pushdown.report,
+                    &mut typed_report,
+                    &mut metrics,
+                    None,
+                    None,
+                    query_output::Memory(None),
+                )?;
+                let exec = VectorSearchExecutionOptions::bounded(
+                    std::num::NonZeroUsize::MIN,
+                    options.max_working_bytes,
+                    task_context,
+                )
+                .with_exact_search();
+                let scan = self.scan_vector_scores(
+                    query_embedding,
+                    &candidate_set,
+                    None,
+                    vector_serving::ScanOptions {
+                        compressed: CompressedVectorSearchMode::Disabled,
+                        execution: exec,
+                        #[cfg(feature = "vector-search")]
+                        candidate_window: None,
+                        query: None,
+                        overlay,
+                        predicates: &predicate_pushdown.predicates,
+                        typed_predicates: &empty_typed,
+                    },
+                    &mut metrics,
+                )?;
+                let mut ranked: Vec<(String, f64)> = scan
+                    .scores
+                    .into_iter()
+                    .filter(|(_, raw)| raw.is_finite() && *raw > 0.0)
+                    .collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let sorted: Vec<ResumableVectorCandidate> = ranked
+                    .into_iter()
+                    .map(|(id, raw_score)| ResumableVectorCandidate {
+                        id,
+                        score: scoring.exposed(raw_score),
+                        distance: distance_from_ranking_score(scoring, metric, raw_score),
+                        layer: 0,
+                        ordinal: None,
+                    })
+                    .collect();
+                (sorted, scan.vector_document_count)
+            } else {
+                (Vec::new(), 0)
             };
-            if search_opts.limit == 0 {
-                search_opts.limit = 1;
-            }
-            let exec = VectorSearchExecutionOptions::bounded(
-                std::num::NonZeroUsize::MIN,
-                options.max_working_bytes,
-                task_context,
-            )
-            .with_exact_search();
-            let output = self.search_with_options_compressed_overlay_execution_options(
-                overlay,
-                "",
-                Some(query_embedding),
-                SearchMode::Vector,
-                search_opts,
-                CompressedVectorSearchMode::Disabled,
-                exec,
-            )?;
-            let mut sorted: Vec<ResumableVectorCandidate> = output
-                .result
-                .hits
-                .into_iter()
-                .map(|hit| ResumableVectorCandidate {
-                    id: hit.id,
-                    score: hit.vector_score,
-                    distance: distance_from_score(metric, hit.vector_score),
-                    layer: 0,
-                    ordinal: None,
-                })
-                .collect();
-            sorted.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
             let peak_bytes = sorted
                 .iter()
                 .map(|c| c.id.len() + std::mem::size_of::<ResumableVectorCandidate>())
                 .fold(0usize, usize::saturating_add);
-            let visited = output
-                .result
-                .retrievers
-                .iter()
-                .find(|r| r.name == "vector")
-                .map_or(sorted.len(), |r| r.index_candidate_document_count);
             let exhausted = sorted.is_empty();
             return Ok(SearchOutOfCoreResumableVectorCursor {
                 reader: self,
@@ -421,13 +458,12 @@ impl SearchOutOfCoreReader {
                     overlay_pending.push(ResumableVectorCandidate {
                         id,
                         score: exposed,
-                        distance: distance_from_score(metric, exposed),
+                        distance: distance_from_ranking_score(scoring, metric, raw_score),
                         layer: usize::MAX,
                         ordinal: None,
                     });
                 }
-                overlay_pending
-                    .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                overlay_pending.sort_by(compare_candidates);
             }
 
             let all_done = layer_cursors.iter().all(|c| {
@@ -698,7 +734,7 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                             batch.push(ResumableVectorCandidate {
                                 id,
                                 score: exposed,
-                                distance: hit.distance,
+                                distance: distance_from_ranking_score(*scoring, *metric, raw_score),
                                 layer: lc.layer,
                                 ordinal: Some(hit.id),
                             });
@@ -706,9 +742,11 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                     }
                 }
 
-                // Order within the batch deterministically by `(score desc, id asc)`.
-                // Cross-batch global order is explicitly NOT claimed in approximate mode.
-                batch.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                // Order within the batch deterministically by
+                // `(score desc, distance asc, id asc)` so clipped zero-score
+                // policies preserve raw distance order. Cross-batch global
+                // order is explicitly NOT claimed in approximate mode.
+                batch.sort_by(compare_candidates);
                 let seen_bytes = self
                     .seen_logical_ids
                     .iter()
@@ -826,7 +864,7 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
         // mode, re-order surviving hits by exact raw score for deterministic
         // presentation while keeping `stats.is_globally_ordered == false`.
         if self.stats.mode == ResumableVectorScanMode::ApproximateBestFirst {
-            accepted.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+            accepted.sort_by(compare_candidates);
         }
         let hits: Vec<ResumableVectorCandidate> =
             accepted.into_iter().skip(offset).take(limit).collect();
@@ -836,5 +874,210 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
             stats: self.stats.clone(),
             snapshot_fingerprint: self.snapshot_fingerprint.clone(),
         })
+    }
+}
+
+#[cfg(all(test, feature = "vector-search"))]
+mod tests {
+    use super::*;
+    use crate::{
+        SearchDocument, SearchFusionWeights, SearchMode, SearchOutOfCoreDeltaOverlay,
+        SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
+        SearchOutOfCoreReader, SearchOutOfCoreStorageFormat, SearchProjectionDelta,
+        SearchProjectionKind, SearchProjectionRow, SearchQueryOptions, SearchVectorScoring,
+    };
+
+    #[test]
+    fn exact_cursor_linear_squared_l2_preserves_raw_distance_order_across_clipped_unclipped_overlay_and_offset(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-cursor-l2-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let make_doc = |id: &str, v: f32| SearchDocument {
+            id: format!("memory:{id}"),
+            title: String::new(),
+            content: id.to_string(),
+            embedding: Some(vec![v]),
+            metadata: BTreeMap::new(),
+        };
+
+        // Query = [1.0]:
+        // Base docs:
+        //   "u_far" = [2.0]  -> d^2 = 1.0,  exposed = 0.5   (unclipped)
+        //   "z"     = [3.0]  -> d^2 = 4.0,  exposed = 0.0   (clipped!)
+        //   "a"     = [4.0]  -> d^2 = 9.0,  exposed = 0.0   (clipped!)
+        //   "ov_old"= [10.0] -> superseded in overlay to [1.5] (d^2 = 0.25, exposed = 0.875)
+        let mut docs = vec![
+            make_doc("a", 4.0),
+            make_doc("ov_old", 10.0),
+            make_doc("u_far", 2.0),
+            make_doc("z", 3.0),
+        ];
+        docs.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let build_opts = SearchOutOfCoreGenerationBuildOptions {
+            vector_scoring: SearchVectorScoring::LinearSquaredL2,
+            ..Default::default()
+        };
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&dir, build_opts.clone())
+            .unwrap()
+            .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in docs {
+            writer.push(doc).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let reader = SearchOutOfCoreReader::open(&dir).unwrap();
+        assert_eq!(
+            reader.vector_scoring(),
+            SearchVectorScoring::LinearSquaredL2
+        );
+
+        // Overlay updates "ov_old" -> [1.5] (d^2 = 0.25, unclipped) and inserts
+        // "m" -> [3.5] (d^2 = 6.25, clipped to 0.0, strictly between "z" d^2=4 and "a" d^2=9).
+        let mut overlay = SearchOutOfCoreDeltaOverlay::default();
+        overlay
+            .validate_and_apply(
+                SearchProjectionDelta {
+                    upserts: vec![
+                        SearchProjectionRow {
+                            kind: SearchProjectionKind::Memory,
+                            external_id: "ov_old".to_string(),
+                            title: String::new(),
+                            body: "ov_old".to_string(),
+                            embedding: Some(vec![1.5]),
+                            source_id: None,
+                            metadata: BTreeMap::new(),
+                        },
+                        SearchProjectionRow {
+                            kind: SearchProjectionKind::Memory,
+                            external_id: "m".to_string(),
+                            title: String::new(),
+                            body: "m".to_string(),
+                            embedding: Some(vec![3.5]),
+                            source_id: None,
+                            metadata: BTreeMap::new(),
+                        },
+                    ],
+                    source_graph_commit_epoch: Some(2),
+                    ..Default::default()
+                },
+                &reader,
+                &build_opts,
+                &RuntimeTaskContext::default(),
+            )
+            .unwrap();
+
+        let query = [1.0_f32];
+        // Ordinary exact search baseline with offset=1, limit=4.
+        let ordinary_opts = SearchQueryOptions {
+            limit: 4,
+            offset: 1,
+            rank_window: None,
+            fusion_weights: SearchFusionWeights::default(),
+            metadata_filters: BTreeMap::new(),
+            policy_epoch: None,
+        };
+        let ordinary = reader
+            .search_with_options_compressed_overlay_execution_options(
+                Some(&overlay),
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                ordinary_opts,
+                CompressedVectorSearchMode::Disabled,
+                VectorSearchExecutionOptions::default().with_exact_search(),
+            )
+            .unwrap();
+        let ordinary_ids: Vec<&str> = ordinary.result.hits.iter().map(|h| h.id.as_str()).collect();
+        let ordinary_scores: Vec<f64> = ordinary
+            .result
+            .hits
+            .iter()
+            .map(|h| h.vector_score)
+            .collect();
+        assert_eq!(
+            ordinary_ids,
+            vec!["memory:u_far", "memory:z", "memory:m", "memory:a"]
+        );
+        assert_eq!(ordinary_scores, vec![0.5, 0.0, 0.0, 0.0]);
+
+        // Exact resumable cursor with batch_size=1, offset=1, limit=4 must match
+        // ordinary exact search bit-for-bit and expose exact raw squared L2 distances!
+        let mut cursor = reader
+            .open_resumable_vector_cursor(
+                Some(&overlay),
+                &query,
+                ResumableVectorCursorOptions {
+                    batch_size: 1,
+                    exact: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let res = cursor
+            .collect_with_batched_residual(Some(&overlay), 4, 1, None, |batch| {
+                assert_eq!(batch.len(), 1);
+                Ok(vec![true; batch.len()])
+            })
+            .unwrap();
+        assert_eq!(res.status, ResumableVectorCursorStatus::Satisfied);
+        let cursor_ids: Vec<&str> = res.hits.iter().map(|c| c.id.as_str()).collect();
+        let cursor_scores: Vec<f64> = res.hits.iter().map(|c| c.score).collect();
+        let cursor_distances: Vec<f64> = res.hits.iter().map(|c| c.distance).collect();
+        assert_eq!(cursor_ids, ordinary_ids);
+        assert_eq!(cursor_scores, ordinary_scores);
+        assert_eq!(cursor_distances, vec![1.0, 4.0, 6.25, 9.0]);
+
+        // Full pagination with batch_size=1, offset=0 also places overlay "ov_old" (d^2=0.25) first.
+        let mut full_cursor = reader
+            .open_resumable_vector_cursor(
+                Some(&overlay),
+                &query,
+                ResumableVectorCursorOptions {
+                    batch_size: 1,
+                    exact: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let full = full_cursor
+            .collect_with_batched_residual(Some(&overlay), 10, 0, None, |b| Ok(vec![true; b.len()]))
+            .unwrap();
+        assert_eq!(full.status, ResumableVectorCursorStatus::Exhausted);
+        assert_eq!(
+            full.hits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "memory:ov_old",
+                "memory:u_far",
+                "memory:z",
+                "memory:m",
+                "memory:a"
+            ]
+        );
+        assert_eq!(
+            full.hits.iter().map(|c| c.score).collect::<Vec<_>>(),
+            vec![0.875, 0.5, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            full.hits.iter().map(|c| c.distance).collect::<Vec<_>>(),
+            vec![0.25, 1.0, 4.0, 6.25, 9.0]
+        );
     }
 }
