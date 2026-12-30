@@ -62,7 +62,42 @@ impl hawdb_storage_contracts::read_view::GraphReadAllocation for crate::QueryMem
     }
 
     fn grow(&mut self, bytes: usize) -> hawdb_core::Result<()> {
-        crate::QueryMemoryLease::grow(self, bytes)
+        if bytes == 0 {
+            Ok(())
+        } else {
+            crate::QueryMemoryLease::grow(self, bytes)
+        }
+    }
+}
+
+struct RetainedGraphReadAllocation {
+    allocation: crate::QueryMemoryLease,
+    retained_state: Option<std::sync::Arc<QueryMemoryAccount>>,
+}
+
+impl hawdb_storage_contracts::read_view::GraphReadAllocation for RetainedGraphReadAllocation {
+    fn bytes(&self) -> usize {
+        self.allocation.bytes()
+    }
+
+    fn grow(&mut self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            Ok(())
+        } else {
+            self.allocation.grow(bytes)
+        }
+    }
+
+    fn retain_state(&mut self) -> Result<()> {
+        let Some(account) = self.retained_state.as_ref() else {
+            return Ok(());
+        };
+        let bytes = self.allocation.bytes();
+        let mut retained = account.reserve(0)?;
+        self.allocation.transfer_to(bytes, &mut retained, bytes)?;
+        self.allocation = retained;
+        self.retained_state = None;
+        Ok(())
     }
 }
 
@@ -120,11 +155,20 @@ pub fn admit_graph_read(
     bytes: usize,
 ) -> Result<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> {
     crate::pipeline::runtime_checkpoint(task_context)?;
-    Ok(Box::new(QueryGraphReadAllocation {
-        allocation: account.reserve(bytes)?,
-        task_context: task_context.cloned(),
-        retained_state: account.retained_state_shared(),
-    }))
+    let allocation = account.reserve(bytes)?;
+    let retained_state = account.retained_state_shared();
+    match (task_context, retained_state) {
+        (None, None) => Ok(Box::new(allocation)),
+        (None, Some(retained_state)) => Ok(Box::new(RetainedGraphReadAllocation {
+            allocation,
+            retained_state: Some(retained_state),
+        })),
+        (Some(task_context), retained_state) => Ok(Box::new(QueryGraphReadAllocation {
+            allocation,
+            task_context: Some(task_context.clone()),
+            retained_state,
+        })),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1328,6 +1372,84 @@ mod lease_tests {
             std::mem::discriminant(&err_node_boxed)
         );
         assert_eq!(err_node.to_string(), err_node_boxed.to_string());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn admit_graph_read_uses_three_tier_slim_boxing_and_preserves_contracts() {
+        assert!(
+            std::mem::size_of::<crate::QueryMemoryLease>()
+                < std::mem::size_of::<RetainedGraphReadAllocation>()
+        );
+        assert!(
+            std::mem::size_of::<RetainedGraphReadAllocation>()
+                < std::mem::size_of::<QueryGraphReadAllocation>()
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<crate::QueryMemoryLease>(), 32);
+            assert_eq!(std::mem::size_of::<RetainedGraphReadAllocation>(), 40);
+        }
+
+        let budget = NonZeroUsize::new(128).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let source = ledger.account(crate::QueryMemoryClass::ExternalRead, "source", budget);
+
+        // Tier 1: (None, None) -> Box<QueryMemoryLease>
+        let mut plain = admit_graph_read(&source, None, 24).unwrap();
+        assert_eq!(plain.bytes(), 24);
+        assert_eq!(ledger.snapshot().used_bytes, 24);
+        plain.grow(0).unwrap();
+        assert_eq!(plain.bytes(), 24);
+        plain.grow(16).unwrap();
+        assert_eq!(plain.bytes(), 40);
+        assert_eq!(ledger.snapshot().used_bytes, 40);
+        assert!(plain.grow(100).is_err());
+        assert_eq!(plain.bytes(), 40);
+        plain.retain_state().unwrap();
+        drop(plain);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Tier 2: (None, Some(retained)) -> Box<RetainedGraphReadAllocation>
+        let blocking_budget = NonZeroUsize::new(48).unwrap();
+        let blocking = ledger.account(
+            crate::QueryMemoryClass::BlockingState,
+            "blocking",
+            blocking_budget,
+        );
+        let retaining_source = source.clone().with_retained_state(blocking.clone());
+        let mut retained = admit_graph_read(&retaining_source, None, 32).unwrap();
+        assert_eq!(retained.bytes(), 32);
+        retained.grow(0).unwrap();
+        retained.grow(16).unwrap();
+        assert_eq!(retained.bytes(), 48);
+        assert_eq!(ledger.snapshot().used_bytes, 48);
+        assert!(blocking.reserve(48).is_ok());
+        retained.retain_state().unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, 48);
+        assert!(blocking.reserve(1).is_err());
+        // Second retain_state() is an idempotent no-op.
+        retained.retain_state().unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, 48);
+        drop(retained);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Tier 3: (Some(task_context), retained) -> Box<QueryGraphReadAllocation>
+        let token = hawdb_core::RuntimeCancellationToken::new();
+        let task = hawdb_core::RuntimeTaskContext::new(token.clone(), None);
+        let mut tracked = admit_graph_read(&retaining_source, Some(&task), 20).unwrap();
+        assert_eq!(tracked.bytes(), 20);
+        tracked.grow(0).unwrap();
+        tracked.grow(10).unwrap();
+        assert_eq!(tracked.bytes(), 30);
+        token.cancel();
+        assert!(admit_graph_read(&retaining_source, Some(&task), 1).is_err());
+        assert!(tracked.grow(0).is_err());
+        assert!(tracked.grow(1).is_err());
+        assert!(tracked.retain_state().is_err());
+        assert_eq!(ledger.snapshot().used_bytes, 30);
+        assert!(blocking.reserve(48).is_ok());
+        drop(tracked);
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 
