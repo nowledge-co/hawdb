@@ -606,12 +606,222 @@ fn bound_row_memory_bytes(row: &BoundRow<'_>) -> usize {
     )
 }
 
+const NONE_ROW: u32 = u32::MAX;
+const SINGLE_ROW_TAG: u32 = u32::MAX;
+const DUP_VEC_TAG: u32 = u32::MAX - 1;
+const SMALL_CHUNK_COUNT: usize = 5;
+const SMALL_CHUNK_TOTAL: usize = 64;
+const LARGE_CHUNK_SHIFT: usize = 6;
+const LARGE_CHUNK_CAP: usize = 1 << LARGE_CHUNK_SHIFT;
+const LARGE_CHUNK_MASK: usize = LARGE_CHUNK_CAP - 1;
+
+#[inline]
+const fn chunk_capacity(chunk_index: usize) -> usize {
+    match chunk_index {
+        0 | 1 => 4,
+        2 => 8,
+        3 => 16,
+        4 => 32,
+        _ => LARGE_CHUNK_CAP,
+    }
+}
+
+#[inline]
+const fn locate_row(index: u32) -> (usize, usize) {
+    let idx = index as usize;
+    if idx < SMALL_CHUNK_TOTAL {
+        if idx < 4 {
+            (0, idx)
+        } else if idx < 8 {
+            (1, idx - 4)
+        } else if idx < 16 {
+            (2, idx - 8)
+        } else if idx < 32 {
+            (3, idx - 16)
+        } else {
+            (4, idx - 32)
+        }
+    } else {
+        let tail = idx - SMALL_CHUNK_TOTAL;
+        (
+            SMALL_CHUNK_COUNT + (tail >> LARGE_CHUNK_SHIFT),
+            tail & LARGE_CHUNK_MASK,
+        )
+    }
+}
+
+/// Arena slot sized identically to `(BoundRow<'a>, usize)` by reusing
+/// `Option<BoundRow<'a>>`'s `Vec` niche and sharing the `usize` word between
+/// `row_payload_charge` (when occupied) and the intrusive freelist link (when
+/// vacated by promotion to a contiguous duplicate `Vec`).
+struct BuildRowEntry<'a> {
+    row: Option<BoundRow<'a>>,
+    payload_or_next_free: usize,
+}
+
+impl<'a> BuildRowEntry<'a> {
+    #[inline]
+    fn store(&mut self, row: BoundRow<'a>, row_payload_charge: usize) {
+        self.row = Some(row);
+        self.payload_or_next_free = row_payload_charge;
+    }
+}
+
+struct BuildRowArena<'a> {
+    chunks: Vec<Vec<BuildRowEntry<'a>>>,
+    len: usize,
+    live_len: usize,
+    free_head: u32,
+    capacity_charge: usize,
+}
+
+struct DupBucket<'a> {
+    rows: Vec<(BoundRow<'a>, usize)>,
+    capacity_charge: usize,
+}
+
 const BUCKET_ROW_SLOT_BYTES: usize = std::mem::size_of::<(BoundRow<'static>, usize)>();
-const COLLISION_BUCKET_SLOT_BYTES: usize = std::mem::size_of::<KeyedBuildBucket<'static>>();
+const BUILD_ROW_SLOT_BYTES: usize = std::mem::size_of::<BuildRowEntry<'static>>();
+const BUILD_ARENA_CHUNK_SLOT_BYTES: usize = std::mem::size_of::<Vec<BuildRowEntry<'static>>>();
+const DUP_BUCKET_SLOT_BYTES: usize = std::mem::size_of::<DupBucket<'static>>();
+const COLLISION_BUCKET_SLOT_BYTES: usize = std::mem::size_of::<KeyedBuildBucket>();
 // Conservative per-slot allowance covering `(K, V)` storage plus HashMap
 // control metadata and alignment overhead.
-const HASH_MAP_SLOT_BYTES: usize =
-    std::mem::size_of::<(u64, HashJoinSlot<'static>)>().saturating_add(16);
+const HASH_MAP_SLOT_BYTES: usize = std::mem::size_of::<(u64, HashJoinSlot)>().saturating_add(16);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Option<BoundRow<'_>>>() == std::mem::size_of::<BoundRow<'_>>());
+    assert!(std::mem::size_of::<BuildRowEntry<'_>>() == BUCKET_ROW_SLOT_BYTES);
+    assert!(std::mem::size_of::<KeyedBuildBucket>() == 40);
+    assert!(std::mem::size_of::<HashJoinSlot>() == 40);
+};
+
+impl<'a> BuildRowArena<'a> {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+            live_len: 0,
+            free_head: NONE_ROW,
+            capacity_charge: 0,
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.free_head == NONE_ROW && self.len >= NONE_ROW as usize
+    }
+
+    #[inline]
+    fn growth_bytes_for_push(&self) -> usize {
+        if self.free_head != NONE_ROW || self.is_full() {
+            return 0;
+        }
+        let (chunk_idx, _) = locate_row(self.len as u32);
+        if chunk_idx < self.chunks.len() {
+            return 0;
+        }
+        let outer_growth = if self.chunks.len() == self.chunks.capacity() {
+            next_vec_capacity(self.chunks.capacity())
+                .saturating_sub(self.chunks.capacity())
+                .saturating_mul(BUILD_ARENA_CHUNK_SLOT_BYTES)
+        } else {
+            0
+        };
+        let inner_growth = chunk_capacity(chunk_idx).saturating_mul(BUILD_ROW_SLOT_BYTES);
+        outer_growth.saturating_add(inner_growth)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn required_capacity_charge(&self) -> usize {
+        self.chunks
+            .capacity()
+            .saturating_mul(BUILD_ARENA_CHUNK_SLOT_BYTES)
+            .saturating_add(self.chunks.iter().fold(0usize, |acc, chunk| {
+                acc.saturating_add(chunk.capacity().saturating_mul(BUILD_ROW_SLOT_BYTES))
+            }))
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self, arena_growth: usize) -> (u32, &mut BuildRowEntry<'a>) {
+        if self.free_head != NONE_ROW {
+            debug_assert_eq!(arena_growth, 0);
+            let row_id = self.free_head;
+            let (chunk_idx, slot_idx) = locate_row(row_id);
+            let entry = &mut self.chunks[chunk_idx][slot_idx];
+            debug_assert!(entry.row.is_none());
+            self.free_head = entry.payload_or_next_free as u32;
+            entry.payload_or_next_free = 0;
+            self.live_len = self.live_len.saturating_add(1);
+            return (row_id, entry);
+        }
+        let row_index = self.len;
+        debug_assert!(row_index < NONE_ROW as usize);
+        let row_id = row_index as u32;
+        let (chunk_idx, slot_idx) = locate_row(row_id);
+        if chunk_idx == self.chunks.len() {
+            if self.chunks.len() == self.chunks.capacity() {
+                let additional = next_vec_capacity(self.chunks.capacity())
+                    .saturating_sub(self.chunks.capacity());
+                self.chunks.reserve_exact(additional);
+            }
+            self.chunks
+                .push(Vec::with_capacity(chunk_capacity(chunk_idx)));
+        }
+        self.capacity_charge = self.capacity_charge.saturating_add(arena_growth);
+        let chunk = &mut self.chunks[chunk_idx];
+        debug_assert_eq!(chunk.len(), slot_idx);
+        chunk.push(BuildRowEntry {
+            row: None,
+            payload_or_next_free: 0,
+        });
+        self.len = row_index + 1;
+        self.live_len = self.live_len.saturating_add(1);
+        #[cfg(any(test, debug_assertions))]
+        debug_assert!(self.capacity_charge >= self.required_capacity_charge());
+        (
+            row_id,
+            self.chunks[chunk_idx]
+                .last_mut()
+                .expect("pushed build row entry"),
+        )
+    }
+
+    #[inline]
+    fn take_and_free(&mut self, row_id: u32) -> (BoundRow<'a>, usize, usize) {
+        let (chunk_idx, slot_idx) = locate_row(row_id);
+        let entry = &mut self.chunks[chunk_idx][slot_idx];
+        let row = entry.row.take().expect("live build row entry");
+        let payload = entry.payload_or_next_free;
+        entry.payload_or_next_free = self.free_head as usize;
+        self.free_head = row_id;
+        self.live_len = self.live_len.saturating_sub(1);
+        let released = if self.live_len == 0 {
+            let freed = self.capacity_charge;
+            self.chunks = Vec::new();
+            self.len = 0;
+            self.free_head = NONE_ROW;
+            self.capacity_charge = 0;
+            freed
+        } else {
+            0
+        };
+        (row, payload, released)
+    }
+
+    #[inline]
+    fn entry(&self, row_id: u32) -> &BuildRowEntry<'a> {
+        let (chunk_idx, slot_idx) = locate_row(row_id);
+        &self.chunks[chunk_idx][slot_idx]
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, row_id: u32) -> &mut BuildRowEntry<'a> {
+        let (chunk_idx, slot_idx) = locate_row(row_id);
+        &mut self.chunks[chunk_idx][slot_idx]
+    }
+}
 
 fn next_vec_capacity(current: usize) -> usize {
     if current == 0 {
@@ -629,7 +839,9 @@ fn next_hash_map_capacity(current: usize) -> usize {
 struct EntryCharges {
     key: usize,
     table_growth: usize,
-    vec_growth: usize,
+    arena_growth: usize,
+    dup_outer_growth: usize,
+    dup_vec_growth: usize,
     collision_growth: usize,
     row_payload: usize,
 }
@@ -639,34 +851,38 @@ impl EntryCharges {
     fn total(&self) -> usize {
         self.key
             .saturating_add(self.table_growth)
-            .saturating_add(self.vec_growth)
+            .saturating_add(self.arena_growth)
+            .saturating_add(self.dup_outer_growth)
+            .saturating_add(self.dup_vec_growth)
             .saturating_add(self.collision_growth)
             .saturating_add(self.row_payload)
     }
 }
 
-/// Native in-memory build table bucket storing projected `BoundRow`s directly
-/// keyed by `RelationalKey` within the admitted `blocking_operator_bytes` budget.
+/// Native in-memory build table bucket storing a compact `BuildBucketKey` and
+/// a tagged row handle:
+/// - `row_tag == SINGLE_ROW_TAG`: single row at `build_rows[row_ref]` (zero
+///   per-bucket `Vec` heap allocation).
+/// - `row_tag == DUP_VEC_TAG`: duplicate rows stored contiguously in
+///   `dup_buckets[row_ref]` for sequential cache-friendly probe scans.
 ///
-/// Row heap payloads (`rows[i].1`) and the `Vec` backing allocation
-/// (`vec_capacity_charge`) are tracked separately so container capacity remains
-/// charged until `drop(bucket.rows)` actually frees the buffer.
-struct KeyedBuildBucket<'a> {
+/// Both `KeyedBuildBucket` and `HashJoinSlot` stay `40 B` on 64-bit targets.
+struct KeyedBuildBucket {
     key: BuildBucketKey,
     key_charge: usize,
-    vec_capacity_charge: usize,
-    rows: Vec<(BoundRow<'a>, usize)>,
+    row_ref: u32,
+    row_tag: u32,
 }
 
-enum HashJoinSlot<'a> {
-    Single(KeyedBuildBucket<'a>),
+enum HashJoinSlot {
+    Single(KeyedBuildBucket),
     Collided {
-        buckets: Vec<KeyedBuildBucket<'a>>,
+        buckets: Vec<KeyedBuildBucket>,
         capacity_charge: usize,
     },
 }
 
-impl<'a> HashJoinSlot<'a> {
+impl HashJoinSlot {
     #[inline]
     fn find_build_index(&self, key: &BuildJoinKey<'_>) -> Option<usize> {
         match self {
@@ -677,7 +893,7 @@ impl<'a> HashJoinSlot<'a> {
         }
     }
 
-    fn find_probe(&self, key: &ProbeJoinKey<'_>) -> Option<&KeyedBuildBucket<'a>> {
+    fn find_probe(&self, key: &ProbeJoinKey<'_>) -> Option<&KeyedBuildBucket> {
         match self {
             Self::Single(bucket) => bucket.key.matches_probe(key).then_some(bucket),
             Self::Collided { buckets, .. } => {
@@ -688,33 +904,28 @@ impl<'a> HashJoinSlot<'a> {
 }
 
 enum BuildSlot<'b, 'a> {
-    Ready(&'b mut Vec<(BoundRow<'a>, usize)>),
+    Arena(&'b mut BuildRowEntry<'a>),
+    Dup(&'b mut Vec<(BoundRow<'a>, usize)>),
     Spill(RelationalKey),
 }
 
-#[inline]
-fn prepare_bucket_row_vec<'b, 'a>(
-    bucket: &'b mut KeyedBuildBucket<'a>,
-    vec_growth: usize,
-) -> &'b mut Vec<(BoundRow<'a>, usize)> {
-    if bucket.rows.len() == bucket.rows.capacity() {
-        let additional =
-            next_vec_capacity(bucket.rows.capacity()).saturating_sub(bucket.rows.capacity());
-        bucket.rows.reserve_exact(additional);
+impl<'a> BuildSlot<'_, 'a> {
+    #[inline]
+    fn store(self, row: BoundRow<'a>, row_payload: usize) {
+        match self {
+            Self::Arena(entry) => entry.store(row, row_payload),
+            Self::Dup(rows) => rows.push((row, row_payload)),
+            Self::Spill(_) => unreachable!(),
+        }
     }
-    bucket.vec_capacity_charge = bucket.vec_capacity_charge.saturating_add(vec_growth);
-    debug_assert!(
-        bucket.vec_capacity_charge >= bucket.rows.capacity().saturating_mul(BUCKET_ROW_SLOT_BYTES)
-    );
-    &mut bucket.rows
 }
 
-fn insert_colliding_bucket<'b, 'a>(
-    slot: &'b mut HashJoinSlot<'a>,
+fn insert_colliding_bucket(
+    slot: &mut HashJoinSlot,
     key: BuildBucketKey,
     key_charge: usize,
     collision_growth: usize,
-) -> &'b mut KeyedBuildBucket<'a> {
+) -> &mut KeyedBuildBucket {
     match slot {
         HashJoinSlot::Single(_) => {
             let placeholder = HashJoinSlot::Collided {
@@ -731,8 +942,8 @@ fn insert_colliding_bucket<'b, 'a>(
             buckets.push(KeyedBuildBucket {
                 key,
                 key_charge,
-                vec_capacity_charge: 0,
-                rows: Vec::new(),
+                row_ref: NONE_ROW,
+                row_tag: SINGLE_ROW_TAG,
             });
             buckets.last_mut().expect("pushed collision bucket")
         }
@@ -749,23 +960,27 @@ fn insert_colliding_bucket<'b, 'a>(
             buckets.push(KeyedBuildBucket {
                 key,
                 key_charge,
-                vec_capacity_charge: 0,
-                rows: Vec::new(),
+                row_ref: NONE_ROW,
+                row_tag: SINGLE_ROW_TAG,
             });
             buckets.last_mut().expect("pushed collision bucket")
         }
     }
 }
 
-/// In-memory build-side hash table that retains `BoundRow` values directly
-/// (#2205). When memory admission or soft pressure requests spilling, callers
-/// drain the accumulated rows incrementally into `AdmittedHashJoin` while
-/// keeping every un-spilled key, row payload, `Vec` buffer, and the `HashMap`
-/// backing table admitted until their respective allocations are dropped.
+/// In-memory build-side hash table that retains single-row buckets directly in
+/// a progressive chunked arena (`[4, 4, 8, 16, 32, 64, ...]`) and promotes
+/// duplicate keys (`>= 2` rows) to contiguous `Vec`s in `dup_buckets` (#2205).
+/// When memory admission or soft pressure requests spilling, callers drain all
+/// rows incrementally into `AdmittedHashJoin` while keeping every backing
+/// buffer admitted until dropped.
 struct InMemoryHashJoinBuild<'a> {
     hasher: RandomState,
-    table: HashMap<u64, HashJoinSlot<'a>, U64IdentityBuildHasher>,
+    table: HashMap<u64, HashJoinSlot, U64IdentityBuildHasher>,
     table_capacity_charge: usize,
+    build_rows: BuildRowArena<'a>,
+    dup_buckets: Vec<DupBucket<'a>>,
+    dup_buckets_outer_charge: usize,
     tracker: OperatorMemoryTracker,
     account: QueryMemoryAccount,
     budget_bytes: usize,
@@ -788,6 +1003,9 @@ impl<'a> InMemoryHashJoinBuild<'a> {
             hasher: RandomState::new(),
             table: HashMap::with_hasher(U64IdentityBuildHasher),
             table_capacity_charge: 0,
+            build_rows: BuildRowArena::new(),
+            dup_buckets: Vec::new(),
+            dup_buckets_outer_charge: 0,
             tracker,
             account,
             budget_bytes: memory.blocking_operator_bytes.get(),
@@ -813,15 +1031,81 @@ impl<'a> InMemoryHashJoinBuild<'a> {
     }
 
     #[inline]
-    fn get_probe(&self, key: &ProbeJoinKey<'_>) -> Option<&KeyedBuildBucket<'a>> {
+    fn get_probe(&self, key: &ProbeJoinKey<'_>) -> Option<&KeyedBuildBucket> {
         let hash = self.hash_probe_key(key);
         self.table.get(&hash)?.find_probe(key)
     }
 
+    #[inline]
+    fn dup_outer_growth(&self) -> usize {
+        if self.dup_buckets.len() == self.dup_buckets.capacity() {
+            next_vec_capacity(self.dup_buckets.capacity())
+                .saturating_sub(self.dup_buckets.capacity())
+                .saturating_mul(DUP_BUCKET_SLOT_BYTES)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn promote_bucket_to_dup<'b>(
+        bucket: &mut KeyedBuildBucket,
+        build_rows: &mut BuildRowArena<'a>,
+        dup_buckets: &'b mut Vec<DupBucket<'a>>,
+        dup_buckets_outer_charge: &mut usize,
+        tracker: &mut OperatorMemoryTracker,
+        dup_outer_growth: usize,
+        dup_vec_growth: usize,
+    ) -> &'b mut Vec<(BoundRow<'a>, usize)> {
+        let old_row_id = bucket.row_ref;
+        let (first_row, first_payload, arena_released) = build_rows.take_and_free(old_row_id);
+        if arena_released > 0 {
+            tracker.release(arena_released);
+        }
+        if dup_buckets.len() == dup_buckets.capacity() {
+            let additional =
+                next_vec_capacity(dup_buckets.capacity()).saturating_sub(dup_buckets.capacity());
+            dup_buckets.reserve_exact(additional);
+        }
+        *dup_buckets_outer_charge = dup_buckets_outer_charge.saturating_add(dup_outer_growth);
+        let dup_idx = dup_buckets.len() as u32;
+        let mut rows = Vec::with_capacity(2);
+        rows.push((first_row, first_payload));
+        dup_buckets.push(DupBucket {
+            rows,
+            capacity_charge: dup_vec_growth,
+        });
+        bucket.row_ref = dup_idx;
+        bucket.row_tag = DUP_VEC_TAG;
+        &mut dup_buckets
+            .last_mut()
+            .expect("pushed duplicate bucket")
+            .rows
+    }
+
+    #[inline]
+    fn grow_dup_bucket(
+        &mut self,
+        dup_idx: usize,
+        dup_vec_growth: usize,
+    ) -> &mut Vec<(BoundRow<'a>, usize)> {
+        let dup = &mut self.dup_buckets[dup_idx];
+        if dup.rows.len() == dup.rows.capacity() {
+            let additional =
+                next_vec_capacity(dup.rows.capacity()).saturating_sub(dup.rows.capacity());
+            dup.rows.reserve_exact(additional);
+        }
+        dup.capacity_charge = dup.capacity_charge.saturating_add(dup_vec_growth);
+        debug_assert!(
+            dup.capacity_charge >= dup.rows.capacity().saturating_mul(BUCKET_ROW_SLOT_BYTES)
+        );
+        &mut dup.rows
+    }
+
     /// Performs a single hash-table entry lookup, validates memory admission,
-    /// charges the exact delta (charging `key: 0` on duplicate hits), allocates
-    /// an owned `RelationalKey` only for new buckets/collisions or spill
-    /// transition, and returns the bucket row `Vec` ready for `push`.
+    /// charges the exact delta (charging `key: 0` on duplicate hits), stores
+    /// single-row buckets in the progressive chunked arena, and promotes
+    /// duplicate keys (`>= 2` rows) into contiguous `Vec`s in `dup_buckets`.
     #[inline]
     fn reserve_build_slot<'b>(
         &'b mut self,
@@ -834,21 +1118,44 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         let table_len = self.table.len();
         let table_cap = self.table.capacity();
         let table_capacity_charge = self.table_capacity_charge;
-        let rows = match self.table.entry(key_hash) {
+        let dup_outer_growth = self.dup_outer_growth();
+        let slot = match self.table.entry(key_hash) {
             Entry::Occupied(entry) => {
                 if let Some(bucket_index) = entry.get().find_build_index(key) {
                     let bucket = match entry.get() {
                         HashJoinSlot::Single(bucket) => bucket,
                         HashJoinSlot::Collided { buckets, .. } => &buckets[bucket_index],
                     };
-                    let vec_growth = if bucket.rows.len() == bucket.rows.capacity() {
-                        next_vec_capacity(bucket.rows.capacity())
-                            .saturating_sub(bucket.rows.capacity())
-                            .saturating_mul(BUCKET_ROW_SLOT_BYTES)
-                    } else {
-                        0
-                    };
-                    let total = vec_growth.saturating_add(row_payload);
+                    if bucket.row_tag == DUP_VEC_TAG {
+                        let dup_idx = bucket.row_ref as usize;
+                        let dup = &self.dup_buckets[dup_idx];
+                        let dup_vec_growth = if dup.rows.len() == dup.rows.capacity() {
+                            next_vec_capacity(dup.rows.capacity())
+                                .saturating_sub(dup.rows.capacity())
+                                .saturating_mul(BUCKET_ROW_SLOT_BYTES)
+                        } else {
+                            0
+                        };
+                        let total = dup_vec_growth.saturating_add(row_payload);
+                        if self.tracker.should_spill(total, task_context)
+                            || !self.account.can_reserve(total)
+                        {
+                            return Ok(BuildSlot::Spill(key.to_owned_key()));
+                        }
+                        self.tracker.try_charge(total)?;
+                        self.input_rows = self.input_rows.saturating_add(1);
+                        return Ok(BuildSlot::Dup(
+                            self.grow_dup_bucket(dup_idx, dup_vec_growth),
+                        ));
+                    }
+                    // Promote single-row bucket to a contiguous `Vec::with_capacity(2)`.
+                    if self.dup_buckets.len() >= NONE_ROW as usize {
+                        return Ok(BuildSlot::Spill(key.to_owned_key()));
+                    }
+                    let dup_vec_growth = 2usize.saturating_mul(BUCKET_ROW_SLOT_BYTES);
+                    let total = dup_outer_growth
+                        .saturating_add(dup_vec_growth)
+                        .saturating_add(row_payload);
                     if self.tracker.should_spill(total, task_context)
                         || !self.account.can_reserve(total)
                     {
@@ -859,45 +1166,62 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                         HashJoinSlot::Single(bucket) => bucket,
                         HashJoinSlot::Collided { buckets, .. } => &mut buckets[bucket_index],
                     };
-                    prepare_bucket_row_vec(bucket, vec_growth)
-                } else {
-                    let key_charge = key.estimated_memory_bytes();
-                    let collision_growth = match entry.get() {
-                        HashJoinSlot::Single(_) => {
-                            2usize.saturating_mul(COLLISION_BUCKET_SLOT_BYTES)
-                        }
-                        HashJoinSlot::Collided { buckets, .. } => {
-                            if buckets.len() == buckets.capacity() {
-                                next_vec_capacity(buckets.capacity())
-                                    .saturating_sub(buckets.capacity())
-                                    .saturating_mul(COLLISION_BUCKET_SLOT_BYTES)
-                            } else {
-                                0
-                            }
-                        }
-                    };
-                    let vec_growth = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
-                    let total = key_charge
-                        .saturating_add(collision_growth)
-                        .saturating_add(vec_growth)
-                        .saturating_add(row_payload);
-                    if self.tracker.should_spill(total, task_context)
-                        || !self.account.can_reserve(total)
-                    {
-                        return Ok(BuildSlot::Spill(key.to_owned_key()));
-                    }
-                    self.tracker.try_charge(total)?;
-                    let owned_key = key.to_bucket_key();
-                    let bucket = insert_colliding_bucket(
-                        entry.into_mut(),
-                        owned_key,
-                        key_charge,
-                        collision_growth,
+                    self.input_rows = self.input_rows.saturating_add(1);
+                    let rows = Self::promote_bucket_to_dup(
+                        bucket,
+                        &mut self.build_rows,
+                        &mut self.dup_buckets,
+                        &mut self.dup_buckets_outer_charge,
+                        &mut self.tracker,
+                        dup_outer_growth,
+                        dup_vec_growth,
                     );
-                    prepare_bucket_row_vec(bucket, vec_growth)
+                    return Ok(BuildSlot::Dup(rows));
                 }
+                if self.build_rows.is_full() {
+                    return Ok(BuildSlot::Spill(key.to_owned_key()));
+                }
+                let arena_growth = self.build_rows.growth_bytes_for_push();
+                let key_charge = key.estimated_memory_bytes();
+                let collision_growth = match entry.get() {
+                    HashJoinSlot::Single(_) => 2usize.saturating_mul(COLLISION_BUCKET_SLOT_BYTES),
+                    HashJoinSlot::Collided { buckets, .. } => {
+                        if buckets.len() == buckets.capacity() {
+                            next_vec_capacity(buckets.capacity())
+                                .saturating_sub(buckets.capacity())
+                                .saturating_mul(COLLISION_BUCKET_SLOT_BYTES)
+                        } else {
+                            0
+                        }
+                    }
+                };
+                let total = key_charge
+                    .saturating_add(collision_growth)
+                    .saturating_add(arena_growth)
+                    .saturating_add(row_payload);
+                if self.tracker.should_spill(total, task_context)
+                    || !self.account.can_reserve(total)
+                {
+                    return Ok(BuildSlot::Spill(key.to_owned_key()));
+                }
+                self.tracker.try_charge(total)?;
+                let owned_key = key.to_bucket_key();
+                let bucket = insert_colliding_bucket(
+                    entry.into_mut(),
+                    owned_key,
+                    key_charge,
+                    collision_growth,
+                );
+                let (row_id, row_entry) = self.build_rows.alloc_slot(arena_growth);
+                bucket.row_ref = row_id;
+                bucket.row_tag = SINGLE_ROW_TAG;
+                row_entry
             }
             Entry::Vacant(entry) => {
+                if self.build_rows.is_full() {
+                    return Ok(BuildSlot::Spill(key.to_owned_key()));
+                }
+                let arena_growth = self.build_rows.growth_bytes_for_push();
                 let key_charge = key.estimated_memory_bytes();
                 let table_growth = if table_len == table_cap {
                     next_hash_map_capacity(table_cap)
@@ -906,10 +1230,9 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                 } else {
                     0
                 };
-                let vec_growth = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
                 let total = key_charge
                     .saturating_add(table_growth)
-                    .saturating_add(vec_growth)
+                    .saturating_add(arena_growth)
                     .saturating_add(row_payload);
                 if self.tracker.should_spill(total, task_context)
                     || !self.account.can_reserve(total)
@@ -920,20 +1243,18 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                 self.table_capacity_charge =
                     self.table_capacity_charge.saturating_add(table_growth);
                 let owned_key = key.to_bucket_key();
-                let slot = entry.insert(HashJoinSlot::Single(KeyedBuildBucket {
+                let (row_id, row_entry) = self.build_rows.alloc_slot(arena_growth);
+                entry.insert(HashJoinSlot::Single(KeyedBuildBucket {
                     key: owned_key,
                     key_charge,
-                    vec_capacity_charge: 0,
-                    rows: Vec::new(),
+                    row_ref: row_id,
+                    row_tag: SINGLE_ROW_TAG,
                 }));
-                let HashJoinSlot::Single(bucket) = slot else {
-                    unreachable!()
-                };
-                prepare_bucket_row_vec(bucket, vec_growth)
+                row_entry
             }
         };
         self.input_rows = self.input_rows.saturating_add(1);
-        Ok(BuildSlot::Ready(rows))
+        Ok(BuildSlot::Arena(slot))
     }
 
     #[cfg(test)]
@@ -950,18 +1271,35 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                     HashJoinSlot::Single(bucket) => bucket,
                     HashJoinSlot::Collided { buckets, .. } => &buckets[bucket_index],
                 };
-                let vec_growth = if bucket.rows.len() == bucket.rows.capacity() {
-                    next_vec_capacity(bucket.rows.capacity())
-                        .saturating_sub(bucket.rows.capacity())
-                        .saturating_mul(BUCKET_ROW_SLOT_BYTES)
-                } else {
-                    0
-                };
+                if bucket.row_tag == DUP_VEC_TAG {
+                    let dup = &self.dup_buckets[bucket.row_ref as usize];
+                    let dup_vec_growth = if dup.rows.len() == dup.rows.capacity() {
+                        next_vec_capacity(dup.rows.capacity())
+                            .saturating_sub(dup.rows.capacity())
+                            .saturating_mul(BUCKET_ROW_SLOT_BYTES)
+                    } else {
+                        0
+                    };
+                    return (
+                        EntryCharges {
+                            key: 0,
+                            table_growth: 0,
+                            arena_growth: 0,
+                            dup_outer_growth: 0,
+                            dup_vec_growth,
+                            collision_growth: 0,
+                            row_payload,
+                        },
+                        Some(bucket_index),
+                    );
+                }
                 return (
                     EntryCharges {
                         key: 0,
                         table_growth: 0,
-                        vec_growth,
+                        arena_growth: 0,
+                        dup_outer_growth: self.dup_outer_growth(),
+                        dup_vec_growth: 2usize.saturating_mul(BUCKET_ROW_SLOT_BYTES),
                         collision_growth: 0,
                         row_payload,
                     },
@@ -981,12 +1319,13 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                     }
                 }
             };
-            let vec_growth = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
             return (
                 EntryCharges {
                     key: key_charge,
                     table_growth: 0,
-                    vec_growth,
+                    arena_growth: self.build_rows.growth_bytes_for_push(),
+                    dup_outer_growth: 0,
+                    dup_vec_growth: 0,
                     collision_growth,
                     row_payload,
                 },
@@ -1001,12 +1340,13 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         } else {
             0
         };
-        let vec_growth = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
         (
             EntryCharges {
                 key: key_charge,
                 table_growth,
-                vec_growth,
+                arena_growth: self.build_rows.growth_bytes_for_push(),
+                dup_outer_growth: 0,
+                dup_vec_growth: 0,
                 collision_growth: 0,
                 row_payload,
             },
@@ -1016,7 +1356,10 @@ impl<'a> InMemoryHashJoinBuild<'a> {
 
     #[cfg(test)]
     fn can_insert(&mut self, bytes: usize, task_context: Option<&RuntimeTaskContext>) -> bool {
-        !self.tracker.should_spill(bytes, task_context) && self.account.can_reserve(bytes)
+        !self.build_rows.is_full()
+            && self.dup_buckets.len() < NONE_ROW as usize
+            && !self.tracker.should_spill(bytes, task_context)
+            && self.account.can_reserve(bytes)
     }
 
     fn should_spill_before_probe(&mut self, task_context: Option<&RuntimeTaskContext>) -> bool {
@@ -1036,49 +1379,65 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         self.table_capacity_charge = self
             .table_capacity_charge
             .saturating_add(charges.table_growth);
-        let bucket = match (existing_index, self.table.entry(key_hash)) {
+        match (existing_index, self.table.entry(key_hash)) {
             (Some(bucket_index), std::collections::hash_map::Entry::Occupied(entry)) => {
                 debug_assert!(new_key.is_none());
-                match entry.into_mut() {
+                let bucket = match entry.into_mut() {
                     HashJoinSlot::Single(bucket) => {
                         debug_assert_eq!(bucket_index, 0);
                         bucket
                     }
                     HashJoinSlot::Collided { buckets, .. } => &mut buckets[bucket_index],
+                };
+                if bucket.row_tag == DUP_VEC_TAG {
+                    let dup_idx = bucket.row_ref as usize;
+                    let rows = self.grow_dup_bucket(dup_idx, charges.dup_vec_growth);
+                    rows.push((row, charges.row_payload));
+                } else {
+                    let rows = Self::promote_bucket_to_dup(
+                        bucket,
+                        &mut self.build_rows,
+                        &mut self.dup_buckets,
+                        &mut self.dup_buckets_outer_charge,
+                        &mut self.tracker,
+                        charges.dup_outer_growth,
+                        charges.dup_vec_growth,
+                    );
+                    rows.push((row, charges.row_payload));
                 }
             }
             (None, std::collections::hash_map::Entry::Vacant(entry)) => {
                 let key = BuildBucketKey::from_relational_key(
                     new_key.expect("new hash join bucket requires an owned key"),
                 );
-                let slot = entry.insert(HashJoinSlot::Single(KeyedBuildBucket {
+                let (row_id, row_entry) = self.build_rows.alloc_slot(charges.arena_growth);
+                row_entry.store(row, charges.row_payload);
+                entry.insert(HashJoinSlot::Single(KeyedBuildBucket {
                     key,
                     key_charge: charges.key,
-                    vec_capacity_charge: 0,
-                    rows: Vec::new(),
+                    row_ref: row_id,
+                    row_tag: SINGLE_ROW_TAG,
                 }));
-                let HashJoinSlot::Single(bucket) = slot else {
-                    unreachable!()
-                };
-                bucket
             }
             (None, std::collections::hash_map::Entry::Occupied(entry)) => {
                 let key = BuildBucketKey::from_relational_key(
                     new_key.expect("colliding hash join bucket requires an owned key"),
                 );
-                insert_colliding_bucket(
+                let bucket = insert_colliding_bucket(
                     entry.into_mut(),
                     key,
                     charges.key,
                     charges.collision_growth,
-                )
+                );
+                let (row_id, row_entry) = self.build_rows.alloc_slot(charges.arena_growth);
+                row_entry.store(row, charges.row_payload);
+                bucket.row_ref = row_id;
+                bucket.row_tag = SINGLE_ROW_TAG;
             }
             (Some(_), std::collections::hash_map::Entry::Vacant(_)) => {
                 unreachable!("inspected existing hash join bucket disappeared")
             }
-        };
-        let rows = prepare_bucket_row_vec(bucket, charges.vec_growth);
-        rows.push((row, charges.row_payload));
+        }
         debug_assert!(
             self.table_capacity_charge >= self.table.capacity().saturating_mul(HASH_MAP_SLOT_BYTES)
         );
@@ -1261,6 +1620,9 @@ impl<'state, 'context, 'runtime, 'pipeline>
         let InMemoryHashJoinBuild {
             mut table,
             table_capacity_charge,
+            mut build_rows,
+            mut dup_buckets,
+            dup_buckets_outer_charge,
             mut tracker,
             ..
         } = build;
@@ -1269,10 +1631,12 @@ impl<'state, 'context, 'runtime, 'pipeline>
             AdmittedHashJoin::new(HASH_JOIN_OPERATOR_NAME, memory, memory_ledger, task_context);
         // Open the build spill writer while `tracker` still holds all remaining
         // in-memory charges, stream each key/row directly to disk, and retain
-        // Vec and HashMap capacity charges until each backing allocation is
-        // actually dropped.
+        // chunked-arena, duplicate-table, and HashMap capacity charges until
+        // each backing allocation is actually dropped.
         join.begin_build_spill()?;
-        let drain_bucket = |mut bucket: KeyedBuildBucket<'state>,
+        let drain_bucket = |bucket: KeyedBuildBucket,
+                            build_rows: &mut BuildRowArena<'state>,
+                            dup_buckets: &mut [DupBucket<'state>],
                             tracker: &mut OperatorMemoryTracker,
                             join: &mut AdmittedHashJoin<'mem>,
                             peak: &mut usize|
@@ -1280,11 +1644,38 @@ impl<'state, 'context, 'runtime, 'pipeline>
             let hash = relational_hash_join_hash(&bucket.key);
             drop(bucket.key);
             tracker.release(bucket.key_charge);
-            for (row, row_payload_charge) in bucket.rows.drain(..) {
+            if bucket.row_tag == DUP_VEC_TAG {
+                let dup = &mut dup_buckets[bucket.row_ref as usize];
+                for (row, row_payload_charge) in dup.rows.drain(..) {
+                    let locator = typed_row_set_locator(&row)?;
+                    drop(row);
+                    tracker.release(row_payload_charge);
+                    if let Some(record) = self.record_with_hash(hash, locator)? {
+                        join.push_build(record)?;
+                    }
+                    *peak = (*peak).max(
+                        tracker
+                            .used_bytes
+                            .saturating_add(join.current_tracked_bytes()),
+                    );
+                }
+                let vec_cap = dup.capacity_charge;
+                dup.capacity_charge = 0;
+                dup.rows = Vec::new();
+                tracker.release(vec_cap);
+                *peak = (*peak).max(
+                    tracker
+                        .used_bytes
+                        .saturating_add(join.current_tracked_bytes()),
+                );
+            } else {
+                let entry = build_rows.entry_mut(bucket.row_ref);
+                let row_payload_charge = entry.payload_or_next_free;
+                let row = entry.row.take().expect("live build row entry");
                 let locator = typed_row_set_locator(&row)?;
                 drop(row);
-                // Only the row's heap payload has been freed; `bucket.rows`
-                // retains its backing buffer until dropped after this loop.
+                // Only the row's heap payload has been freed; `build_rows`
+                // retains its chunked backing buffers until dropped below.
                 tracker.release(row_payload_charge);
                 if let Some(record) = self.record_with_hash(hash, locator)? {
                     join.push_build(record)?;
@@ -1295,13 +1686,6 @@ impl<'state, 'context, 'runtime, 'pipeline>
                         .saturating_add(join.current_tracked_bytes()),
                 );
             }
-            drop(bucket.rows);
-            tracker.release(bucket.vec_capacity_charge);
-            *peak = (*peak).max(
-                tracker
-                    .used_bytes
-                    .saturating_add(join.current_tracked_bytes()),
-            );
             Ok(())
         };
         let record_combined_peak =
@@ -1311,15 +1695,27 @@ impl<'state, 'context, 'runtime, 'pipeline>
         record_combined_peak(&mut transition_peak_bytes, tracker.used_bytes, &join);
         for (_, slot) in table.drain() {
             match slot {
-                HashJoinSlot::Single(bucket) => {
-                    drain_bucket(bucket, &mut tracker, &mut join, &mut transition_peak_bytes)?
-                }
+                HashJoinSlot::Single(bucket) => drain_bucket(
+                    bucket,
+                    &mut build_rows,
+                    &mut dup_buckets,
+                    &mut tracker,
+                    &mut join,
+                    &mut transition_peak_bytes,
+                )?,
                 HashJoinSlot::Collided {
                     mut buckets,
                     capacity_charge,
                 } => {
                     for bucket in buckets.drain(..) {
-                        drain_bucket(bucket, &mut tracker, &mut join, &mut transition_peak_bytes)?;
+                        drain_bucket(
+                            bucket,
+                            &mut build_rows,
+                            &mut dup_buckets,
+                            &mut tracker,
+                            &mut join,
+                            &mut transition_peak_bytes,
+                        )?;
                     }
                     drop(buckets);
                     tracker.release(capacity_charge);
@@ -1327,8 +1723,19 @@ impl<'state, 'context, 'runtime, 'pipeline>
                 }
             }
         }
-        // `table.drain()` retains the HashMap allocation until `table` itself
-        // is dropped; keep `table_capacity_charge` live until after `drop(table)`.
+        // Keep `dup_buckets_outer_charge`, `rows_capacity_charge`, and
+        // `table_capacity_charge` live until their backing buffers are dropped.
+        let rows_capacity_charge = build_rows.capacity_charge;
+        debug_assert_eq!(
+            tracker.used_bytes,
+            table_capacity_charge
+                .saturating_add(rows_capacity_charge)
+                .saturating_add(dup_buckets_outer_charge)
+        );
+        drop(dup_buckets);
+        tracker.release(dup_buckets_outer_charge);
+        drop(build_rows);
+        tracker.release(rows_capacity_charge);
         debug_assert_eq!(tracker.used_bytes, table_capacity_charge);
         drop(table);
         tracker.release(table_capacity_charge);
@@ -1572,15 +1979,15 @@ pub(super) fn visit_hash_join<'a>(
                     mem.reserve_build_slot(key_hash, &key, row_payload, task_context)?
                 };
                 match slot {
-                    BuildSlot::Ready(rows) => {
-                        rows.push((row, row_payload));
+                    BuildSlot::Spill(owned_key) => owned_key,
+                    ready => {
+                        ready.store(row, row_payload);
                         debug_assert!(
                             mem.table_capacity_charge
                                 >= mem.table.capacity().saturating_mul(HASH_MAP_SLOT_BYTES)
                         );
                         return Ok(true);
                     }
-                    BuildSlot::Spill(owned_key) => owned_key,
                 }
             };
             let mem = in_memory
@@ -1649,8 +2056,32 @@ pub(super) fn visit_hash_join<'a>(
                     };
                     let mut local_candidates = 0usize;
                     if let Some(bucket) = mem.get_probe(&left_key) {
-                        for (right_row, _) in &bucket.rows {
+                        if bucket.row_tag == DUP_VEC_TAG {
+                            for (right_row, _) in &mem.dup_buckets[bucket.row_ref as usize].rows {
+                                runtime_checkpoint(task_context)?;
+                                local_candidates = local_candidates.saturating_add(1);
+                                let keep_going = visit_hash_join_candidate(
+                                    &candidate_context,
+                                    adapter.pipeline,
+                                    &left_row,
+                                    right_row,
+                                    &mut matched,
+                                    adapter.visit,
+                                )?;
+                                if !keep_going {
+                                    mem.candidate_rows =
+                                        mem.candidate_rows.saturating_add(local_candidates);
+                                    return Ok(false);
+                                }
+                            }
+                        } else {
                             runtime_checkpoint(task_context)?;
+                            let right_row = mem
+                                .build_rows
+                                .entry(bucket.row_ref)
+                                .row
+                                .as_ref()
+                                .expect("live build row entry");
                             local_candidates = local_candidates.saturating_add(1);
                             let keep_going = visit_hash_join_candidate(
                                 &candidate_context,
