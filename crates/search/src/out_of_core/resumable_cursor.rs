@@ -123,8 +123,10 @@ enum CursorBackend {
     #[cfg(feature = "vector-search")]
     ApproximateDiskAnn {
         layer_cursors: Vec<LayerDiskAnnCursor>,
+        /// Eligible overlay candidates stored in reverse rank order (worst
+        /// first, best at the tail) so `next_batch` drains incrementally by
+        /// `batch_size` via `pop()` without shifting or full-buffer draining.
         overlay_pending: Vec<ResumableVectorCandidate>,
-        overlay_emitted: bool,
         query_embedding: Vec<f32>,
         metric: hawdb_core::VectorDistance,
         scoring: crate::SearchVectorScoring,
@@ -209,14 +211,27 @@ fn seen_logical_ids_bytes(seen: &BTreeSet<String>) -> usize {
 }
 
 #[cfg(feature = "vector-search")]
-fn overlay_candidates_bytes(overlay_pending: &[ResumableVectorCandidate]) -> usize {
-    overlay_pending
+fn overlay_candidates_bytes(
+    capacity: usize,
+    overlay_pending: &[ResumableVectorCandidate],
+) -> usize {
+    let vec_bytes = capacity.saturating_mul(std::mem::size_of::<ResumableVectorCandidate>());
+    let id_bytes = overlay_pending
         .iter()
-        .map(|c| {
-            c.id.len()
-                .saturating_add(std::mem::size_of::<ResumableVectorCandidate>())
-        })
-        .fold(0usize, usize::saturating_add)
+        .map(|c| c.id.capacity())
+        .fold(0usize, usize::saturating_add);
+    vec_bytes.saturating_add(id_bytes)
+}
+
+#[cfg(feature = "vector-search")]
+fn projected_vec_capacity(len: usize, cap: usize) -> usize {
+    if len < cap {
+        cap
+    } else if cap == 0 {
+        4
+    } else {
+        cap.saturating_mul(2)
+    }
 }
 
 #[cfg(feature = "vector-search")]
@@ -525,53 +540,84 @@ impl SearchOutOfCoreReader {
                 });
             }
 
-            // Collect eligible overlay candidates once so they merge cleanly
-            // with disk batches (deduplicated by logical ID).
+            // Stream eligible overlay candidates directly into a single
+            // byte-bounded buffer (no intermediate score map/collector) and
+            // fail closed on the first entry whose ID + Vec capacity growth
+            // would exceed the remaining shared working-memory cap.
             let mut overlay_pending = Vec::new();
             if let Some(overlay) = overlay {
-                let mut collector = BoundedScoreCollector::with_context(
-                    None,
-                    self.config.max_score_entries.get(),
-                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
-                    None,
-                )?;
+                let max_score_entries = self.config.max_score_entries.get();
                 let mut ov_count = 0usize;
-                overlay.score_vectors_into(
+                let mut overlay_id_bytes = 0usize;
+                overlay.visit_scored_vectors(
                     query_embedding,
                     metric,
                     scoring,
                     &predicate_pushdown.predicates,
                     &empty_typed,
-                    &mut collector,
                     &mut ov_count,
                     task_context,
+                    |id, raw_score| {
+                        if overlay_pending.len() >= max_score_entries {
+                            return Err(HawDBError::ResourceBudgetExceeded(Box::new(
+                                hawdb_core::ResourceBudgetError {
+                                    resource: hawdb_core::ResourceBudgetKind::MetadataEntries,
+                                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                                    owner: "resumable vector cursor overlay".into(),
+                                    memory_class: None,
+                                    requested: overlay_pending.len().saturating_add(1) as u64,
+                                    used: overlay_pending.len() as u64,
+                                    budget: max_score_entries as u64,
+                                    budget_option:
+                                        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
+                                    message: format!(
+                                        "resumable vector cursor overlay exceeded max_score_entries ({max_score_entries})"
+                                    ),
+                                    retryable: false,
+                                },
+                            )));
+                        }
+                        let next_cap =
+                            projected_vec_capacity(overlay_pending.len(), overlay_pending.capacity());
+                        let projected_vec_bytes =
+                            next_cap.saturating_mul(std::mem::size_of::<ResumableVectorCandidate>());
+                        let projected_overlay_bytes = overlay_id_bytes
+                            .saturating_add(id.len())
+                            .saturating_add(projected_vec_bytes);
+                        if shared_reserved_bytes.saturating_add(projected_overlay_bytes)
+                            > effective_max_working_bytes
+                        {
+                            return Err(resumable_cursor_budget_refusal(
+                                projected_overlay_bytes,
+                                shared_reserved_bytes,
+                                effective_max_working_bytes,
+                                budget_option,
+                                format!(
+                                    "resumable vector cursor overlay buffer would require {projected_overlay_bytes} bytes with {shared_reserved_bytes} already reserved, exceeding shared cap {effective_max_working_bytes}"
+                                ),
+                            ));
+                        }
+                        let owned_id = id.to_owned();
+                        overlay_id_bytes = overlay_id_bytes.saturating_add(owned_id.capacity());
+                        let exposed = scoring.exposed(raw_score);
+                        overlay_pending.push(ResumableVectorCandidate {
+                            id: owned_id,
+                            score: exposed,
+                            distance: distance_from_ranking_score(scoring, metric, raw_score),
+                            layer: usize::MAX,
+                            ordinal: None,
+                        });
+                        Ok(())
+                    },
                 )?;
-                let ov_scores = collector.finish()?;
-                for (id, raw_score) in ov_scores.values {
-                    let exposed = scoring.exposed(raw_score);
-                    overlay_pending.push(ResumableVectorCandidate {
-                        id,
-                        score: exposed,
-                        distance: distance_from_ranking_score(scoring, metric, raw_score),
-                        layer: usize::MAX,
-                        ordinal: None,
-                    });
-                }
-                overlay_pending.sort_by(compare_candidates);
+                // In-place unstable sort allocates zero merge scratch;
+                // `compare_candidates` is a total order on unique overlay IDs.
+                // Reverse order places the best candidate at the tail for O(1) pop().
+                overlay_pending.sort_unstable_by(|a, b| compare_candidates(b, a));
             }
 
-            let overlay_bytes = overlay_candidates_bytes(&overlay_pending);
-            if shared_reserved_bytes.saturating_add(overlay_bytes) > effective_max_working_bytes {
-                return Err(resumable_cursor_budget_refusal(
-                    overlay_bytes,
-                    shared_reserved_bytes,
-                    effective_max_working_bytes,
-                    budget_option,
-                    format!(
-                        "resumable vector cursor overlay buffer requires {overlay_bytes} bytes with {shared_reserved_bytes} already reserved, exceeding shared cap {effective_max_working_bytes}"
-                    ),
-                ));
-            }
+            let overlay_bytes =
+                overlay_candidates_bytes(overlay_pending.capacity(), &overlay_pending);
             shared_reserved_bytes = shared_reserved_bytes.saturating_add(overlay_bytes);
             peak_working_bytes = peak_working_bytes.max(shared_reserved_bytes);
 
@@ -600,7 +646,6 @@ impl SearchOutOfCoreReader {
                 backend: CursorBackend::ApproximateDiskAnn {
                     layer_cursors,
                     overlay_pending,
-                    overlay_emitted: false,
                     query_embedding: query_embedding.to_vec(),
                     metric,
                     scoring,
@@ -700,7 +745,6 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
             CursorBackend::ApproximateDiskAnn {
                 layer_cursors,
                 overlay_pending,
-                overlay_emitted,
                 query_embedding,
                 metric,
                 scoring,
@@ -720,43 +764,67 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                     .saturating_mul(std::mem::size_of::<f32>());
                 let mut batch = Vec::with_capacity(batch_size);
                 let mut hit_mem_budget = false;
-                if !*overlay_emitted {
-                    *overlay_emitted = true;
+
+                // Drain at most `batch_size` overlay candidates incrementally
+                // while accounting for the still-live `overlay_pending` buffer
+                // when admitting new IDs into `seen_logical_ids`.
+                if !overlay_pending.is_empty() {
                     let all_layers_bytes: usize = layer_cursors
                         .iter()
                         .map(|c| c.cursor.current_working_bytes())
                         .fold(0usize, usize::saturating_add);
                     let mut seen_bytes = seen_logical_ids_bytes(&self.seen_logical_ids);
-                    for cand in std::mem::take(overlay_pending) {
-                        if self.seen_logical_ids.contains(&cand.id) {
+                    while batch.len() < batch_size {
+                        if let Some(task) = task_context {
+                            crate::build_control::checkpoint(task)?;
+                        }
+                        let Some(next_cand) = overlay_pending.last() else {
+                            break;
+                        };
+                        if self.seen_logical_ids.contains(&next_cand.id) {
+                            let _ = overlay_pending.pop();
                             self.stats.duplicates_skipped =
                                 self.stats.duplicates_skipped.saturating_add(1);
                             continue;
                         }
-                        let entry_bytes = cand.id.len().saturating_add(32);
-                        if retained_query_bytes
+                        let live_overlay_bytes =
+                            overlay_candidates_bytes(overlay_pending.capacity(), overlay_pending);
+                        let entry_bytes = next_cand.id.len().saturating_add(32);
+                        let projected = retained_query_bytes
                             .saturating_add(all_layers_bytes)
+                            .saturating_add(live_overlay_bytes)
                             .saturating_add(seen_bytes)
-                            .saturating_add(entry_bytes)
-                            > self.max_working_bytes
-                        {
+                            .saturating_add(entry_bytes);
+                        if projected > self.max_working_bytes {
                             hit_mem_budget = true;
                             break;
                         }
+                        let cand = overlay_pending.pop().expect("checked non-empty");
                         self.seen_logical_ids.insert(cand.id.clone());
                         seen_bytes = seen_bytes.saturating_add(entry_bytes);
+                        self.stats.peak_working_bytes =
+                            self.stats.peak_working_bytes.max(projected);
                         batch.push(cand);
+                    }
+                    if overlay_pending.is_empty() {
+                        *overlay_pending = Vec::new();
                     }
                 }
 
-                let query_scorer =
-                    VectorRelevanceQuery::with_work(query_embedding, *metric, || {
-                        task_context.map_or(Ok(()), crate::build_control::checkpoint)
-                    })?
-                    .with_scoring(*scoring);
+                let remaining_batch = batch_size.saturating_sub(batch.len());
+                let query_scorer = if remaining_batch > 0 && !hit_mem_budget {
+                    Some(
+                        VectorRelevanceQuery::with_work(query_embedding, *metric, || {
+                            task_context.map_or(Ok(()), crate::build_control::checkpoint)
+                        })?
+                        .with_scoring(*scoring),
+                    )
+                } else {
+                    None
+                };
                 let mut metrics = SearchOutOfCoreMetrics::default();
                 let mut embedding_buf = Vec::new();
-                let mut any_more = false;
+                let mut any_more = !overlay_pending.is_empty();
                 let mut any_budget_stopped = false;
                 let mut total_visited = 0usize;
                 let mut total_expanded = 0usize;
@@ -772,31 +840,41 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         .filter(|&(j, _)| j != idx)
                         .map(|(_, c)| c.cursor.current_working_bytes())
                         .fold(0usize, usize::saturating_add);
+                    let live_overlay_bytes =
+                        overlay_candidates_bytes(overlay_pending.capacity(), overlay_pending);
                     let mut seen_bytes = seen_logical_ids_bytes(&self.seen_logical_ids);
                     let shared_other = retained_query_bytes
+                        .saturating_add(live_overlay_bytes)
                         .saturating_add(seen_bytes)
                         .saturating_add(other_layers_bytes);
 
                     let lc = &mut layer_cursors[idx];
-                    if lc.status
-                        != hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
+                    if remaining_batch == 0
+                        || hit_mem_budget
+                        || lc.status
+                            != hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
                     {
                         let st = lc.cursor.stats();
                         total_visited = total_visited.saturating_add(st.visited_nodes);
                         total_expanded = total_expanded.saturating_add(st.expanded_nodes);
                         total_comparisons =
                             total_comparisons.saturating_add(st.distance_comparisons);
-                        if lc.status
-                            == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::BudgetStopped
-                        {
-                            any_budget_stopped = true;
+                        match lc.status {
+                            hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable => {
+                                any_more = true;
+                            }
+                            hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::BudgetStopped => {
+                                any_budget_stopped = true;
+                            }
+                            hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::Exhausted | _ => {}
                         }
                         continue;
                     }
 
                     // Enforce the shared effective working-memory budget before
                     // advancing this layer's frontier so aggregate concurrent
-                    // memory across all open layers stays within the cap.
+                    // memory across all open layers + live overlay stays within
+                    // the cap.
                     let layer_allowed_bytes = self.max_working_bytes.saturating_sub(shared_other);
                     lc.cursor.set_max_working_bytes(layer_allowed_bytes);
 
@@ -809,7 +887,7 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         .next_diskann_resumable_batch(
                             &mut lc.cursor,
                             &self.snapshot_fingerprint,
-                            batch_size,
+                            remaining_batch,
                             task_context,
                         )
                         .expect("checked DiskANN projection")
@@ -869,6 +947,9 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                             },
                         )?;
                     }
+                    let scorer = query_scorer
+                        .as_ref()
+                        .expect("scorer prepared when remaining_batch > 0");
                     for hit in pulled.hits {
                         let Some(id) = ord_to_id.remove(&hit.id) else {
                             continue;
@@ -887,17 +968,19 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                             continue;
                         }
                         let entry_bytes = id.len().saturating_add(32);
-                        if retained_query_bytes
+                        let projected = retained_query_bytes
+                            .saturating_add(live_overlay_bytes)
                             .saturating_add(all_layers_bytes)
                             .saturating_add(seen_bytes)
-                            .saturating_add(entry_bytes)
-                            > self.max_working_bytes
-                        {
+                            .saturating_add(entry_bytes);
+                        if projected > self.max_working_bytes {
                             hit_mem_budget = true;
                             break;
                         }
                         self.seen_logical_ids.insert(id.clone());
                         seen_bytes = seen_bytes.saturating_add(entry_bytes);
+                        self.stats.peak_working_bytes =
+                            self.stats.peak_working_bytes.max(projected);
                         let found = projection
                             .read_diskann_embedding(hit.id, &mut embedding_buf, task_context)
                             .expect("checked DiskANN projection")
@@ -905,7 +988,7 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         if !found {
                             continue;
                         }
-                        if let Some(raw_score) = query_scorer.score(&embedding_buf)
+                        if let Some(raw_score) = scorer.score(&embedding_buf)
                             && raw_score > 0.0
                         {
                             let exposed = scoring.exposed(raw_score);
@@ -926,7 +1009,10 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                 // order is explicitly NOT claimed in approximate mode.
                 batch.sort_by(compare_candidates);
                 let final_aggregate_bytes = retained_query_bytes
-                    .saturating_add(overlay_candidates_bytes(overlay_pending))
+                    .saturating_add(overlay_candidates_bytes(
+                        overlay_pending.capacity(),
+                        overlay_pending,
+                    ))
                     .saturating_add(seen_logical_ids_bytes(&self.seen_logical_ids))
                     .saturating_add(
                         layer_cursors
@@ -1672,5 +1758,320 @@ mod tests {
             }
         }
         assert_eq!(cfg_terminal, ResumableVectorCursorStatus::BudgetStopped);
+    }
+
+    #[test]
+    fn overlay_collection_stops_early_within_remaining_byte_budget_and_first_pull_honors_batch_size_and_live_pending(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-cursor-overlay-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let dim = 16usize;
+        let mut docs = Vec::with_capacity(64);
+        for i in 0..64usize {
+            let mut emb = vec![0.0_f32; dim];
+            emb[0] = 1.0 - (i as f32) * 0.005;
+            emb[1 + (i % (dim - 1))] = 0.2;
+            docs.push(SearchDocument {
+                id: format!("memory:base_{i:03}"),
+                title: String::new(),
+                content: format!("base {i}"),
+                embedding: Some(emb),
+                metadata: BTreeMap::new(),
+            });
+        }
+        docs.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let build_opts = SearchOutOfCoreGenerationBuildOptions::default();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&dir, build_opts.clone())
+            .unwrap()
+            .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in docs {
+            writer.push(doc).unwrap();
+        }
+        writer.finish().unwrap();
+
+        // High `max_score_entries` so the entry-count cap never fires; only the
+        // remaining byte budget governs overlay collection.
+        let high_entry_cfg = SearchOutOfCoreConfig {
+            max_score_entries: std::num::NonZeroUsize::new(100_000).unwrap(),
+            ..Default::default()
+        };
+        let reader = SearchOutOfCoreReader::open_with_config(&dir, high_entry_cfg).unwrap();
+
+        let mut query = vec![0.0_f32; dim];
+        query[0] = 1.0;
+
+        // Measure disk-only open footprint first.
+        let disk_only_open_bytes = reader
+            .open_resumable_vector_cursor(
+                None,
+                &query,
+                ResumableVectorCursorOptions {
+                    exact: false,
+                    batch_size: 4,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+            .stats()
+            .peak_working_bytes;
+
+        // Build an overlay with 40 long-ID documents (~1 KiB each -> >40 KiB total).
+        let long_pad = "x".repeat(1024);
+        let upserts: Vec<SearchProjectionRow> = (0..40usize)
+            .map(|i| {
+                let mut emb = vec![0.0_f32; dim];
+                emb[0] = 1.0;
+                emb[1] = (i as f32) * 0.01;
+                SearchProjectionRow {
+                    kind: SearchProjectionKind::Memory,
+                    external_id: format!("ov_{i:02}_{long_pad}"),
+                    title: String::new(),
+                    body: format!("overlay {i}"),
+                    embedding: Some(emb),
+                    source_id: None,
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect();
+        let mut overlay = SearchOutOfCoreDeltaOverlay::default();
+        overlay
+            .validate_and_apply(
+                SearchProjectionDelta {
+                    upserts,
+                    source_graph_commit_epoch: Some(2),
+                    ..Default::default()
+                },
+                &reader,
+                &build_opts,
+                &RuntimeTaskContext::default(),
+            )
+            .unwrap();
+
+        // 1. Direct early-stop check on `visit_scored_vectors`: returning an
+        //    error stops iteration immediately without visiting all 40 entries.
+        let mut visited_count = 0usize;
+        let mut scored_docs = 0usize;
+        let empty_predicates = hawdb_optimizer_predicate::SearchPredicateSet::default();
+        let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
+        let early_err = overlay
+            .visit_scored_vectors(
+                &query,
+                reader.vector_metric().unwrap(),
+                reader.vector_scoring(),
+                &empty_predicates,
+                &empty_typed,
+                &mut scored_docs,
+                None,
+                |_id, _score| {
+                    visited_count += 1;
+                    if visited_count == 3 {
+                        return Err(HawDBError::Execution("stop_at_3".into()));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(early_err.to_string().contains("stop_at_3"));
+        assert_eq!(visited_count, 3);
+        assert_eq!(scored_docs, 3);
+
+        // 2. Small remaining byte budget during `open_resumable_vector_cursor`
+        //    with high `max_score_entries`: allows ~2 overlay IDs (~2.5 KiB)
+        //    but refuses early during collection BEFORE materializing all 40
+        //    overlay entries (>40 KiB).
+        let remaining_cap = 2_800usize;
+        let tight_open_cap = disk_only_open_bytes + remaining_cap;
+        let open_err = match reader.open_resumable_vector_cursor(
+            Some(&overlay),
+            &query,
+            ResumableVectorCursorOptions {
+                exact: false,
+                batch_size: 4,
+                max_working_bytes: tight_open_cap,
+                ..Default::default()
+            },
+            None,
+        ) {
+            Ok(_) => panic!("expected early overlay budget refusal under {tight_open_cap}"),
+            Err(err) => err,
+        };
+        match open_err {
+            HawDBError::ResourceBudgetExceeded(ref detail) => {
+                assert_eq!(
+                    detail.budget_option,
+                    hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes
+                );
+                assert_eq!(detail.budget, tight_open_cap as u64);
+                // Early stop proof: requested bytes reflect the ~3rd entry (~3.5 KiB),
+                // nowhere near the >40 KiB required if all 40 overlay IDs were buffered.
+                assert!(
+                    detail.requested < 8_000,
+                    "overlay collection must stop early during collection, not after buffering all 40 entries (requested={})",
+                    detail.requested
+                );
+            }
+            other => panic!("expected ResourceBudgetExceeded, got: {other:?}"),
+        }
+
+        // 3. `batch_size = 1` first pull drains ONLY 1 overlay candidate (not
+        //    all 5) and accounts for the still-live `overlay_pending` buffer
+        //    when admitting `seen_logical_ids`.
+        let small_upserts: Vec<SearchProjectionRow> = (0..5usize)
+            .map(|i| {
+                let mut emb = vec![0.0_f32; dim];
+                emb[0] = 1.0;
+                emb[1] = (i as f32) * 0.01;
+                SearchProjectionRow {
+                    kind: SearchProjectionKind::Memory,
+                    external_id: format!("ov5_{i:02}_{long_pad}"),
+                    title: String::new(),
+                    body: format!("overlay5 {i}"),
+                    embedding: Some(emb),
+                    source_id: None,
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect();
+        let mut small_overlay = SearchOutOfCoreDeltaOverlay::default();
+        small_overlay
+            .validate_and_apply(
+                SearchProjectionDelta {
+                    upserts: small_upserts,
+                    source_graph_commit_epoch: Some(3),
+                    ..Default::default()
+                },
+                &reader,
+                &build_opts,
+                &RuntimeTaskContext::default(),
+            )
+            .unwrap();
+
+        let open_with_5_peak = reader
+            .open_resumable_vector_cursor(
+                Some(&small_overlay),
+                &query,
+                ResumableVectorCursorOptions {
+                    exact: false,
+                    batch_size: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+            .stats()
+            .peak_working_bytes;
+
+        // 3a. With headroom smaller than one long-ID `seen_logical_ids` entry
+        //     (~1,070 B) above `open_with_5_peak`, the first pull MUST stop
+        //     immediately as BudgetStopped because `overlay_pending` is still
+        //     live (omitting `overlay_pending` would wrongly admit all 5!).
+        let no_seen_headroom_cap = open_with_5_peak + 500;
+        let mut tight_pull_cursor = reader
+            .open_resumable_vector_cursor(
+                Some(&small_overlay),
+                &query,
+                ResumableVectorCursorOptions {
+                    exact: false,
+                    batch_size: 1,
+                    max_working_bytes: no_seen_headroom_cap,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let blocked = tight_pull_cursor
+            .next_batch(Some(&small_overlay), 1, None)
+            .unwrap();
+        assert_eq!(blocked.status, ResumableVectorCursorStatus::BudgetStopped);
+        assert!(blocked.candidates.is_empty());
+        assert!(blocked.stats.peak_working_bytes <= no_seen_headroom_cap);
+
+        // 3b. With headroom of 1,085 B above `open_with_5_peak`, pull 1 admits
+        //     EXACTLY 1 overlay candidate (`batch_size = 1`, +1,070 B overlap
+        //     while `overlay_pending` is live) and leaves the remaining 4
+        //     queued; pull 2 (+1,102 B) stops cleanly as BudgetStopped!
+        let pull_cap = open_with_5_peak + 1_085;
+        let mut cursor = reader
+            .open_resumable_vector_cursor(
+                Some(&small_overlay),
+                &query,
+                ResumableVectorCursorOptions {
+                    exact: false,
+                    batch_size: 1,
+                    max_working_bytes: pull_cap,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let first = cursor.next_batch(Some(&small_overlay), 1, None).unwrap();
+        assert_eq!(
+            first.candidates.len(),
+            1,
+            "first pull with batch_size=1 must not drain the entire overlay"
+        );
+        assert_eq!(first.status, ResumableVectorCursorStatus::MoreAvailable);
+        assert!(
+            first.stats.peak_working_bytes <= pull_cap,
+            "first pull peak {} exceeded cap {}",
+            first.stats.peak_working_bytes,
+            pull_cap
+        );
+        assert!(first.candidates[0].id.starts_with("memory:ov5_00_"));
+
+        let second = cursor.next_batch(Some(&small_overlay), 1, None).unwrap();
+        assert_eq!(second.status, ResumableVectorCursorStatus::BudgetStopped);
+        assert!(
+            second.stats.peak_working_bytes <= pull_cap,
+            "second pull peak {} exceeded cap {}",
+            second.stats.peak_working_bytes,
+            pull_cap
+        );
+
+        // 3c. With ample budget and `batch_size = 1`, all 5 overlay candidates
+        //     drain one per batch in rank order before disk batches follow.
+        let mut incremental = reader
+            .open_resumable_vector_cursor(
+                Some(&small_overlay),
+                &query,
+                ResumableVectorCursorOptions {
+                    exact: false,
+                    batch_size: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        for expected_idx in 0..5usize {
+            let b = incremental
+                .next_batch(Some(&small_overlay), 1, None)
+                .unwrap();
+            assert_eq!(b.candidates.len(), 1);
+            assert_eq!(b.status, ResumableVectorCursorStatus::MoreAvailable);
+            assert!(
+                b.candidates[0]
+                    .id
+                    .starts_with(&format!("memory:ov5_{expected_idx:02}_")),
+                "expected overlay candidate {expected_idx}, got {}",
+                b.candidates[0].id
+            );
+        }
     }
 }
