@@ -187,6 +187,7 @@ pub(in crate::append_table) fn encode_to_file(
     validate_encode_inputs(rows, config, work)?;
 
     let payload_path = suffixed_temp_path(destination, ".payload.tmp");
+    let mut payload_cleanup = TempFile(None);
     let unit = work.start_unit().map_err(work_error)?;
     let wave = work.io_wave().map_err(work_error)?;
     let mut payload_file = OpenOptions::new()
@@ -195,7 +196,7 @@ pub(in crate::append_table) fn encode_to_file(
         .create_new(true)
         .open(&payload_path)
         .map_err(durability_err("create append payload temporary file"))?;
-    let payload_cleanup = TempFile(Some(payload_path));
+    payload_cleanup.0 = Some(payload_path);
     drop(wave);
     unit.finish();
 
@@ -323,6 +324,7 @@ pub(in crate::append_table) fn encode_to_file(
     )?;
 
     let temp_path = suffixed_temp_path(destination, ".tmp");
+    let mut out_cleanup = TempFile(None);
     let unit = work.start_unit().map_err(work_error)?;
     let wave = work.io_wave().map_err(work_error)?;
     let mut out_file = OpenOptions::new()
@@ -330,7 +332,7 @@ pub(in crate::append_table) fn encode_to_file(
         .create_new(true)
         .open(&temp_path)
         .map_err(durability_err("create append candidate"))?;
-    let mut out_cleanup = TempFile(Some(temp_path.clone()));
+    out_cleanup.0 = Some(temp_path.clone());
     drop(wave);
     unit.finish();
 
