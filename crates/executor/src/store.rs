@@ -1157,6 +1157,32 @@ pub trait GraphExecutionRead {
         .map(|control| (control, None))
     }
 
+    /// Like [`Self::visit_filtered_ordered_relationships_with_allocation`],
+    /// projecting only `required_properties` when materializing matched
+    /// relationships (#2341).
+    fn visit_filtered_ordered_relationships_projected_with_allocation(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        filter: &PropertyFilter,
+        required_properties: &BTreeSet<String>,
+        memory: AdjacencyReadMemory<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+        consumer: &mut dyn FnMut(
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
+        ) -> Result<ScanControl>,
+    ) -> Result<(ScanControl, Option<ScanPruningReport>)> {
+        self.visit_filtered_ordered_relationships_with_allocation(
+            adjacency,
+            filter,
+            memory,
+            admit,
+            &mut |mut input| {
+                input.retain_properties(|name| required_properties.contains(name));
+                consumer(input)
+            },
+        )
+    }
+
     fn visit_adjacent_relationships_with_filter_owned(
         &self,
         node_id: NodeId,

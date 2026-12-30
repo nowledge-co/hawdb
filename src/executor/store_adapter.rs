@@ -856,6 +856,29 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         .map(|(control, report)| (to_execution_control(control), report))
     }
 
+    fn visit_filtered_ordered_relationships_projected_with_allocation(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        filter: &PropertyFilter,
+        required_properties: &BTreeSet<String>,
+        memory: AdjacencyReadMemory<'_>,
+        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        consumer: &mut dyn FnMut(
+            hawdb_storage::read_view::AdmittedRelationshipRecord,
+        ) -> Result<ScanControl>,
+    ) -> Result<(ScanControl, Option<hawdb_storage::scan::ScanPruningReport>)> {
+        GraphStore::visit_filtered_ordered_relationships_projected_with_allocation(
+            &self.0,
+            adjacency,
+            filter,
+            required_properties,
+            memory.budget_bytes,
+            admit,
+            |row| consumer(row).map(to_store_control),
+        )
+        .map(|(control, report)| (to_execution_control(control), report))
+    }
+
     fn visit_adjacent_relationships_with_filter_owned(
         &self,
         node_id: NodeId,
