@@ -222,6 +222,12 @@ fn both_engines_match_all_five_transactions_and_reopen() {
     let report = runner::compare(&m, &root, "compare", 1).unwrap();
     assert!(report.verified);
     for run in report.runs {
+        if run.backend == "sqlite" {
+            assert!(run
+                .store_files
+                .iter()
+                .any(|(path, _)| path.ends_with("-wal")));
+        }
         for stat in run.stats.values() {
             assert!(stat.committed + stat.expected_rollbacks > 0)
         }

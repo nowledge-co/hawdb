@@ -83,9 +83,9 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   workers rendezvous before timing begins. Per-request monotonic latency includes
   begin, statements, commit/expected rollback, backoff and any full-transaction
   retries. Connection creation, fixture loading, warmup, validation and reopening
-  are outside the measurement window. A keeper connection retains SQLite through
-  validation so last-connection checkpoint/close occurs outside measurement, as
-  does the final HawDB owner close. Automatic checkpoints occurring inside commit
+  are outside the measurement window. Worker sessions remain owned by the coordinator through
+  validation/file inventory, so connection teardown and last-connection checkpoint
+  happen outside measurement, as does the final HawDB owner close. Automatic checkpoints occurring inside commit
   remain included. Statement preparation costs inside a
   transaction remain included. Adapter preparation/cache strategies are not
   asserted equivalent.

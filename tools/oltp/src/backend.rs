@@ -12,7 +12,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,10 +79,7 @@ pub trait Session: Send {
 #[derive(Clone)]
 pub enum Factory {
     Hawdb(Arc<ConcurrentDatabase>),
-    Sqlite {
-        path: PathBuf,
-        _keeper: Arc<Mutex<Connection>>,
-    },
+    Sqlite(PathBuf),
 }
 impl Factory {
     pub fn open(backend: &str, path: &Path) -> Result<Self> {
@@ -92,10 +89,7 @@ impl Factory {
                 let c = Connection::open(path)?;
                 c.pragma_update(None, "journal_mode", "WAL")?;
                 c.pragma_update(None, "synchronous", "FULL")?;
-                Ok(Self::Sqlite {
-                    path: path.into(),
-                    _keeper: Arc::new(Mutex::new(c)),
-                })
+                Ok(Self::Sqlite(path.into()))
             }
             _ => Err(Error::fatal(format!("unsupported backend: {backend}"))),
         }
@@ -106,7 +100,7 @@ impl Factory {
                 db: Arc::clone(db),
                 tx: None,
             }),
-            Self::Sqlite { path, .. } => {
+            Self::Sqlite(path) => {
                 let c = Connection::open(path)?;
                 c.pragma_update(None, "synchronous", "FULL")?;
                 c.busy_timeout(std::time::Duration::from_millis(100))?;

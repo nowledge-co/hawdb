@@ -215,7 +215,12 @@ fn execute(
     }
     Ok(samples)
 }
-fn phase(factory: &Factory, m: &Manifest) -> Result<(u64, Vec<Sample>)> {
+struct Phase {
+    elapsed_ns: u64,
+    samples: Vec<Sample>,
+    sessions: Vec<Box<dyn Session>>,
+}
+fn phase(factory: &Factory, m: &Manifest) -> Result<Phase> {
     let workload = workload(&m.workload)?;
     let ready = Arc::new(Barrier::new(m.clients + 1));
     let go = Arc::new(Barrier::new(m.clients + 1));
@@ -237,17 +242,22 @@ fn phase(factory: &Factory, m: &Manifest) -> Result<(u64, Vec<Sample>)> {
             ready.wait();
             go.wait();
             let mut session = setup?;
-            execute(&mut *session, workload, &trace[warmup..], client, warmup)
+            let samples = execute(&mut *session, workload, &trace[warmup..], client, warmup)?;
+            Ok::<_, Error>((samples, session))
         }));
     }
     ready.wait();
     let start = Instant::now();
     go.wait();
     let mut samples = vec![];
+    let mut sessions = vec![];
     let mut failure = None;
     for worker in workers {
         match worker.join() {
-            Ok(Ok(mut output)) => samples.append(&mut output),
+            Ok(Ok((mut output, session))) => {
+                samples.append(&mut output);
+                sessions.push(session);
+            }
             Ok(Err(e)) => failure = Some(e),
             Err(_) => failure = Some(Error::fatal("benchmark worker panicked")),
         }
@@ -255,8 +265,13 @@ fn phase(factory: &Factory, m: &Manifest) -> Result<(u64, Vec<Sample>)> {
     if let Some(e) = failure {
         return Err(e);
     }
+    let elapsed_ns = ns(start);
     samples.sort_by_key(|s| (s.client, s.index));
-    Ok((ns(start), samples))
+    Ok(Phase {
+        elapsed_ns,
+        samples,
+        sessions,
+    })
 }
 
 fn stats(samples: &[Sample]) -> BTreeMap<String, Stats> {
@@ -305,13 +320,18 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
     workload.load(&mut *factory.connect()?, &m.scale)?;
     let load_ns = ns(start);
     workload.validate(&mut *factory.connect()?, &m.scale)?;
-    let (elapsed_ns, samples) = phase(&factory, m)?;
+    let Phase {
+        elapsed_ns,
+        samples,
+        sessions,
+    } = phase(&factory, m)?;
     if samples.len() != m.clients * m.transactions {
         return Err(Error::fatal("incomplete measured inventory"));
     }
     let validation_digest = workload.validate(&mut *factory.connect()?, &m.scale)?;
     let store_files = store_files(&path, backend)?;
     let logical_store_bytes = store_files.iter().map(|(_, bytes)| bytes).sum();
+    drop(sessions);
     drop(factory);
     let reopened = Factory::open(backend, &path)?;
     let reopen_digest = workload.validate(&mut *reopened.connect()?, &m.scale)?;
