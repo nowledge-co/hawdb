@@ -914,8 +914,7 @@ pub fn stream_node_projection_scan_batches_filtered(
     } else {
         None
     };
-    let simple_only_no_predicate = spec.predicate.is_none()
-        && !spec.items.is_empty()
+    let simple_items_only = !spec.items.is_empty()
         && spec.items.iter().all(|item| match &item.expression {
             ProjectionExpression::Property { variable, property } => {
                 variable == spec.variable && required_properties.contains(property)
@@ -924,6 +923,18 @@ pub fn stream_node_projection_scan_batches_filtered(
             ProjectionExpression::Literal(_) => true,
             _ => false,
         });
+    let simple_predicate_eligible = match spec.predicate {
+        None => true,
+        Some(predicate) => {
+            property_filter.is_some()
+                && predicate_matches_exact_property_filter(
+                    predicate,
+                    spec.variable,
+                    &required_properties,
+                )
+        }
+    };
+    let simple_only = simple_items_only && simple_predicate_eligible;
     let predicate_projected_only = spec.predicate.is_none_or(|predicate| {
         predicate_reads_only_projected_node_fields(predicate, spec.variable, &required_properties)
     });
@@ -932,7 +943,7 @@ pub fn stream_node_projection_scan_batches_filtered(
     });
     let shared_whole_node_eligible = spec.items.is_empty() && post_filter.is_none();
     let shared_projected_items_eligible =
-        !spec.items.is_empty() && !simple_only_no_predicate && items_projected_only;
+        !spec.items.is_empty() && !simple_only && items_projected_only;
     let mut resident_shared_scan = if resident_eligible
         && predicate_projected_only
         && (shared_whole_node_eligible || shared_projected_items_eligible)
@@ -951,14 +962,22 @@ pub fn stream_node_projection_scan_batches_filtered(
         None
     };
     if resident_scan.is_some()
-        && simple_only_no_predicate
+        && simple_only
         && let Some(scan) = resident_scan.take()
     {
+        let simple_filter = SimpleScanFilter {
+            required_properties: &required_properties,
+            property_filter: if spec.predicate.is_some() {
+                property_filter.as_ref()
+            } else {
+                None
+            },
+        };
         return stream_simple_node_projection_scan(
             spec,
             context,
             scan,
-            &required_properties,
+            simple_filter,
             observer,
             post_filter,
             emit,
@@ -1463,16 +1482,114 @@ fn simple_node_projection_value<'a>(
     }
 }
 
+struct SimpleScanFilter<'a> {
+    required_properties: &'a BTreeSet<String>,
+    property_filter: Option<&'a PropertyFilter>,
+}
+
+/// Returns `true` only when `property_filter_from_predicate(predicate)` has
+/// exact three-valued Kleene parity with `evaluate_predicate_truth` over a
+/// resident `&NodeRecord` reading exclusively `id` or properties in
+/// `required_properties` from `scan_variable` (#2341).
+fn predicate_matches_exact_property_filter(
+    predicate: &Predicate,
+    scan_variable: &str,
+    required_properties: &BTreeSet<String>,
+) -> bool {
+    const MAX_INLINE_IN_VALUES: usize = 16;
+    match predicate {
+        Predicate::And(predicates) | Predicate::Or(predicates) => predicates.iter().all(|pred| {
+            predicate_matches_exact_property_filter(pred, scan_variable, required_properties)
+        }),
+        Predicate::Not(predicate) => {
+            predicate_matches_exact_property_filter(predicate, scan_variable, required_properties)
+        }
+        Predicate::IdEq { variable, value }
+        | Predicate::IdNotEq { variable, value }
+        | Predicate::IdCompare {
+            variable, value, ..
+        } => variable == scan_variable && !matches!(value, Value::Null),
+        Predicate::IdIn { variable, values } => {
+            variable == scan_variable && values.len() <= MAX_INLINE_IN_VALUES
+        }
+        Predicate::PropertyEq {
+            variable,
+            property,
+            value,
+        }
+        | Predicate::PropertyCompare {
+            variable,
+            property,
+            value,
+            ..
+        }
+        | Predicate::PropertyListContains {
+            variable,
+            property,
+            value,
+        } => {
+            variable == scan_variable
+                && required_properties.contains(property)
+                && !matches!(value, Value::Null)
+        }
+        Predicate::PropertyContains {
+            variable, property, ..
+        }
+        | Predicate::PropertyStartsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyEndsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyRegexMatch {
+            variable, property, ..
+        }
+        | Predicate::PropertyIsNull { variable, property }
+        | Predicate::PropertyIsNotNull { variable, property } => {
+            variable == scan_variable && required_properties.contains(property)
+        }
+        Predicate::PropertyIn {
+            variable,
+            property,
+            values,
+        } => {
+            variable == scan_variable
+                && required_properties.contains(property)
+                && values.len() <= MAX_INLINE_IN_VALUES
+        }
+        // Exclude `PropertyNotEq` (`storage-contracts`'s `PropertyFilter::NotEq`
+        // currently treats stored `Value::Null != non-null` as `Some(true)`),
+        // `Expression*` (e.g. `ExpressionRegexMatch` errors on non-strings),
+        // `PropertyListContainsLower` (uses executor `contains_lowercase_needle`),
+        // `ConstantBool`, and relationship existence predicates.
+        Predicate::ConstantBool(_)
+        | Predicate::PropertyNotEq { .. }
+        | Predicate::PropertyListContainsLower { .. }
+        | Predicate::ExpressionEq { .. }
+        | Predicate::ExpressionNotEq { .. }
+        | Predicate::ExpressionCompare { .. }
+        | Predicate::ExpressionContains { .. }
+        | Predicate::ExpressionRegexMatch { .. }
+        | Predicate::ExpressionIn { .. }
+        | Predicate::RelationshipExists { .. }
+        | Predicate::BoundRelationshipExists { .. } => false,
+    }
+}
+
 fn stream_simple_node_projection_scan(
     spec: NodeProjectionScanSpec<'_>,
     context: NodeScanContext<'_>,
     scan: crate::store::PrunedNodeScan<'_>,
-    required_properties: &BTreeSet<String>,
+    simple_filter: SimpleScanFilter<'_>,
     observer: &dyn ExecutionObserver,
     mut post_filter: Option<BindingPredicate<'_>>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     observer.record_scan_pruning_report(scan.report);
+    runtime_checkpoint(context.task_context)?;
+    if context.execution_limit.is_reached(0) {
+        return Ok(BatchControl::Stop);
+    }
     let mut batch = context.output_batch("NodeProjectionScanExec");
     let mut emitted = 0usize;
     let small_projection = SmallBorrowedProjection::new(spec.items);
@@ -1487,13 +1604,18 @@ fn stream_simple_node_projection_scan(
                     .reserve(projected_node_binding_memory_bytes(
                         spec.variable,
                         input.as_ref(),
-                        required_properties,
+                        simple_filter.required_properties,
                     ))?,
             )
         } else {
             None
         };
         let node = input.as_ref();
+        if let Some(filter) = simple_filter.property_filter
+            && !crate::predicate::node_matches_property_filter(node, filter)
+        {
+            continue;
+        }
         observer.record_borrowed_node_projection_rows(1);
         let control = if let Some(filter) = post_filter.as_deref_mut() {
             if let Some(projection) = &small_projection {
@@ -3876,5 +3998,395 @@ mod tests {
         assert!(!rendered.contains("hidden"), "unprojected property leaked");
         drop(collected);
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn simple_filtered_projection_scan_preserves_filter_col_parity_and_controls() {
+        use std::sync::Arc;
+        struct WrapNode(NodeRecord);
+        impl AsRef<NodeRecord> for WrapNode {
+            fn as_ref(&self) -> &NodeRecord {
+                &self.0
+            }
+        }
+        #[derive(Default)]
+        struct CountObserver {
+            borrowed_rows: std::cell::Cell<usize>,
+            reports: std::cell::RefCell<Vec<ScanPruningReport>>,
+        }
+        impl ExecutionObserver for CountObserver {
+            fn record_borrowed_node_projection_rows(&self, rows: usize) {
+                self.borrowed_rows.set(self.borrowed_rows.get() + rows);
+            }
+            fn record_scan_pruning_report(&self, report: ScanPruningReport) {
+                self.reports.borrow_mut().push(report);
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let label = catalog.get_or_create_label("N");
+        let make = |id: u64, props: Vec<(&str, Value)>| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([label]),
+            properties: props.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        };
+        let nodes = vec![
+            make(
+                1,
+                vec![
+                    ("x", Value::Int(10)),
+                    ("grp", Value::Int(1)),
+                    ("tag", Value::String("ok".into())),
+                    ("secret", Value::String("hidden1".into())),
+                ],
+            ),
+            make(
+                2,
+                vec![
+                    ("x", Value::Int(-5)),
+                    ("grp", Value::Int(2)),
+                    ("tag", Value::String("neg".into())),
+                    ("secret", Value::String("hidden2".into())),
+                ],
+            ),
+            make(
+                3,
+                vec![
+                    ("x", Value::Null),
+                    ("grp", Value::Int(3)),
+                    ("tag", Value::String("null".into())),
+                ],
+            ),
+            make(
+                4,
+                vec![
+                    ("grp", Value::Int(4)),
+                    ("tag", Value::String("miss".into())),
+                ],
+            ),
+            make(
+                5,
+                vec![
+                    ("x", Value::Float(f64::NAN)),
+                    ("grp", Value::Int(5)),
+                    ("tag", Value::String("nan".into())),
+                ],
+            ),
+            make(
+                6,
+                vec![
+                    ("x", Value::String("10".into())),
+                    ("grp", Value::Int(6)),
+                    ("tag", Value::String("str".into())),
+                ],
+            ),
+            make(
+                7,
+                vec![
+                    ("x", Value::Int(20)),
+                    ("grp", Value::Int(7)),
+                    ("tag", Value::String("ok2".into())),
+                ],
+            ),
+        ];
+        let items = vec![
+            Projection {
+                name: "grp".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "a".into(),
+                    property: "grp".into(),
+                },
+            },
+            Projection {
+                name: "tag".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "a".into(),
+                    property: "tag".into(),
+                },
+            },
+        ];
+        let req = vec!["grp".to_string(), "tag".to_string(), "x".to_string()];
+        let run = |use_shared: bool,
+                   predicate: &Predicate,
+                   req_props: &[String],
+                   execution_limit: ExecutionLimit,
+                   stop_after: Option<usize>,
+                   cancel_before: bool| {
+            let store = crate::batch::tests::store::ReadFixture {
+                shared_nodes: if use_shared {
+                    nodes
+                        .iter()
+                        .cloned()
+                        .map(|n| {
+                            hawdb_core::ids::SharedNodeRecord::from_shared(Arc::new(WrapNode(n)))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                nodes: if use_shared {
+                    Vec::new()
+                } else {
+                    nodes.clone()
+                },
+                supports_projected_node_scans: true,
+                ..Default::default()
+            };
+            let budget = std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+            let ledger = crate::QueryMemoryLedger::new(budget);
+            let memory_account =
+                ledger.account(crate::QueryMemoryClass::ExternalRead, "scan", budget);
+            let batch_account =
+                ledger.account(crate::QueryMemoryClass::PipelineBatch, "scan out", budget);
+            let token = hawdb_core::RuntimeCancellationToken::new();
+            if cancel_before {
+                token.cancel();
+            }
+            let task = RuntimeTaskContext::new(token, None);
+            let observer = CountObserver::default();
+            let mut rows = Vec::new();
+            let access = NodeProjectionAccess::LabelScan;
+            let result = stream_node_projection_scan_batches_filtered(
+                NodeProjectionScanSpec {
+                    variable: "a",
+                    label: "N",
+                    access: &access,
+                    required_properties: req_props,
+                    predicate: Some(predicate),
+                    items: &items,
+                },
+                NodeScanContext {
+                    catalog: &catalog,
+                    store: &store,
+                    execution_limit,
+                    memory_budget: budget,
+                    memory_account: &memory_account,
+                    batch_memory_budget: budget,
+                    batch_memory_account: &batch_account,
+                    batch_rows: 1,
+                    task_context: Some(&task),
+                },
+                &observer,
+                None,
+                &mut |batch| {
+                    rows.extend(batch);
+                    if stop_after.is_some_and(|cap| rows.len() >= cap) {
+                        Ok(BatchControl::Stop)
+                    } else {
+                        Ok(BatchControl::Continue)
+                    }
+                },
+            );
+            let used = ledger.snapshot().used_bytes;
+            (
+                result,
+                rows,
+                observer.borrowed_rows.get(),
+                observer.reports.into_inner(),
+                used,
+            )
+        };
+
+        // Exact parity between simple filtered fast path and `shared_nodes` PreparedPredicate path
+        // across range, equality, Kleene NOT, IS NULL, IS NOT NULL, and IN (with NULL in list).
+        let predicates = [
+            Predicate::PropertyCompare {
+                variable: "a".into(),
+                property: "x".into(),
+                op: ComparisonOp::Gte,
+                value: Value::Int(0),
+            },
+            Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Int(10),
+            },
+            Predicate::Not(Box::new(Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Int(10),
+            })),
+            Predicate::PropertyIsNull {
+                variable: "a".into(),
+                property: "x".into(),
+            },
+            Predicate::PropertyIsNotNull {
+                variable: "a".into(),
+                property: "x".into(),
+            },
+            Predicate::PropertyIn {
+                variable: "a".into(),
+                property: "x".into(),
+                values: vec![Value::Int(10), Value::Null],
+            },
+        ];
+        for predicate in &predicates {
+            let (fast_res, fast_rows, borrowed_rows, fast_reports, fast_used) = run(
+                false,
+                predicate,
+                &req,
+                ExecutionLimit::unlimited(),
+                None,
+                false,
+            );
+            // Wrap in `And(true, predicate)` so the baseline stays off the simple
+            // fast path and evaluates through `resident_shared_scan` + `PreparedPredicate`.
+            let baseline_predicate =
+                Predicate::And(vec![Predicate::ConstantBool(true), predicate.clone()]);
+            let (base_res, base_rows, _, _, base_used) = run(
+                true,
+                &baseline_predicate,
+                &req,
+                ExecutionLimit::unlimited(),
+                None,
+                false,
+            );
+            assert_eq!(fast_res.unwrap(), BatchControl::Continue);
+            assert_eq!(base_res.unwrap(), BatchControl::Continue);
+            assert_eq!(fast_rows, base_rows, "parity mismatch for {predicate:?}");
+            assert_eq!(borrowed_rows, fast_rows.len());
+            assert_eq!(fast_reports.len(), 1);
+            assert_eq!(fast_used, 0);
+            assert_eq!(base_used, 0);
+            for row in &fast_rows {
+                assert!(!format!("{row:?}").contains("hidden"));
+            }
+        }
+
+        // Empty match, limit=0, limit=2, downstream Stop, and cancellation.
+        let none_pred = Predicate::PropertyCompare {
+            variable: "a".into(),
+            property: "x".into(),
+            op: ComparisonOp::Lt,
+            value: Value::Int(-100),
+        };
+        let (res, rows, borrowed, reports, used) = run(
+            false,
+            &none_pred,
+            &req,
+            ExecutionLimit::unlimited(),
+            None,
+            false,
+        );
+        assert_eq!(res.unwrap(), BatchControl::Continue);
+        assert!(rows.is_empty());
+        assert_eq!(borrowed, 0);
+        assert!(reports[0].exact_empty);
+        assert_eq!(used, 0);
+
+        let gte_zero = &predicates[0];
+        let (res, rows, borrowed, _, used) = run(
+            false,
+            gte_zero,
+            &req,
+            ExecutionLimit {
+                output_rows: Some(0),
+            },
+            None,
+            false,
+        );
+        assert_eq!(res.unwrap(), BatchControl::Stop);
+        assert!(rows.is_empty());
+        assert_eq!(borrowed, 0);
+        assert_eq!(used, 0);
+
+        let (res, rows, borrowed, _, used) = run(
+            false,
+            gte_zero,
+            &req,
+            ExecutionLimit {
+                output_rows: Some(2),
+            },
+            None,
+            false,
+        );
+        assert_eq!(res.unwrap(), BatchControl::Stop);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(borrowed, 2);
+        assert_eq!(used, 0);
+
+        let (res, rows, borrowed, _, used) = run(
+            false,
+            gte_zero,
+            &req,
+            ExecutionLimit::unlimited(),
+            Some(1),
+            false,
+        );
+        assert_eq!(res.unwrap(), BatchControl::Stop);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(borrowed, 1);
+        assert_eq!(used, 0);
+
+        let (res, rows, _, _, used) = run(
+            false,
+            gte_zero,
+            &req,
+            ExecutionLimit::unlimited(),
+            None,
+            true,
+        );
+        assert!(res.unwrap_err().to_string().contains("cancelled"));
+        assert!(rows.is_empty());
+        assert_eq!(used, 0);
+
+        // Allow-list exclusions: NULL literal, missing required property, cross-variable,
+        // `PropertyListContainsLower`, `Expression*`, and large `PropertyIn` (> 16).
+        let req_set: BTreeSet<String> = req.iter().cloned().collect();
+        let req_missing_x: BTreeSet<String> =
+            ["grp".to_string(), "tag".to_string()].into_iter().collect();
+        assert!(!predicate_matches_exact_property_filter(
+            gte_zero,
+            "a",
+            &req_missing_x
+        ));
+        assert!(!predicate_matches_exact_property_filter(
+            &Predicate::PropertyNotEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Int(10),
+            },
+            "a",
+            &req_set
+        ));
+        assert!(!predicate_matches_exact_property_filter(
+            &Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Null,
+            },
+            "a",
+            &req_set
+        ));
+        assert!(!predicate_matches_exact_property_filter(
+            &Predicate::PropertyEq {
+                variable: "other".into(),
+                property: "x".into(),
+                value: Value::Int(1),
+            },
+            "a",
+            &req_set
+        ));
+        assert!(!predicate_matches_exact_property_filter(
+            &Predicate::PropertyListContainsLower {
+                variable: "a".into(),
+                property: "tag".into(),
+                value: "ok".into(),
+            },
+            "a",
+            &req_set
+        ));
+        assert!(!predicate_matches_exact_property_filter(
+            &Predicate::PropertyIn {
+                variable: "a".into(),
+                property: "x".into(),
+                values: (0..17).map(Value::Int).collect(),
+            },
+            "a",
+            &req_set
+        ));
+        assert!(predicate_matches_exact_property_filter(
+            gte_zero, "a", &req_set
+        ));
     }
 }
