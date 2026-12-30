@@ -731,6 +731,23 @@ export class HawDBLibrary {
     }
   }
 
+  checkpoint(handle: NativePointer): void {
+    this.liveLifetime(handle);
+    const { checkpoint } = this.native;
+    if (!checkpoint) {
+      throw new HawDBError("ffi", "HawDB library does not support checkpoint");
+    }
+    const error = outputBuffer();
+    const ok = checkpoint(handle, error);
+    if (!ok) {
+      throw this.errorFrom(error, "HawDB checkpoint failed");
+    }
+    const unexpected = this.takeBuffer(error);
+    if (unexpected !== null) {
+      throw new HawDBError("ffi", `HawDB checkpoint succeeded with an error payload: ${unexpected}`);
+    }
+  }
+
   backup(handle: NativePointer, destination: string): BackupReport {
     const lifetime = this.liveLifetime(handle);
     const destinationBytes = encoder.encode(destination);
@@ -1071,6 +1088,14 @@ export class Database {
    * `destination`, a directory that must not exist yet. The database stays
    * open; the backup holds everything committed before the call.
    */
+  /**
+   * Publish the committed state of a persistent database and fold the WAL into
+   * a new checkpoint generation. No-op for an in-memory database.
+   */
+  checkpoint(): void {
+    this.library.checkpoint(this.liveHandle());
+  }
+
   backup(destination: string): BackupReport {
     return this.library.backup(this.liveHandle(), destination);
   }

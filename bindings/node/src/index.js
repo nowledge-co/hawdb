@@ -256,6 +256,11 @@ export class Database {
     }
   }
 
+  checkpoint() {
+    this.#assertOutsideTransaction();
+    call(() => this.#native.checkpoint());
+  }
+
   backup(destination) {
     this.#assertOutsideTransaction();
     return parseLosslessJson(

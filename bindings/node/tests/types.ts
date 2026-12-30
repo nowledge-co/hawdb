@@ -41,7 +41,9 @@ const persisted = open("/unused/typecheck-only", {
 persisted.transaction((transaction: Transaction) =>
   transaction.exec("CREATE (:Note {id: $id})", { id: value }),
 );
+persisted.checkpoint();
 persisted.close();
+memory.checkpoint();
 const counters: QueryCounters = memory.query("CREATE (:Note)").counters;
 const created: Count = counters.nodesCreated;
 const updated: boolean = counters.containsUpdates() && created !== 0;

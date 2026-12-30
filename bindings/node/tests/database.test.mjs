@@ -208,11 +208,23 @@ test("persistent reopen, backup/restore and logical dump use the same database",
   const { root } = fixture;
   let db = fixture.open("database");
   db.exec("CREATE (:Note {body: 'durable'})");
+  assert.equal(db.checkpoint(), undefined);
+  assert.throws(
+    () => db.transaction(() => db.checkpoint()),
+    { kind: "transaction_open" },
+  );
   db.close();
   db.close();
+  assert.throws(() => db.checkpoint(), { kind: "closed" });
   assert.throws(() => db.query("UNWIND [1] AS seed RETURN 1 AS n"), {
     kind: "closed",
   });
+  const ro = fixture.open("database", { readOnly: true });
+  assert.throws(() => ro.checkpoint(), { kind: "read_only" });
+  ro.close();
+  const mem = openInMemory();
+  assert.equal(mem.checkpoint(), undefined);
+  mem.close();
   db = fixture.open("database");
   assert.deepEqual(db.query("MATCH (n:Note) RETURN n.body AS body").rows, [
     ["durable"],
