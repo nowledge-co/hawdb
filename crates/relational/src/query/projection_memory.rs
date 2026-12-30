@@ -55,7 +55,7 @@ pub(super) fn admit_ordinary(
         match item {
             SelectProjection::Wildcard => {
                 for binding in &row.bindings {
-                    for (ordinal, column) in binding.schema.columns.iter().enumerate() {
+                    for (ordinal, column) in binding.schema().columns.iter().enumerate() {
                         let payload = binding.value(ordinal)?.estimated_payload_bytes();
                         binding_bytes =
                             binding_bytes.saturating_add(entry_bytes(column.name.len(), payload));
@@ -299,7 +299,7 @@ pub(super) fn admit(
         match projection {
             SelectProjection::Wildcard => {
                 for binding in &row.bindings {
-                    for (ordinal, column) in binding.schema.columns.iter().enumerate() {
+                    for (ordinal, column) in binding.schema().columns.iter().enumerate() {
                         bytes = bytes
                             .saturating_add(512)
                             .saturating_add(column.name.len())

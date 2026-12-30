@@ -212,6 +212,25 @@ fn partial_key_payload_bytes(key: &[GroupKeyValue]) -> usize {
     }
 }
 
+fn partial_borrowed_key_payload_bytes(
+    group_keys: &[Projection],
+    key: &BorrowedGroupKey<'_>,
+    binding: &Binding,
+) -> usize {
+    match group_keys {
+        [] => 0,
+        // Only `ProjectionExpression::Variable` produces an entity slot in
+        // `try_borrowed_group_by_identity`; every other single key is a Value/Int.
+        [single] if matches!(single.expression, ProjectionExpression::Variable { .. }) => key
+            .memory_bytes(Some(binding))
+            .saturating_sub(std::mem::size_of::<GroupKeyValue>()),
+        [_] => key
+            .memory_bytes(Some(binding))
+            .saturating_sub(std::mem::size_of::<Value>()),
+        _many => key.memory_bytes(Some(binding)),
+    }
+}
+
 fn partial_group_payload_bytes(key: &[GroupKeyValue], states: &PartialStates) -> usize {
     partial_key_payload_bytes(key).saturating_add(states.payload_bytes())
 }
@@ -263,6 +282,7 @@ fn partial_states_payload_bytes_after_merge(
     }
 }
 
+#[cfg(test)]
 fn partial_group_payload_bytes_after_merge(
     key: &[GroupKeyValue],
     states: &PartialStates,
@@ -390,9 +410,203 @@ pub(super) fn stream_partial_aggregate_batches(
     });
     let mut scratch_states = Vec::<AggregateState>::new();
 
+    let insert_new_partial_group = |key: HashedKey<GroupKey>,
+                                    mut allocation: crate::QueryMemoryLease,
+                                    binding: &Binding,
+                                    groups: &mut HashGroups<GroupKey, PartialGroup>,
+                                    tracker: &mut OperatorMemoryTracker,
+                                    runs: &mut Vec<spill::SpillRun>,
+                                    spill_budget: &mut SpillBudgetTracker,
+                                    ordinal: u64|
+     -> Result<()> {
+        let incoming =
+            partial_states_for_binding(items, context.catalog, binding, context.graph.as_ref())?;
+        let bytes = partial_group_memory_bytes(&key.key, &incoming);
+        if bytes > partial_item_limit {
+            return Err(partial_item_limit_error(tracker, bytes, partial_item_limit));
+        }
+        let payload_bytes = partial_group_payload_bytes(&key.key, &incoming);
+        let insert_bytes = groups.insertion_bytes(payload_bytes);
+        if tracker.should_spill(insert_bytes, context.task_context) && !groups.is_empty() {
+            runs.push(spill_partial_group_run(
+                groups,
+                spill_budget,
+                context.task_context,
+            )?);
+            tracker.reset();
+        }
+        if let super::super::hash_key::PreparedInsertAttempt::Rejected(error, key, partial) = groups
+            .try_insert_prepared(
+                key,
+                PartialGroup {
+                    ordinal,
+                    states: incoming,
+                },
+                payload_bytes,
+                tracker,
+                Some(&mut allocation),
+            )
+        {
+            if blocking_account.is_elastic()
+                && !groups.is_empty()
+                && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+            {
+                runs.push(spill_partial_group_run(
+                    groups,
+                    spill_budget,
+                    context.task_context,
+                )?);
+                tracker.reset();
+                insert_partial_group(
+                    groups,
+                    key,
+                    partial.ordinal,
+                    partial.states,
+                    tracker,
+                    &mut allocation,
+                    partial_item_limit,
+                )?;
+            } else {
+                return Err(error);
+            }
+        }
+        Ok(())
+    };
+
+    let update_existing_partial_group = |group_index: usize,
+                                         key_payload_bytes: usize,
+                                         binding: &Binding,
+                                         scratch_states: &mut Vec<AggregateState>,
+                                         groups: &mut HashGroups<GroupKey, PartialGroup>,
+                                         tracker: &mut OperatorMemoryTracker,
+                                         runs: &mut Vec<spill::SpillRun>,
+                                         spill_budget: &mut SpillBudgetTracker|
+     -> Result<bool> {
+        scratch_states.clear();
+        for item in items {
+            let mut state = AggregateState::new(item);
+            state.update(item, context.catalog, binding, context.graph.as_ref())?;
+            scratch_states.push(state);
+        }
+        let group = groups.value(group_index);
+        let previous_bytes = key_payload_bytes.saturating_add(group.states.payload_bytes());
+        let next_payload_bytes = key_payload_bytes.saturating_add(
+            partial_states_payload_bytes_after_merge(&group.states, scratch_states)?,
+        );
+        let next_bytes = partial_group_base_memory_bytes().saturating_add(next_payload_bytes);
+        if next_bytes > partial_item_limit {
+            return Err(partial_item_limit_error(
+                tracker,
+                next_bytes,
+                partial_item_limit,
+            ));
+        }
+        let delta = MemoryDelta::between(previous_bytes, next_payload_bytes);
+        let needs_spill = tracker.should_spill(delta.added_bytes, context.task_context)
+            || (delta.added_bytes > 0
+                && match tracker.try_charge(delta.added_bytes) {
+                    Ok(()) => false,
+                    Err(HawDBError::ResourceBudgetExceeded(_))
+                        if !groups.is_empty() && blocking_account.is_elastic() =>
+                    {
+                        true
+                    }
+                    Err(error) => return Err(error),
+                });
+        if needs_spill {
+            runs.push(spill_partial_group_run(
+                groups,
+                spill_budget,
+                context.task_context,
+            )?);
+            tracker.reset();
+            return Ok(true);
+        }
+        // Reserve growth before replacing retained Min/Max values;
+        // release shrinkage only after the in-place merge.
+        merge_partial_states_drain(
+            &mut groups.value_mut(group_index).states,
+            scratch_states.drain(..),
+        )?;
+        tracker.release(delta.released_bytes);
+        Ok(false)
+    };
+
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         runtime_checkpoint(context.task_context)?;
         for binding in batch {
+            if let Some(borrowed_key) = key_memory.try_borrowed_group_by_identity(
+                group_keys,
+                &binding,
+                context.task_context,
+            )? {
+                let hash = key_hasher.hash_one(&borrowed_key);
+                if let Some(group_index) =
+                    groups.find_with_hash(hash, |owned| borrowed_key.matches(owned))
+                {
+                    if all_fixed_size {
+                        groups.value_mut(group_index).states.update_all(
+                            items,
+                            context.catalog,
+                            &binding,
+                            context.graph.as_ref(),
+                            &mut tracker,
+                        )?;
+                    } else {
+                        let key_payload_bytes =
+                            partial_borrowed_key_payload_bytes(group_keys, &borrowed_key, &binding);
+                        if update_existing_partial_group(
+                            group_index,
+                            key_payload_bytes,
+                            &binding,
+                            &mut scratch_states,
+                            &mut groups,
+                            &mut tracker,
+                            &mut runs,
+                            &mut spill_budget,
+                        )? {
+                            let PreparedKey {
+                                mut allocation,
+                                values,
+                            } = key_memory.materialize_borrowed_group_key(
+                                &borrowed_key,
+                                Some(&binding),
+                                context.task_context,
+                            )?;
+                            let incoming =
+                                PartialStates::from_vec(std::mem::take(&mut scratch_states));
+                            insert_partial_group(
+                                &mut groups,
+                                HashedKey::with_hash(values, hash),
+                                ordinal,
+                                incoming,
+                                &mut tracker,
+                                &mut allocation,
+                                partial_item_limit,
+                            )?;
+                        }
+                    }
+                } else {
+                    let PreparedKey { allocation, values } = key_memory
+                        .materialize_borrowed_group_key(
+                            &borrowed_key,
+                            Some(&binding),
+                            context.task_context,
+                        )?;
+                    insert_new_partial_group(
+                        HashedKey::with_hash(values, hash),
+                        allocation,
+                        &binding,
+                        &mut groups,
+                        &mut tracker,
+                        &mut runs,
+                        &mut spill_budget,
+                        ordinal,
+                    )?;
+                }
+                ordinal = ordinal.saturating_add(1);
+                continue;
+            }
             let PreparedKey {
                 mut allocation,
                 values,
@@ -415,47 +629,17 @@ pub(super) fn stream_partial_aggregate_batches(
                         &mut tracker,
                     )?;
                 } else {
-                    scratch_states.clear();
-                    for item in items {
-                        let mut state = AggregateState::new(item);
-                        state.update(item, context.catalog, &binding, context.graph.as_ref())?;
-                        scratch_states.push(state);
-                    }
-                    let group = groups.value(group_index);
-                    let previous_bytes = group.memory_bytes(&key.key);
-                    let next_payload_bytes = partial_group_payload_bytes_after_merge(
-                        &key.key,
-                        &group.states,
-                        &scratch_states,
-                    )?;
-                    let next_bytes =
-                        partial_group_base_memory_bytes().saturating_add(next_payload_bytes);
-                    if next_bytes > partial_item_limit {
-                        return Err(partial_item_limit_error(
-                            &tracker,
-                            next_bytes,
-                            partial_item_limit,
-                        ));
-                    }
-                    let delta = MemoryDelta::between(previous_bytes, next_payload_bytes);
-                    let needs_spill = tracker.should_spill(delta.added_bytes, context.task_context)
-                        || (delta.added_bytes > 0
-                            && match tracker.try_charge(delta.added_bytes) {
-                                Ok(()) => false,
-                                Err(HawDBError::ResourceBudgetExceeded(_))
-                                    if !groups.is_empty() && blocking_account.is_elastic() =>
-                                {
-                                    true
-                                }
-                                Err(error) => return Err(error),
-                            });
-                    if needs_spill {
-                        runs.push(spill_partial_group_run(
-                            &mut groups,
-                            &mut spill_budget,
-                            context.task_context,
-                        )?);
-                        tracker.reset();
+                    let key_payload_bytes = partial_key_payload_bytes(&key.key);
+                    if update_existing_partial_group(
+                        group_index,
+                        key_payload_bytes,
+                        &binding,
+                        &mut scratch_states,
+                        &mut groups,
+                        &mut tracker,
+                        &mut runs,
+                        &mut spill_budget,
+                    )? {
                         let incoming = PartialStates::from_vec(std::mem::take(&mut scratch_states));
                         insert_partial_group(
                             &mut groups,
@@ -466,78 +650,19 @@ pub(super) fn stream_partial_aggregate_batches(
                             &mut allocation,
                             partial_item_limit,
                         )?;
-                    } else {
-                        // Reserve growth before replacing retained Min/Max values;
-                        // release shrinkage only after the in-place merge.
-                        merge_partial_states_drain(
-                            &mut groups.value_mut(group_index).states,
-                            scratch_states.drain(..),
-                        )?;
-                        tracker.release(delta.released_bytes);
                     }
                 }
             } else {
-                let incoming = partial_states_for_binding(
-                    items,
-                    context.catalog,
+                insert_new_partial_group(
+                    key,
+                    allocation,
                     &binding,
-                    context.graph.as_ref(),
-                )?;
-                let bytes = partial_group_memory_bytes(&key.key, &incoming);
-                if bytes > partial_item_limit {
-                    return Err(partial_item_limit_error(
-                        &tracker,
-                        bytes,
-                        partial_item_limit,
-                    ));
-                }
-                let payload_bytes = partial_group_payload_bytes(&key.key, &incoming);
-                let insert_bytes = groups.insertion_bytes(payload_bytes);
-                if tracker.should_spill(insert_bytes, context.task_context) && !groups.is_empty() {
-                    runs.push(spill_partial_group_run(
-                        &mut groups,
-                        &mut spill_budget,
-                        context.task_context,
-                    )?);
-                    tracker.reset();
-                }
-                if let super::super::hash_key::PreparedInsertAttempt::Rejected(
-                    error,
-                    key,
-                    partial,
-                ) = groups.try_insert_prepared(
-                    key,
-                    PartialGroup {
-                        ordinal,
-                        states: incoming,
-                    },
-                    payload_bytes,
+                    &mut groups,
                     &mut tracker,
-                    Some(&mut allocation),
-                ) {
-                    if blocking_account.is_elastic()
-                        && !groups.is_empty()
-                        && matches!(error, HawDBError::ResourceBudgetExceeded(_))
-                    {
-                        runs.push(spill_partial_group_run(
-                            &mut groups,
-                            &mut spill_budget,
-                            context.task_context,
-                        )?);
-                        tracker.reset();
-                        insert_partial_group(
-                            &mut groups,
-                            key,
-                            partial.ordinal,
-                            partial.states,
-                            &mut tracker,
-                            &mut allocation,
-                            partial_item_limit,
-                        )?;
-                    } else {
-                        return Err(error);
-                    }
-                }
+                    &mut runs,
+                    &mut spill_budget,
+                    ordinal,
+                )?;
             }
             ordinal = ordinal.saturating_add(1);
         }
@@ -1117,6 +1242,7 @@ fn take_next_partial_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observer::NoopExecutionObserver;
 
     #[test]
     fn partial_merge_memory_preflight_matches_materialized_merge() {
@@ -1226,5 +1352,194 @@ mod tests {
         ]);
         assert!(matches!(many, PartialStates::Many(_)));
         assert_eq!(many.len(), 2);
+    }
+
+    struct VecBatchSource(Vec<Vec<Binding>>);
+
+    impl BindingBatchSource for VecBatchSource {
+        fn execute(
+            &mut self,
+            _plan: &PhysicalPlan,
+            _execution_limit: ExecutionLimit,
+            emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            for batch in self.0.clone() {
+                if emit(batch)? == BatchControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
+            }
+            Ok(BatchControl::Continue)
+        }
+    }
+
+    fn run_partial(
+        rows: Vec<Binding>,
+        group_keys: &[Projection],
+        items: &[Aggregation],
+        blocking_bytes: usize,
+    ) -> Vec<BTreeMap<String, Value>> {
+        let catalog = Catalog::default();
+        let spill_dir = std::env::temp_dir().join(format!(
+            "hawdb_partial_borrowed_test_{}_{}",
+            std::process::id(),
+            blocking_bytes
+        ));
+        let _ = std::fs::create_dir_all(&spill_dir);
+        let memory = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(blocking_bytes).unwrap(),
+            spill_directory: spill_dir.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = NoopExecutionObserver;
+        let mut source = VecBatchSource(vec![rows]);
+        let mut out = Vec::new();
+        let context = AggregateExecutionContext {
+            catalog: &catalog,
+            group_keys,
+            items,
+            graph_keys: GraphGroupKeys::Values,
+            batch_rows: 16,
+            memory_budget: memory.blocking_operator_bytes,
+            output_memory_budget: memory.batch_payload_bytes,
+            memory_ledger: &ledger,
+            task_context: None,
+            execution_limit: ExecutionLimit::unlimited(),
+            graph: None,
+        };
+        stream_partial_aggregate_batches(
+            &PhysicalPlan::EmptyExec,
+            &mut source,
+            context,
+            &memory,
+            &observer,
+            &mut |batch| {
+                for binding in batch {
+                    out.push(binding.values);
+                }
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        out
+    }
+
+    #[test]
+    fn borrowed_key_payload_bytes_matches_owned_key() {
+        let catalog = Catalog::default();
+        let memory = ExecutionMemoryConfig::default();
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "partial-test",
+            memory.blocking_operator_bytes,
+        );
+        let key_memory = KeyMemory::new(
+            &account,
+            memory.query_memory_bytes,
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+            "test-eval",
+            "test-keys",
+        );
+        let binding = Binding::values(BTreeMap::from([
+            ("c".to_string(), Value::String("city_01".to_string())),
+            ("i".to_string(), Value::Int(42)),
+        ]));
+        let cases = [
+            vec![],
+            vec![Projection {
+                name: "c".to_string(),
+                expression: ProjectionExpression::Column("c".to_string()),
+            }],
+            vec![Projection {
+                name: "i".to_string(),
+                expression: ProjectionExpression::Column("i".to_string()),
+            }],
+            vec![
+                Projection {
+                    name: "c".to_string(),
+                    expression: ProjectionExpression::Column("c".to_string()),
+                },
+                Projection {
+                    name: "i".to_string(),
+                    expression: ProjectionExpression::Column("i".to_string()),
+                },
+            ],
+        ];
+        for group_keys in &cases {
+            let borrowed = key_memory
+                .try_borrowed_group_by_identity(group_keys, &binding, None)
+                .unwrap()
+                .expect("borrowed key supported");
+            let owned = key_memory
+                .group_by_identity(group_keys, &catalog, &binding, None, None)
+                .unwrap();
+            assert_eq!(
+                partial_borrowed_key_payload_bytes(group_keys, &borrowed, &binding),
+                partial_key_payload_bytes(owned.values.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_partial_aggregate_handles_fixed_minmax_and_spill_with_zero_ledger_leak() {
+        let group_keys = vec![Projection {
+            name: "city".to_string(),
+            expression: ProjectionExpression::Column("city".to_string()),
+        }];
+        let fixed_items = vec![
+            Aggregation {
+                name: "n".to_string(),
+                function: AggregateFunction::Count,
+                target: AggregateTarget::All,
+                distinct: false,
+            },
+            Aggregation {
+                name: "s".to_string(),
+                function: AggregateFunction::Sum,
+                target: AggregateTarget::Column("score".to_string()),
+                distinct: false,
+            },
+        ];
+        let minmax_items = vec![
+            Aggregation {
+                name: "lo".to_string(),
+                function: AggregateFunction::Min,
+                target: AggregateTarget::Column("name".to_string()),
+                distinct: false,
+            },
+            Aggregation {
+                name: "hi".to_string(),
+                function: AggregateFunction::Max,
+                target: AggregateTarget::Column("name".to_string()),
+                distinct: false,
+            },
+        ];
+        let rows: Vec<Binding> = (0..40)
+            .map(|i| {
+                // Force string growth/shrink on existing-group Min/Max updates.
+                let name = if i % 4 == 0 {
+                    format!("a_{:03}_{}", i, "x".repeat(96))
+                } else {
+                    format!("z_{i:03}")
+                };
+                Binding::values(BTreeMap::from([
+                    ("city".to_string(), Value::String(format!("city_{}", i % 5))),
+                    ("score".to_string(), Value::Int(i)),
+                    ("name".to_string(), Value::String(name)),
+                ]))
+            })
+            .collect();
+
+        let fixed_out = run_partial(rows.clone(), &group_keys, &fixed_items, 64 * 1024);
+        assert_eq!(fixed_out.len(), 5);
+        assert_eq!(fixed_out[0].get("n"), Some(&Value::Int(8)));
+        assert_eq!(fixed_out[0].get("s"), Some(&Value::Int(140)));
+
+        let minmax_mem = run_partial(rows.clone(), &group_keys, &minmax_items, 64 * 1024);
+        let minmax_spill = run_partial(rows, &group_keys, &minmax_items, 2 * 1024);
+        assert_eq!(minmax_spill, minmax_mem);
     }
 }

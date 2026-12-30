@@ -340,6 +340,7 @@ fn execute_single_count_distinct<'a>(
         base_access,
         joins,
         tree_execution,
+        binding_metas,
         index_runtime,
         row_runtime,
         subquery_filter,
@@ -369,6 +370,7 @@ fn execute_single_count_distinct<'a>(
         base_access,
         joins,
         tree_execution,
+        binding_metas,
         pipeline,
         index_runtime,
         row_runtime,
@@ -509,17 +511,36 @@ fn execute_grouped_aggregate<'a>(
         entries.sort_by(|left, right| compare_group_keys(&left.key, &right.key));
         let mut output = Vec::new();
         let mut payload_bytes = 0usize;
+        let has_having = select.having.is_some();
+        let mut emit_cursor = HashAggregateEmitCursor {
+            offset: &mut offset,
+            requested,
+            detection_limit,
+            limits,
+            payload_bytes: &mut payload_bytes,
+            output: &mut output,
+        };
         for entry in entries {
             let states = entry.state?;
-            if !emit_aggregate_group(
-                states,
-                &mut offset,
-                requested,
-                detection_limit,
-                limits,
-                &mut payload_bytes,
-                &mut output,
-            )? {
+            let keep = if has_having {
+                let projections = states
+                    .into_iter()
+                    .zip(&projection_template)
+                    .map(|(state, template)| state.with_name_from(template))
+                    .collect();
+                emit_aggregate_group(
+                    projections,
+                    emit_cursor.offset,
+                    emit_cursor.requested,
+                    emit_cursor.detection_limit,
+                    emit_cursor.limits,
+                    emit_cursor.payload_bytes,
+                    emit_cursor.output,
+                )?
+            } else {
+                emit_hash_aggregate_group(states, &projection_template, &mut emit_cursor)?
+            };
+            if !keep {
                 break;
             }
         }
@@ -684,6 +705,36 @@ fn execute_grouped_aggregate<'a>(
         search_index_scan: None,
         blocking_operator_memory_reports: reports,
     })
+}
+
+struct HashAggregateEmitCursor<'a> {
+    offset: &'a mut usize,
+    requested: usize,
+    detection_limit: usize,
+    limits: RelationalQueryLimits,
+    payload_bytes: &'a mut usize,
+    output: &'a mut Vec<Row>,
+}
+
+fn emit_hash_aggregate_group(
+    states: Vec<AggregateProjectionState>,
+    projection_template: &[AggregateProjectionState],
+    cursor: &mut HashAggregateEmitCursor<'_>,
+) -> Result<bool> {
+    if *cursor.offset != 0 {
+        *cursor.offset -= 1;
+        return Ok(true);
+    }
+    if cursor.output.len() >= cursor.requested || cursor.output.len() >= cursor.detection_limit {
+        return Ok(false);
+    }
+    let mut row = Row::new();
+    for (state, template) in states.into_iter().zip(projection_template) {
+        let value = state.finish_value()?;
+        insert_output(&mut row, template.name().to_string(), value)?;
+    }
+    push_relational_output(row, cursor.output, cursor.payload_bytes, cursor.limits)?;
+    Ok(cursor.output.len() < cursor.requested && cursor.output.len() < cursor.detection_limit)
 }
 
 pub(super) fn emit_aggregate_group(
@@ -910,10 +961,16 @@ impl InMemoryHashAggregate {
             } else if self.tracker.try_charge(group_bytes).is_err() {
                 return Ok(false);
             }
+            let mut group_states = Vec::with_capacity(projection_template.len());
+            group_states.extend(
+                projection_template
+                    .iter()
+                    .map(AggregateProjectionState::clone_state),
+            );
             let index = self.entries.len();
             self.entries.push(GroupEntry {
                 key: owned_key,
-                state: Ok(projection_template.to_vec()),
+                state: Ok(group_states),
             });
             self.insert_bucket(hash, index);
             index

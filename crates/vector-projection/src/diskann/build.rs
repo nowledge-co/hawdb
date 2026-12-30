@@ -339,6 +339,36 @@ impl Vectors {
 
 /// A private, immutable graph builder result. Database CRUD publishes successor
 /// graphs; mutating a graph already visible to an old MVCC pin is forbidden.
+/// Reusable per-worker scratch buffers for Vamana robust pruning and
+/// reciprocal-link candidate assembly (#2341/#1615/#2163).
+struct PruneScratch {
+    scored: Vec<Neighbor>,
+    candidates: Vec<u32>,
+}
+
+impl PruneScratch {
+    fn with_capacity(count: usize, config: DiskAnnBuildConfig) -> Self {
+        let scored_cap = count.min(
+            config
+                .build_beam
+                .max(config.max_degree)
+                .saturating_mul(4)
+                .max(64),
+        );
+        let cand_cap = count.min(config.max_degree.saturating_add(1));
+        Self {
+            scored: Vec::with_capacity(scored_cap),
+            candidates: Vec::with_capacity(cand_cap),
+        }
+    }
+}
+
+/// Bounds parallel reverse-link prune allocations to avoid OOM on oversized
+/// configs while staying tight for normal degrees.
+fn clamped_degree_capacity(max_degree: usize, upper_bound: usize) -> usize {
+    max_degree.min(upper_bound)
+}
+
 #[derive(Debug)]
 pub struct DiskAnnIndex {
     dimension: usize,
@@ -577,6 +607,11 @@ impl DiskAnnIndex {
         let mut scratches = (0..threads)
             .map(|_| Scratch::new_for_build(count, config.build_beam.min(count)))
             .collect::<Vec<_>>();
+        let mut prune_scratches = (0..threads)
+            .map(|_| PruneScratch::with_capacity(count, config))
+            .collect::<Vec<_>>();
+        let mut reverse = Vec::new();
+        let mut target_ranges: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
         // Vamana first removes redundant short edges with alpha=1, then adds
         // longer alternatives using the requested relaxation. With more than one
         // worker, insertions run in batches whose sizes depend only on the node
@@ -590,9 +625,10 @@ impl DiskAnnIndex {
                 let end = start + batch_size(start, count);
                 let forward = index.map_parallel(
                     &mut scratches,
+                    &mut prune_scratches,
                     start..end,
                     task,
-                    |index, scratch, position| {
+                    |index, scratch, prune_scratch, position| {
                         let ordinal = index.order[position];
                         traverse(
                             index,
@@ -609,7 +645,19 @@ impl DiskAnnIndex {
                             |_| Ok(true),
                             |other| index.construction_distance(ordinal, other, task),
                         )?;
-                        index.prune(ordinal, &scratch.visited, alpha, task)
+                        let mut out = Vec::with_capacity(clamped_degree_capacity(
+                            config.max_degree,
+                            scratch.visited.len().saturating_add(1),
+                        ));
+                        index.prune_into(
+                            ordinal,
+                            &scratch.visited,
+                            alpha,
+                            task,
+                            &mut prune_scratch.scored,
+                            &mut out,
+                        )?;
+                        Ok(out)
                     },
                 )?;
                 for (position, neighbors) in (start..end).zip(forward) {
@@ -618,7 +666,7 @@ impl DiskAnnIndex {
                 }
                 // Reverse links are pruned under the same metric and degree cap,
                 // once per target with every new source of this batch.
-                let mut reverse = Vec::new();
+                reverse.clear();
                 for position in start..end {
                     checkpoint(task)?;
                     let ordinal = index.order[position];
@@ -629,7 +677,7 @@ impl DiskAnnIndex {
                     }
                 }
                 reverse.sort_unstable();
-                let mut target_ranges: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+                target_ranges.clear();
                 for (index, &(other, _)) in reverse.iter().enumerate() {
                     match target_ranges.last_mut() {
                         Some((target, range)) if *target == other => range.end = index + 1,
@@ -638,23 +686,41 @@ impl DiskAnnIndex {
                 }
                 let pruned = index.map_parallel(
                     &mut scratches,
+                    &mut prune_scratches,
                     0..target_ranges.len(),
                     task,
-                    |index, _, slot| {
+                    |index, _, prune_scratch, slot| {
                         let (other, range) = &target_ranges[slot];
+                        let existing = &index.nodes[*other as usize].neighbors;
                         let source_count = range.end - range.start;
-                        let mut candidates = Vec::with_capacity(config.max_degree + source_count);
-                        candidates.extend_from_slice(&index.nodes[*other as usize].neighbors);
-                        candidates
+                        prune_scratch.candidates.clear();
+                        prune_scratch
+                            .candidates
+                            .reserve(existing.len().saturating_add(source_count));
+                        prune_scratch.candidates.extend_from_slice(existing);
+                        prune_scratch
+                            .candidates
                             .extend(reverse[range.clone()].iter().map(|&(_, ordinal)| ordinal));
-                        if candidates.len() < config.max_degree {
-                            candidates.sort_unstable();
-                            return Ok(candidates);
+                        if prune_scratch.candidates.len() < config.max_degree {
+                            prune_scratch.candidates.sort_unstable();
+                            return Ok(prune_scratch.candidates.clone());
                         }
-                        index.prune(*other, &candidates, alpha, task)
+                        let mut out = Vec::with_capacity(clamped_degree_capacity(
+                            config.max_degree,
+                            prune_scratch.candidates.len().saturating_add(1),
+                        ));
+                        index.prune_into(
+                            *other,
+                            &prune_scratch.candidates,
+                            alpha,
+                            task,
+                            &mut prune_scratch.scored,
+                            &mut out,
+                        )?;
+                        Ok(out)
                     },
                 )?;
-                for ((other, _), neighbors) in target_ranges.into_iter().zip(pruned) {
+                for ((other, _), neighbors) in target_ranges.drain(..).zip(pruned) {
                     index.nodes[other as usize].neighbors = neighbors;
                 }
                 start = end;
@@ -662,6 +728,7 @@ impl DiskAnnIndex {
                 yield_checkpoint(task)?;
             }
         }
+        drop(prune_scratches);
         drop(scratches);
         index.enforce_in_degree_floor(config, task)?;
         Ok(index)
@@ -754,6 +821,7 @@ impl DiskAnnIndex {
     ) -> Result<()> {
         let count = self.nodes.len();
         let mut scratch = Scratch::new_for_build(count, config.build_beam.min(count));
+        let mut prune_scratch = PruneScratch::with_capacity(count, config);
         for alpha in [1.0, config.alpha] {
             for position in 0..count {
                 yield_checkpoint(task)?;
@@ -773,9 +841,23 @@ impl DiskAnnIndex {
                     |_| Ok(true),
                     |other| self.construction_distance(ordinal, other, task),
                 )?;
-                let neighbors = self.prune(ordinal, &scratch.visited, alpha, task)?;
+                let mut neighbors = std::mem::take(&mut self.nodes[ordinal as usize].neighbors);
+                self.prune_into(
+                    ordinal,
+                    &scratch.visited,
+                    alpha,
+                    task,
+                    &mut prune_scratch.scored,
+                    &mut neighbors,
+                )?;
                 self.nodes[ordinal as usize].neighbors = neighbors;
-                self.append_reverse_links(ordinal, config.max_degree, alpha, task)?;
+                self.append_reverse_links_with_scratch(
+                    ordinal,
+                    config.max_degree,
+                    alpha,
+                    task,
+                    &mut prune_scratch,
+                )?;
             }
         }
         Ok(())
@@ -788,8 +870,19 @@ impl DiskAnnIndex {
         alpha: f64,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
+        let mut prune_scratch = PruneScratch::with_capacity(self.nodes.len(), self.config);
+        self.append_reverse_links_with_scratch(ordinal, max_degree, alpha, task, &mut prune_scratch)
+    }
+
+    fn append_reverse_links_with_scratch(
+        &mut self,
+        ordinal: u32,
+        max_degree: usize,
+        alpha: f64,
+        task: Option<&RuntimeTaskContext>,
+        prune_scratch: &mut PruneScratch,
+    ) -> Result<()> {
         // Reverse links are pruned under the same metric and degree cap.
-        let mut candidates = Vec::new();
         for position in 0..self.nodes[ordinal as usize].neighbors.len() {
             let other = self.nodes[ordinal as usize].neighbors[position];
             let other_neighbors = &mut self.nodes[other as usize].neighbors;
@@ -803,11 +896,22 @@ impl DiskAnnIndex {
                 other_neighbors.sort_unstable();
                 continue;
             }
-            candidates.clear();
-            candidates.reserve(other_neighbors.len() + 1);
-            candidates.extend_from_slice(other_neighbors);
-            candidates.push(ordinal);
-            self.nodes[other as usize].neighbors = self.prune(other, &candidates, alpha, task)?;
+            prune_scratch.candidates.clear();
+            prune_scratch
+                .candidates
+                .reserve(other_neighbors.len().saturating_add(1));
+            prune_scratch.candidates.extend_from_slice(other_neighbors);
+            prune_scratch.candidates.push(ordinal);
+            let mut out = std::mem::take(other_neighbors);
+            self.prune_into(
+                other,
+                &prune_scratch.candidates,
+                alpha,
+                task,
+                &mut prune_scratch.scored,
+                &mut out,
+            )?;
+            self.nodes[other as usize].neighbors = out;
         }
         Ok(())
     }
@@ -818,20 +922,23 @@ impl DiskAnnIndex {
     fn map_parallel<T: Send>(
         &self,
         scratches: &mut [Scratch],
+        prune_scratches: &mut [PruneScratch],
         items: std::ops::Range<usize>,
         task: Option<&RuntimeTaskContext>,
-        work: impl Fn(&Self, &mut Scratch, usize) -> Result<T> + Sync,
+        work: impl Fn(&Self, &mut Scratch, &mut PruneScratch, usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         let threads = scratches
             .len()
+            .min(prune_scratches.len())
             .min(items.len().div_ceil(MIN_ITEMS_PER_THREAD))
             .max(1);
         if threads == 1 {
             let scratch = &mut scratches[0];
+            let prune_scratch = &mut prune_scratches[0];
             return items
                 .map(|item| {
                     checkpoint(task)?;
-                    work(self, scratch, item)
+                    work(self, scratch, prune_scratch, item)
                 })
                 .collect();
         }
@@ -840,15 +947,16 @@ impl DiskAnnIndex {
         let parts = std::thread::scope(|scope| {
             let handles = scratches[..threads]
                 .iter_mut()
+                .zip(prune_scratches[..threads].iter_mut())
                 .enumerate()
-                .map(|(thread, scratch)| {
+                .map(|(thread, (scratch, prune_scratch))| {
                     let first = items.start + thread * chunk;
                     let last = (first + chunk).min(items.end);
                     scope.spawn(move || {
                         (first..last)
                             .map(|item| {
                                 checkpoint(task)?;
-                                work(self, scratch, item)
+                                work(self, scratch, prune_scratch, item)
                             })
                             .collect::<Result<Vec<T>>>()
                     })
@@ -896,6 +1004,27 @@ impl DiskAnnIndex {
         task: Option<&RuntimeTaskContext>,
     ) -> Result<Vec<u32>> {
         let mut scored = Vec::with_capacity(candidates.len());
+        let mut selected = Vec::with_capacity(clamped_degree_capacity(
+            self.config.max_degree,
+            candidates.len().saturating_add(1),
+        ));
+        self.prune_into(ordinal, candidates, alpha, task, &mut scored, &mut selected)?;
+        Ok(selected)
+    }
+
+    fn prune_into(
+        &self,
+        ordinal: u32,
+        candidates: &[u32],
+        alpha: f64,
+        task: Option<&RuntimeTaskContext>,
+        scored: &mut Vec<Neighbor>,
+        selected: &mut Vec<u32>,
+    ) -> Result<()> {
+        scored.clear();
+        if scored.capacity() < candidates.len() {
+            scored.reserve(candidates.len() - scored.len());
+        }
         for &other in candidates {
             checkpoint(task)?;
             if other != ordinal {
@@ -919,14 +1048,14 @@ impl DiskAnnIndex {
         // filtered-search recall (role filter 0.99 -> 0.86), so the pool follows
         // the build beam (see the PR for the sweep).
         scored.truncate(self.config.build_beam.max(self.config.max_degree).max(1));
-        let mut selected = Vec::with_capacity(self.config.max_degree);
-        for candidate in scored {
+        selected.clear();
+        for candidate in scored.iter() {
             checkpoint(task)?;
             if selected.len() == self.config.max_degree - 1 {
                 break;
             }
             let mut occluded = false;
-            for &neighbor in &selected {
+            for &neighbor in selected.iter() {
                 if alpha * self.construction_distance(neighbor, candidate.ordinal, task)?
                     <= candidate.distance
                 {
@@ -943,7 +1072,7 @@ impl DiskAnnIndex {
             selected.push(backbone);
         }
         selected.sort_unstable();
-        Ok(selected)
+        Ok(())
     }
 
     /// Ensures low in-degree vertices (occluded out of neighbors' lists during
@@ -1389,4 +1518,64 @@ fn sort_entries(entries: &mut [(u64, Vec<f32>)], task: Option<&RuntimeTaskContex
         sift(&mut entries[..end], 0, task)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod prune_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn prune_scratch_reuses_buffers_and_clamps_oversized_config() {
+        let oversized = DiskAnnBuildConfig {
+            max_degree: usize::MAX,
+            build_beam: usize::MAX,
+            ..DiskAnnBuildConfig::default()
+        };
+        let scratch = PruneScratch::with_capacity(64, oversized);
+        assert!(scratch.scored.capacity() <= 64);
+        assert!(scratch.candidates.capacity() <= 64);
+        assert_eq!(clamped_degree_capacity(usize::MAX, 12), 12);
+
+        let entries: Vec<(u64, Vec<f32>)> = (0..24u64)
+            .map(|id| {
+                let x = (id as f32 + 1.0).sin();
+                let y = (id as f32 + 1.0).cos();
+                let z = ((id * 7) as f32).sin();
+                (id, vec![x, y, z, 0.5])
+            })
+            .collect();
+        let cfg = DiskAnnBuildConfig {
+            max_degree: 6,
+            build_beam: 16,
+            alpha: 1.2,
+            ..DiskAnnBuildConfig::default()
+        };
+        let index = DiskAnnIndex::build(4, VectorDistance::Cosine, entries, cfg, None)
+            .expect("build small index");
+        let candidates: Vec<u32> = (0..24u32).collect();
+        let mut scratch = PruneScratch::with_capacity(index.len(), cfg);
+        let mut out = Vec::with_capacity(cfg.max_degree);
+        let first_scored_ptr = scratch.scored.as_ptr();
+        let first_out_ptr = out.as_ptr();
+        for alpha in [1.0, 1.5] {
+            for ordinal in [0u32, 3, 11] {
+                let expected = index
+                    .prune(ordinal, &candidates, alpha, None)
+                    .expect("reference prune");
+                index
+                    .prune_into(
+                        ordinal,
+                        &candidates,
+                        alpha,
+                        None,
+                        &mut scratch.scored,
+                        &mut out,
+                    )
+                    .expect("prune_into");
+                assert_eq!(out, expected);
+                assert_eq!(scratch.scored.as_ptr(), first_scored_ptr);
+                assert_eq!(out.as_ptr(), first_out_ptr);
+            }
+        }
+    }
 }

@@ -44,6 +44,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Write};
 use std::num::NonZeroUsize;
 
+#[cfg(feature = "vector-search")]
+mod adaptive_fusion;
 mod aggregates;
 mod alter_ddl;
 #[cfg(feature = "test-support")]
@@ -99,6 +101,7 @@ mod graph_match_reads;
 mod graph_meta;
 mod graph_query_streaming_memory;
 mod hidden_row_id;
+mod hybrid_diagnostics;
 mod identity_columns;
 mod identity_group_keys;
 #[cfg(feature = "test-support")]

@@ -856,6 +856,29 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         .map(|(control, report)| (to_execution_control(control), report))
     }
 
+    fn visit_filtered_ordered_relationships_projected_with_allocation(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        filter: &PropertyFilter,
+        required_properties: &BTreeSet<String>,
+        memory: AdjacencyReadMemory<'_>,
+        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        consumer: &mut dyn FnMut(
+            hawdb_storage::read_view::AdmittedRelationshipRecord,
+        ) -> Result<ScanControl>,
+    ) -> Result<(ScanControl, Option<hawdb_storage::scan::ScanPruningReport>)> {
+        GraphStore::visit_filtered_ordered_relationships_projected_with_allocation(
+            &self.0,
+            adjacency,
+            filter,
+            required_properties,
+            memory.budget_bytes,
+            admit,
+            |row| consumer(row).map(to_store_control),
+        )
+        .map(|(control, report)| (to_execution_control(control), report))
+    }
+
     fn visit_adjacent_relationships_with_filter_owned(
         &self,
         node_id: NodeId,
@@ -967,6 +990,28 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
             })),
             report: scan.report,
         })
+    }
+
+    fn scan_shared_nodes_with_filter_pruning_admitted<'a>(
+        &'a self,
+        catalog: &Catalog,
+        label_id: Option<LabelId>,
+        filter: Option<&PropertyFilter>,
+        admit: &mut dyn FnMut(
+            usize,
+        )
+            -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>>,
+    ) -> Result<Option<hawdb_executor::store::SharedPrunedNodeScan<'a>>> {
+        let (scan, allocation) = GraphStore::scan_shared_nodes_with_filter_pruning_admitted(
+            &self.0, catalog, label_id, filter, admit,
+        )?;
+        Ok(Some(hawdb_executor::store::SharedPrunedNodeScan {
+            nodes: Box::new(scan.nodes.into_iter().map(move |segment| {
+                let _retained_allocation = &allocation;
+                segment.to_shared_node_record()
+            })),
+            report: scan.report,
+        }))
     }
 }
 

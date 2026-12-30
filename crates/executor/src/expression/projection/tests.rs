@@ -309,10 +309,146 @@ fn own_projection_values_preserves_all_entries_and_releases_lease() {
             .iter()
             .map(|(k, v)| ((*k).to_string(), ProjectedValue::borrowed(v)))
             .collect();
-        let owned = own_projection_values(borrowed, layout);
+        let owned = own_projection_values(PreparedProjectionValues::Map(borrowed), layout);
         assert_eq!(ledger.snapshot().used_bytes, 0);
         let expected: BTreeMap<String, Value> =
             pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         assert_eq!(owned, expected);
     }
+}
+
+#[test]
+fn prepare_borrowed_projection_sorts_small_and_flat_and_falls_back_for_dups_or_annotations() {
+    let ledger = QueryMemoryLedger::new(size(1024 * 1024));
+    let working = ledger.account(QueryMemoryClass::ExternalRead, "projection", size(65536));
+
+    // Unsorted unique <= 2 columns takes inline Small and emits lexicographical order.
+    let small_items = vec![
+        Projection {
+            name: "z".into(),
+            expression: ProjectionExpression::Literal(Value::Int(1)),
+        },
+        Projection {
+            name: "a".into(),
+            expression: ProjectionExpression::Literal(Value::Int(2)),
+        },
+    ];
+    let (prepared, layout) =
+        prepare_borrowed_projection(&small_items, &working, None, evaluate).unwrap();
+    assert!(matches!(prepared, PreparedProjectionValues::Small { .. }));
+    assert_eq!(prepared.iter().len(), 2);
+    let names: Vec<&str> = prepared.iter().map(|(name, _)| name).collect();
+    assert_eq!(names, vec!["a", "z"]);
+    let owned = own_projection_values(prepared, layout);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(
+        owned,
+        BTreeMap::from([("a".into(), Value::Int(2)), ("z".into(), Value::Int(1)),])
+    );
+
+    // Unsorted unique > 2 columns takes Flat and emits lexicographical order.
+    let flat_items: Vec<Projection> = (0..10)
+        .rev()
+        .map(|i| Projection {
+            name: format!("col_{i:02}"),
+            expression: ProjectionExpression::Literal(Value::Int(i)),
+        })
+        .collect();
+    let (prepared, layout) =
+        prepare_borrowed_projection(&flat_items, &working, None, evaluate).unwrap();
+    assert!(matches!(prepared, PreparedProjectionValues::Flat(_)));
+    assert_eq!(prepared.iter().len(), 10);
+    let names: Vec<&str> = prepared.iter().map(|(name, _)| name).collect();
+    let expected_names: Vec<String> = (0..10).map(|i| format!("col_{i:02}")).collect();
+    assert_eq!(
+        names,
+        expected_names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    let mut flat_into = prepared.into_pairs();
+    assert_eq!(flat_into.len(), 10);
+    assert_eq!(
+        flat_into.next().map(|(k, _)| k.into_owned()),
+        Some("col_00".into())
+    );
+    assert_eq!(flat_into.len(), 9);
+    drop(flat_into);
+    drop(layout);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    let (prepared, layout) =
+        prepare_borrowed_projection(&flat_items, &working, None, evaluate).unwrap();
+    let owned = own_projection_values(prepared, layout);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(owned.len(), 10);
+
+    // Duplicate aliases fall back to Map and preserve `#2#2` suffixing.
+    let mut dup_items = items(&[Value::Int(1), Value::Int(2), Value::Int(3)]);
+    dup_items[0].name = "value".into();
+    dup_items[1].name = "value".into();
+    dup_items[2].name = "value#2".into();
+    let (prepared, layout) =
+        prepare_borrowed_projection(&dup_items, &working, None, evaluate).unwrap();
+    assert!(matches!(prepared, PreparedProjectionValues::Map(_)));
+    let owned = own_projection_values(prepared, layout);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(
+        owned,
+        BTreeMap::from([
+            ("value".into(), Value::Int(1)),
+            ("value#2".into(), Value::Int(2)),
+            ("value#2#2".into(), Value::Int(3)),
+        ])
+    );
+
+    // Seed annotations fall back to Map and preserve annotation overwrite order.
+    let mut ann_map = BTreeMap::new();
+    crate::scoring::annotate_seed(&mut ann_map, 42.0);
+    let annotations = Binding::values(ann_map);
+    let score_key = "\0hawdb.scoring.seed_score";
+    let score_items = vec![Projection {
+        name: score_key.to_string(),
+        expression: ProjectionExpression::Literal(Value::Float(1.0)),
+    }];
+    let (prepared, layout) =
+        prepare_borrowed_projection(&score_items, &working, Some(&annotations), evaluate).unwrap();
+    assert!(matches!(prepared, PreparedProjectionValues::Map(_)));
+    let owned = own_projection_values(prepared, layout);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(owned.get(score_key), Some(&Value::Float(42.0)));
+    assert_eq!(owned.get("\0hawdb.scoring.hops"), Some(&Value::Int(0)));
+}
+
+#[test]
+fn prepare_borrowed_projection_evaluates_unsorted_items_in_declaration_order() {
+    let ledger = QueryMemoryLedger::new(size(1024 * 1024));
+    let working = ledger.account(QueryMemoryClass::ExternalRead, "projection", size(65536));
+    let items = vec![
+        Projection {
+            name: "z".into(),
+            expression: ProjectionExpression::Literal(Value::Int(1)),
+        },
+        Projection {
+            name: "a".into(),
+            expression: ProjectionExpression::Literal(Value::Int(2)),
+        },
+    ];
+    let seen = Cell::new(0);
+    let err = prepare_borrowed_projection(&items, &working, None, |expression| {
+        let count = seen.get() + 1;
+        seen.set(count);
+        if count == 1 {
+            return Err(hawdb_core::HawDBError::Execution(
+                "first item failed".into(),
+            ));
+        }
+        evaluate(expression)
+    })
+    .err()
+    .expect("first item error must propagate");
+    assert!(err.to_string().contains("first item failed"));
+    assert_eq!(seen.get(), 1);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
 }

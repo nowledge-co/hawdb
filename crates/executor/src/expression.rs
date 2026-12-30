@@ -47,13 +47,13 @@ mod value;
 #[cfg(test)]
 pub(crate) use key::with_legacy_map_keys;
 pub(crate) use key::{
-    group_key_memory_bytes, group_output_binding, group_output_binding_cached, GroupKey,
-    GroupKeyValue, GroupSlotKeyCache, KeyMemory, PreparedKey,
+    group_key_memory_bytes, group_output_binding, group_output_binding_cached, BorrowedGroupKey,
+    GroupKey, GroupKeyValue, GroupSlotKeyCache, KeyMemory, PreparedKey,
 };
 pub use predicate::*;
 pub(crate) use projection::{
     prepare_borrowed_projection, projection_preparation_bytes, push_borrowed_projection,
-    push_borrowed_projection_filtered, SmallBorrowedProjection,
+    push_borrowed_projection_filtered, PreparedProjectionValues, SmallBorrowedProjection,
 };
 pub(crate) use simple_case::PreparedProjectionExpressions;
 pub use value::*;

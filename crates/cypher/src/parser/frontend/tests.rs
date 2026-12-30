@@ -1122,3 +1122,104 @@ fn project_graph_string_options_reject_non_string_tokens() {
         );
     }
 }
+
+#[test]
+fn projection_expression_preserves_connective_precedence_chains_and_spans() {
+    use crate::{ClauseKind, ReturnExpressionKind, ScalarBinaryOp, ScalarExpressionKind};
+
+    let parse_return_expr = |query: &str| -> crate::ReturnExpression {
+        let parsed = crate::parse_pipeline(query).unwrap();
+        let ClauseKind::Return(projection) = &parsed.clauses.last().unwrap().kind else {
+            panic!("expected RETURN clause");
+        };
+        projection.items[0].expression.clone()
+    };
+
+    // 1. Plain projection item without connectives preserves exact span.
+    let plain = parse_return_expr("MATCH (n) RETURN n.name");
+    assert_eq!(plain.span.unwrap().start, 17);
+    assert_eq!(plain.span.unwrap().end, 23);
+
+    // 2. Chained comparisons fold left-associatively with AND.
+    let chained = parse_return_expr("MATCH (n) RETURN 1 < n.a < 10");
+    let ReturnExpressionKind::Value(outer) = &chained.kind else {
+        panic!("expected scalar value");
+    };
+    let ScalarExpressionKind::Binary { left, op, right } = &outer.kind else {
+        panic!("expected AND binary");
+    };
+    assert_eq!(*op, ScalarBinaryOp::And);
+    assert!(matches!(
+        left.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Lt,
+            ..
+        }
+    ));
+    assert!(matches!(
+        right.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Lt,
+            ..
+        }
+    ));
+    assert_eq!(outer.span.unwrap().start, 17);
+    assert_eq!(outer.span.unwrap().end, 29);
+
+    // 3. Mixed OR / AND keeps AND tighter than OR and folds OR left-associatively.
+    let mixed = parse_return_expr("MATCH (n) RETURN n.a = 1 OR n.b = 2 AND n.c = 3 OR n.d = 4");
+    let ReturnExpressionKind::Value(top) = &mixed.kind else {
+        panic!("expected scalar value");
+    };
+    let ScalarExpressionKind::Binary {
+        left: or_left,
+        op: ScalarBinaryOp::Or,
+        right: or_right,
+    } = &top.kind
+    else {
+        panic!("expected left-associative outer OR: {top:?}");
+    };
+    assert!(matches!(
+        or_right.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Eq,
+            ..
+        }
+    ));
+    let ScalarExpressionKind::Binary {
+        left: first_or_left,
+        op: ScalarBinaryOp::Or,
+        right: first_or_right,
+    } = &or_left.kind
+    else {
+        panic!("expected inner OR on left: {or_left:?}");
+    };
+    assert!(matches!(
+        first_or_left.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Eq,
+            ..
+        }
+    ));
+    assert!(matches!(
+        first_or_right.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::And,
+            ..
+        }
+    ));
+    assert_eq!(top.span.unwrap().start, 17);
+    assert_eq!(top.span.unwrap().end, 58);
+
+    // 4. Aggregate IS NULL preserves ReturnExpressionKind::IsNull and exact span.
+    let agg_is_null = parse_return_expr("MATCH (n) RETURN (count(n) + 1) IS NULL");
+    assert!(
+        matches!(
+            agg_is_null.kind,
+            ReturnExpressionKind::IsNull { negated: false, .. }
+        ),
+        "unexpected AST: {agg_is_null:?}"
+    );
+    assert_eq!(agg_is_null.span.unwrap().start, 17);
+    assert_eq!(agg_is_null.span.unwrap().end, 39);
+}

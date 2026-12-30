@@ -24,6 +24,7 @@ pub(super) struct Progress {
     properties: usize,
     label: Option<LabelId>,
     previous_label: Option<LabelId>,
+    has_previous_property: bool,
     previous_property: Option<CheckpointText>,
     property: Option<CheckpointText>,
     key: Option<CheckpointVectorPush<u64>>,
@@ -75,19 +76,23 @@ fn resume(
         context.checkpoint()?;
         return Ok(());
     }
-    let state = output.pending_properties.get_or_insert_with(|| Progress {
-        id: node.id,
-        labels: node.labels.len(),
-        properties: node.properties.len(),
-        label: None,
-        previous_label: None,
-        previous_property: None,
-        property: None,
-        key: None,
-        phase: 0,
-        label_recorded: false,
-        label_insert_at: 0,
-        label_shift_from: 0,
+    let state = output.pending_properties.get_or_insert_with(|| {
+        let (previous_property, property) = std::mem::take(&mut output.property_scratch);
+        Progress {
+            id: node.id,
+            labels: node.labels.len(),
+            properties: node.properties.len(),
+            label: None,
+            previous_label: None,
+            has_previous_property: false,
+            previous_property,
+            property,
+            key: None,
+            phase: 0,
+            label_recorded: false,
+            label_insert_at: 0,
+            label_shift_from: 0,
+        }
     });
     if state.id != node.id
         || state.labels != node.labels.len()
@@ -122,12 +127,32 @@ fn resume(
                         state.phase = 6;
                     }
                 }
-            } else if next_property(node, state.previous_property.as_deref()).is_some() {
-                state.property = Some(CheckpointText::new());
+            } else if next_property(
+                node,
+                state
+                    .has_previous_property
+                    .then(|| state.previous_property.as_deref().unwrap_or("")),
+            )
+            .is_some()
+            {
+                if let Some(property) = state.property.as_mut() {
+                    property.release_if_larger_than(
+                        super::super::record::MAX_REUSED_PROPERTY_KEY_BYTES,
+                    );
+                    property.clear();
+                } else {
+                    state.property = Some(CheckpointText::new());
+                }
                 state.phase = 1;
             } else {
                 state.previous_label = state.label.take();
-                state.previous_property = None;
+                state.has_previous_property = false;
+                if let Some(property) = state.previous_property.as_mut() {
+                    property.release_if_larger_than(
+                        super::super::record::MAX_REUSED_PROPERTY_KEY_BYTES,
+                    );
+                    property.clear();
+                }
                 state.label_recorded = false;
             }
             unit.finish();
@@ -159,12 +184,17 @@ fn resume(
         }
         if state.phase == 1 {
             let unit = context.start_unit()?;
-            let (key, _) =
-                next_property(node, state.previous_property.as_deref()).ok_or_else(|| {
-                    CanonicalSegmentError::Corrupt("captured property cursor disappeared".into())
-                })?;
+            let (key, _) = next_property(
+                node,
+                state
+                    .has_previous_property
+                    .then(|| state.previous_property.as_deref().unwrap_or("")),
+            )
+            .ok_or_else(|| {
+                CanonicalSegmentError::Corrupt("captured property cursor disappeared".into())
+            })?;
             unit.finish();
-            let property = state.property.as_mut().expect("selected property");
+            let property = state.property.get_or_insert_with(CheckpointText::new);
             let start = property.len();
             property.append(&key[start..], context).map_err(source)?;
             state.phase = 2;
@@ -192,12 +222,32 @@ fn resume(
             state.phase = 4;
         }
         if state.phase == 4 {
-            state.previous_property = state.property.take();
+            std::mem::swap(&mut state.previous_property, &mut state.property);
+            state.has_previous_property = true;
+            if let Some(reusable) = state.property.as_mut() {
+                reusable
+                    .release_if_larger_than(super::super::record::MAX_REUSED_PROPERTY_KEY_BYTES);
+                reusable.clear();
+            }
             state.phase = 0;
         }
         if state.phase == 5 {
             context.checkpoint()?;
-            output.pending_properties = None;
+            if let Some(mut finished) = output.pending_properties.take() {
+                if let Some(text) = finished.previous_property.as_mut() {
+                    text.release_if_larger_than(
+                        super::super::record::MAX_REUSED_PROPERTY_KEY_BYTES,
+                    );
+                    text.clear();
+                }
+                if let Some(text) = finished.property.as_mut() {
+                    text.release_if_larger_than(
+                        super::super::record::MAX_REUSED_PROPERTY_KEY_BYTES,
+                    );
+                    text.clear();
+                }
+                output.property_scratch = (finished.previous_property, finished.property);
+            }
             return Ok(());
         }
     }

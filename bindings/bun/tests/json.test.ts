@@ -27,6 +27,41 @@ describe("lossless boundary JSON", () => {
     ]);
   });
 
+  test("preserves nested records and event text on both numeric paths", () => {
+    const body = JSON.stringify({ message: '日志 "ready"\nC:\\tmp\\', id: "9223372036854775807" });
+    for (const seq of ["123", "9223372036854775807"]) {
+      const text = `{"rows":[[${seq},${JSON.stringify(body)},{"__proto__":{"ok":true}}]]}`;
+      const result = parseLosslessJson(text) as { rows: [[number | bigint, string, Record<string, unknown>]] };
+      const [id, message, metadata] = result.rows[0];
+      expect(id).toBe(seq === "123" ? 123 : 9223372036854775807n);
+      expect(message).toBe(body);
+      expect(Object.getPrototypeOf(result)).toBeNull();
+      expect(Object.getPrototypeOf(metadata)).toBeNull();
+      expect(Object.getPrototypeOf(metadata["__proto__"] as object)).toBeNull();
+      expect(metadata["__proto__"]).toEqual({ ok: true });
+    }
+  });
+
+  test("recognizes wide integer token boundaries without changing floats or signed zero", () => {
+    expect(parseLosslessJson("9007199254740993")).toBe(9007199254740993n);
+    expect(parseLosslessJson('{"id":-9007199254740993}')).toEqual({ id: -9007199254740993n });
+    expect(parseLosslessJson("[0,9007199254740993,\n -9007199254740993]")).toEqual([
+      0, 9007199254740993n, -9007199254740993n,
+    ]);
+    expect(parseLosslessJson("[-0,-0.0,-0e2,9007199254740993.0,1e20]")).toEqual([
+      0, -0, -0, 9007199254740992, 1e20,
+    ]);
+    expect(parseLosslessJson("[-0.0,-0e2,1e20]")).toEqual([-0, -0, 1e20]);
+  });
+
+  test("rejects invalid strings with and without wide integers", () => {
+    for (const seq of ["1", "9007199254740993"]) {
+      for (const invalid of ['"raw\nline"', '"bad\\q"', '"unfinished\\']) {
+        expect(() => parseLosslessJson(`[${seq},${invalid}]`)).toThrow(SyntaxError);
+      }
+    }
+  });
+
   test("does not let an object key mutate the parser result prototype", () => {
     const parsed = parseLosslessJson('{"__proto__":{"polluted":true},"constructor":1}') as Record<
       string,

@@ -87,6 +87,89 @@ impl BindingBatchSource for RecursiveBindingBatchSource<'_> {
     }
 }
 
+pub use executor_blocking::DistinctOutputRow;
+
+pub fn try_stream_distinct_compact_rows(
+    plan: BatchPlanRef<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(DistinctOutputRow<'_>) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    let operator = plan.plan();
+    let PhysicalPlan::DistinctExec { input } = operator else {
+        return None;
+    };
+    let memory_ledger = context
+        .memory_ledger
+        .clone()
+        .with_file_descriptors(context.store.file_descriptor_context());
+    let context = BatchReadContext {
+        memory_ledger: &memory_ledger,
+        ..context
+    };
+    if let Err(err) = runtime_checkpoint(context.task_context) {
+        return Some(Err(err));
+    }
+    let _plan_annotations =
+        crate::plan_analysis::enter_plan_annotations(operator, context.catalog, context.store);
+    if crate::plan_analysis::active_is_ordered_distinct(operator) {
+        return None;
+    }
+    let mut source = RecursiveBindingBatchSource { context };
+    let observer = context.observer;
+    let mut observed_emit = |row: DistinctOutputRow<'_>| {
+        let payload_bytes = match &row {
+            DistinctOutputRow::OwnedProjected { columns, values } => columns
+                .iter()
+                .zip(values)
+                .fold(0usize, |total, ((name, _), value)| {
+                    total
+                        .saturating_add(name.len())
+                        .saturating_add(crate::binding::value_ref_payload_bytes(value.as_ref()))
+                }),
+            DistinctOutputRow::Map(values) => crate::binding::map_payload_bytes(values),
+        };
+        observer.record_pipeline_batch_shape(1, payload_bytes);
+        emit(row)
+    };
+    executor_blocking::try_stream_distinct_compact_rows(
+        operator,
+        input,
+        &mut source,
+        context.kernel_context(),
+        execution_limit,
+        &mut observed_emit,
+    )
+    .or_else(|| {
+        if execution_limit.output_rows == Some(0)
+            || context.observer.seed_graph_scoring_input().is_some()
+            || crate::plan_analysis::active_deferred_hydration(operator).is_some()
+        {
+            return None;
+        }
+        let PhysicalPlan::ProjectExec { items, .. } = input.as_ref() else {
+            return None;
+        };
+        if crate::plan_analysis::active_project_early_items(input).is_some()
+            || crate::plan_analysis::active_project_skip_slot_values(input).is_some()
+            || crate::plan_analysis::active_deferred_hydration(input).is_some()
+        {
+            return None;
+        }
+        let rewritten_items = crate::plan_analysis::active_rewrite_project_items(input, items);
+        let effective_items = rewritten_items.as_deref().unwrap_or(items);
+        executor_blocking::try_stream_distinct_project_compact_rows(
+            operator,
+            input,
+            effective_items,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            &mut observed_emit,
+        )
+    })
+}
+
 pub(super) fn stream_distinct_batches(
     plan: &PhysicalPlan,
     input: &PhysicalPlan,

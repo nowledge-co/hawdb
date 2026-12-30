@@ -303,11 +303,12 @@ use hawdb_search::candidate_evidence::{
 };
 pub use hawdb_search::candidate_evidence::{
     search_candidate_shadow_evidence_json, BoundedSearchCandidateOutput,
-    ExhaustiveSearchCandidates, RetrievalProjectionAdvisor, SearchCandidateExhaustionError,
-    SearchCandidateFieldSummary, SearchCandidateFilterPushdownEvidence, SearchCandidateOutput,
-    SearchCandidateReadinessOptions, SearchCandidateReadinessReport, SearchCandidateReport,
-    SearchCandidateRequest, SearchCandidateShadowAccumulator, SearchCandidateShadowEvidence,
-    TypedSearchCandidateRequest, SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
+    ExhaustiveSearchCandidates, HybridExecutionDiagnostics, RetrievalProjectionAdvisor,
+    SearchCandidateExhaustionError, SearchCandidateFieldSummary,
+    SearchCandidateFilterPushdownEvidence, SearchCandidateOutput, SearchCandidateReadinessOptions,
+    SearchCandidateReadinessReport, SearchCandidateReport, SearchCandidateRequest,
+    SearchCandidateShadowAccumulator, SearchCandidateShadowEvidence, TypedSearchCandidateRequest,
+    SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
     SEARCH_CANDIDATE_PRIMARY_ENGINE, SEARCH_CANDIDATE_READINESS_PROTOCOL,
     SEARCH_CANDIDATE_REPORT_PROTOCOL, SEARCH_CANDIDATE_SHADOW_ENGINE,
     SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL, SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE,

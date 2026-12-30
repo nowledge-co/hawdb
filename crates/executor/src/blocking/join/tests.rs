@@ -149,6 +149,7 @@ fn run(fixture: &Fixture, source: &mut Source) -> (Vec<(u64, u64)>, AdmittedHash
         source,
         fixture.context(),
         ExecutionLimit::unlimited(),
+        None,
         &mut |batch| {
             output.extend(
                 batch
@@ -250,6 +251,7 @@ fn graph_hash_join_limit_stop_error_cancel_and_panic_release_ownership() {
                     } else {
                         ExecutionLimit::unlimited()
                     },
+                    None,
                     &mut |batch| {
                         emitted += batch.len();
                         match mode {
@@ -301,6 +303,7 @@ fn graph_hash_join_empty_inputs_and_zero_limit_emit_nothing() {
             ExecutionLimit {
                 output_rows: (side == 2).then_some(0),
             },
+            None,
             &mut |_| panic!("empty join emitted output"),
         );
         assert!(result.is_ok());
@@ -330,6 +333,7 @@ fn graph_hash_join_budget_failures_release_all_runs_and_reservations() {
             &mut source,
             context,
             ExecutionLimit::unlimited(),
+            None,
             &mut |_| panic!("budget failure must precede output"),
         );
         assert!(result.is_err(), "mode={mode}");
@@ -355,6 +359,89 @@ fn graph_hash_join_differential_campaign() {
         let expected = oracle(&source);
         let (actual, _) = run(&fixture, &mut source);
         assert_eq!(actual, expected, "seed={seed}");
+        fixture.assert_released();
+    }
+}
+
+#[test]
+fn graph_hash_join_pair_filter_matches_oracle_in_memory_and_spill() {
+    for budget in [128 * 1024, 8 * 1024 * 1024] {
+        let fixture = Fixture::new(budget);
+        let mut source = source(5, 192, 256);
+        let unfiltered = oracle(&source);
+        let expected: Vec<(u64, u64)> = unfiltered.iter().copied().filter(|(a, b)| a < b).collect();
+        assert!(expected.len() < unfiltered.len());
+        let mut output = Vec::new();
+        let mut pair_filter =
+            |probe: &Binding, build: &Binding| Ok(probe.nodes["a"].id.0 < build.nodes["b"].id.0);
+        let (_, work) = execute_hash_join(
+            &plan(),
+            &mut source,
+            fixture.context(),
+            ExecutionLimit::unlimited(),
+            Some(&mut pair_filter),
+            &mut |batch| {
+                output.extend(
+                    batch
+                        .iter()
+                        .map(|binding| (binding.nodes["a"].id.0, binding.nodes["b"].id.0)),
+                );
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        output.sort_unstable();
+        assert_eq!(output, expected, "budget={budget}");
+        assert_eq!(work.candidate_rows, unfiltered.len(), "budget={budget}");
+        fixture.assert_report(budget == 128 * 1024);
+    }
+}
+
+#[test]
+fn graph_hash_join_pair_filter_honors_limit_and_error_with_clean_release() {
+    for budget in [128 * 1024, 8 * 1024 * 1024] {
+        let fixture = Fixture::new(budget);
+        let mut input_source = source(3, 192, 256);
+        let mut emitted = 0usize;
+        let mut pair_filter =
+            |probe: &Binding, build: &Binding| Ok(probe.nodes["a"].id.0 < build.nodes["b"].id.0);
+        let result = execute_hash_join(
+            &plan(),
+            &mut input_source,
+            fixture.context(),
+            ExecutionLimit {
+                output_rows: Some(4),
+            },
+            Some(&mut pair_filter),
+            &mut |batch| {
+                emitted += batch.len();
+                Ok(BatchControl::Continue)
+            },
+        );
+        assert!(result.is_ok(), "budget={budget}");
+        assert_eq!(emitted, 4, "budget={budget}");
+        fixture.assert_released();
+
+        let fixture = Fixture::new(budget);
+        let mut input_source = source(3, 192, 256);
+        let mut calls = 0usize;
+        let mut failing_filter = |_: &Binding, _: &Binding| {
+            calls += 1;
+            if calls == 2 {
+                Err(HawDBError::Execution("pair filter failure".into()))
+            } else {
+                Ok(true)
+            }
+        };
+        let result = execute_hash_join(
+            &plan(),
+            &mut input_source,
+            fixture.context(),
+            ExecutionLimit::unlimited(),
+            Some(&mut failing_filter),
+            &mut |_| Ok(BatchControl::Continue),
+        );
+        assert!(result.is_err(), "budget={budget}");
         fixture.assert_released();
     }
 }
