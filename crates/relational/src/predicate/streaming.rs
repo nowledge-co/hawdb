@@ -293,7 +293,7 @@ enum StreamingPredicate {
         case_insensitive: bool,
         negated: bool,
         escape: SqlLikeEscape,
-        plan: AsciiLikePlan,
+        plan: LikePlan,
     },
     IsNull {
         column: Scalar,
@@ -301,16 +301,20 @@ enum StreamingPredicate {
     },
 }
 
-/// Pre-classified ASCII execution plan for a constant `LIKE`/`ILIKE` pattern.
+/// Pre-classified zero-allocation execution plan for a constant `LIKE`/`ILIKE` pattern.
 ///
-/// Only references offsets into the already-owned `pattern` string so binding
+/// Only references UTF-8 byte offsets into the already-owned `pattern` string so binding
 /// performs zero heap allocations and needs no query-memory-account charge.
-/// Any non-ASCII pattern, non-ASCII escape character, invalid trailing escape,
-/// non-`Text` pattern, or non-ASCII candidate row falls back to
-/// `hawdb_sql::sql_like_matches` so Unicode scalar `_` counting, Unicode case
-/// folding, and trailing-escape error precedence stay identical.
+/// - For case-sensitive `LIKE` (`case_insensitive == false`), UTF-8 self-synchronization
+///   makes exact byte/slice matching equivalent to scalar-character matching for all valid
+///   UTF-8 patterns, escapes, and candidate rows (`Exact`/`Prefix`/`Suffix`/`Contains`/
+///   `General`). Invalid trailing escapes still return `Fallback` so `NULL` and `Overflow`
+///   precedence stays unchanged.
+/// - For case-insensitive `ILIKE` (`case_insensitive == true`), pure ASCII patterns, escapes,
+///   and rows use ASCII byte slices; any non-ASCII pattern, escape, or candidate row falls
+///   back to `hawdb_sql::sql_like_matches` to preserve Unicode default case folding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AsciiLikePlan {
+enum LikePlan {
     Exact,
     Prefix {
         literal_len: u32,
@@ -322,24 +326,23 @@ enum AsciiLikePlan {
         literal_start: u32,
         literal_end: u32,
     },
-    GeneralAscii,
+    General,
     Fallback,
 }
 
-impl AsciiLikePlan {
-    fn compile(pattern: &RelationalValue, escape: SqlLikeEscape) -> Self {
+impl LikePlan {
+    fn compile(pattern: &RelationalValue, escape: SqlLikeEscape, case_insensitive: bool) -> Self {
         let RelationalValue::Text(pattern) = pattern else {
             return Self::Fallback;
         };
-        let escape_byte = match escape {
+        let escape_char = match escape {
             SqlLikeEscape::Disabled => None,
-            SqlLikeEscape::Character(ch) if ch.is_ascii() => Some(ch as u8),
-            SqlLikeEscape::Character(_) => return Self::Fallback,
+            SqlLikeEscape::Character(ch) => Some(ch),
         };
-        if !pattern.is_ascii() {
+        if case_insensitive && (!pattern.is_ascii() || escape_char.is_some_and(|ch| !ch.is_ascii()))
+        {
             return Self::Fallback;
         }
-        let bytes = pattern.as_bytes();
         let mut has_escape = false;
         let mut has_underscore = false;
         let mut has_pct = false;
@@ -347,43 +350,40 @@ impl AsciiLikePlan {
         let mut last_lit = 0usize;
         let mut saw_pct_after_lit = false;
         let mut split_lit = false;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if Some(b) == escape_byte {
-                if i + 1 >= bytes.len() {
+        let mut chars = pattern.char_indices();
+        while let Some((i, ch)) = chars.next() {
+            if Some(ch) == escape_char {
+                if chars.next().is_none() {
                     // Defer trailing-escape Semantic error to truth() so NULL
                     // and Overflow precedence stays unchanged.
                     return Self::Fallback;
                 }
                 has_escape = true;
-                i += 2;
                 continue;
             }
-            match b {
-                b'%' => {
+            match ch {
+                '%' => {
                     has_pct = true;
                     if first_lit.is_some() {
                         saw_pct_after_lit = true;
                     }
                 }
-                b'_' => has_underscore = true,
+                '_' => has_underscore = true,
                 _ => {
                     if saw_pct_after_lit {
                         split_lit = true;
                     } else if first_lit.is_none() {
                         first_lit = Some(i);
                     }
-                    last_lit = i + 1;
+                    last_lit = i + ch.len_utf8();
                 }
             }
-            i += 1;
         }
         if has_escape || has_underscore || split_lit {
-            return Self::GeneralAscii;
+            return Self::General;
         }
         let Some(start) = first_lit else {
-            // Empty pattern is Exact; one or more '%' matches any ASCII text.
+            // Empty pattern is Exact; one or more '%' matches any text.
             return if has_pct {
                 Self::Prefix { literal_len: 0 }
             } else {
@@ -394,10 +394,10 @@ impl AsciiLikePlan {
             return Self::Exact;
         }
         let (Ok(start_u32), Ok(end_u32)) = (u32::try_from(start), u32::try_from(last_lit)) else {
-            return Self::GeneralAscii;
+            return Self::General;
         };
         let has_leading = start > 0;
-        let has_trailing = last_lit < bytes.len();
+        let has_trailing = last_lit < pattern.len();
         match (has_leading, has_trailing) {
             (false, true) => Self::Prefix {
                 literal_len: end_u32,
@@ -420,62 +420,129 @@ impl AsciiLikePlan {
         escape: SqlLikeEscape,
         case_insensitive: bool,
     ) -> Option<bool> {
-        if matches!(self, Self::Fallback) || !value.is_ascii() {
+        if matches!(self, Self::Fallback) {
             return None;
+        }
+        if case_insensitive {
+            if !value.is_ascii() {
+                return None;
+            }
+            let vb = value.as_bytes();
+            let pb = pattern.as_bytes();
+            let matched = match self {
+                Self::Exact => vb.eq_ignore_ascii_case(pb),
+                Self::Prefix { literal_len } => {
+                    let prefix = &pb[..literal_len as usize];
+                    vb.len() >= prefix.len() && vb[..prefix.len()].eq_ignore_ascii_case(prefix)
+                }
+                Self::Suffix { literal_start } => {
+                    let suffix = &pb[literal_start as usize..];
+                    vb.len() >= suffix.len()
+                        && vb[vb.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                }
+                Self::Contains {
+                    literal_start,
+                    literal_end,
+                } => {
+                    let needle = &pb[literal_start as usize..literal_end as usize];
+                    needle.is_empty()
+                        || vb
+                            .windows(needle.len())
+                            .any(|window| window.eq_ignore_ascii_case(needle))
+                }
+                Self::General => {
+                    let escape_byte = match escape {
+                        SqlLikeEscape::Disabled => None,
+                        SqlLikeEscape::Character(ch) => Some(ch as u8),
+                    };
+                    general_ascii_like_matches(vb, pb, escape_byte, true)
+                }
+                Self::Fallback => return None,
+            };
+            return Some(matched);
         }
         let vb = value.as_bytes();
         let pb = pattern.as_bytes();
         let matched = match self {
-            Self::Exact => {
-                if case_insensitive {
-                    vb.eq_ignore_ascii_case(pb)
-                } else {
-                    vb == pb
-                }
-            }
-            Self::Prefix { literal_len } => {
-                let prefix = &pb[..literal_len as usize];
-                vb.len() >= prefix.len()
-                    && if case_insensitive {
-                        vb[..prefix.len()].eq_ignore_ascii_case(prefix)
-                    } else {
-                        vb.starts_with(prefix)
-                    }
-            }
-            Self::Suffix { literal_start } => {
-                let suffix = &pb[literal_start as usize..];
-                vb.len() >= suffix.len()
-                    && if case_insensitive {
-                        vb[vb.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-                    } else {
-                        vb.ends_with(suffix)
-                    }
-            }
+            Self::Exact => vb == pb,
+            Self::Prefix { literal_len } => vb.starts_with(&pb[..literal_len as usize]),
+            Self::Suffix { literal_start } => vb.ends_with(&pb[literal_start as usize..]),
             Self::Contains {
                 literal_start,
                 literal_end,
-            } => {
-                let needle = &pb[literal_start as usize..literal_end as usize];
-                if needle.is_empty() {
-                    true
-                } else if case_insensitive {
-                    vb.windows(needle.len())
-                        .any(|window| window.eq_ignore_ascii_case(needle))
-                } else {
-                    vb.windows(needle.len()).any(|window| window == needle)
-                }
-            }
-            Self::GeneralAscii => {
-                let escape_byte = match escape {
+            } => value.contains(&pattern[literal_start as usize..literal_end as usize]),
+            Self::General => {
+                let escape_char = match escape {
                     SqlLikeEscape::Disabled => None,
-                    SqlLikeEscape::Character(ch) => Some(ch as u8),
+                    SqlLikeEscape::Character(ch) => Some(ch),
                 };
-                general_ascii_like_matches(vb, pb, escape_byte, case_insensitive)
+                if pattern.is_ascii()
+                    && value.is_ascii()
+                    && escape_char.is_none_or(|ch| ch.is_ascii())
+                {
+                    general_ascii_like_matches(vb, pb, escape_char.map(|ch| ch as u8), false)
+                } else {
+                    general_utf8_like_matches(value, pattern, escape_char)
+                }
             }
             Self::Fallback => return None,
         };
         Some(matched)
     }
+}
+
+#[inline]
+fn next_utf8_char(s: &str, byte_index: usize) -> Option<(char, usize)> {
+    let ch = s[byte_index..].chars().next()?;
+    Some((ch, ch.len_utf8()))
+}
+
+fn general_utf8_like_matches(value: &str, pattern: &str, escape: Option<char>) -> bool {
+    let mut vi = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_vi = 0usize;
+    while let Some((v_ch, v_len)) = next_utf8_char(value, vi) {
+        if let Some((p_ch, p_len)) = next_utf8_char(pattern, pi) {
+            if Some(p_ch) == escape {
+                // Guaranteed a character follows because trailing escape returned Fallback.
+                if let Some((esc_ch, esc_len)) = next_utf8_char(pattern, pi + p_len)
+                    && v_ch == esc_ch
+                {
+                    vi += v_len;
+                    pi += p_len + esc_len;
+                    continue;
+                }
+            } else if p_ch == '%' {
+                star_pi = Some(pi);
+                star_vi = vi;
+                pi += p_len;
+                continue;
+            } else if p_ch == '_' || v_ch == p_ch {
+                vi += v_len;
+                pi += p_len;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            let Some((_, step)) = next_utf8_char(value, star_vi) else {
+                return false;
+            };
+            star_vi += step;
+            vi = star_vi;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while let Some((p_ch, p_len)) = next_utf8_char(pattern, pi) {
+        if p_ch == '%' && Some(p_ch) != escape {
+            pi += p_len;
+        } else {
+            break;
+        }
+    }
+    pi == pattern.len()
 }
 
 #[inline]
@@ -677,7 +744,7 @@ impl StreamingPredicate {
                         }
                     }
                 }
-                let plan = AsciiLikePlan::compile(&pattern, *escape);
+                let plan = LikePlan::compile(&pattern, *escape, *case_insensitive);
                 Ok(Self::Like {
                     left,
                     pattern,
@@ -1521,28 +1588,86 @@ mod tests {
     #[test]
     fn ascii_like_plan_matches_sql_like_matches_across_edge_cases() {
         let patterns = [
-            ("", AsciiLikePlan::Exact),
-            ("abc", AsciiLikePlan::Exact),
-            ("%", AsciiLikePlan::Prefix { literal_len: 0 }),
-            ("%%%", AsciiLikePlan::Prefix { literal_len: 0 }),
-            ("pre%", AsciiLikePlan::Prefix { literal_len: 3 }),
-            ("pre%%", AsciiLikePlan::Prefix { literal_len: 3 }),
-            ("%suf", AsciiLikePlan::Suffix { literal_start: 1 }),
-            ("%%suf", AsciiLikePlan::Suffix { literal_start: 2 }),
+            ("", LikePlan::Exact, LikePlan::Exact),
+            ("abc", LikePlan::Exact, LikePlan::Exact),
+            (
+                "%",
+                LikePlan::Prefix { literal_len: 0 },
+                LikePlan::Prefix { literal_len: 0 },
+            ),
+            (
+                "%%%",
+                LikePlan::Prefix { literal_len: 0 },
+                LikePlan::Prefix { literal_len: 0 },
+            ),
+            (
+                "pre%",
+                LikePlan::Prefix { literal_len: 3 },
+                LikePlan::Prefix { literal_len: 3 },
+            ),
+            (
+                "pre%%",
+                LikePlan::Prefix { literal_len: 3 },
+                LikePlan::Prefix { literal_len: 3 },
+            ),
+            (
+                "%suf",
+                LikePlan::Suffix { literal_start: 1 },
+                LikePlan::Suffix { literal_start: 1 },
+            ),
+            (
+                "%%suf",
+                LikePlan::Suffix { literal_start: 2 },
+                LikePlan::Suffix { literal_start: 2 },
+            ),
             (
                 "%mid%",
-                AsciiLikePlan::Contains {
+                LikePlan::Contains {
+                    literal_start: 1,
+                    literal_end: 4,
+                },
+                LikePlan::Contains {
                     literal_start: 1,
                     literal_end: 4,
                 },
             ),
-            ("a%b%c", AsciiLikePlan::GeneralAscii),
-            ("item_02%", AsciiLikePlan::GeneralAscii),
-            ("a\\%b", AsciiLikePlan::GeneralAscii),
-            ("a\\_b", AsciiLikePlan::GeneralAscii),
-            ("a\\\\b", AsciiLikePlan::GeneralAscii),
-            ("value\\", AsciiLikePlan::Fallback),
-            ("%ß%", AsciiLikePlan::Fallback),
+            ("a%b%c", LikePlan::General, LikePlan::General),
+            ("item_02%", LikePlan::General, LikePlan::General),
+            ("a\\%b", LikePlan::General, LikePlan::General),
+            ("a\\_b", LikePlan::General, LikePlan::General),
+            ("a\\\\b", LikePlan::General, LikePlan::General),
+            ("value\\", LikePlan::Fallback, LikePlan::Fallback),
+            (
+                "%ß%",
+                LikePlan::Contains {
+                    literal_start: 1,
+                    literal_end: 3,
+                },
+                LikePlan::Fallback,
+            ),
+            (
+                "北京%",
+                LikePlan::Prefix { literal_len: 6 },
+                LikePlan::Fallback,
+            ),
+            (
+                "%东京",
+                LikePlan::Suffix { literal_start: 1 },
+                LikePlan::Fallback,
+            ),
+            (
+                "%café%",
+                LikePlan::Contains {
+                    literal_start: 1,
+                    literal_end: 6,
+                },
+                LikePlan::Fallback,
+            ),
+            ("café", LikePlan::Exact, LikePlan::Fallback),
+            ("café_latte", LikePlan::General, LikePlan::Fallback),
+            ("a%北京%b", LikePlan::General, LikePlan::Fallback),
+            ("🦀%🚀", LikePlan::General, LikePlan::Fallback),
+            ("Straße", LikePlan::Exact, LikePlan::Fallback),
         ];
         let values = [
             "",
@@ -1550,7 +1675,9 @@ mod tests {
             "ABC",
             "pre",
             "prefix",
+            "prefix_北京",
             "PRE_FIX",
+            "PRE_北京",
             "suf",
             "xxsuf",
             "XXSUF",
@@ -1567,7 +1694,9 @@ mod tests {
             "a%b",
             "a_b",
             "a\\b",
+            "a§b",
             "value\\",
+            "bad§",
             "Straße",
             "STRASSE",
             "ß",
@@ -1577,6 +1706,17 @@ mod tests {
             "é",
             "aé",
             "aéb",
+            "café",
+            "my café latte",
+            "café_latte",
+            "caféXlatte",
+            "北京欢迎你",
+            "欢迎来到北京",
+            "欢迎到东京",
+            "aXX北京YYb",
+            "🦀middle🚀",
+            "🦀🚀",
+            "🦀a",
         ];
         let escapes = [
             SqlLikeEscape::Character('\\'),
@@ -1587,13 +1727,15 @@ mod tests {
             SqlLikeEscape::Character('§'),
         ];
 
-        for (pattern, expected_default_plan) in patterns {
+        for (pattern, expected_cs_plan, expected_ci_plan) in patterns {
             let rel_pat = RelationalValue::Text(pattern.to_string());
-            let default_plan = AsciiLikePlan::compile(&rel_pat, SqlLikeEscape::Character('\\'));
-            assert_eq!(default_plan, expected_default_plan, "pattern={pattern:?}");
+            let cs_plan = LikePlan::compile(&rel_pat, SqlLikeEscape::Character('\\'), false);
+            assert_eq!(cs_plan, expected_cs_plan, "cs pattern={pattern:?}");
+            let ci_plan = LikePlan::compile(&rel_pat, SqlLikeEscape::Character('\\'), true);
+            assert_eq!(ci_plan, expected_ci_plan, "ci pattern={pattern:?}");
             for escape in escapes {
-                let plan = AsciiLikePlan::compile(&rel_pat, escape);
                 for case_insensitive in [false, true] {
+                    let plan = LikePlan::compile(&rel_pat, escape, case_insensitive);
                     for value in values {
                         let expected =
                             hawdb_sql::sql_like_matches(value, pattern, escape, case_insensitive);
@@ -1621,41 +1763,55 @@ mod tests {
             }
         }
 
-        // Trailing escape must preserve NULL and Overflow precedence in truth().
+        // Trailing escape (ASCII and multi-byte) must preserve NULL/Overflow precedence.
         let schema = test_schema();
-        let pred = parse_predicate("tag LIKE 'bad\\'");
-        let bound = BoundStreamingPredicate::bind(&pred, &[], &schema, "items", "items").unwrap();
-        assert_eq!(
-            bound.truth_with(&|_| Ok(RelationalValueRef::Null)).unwrap(),
-            None
-        );
-        assert!(std::mem::size_of::<AsciiLikePlan>() <= 16);
-        let overflow_err = bound
-            .truth_with(&|_| {
-                Ok(RelationalValueRef::Overflow(
-                    hawdb_storage::relational::RelationalOverflowRef {
-                        digest: hawdb_integrity::Sha256Digest::from_bytes([0xab; 32]),
-                        scalar_type: RelationalScalarType::Text,
-                        compressed_bytes: 16,
-                        uncompressed_bytes: 100,
-                    },
-                ))
-            })
-            .unwrap_err();
-        assert!(matches!(overflow_err, HawDBError::Execution(_)));
-        let text_err = bound
-            .truth_with(&|_| Ok(RelationalValueRef::Text("abc")))
-            .unwrap_err();
-        assert!(matches!(text_err, HawDBError::Semantic(_)));
+        for sql in ["tag LIKE 'bad\\'", "tag LIKE 'bad§' ESCAPE '§'"] {
+            let pred = parse_predicate(sql);
+            let bound =
+                BoundStreamingPredicate::bind(&pred, &[], &schema, "items", "items").unwrap();
+            assert_eq!(
+                bound.truth_with(&|_| Ok(RelationalValueRef::Null)).unwrap(),
+                None,
+                "sql={sql}"
+            );
+            let overflow_err = bound
+                .truth_with(&|_| {
+                    Ok(RelationalValueRef::Overflow(
+                        hawdb_storage::relational::RelationalOverflowRef {
+                            digest: hawdb_integrity::Sha256Digest::from_bytes([0xab; 32]),
+                            scalar_type: RelationalScalarType::Text,
+                            compressed_bytes: 16,
+                            uncompressed_bytes: 100,
+                        },
+                    ))
+                })
+                .unwrap_err();
+            assert!(
+                matches!(overflow_err, HawDBError::Execution(_)),
+                "sql={sql}"
+            );
+            let text_err = bound
+                .truth_with(&|_| Ok(RelationalValueRef::Text("abc")))
+                .unwrap_err();
+            assert!(matches!(text_err, HawDBError::Semantic(_)), "sql={sql}");
+        }
+        assert!(std::mem::size_of::<LikePlan>() <= 16);
 
-        // Non-ASCII escape char, NOT LIKE, and multi-byte '_' counting.
+        // Non-ASCII escape char, NOT LIKE, multi-byte '_' counting, and ILIKE fallback.
         for (sql, value, expected) in [
             ("tag LIKE 'a§%b' ESCAPE '§'", "a%b", Some(true)),
             ("tag LIKE 'a§%b' ESCAPE '§'", "axb", Some(false)),
+            ("tag LIKE 'a§_b' ESCAPE '§'", "a_b", Some(true)),
+            ("tag LIKE 'a§_b' ESCAPE '§'", "axb", Some(false)),
+            ("tag LIKE 'a§§b' ESCAPE '§'", "a§b", Some(true)),
             ("tag NOT LIKE 'pre%'", "prefix", Some(false)),
             ("tag NOT LIKE 'pre%'", "other", Some(true)),
+            ("tag NOT LIKE '%北京%'", "你好北京世界", Some(false)),
+            ("tag NOT LIKE '%北京%'", "你好上海世界", Some(true)),
             ("tag LIKE '_'", "ß", Some(true)),
             ("tag LIKE '__'", "ß", Some(false)),
+            ("tag LIKE 'caf_'", "café", Some(true)),
+            ("tag LIKE 'caf__'", "café", Some(false)),
             ("tag ILIKE 'kelvin_'", "KelvinK", Some(true)),
             ("tag ILIKE 's'", "ſ", Some(true)),
             ("tag ILIKE '%STRASSE%'", "Straße", Some(true)),
