@@ -396,6 +396,9 @@ fn in_memory_build_drain_retains_vec_and_hashmap_capacity_in_shared_ledger_until
     let InMemoryHashJoinBuild {
         mut table,
         table_capacity_charge,
+        mut build_rows,
+        mut dup_buckets,
+        dup_buckets_outer_charge,
         mut tracker,
         ..
     } = build;
@@ -404,6 +407,12 @@ fn in_memory_build_drain_retains_vec_and_hashmap_capacity_in_shared_ledger_until
     assert!(
         join.current_tracked_bytes() > 0,
         "spill writer must reserve tracked memory before containers are freed"
+    );
+
+    let rows_capacity_charge = build_rows.capacity_charge;
+    assert!(
+        rows_capacity_charge >= build_rows.required_capacity_charge(),
+        "chunked arena capacity must stay fully charged"
     );
 
     let mut combined_peak = tracker
@@ -418,26 +427,63 @@ fn in_memory_build_drain_retains_vec_and_hashmap_capacity_in_shared_ledger_until
                 capacity_charge,
             } => (buckets, capacity_charge),
         };
-        for mut bucket in buckets {
+        for bucket in buckets {
             let hash = relational_hash_join_hash(&bucket.key);
             drop(bucket.key);
             tracker.release(bucket.key_charge);
-            let bucket_vec_cap = bucket.vec_capacity_charge;
-            assert!(
-                bucket_vec_cap >= bucket.rows.capacity().saturating_mul(BUCKET_ROW_SLOT_BYTES),
-                "bucket vec capacity must stay fully charged"
-            );
-            for (row, row_payload_charge) in bucket.rows.drain(..) {
+            if bucket.row_tag == DUP_VEC_TAG {
+                let dup = &mut dup_buckets[bucket.row_ref as usize];
+                let bucket_vec_cap = dup.capacity_charge;
+                assert!(
+                    bucket_vec_cap >= dup.rows.capacity().saturating_mul(BUCKET_ROW_SLOT_BYTES),
+                    "dup bucket vec capacity must stay fully charged"
+                );
+                for (row, row_payload_charge) in dup.rows.drain(..) {
+                    drop(row);
+                    tracker.release(row_payload_charge);
+                    assert!(
+                        tracker.used_bytes
+                            >= bucket_vec_cap
+                                .saturating_add(dup_buckets_outer_charge)
+                                .saturating_add(rows_capacity_charge)
+                                .saturating_add(table_capacity_charge),
+                        "container capacity released while Vec/arena/HashMap still live"
+                    );
+                    join.push_build(AdmittedHashJoinRecord {
+                        hash,
+                        binding: ExecutorBinding::scalar(
+                            HASH_JOIN_SPILL_BINDING_NAME,
+                            Value::Binary(vec![drained_rows as u8; 48]),
+                        ),
+                    })
+                    .unwrap();
+                    drained_rows += 1;
+                    combined_peak = combined_peak.max(
+                        tracker
+                            .used_bytes
+                            .saturating_add(join.current_tracked_bytes()),
+                    );
+                    assert!(
+                        ledger.snapshot().used_bytes <= blocking_budget,
+                        "live shared ledger {} exceeded blocking budget {}",
+                        ledger.snapshot().used_bytes,
+                        blocking_budget
+                    );
+                }
+                dup.capacity_charge = 0;
+                dup.rows = Vec::new();
+                tracker.release(bucket_vec_cap);
+            } else {
+                let entry = build_rows.entry_mut(bucket.row_ref);
+                let row_payload_charge = entry.payload_or_next_free;
+                let row = entry.row.take().expect("live build row entry");
                 drop(row);
                 tracker.release(row_payload_charge);
-                // Both this bucket's Vec capacity and the HashMap table capacity
-                // must remain charged in tracker and shared ledger while live.
                 assert!(
-                    tracker.used_bytes >= bucket_vec_cap.saturating_add(table_capacity_charge),
-                    "container capacity released while Vec/HashMap still live: used={} vec_cap={} table_cap={}",
-                    tracker.used_bytes,
-                    bucket_vec_cap,
-                    table_capacity_charge
+                    tracker.used_bytes
+                        >= rows_capacity_charge
+                            .saturating_add(dup_buckets_outer_charge)
+                            .saturating_add(table_capacity_charge)
                 );
                 join.push_build(AdmittedHashJoinRecord {
                     hash,
@@ -460,13 +506,26 @@ fn in_memory_build_drain_retains_vec_and_hashmap_capacity_in_shared_ledger_until
                     blocking_budget
                 );
             }
-            drop(bucket.rows);
-            tracker.release(bucket_vec_cap);
-            assert!(tracker.used_bytes >= table_capacity_charge);
+            assert!(
+                tracker.used_bytes
+                    >= rows_capacity_charge
+                        .saturating_add(dup_buckets_outer_charge)
+                        .saturating_add(table_capacity_charge)
+            );
         }
         tracker.release(collision_cap);
     }
     assert_eq!(drained_rows, inserted);
+    assert_eq!(
+        tracker.used_bytes,
+        table_capacity_charge
+            .saturating_add(rows_capacity_charge)
+            .saturating_add(dup_buckets_outer_charge)
+    );
+    drop(dup_buckets);
+    tracker.release(dup_buckets_outer_charge);
+    drop(build_rows);
+    tracker.release(rows_capacity_charge);
     assert_eq!(tracker.used_bytes, table_capacity_charge);
     drop(table);
     tracker.release(table_capacity_charge);
@@ -753,8 +812,8 @@ fn borrowed_build_key_matches_owned_hash_charges_collision_and_spill() {
         .reserve_build_slot(forced_hash, &b1, row_payload, None)
         .unwrap()
     {
-        BuildSlot::Ready(rows) => rows.push((empty_row.clone(), row_payload)),
         BuildSlot::Spill(_) => panic!("unexpected spill on first insert"),
+        ready => ready.store(empty_row.clone(), row_payload),
     }
     let first_delta = build.tracker.used_bytes - tracked_before;
     let (c1_expected, idx1) = build.inspect_build_entry(forced_hash, &b1, &empty_row);
@@ -762,17 +821,21 @@ fn borrowed_build_key_matches_owned_hash_charges_collision_and_spill() {
     assert_eq!(c1_expected.key, 0);
     assert!(first_delta >= relational_key_memory_bytes(&k1) + row_payload);
 
-    // Duplicate hit on b1: key charge MUST be 0, reuses bucket in-place.
+    // Duplicate hit on b1: promotes to dup_buckets, key charge MUST be 0, and
+    // releases the emptied arena chunk buffer immediately.
+    let arena_cap_before_dup = build.build_rows.capacity_charge;
     let tracked_before_dup = build.tracker.used_bytes;
     match build
         .reserve_build_slot(forced_hash, &b1, row_payload, None)
         .unwrap()
     {
-        BuildSlot::Ready(rows) => rows.push((empty_row.clone(), row_payload)),
         BuildSlot::Spill(_) => panic!("unexpected spill on duplicate insert"),
+        ready => ready.store(empty_row.clone(), row_payload),
     }
-    let dup_delta = build.tracker.used_bytes - tracked_before_dup;
+    let dup_delta = build.tracker.used_bytes + arena_cap_before_dup - tracked_before_dup;
     assert_eq!(dup_delta, c1_expected.total());
+    assert_eq!(build.build_rows.live_len, 0);
+    assert_eq!(build.build_rows.capacity_charge, 0);
 
     // Colliding distinct key b2 at same hash: new bucket, full key + collision charge.
     let (c2_expected, idx2) = build.inspect_build_entry(forced_hash, &b2, &empty_row);
@@ -784,8 +847,8 @@ fn borrowed_build_key_matches_owned_hash_charges_collision_and_spill() {
         .reserve_build_slot(forced_hash, &b2, row_payload, None)
         .unwrap()
     {
-        BuildSlot::Ready(rows) => rows.push((empty_row.clone(), row_payload)),
         BuildSlot::Spill(_) => panic!("unexpected spill on colliding insert"),
+        ready => ready.store(empty_row.clone(), row_payload),
     }
     assert_eq!(
         build.tracker.used_bytes - tracked_before_col,
@@ -800,8 +863,8 @@ fn borrowed_build_key_matches_owned_hash_charges_collision_and_spill() {
         .reserve_build_slot(forced_hash, &b2, row_payload, None)
         .unwrap()
     {
-        BuildSlot::Ready(rows) => rows.push((empty_row, row_payload)),
         BuildSlot::Spill(_) => panic!("unexpected spill on collided duplicate insert"),
+        ready => ready.store(empty_row, row_payload),
     }
     assert_eq!(build.input_rows, 4);
 
@@ -817,8 +880,152 @@ fn borrowed_build_key_matches_owned_hash_charges_collision_and_spill() {
         .unwrap()
     {
         BuildSlot::Spill(owned) => assert_eq!(owned, k1),
-        BuildSlot::Ready(_) => panic!("expected spill with 1-byte budget"),
+        _ => panic!("expected spill with 1-byte budget"),
     }
     assert!(tiny_build.table.is_empty());
     assert_eq!(tiny_build.input_rows, 0);
+    assert_eq!(tiny_build.build_rows.len, 0);
+}
+
+#[test]
+fn chunked_build_row_arena_layout_niche_and_duplicate_insertion_order() {
+    use super::*;
+    use crate::query::{BoundRow, BoundRowBindings};
+    use hawdb_storage::relational::{RelationalKey, RelationalValue};
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(
+            std::mem::size_of::<Option<BoundRow<'_>>>(),
+            std::mem::size_of::<BoundRow<'_>>()
+        );
+        assert_eq!(
+            std::mem::size_of::<BuildRowEntry<'_>>(),
+            BUCKET_ROW_SLOT_BYTES
+        );
+        assert_eq!(std::mem::size_of::<KeyedBuildBucket>(), 40);
+        assert_eq!(std::mem::size_of::<HashJoinSlot>(), 40);
+    }
+
+    // Verify progressive chunk mapping [4, 4, 8, 16, 32, 64, 64, ...] is
+    // strictly bijective and allocates 704 slots in 15 chunks for 700 rows.
+    let mut expected_chunk = 0usize;
+    let mut expected_slot = 0usize;
+    for idx in 0..1024_u32 {
+        assert_eq!(locate_row(idx), (expected_chunk, expected_slot));
+        expected_slot += 1;
+        if expected_slot == chunk_capacity(expected_chunk) {
+            expected_chunk += 1;
+            expected_slot = 0;
+        }
+    }
+    assert_eq!(locate_row(699), (14, 59));
+    let total_700: usize = (0..15).map(chunk_capacity).sum();
+    assert_eq!(total_700, 704);
+
+    // Build rows across chunk boundaries (> 64 rows) sharing duplicate keys
+    // interleaved with distinct keys; verify strict insertion order, intrusive
+    // freelist reuse, and exact chunked-arena capacity charging.
+    let mem_cfg = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(mem_cfg.query_memory_bytes);
+    let mut build = InMemoryHashJoinBuild::new(&mem_cfg, &ledger);
+    let mut expected_by_key: Vec<Vec<usize>> = vec![Vec::new(); 4];
+    for seq in 0..140_usize {
+        let k = seq % 4;
+        let key = RelationalKey(vec![RelationalValue::BigInt(k as i64)]);
+        let bkey = BuildJoinKey::One(&key.0[0]);
+        let hash = build.hash_build_key(&bkey);
+        let row = BoundRow {
+            bindings: BoundRowBindings::new(),
+        };
+        match build.reserve_build_slot(hash, &bkey, seq, None).unwrap() {
+            BuildSlot::Spill(_) => panic!("unexpected spill at seq {seq}"),
+            ready => ready.store(row, seq),
+        }
+        expected_by_key[k].push(seq);
+        assert!(build.build_rows.capacity_charge >= build.build_rows.required_capacity_charge());
+    }
+    // All 4 keys promoted to contiguous `dup_buckets`, so arena released itself cleanly.
+    assert_eq!(build.build_rows.live_len, 0);
+    assert_eq!(build.build_rows.capacity_charge, 0);
+    for (k, expected) in expected_by_key.iter().enumerate() {
+        let key = RelationalKey(vec![RelationalValue::BigInt(k as i64)]);
+        let bkey = BuildJoinKey::One(&key.0[0]);
+        let hash = build.hash_build_key(&bkey);
+        let bucket = match build.table.get(&hash).expect("bucket present") {
+            HashJoinSlot::Single(bucket) => bucket,
+            HashJoinSlot::Collided { buckets, .. } => buckets
+                .iter()
+                .find(|b| b.key.matches_relational_key(&key))
+                .expect("collided bucket present"),
+        };
+        assert_eq!(bucket.row_tag, DUP_VEC_TAG);
+        let observed: Vec<usize> = build.dup_buckets[bucket.row_ref as usize]
+            .rows
+            .iter()
+            .map(|(_, payload)| *payload)
+            .collect();
+        assert_eq!(&observed, expected, "insertion order mismatch for key {k}");
+    }
+
+    // Small build table (<= 8 rows) and duplicate-key SQL end-to-end order/parity.
+    let mut state = RelationalState::default();
+    state = apply_sql(
+        state,
+        "CREATE TABLE ord_l (id BIGINT PRIMARY KEY, k BIGINT NOT NULL)",
+    );
+    state = apply_sql(
+        state,
+        "CREATE TABLE ord_r (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, seq BIGINT NOT NULL)",
+    );
+    let l_vals: Vec<String> = (0..6_i64).map(|k| format!("({k}, {k})")).collect();
+    state = apply_sql(
+        state,
+        &format!("INSERT INTO ord_l (id, k) VALUES {}", l_vals.join(", ")),
+    );
+    let mut r_vals = Vec::new();
+    for seq in 0..80_i64 {
+        r_vals.push(format!("({seq}, {}, {seq})", seq % 6));
+    }
+    state = apply_sql(
+        state,
+        &format!(
+            "INSERT INTO ord_r (id, k, seq) VALUES {}",
+            r_vals.join(", ")
+        ),
+    );
+    let sql = "SELECT l.id AS lid, r.seq AS rid FROM ord_l AS l INNER JOIN ord_r AS r ON r.k = l.k";
+    let fast = run_join(&state, sql, &ExecutionMemoryConfig::default());
+    assert_eq!(fast.rows.len(), 80);
+    assert!(fast
+        .operator_cardinality_profiles
+        .iter()
+        .any(|p| p.operator == RelationalOperatorKind::HashJoin));
+    // Verify per-key duplicate rows arrived in strict insertion order.
+    let mut seen_by_key: Vec<Vec<i64>> = vec![Vec::new(); 6];
+    for row in &fast.rows {
+        let (Value::Int(k), Value::Int(seq)) = (&row["lid"], &row["rid"]) else {
+            panic!("expected int values");
+        };
+        seen_by_key[*k as usize].push(*seq);
+    }
+    for (k, seqs) in seen_by_key.iter().enumerate() {
+        let expected: Vec<i64> = (0..80_i64).filter(|s| s % 6 == k as i64).collect();
+        assert_eq!(seqs, &expected);
+    }
+
+    // Overflow guard: a full arena cleanly transitions to Spill without mutating state.
+    let mut full_build = InMemoryHashJoinBuild::new(&mem_cfg, &ledger);
+    full_build.build_rows.len = NONE_ROW as usize;
+    let overflow_key = RelationalKey(vec![RelationalValue::BigInt(99)]);
+    let overflow_bkey = BuildJoinKey::One(&overflow_key.0[0]);
+    match full_build
+        .reserve_build_slot(123, &overflow_bkey, 8, None)
+        .unwrap()
+    {
+        BuildSlot::Spill(owned) => assert_eq!(owned, overflow_key),
+        _ => panic!("expected spill when arena reaches u32::MAX"),
+    }
+    assert!(full_build.table.is_empty());
+    assert_eq!(full_build.input_rows, 0);
 }

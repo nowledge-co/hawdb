@@ -123,6 +123,10 @@ enum CursorBackend {
     #[cfg(feature = "vector-search")]
     ApproximateDiskAnn {
         layer_cursors: Vec<LayerDiskAnnCursor>,
+        /// Round-robin starting layer offset rotated across disk pulls so
+        /// small `batch_size` values (including `batch_size = 1`) interleave
+        /// fairly across multiple disk layers without starving newer delta layers.
+        next_layer_idx: usize,
         /// Eligible overlay candidates stored in reverse rank order (worst
         /// first, best at the tail) so `next_batch` drains incrementally by
         /// `batch_size` via `pop()` without shifting or full-buffer draining.
@@ -645,6 +649,7 @@ impl SearchOutOfCoreReader {
                 policy_epoch: options.policy_epoch,
                 backend: CursorBackend::ApproximateDiskAnn {
                     layer_cursors,
+                    next_layer_idx: 0,
                     overlay_pending,
                     query_embedding: query_embedding.to_vec(),
                     metric,
@@ -744,6 +749,7 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
             #[cfg(feature = "vector-search")]
             CursorBackend::ApproximateDiskAnn {
                 layer_cursors,
+                next_layer_idx,
                 overlay_pending,
                 query_embedding,
                 metric,
@@ -811,8 +817,7 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                     }
                 }
 
-                let remaining_batch = batch_size.saturating_sub(batch.len());
-                let query_scorer = if remaining_batch > 0 && !hit_mem_budget {
+                let query_scorer = if batch.len() < batch_size && !hit_mem_budget {
                     Some(
                         VectorRelevanceQuery::with_work(query_embedding, *metric, || {
                             task_context.map_or(Ok(()), crate::build_control::checkpoint)
@@ -830,10 +835,27 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                 let mut total_expanded = 0usize;
                 let mut total_comparisons = 0usize;
 
-                for idx in 0..layer_cursors.len() {
+                let layer_count = layer_cursors.len();
+                let start_layer = if layer_count > 0 {
+                    *next_layer_idx % layer_count
+                } else {
+                    0
+                };
+                let mut active_layers_remaining = layer_cursors
+                    .iter()
+                    .filter(|lc| {
+                        lc.status
+                            == hawdb_vector_projection::diskann::DiskAnnCursorBatchStatus::MoreAvailable
+                    })
+                    .count();
+                let mut pulled_any_layer = false;
+
+                for step in 0..layer_count {
                     if let Some(task) = task_context {
                         crate::build_control::checkpoint(task)?;
                     }
+                    let idx = (start_layer + step) % layer_count;
+                    let remaining_batch = batch_size.saturating_sub(batch.len());
                     let other_layers_bytes: usize = layer_cursors
                         .iter()
                         .enumerate()
@@ -871,6 +893,14 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         continue;
                     }
 
+                    // Fair-share pull limit across active disk layers: strictly
+                    // `<= remaining_batch` so aggregate emitted candidates never
+                    // exceed `batch_size`, while giving every active layer a
+                    // slice whenever `remaining_batch >= active_layers_remaining`.
+                    let layer_pull_limit = remaining_batch.div_ceil(active_layers_remaining.max(1));
+                    active_layers_remaining = active_layers_remaining.saturating_sub(1);
+                    pulled_any_layer = true;
+
                     // Enforce the shared effective working-memory budget before
                     // advancing this layer's frontier so aggregate concurrent
                     // memory across all open layers + live overlay stays within
@@ -887,7 +917,7 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                         .next_diskann_resumable_batch(
                             &mut lc.cursor,
                             &self.snapshot_fingerprint,
-                            remaining_batch,
+                            layer_pull_limit,
                             task_context,
                         )
                         .expect("checked DiskANN projection")
@@ -1001,6 +1031,10 @@ impl SearchOutOfCoreResumableVectorCursor<'_> {
                             });
                         }
                     }
+                }
+
+                if pulled_any_layer && layer_count > 1 {
+                    *next_layer_idx = (start_layer + 1) % layer_count;
                 }
 
                 // Order within the batch deterministically by
@@ -2073,5 +2107,151 @@ mod tests {
                 b.candidates[0].id
             );
         }
+    }
+
+    #[test]
+    fn two_disjoint_disk_layers_with_batch_size_one_enforce_callback_width_and_exhaust_all_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-cursor-two-layer-bs1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let dim = 16usize;
+        let per_layer = 24usize;
+        let make_emb = |idx: usize| {
+            let mut emb = vec![0.0_f32; dim];
+            let angle = (idx as f64 / (per_layer * 2) as f64) * std::f64::consts::FRAC_PI_2 * 0.8;
+            emb[0] = angle.cos() as f32;
+            emb[1] = angle.sin() as f32;
+            emb[2 + (idx % (dim - 2))] = 0.05;
+            let norm: f64 = emb
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                .sqrt();
+            for x in &mut emb {
+                *x = (f64::from(*x) / norm) as f32;
+            }
+            emb
+        };
+
+        let mut expected_ids = BTreeSet::new();
+        let mut layer0_docs = Vec::with_capacity(per_layer);
+        for i in 0..per_layer {
+            let id = format!("memory:l0_{i:02}");
+            expected_ids.insert(id.clone());
+            layer0_docs.push(SearchDocument {
+                id,
+                title: String::new(),
+                content: format!("layer0 doc {i}"),
+                embedding: Some(make_emb(i)),
+                metadata: BTreeMap::new(),
+            });
+        }
+        layer0_docs.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let build_opts = SearchOutOfCoreGenerationBuildOptions::default();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&dir, build_opts.clone())
+            .unwrap()
+            .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in layer0_docs {
+            writer.push(doc).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let base_reader = SearchOutOfCoreReader::open(&dir).unwrap();
+        let layer1_upserts: Vec<SearchProjectionRow> = (0..per_layer)
+            .map(|i| {
+                expected_ids.insert(format!("memory:l1_{i:02}"));
+                SearchProjectionRow {
+                    kind: SearchProjectionKind::Memory,
+                    external_id: format!("l1_{i:02}"),
+                    title: String::new(),
+                    body: format!("layer1 doc {i}"),
+                    embedding: Some(make_emb(per_layer + i)),
+                    source_id: None,
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect();
+        SearchOutOfCoreGenerationUpdate::prepare(
+            &base_reader,
+            SearchProjectionDelta {
+                upserts: layer1_upserts,
+                source_graph_commit_epoch: Some(2),
+                ..Default::default()
+            },
+            build_opts,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+
+        let reader = SearchOutOfCoreReader::open(&dir).unwrap();
+        assert_eq!(reader.segments.len(), 2);
+
+        let mut query = vec![0.0_f32; dim];
+        query[0] = 1.0;
+
+        let mut cursor = reader
+            .open_resumable_vector_cursor(
+                None,
+                &query,
+                ResumableVectorCursorOptions {
+                    exact: false,
+                    batch_size: 1,
+                    max_batches: 256,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            cursor.stats().mode,
+            ResumableVectorScanMode::ApproximateBestFirst
+        );
+
+        let mut callback_calls = 0usize;
+        let mut max_callback_width = 0usize;
+        let mut seen_in_callbacks = BTreeSet::new();
+        let result = cursor
+            .collect_with_batched_residual(None, per_layer * 4, 0, None, |batch| {
+                callback_calls += 1;
+                max_callback_width = max_callback_width.max(batch.len());
+                assert!(
+                    batch.len() <= 1,
+                    "batch_size=1 must deliver at most 1 candidate per residual callback across multiple disk layers, got {}",
+                    batch.len()
+                );
+                for cand in batch {
+                    assert!(
+                        seen_in_callbacks.insert(cand.id.clone()),
+                        "duplicate candidate emitted: {}",
+                        cand.id
+                    );
+                }
+                Ok(vec![true; batch.len()])
+            })
+            .unwrap();
+
+        assert_eq!(result.status, ResumableVectorCursorStatus::Exhausted);
+        assert_eq!(max_callback_width, 1);
+        assert_eq!(callback_calls, expected_ids.len());
+        let actual_ids: BTreeSet<String> = result.hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(actual_ids, expected_ids);
+        assert_eq!(seen_in_callbacks, expected_ids);
     }
 }

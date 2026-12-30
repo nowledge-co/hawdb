@@ -16,10 +16,133 @@ use super::*;
 use crate::graph_index::RelIdPropertyPostingList;
 use crate::read_view::{AdmittedKeySet, GraphReadAllocation};
 
-pub(super) struct AdmittedRelationshipCandidates {
-    pub(super) ids: AdmittedKeySet<RelId>,
+pub(super) trait CandidatePermit {
+    fn bytes(&self) -> usize;
+    fn grow(&mut self, bytes: usize) -> Result<()>;
+}
+
+impl CandidatePermit for Box<dyn GraphReadAllocation> {
+    fn bytes(&self) -> usize {
+        self.as_ref().bytes()
+    }
+    fn grow(&mut self, bytes: usize) -> Result<()> {
+        self.as_mut().grow(bytes)
+    }
+}
+
+pub(super) struct StackPermit<P>(P);
+
+impl<P: GraphReadAllocation> CandidatePermit for StackPermit<P> {
+    fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+    fn grow(&mut self, bytes: usize) -> Result<()> {
+        self.0.grow(bytes)
+    }
+}
+
+pub(super) enum CandidateKeys<P> {
+    Boxed(AdmittedKeySet<RelId>),
+    Permit {
+        keys: BTreeSet<RelId>,
+        checked: Option<P>,
+        allocation: Option<P>,
+    },
+}
+
+impl<P> CandidateKeys<P> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Boxed(keys) => keys.len(),
+            Self::Permit { keys, .. } => keys.len(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn contains(&self, id: &RelId) -> bool {
+        match self {
+            Self::Boxed(keys) => keys.contains(id),
+            Self::Permit { keys, .. } => keys.contains(id),
+        }
+    }
+
+    pub(super) fn iter(&self) -> std::collections::btree_set::Iter<'_, RelId> {
+        match self {
+            Self::Boxed(keys) => keys.iter(),
+            Self::Permit { keys, .. } => keys.iter(),
+        }
+    }
+}
+
+impl<P: CandidatePermit> CandidateKeys<P> {
+    fn try_insert(
+        &mut self,
+        key: RelId,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit_retained: &mut Option<&mut dyn FnMut(usize) -> Result<Option<P>>>,
+    ) -> Result<Option<bool>> {
+        match self {
+            Self::Boxed(keys) => keys.try_insert(key).map(Some),
+            Self::Permit {
+                keys,
+                checked,
+                allocation,
+            } => {
+                if let Some(task) = task_context {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                }
+                if keys.contains(&key) {
+                    return Ok(Some(false));
+                }
+                let key_bytes = std::mem::size_of::<RelId>();
+                let bytes = keys
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(64usize.saturating_add(key_bytes.saturating_mul(2)))
+                    .saturating_add(128usize.saturating_add(key_bytes.saturating_mul(11)));
+                if let Some(permit) = allocation.as_mut() {
+                    let additional = bytes.saturating_sub(permit.bytes());
+                    permit.grow(additional)?;
+                    if permit.bytes() < bytes {
+                        return Err(HawDBError::Execution(
+                            "graph read admission did not grow its allocation permit".into(),
+                        ));
+                    }
+                } else {
+                    let admit_retained = admit_retained.as_mut().ok_or_else(|| {
+                        HawDBError::Execution("missing retained candidate key allocator".into())
+                    })?;
+                    let Some(permit) = admit_retained(bytes)? else {
+                        return Ok(None);
+                    };
+                    if permit.bytes() < bytes {
+                        return Err(HawDBError::Execution(
+                            "graph read admission did not grow its allocation permit".into(),
+                        ));
+                    }
+                    *allocation = Some(permit);
+                    *checked = None;
+                }
+                Ok(Some(keys.insert(key)))
+            }
+        }
+    }
+}
+
+pub(super) struct AdmittedRelationshipCandidates<P = Box<dyn GraphReadAllocation>> {
+    pub(super) ids: CandidateKeys<P>,
     pub(super) strategy: ScanPruningStrategy,
-    _descriptor: Box<dyn GraphReadAllocation>,
+    _descriptor: P,
+}
+
+struct PruningContext<'a, P: CandidatePermit> {
+    task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
+    admit: &'a mut dyn FnMut(usize) -> Result<Option<P>>,
+    admit_retained: Option<&'a mut dyn FnMut(usize) -> Result<Option<P>>>,
+    wrap_keys: &'a mut dyn FnMut(P) -> CandidateKeys<P>,
 }
 
 impl GraphStore {
@@ -32,8 +155,54 @@ impl GraphStore {
         max_keys: usize,
         admit: &mut dyn FnMut(usize) -> Result<Option<Box<dyn GraphReadAllocation>>>,
     ) -> Result<Option<AdmittedRelationshipCandidates>> {
+        let mut wrap_keys =
+            |allocation| CandidateKeys::Boxed(AdmittedKeySet::with_allocation(allocation));
+        let mut ctx = PruningContext {
+            task_context: None,
+            admit,
+            admit_retained: None,
+            wrap_keys: &mut wrap_keys,
+        };
+        self.prune_resident_relationships_selected(rel_type, filter, max_keys, &mut ctx)
+    }
+
+    /// Like [`Self::prune_resident_relationships_admitted`], keeping probe,
+    /// key, and candidate-set permits in stack `P` values without boxing
+    /// `Box<dyn GraphReadAllocation>` (#2341).
+    pub(super) fn prune_resident_relationships_with_permit<P: GraphReadAllocation>(
+        &self,
+        rel_type: RelTypeId,
+        filter: &PropertyFilter,
+        max_keys: usize,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        admit_retained: &mut dyn FnMut(usize) -> Result<Option<P>>,
+    ) -> Result<Option<AdmittedRelationshipCandidates<StackPermit<P>>>> {
+        let mut admit_wrapped = |bytes| Ok(admit(bytes)?.map(StackPermit));
+        let mut admit_retained_wrapped = |bytes| Ok(admit_retained(bytes)?.map(StackPermit));
+        let mut wrap_keys = |checked| CandidateKeys::Permit {
+            keys: BTreeSet::new(),
+            checked: Some(checked),
+            allocation: None,
+        };
+        let mut ctx = PruningContext {
+            task_context,
+            admit: &mut admit_wrapped,
+            admit_retained: Some(&mut admit_retained_wrapped),
+            wrap_keys: &mut wrap_keys,
+        };
+        self.prune_resident_relationships_selected(rel_type, filter, max_keys, &mut ctx)
+    }
+
+    fn prune_resident_relationships_selected<P: CandidatePermit>(
+        &self,
+        rel_type: RelTypeId,
+        filter: &PropertyFilter,
+        max_keys: usize,
+        ctx: &mut PruningContext<'_, P>,
+    ) -> Result<Option<AdmittedRelationshipCandidates<P>>> {
         if let PropertyFilter::And(filters) = filter {
-            let mut best: Option<AdmittedRelationshipCandidates> = None;
+            let mut best: Option<AdmittedRelationshipCandidates<P>> = None;
             for child in filters {
                 // A child no smaller than the best candidate cannot replace it,
                 // so it may stop building at that size.
@@ -41,7 +210,7 @@ impl GraphStore {
                     .as_ref()
                     .map_or(max_keys, |best| best.ids.len().min(max_keys));
                 if let Some(candidate) =
-                    self.prune_resident_relationships_admitted(rel_type, child, cap, admit)?
+                    self.prune_resident_relationships_selected(rel_type, child, cap, ctx)?
                 {
                     if candidate.ids.is_empty() {
                         return Ok(Some(candidate));
@@ -57,7 +226,7 @@ impl GraphStore {
             return Ok(best);
         }
         if let PropertyFilter::Or(filters) = filter {
-            let Some(descriptor) = admit(128)? else {
+            let Some(descriptor) = (ctx.admit)(128)? else {
                 return Ok(None);
             };
             if descriptor.bytes() < 128 {
@@ -66,13 +235,13 @@ impl GraphStore {
                         .into(),
                 ));
             }
-            let Some(allocation) = admit(0)? else {
+            let Some(allocation) = (ctx.admit)(0)? else {
                 return Ok(None);
             };
-            let mut ids = AdmittedKeySet::with_allocation(allocation);
+            let mut ids = (ctx.wrap_keys)(allocation);
             for child in filters {
                 let Some(candidate) =
-                    self.prune_resident_relationships_admitted(rel_type, child, max_keys, admit)?
+                    self.prune_resident_relationships_selected(rel_type, child, max_keys, ctx)?
                 else {
                     return Ok(None);
                 };
@@ -80,7 +249,12 @@ impl GraphStore {
                     if !ids.contains(id) && ids.len() == max_keys {
                         return Ok(None);
                     }
-                    ids.try_insert(*id)?;
+                    if ids
+                        .try_insert(*id, ctx.task_context, &mut ctx.admit_retained)?
+                        .is_none()
+                    {
+                        return Ok(None);
+                    }
                 }
             }
             return Ok(Some(AdmittedRelationshipCandidates {
@@ -111,7 +285,7 @@ impl GraphStore {
         };
         let descriptor_bytes =
             128usize.saturating_add(property.map_or(0, |property| property.len()));
-        let Some(mut descriptor) = admit(descriptor_bytes)? else {
+        let Some(mut descriptor) = (ctx.admit)(descriptor_bytes)? else {
             return Ok(None);
         };
         if descriptor.bytes() < descriptor_bytes {
@@ -119,17 +293,23 @@ impl GraphStore {
                 "relationship probe admission returned an insufficient allocation permit".into(),
             ));
         }
-        let Some(allocation) = admit(0)? else {
+        let Some(allocation) = (ctx.admit)(0)? else {
             return Ok(None);
         };
-        let mut ids = AdmittedKeySet::with_allocation(allocation);
-        let mut insert = |id| {
-            if !ids.contains(&id) && ids.len() == max_keys {
-                return Ok(false);
-            }
-            ids.try_insert(id)?;
-            Ok::<_, HawDBError>(true)
-        };
+        let task_context = ctx.task_context;
+        let mut ids = (ctx.wrap_keys)(allocation);
+        let mut insert =
+            |id,
+             admit_retained: &mut Option<&mut dyn FnMut(usize) -> Result<Option<P>>>|
+             -> Result<Option<bool>> {
+                if !ids.contains(&id) && ids.len() == max_keys {
+                    return Ok(Some(false));
+                }
+                match ids.try_insert(id, task_context, admit_retained)? {
+                    Some(_) => Ok(Some(true)),
+                    None => Ok(None),
+                }
+            };
         if property.is_none()
             || matches!(
                 filter,
@@ -137,6 +317,9 @@ impl GraphStore {
             )
         {
             for record in self.relationships.values() {
+                if let Some(task) = task_context {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                }
                 descriptor.grow(0)?;
                 if record.rel_type == rel_type
                     && match filter {
@@ -144,9 +327,11 @@ impl GraphStore {
                         PropertyFilter::IdIn { values } => values.iter().any(|value| matches!(value, Value::Int(value) if u64::try_from(*value).ok() == Some(record.id.0))),
                         _ => property_filter_matches(filter, record.id.0, &record.properties),
                     }
-                    && !insert(record.id)?
                 {
-                    return Ok(None);
+                    match insert(record.id, &mut ctx.admit_retained)? {
+                        Some(true) => {}
+                        Some(false) | None => return Ok(None),
+                    }
                 }
             }
         } else if let Some(property) = property {
@@ -162,8 +347,11 @@ impl GraphStore {
             if let Some(values) = exact {
                 let property_key = self.property_name_interner.get(property);
                 for value in values {
+                    if let Some(task) = task_context {
+                        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                    }
                     descriptor.grow(0)?;
-                    let Some(_key) = admit_key_copy(admit, property, value)? else {
+                    let Some(_key) = admit_key_copy_with_permit(ctx.admit, property, value)? else {
                         return Ok(None);
                     };
                     record_index_entry_visit();
@@ -183,13 +371,15 @@ impl GraphStore {
                         return Ok(None);
                     }
                     for id in posting.iter() {
-                        if !insert(*id)? {
-                            return Ok(None);
+                        match insert(*id, &mut ctx.admit_retained)? {
+                            Some(true) => {}
+                            Some(false) | None => return Ok(None),
                         }
                     }
                 }
             } else {
-                let Some(_key) = admit_key_copy(admit, property, &Value::Null)? else {
+                let Some(_key) = admit_key_copy_with_permit(ctx.admit, property, &Value::Null)?
+                else {
                     return Ok(None);
                 };
                 if let Some(property_key) = self.property_name_interner.get(property) {
@@ -205,6 +395,9 @@ impl GraphStore {
                     for ((candidate_type, candidate_property, value), posting) in
                         self.relationship_property_index.range(&first, &last)
                     {
+                        if let Some(task) = task_context {
+                            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                        }
                         descriptor.grow(0)?;
                         record_index_entry_visit();
                         if *candidate_type != rel_type
@@ -224,8 +417,9 @@ impl GraphStore {
                         };
                         if matches {
                             for id in posting.iter() {
-                                if !insert(*id)? {
-                                    return Ok(None);
+                                match insert(*id, &mut ctx.admit_retained)? {
+                                    Some(true) => {}
+                                    Some(false) | None => return Ok(None),
                                 }
                             }
                         }
@@ -379,7 +573,7 @@ impl GraphStore {
             let mut len = 0usize;
             let property_key = self.property_name_interner.get(property);
             for value in values {
-                let Some(_key) = admit_key_copy(admit, property, value)? else {
+                let Some(_key) = admit_key_copy_with_permit(admit, property, value)? else {
                     return Ok(None);
                 };
                 record_index_entry_visit();
@@ -702,11 +896,11 @@ fn record_index_entry_visit() {
 }
 
 /// Admits the owned copy of one probe key (property name and value).
-fn admit_key_copy(
-    admit: &mut dyn FnMut(usize) -> Result<Option<Box<dyn GraphReadAllocation>>>,
+fn admit_key_copy_with_permit<P: CandidatePermit>(
+    admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
     property: &str,
     value: &Value,
-) -> Result<Option<Box<dyn GraphReadAllocation>>> {
+) -> Result<Option<P>> {
     let bytes = std::mem::size_of::<(RelTypeId, String, Value)>()
         .saturating_add(property.len() + 1)
         .saturating_add(

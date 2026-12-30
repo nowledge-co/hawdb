@@ -452,3 +452,91 @@ fn prepare_borrowed_projection_evaluates_unsorted_items_in_declaration_order() {
     assert_eq!(seen.get(), 1);
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn small_unique_projection_accepts_computed_up_to_8_and_rejects_dups_and_9() {
+    let computed: Vec<Projection> = (0..SMALL_PROJECTION_CAPACITY)
+        .rev()
+        .map(|i| Projection {
+            name: format!("c_{i:02}"),
+            expression: ProjectionExpression::Variable {
+                variable: "u".into(),
+            },
+        })
+        .collect();
+    assert!(SmallBorrowedProjection::new(&computed).is_none());
+    for count in 1..=SMALL_PROJECTION_CAPACITY {
+        let slice = &computed[..count];
+        let small = SmallBorrowedProjection::new_unique(slice)
+            .expect("unique computed projections up to 8 must qualify");
+        assert_eq!(
+            small.preparation_bytes,
+            projection_preparation_bytes(slice, None)
+        );
+    }
+
+    // Duplicate alias and 9+ columns still fall back.
+    let mut dup = computed[..3].to_vec();
+    dup[2].name = dup[0].name.clone();
+    assert!(SmallBorrowedProjection::new_unique(&dup).is_none());
+    let mut nine = computed.clone();
+    nine.push(Projection {
+        name: "c_09".into(),
+        expression: ProjectionExpression::Literal(Value::Int(9)),
+    });
+    assert!(SmallBorrowedProjection::new_unique(&nine).is_none());
+    assert!(SmallBorrowedProjection::new_unique(&[]).is_none());
+
+    // Execute end-to-end through `SmallBorrowedProjection::new_unique` with
+    // unsorted names and verify declaration-order evaluation + error short-circuit.
+    let ledger = QueryMemoryLedger::new(size(1024 * 1024));
+    let working = ledger.account(QueryMemoryClass::ExternalRead, "projection", size(65536));
+    let mut batch = AccountedBindingBatch::with_ledger("projection", 16, size(65536), &ledger);
+    let mut rows = Vec::new();
+    let mut emit = |bindings: BindingBatch| {
+        rows.extend(bindings);
+        Ok(BatchControl::Continue)
+    };
+    let lit_items: Vec<Projection> = ["z", "m", "a", "q", "b", "x", "k", "d"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| Projection {
+            name: name.to_string(),
+            expression: ProjectionExpression::Literal(Value::Int(i as i64)),
+        })
+        .collect();
+    let proj = SmallBorrowedProjection::new_unique(&lit_items).unwrap();
+    proj.push(&mut batch, &working, evaluate, None, &mut emit)
+        .unwrap();
+    batch.emit(&mut emit).unwrap();
+    drop(emit);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values.len(), 8);
+    assert_eq!(rows[0].values.get("a"), Some(&Value::Int(2)));
+    assert_eq!(rows[0].values.get("z"), Some(&Value::Int(0)));
+
+    let calls = Cell::new(0);
+    let mut err_emit = |_bindings: BindingBatch| Ok(BatchControl::Continue);
+    let err = proj
+        .push(
+            &mut batch,
+            &working,
+            |expr| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n == 4 {
+                    return Err(hawdb_core::HawDBError::Execution(
+                        "fourth item failed".into(),
+                    ));
+                }
+                evaluate(expr)
+            },
+            None,
+            &mut err_emit,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("fourth item failed"));
+    assert_eq!(calls.get(), 4);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}

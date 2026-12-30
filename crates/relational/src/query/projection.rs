@@ -21,11 +21,10 @@ use super::{
     ExecutionObserver, ExecutorBinding, ExternalTopN, HawDBError, NonZeroUsize, PlannedJoin,
     QueryMemoryLedger, QueryRows, QuerySchema, RefCell, RelationalBaseAccess,
     RelationalIndexRuntime, RelationalKey, RelationalOrderTarget, RelationalPhysicalJoinExecution,
-    RelationalPipelineState, RelationalQueryLimits, RelationalRowLocator, RelationalRowRuntime,
-    RelationalRowSetLocator, RelationalSortKey, RelationalSortRecord, RelationalState,
-    RelationalTableSchema, RelationalValue, Result, Row, SelectProjection, SelectStatement,
-    SortDirection, SortItem, SortKey, SqlColumnRef, SqlNullOrder, SqlOrderDirection, SqlPredicate,
-    Value,
+    RelationalPipelineState, RelationalQueryLimits, RelationalRowRuntime, RelationalSortRecord,
+    RelationalState, RelationalTableSchema, RelationalValue, Result, Row, SelectProjection,
+    SelectStatement, SortDirection, SortItem, SortKey, SqlColumnRef, SqlNullOrder,
+    SqlOrderDirection, SqlPredicate, Value,
 };
 pub(super) use crate::query_output::push_relational_output;
 use hawdb_sql::{Expr, ExprKind};
@@ -629,33 +628,18 @@ pub(super) fn execute_blocking_projection<'a>(
                     }
                     overflow_pks.as_slice()
                 };
-            let estimated_bytes =
-                RelationalSortRecord::estimated_memory_bytes_borrowed(sort_values, primary_keys);
+            let estimated_bytes = RelationalSortRecord::estimated_memory_bytes_for_build(
+                sort_values,
+                &order_specs,
+                primary_keys,
+            );
             order.push_lazy(
                 estimated_bytes,
                 |worst| {
                     RelationalSortRecord::compare_borrowed(sort_values, &order_specs, worst)
                         == std::cmp::Ordering::Less
                 },
-                || {
-                    let mut sort_keys = Vec::with_capacity(sort_values.len());
-                    for (&value, &(direction, nulls)) in sort_values.iter().zip(&order_specs) {
-                        sort_keys.push(RelationalSortKey::new(value.clone(), direction, nulls)?);
-                    }
-                    let mut locators = Vec::with_capacity(primary_keys.len());
-                    for (table_id, primary_key) in primary_keys.iter().enumerate() {
-                        let locator = primary_key.map(|primary_key| {
-                            let table_id =
-                                u32::try_from(table_id).expect("validated locator table id");
-                            RelationalRowLocator::new(table_id, primary_key.clone())
-                        });
-                        locators.push(locator);
-                    }
-                    Ok(RelationalSortRecord::new(
-                        sort_keys,
-                        RelationalRowSetLocator::new(locators),
-                    ))
-                },
+                || RelationalSortRecord::from_borrowed(sort_values, &order_specs, primary_keys),
             )?;
             Ok(true)
         })?;
@@ -1032,7 +1016,9 @@ mod tests {
             .expect("clock")
             .as_nanos();
         let mut memory = ExecutionMemoryConfig {
-            blocking_operator_bytes: NonZeroUsize::new(2048).unwrap(),
+            // Compact 24 B InlineScalar sort records fit 23 entries inside the old 2048 B cap;
+            // 384 B stays above the 272 B input-row admission check while forcing multi-run spill.
+            blocking_operator_bytes: NonZeroUsize::new(384).unwrap(),
             max_spill_bytes: std::num::NonZeroU64::new(4 * 1024 * 1024).unwrap(),
             max_spill_runs: NonZeroUsize::new(128).unwrap(),
             max_total_spill_bytes: std::num::NonZeroU64::new(8 * 1024 * 1024).unwrap(),
@@ -1074,7 +1060,7 @@ mod tests {
                 .blocking_operator_memory_reports
                 .iter()
                 .any(|report| report.spill_run_count > 0),
-            "expected TopNExec to spill under 2048-byte budget"
+            "expected TopNExec to spill under 384-byte budget"
         );
         let _ = std::fs::remove_dir_all(&memory.spill_directory);
         // Also ensure oversized single item fails cleanly with TopNExec refusal.

@@ -670,16 +670,20 @@ impl RelationalRowPages {
     }
 
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = (&RelationalKey, &RelationalRow)> {
+        self.iter_shared_keys()
+            .map(|(key, row)| (key.as_ref(), row))
+    }
+
+    /// Rebuilt postings can retain the same immutable primary key as the row.
+    pub(super) fn iter_shared_keys(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&Arc<RelationalKey>, &RelationalRow)> {
         match &self.live_pages {
             Some(live) => EitherDoubleEnded::Left(
                 live.iter()
-                    .flat_map(|entry| entry.page.iter().map(|(k, v)| (k.as_ref(), v))),
+                    .flat_map(|entry| entry.page.iter().map(|(k, v)| (k, v))),
             ),
-            None => EitherDoubleEnded::Right(
-                self.pages
-                    .iter()
-                    .flat_map(|page| page.iter().map(|(k, v)| (k.as_ref(), v))),
-            ),
+            None => EitherDoubleEnded::Right(self.pages.iter().flat_map(|page| page.iter())),
         }
     }
 
