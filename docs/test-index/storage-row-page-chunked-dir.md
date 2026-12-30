@@ -24,8 +24,10 @@ Verifies:
   the current generation), gap/boundary lookup parity, and fail-closed `Corrupt`
   rejection on a flipped directory-block bit.
 - Mixed same-generation table deletion (`alpha`) + incremental update (`beta`)
-  retains historical `dir_gen` files via transitive external-reference closure
-  and catches 1-bit flips inside historical blocks.
+  retains historical `dir_gen` files via transitive external-reference closure,
+  survives G1 pin release + GC + reopen + backup/restore closure copy with the
+  untouched `beta` key range intact, and catches 1-bit flips inside historical
+  blocks.
 - Overlapping distinct `logical_page_id` rejection, shifted `logical_page_id`
   deduplication, cross-subtree dirty boundary rejection, schema-mismatch
   rejection, and `start_ordinal > 0` read-count/bounds checks.

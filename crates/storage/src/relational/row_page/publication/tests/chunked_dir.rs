@@ -481,15 +481,102 @@ fn chunked_dir_retains_historical_dir_gens_across_mixed_delete_and_incremental_t
         gens.contains(&1) && gens.contains(&2),
         "gen 1 must remain retained for beta's reused subtrees, got {gens:?}"
     );
-    let beta_desc = collect_descriptors(&r2, "beta");
-    assert_eq!(beta_desc.len(), 16);
-    assert_eq!(beta_desc.last().unwrap().physical_generation, 2);
-    let alpha_desc = collect_descriptors(&r2, "alpha");
-    assert_eq!(alpha_desc.len(), 16);
-    assert!(!alpha_desc.iter().any(|d| d.logical_page_id.get() == 4));
+    let beta_before_gc = collect_descriptors(&r2, "beta");
+    assert_eq!(beta_before_gc.len(), 16);
+    assert_eq!(beta_before_gc.last().unwrap().physical_generation, 2);
+    let alpha_before_gc = collect_descriptors(&r2, "alpha");
+    assert_eq!(alpha_before_gc.len(), 16);
+    assert!(!alpha_before_gc.iter().any(|d| d.logical_page_id.get() == 4));
+
+    // Release G1 pin, run GC retention matching `reclamation.rs`, reopen G2,
+    // and verify the untouched beta range stays intact.
+    drop(r1);
+    let retained_dirs: BTreeSet<u64> = r2.dir_block_generations().into_iter().collect();
+    let retained_pages: BTreeSet<u64> = r2
+        .manifest()
+        .physical_generations
+        .iter()
+        .map(|g| g.generation)
+        .collect();
+    drop(r2);
+    for entry in fs::read_dir(&directory).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(generation) =
+            crate::artifact_files::parse_relational_row_page_dir_blocks_generation_file(name)
+        {
+            if !retained_dirs.contains(&generation) {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        } else if let Some(generation) =
+            crate::artifact_files::parse_relational_row_page_artifact_generation_file(name)
+        {
+            if !retained_pages.contains(&generation) {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        } else if name == relational_row_page_manifest_generation_file(1) {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+
+    // Reopen G2 after GC and verify untouched beta range (pages 1..=12, keys 10..=125).
+    let reopened = RelationalRowPageRootReader::open_generation(&directory, 2, config).unwrap();
+    let beta_reopened = collect_descriptors(&reopened, "beta");
+    assert_eq!(beta_reopened, beta_before_gc);
+    for expected_id in 1..=12_u64 {
+        let key = RelationalKey(vec![RelationalValue::BigInt((expected_id as i64) * 10)]);
+        let found = reopened
+            .find_table_page_descriptor("beta", &key)
+            .unwrap()
+            .expect("untouched beta page must survive GC");
+        assert_eq!(found.logical_page_id.get(), expected_id);
+        assert_eq!(found.physical_generation, 1);
+    }
+    reopened.scrub_physical_pages().unwrap();
+
+    // Backup/restore closure: copy ONLY files listed by G2 manifest (matching
+    // `store/durable/backup.rs`), reopen from restored dir, and verify beta.
+    let restored_dir = unique_test_dir("chunked-mixed-dir-gens-restored");
+    fs::create_dir_all(&restored_dir).unwrap();
+    for file_name in std::iter::once(relational_row_page_manifest_generation_file(2))
+        .chain(
+            reopened
+                .dir_block_generations()
+                .into_iter()
+                .map(relational_row_page_dir_blocks_file),
+        )
+        .chain(
+            reopened
+                .manifest()
+                .physical_generations
+                .iter()
+                .map(|g| relational_row_page_artifact_file(g.generation)),
+        )
+    {
+        fs::copy(directory.join(&file_name), restored_dir.join(&file_name)).unwrap();
+    }
+    let restored = RelationalRowPageRootReader::open_generation(&restored_dir, 2, config).unwrap();
+    assert_eq!(collect_descriptors(&restored, "beta"), beta_before_gc);
+    assert_eq!(collect_descriptors(&restored, "alpha"), alpha_before_gc);
+    for expected_id in 1..=12_u64 {
+        let key = RelationalKey(vec![RelationalValue::BigInt((expected_id as i64) * 10)]);
+        let found = restored
+            .find_table_page_descriptor("beta", &key)
+            .unwrap()
+            .expect("untouched beta page must survive backup/restore");
+        assert_eq!(found.logical_page_id.get(), expected_id);
+    }
+    restored.scrub_physical_pages().unwrap();
+    drop(restored);
+    fs::remove_dir_all(restored_dir).unwrap();
+
     // Verify 1-bit flip in beta's retained historical dir_gen 1 block is caught.
-    let beta_root = r2.table_root("beta").unwrap().dir_root.unwrap();
-    let beta_block = r2.read_dir_block(beta_root.root).unwrap();
+    let beta_root = reopened.table_root("beta").unwrap().dir_root.unwrap();
+    let beta_block = reopened.read_dir_block(beta_root.root).unwrap();
+    drop(reopened);
     let gen1_child = match beta_block {
         hawdb_storage_codec::row_page_dir::RowPageDirBlock::Interior(children) => {
             children
