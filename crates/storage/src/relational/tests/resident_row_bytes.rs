@@ -443,12 +443,23 @@ fn checkpoint_size_estimate_does_not_walk_resident_rows() {
     let estimated = state.estimated_checkpoint_bytes();
     let materialized = state.estimated_materialized_row_bytes();
     assert_eq!(row_entry_byte_probe::visits(), before);
-    assert_eq!(materialized, state.recomputed_materialized_row_bytes());
     assert!(estimated >= materialized);
+    let mut visits = 0;
+    let admission = state
+        .estimated_checkpoint_admission_bytes_with_visit(&mut || {
+            visits += 1;
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(admission, (materialized, estimated));
+    assert_eq!(visits, state.segments.len());
+    assert_eq!(row_entry_byte_probe::visits(), before);
+    assert_eq!(
+        state.estimated_checkpoint_admission_bytes_with_visit(&mut || Err("stop")),
+        Err("stop")
+    );
     // Positive control: a real row walk is visible to the probe.
-    let _ = state.estimated_checkpoint_admission_bytes_with_visit(&mut || {
-        Ok::<_, std::convert::Infallible>(())
-    });
+    assert_eq!(materialized, state.recomputed_materialized_row_bytes());
     assert!(row_entry_byte_probe::visits() >= before + 5_000);
 }
 
@@ -496,4 +507,61 @@ fn sorted_recovery_builder_checks_boundaries_and_keeps_exact_totals() {
             )
         );
     }
+}
+
+#[test]
+fn resident_overflow_summary_tracks_shared_values_across_cow_and_ddl() {
+    let reference = |byte| RelationalOverflowRef {
+        digest: hawdb_integrity::integrity_digest(&[byte]).sha256,
+        scalar_type: RelationalScalarType::Text,
+        compressed_bytes: 20,
+        uncompressed_bytes: 100,
+    };
+    let a = reference(1);
+    let b = reference(2);
+    let value = |r| RelationalRow::new(vec![RelationalValue::Overflow(r); 2]);
+    let check = |pages: &RelationalRowPages| {
+        let (count, keys) = pages.overflow_references().expect("resident summary");
+        let expected: BTreeSet<_> = pages
+            .values()
+            .flat_map(|row| row.values())
+            .filter_map(|v| {
+                if let RelationalValue::Overflow(r) = v {
+                    Some(*r)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(count, expected.len());
+        assert!(keys.eq(expected));
+    };
+    let mut live = RelationalRowPages::default();
+    for id in 0..40 {
+        live.insert(key(id), value(a));
+    }
+    let snapshot = live.clone();
+    let packed =
+        RelationalRowPages::from_map(live.iter().map(|(k, r)| (k.clone(), r.clone())).collect());
+    for mut pages in [live, packed] {
+        pages.insert(key(1), value(b));
+        pages.replace_existing(&key(2), value(b));
+        check(&pages);
+        pages.remove(&key(1));
+        check(&pages);
+        pages.append_value_to_all(&RelationalValue::Overflow(a));
+        pages.remove_column_from_all(0).unwrap();
+        check(&pages);
+        pages.remove_column_from_all(0).unwrap();
+        check(&pages);
+        pages.remove_column_from_all(0).unwrap();
+        check(&pages);
+    }
+    check(&snapshot);
+    let mut recovered = snapshot.clone();
+    recovered
+        .insert_with_allocations(key(1), value(b), Some(&unmetered_context()))
+        .unwrap();
+    assert!(recovered.overflow_references().is_none());
+    check(&snapshot);
 }

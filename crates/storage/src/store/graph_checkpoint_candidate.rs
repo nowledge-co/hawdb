@@ -266,7 +266,7 @@ impl GraphStore {
     }
 
     /// Plans the existing conservative reservation through borrowed size steps.
-    /// Every graph/property/value and relational cell step can defer or cancel;
+    /// Graph values, relational tables and overflow segments can defer or cancel;
     /// no complete record/value array is allocated during this scan.
     #[doc(hidden)]
     pub fn checkpoint_candidate_admission_bytes_with_work_context(
