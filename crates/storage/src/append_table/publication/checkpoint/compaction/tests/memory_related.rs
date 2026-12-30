@@ -139,9 +139,11 @@ fn checkpoint_units_append_compaction_memory_charges_sort_overlap_and_retries_sa
     assert_eq!(sorted, fixture.all);
     let sort_retained = probe.used();
     let sort_peak = probe.peak.load(Ordering::SeqCst);
+    // `sort_captured_rows` releases the input backing array and permit before
+    // allocating the merge heap and output array, reducing sort peak from 3x to 2x.
     assert!(
-        sort_peak >= sort_retained + 2 * array_bytes,
-        "the measured sort alone must retain input, runs and output: peak={sort_peak}, retained={sort_retained}, array_bytes={array_bytes}"
+        sort_peak >= sort_retained + array_bytes && sort_peak < sort_retained + 2 * array_bytes,
+        "the measured sort must drop input before allocating output (2x peak): peak={sort_peak}, retained={sort_retained}, array_bytes={array_bytes}"
     );
     drop(sorted);
     assert_eq!(probe.used(), 0);
