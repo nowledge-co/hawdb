@@ -170,6 +170,7 @@ pub(super) fn soft_pressure(debt: CheckpointDebtSnapshot) -> bool {
     [
         (debt.wal_bytes, debt.max_wal_bytes),
         (debt.delta_bytes, debt.max_delta_bytes),
+        (debt.append_live_bytes, debt.max_append_live_bytes),
     ]
     .into_iter()
     .chain(debt.relational_live.pairs())

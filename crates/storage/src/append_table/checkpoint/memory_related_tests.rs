@@ -92,8 +92,8 @@ fn checkpoint_units_append_capture_memory_charges_sort_overlap_and_retries_same_
     let array_bytes = (5127 * std::mem::size_of::<AppendTableRow>()) as u64;
     assert!(retained >= array_bytes);
     assert!(
-        peak >= retained + 2 * array_bytes,
-        "input, run and output arrays must overlap admission: peak={peak}, retained={retained}, array_bytes={array_bytes}"
+        peak >= retained + array_bytes && peak < retained + 2 * array_bytes,
+        "input array must be released before output allocation (2x peak, not 3x): peak={peak}, retained={retained}, array_bytes={array_bytes}"
     );
     drop(captured);
     assert_eq!(probe.used(), 0);
