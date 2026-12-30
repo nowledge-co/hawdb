@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::authoritative::AuthoritativeReadLedger;
+use super::authoritative::{map_constraint_read_error, AuthoritativeReadLedger};
 use super::transaction::{intersect_read_limits, relational_read_error};
 use super::{
     IndexReadAdmission, IndexReadCharge, RelationalIndexRangeScan, RelationalIndexReadBackend,
@@ -21,7 +21,8 @@ use super::{
     RelationalTransactionIndexView,
 };
 use crate::relational::{
-    IndexReadBudgetScope, IndexReadObserver, IndexReadPreflightError, RelationalIndexShadowReader,
+    IndexReadBudgetScope, IndexReadObserver, IndexReadPreflightError, RelationalConstraintIndex,
+    RelationalError, RelationalIndexShadowReader,
 };
 use hawdb_core::RuntimeTaskContext;
 use std::cell::RefCell;
@@ -265,6 +266,30 @@ impl RelationalIndexReadContext {
         })
     }
 
+    /// Returns a statement-scoped authoritative constraint reader that pairs
+    /// this statement context with `view`'s transaction ledger across every
+    /// primary-key, unique-index, UPSERT, and foreign-key probe of one DML
+    /// statement.
+    pub fn constraint_index<'a>(
+        &'a self,
+        view: &'a RelationalTransactionIndexView,
+    ) -> RelationalTransactionConstraintIndex<'a> {
+        RelationalTransactionConstraintIndex::new(view, self)
+    }
+
+    pub(super) fn visit_exact_primary_keys(
+        &self,
+        view: &RelationalTransactionIndexView,
+        table: &str,
+        index: &str,
+        key: &RelationalKey,
+        visit: &mut dyn FnMut(&RelationalKey) -> bool,
+    ) -> Result<RelationalIndexReadViewReport, RelationalIndexShadowError> {
+        self.read(self.limits, |limits, admission| {
+            view.visit_exact_primary_keys_admitted(table, index, key, limits, visit, admission)
+        })
+    }
+
     fn read(
         &self,
         limits: RelationalIndexReadLimits,
@@ -357,5 +382,40 @@ impl IndexReadObserver for PairedIndexReadAdmission<'_> {
 
     fn file_budget(&self, requested: usize) -> Result<usize, RelationalIndexShadowError> {
         self.outer.file_budget(self.local.file_budget(requested)?)
+    }
+}
+
+/// Statement-scoped authoritative constraint reader pairing a statement
+/// [`RelationalIndexReadContext`] with a [`RelationalTransactionIndexView`].
+///
+/// Every primary-key, unique-index, UPSERT, and foreign-key probe executed by
+/// one DML statement shares the statement ledger and task context while also
+/// charging the transaction ledger through paired admission.
+pub struct RelationalTransactionConstraintIndex<'a> {
+    view: &'a RelationalTransactionIndexView,
+    context: &'a RelationalIndexReadContext,
+}
+
+impl<'a> RelationalTransactionConstraintIndex<'a> {
+    pub fn new(
+        view: &'a RelationalTransactionIndexView,
+        context: &'a RelationalIndexReadContext,
+    ) -> Self {
+        Self { view, context }
+    }
+}
+
+impl RelationalConstraintIndex for RelationalTransactionConstraintIndex<'_> {
+    fn visit_exact_primary_keys(
+        &self,
+        table: &str,
+        index: &str,
+        key: &RelationalKey,
+        visit: &mut dyn FnMut(&RelationalKey) -> bool,
+    ) -> Result<(), RelationalError> {
+        self.context
+            .visit_exact_primary_keys(self.view, table, index, key, visit)
+            .map(|_| ())
+            .map_err(map_constraint_read_error)
     }
 }

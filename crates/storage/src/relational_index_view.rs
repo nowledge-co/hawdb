@@ -35,7 +35,9 @@ pub use qualification::{
     RelationalIndexQualificationProbeReport, RelationalIndexViewQualificationOptions,
     RelationalIndexViewQualificationReport, RELATIONAL_INDEX_VIEW_QUALIFICATION_PROTOCOL,
 };
-pub use read_context::{RelationalIndexReadContext, RelationalIndexReadTarget};
+pub use read_context::{
+    RelationalIndexReadContext, RelationalIndexReadTarget, RelationalTransactionConstraintIndex,
+};
 pub use row_source::{map_index_row_snapshot_error, CanonicalRelationalIndexRowSource};
 pub use transaction::RelationalTransactionIndexView;
 

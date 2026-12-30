@@ -227,6 +227,7 @@ impl DatabaseTransactionState {
     pub(super) fn stage_sparse_authoritative_relational_statement(
         &self,
         transaction: &hawdb_storage::relational::RelationalTransaction,
+        statement_index_context: &hawdb_storage::relational_index_view::RelationalIndexReadContext,
         capture_mutation_rows: bool,
     ) -> Result<Option<SparseRelationalStatementStage>> {
         let rows = match &self.relational_rows {
@@ -238,19 +239,8 @@ impl DatabaseTransactionState {
                 )));
             }
         };
-        let index = match &self.relational_index {
-            Ok(Some(index)) => index,
-            Ok(None) => {
-                return Err(HawDBError::StorageIntegrity(
-                    "authoritative transaction index view is unavailable".to_string(),
-                ));
-            }
-            Err(error) => {
-                return Err(HawDBError::StorageIntegrity(format!(
-                    "authoritative transaction index view could not be pinned: {error}"
-                )));
-            }
-        };
+        let index = self.authoritative_relational_index()?;
+        let constraint_index = statement_index_context.constraint_index(index);
         let store = self
             .graph_transaction
             .as_ref()
@@ -261,7 +251,7 @@ impl DatabaseTransactionState {
                 &self.relational_state,
                 rows,
                 transaction,
-                index,
+                &constraint_index,
                 capture_mutation_rows,
             )
             .map_err(map_transaction_relational_error)?;
@@ -1080,10 +1070,18 @@ fn stage_relational_sql_transaction(
         .relational_index_mode
         .requires_authoritative_indexes()
     {
+        let statement_index_limits =
+            dml_constraint_index_read_limits_from_database_config(&runtime.config);
+        let statement_index_context =
+            hawdb_storage::relational_index_view::RelationalIndexReadContext::with_task(
+                statement_index_limits,
+                task_context.cloned().unwrap_or_default(),
+            );
         if matches!(&state.relational_rows, Ok(Some(_))) {
             let staged = state
                 .stage_sparse_authoritative_relational_statement(
                     transaction,
+                    &statement_index_context,
                     capture_mutation_rows,
                 )?
                 .expect("sparse authoritative rows view was checked above");
@@ -1095,19 +1093,8 @@ fn stage_relational_sql_transaction(
                 "authoritative transaction row view could not be pinned: {error}"
             )));
         } else {
-            let index = match &mut state.relational_index {
-                Ok(Some(index)) => index,
-                Ok(None) => {
-                    return Err(HawDBError::StorageIntegrity(
-                        "authoritative transaction index view is unavailable".to_string(),
-                    ));
-                }
-                Err(error) => {
-                    return Err(HawDBError::StorageIntegrity(format!(
-                        "authoritative transaction index view could not be pinned: {error}"
-                    )));
-                }
-            };
+            let index = state.authoritative_relational_index()?;
+            let constraint_index = statement_index_context.constraint_index(index);
             let (next, capture, outcomes) = state
                 .relational_state
                 .stage_transaction_with_authoritative_index_outcomes_and_row_capture_ref(
@@ -1115,7 +1102,7 @@ fn stage_relational_sql_transaction(
                     runtime.config.relational_work_policy.mutation_limits(),
                     hawdb_storage::relational::RelationalOverflowConfig::default(),
                     index.capture_limits(),
-                    index,
+                    &constraint_index,
                     capture_mutation_rows,
                 )
                 .map_err(map_transaction_relational_error)?;

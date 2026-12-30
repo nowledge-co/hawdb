@@ -492,3 +492,228 @@ fn authoritative_transaction_genuine_budget_exhaustion_file_bytes_pages_and_canc
         ok_tx.commit().unwrap();
     }
 }
+
+/// Builds a persistent authoritative database containing a parent table with a
+/// `UNIQUE` column (`items`) and a child table with a `FOREIGN KEY` referencing
+/// `items(id)` (`item_refs`), checkpointed with `Shadow` indexes so reopening in
+/// `Authoritative` mode serves unique/PK/FK constraint probes from persistent
+/// B-tree pages.
+fn build_authoritative_constraint_db(root: &Path, initial_rows: usize) -> PathBuf {
+    let db_dir = root.join("constraint-db");
+    let shadow_cfg = DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Shadow,
+        ..DatabaseConfig::default()
+    };
+    let mut db = Database::open_with_durability_and_config(
+        &db_dir,
+        DurabilityPolicy::SyncOnCheckpoint,
+        shadow_cfg,
+    )
+    .unwrap();
+    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, code TEXT NOT NULL UNIQUE)")
+        .unwrap();
+    db.query_sql(
+        "CREATE TABLE item_refs (id BIGINT PRIMARY KEY, item_id BIGINT NOT NULL REFERENCES items(id))",
+    )
+    .unwrap();
+    let mut inserted = 0usize;
+    while inserted < initial_rows {
+        let batch = (initial_rows - inserted).min(200);
+        let mut sql = String::from("INSERT INTO items VALUES ");
+        for offset in 0..batch {
+            let id = (inserted + offset + 1) as i64;
+            if offset > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("({id}, 'code-{id:06}')"));
+        }
+        db.query_sql(&sql).unwrap();
+        inserted += batch;
+    }
+    db.checkpoint().unwrap();
+    db_dir
+}
+
+fn assert_dml_constraint_budgets_for_residency(residency: StorageResidencyMode, tag: &str) {
+    let dir = TestDir::new(tag);
+    let initial_rows = 400usize;
+    let db_dir = build_authoritative_constraint_db(dir.path(), initial_rows);
+
+    // 1. Cold unique-key probe during INSERT enforces the smaller per-statement
+    //    `max_relational_index_read_bytes` (1 KiB) even when TransactionOptions
+    //    grants the transaction 16 MiB, matching SELECT, and leaves zero staged
+    //    changes on rollback.
+    {
+        let mut db = Database::open_with_config(
+            &db_dir,
+            DatabaseConfig {
+                relational_index_mode: RelationalIndexMode::Authoritative,
+                storage_residency_mode: residency,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        // Tighten the per-statement physical I/O ceiling to 1 KiB while the
+        // items unique index is still completely cold.
+        db.config.max_relational_index_read_bytes = NonZeroUsize::new(1_024).unwrap();
+
+        let wide_tx_opts = TransactionOptions::default().with_relational_index_read_limits(
+            RelationalIndexReadLimits {
+                max_pages: NonZeroUsize::MAX,
+                max_rows: NonZeroUsize::MAX,
+                max_bytes: NonZeroUsize::MAX,
+                max_file_bytes: 16 * 1024 * 1024,
+                ..RelationalIndexReadLimits::default()
+            },
+        );
+        let mut tx = db.begin_transaction_with_options(wide_tx_opts).unwrap();
+        let insert_err = tx
+            .query_sql("INSERT INTO items VALUES (100001, 'cold-new-code')")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            insert_err.contains("statement")
+                && insert_err.contains("file_bytes")
+                && insert_err.contains("limit=1024"),
+            "[{tag}] expected statement file_bytes exhaustion on cold unique probe, got: {insert_err}"
+        );
+        tx.rollback();
+
+        // Restore normal I/O limit and verify no staged rows leaked and fresh
+        // transactions remain healthy.
+        db.config.max_relational_index_read_bytes = NonZeroUsize::new(16 * 1024 * 1024).unwrap();
+        let mut verify_tx = db.begin_transaction().unwrap();
+        let count = verify_tx.query_sql("SELECT COUNT(*) FROM items").unwrap();
+        assert_eq!(extract_seqs(&count), vec![initial_rows as i64]);
+        verify_tx.commit().unwrap();
+    }
+
+    // 2. Multiple warm unique-index probes inside ONE DML statement share the
+    //    finite default statement logical budget (256 pages) even though the
+    //    transaction ledger defaults to MAX logical pages/rows/bytes.
+    {
+        let mut db = Database::open_with_config(
+            &db_dir,
+            DatabaseConfig {
+                relational_index_mode: RelationalIndexMode::Authoritative,
+                storage_residency_mode: residency,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Warm all unique index pages into the page cache first so subsequent
+        // probes charge 0 file_bytes.
+        let warm = db
+            .query_sql("SELECT id FROM items WHERE code >= 'code-' ORDER BY code")
+            .unwrap();
+        assert_eq!(warm.rows.len(), initial_rows);
+
+        // One multi-row INSERT performing 300 warm unique-index probes exceeds
+        // the 256-page default statement guard (each probe touches at least 1
+        // cached page) while staying within mutation row limits.
+        let mut multi_insert = String::from("INSERT INTO items VALUES ");
+        for i in 0..300i64 {
+            if i > 0 {
+                multi_insert.push(',');
+            }
+            let id = 200_000 + i;
+            multi_insert.push_str(&format!("({id}, 'warm-batch-{id}')"));
+        }
+
+        // 2a. Clean transaction (no uncommitted overlay): 300 warm unique-index
+        //     probes in one INSERT exhaust the 256-page default statement guard.
+        let mut clean_tx = db.begin_transaction().unwrap();
+        let pages_err = clean_tx.query_sql(&multi_insert).unwrap_err().to_string();
+        assert!(
+            pages_err.contains("statement")
+                && pages_err.contains("pages")
+                && pages_err.contains("limit=256"),
+            "[{tag}] expected statement pages exhaustion across warm unique probes, got: {pages_err}"
+        );
+        let clean_in_tx = clean_tx.query_sql("SELECT COUNT(*) FROM items").unwrap();
+        assert_eq!(extract_seqs(&clean_in_tx), vec![initial_rows as i64]);
+        clean_tx.rollback();
+
+        // 2b. Transaction with a prior staged INSERT: overlay live bytes plus
+        //     warm page reads in one INSERT exhaust the 16 MiB statement
+        //     logical_bytes guard, leaving only the prior row staged and zero
+        //     rows committed after rollback.
+        let mut tx = db.begin_transaction().unwrap();
+        tx.query_sql("INSERT INTO items VALUES (199999, 'before-limit')")
+            .unwrap();
+        let warm_err = tx.query_sql(&multi_insert).unwrap_err().to_string();
+        assert!(
+            warm_err.contains("statement")
+                && warm_err.contains("logical_bytes")
+                && warm_err.contains("limit=16777216"),
+            "[{tag}] expected statement logical_bytes exhaustion across warm unique probes with overlay, got: {warm_err}"
+        );
+        // The failed INSERT must not have staged any rows into the transaction.
+        let in_tx_count = tx.query_sql("SELECT COUNT(*) FROM items").unwrap();
+        assert_eq!(extract_seqs(&in_tx_count), vec![(initial_rows + 1) as i64]);
+        tx.rollback();
+
+        // After rollback, neither the pre-failure row nor the failed batch exists.
+        let mut after_tx = db.begin_transaction().unwrap();
+        let after_count = after_tx.query_sql("SELECT COUNT(*) FROM items").unwrap();
+        assert_eq!(extract_seqs(&after_count), vec![initial_rows as i64]);
+        after_tx.commit().unwrap();
+    }
+
+    // 3. Multiple warm foreign-key probes in ONE DML statement share the
+    //    statement-scoped row budget when `max_read_result_rows` tightens it,
+    //    and leave zero staged changes on rollback.
+    {
+        let mut db = Database::open_with_config(
+            &db_dir,
+            DatabaseConfig {
+                relational_index_mode: RelationalIndexMode::Authoritative,
+                storage_residency_mode: residency,
+                max_read_result_rows: Some(2),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Warm parent PK index pages via point lookups (within max_read_result_rows=2).
+        let warm1 = db.query_sql("SELECT id FROM items WHERE id = 1").unwrap();
+        assert_eq!(warm1.rows.len(), 1);
+        let warm2 = db.query_sql("SELECT id FROM items WHERE id = 2").unwrap();
+        assert_eq!(warm2.rows.len(), 1);
+
+        let mut tx = db.begin_transaction().unwrap();
+        // 3 child rows probe 3 parent rows on items(id), exceeding the
+        // statement-scoped max_rows=2 budget across probes of this single DML.
+        let fk_err = tx
+            .query_sql("INSERT INTO item_refs VALUES (1, 1), (2, 2), (3, 3)")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fk_err.contains("statement") && fk_err.contains("rows") && fk_err.contains("limit=2"),
+            "[{tag}] expected statement rows exhaustion across warm FK probes, got: {fk_err}"
+        );
+        let in_tx_refs = tx.query_sql("SELECT COUNT(*) FROM item_refs").unwrap();
+        assert_eq!(extract_seqs(&in_tx_refs), vec![0]);
+        tx.rollback();
+
+        let mut verify_tx = db.begin_transaction().unwrap();
+        let after_refs = verify_tx
+            .query_sql("SELECT COUNT(*) FROM item_refs")
+            .unwrap();
+        assert_eq!(extract_seqs(&after_refs), vec![0]);
+        verify_tx.commit().unwrap();
+    }
+}
+
+#[test]
+fn authoritative_transaction_dml_constraint_probes_enforce_statement_and_transaction_budgets() {
+    assert_dml_constraint_budgets_for_residency(
+        StorageResidencyMode::OutOfCore,
+        "dml-constraint-ooc",
+    );
+    assert_dml_constraint_budgets_for_residency(
+        StorageResidencyMode::Materialized,
+        "dml-constraint-resident",
+    );
+}

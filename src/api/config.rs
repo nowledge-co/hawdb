@@ -542,13 +542,14 @@ impl TransactionOptions {
 /// limits from [`DatabaseConfig`] (#3074).
 ///
 /// Each statement inside an explicit transaction still enforces its own
-/// per-statement [`crate::relational_sql::RelationalQueryLimits`] (`max_rows`,
-/// `max_pages`, `max_bytes`, `max_file_bytes`, intermediate rows, output rows,
-/// payload bytes, hydration, and operator memory), and uncommitted writes stay
-/// bounded by `relational_index_live_limits`. The transaction-wide ledger
-/// therefore avoids capping multi-statement snapshot reads at the single-probe
-/// 4,096-row / 256-page default while preserving physical index I/O
-/// (`max_file_bytes`) and tree-height bounds across the transaction.
+/// statement-scoped [`hawdb_storage::relational_index_view::RelationalIndexReadContext`]:
+/// `SELECT` statements use [`crate::relational_sql::RelationalQueryLimits`],
+/// and DML constraint probes use
+/// [`dml_constraint_index_read_limits_from_database_config`]. Uncommitted
+/// writes stay bounded by `relational_index_live_limits`. The transaction-wide
+/// ledger therefore avoids capping multi-statement snapshot reads at the
+/// single-probe 4,096-row / 256-page default while preserving physical index
+/// I/O (`max_file_bytes`) and tree-height bounds across the transaction.
 pub(super) fn transaction_relational_index_read_limits_from_database_config(
     config: &DatabaseConfig,
 ) -> hawdb_storage::relational::RelationalIndexReadLimits {
@@ -559,6 +560,43 @@ pub(super) fn transaction_relational_index_read_limits_from_database_config(
         max_file_bytes: config.max_relational_index_read_bytes.get(),
         ..hawdb_storage::relational::RelationalIndexReadLimits::default()
     }
+}
+
+/// Derives the per-statement authoritative index read limits shared by all
+/// primary-key, unique-index, UPSERT, and foreign-key constraint probes of one
+/// DML statement inside an explicit transaction (#3074).
+///
+/// Keeps the finite default logical guards (`256` pages, `4,096` rows, `16 MiB`
+/// logical bytes) even under default `DatabaseConfig` (where `max_read_result_rows`
+/// is unset), applies `DatabaseConfig::max_relational_index_read_bytes` to
+/// statement-scoped physical I/O, and tightens logical caps further if
+/// `DatabaseConfig::read_intermediate_row_limit` is smaller than the default.
+pub(super) fn dml_constraint_index_read_limits_from_database_config(
+    config: &DatabaseConfig,
+) -> hawdb_storage::relational::RelationalIndexReadLimits {
+    let defaults = hawdb_storage::relational::RelationalIndexReadLimits::default();
+    let mut limits = hawdb_storage::relational::RelationalIndexReadLimits {
+        max_file_bytes: config.max_relational_index_read_bytes.get(),
+        ..defaults
+    };
+    if let Some(max_intermediate_rows) = config.read_intermediate_row_limit() {
+        let max_rows = max_intermediate_rows.max(1);
+        let max_pages = max_rows
+            .saturating_mul(
+                hawdb_storage::relational::DEFAULT_RELATIONAL_INDEX_READ_TREE_HEIGHT as usize,
+            )
+            .max(1);
+        let max_bytes = max_pages
+            .saturating_mul(hawdb_storage::index_page::DEFAULT_IMMUTABLE_INDEX_PAGE_BYTES)
+            .max(1);
+        limits.max_rows = NonZeroUsize::new(max_rows.min(defaults.max_rows.get()))
+            .expect("dml constraint index row budget is non-zero");
+        limits.max_pages = NonZeroUsize::new(max_pages.min(defaults.max_pages.get()))
+            .expect("dml constraint index page budget is non-zero");
+        limits.max_bytes = NonZeroUsize::new(max_bytes.min(defaults.max_bytes.get()))
+            .expect("dml constraint index byte budget is non-zero");
+    }
+    limits
 }
 
 pub(super) fn relational_join_enumeration_config_from_database_config(
