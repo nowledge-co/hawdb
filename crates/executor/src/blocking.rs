@@ -389,7 +389,7 @@ pub use admitted_hash_join::{
 };
 pub use aggregate::*;
 pub use distinct::*;
-pub use join::stream_hash_join_batches;
+pub use join::{stream_hash_join_batches, stream_hash_join_batches_filtered, HashJoinPairFilter};
 pub use sort::*;
 
 #[cfg(test)]

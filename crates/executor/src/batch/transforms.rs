@@ -324,6 +324,27 @@ pub(super) fn stream_filter_batches(
                 emit,
             );
         }
+        PhysicalPlan::HashJoinExec {
+            left_key,
+            right_key,
+            left,
+            right,
+        } if crate::expression::can_evaluate_pair_predicate(predicate) => {
+            return stream_filtered_hash_join_batches(
+                FilteredHashJoinSpec {
+                    plan: input,
+                    left_key,
+                    right_key,
+                    left,
+                    right,
+                    predicate,
+                    prepared_predicate: &prepared_predicate,
+                },
+                context,
+                execution_limit,
+                emit,
+            );
+        }
         _ => {}
     }
     let mut source = PreparedTransformSource { context };
@@ -333,6 +354,184 @@ pub(super) fn stream_filter_batches(
         context.kernel_context(),
         execution_limit,
         &mut eval_filter,
+        emit,
+    )
+}
+
+struct HashJoinFilteredSource<'a> {
+    context: BatchReadContext<'a>,
+    left: &'a PhysicalPlan,
+    left_filter: Option<(&'a Predicate, Option<&'a PropertyFilter>)>,
+    right: &'a PhysicalPlan,
+    right_filter: Option<(&'a Predicate, Option<&'a PropertyFilter>)>,
+}
+
+impl BindingBatchSource for HashJoinFilteredSource<'_> {
+    fn execute(
+        &mut self,
+        input: &PhysicalPlan,
+        execution_limit: ExecutionLimit,
+        emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+    ) -> Result<BatchControl> {
+        if std::ptr::eq(input, self.left)
+            && let Some(filter) = self.left_filter
+            && let PhysicalPlan::SeqNodeScan { variable, label } = input
+        {
+            return stream_node_scan_batches(
+                Some(input),
+                variable,
+                label,
+                Some(filter),
+                self.context,
+                execution_limit,
+                emit,
+            );
+        }
+        if std::ptr::eq(input, self.right)
+            && let Some(filter) = self.right_filter
+            && let PhysicalPlan::SeqNodeScan { variable, label } = input
+        {
+            return stream_node_scan_batches(
+                Some(input),
+                variable,
+                label,
+                Some(filter),
+                self.context,
+                execution_limit,
+                emit,
+            );
+        }
+        execute_binding_batches(input, self.context, execution_limit, emit)
+    }
+
+    fn allows_fused_resident_node_scan(&self) -> bool {
+        true
+    }
+}
+
+fn flatten_and_conjuncts<'a>(predicate: &'a Predicate, out: &mut Vec<&'a Predicate>) {
+    match predicate {
+        Predicate::And(children) => {
+            for child in children {
+                flatten_and_conjuncts(child, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn matches_hash_join_key(
+    predicate: &Predicate,
+    left_key: &hawdb_plan_cypher::HashJoinKey,
+    right_key: &hawdb_plan_cypher::HashJoinKey,
+) -> bool {
+    let Predicate::ExpressionEq {
+        expression:
+            hawdb_plan_cypher::ProjectionExpression::Property {
+                variable: left_var,
+                property: left_prop,
+            },
+        value:
+            hawdb_plan_cypher::ProjectionExpression::Property {
+                variable: right_var,
+                property: right_prop,
+            },
+    } = predicate
+    else {
+        return false;
+    };
+    (left_var == &left_key.variable
+        && left_prop == &left_key.property
+        && right_var == &right_key.variable
+        && right_prop == &right_key.property)
+        || (left_var == &right_key.variable
+            && left_prop == &right_key.property
+            && right_var == &left_key.variable
+            && right_prop == &left_key.property)
+}
+
+fn combine_conjuncts(conjuncts: Vec<&Predicate>) -> Option<Predicate> {
+    match conjuncts.len() {
+        0 => None,
+        1 => Some(conjuncts[0].clone()),
+        _ => Some(Predicate::And(conjuncts.into_iter().cloned().collect())),
+    }
+}
+
+struct FilteredHashJoinSpec<'a> {
+    plan: &'a PhysicalPlan,
+    left_key: &'a hawdb_plan_cypher::HashJoinKey,
+    right_key: &'a hawdb_plan_cypher::HashJoinKey,
+    left: &'a PhysicalPlan,
+    right: &'a PhysicalPlan,
+    predicate: &'a Predicate,
+    prepared_predicate: &'a crate::expression::PreparedPredicate<'a>,
+}
+
+fn stream_filtered_hash_join_batches(
+    spec: FilteredHashJoinSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let mut conjuncts = Vec::new();
+    flatten_and_conjuncts(spec.predicate, &mut conjuncts);
+    let mut left_conjuncts = Vec::new();
+    let mut right_conjuncts = Vec::new();
+    let mut residual_conjuncts = Vec::new();
+    let disjoint_scans = match (spec.left, spec.right) {
+        (
+            PhysicalPlan::SeqNodeScan { variable: lvar, .. },
+            PhysicalPlan::SeqNodeScan { variable: rvar, .. },
+        ) if lvar != rvar => Some((lvar.as_str(), rvar.as_str())),
+        _ => None,
+    };
+    if let Some((lvar, rvar)) = disjoint_scans {
+        for conjunct in conjuncts {
+            if matches_hash_join_key(conjunct, spec.left_key, spec.right_key) {
+                continue;
+            }
+            if predicate_references_only_variable(conjunct, lvar) {
+                left_conjuncts.push(conjunct);
+            } else if predicate_references_only_variable(conjunct, rvar) {
+                right_conjuncts.push(conjunct);
+            } else {
+                residual_conjuncts.push(conjunct);
+            }
+        }
+    } else {
+        residual_conjuncts = conjuncts;
+    }
+    let left_pred = combine_conjuncts(left_conjuncts);
+    let left_pf = left_pred
+        .as_ref()
+        .and_then(|pred| property_filter_from_predicate(pred).ok());
+    let right_pred = combine_conjuncts(right_conjuncts);
+    let right_pf = right_pred
+        .as_ref()
+        .and_then(|pred| property_filter_from_predicate(pred).ok());
+    let mut source = HashJoinFilteredSource {
+        context,
+        left: spec.left,
+        left_filter: left_pred.as_ref().map(|pred| (pred, left_pf.as_ref())),
+        right: spec.right,
+        right_filter: right_pred.as_ref().map(|pred| (pred, right_pf.as_ref())),
+    };
+    let mut eval_pair = |probe: &Binding, build: &Binding| {
+        spec.prepared_predicate
+            .evaluate_pair_conjuncts_with_context(
+                &residual_conjuncts,
+                probe,
+                build,
+                context.task_context,
+            )
+    };
+    crate::blocking::stream_hash_join_batches_filtered(
+        spec.plan,
+        &mut source,
+        context.kernel_context(),
+        execution_limit,
+        (!residual_conjuncts.is_empty()).then_some(&mut eval_pair),
         emit,
     )
 }
