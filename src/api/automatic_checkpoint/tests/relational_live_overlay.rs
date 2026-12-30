@@ -211,6 +211,122 @@ fn relational_update_capacity_refusal_preserves_rows_and_can_retry() {
     assert_round(reopened.query_sql(query).unwrap().rows, round);
 }
 
+#[test]
+fn strict_append_large_batch_scales_admission_triggers_soft_pressure_and_backs_up() {
+    use hawdb_storage::append_table::{
+        AppendOrderMode, AppendTableSchema, AppendTransaction, AppendWrite,
+    };
+    let fixture = Fixture::new();
+    let backup_dir = fixture.0.join("backup");
+    let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
+
+    let schema = AppendTableSchema {
+        name: "events".to_string(),
+        columns: vec![
+            hawdb_storage::relational::RelationalColumnSchema {
+                name: "stream".to_string(),
+                scalar_type: hawdb_storage::relational::RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+            hawdb_storage::relational::RelationalColumnSchema {
+                name: "sequence".to_string(),
+                scalar_type: hawdb_storage::relational::RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            hawdb_storage::relational::RelationalColumnSchema {
+                name: "payload".to_string(),
+                scalar_type: hawdb_storage::relational::RelationalScalarType::Bytea,
+                nullable: false,
+                default: None,
+            },
+        ],
+        partition_key: vec!["stream".to_string()],
+        order_key: vec!["sequence".to_string()],
+        order_mode: AppendOrderMode::CallerProvided,
+    };
+    db.runtime
+        .get_mut()
+        .unwrap()
+        .store
+        .append_transaction(AppendTransaction {
+            writes: vec![AppendWrite::CreateTable { schema }],
+        })
+        .unwrap();
+
+    // Append 72 MiB across 6 batches of 12 MiB (each within the 16 MiB WAL
+    // record limit, total > DEFAULT_MAX_APPEND_MUTATION_BYTES = 64 MiB).
+    let mut rng: u64 = 0xd1b5_4a32_d192_ed03;
+    for batch in 0..6i64 {
+        let mut rows = Vec::with_capacity(12);
+        for i in 0..12i64 {
+            let mut buf = vec![0u8; 1024 * 1024];
+            for chunk in buf.chunks_exact_mut(8) {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                chunk.copy_from_slice(&rng.to_le_bytes());
+            }
+            rows.push(hawdb_storage::relational::RelationalRow::new(vec![
+                hawdb_storage::relational::RelationalValue::Text("s0".to_string()),
+                hawdb_storage::relational::RelationalValue::BigInt(batch * 12 + i),
+                hawdb_storage::relational::RelationalValue::Bytea(buf),
+            ]));
+        }
+        db.runtime
+            .get_mut()
+            .unwrap()
+            .store
+            .append_transaction(AppendTransaction {
+                writes: vec![AppendWrite::Append {
+                    table: "events".to_string(),
+                    rows,
+                }],
+            })
+            .unwrap();
+    }
+
+    let snapshot = debt(&db);
+    assert!(snapshot.append_live_bytes > 64 * 1024 * 1024);
+    assert!(soft_pressure(snapshot));
+    let planned = db
+        .runtime
+        .peek()
+        .unwrap()
+        .store
+        .checkpoint_candidate_admission_bytes()
+        .unwrap();
+    assert!(
+        planned > 128 * 1024 * 1024,
+        "planned admission must include append_state, got {planned}"
+    );
+
+    db.checkpoint().unwrap();
+    assert_eq!(debt(&db).append_live_bytes, 0);
+    assert_eq!(
+        db.runtime.peek().unwrap().store.append_state().live_rows(),
+        0
+    );
+
+    db.backup_to(&backup_dir).unwrap();
+    let mut reopened = Database::open(&backup_dir).unwrap();
+    let mut seen = 0i64;
+    while seen < 72 {
+        let after = seen - 1;
+        let query = format!(
+            "SELECT sequence FROM events WHERE stream = 's0' AND sequence > {after} ORDER BY sequence ASC LIMIT 8"
+        );
+        let read = reopened.query_sql(&query).unwrap();
+        assert!(!read.rows.is_empty());
+        for row in &read.rows {
+            assert_eq!(row.get("sequence"), Some(&hawdb_core::Value::Int(seen)));
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 72);
+}
+
 fn debt(db: &Database) -> CheckpointDebtSnapshot {
     db.runtime
         .peek()
@@ -293,6 +409,8 @@ fn live_overlay_pressure_uses_the_shared_soft_and_capacity_boundaries() {
                 read_only: false,
                 wal_sync_group_active: false,
                 relational_live: live,
+                append_live_bytes: 0,
+                max_append_live_bytes: None,
             }),
             ..State::default()
         }

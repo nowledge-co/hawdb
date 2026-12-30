@@ -164,6 +164,10 @@ fn sort_captured_rows(
         runs.push(run.into_iter());
         unit.finish();
     }
+    // Release the input backing array and its permit before allocating the
+    // merge heap and output array, cutting peak row-buffer residency from 3x to 2x.
+    drop(input);
+    drop(rows.memory.take());
     let mut heap = BinaryHeap::new();
     for (run, rows) in runs.iter_mut().enumerate() {
         let unit = work.start_unit().map_err(work_error)?;
@@ -194,7 +198,6 @@ fn sort_captured_rows(
     }
     drop(heap);
     drop(runs);
-    drop(input);
     drop(scratch);
     rows.rows = sorted;
     rows.memory = memory;

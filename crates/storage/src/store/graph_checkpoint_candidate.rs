@@ -110,6 +110,10 @@ pub struct CheckpointDebtSnapshot {
     /// Retained relational live-overlay occupancy. Only a checkpoint folds it
     /// into a new canonical base, so it is checkpoint debt like WAL bytes.
     pub relational_live: RelationalLiveOverlayDebt,
+    /// Live uncommitted strict-append payload bytes since the last checkpoint.
+    pub append_live_bytes: u64,
+    /// Soft-pressure target for live strict-append payload bytes.
+    pub max_append_live_bytes: Option<u64>,
 }
 
 /// Current relational live row/index overlay occupancy and the cumulative
@@ -302,9 +306,11 @@ impl GraphStore {
         let (resident_rows, checkpoint_rows) = self
             .relational_state
             .estimated_checkpoint_admission_bytes_with_visit(visit)?;
+        let append_rows = self.append_state.estimated_checkpoint_admission_bytes();
         Ok(logical
             .checked_add(resident_rows)
             .and_then(|bytes| bytes.checked_add(checkpoint_rows))
+            .and_then(|bytes| bytes.checked_add(append_rows))
             .and_then(|bytes| bytes.checked_mul(16))
             .and_then(|bytes| bytes.checked_add(128 * 1024 * 1024))
             .ok_or_else(|| {
@@ -354,6 +360,12 @@ impl GraphStore {
             read_only: durable.read_only,
             wal_sync_group_active: durable.wal_sync_group_active(),
             relational_live: self.relational_live_overlay_debt(),
+            append_live_bytes: u64::try_from(self.append_state.live_payload_bytes())
+                .unwrap_or(u64::MAX),
+            max_append_live_bytes: Some(
+                u64::try_from(hawdb_storage::append_table::DEFAULT_MAX_APPEND_MUTATION_BYTES)
+                    .unwrap_or(u64::MAX),
+            ),
         })
     }
 

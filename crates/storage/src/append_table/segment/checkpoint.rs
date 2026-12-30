@@ -31,9 +31,15 @@ pub(super) mod read;
 
 use super::*;
 use crate::append_table::checkpoint::work_error;
-use crate::background::{CheckpointBytes, CheckpointSharedBytes, CheckpointWorkContext};
-use std::io::Write;
+#[cfg(test)]
+use crate::background::CheckpointSharedBytes;
+use crate::background::{CheckpointBytes, CheckpointWorkContext};
+use crate::durability::durable_replace_file;
+use crate::file_io::{self as fs, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(in crate::append_table) struct CheckpointSegmentWriteOutput {
     pub(in crate::append_table) generation: u64,
@@ -43,6 +49,7 @@ pub(in crate::append_table) struct CheckpointSegmentWriteOutput {
     pub(in crate::append_table) artifact: AppendSegmentArtifactMetadata,
 }
 
+#[cfg(test)]
 impl PartialEq<AppendSegmentWriteOutput> for CheckpointSegmentWriteOutput {
     fn eq(&self, other: &AppendSegmentWriteOutput) -> bool {
         self.generation == other.generation
@@ -53,13 +60,11 @@ impl PartialEq<AppendSegmentWriteOutput> for CheckpointSegmentWriteOutput {
     }
 }
 
-pub(super) fn encode(
-    generation: u64,
-    source_commit_epoch: u64,
+fn validate_encode_inputs(
     rows: &[AppendTableRow],
     config: AppendSegmentConfig,
     work: &CheckpointWorkContext,
-) -> Result<CheckpointSegmentWriteOutput, AppendTableError> {
+) -> Result<(), AppendTableError> {
     work.checkpoint().map_err(work_error)?;
     validate_config(config)?;
     if rows.len() > config.max_rows {
@@ -79,6 +84,340 @@ pub(super) fn encode(
         }
         unit.finish();
     }
+    Ok(())
+}
+
+fn find_partition_end(
+    rows: &[AppendTableRow],
+    start: usize,
+    work: &CheckpointWorkContext,
+) -> Result<usize, AppendTableError> {
+    let first = &rows[start];
+    let mut partition_end = start + 1;
+    while partition_end < rows.len() {
+        let unit = work.start_unit().map_err(work_error)?;
+        let row = &rows[partition_end];
+        let same = row.table == first.table && row.partition_key == first.partition_key;
+        unit.finish();
+        if !same {
+            break;
+        }
+        partition_end += 1;
+    }
+    Ok(partition_end)
+}
+
+fn build_segment_header(
+    generation: u64,
+    source_commit_epoch: u64,
+    block_count: u64,
+    directory_len: u64,
+    payload_len: u64,
+    body_digest: hawdb_integrity::IntegrityDigest,
+    work: &CheckpointWorkContext,
+) -> Result<CheckpointBytes, AppendTableError> {
+    let mut header = CheckpointEncoder::new(work)?;
+    header.raw(SEGMENT_MAGIC)?;
+    header.raw(&SEGMENT_VERSION.to_le_bytes())?;
+    header.raw(&0u16.to_le_bytes())?;
+    header.u64(generation)?;
+    header.u64(source_commit_epoch)?;
+    header.u64(block_count)?;
+    header.u64(directory_len)?;
+    header.u64(payload_len)?;
+    header.u32(body_digest.crc32c.get())?;
+    header.raw(body_digest.sha256.as_bytes())?;
+    header.u64(0)?;
+    let header = header.finish();
+    debug_assert_eq!(header.len(), SEGMENT_HEADER_BYTES);
+    Ok(header)
+}
+
+struct TempFile(Option<PathBuf>);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn suffixed_temp_path(destination: &Path, suffix: &str) -> PathBuf {
+    let mut name = destination.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    destination.with_file_name(name)
+}
+
+fn durability_err(context: &'static str) -> impl FnOnce(std::io::Error) -> AppendTableError {
+    move |error| AppendTableError::Durability(format!("{context}: {error}"))
+}
+
+fn write_chunks_to_file(
+    file: &mut fs::File,
+    bytes: &[u8],
+    hasher: Option<&mut IntegrityHasher>,
+    work: &CheckpointWorkContext,
+    context: &'static str,
+) -> Result<(), AppendTableError> {
+    let mut hasher = hasher;
+    for chunk in bytes.chunks(64 * 1024) {
+        let unit = work.start_unit().map_err(work_error)?;
+        let wave = work.io_wave().map_err(work_error)?;
+        file.write_all(chunk).map_err(durability_err(context))?;
+        if let Some(hasher) = hasher.as_deref_mut() {
+            hasher.update(chunk);
+        }
+        drop(wave);
+        unit.finish();
+    }
+    Ok(())
+}
+
+/// Streams a V2 append segment directly to `destination` without holding the
+/// entire compressed payload or final encoded segment in working memory.
+pub(in crate::append_table) fn encode_to_file(
+    generation: u64,
+    source_commit_epoch: u64,
+    rows: &[AppendTableRow],
+    config: AppendSegmentConfig,
+    destination: &Path,
+    work: &CheckpointWorkContext,
+) -> Result<AppendSegmentArtifactMetadata, AppendTableError> {
+    validate_encode_inputs(rows, config, work)?;
+
+    let payload_path = suffixed_temp_path(destination, ".payload.tmp");
+    let unit = work.start_unit().map_err(work_error)?;
+    let wave = work.io_wave().map_err(work_error)?;
+    let mut payload_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&payload_path)
+        .map_err(durability_err("create append payload temporary file"))?;
+    let payload_cleanup = TempFile(Some(payload_path));
+    drop(wave);
+    unit.finish();
+
+    let mut descriptors = CheckpointDescriptors::default();
+    let mut payload_len = 0usize;
+    let mut start = 0;
+    let mut partition_end = 0;
+    while start < rows.len() {
+        let first = &rows[start];
+        if start == partition_end {
+            partition_end = find_partition_end(rows, start, work)?;
+        }
+        let (end, raw) = encode_block(rows, start, partition_end, config, work)?;
+        if descriptors.len() == config.max_blocks {
+            return Err(AppendTableError::Admission(format!(
+                "append segment block count exceeds limit {}",
+                config.max_blocks
+            )));
+        }
+        if raw.len() > config.max_decoded_block_bytes {
+            return Err(AppendTableError::Admission(format!(
+                "append block contains {} decoded bytes, exceeding limit {}",
+                raw.len(),
+                config.max_decoded_block_bytes
+            )));
+        }
+        let decoded_len = u64::try_from(raw.len()).map_err(|_| {
+            AppendTableError::Admission("append decoded block length overflows u64".to_string())
+        })?;
+        let compressed = compress(&raw, config.compression_level, work)?;
+        drop(raw);
+        if compressed.len() > config.max_compressed_block_bytes {
+            return Err(AppendTableError::Admission(format!(
+                "append block contains {} compressed bytes, exceeding limit {}",
+                compressed.len(),
+                config.max_compressed_block_bytes
+            )));
+        }
+        let payload_offset = u64::try_from(payload_len).map_err(|_| {
+            AppendTableError::Admission("append payload offset overflows u64".to_string())
+        })?;
+        let digest = work.integrity(&compressed).map_err(work_error)?;
+        write_chunks_to_file(
+            &mut payload_file,
+            &compressed,
+            None,
+            work,
+            "write append payload block",
+        )?;
+        payload_len = payload_len
+            .checked_add(compressed.len())
+            .ok_or_else(|| AppendTableError::Admission("append payload size overflow".into()))?;
+        let compressed_len = u64::try_from(compressed.len()).map_err(|_| {
+            AppendTableError::Admission("append compressed block length overflows u64".to_string())
+        })?;
+        drop(compressed);
+        let table = descriptors.copy_table(&first.table, work)?;
+        let partition_key = descriptors.copy_key(&first.partition_key, work)?;
+        let min_order_key = descriptors.copy_key(&first.order_key, work)?;
+        let max_order_key = descriptors.copy_key(&rows[end - 1].order_key, work)?;
+        descriptors.push(
+            AppendSegmentBlockDescriptor {
+                table,
+                partition_key,
+                min_order_key,
+                max_order_key,
+                row_count: u32::try_from(end - start).map_err(|_| {
+                    AppendTableError::Admission("append block row count overflows u32".to_string())
+                })?,
+                payload_offset,
+                compressed_bytes: compressed_len,
+                decoded_bytes: decoded_len,
+                payload_crc32c: digest.crc32c.get(),
+                payload_sha256: digest.sha256,
+            },
+            work,
+        )?;
+        start = end;
+    }
+    let directory = directory(&descriptors, config, work)?;
+    let total_len = SEGMENT_HEADER_BYTES
+        .checked_add(directory.len())
+        .and_then(|len| len.checked_add(payload_len))
+        .ok_or_else(|| AppendTableError::Admission("append segment size overflow".to_string()))?;
+    if total_len > config.max_segment_bytes {
+        return Err(AppendTableError::Admission(format!(
+            "append segment contains {total_len} bytes, exceeding limit {}",
+            config.max_segment_bytes
+        )));
+    }
+    let mut body_hasher = IntegrityHasher::new();
+    for chunk in directory.chunks(64 * 1024) {
+        let unit = work.start_unit().map_err(work_error)?;
+        body_hasher.update(chunk);
+        unit.finish();
+    }
+    let mut copy_buf = [0_u8; 64 * 1024];
+    payload_file
+        .seek(SeekFrom::Start(0))
+        .map_err(durability_err("rewind append payload temporary file"))?;
+    loop {
+        let unit = work.start_unit().map_err(work_error)?;
+        let wave = work.io_wave().map_err(work_error)?;
+        let read = payload_file
+            .read(&mut copy_buf)
+            .map_err(durability_err("read append payload temporary file"))?;
+        if read > 0 {
+            body_hasher.update(&copy_buf[..read]);
+        }
+        drop(wave);
+        unit.finish();
+        if read == 0 {
+            break;
+        }
+    }
+    let body_digest = body_hasher.finish();
+    let header = build_segment_header(
+        generation,
+        source_commit_epoch,
+        descriptors.len() as u64,
+        directory.len() as u64,
+        payload_len as u64,
+        body_digest,
+        work,
+    )?;
+
+    let temp_path = suffixed_temp_path(destination, ".tmp");
+    let unit = work.start_unit().map_err(work_error)?;
+    let wave = work.io_wave().map_err(work_error)?;
+    let mut out_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(durability_err("create append candidate"))?;
+    let mut out_cleanup = TempFile(Some(temp_path.clone()));
+    drop(wave);
+    unit.finish();
+
+    let mut artifact_hasher = IntegrityHasher::new();
+    write_chunks_to_file(
+        &mut out_file,
+        &header,
+        Some(&mut artifact_hasher),
+        work,
+        "write append candidate header",
+    )?;
+    write_chunks_to_file(
+        &mut out_file,
+        &directory,
+        Some(&mut artifact_hasher),
+        work,
+        "write append candidate directory",
+    )?;
+    payload_file
+        .seek(SeekFrom::Start(0))
+        .map_err(durability_err("rewind append payload for copy"))?;
+    loop {
+        let unit = work.start_unit().map_err(work_error)?;
+        let wave = work.io_wave().map_err(work_error)?;
+        let read = payload_file
+            .read(&mut copy_buf)
+            .map_err(durability_err("read append payload for copy"))?;
+        if read > 0 {
+            out_file
+                .write_all(&copy_buf[..read])
+                .map_err(durability_err("write append candidate payload"))?;
+            artifact_hasher.update(&copy_buf[..read]);
+        }
+        drop(wave);
+        unit.finish();
+        if read == 0 {
+            break;
+        }
+    }
+    drop(payload_file);
+    drop(payload_cleanup);
+
+    let unit = work.start_unit().map_err(work_error)?;
+    let wave = work.io_wave().map_err(work_error)?;
+    out_file
+        .sync_all()
+        .map_err(durability_err("synchronize append candidate"))?;
+    drop(out_file);
+    drop(wave);
+    unit.finish();
+
+    let unit = work.start_unit().map_err(work_error)?;
+    let wave = work.io_wave().map_err(work_error)?;
+    durable_replace_file(&temp_path, destination)
+        .map_err(durability_err("publish append candidate"))?;
+    out_cleanup.0 = None;
+    drop(wave);
+    unit.finish();
+
+    let artifact_digest = artifact_hasher.finish();
+    work.checkpoint().map_err(|error| match error.stop_reason() {
+        Some(reason) => AppendTableError::PublishOutcomeUnknown(Box::new(
+            hawdb_core::HawDBError::PublishOutcomeUnknown {
+                destination: destination.to_path_buf(),
+                message: format!(
+                    "append candidate publication completed before the runtime task stopped: {reason}"
+                ),
+            },
+        )),
+        None => work_error(error),
+    })?;
+    Ok(AppendSegmentArtifactMetadata {
+        encoded_len: total_len as u64,
+        encoded_crc32c: artifact_digest.crc32c.get(),
+        encoded_sha256: artifact_digest.sha256,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn encode(
+    generation: u64,
+    source_commit_epoch: u64,
+    rows: &[AppendTableRow],
+    config: AppendSegmentConfig,
+    work: &CheckpointWorkContext,
+) -> Result<CheckpointSegmentWriteOutput, AppendTableError> {
+    validate_encode_inputs(rows, config, work)?;
 
     let mut descriptors = CheckpointDescriptors::default();
     let mut payload = CheckpointBytes::new(0, work).map_err(work_error)?;
@@ -87,17 +426,7 @@ pub(super) fn encode(
     while start < rows.len() {
         let first = &rows[start];
         if start == partition_end {
-            partition_end = start + 1;
-            while partition_end < rows.len() {
-                let unit = work.start_unit().map_err(work_error)?;
-                let row = &rows[partition_end];
-                let same = row.table == first.table && row.partition_key == first.partition_key;
-                unit.finish();
-                if !same {
-                    break;
-                }
-                partition_end += 1;
-            }
+            partition_end = find_partition_end(rows, start, work)?;
         }
         let (end, raw) = encode_block(rows, start, partition_end, config, work)?;
         if descriptors.len() == config.max_blocks {
@@ -172,20 +501,15 @@ pub(super) fn encode(
         )));
     }
     let body_digest = integrity_slices(&[&directory, &payload], work)?;
-    let mut header = CheckpointEncoder::new(work)?;
-    header.raw(SEGMENT_MAGIC)?;
-    header.raw(&SEGMENT_VERSION.to_le_bytes())?;
-    header.raw(&0u16.to_le_bytes())?;
-    header.u64(generation)?;
-    header.u64(source_commit_epoch)?;
-    header.u64(descriptors.len() as u64)?;
-    header.u64(directory.len() as u64)?;
-    header.u64(payload.len() as u64)?;
-    header.u32(body_digest.crc32c.get())?;
-    header.raw(body_digest.sha256.as_bytes())?;
-    header.u64(0)?;
-    let header = header.finish();
-    debug_assert_eq!(header.len(), SEGMENT_HEADER_BYTES);
+    let header = build_segment_header(
+        generation,
+        source_commit_epoch,
+        descriptors.len() as u64,
+        directory.len() as u64,
+        payload.len() as u64,
+        body_digest,
+        work,
+    )?;
     let encoded = CheckpointSharedBytes::build(total_len, work, |encoded| {
         encoded.append(&header, work)?;
         encoded.append(&directory, work)?;
@@ -458,6 +782,7 @@ fn encode_bytes(
     work.checkpoint().map_err(work_error)
 }
 
+#[cfg(test)]
 fn integrity_slices(
     slices: &[&[u8]],
     work: &CheckpointWorkContext,
