@@ -150,6 +150,7 @@ fn background_maintenance_suspend_and_manual_checkpoint_never_panic_or_corrupt()
 }
 
 #[test]
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
 fn cutover_due_with_discarded_source_does_not_panic() {
     // Regression for P1 #2: clearing cached source while `row_dir_cutover_due`
     // is set must clear the flag instead of panicking on `state.latest.take()`.

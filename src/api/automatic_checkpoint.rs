@@ -1722,7 +1722,7 @@ impl Control {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     pub(super) fn set_row_dir_cutover_due_for_test(&self, due: bool) {
         self.state
             .lock()
