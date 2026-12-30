@@ -9472,14 +9472,9 @@ fn apply_delete_cascades(
                 let segment = mutable_segment_with_allocations(state.segments.get_mut(child_table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for child table {child_table} during delete cascade"))
                 })?, checkpoint_allocations)?;
-                if let Some(context) = checkpoint_allocations {
-                    segment
-                        .rows
-                        .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                }
                 let row = segment
                     .rows
-                    .remove(&key)
+                    .remove_with_allocations(&key, checkpoint_allocations)?
                     .expect("cascade target was selected from the current child segment");
                 push_cascade_delete_with_allocations(
                     deleted_rows,
@@ -10436,7 +10431,10 @@ fn apply_transaction_inner_source(
                                 &key,
                                 checkpoint_allocations,
                             )?;
-                            if let Some(row) = segment.rows.remove(&key) {
+                            if let Some(row) = segment
+                                .rows
+                                .remove_with_allocations(&key, checkpoint_allocations)?
+                            {
                                 push_cascade_delete_with_allocations(
                                     &mut deleted_rows,
                                     table,
@@ -10586,12 +10584,10 @@ fn apply_transaction_inner_source(
                         key,
                         checkpoint_allocations,
                     )?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(key) {
+                    if let Some(row) = segment
+                        .rows
+                        .remove_with_allocations(key, checkpoint_allocations)?
+                    {
                         push_cascade_delete_with_allocations(
                             &mut deleted_rows,
                             table,
@@ -10717,12 +10713,10 @@ fn apply_transaction_inner_source(
                         &key,
                         checkpoint_allocations,
                     )?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(&key) {
+                    if let Some(row) = segment
+                        .rows
+                        .remove_with_allocations(&key, checkpoint_allocations)?
+                    {
                         push_cascade_delete_with_allocations(
                             &mut deleted_rows,
                             table,
@@ -12211,12 +12205,9 @@ fn apply_upsert(
                     .get_mut(table)
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-                if let Some(context) = checkpoint_allocations {
-                    segment
-                        .rows
-                        .prepare_checkpoint_copy_for_key(&existing_primary_key, &context.work)?;
-                }
-                segment.rows.remove(&existing_primary_key);
+                segment
+                    .rows
+                    .remove_with_allocations(&existing_primary_key, checkpoint_allocations)?;
                 segment.rows.insert_with_allocations(
                     clone_key_with_allocations(&updated_primary_key, conflict_context.as_ref())?,
                     updated,
@@ -13128,12 +13119,9 @@ fn apply_update_small_source(
                 old_key,
                 checkpoint_allocations,
             )?;
-            if let Some(context) = checkpoint_allocations {
-                segment
-                    .rows
-                    .prepare_checkpoint_copy_for_key(old_key, &context.work)?;
-            }
-            segment.rows.remove(old_key);
+            segment
+                .rows
+                .remove_with_allocations(old_key, checkpoint_allocations)?;
         }
         for entry in updates.into_entries() {
             insert_changed_key_small_with_allocations(

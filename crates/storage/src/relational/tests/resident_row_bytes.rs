@@ -563,5 +563,101 @@ fn resident_overflow_summary_tracks_shared_values_across_cow_and_ddl() {
         .insert_with_allocations(key(1), value(b), Some(&unmetered_context()))
         .unwrap();
     assert!(recovered.overflow_references().is_none());
+    let mut deleted = recovered.clone();
+    deleted.remove(&key(1)).unwrap();
+    check(&deleted);
+    let mut replaced = recovered.clone();
+    replaced.replace_existing(&key(2), value(b)).unwrap();
+    check(&replaced);
+    let mut altered = recovered.clone();
+    altered.append_value_to_all(&RelationalValue::Overflow(b));
+    check(&altered);
+    altered = recovered.clone();
+    altered.remove_column_from_all(0).unwrap();
+    check(&altered);
+    recovered.insert(key(41), value(b));
+    check(&recovered);
+    recovered.remove(&key(1)).unwrap();
+    check(&recovered);
+    recovered.remove(&key(41)).unwrap();
+    check(&recovered);
     check(&snapshot);
+}
+
+#[test]
+fn refused_metered_edits_and_page_copies_preserve_overflow_counts() {
+    use crate::background::CheckpointWorkContext;
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeTaskContext,
+        RuntimeWorkRequest,
+    };
+    let governor = RuntimeGovernor::detect(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(4096),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(1))
+        .unwrap();
+    let work = CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()));
+    let denied = CheckpointDecodeContext {
+        work,
+        memory: Default::default(),
+    };
+    let reference = RelationalOverflowRef {
+        digest: hawdb_integrity::integrity_digest(b"payload").sha256,
+        scalar_type: RelationalScalarType::Text,
+        compressed_bytes: 20,
+        uncompressed_bytes: 100,
+    };
+    let value = RelationalRow::new(vec![RelationalValue::Overflow(reference)]);
+    let original = RelationalRowPages::from_map(BTreeMap::from([
+        (key(1), value.clone()),
+        (key(2), value.clone()),
+    ]));
+    let check = |pages: &RelationalRowPages| {
+        assert_eq!(pages.len(), 2);
+        let (count, keys) = pages.overflow_references().unwrap();
+        assert_eq!(count, 1);
+        assert!(keys.eq([reference]));
+    };
+    let mut pages = original.clone();
+    assert!(matches!(
+        pages.prepare_checkpoint_copy_for_key(&key(1), &denied.work),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    assert!(matches!(
+        pages.insert_with_allocations(key(3), value.clone(), Some(&denied)),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    assert!(matches!(
+        pages.remove_with_allocations(&key(1), Some(&denied)),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    let retry = unmetered_context();
+    pages
+        .prepare_checkpoint_copy_for_key(&key(1), &retry.work)
+        .unwrap();
+    check(&pages);
+    assert!(matches!(
+        pages.push_sorted_with_allocations(key(3), value.clone(), &denied, 1),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    assert_eq!(
+        pages
+            .remove_with_allocations(&key(1), Some(&retry))
+            .unwrap(),
+        Some(value.clone())
+    );
+    assert!(pages.overflow_references().is_none());
+    pages.insert(key(3), value);
+    check(&pages);
+    check(&original);
 }

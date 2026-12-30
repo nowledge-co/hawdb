@@ -116,14 +116,16 @@ impl OverflowSummary {
         }
     }
 
-    fn metered_change(&mut self, row: &RelationalRow) {
+    fn after_metered_insert(&self, row: &RelationalRow) -> Self {
         if !matches!(self, Self::Empty)
             || row
                 .values()
                 .iter()
                 .any(|v| matches!(v, RelationalValue::Overflow(_)))
         {
-            *self = Self::Unavailable;
+            Self::Unavailable
+        } else {
+            Self::Empty
         }
     }
 }
@@ -295,6 +297,19 @@ impl RelationalRowPages {
         }
     }
 
+    // Metered replay cannot allocate a second map outside its governor.
+    // Pay for one rebuild on the first ordinary edit of this table. Keep
+    // the extra map allocation out of read-only checkpoints and clones.
+    fn restore_overflow_summary(&mut self) {
+        if matches!(self.overflow, OverflowSummary::Unavailable) {
+            let mut summary = OverflowSummary::Empty;
+            for row in self.values() {
+                summary.insert_row(row);
+            }
+            self.overflow = summary;
+        }
+    }
+
     pub(super) fn overflow_references(
         &self,
     ) -> Option<(usize, impl Iterator<Item = RelationalOverflowRef> + '_)> {
@@ -419,7 +434,7 @@ impl RelationalRowPages {
         context: &crate::background::CheckpointDecodeContext,
         directory_capacity: usize,
     ) -> Result<Option<RelationalRow>, RelationalError> {
-        self.overflow.metered_change(&row);
+        let overflow = self.overflow.after_metered_insert(&row);
         self.materialize_checkpoint_pages();
         let admission = RelationalError::from_admission;
         let entry_bytes = relational_row_entry_bytes(&key, &row);
@@ -476,6 +491,7 @@ impl RelationalRowPages {
             .get_unique_mut()
             .expect("private sparse row page");
         let (removed, added) = Self::insert_entry_bytes(page, &key, &row);
+        self.overflow = overflow;
         let replaced = if let Some(existing) = page.get_mut(&key) {
             Some(std::mem::replace(existing, row))
         } else {
@@ -507,9 +523,6 @@ impl RelationalRowPages {
         let Some(index) = self.page_index(key) else {
             return Ok(());
         };
-        if matches!(self.overflow, OverflowSummary::Counts(_)) {
-            self.overflow = OverflowSummary::Unavailable;
-        }
         let copy_directory = self.pages.is_shared();
         let copy_page = copy_directory || self.pages[index].is_shared();
         if !copy_page {
@@ -590,7 +603,7 @@ impl RelationalRowPages {
         let Some(context) = allocations else {
             return Ok(self.insert(key, row));
         };
-        self.overflow.metered_change(&row);
+        let overflow = self.overflow.after_metered_insert(&row);
         self.materialize_checkpoint_pages();
         let work = &context.work;
         let admission = RelationalError::from_admission;
@@ -708,6 +721,7 @@ impl RelationalRowPages {
         );
         self.page_bytes = None;
         self.last_page_bytes = None;
+        self.overflow = overflow;
         self.account_entry(removed_bytes, Some(added_bytes));
         Ok(previous)
     }
@@ -1011,6 +1025,7 @@ impl RelationalRowPages {
     }
 
     pub(super) fn append_value_to_all(&mut self, value: &RelationalValue) {
+        self.restore_overflow_summary();
         if let RelationalValue::Overflow(reference) = value {
             self.overflow.add(*reference, self.len as u64);
         }
@@ -1154,6 +1169,7 @@ impl RelationalRowPages {
         &mut self,
         column_index: usize,
     ) -> Result<(), RelationalError> {
+        self.restore_overflow_summary();
         if let Some(live) = self.live_pages.as_mut() {
             let mut entry_bytes = 0u128;
             let pages = &mut **live;
@@ -1234,6 +1250,7 @@ impl RelationalRowPages {
         key: RelationalKey,
         row: RelationalRow,
     ) -> Option<RelationalRow> {
+        self.restore_overflow_summary();
         if self.live_pages.is_none() && self.pages.is_empty() {
             self.overflow.insert_row(&row);
             let added = relational_row_entry_bytes(&key, &row);
@@ -1370,6 +1387,7 @@ impl RelationalRowPages {
         key: &RelationalKey,
         row: RelationalRow,
     ) -> Option<RelationalRow> {
+        self.restore_overflow_summary();
         if self.live_pages.is_some() {
             let (index, slot, removed, added) = {
                 let live = self.live_pages.as_ref().expect("live pages initialized");
@@ -1452,7 +1470,32 @@ impl RelationalRowPages {
         Some(previous)
     }
 
+    pub(super) fn remove_with_allocations(
+        &mut self,
+        key: &RelationalKey,
+        allocations: Option<&crate::background::CheckpointDecodeContext>,
+    ) -> Result<Option<RelationalRow>, RelationalError> {
+        let Some(context) = allocations else {
+            return Ok(self.remove(key));
+        };
+        if !self.contains_key(key) {
+            return Ok(None);
+        }
+        self.prepare_checkpoint_copy_for_key(key, &context.work)?;
+        // The copy itself preserves all references. Invalidate only once
+        // removal is certain, without a metered COW clone of the count map.
+        if matches!(self.overflow, OverflowSummary::Counts(_)) {
+            self.overflow = OverflowSummary::Unavailable;
+        }
+        Ok(self.remove_inner(key))
+    }
+
     pub(super) fn remove(&mut self, key: &RelationalKey) -> Option<RelationalRow> {
+        self.restore_overflow_summary();
+        self.remove_inner(key)
+    }
+
+    fn remove_inner(&mut self, key: &RelationalKey) -> Option<RelationalRow> {
         if self.live_pages.is_some() {
             let (index, slot) = {
                 let live = self.live_pages.as_ref().expect("live pages initialized");

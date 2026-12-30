@@ -16,3 +16,11 @@ metadata, missing segments, cancellation and admission denial. Metered replay
 without a summary scans the affected table in bounded value batches. The
 1,025-reference case exercises multiple summary pages. These are structural
 checks, not end-to-end latency or CPU benchmarks.
+
+Metered insert, sorted append, delete and page-copy refusals must retain
+the existing summary. A successful page copy alone must also preserve it.
+After metered mutations, compare the first ordinary insert, replacement,
+delete and column rewrite against a fresh fold, including repeated references
+and a retained snapshot. This one-time rebuild runs on the first ordinary
+edit of each affected row container. Read-only checkpoints retain the bounded
+fallback until then.

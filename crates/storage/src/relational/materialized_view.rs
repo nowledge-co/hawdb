@@ -1290,12 +1290,9 @@ fn write_output(
             .rows
             .insert_with_allocations(key.clone(), row, budget.allocations)?;
     } else {
-        if let Some(context) = budget.allocations {
-            segment
-                .rows
-                .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-        }
-        segment.rows.remove(&key);
+        segment
+            .rows
+            .remove_with_allocations(&key, budget.allocations)?;
     }
     if !changed_keys.contains(&key) {
         let view_key_live = budget.reserve_live(
