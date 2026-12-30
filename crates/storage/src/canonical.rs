@@ -3011,6 +3011,31 @@ impl CanonicalSegmentReader {
     ) -> Result<(CanonicalReadReport, CanonicalScanControl), CanonicalSegmentError> {
         self.ensure_healthy()?;
         let bloom_key = node_property_bloom_key(label_id, property, value)?;
+        let property_keys = self.record_property_keys();
+        let property_spills = self.record_property_spills();
+        let target_key_id = property_keys.map(|keys| {
+            keys.iter()
+                .position(|key| key == property)
+                .map(|i| i as u32)
+        });
+        let mut target_encoded = Vec::new();
+        let needs_decoded_eq = matches!(
+            value,
+            Value::Decimal(_) | Value::DateTime(_) | Value::List(_) | Value::Map(_)
+        );
+        if !needs_decoded_eq {
+            encode_standalone_value_into(value, &mut target_encoded)?;
+        }
+        let filter = NodePropertyFilter {
+            label_id,
+            property,
+            target_key_id,
+            value,
+            encoded: &target_encoded,
+            needs_decoded_eq,
+            property_spills,
+            property_keys,
+        };
         let mut report = self.empty_read_report();
         let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, &mut |descriptor| {
             report.segments_considered = report.segments_considered.saturating_add(1);
@@ -3025,11 +3050,14 @@ impl CanonicalSegmentReader {
                 self.manifest.generation,
                 descriptor,
                 |id, payload| {
+                    if !node_payload_matches_property(payload, &filter)? {
+                        return Ok(CanonicalScanControl::Continue);
+                    }
                     let node = decode_node_with_property_spills(
                         id,
                         payload,
-                        self.record_property_spills(),
-                        self.record_property_keys(),
+                        property_spills,
+                        property_keys,
                     )?;
                     report.records_decoded = report.records_decoded.saturating_add(1);
                     if node.labels.contains(&label_id)
@@ -4499,6 +4527,172 @@ fn node_payload_has_any_label(
             .is_ok();
     }
     Ok(matches)
+}
+
+struct NodePropertyFilter<'a> {
+    label_id: LabelId,
+    property: &'a str,
+    target_key_id: Option<Option<u32>>,
+    value: &'a Value,
+    encoded: &'a [u8],
+    needs_decoded_eq: bool,
+    property_spills: Option<&'a PropertySpillReader>,
+    property_keys: Option<&'a [String]>,
+}
+
+// Pre-filter a canonical node payload for `(label_id, property == value)`
+// without allocating a `NodeRecord` on non-matching records (#2161). Always
+// drains labels, validates every property value (preserving spill/UTF-8/depth
+// corruption checks), and checks duplicate keys via a zero-alloc monotonic
+// fast path before falling back to `BTreeSet`.
+fn node_payload_matches_property(
+    payload: &[u8],
+    filter: &NodePropertyFilter<'_>,
+) -> Result<bool, CanonicalSegmentError> {
+    let NodePropertyFilter {
+        label_id,
+        property: target_property,
+        target_key_id,
+        value: target_value,
+        encoded: target_encoded,
+        needs_decoded_eq,
+        property_spills,
+        property_keys,
+    } = *filter;
+    let mut cursor = SliceCursor::new(payload);
+    let label_count = cursor.read_varint_u32()?;
+    let mut has_label = false;
+    for _ in 0..label_count {
+        if LabelId(cursor.read_varint_u32()?) == label_id {
+            has_label = true;
+        }
+    }
+    let prop_count = cursor.read_varint_u32()? as usize;
+    let props_start = cursor.offset;
+    let spill_count = property_spills.map(|reader| reader.manifest().value_count);
+    let mut matched = false;
+    if let Some(keys) = property_keys {
+        let wanted_key_id = target_key_id.flatten();
+        let mut prev_key_id: Option<u32> = None;
+        let mut seen_fallback: Option<BTreeSet<u32>> = None;
+        for prop_idx in 0..prop_count {
+            let key_id = cursor.read_varint_u32()?;
+            if (key_id as usize) >= keys.len() {
+                return Err(CanonicalSegmentError::Corrupt(format!(
+                    "canonical record references unknown property key id {key_id}"
+                )));
+            }
+            if let Some(seen) = seen_fallback.as_mut() {
+                if !seen.insert(key_id) {
+                    return Err(CanonicalSegmentError::Corrupt(format!(
+                        "canonical property map has duplicate key id {key_id}"
+                    )));
+                }
+            } else if let Some(prev) = prev_key_id {
+                if key_id == prev {
+                    return Err(CanonicalSegmentError::Corrupt(format!(
+                        "canonical property map has duplicate key id {key_id}"
+                    )));
+                } else if key_id < prev {
+                    let mut seen = BTreeSet::new();
+                    let mut backfill = SliceCursor::new(&payload[props_start..]);
+                    for _ in 0..prop_idx {
+                        let prior_id = backfill.read_varint_u32()?;
+                        seen.insert(prior_id);
+                        validate_encoded_value(&mut backfill, 1, spill_count)?;
+                    }
+                    if !seen.insert(key_id) {
+                        return Err(CanonicalSegmentError::Corrupt(format!(
+                            "canonical property map has duplicate key id {key_id}"
+                        )));
+                    }
+                    seen_fallback = Some(seen);
+                } else {
+                    prev_key_id = Some(key_id);
+                }
+            } else {
+                prev_key_id = Some(key_id);
+            }
+            let value_start = cursor.offset;
+            validate_encoded_value(&mut cursor, 1, spill_count)?;
+            if has_label && wanted_key_id == Some(key_id) {
+                let raw = &payload[value_start..cursor.offset];
+                matched = if needs_decoded_eq || raw.first() == Some(&7) {
+                    let mut value_cursor = SliceCursor::new(raw);
+                    decode_value_with_property_spills(&mut value_cursor, 1, property_spills)?
+                        == *target_value
+                } else {
+                    raw == target_encoded
+                };
+            }
+        }
+    } else {
+        let mut prev_key: Option<&str> = None;
+        let mut seen_fallback: Option<BTreeSet<&str>> = None;
+        for prop_idx in 0..prop_count {
+            let length = cursor.read_varint_u32()? as usize;
+            let key = std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
+                CanonicalSegmentError::Corrupt(
+                    "invalid UTF-8 property key in canonical record".to_string(),
+                )
+            })?;
+            if let Some(seen) = seen_fallback.as_mut() {
+                if !seen.insert(key) {
+                    return Err(CanonicalSegmentError::Corrupt(
+                        "canonical property map has duplicate keys".to_string(),
+                    ));
+                }
+            } else if let Some(prev) = prev_key {
+                if key == prev {
+                    return Err(CanonicalSegmentError::Corrupt(
+                        "canonical property map has duplicate keys".to_string(),
+                    ));
+                } else if key < prev {
+                    let mut seen = BTreeSet::new();
+                    let mut backfill = SliceCursor::new(&payload[props_start..]);
+                    for _ in 0..prop_idx {
+                        let prior_len = backfill.read_varint_u32()? as usize;
+                        let prior_key = std::str::from_utf8(backfill.read_exact(prior_len)?)
+                            .map_err(|_| {
+                                CanonicalSegmentError::Corrupt(
+                                    "invalid UTF-8 property key in canonical record".to_string(),
+                                )
+                            })?;
+                        seen.insert(prior_key);
+                        validate_encoded_value(&mut backfill, 1, spill_count)?;
+                    }
+                    if !seen.insert(key) {
+                        return Err(CanonicalSegmentError::Corrupt(
+                            "canonical property map has duplicate keys".to_string(),
+                        ));
+                    }
+                    seen_fallback = Some(seen);
+                } else {
+                    prev_key = Some(key);
+                }
+            } else {
+                prev_key = Some(key);
+            }
+            let value_start = cursor.offset;
+            validate_encoded_value(&mut cursor, 1, spill_count)?;
+            if has_label && key == target_property {
+                let raw = &payload[value_start..cursor.offset];
+                matched = if needs_decoded_eq || raw.first() == Some(&7) {
+                    let mut value_cursor = SliceCursor::new(raw);
+                    decode_value_with_property_spills(&mut value_cursor, 1, property_spills)?
+                        == *target_value
+                } else {
+                    raw == target_encoded
+                };
+            }
+        }
+    }
+    if !cursor.is_empty() {
+        return Err(CanonicalSegmentError::Corrupt(
+            "canonical node record has trailing bytes".to_string(),
+        ));
+    }
+    Ok(has_label && matched)
 }
 
 impl CanonicalNodeInput<'_> {
@@ -8412,6 +8606,233 @@ mod tests {
             ] {
                 let _ = std::fs::remove_file(owned);
             }
+        }
+    }
+
+    #[test]
+    fn scan_nodes_by_property_prefilter_preserves_value_equality_spills_and_errors() {
+        use hawdb_core::Decimal;
+
+        let path = unique_path("prefilter_parity");
+        let spill_path = unique_path("prefilter_parity_spills");
+        let spill_paths = GraphDescriptorTreePaths::new(
+            spill_path.with_extension("descriptors.pages.hawdb"),
+            spill_path.with_extension("descriptors.root.hawdb"),
+        );
+        let large_a = "a".repeat(8 * 1024);
+        let large_b = "b".repeat(8 * 1024);
+        let dt_utc = Value::DateTime(
+            hawdb_core::temporal::codec::datetime_from_parts(1_700_000_000_000_000, 0, 0).unwrap(),
+        );
+        let dt_plus1 = Value::DateTime(
+            hawdb_core::temporal::codec::datetime_from_parts(1_700_000_000_000_000, 0, 3600)
+                .unwrap(),
+        );
+        let dec = Value::Decimal(Decimal::new(12345, 2).unwrap());
+        let dec_scale_2 = Value::Decimal(Decimal::new(100, 2).unwrap());
+        let dec_scale_1 = Value::Decimal(Decimal::new(10, 1).unwrap());
+        let nodes = vec![
+            NodeRecord {
+                id: NodeId(1),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Float(-0.0))]),
+            },
+            NodeRecord {
+                id: NodeId(2),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Float(0.0))]),
+            },
+            NodeRecord {
+                id: NodeId(3),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Float(f64::NAN))]),
+            },
+            NodeRecord {
+                id: NodeId(4),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Int(1))]),
+            },
+            NodeRecord {
+                id: NodeId(5),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Float(1.0))]),
+            },
+            NodeRecord {
+                id: NodeId(6),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), dec.clone())]),
+            },
+            NodeRecord {
+                id: NodeId(7),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), dt_utc.clone())]),
+            },
+            NodeRecord {
+                id: NodeId(8),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([(
+                    "v".to_string(),
+                    Value::List(vec![Value::Int(1), dt_utc.clone()]),
+                )]),
+            },
+            NodeRecord {
+                id: NodeId(9),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::String(large_a.clone()))]),
+            },
+            NodeRecord {
+                id: NodeId(10),
+                labels: BTreeSet::from([LabelId(2)]),
+                properties: BTreeMap::from([("v".to_string(), Value::String(large_b))]),
+            },
+            NodeRecord {
+                id: NodeId(11),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), dec_scale_2.clone())]),
+            },
+            NodeRecord {
+                id: NodeId(12),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), dec_scale_1)]),
+            },
+        ];
+        let spill_config = PropertySpillConfig {
+            spill_threshold_bytes: NonZeroU64::new(1024).unwrap(),
+            target_block_bytes: NonZeroU64::new(16 * 1024).unwrap(),
+            max_value_bytes: NonZeroU64::new(32 * 1024).unwrap(),
+        };
+        let (manifest, spill_output) = CanonicalSegmentWriter::new(CanonicalSegmentConfig {
+            target_segment_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+            max_record_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+        })
+        .write_fallible_with_property_spills(
+            &path,
+            ManifestGeneration(1),
+            nodes.into_iter().map(Ok),
+            std::iter::empty(),
+            PropertySpillWriteOptions {
+                artifact_path: &spill_path,
+                source_commit_epoch: 1,
+                config: spill_config,
+                descriptor_tree: PersistentPropertySpillDescriptorTree::new(
+                    spill_paths.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            },
+        )
+        .unwrap();
+        assert!(spill_output.manifest.value_count >= 2);
+        let spills = PropertySpillReader::open(
+            &spill_path,
+            spill_output.manifest,
+            PersistentPropertySpillDescriptorTree::new(
+                spill_paths.clone(),
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(64 * 1024)),
+            StoreId(41),
+            NonZeroU64::new(32 * 1024).unwrap(),
+        )
+        .unwrap();
+        let reader = CanonicalSegmentReader::open_with_property_spills(
+            &path,
+            manifest,
+            Arc::new(SegmentCache::new(64 * 1024)),
+            StoreId(41),
+            NonZeroU64::new(64 * 1024).unwrap(),
+            spills,
+        )
+        .unwrap();
+
+        let cases = [
+            (LabelId(1), Value::Float(-0.0), vec![NodeId(1)]),
+            (LabelId(1), Value::Float(0.0), vec![NodeId(2)]),
+            (LabelId(1), Value::Float(f64::NAN), vec![NodeId(3)]),
+            (LabelId(1), Value::Int(1), vec![NodeId(4)]),
+            (LabelId(1), Value::Float(1.0), vec![NodeId(5)]),
+            (LabelId(1), dec, vec![NodeId(6)]),
+            (LabelId(1), dec_scale_2, vec![NodeId(11), NodeId(12)]),
+            (LabelId(1), dt_utc.clone(), vec![NodeId(7)]),
+            (
+                LabelId(1),
+                Value::List(vec![Value::Int(1), dt_utc.clone()]),
+                vec![NodeId(8)],
+            ),
+            (LabelId(1), Value::String(large_a), vec![NodeId(9)]),
+        ];
+        for (label, target, expected_ids) in cases {
+            let mut found = Vec::new();
+            let (report, control) = reader
+                .scan_nodes_by_property_control(label, "v", &target, |node| {
+                    found.push(node.id);
+                    Ok(CanonicalScanControl::Continue)
+                })
+                .unwrap();
+            assert_eq!(control, CanonicalScanControl::Continue);
+            assert_eq!(found, expected_ids, "mismatch for target {target:?}");
+            assert_eq!(report.records_decoded, expected_ids.len() as u64);
+        }
+
+        // Equal UTC instants with different offsets are distinct under
+        // `temporal::datetime_cmp` (`Value::eq`), so cross-TZ lookup must miss.
+        let mut cross_tz = Vec::new();
+        let (report, _) = reader
+            .scan_nodes_by_property_control(LabelId(1), "v", &dt_plus1, |node| {
+                cross_tz.push(node.id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert!(cross_tz.is_empty());
+        assert_eq!(report.records_decoded, 0);
+
+        // Absent property key returns empty without decoding any record.
+        let mut missing = Vec::new();
+        let (report, _) = reader
+            .scan_nodes_by_property_control(LabelId(1), "absent", &Value::Int(1), |node| {
+                missing.push(node.id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(report.records_decoded, 0);
+
+        // Trailing bytes corruption still fails closed.
+        let mut bad_payload = encode_node_with_property_spills(
+            &NodeRecord {
+                id: NodeId(1),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Int(1))]),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        bad_payload.push(0xaa);
+        let mut encoded_one = Vec::new();
+        encode_standalone_value_into(&Value::Int(1), &mut encoded_one).unwrap();
+        assert!(node_payload_matches_property(
+            &bad_payload,
+            &NodePropertyFilter {
+                label_id: LabelId(1),
+                property: "v",
+                target_key_id: None,
+                value: &Value::Int(1),
+                encoded: &encoded_one,
+                needs_decoded_eq: false,
+                property_spills: None,
+                property_keys: None,
+            },
+        )
+        .is_err());
+
+        drop(reader);
+        remove_fixture(&path, ManifestGeneration(1));
+        for owned in [
+            spill_path.to_path_buf(),
+            spill_paths.page_artifact,
+            spill_paths.root_manifest,
+        ] {
+            let _ = std::fs::remove_file(owned);
         }
     }
 
