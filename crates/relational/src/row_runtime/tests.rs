@@ -951,3 +951,275 @@ fn nested_snapshot_point_reads_include_in_flight_parent_range_pages() {
     }
     fixture.remove();
 }
+
+#[test]
+fn memory_row_zero_copy_preserves_projection_isolation_overflow_methods_and_evidence() {
+    assert_eq!(
+        std::mem::size_of::<RelationalReadRow>(),
+        std::mem::size_of::<Arc<RelationalProjectedRow>>()
+    );
+    let mut state = state();
+    let body = "overflow".repeat(2048);
+    apply(
+        &mut state,
+        "UPDATE docs SET body = $1 WHERE id = 0",
+        &[Value::String(body.clone())],
+    );
+    let task = RuntimeTaskContext::default();
+    let runtime = RelationalRowRuntime::new(
+        &state,
+        None,
+        None,
+        fields("SELECT id, bucket FROM docs", &state),
+        Default::default(),
+        Default::default(),
+        &task,
+    );
+
+    // 1. Strict unprojected-field isolation across Prefix, Sorted, and Unsorted field sets
+    //    on both RelationalReadRow and RelationalReadRowRef.
+    for (proj, missing) in [
+        (&[0, 1][..], 2usize),
+        (&[0, 2][..], 1usize),
+        (&[2, 0][..], 1usize),
+    ] {
+        let row = runtime
+            .read_point_with_fields("docs", &key(1), proj, &[])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            row.inner.as_ref(),
+            RelationalReadRowInner::Memory { .. }
+        ));
+        let expected_err = format!(
+            "storage integrity error: relational row projection omitted required field {missing}"
+        );
+        assert_eq!(row.value(missing).unwrap_err().to_string(), expected_err);
+        assert_eq!(
+            row.as_ref().value(missing).unwrap_err().to_string(),
+            expected_err
+        );
+        for &ord in proj {
+            assert_eq!(
+                row.as_ref().value(ord).unwrap(),
+                row.value(ord).unwrap().as_ref()
+            );
+        }
+
+        // Byte-accounting parity with materialized Projected representation.
+        let projected = runtime
+            .project_memory_row_projected(
+                "docs",
+                &key(1),
+                state.row("docs", &key(1)).unwrap(),
+                proj,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            row.estimated_memory_bytes(),
+            projected.estimated_memory_bytes()
+        );
+        assert_eq!(row.resident_bytes(), projected.resident_bytes());
+    }
+
+    // 2. Out-of-bounds ordinal still reports the shape error even when an earlier field is Overflow.
+    let oob_err = runtime
+        .read_point_with_fields("docs", &key(0), &[2, 99], &[2])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        oob_err,
+        "storage integrity error: relational field 99 is outside row shape for table docs"
+    );
+
+    // 3. Overflow row falls back to Projected and completes hydration across point and visit_all_ref.
+    let overflow_row = runtime
+        .read_point_with_fields("docs", &key(0), &[0, 2], &[2])
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        overflow_row.inner.as_ref(),
+        RelationalReadRowInner::Projected(_)
+    ));
+    assert_eq!(
+        overflow_row.value(2).unwrap(),
+        &RelationalValue::Text(body.clone())
+    );
+
+    let ref_runtime = RelationalRowRuntime::new(
+        &state,
+        None,
+        None,
+        fields("SELECT id, body FROM docs", &state),
+        Default::default(),
+        Default::default(),
+        &task,
+    );
+    let mut saw_overflow = false;
+    let mut visited = 0usize;
+    assert!(ref_runtime
+        .visit_all_ref("docs", |row| {
+            visited += 1;
+            let err = row.value(1).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                "storage integrity error: relational row projection omitted required field 1"
+            );
+            if row.value(0)? == RelationalValueRef::BigInt(0) {
+                assert_eq!(row.value(2)?, RelationalValueRef::Text(body.as_str()));
+                saw_overflow = true;
+            }
+            Ok(true)
+        })
+        .unwrap());
+    assert!(saw_overflow);
+    assert_eq!(visited, 8);
+    let evidence = ref_runtime.evidence();
+    assert_eq!(evidence.rows_visited, 8);
+    assert_eq!(evidence.owned_rows_visited, 8);
+    assert_eq!(evidence.borrowed_rows_visited, 0);
+
+    // 4. with_vector_distance and into_relational_row parity on Memory variant.
+    let full = runtime
+        .read_point_with_fields("docs", &key(1), &[0, 1, 2], &[])
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        full.inner.as_ref(),
+        RelationalReadRowInner::Memory { .. }
+    ));
+    let converted = full.clone().into_relational_row(3).unwrap();
+    assert_eq!(
+        converted.values(),
+        state.row("docs", &key(1)).unwrap().values()
+    );
+    let wrong_len = full.clone().into_relational_row(2).unwrap_err().to_string();
+    assert_eq!(
+        wrong_len,
+        "storage integrity error: relational row projection expected 2 fields, found 3"
+    );
+    let sparse = runtime
+        .read_point_with_fields("docs", &key(1), &[0, 2], &[])
+        .unwrap()
+        .unwrap();
+    let missing_ord = sparse.into_relational_row(2).unwrap_err().to_string();
+    assert_eq!(
+        missing_ord,
+        "storage integrity error: relational row projection omitted required field 1"
+    );
+    let unsorted = runtime
+        .read_point_with_fields("docs", &key(1), &[2, 0, 1], &[])
+        .unwrap()
+        .unwrap();
+    let unsorted_err = unsorted.into_relational_row(3).unwrap_err().to_string();
+    assert_eq!(
+        unsorted_err,
+        "storage integrity error: relational row projection omitted required field 0"
+    );
+    let with_dist = runtime
+        .read_point_with_fields("docs", &key(1), &[0, 1], &[])
+        .unwrap()
+        .unwrap()
+        .with_vector_distance(2, 0.25);
+    assert_eq!(
+        with_dist.value(2).unwrap(),
+        &RelationalValue::DoublePrecision(0.25)
+    );
+    assert_eq!(with_dist.value(0).unwrap(), &RelationalValue::BigInt(1));
+}
+
+#[test]
+fn visit_source_borrows_resident_rows_with_exact_parity_and_hydrates_overflow() {
+    let mut state = state();
+    let body = "overflow".repeat(2048);
+    apply(
+        &mut state,
+        "UPDATE docs SET body = $1 WHERE id = 0",
+        &[Value::String(body.clone())],
+    );
+    let task = RuntimeTaskContext::default();
+    let runtime = RelationalRowRuntime::new(
+        &state,
+        None,
+        None,
+        fields("SELECT id, body FROM docs", &state),
+        Default::default(),
+        Default::default(),
+        &task,
+    );
+
+    let mut borrowed_count = 0usize;
+    let mut owned_overflow_count = 0usize;
+    assert!(runtime
+        .visit_all_source("docs", |source| {
+            let pk = source.primary_key().clone();
+            let projected = runtime
+                .project_memory_row_projected(
+                    "docs",
+                    &pk,
+                    state.row("docs", &pk).unwrap(),
+                    &[0, 2],
+                    &[2],
+                )
+                .unwrap();
+            assert_eq!(
+                source.estimated_memory_bytes(),
+                projected.estimated_memory_bytes()
+            );
+            assert_eq!(source.resident_bytes(), projected.resident_bytes());
+            assert_eq!(source.value(0).unwrap(), projected.value(0).unwrap());
+            assert_eq!(source.value(2).unwrap(), projected.value(2).unwrap());
+            assert_eq!(
+                source.as_ref().value(2).unwrap(),
+                projected.value(2).unwrap().as_ref()
+            );
+            let missing_err =
+                "storage integrity error: relational row projection omitted required field 1";
+            assert_eq!(source.value(1).unwrap_err().to_string(), missing_err);
+            assert_eq!(
+                source.as_ref().value(1).unwrap_err().to_string(),
+                missing_err
+            );
+
+            if pk == key(0) {
+                assert!(!source.is_borrowed_memory());
+                assert_eq!(
+                    source.value(2).unwrap(),
+                    &RelationalValue::Text(body.clone())
+                );
+                owned_overflow_count += 1;
+            } else {
+                assert!(source.is_borrowed_memory());
+                borrowed_count += 1;
+            }
+            let owned = source.into_owned();
+            assert_eq!(owned.primary_key(), &pk);
+            assert_eq!(owned.resident_bytes(), projected.resident_bytes());
+            assert_eq!(
+                owned.estimated_memory_bytes(),
+                projected.estimated_memory_bytes()
+            );
+            Ok(true)
+        })
+        .unwrap());
+    assert_eq!(borrowed_count, 7);
+    assert_eq!(owned_overflow_count, 1);
+
+    let range = hawdb_storage::relational::RelationalPrimaryKeyRange {
+        lower: Bound::Included(key(1)),
+        upper: Bound::Included(key(3)),
+    };
+    let mut range_ids = Vec::new();
+    let completed = runtime
+        .visit_primary_key_range_source("docs", &range, |source| {
+            assert!(source.is_borrowed_memory());
+            if let RelationalValue::BigInt(id) = source.value(0).unwrap() {
+                range_ids.push(*id);
+            }
+            Ok(range_ids.len() < 2)
+        })
+        .unwrap();
+    assert!(!completed);
+    assert_eq!(range_ids, vec![1, 2]);
+}

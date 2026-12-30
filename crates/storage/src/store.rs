@@ -132,10 +132,10 @@ mod graph_commit;
 mod graph_indexes;
 #[path = "store/graph_mutation.rs"]
 mod graph_mutation;
-pub use graph_read::OrderedProjectedRelationshipRead;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use graph_read::{record_reads_for_test, RecordReadsForTest};
+pub use graph_read::{FilteredOrderedRelationshipRead, OrderedProjectedRelationshipRead};
 #[path = "store/graph_read.rs"]
 mod graph_read;
 #[cfg(any(test, feature = "test-support"))]
@@ -244,7 +244,7 @@ use hawdb_storage::graph_constraints::{
     validate_relationship_property_exists_constraints_for_records,
     validate_relationship_record_constraints, validate_relationship_unique_constraints,
     validate_unique_constraints, validate_unique_property, validate_unique_relationship_property,
-    wal_ops_touched_records,
+    wal_ops_are_pure_data, wal_ops_touched_records,
 };
 use hawdb_storage::graph_index_metrics::GraphIndexReadMetrics;
 #[doc(hidden)]
@@ -848,6 +848,7 @@ pub struct KernelWriteBatch {
 struct MutationCommitOptions<'a> {
     relational: Option<RelationalTransaction>,
     pending_relational: Option<Vec<hawdb_storage::relational::PendingRelationalWrite>>,
+    pre_staged_relational: Option<PreStagedRelationalCommit>,
     capture_relational_mutation_rows: Option<bool>,
     append: Option<AppendTransaction>,
     preserve_single_create_wal: bool,
@@ -870,6 +871,7 @@ struct RetainedLiveHeadroomCommit {
     rows: Vec<BTreeMap<String, Value>>,
     relational: Option<RelationalTransaction>,
     pending_relational: Option<Vec<hawdb_storage::relational::PendingRelationalWrite>>,
+    pre_staged_relational: Option<PreStagedRelationalCommit>,
     append: Option<AppendTransaction>,
 }
 
@@ -889,6 +891,16 @@ pub enum LiveHeadroomCommit<T> {
     },
 }
 
+/// Pre-staged resident relational state and primary-key changes accumulated by
+/// statement-level in-place execution for zero-replay commit adoption (#2163).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreStagedRelationalCommit {
+    pub state: RelationalState,
+    pub changed_keys: Vec<(Arc<str>, hawdb_storage::relational::RelationalKey)>,
+    pub mutation_outcomes: Vec<hawdb_storage::relational::RelationalMutationOutcome>,
+}
+
 /// Everything one explicit transaction commit consumes.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -896,6 +908,7 @@ pub struct PreparedTransactionCommit {
     pub transaction: PreparedGraphMutationTransaction,
     pub relational: RelationalTransaction,
     pub pending_relational: Vec<hawdb_storage::relational::PendingRelationalWrite>,
+    pub pre_staged_relational: Option<PreStagedRelationalCommit>,
     pub append: AppendTransaction,
     pub capture_relational_mutation_rows: bool,
 }
@@ -2871,6 +2884,14 @@ impl GraphStore {
     #[doc(hidden)]
     pub fn relational_state(&self) -> &RelationalState {
         &self.relational_state
+    }
+
+    #[doc(hidden)]
+    pub fn supports_pre_staged_relational_commit(&self) -> bool {
+        !self.tracks_read_dependencies()
+            && self.relational_index_live_capture_limits().is_none()
+            && self.relational_row_live_capture_limits().is_none()
+            && !self.relational_state.has_overflow_segments()
     }
 
     /// Outer manifest revision emitted by this writer; payload codecs have independent revisions.

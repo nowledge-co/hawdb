@@ -51,6 +51,13 @@ pub struct ScanPrunedNodeScan<'a> {
     pub report: ScanPruningReport,
 }
 
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ScanSharedPrunedNodeScan<'a> {
+    pub nodes: Vec<&'a crate::cow::CowSegment<NodeRecord>>,
+    pub report: ScanPruningReport,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanPrunedRelationshipScan<'a> {
     pub relationships: Vec<&'a RelRecord>,

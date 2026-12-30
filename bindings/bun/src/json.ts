@@ -30,6 +30,30 @@ type ParsedJson =
 
 /** Parse valid JSON while preserving integers outside JavaScript's safe range. */
 export function parseLosslessJson(text: string): ParsedJson {
+  // Every unsafe integer has at least 16 digits. Check possible token
+  // starts before allocating a tree so wide results only parse once.
+  // Integer -0 also needs the token parser (BigInt converts it to +0).
+  // A match inside a string or float merely selects the lossless path.
+  if (/(?:^|[\s\[,:])(?:-?[0-9]{16}|-0(?![0-9.eE]))/.test(text)) {
+    return parseWideJson(text);
+  }
+  const value = JSON.parse(text) as ParsedJson;
+  clearObjectPrototypes(value);
+  return value;
+}
+
+// Match the token parser's records, even for an own "__proto__" key.
+function clearObjectPrototypes(value: ParsedJson): void {
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const child of value) clearObjectPrototypes(child);
+  } else {
+    Object.setPrototypeOf(value, null);
+    for (const key in value) clearObjectPrototypes(value[key]);
+  }
+}
+
+function parseWideJson(text: string): ParsedJson {
   let offset = 0;
 
   function fail(message: string): never {
@@ -48,20 +72,24 @@ export function parseLosslessJson(text: string): ParsedJson {
     }
   }
 
+  // Let the runtime skip long string spans even when a wide integer
+  // elsewhere in the envelope requires token-by-token parsing.
+  const special = /["\\\x00-\x1f]/g;
   function parseString(): string {
-    const start = offset;
-    offset += 1;
-    while (offset < text.length) {
-      const character = text[offset];
+    const start = offset++;
+    special.lastIndex = offset;
+    let escaped = false;
+    while (special.test(text)) {
+      offset = special.lastIndex;
+      const character = text[offset - 1];
       if (character === '"') {
-        offset += 1;
-        return JSON.parse(text.slice(start, offset)) as string;
+        return escaped
+          ? (JSON.parse(text.slice(start, offset)) as string)
+          : text.slice(start + 1, offset - 1);
       }
-      if (character === "\\") {
-        offset += 2;
-      } else {
-        offset += 1;
-      }
+      if (character !== "\\") fail("invalid JSON string character");
+      escaped = true;
+      special.lastIndex = offset + 1;
     }
     return fail("unterminated JSON string");
   }

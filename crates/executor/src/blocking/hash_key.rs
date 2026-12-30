@@ -146,6 +146,29 @@ impl<K: Eq, V> HashGroups<K, V> {
         self.find(key)
     }
 
+    /// Probes an existing group using a precomputed `hash` and a caller-supplied
+    /// key predicate so callers can look up borrowed keys without cloning an
+    /// owned `K`. Hash collisions always invoke `matches` on the full stored key.
+    pub(super) fn find_with_hash(
+        &self,
+        hash: u64,
+        mut matches: impl FnMut(&K) -> bool,
+    ) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut cursor = self.buckets[hash as usize & (self.buckets.len() - 1)];
+        while let Some(index) = cursor {
+            let index = index.get() - 1;
+            let entry = &self.entries[index];
+            if entry.key.hash == hash && matches(&entry.key.key) {
+                return Some(index);
+            }
+            cursor = entry.next;
+        }
+        None
+    }
+
     pub(super) fn value(&self, index: usize) -> &V {
         &self.entries[index].value
     }

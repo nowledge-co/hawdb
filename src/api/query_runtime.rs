@@ -123,7 +123,7 @@ impl PreparedRuntimeExecution {
             return Ok(None);
         };
         if let Some(scoring) = scoring {
-            scoring.rebind(&mut optimized.physical_plan)?;
+            scoring.rebind(Arc::make_mut(&mut optimized.physical_plan))?;
         }
         Ok(Some(optimized))
     }
@@ -296,7 +296,7 @@ impl PreparedRuntimeQuery {
     pub(crate) fn uses_external_seed(&self) -> bool {
         let mut required = false;
         if let Some(optimized) = &self.optimized {
-            hawdb_plan_cypher::visit_plan(&optimized.physical_plan, &mut |plan| {
+            hawdb_plan_cypher::visit_plan(optimized.physical_plan.as_ref(), &mut |plan| {
                 required |= matches!(
                     plan,
                     hawdb_plan_cypher::PhysicalPlan::TextSeedScan { .. }
@@ -339,7 +339,7 @@ impl PreparedRuntimeQuery {
     pub(super) fn physical_plan(&self) -> Option<&PhysicalPlan> {
         self.optimized
             .as_ref()
-            .map(|optimized| &optimized.physical_plan)
+            .map(|optimized| optimized.physical_plan.as_ref())
     }
 
     pub(super) fn matches_request(&self, request: QueryRequest<'_>) -> bool {
@@ -634,7 +634,7 @@ impl RuntimePlanningContext<'_> {
                     .total_bytes
                 };
                 let mut required_io_slots = 0;
-                hawdb_plan_cypher::visit_plan(&optimized.physical_plan, &mut |node| {
+                hawdb_plan_cypher::visit_plan(optimized.physical_plan.as_ref(), &mut |node| {
                     if node.kind() == hawdb_plan_cypher::PhysicalPlanKind::SourceSegmentScan {
                         required_io_slots =
                             required_io_slots.max(crate::executor::SOURCE_SEGMENT_SCAN_IO_DEPTH);
@@ -1151,7 +1151,7 @@ impl Database {
                                 output_limits.max_payload_bytes,
                             ),
                         };
-                        if let PhysicalPlan::MatchSetExec(set) = &optimized.physical_plan {
+                        if let PhysicalPlan::MatchSetExec(set) = &*optimized.physical_plan {
                             executor::execute_match_set(
                                 set,
                                 parameters,

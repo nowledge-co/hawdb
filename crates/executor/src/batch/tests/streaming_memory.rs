@@ -4071,3 +4071,384 @@ fn dropped_gm_import_preserves_projected_scan_demand_and_sibling_needs() {
         Some(&std::collections::BTreeSet::new())
     );
 }
+
+#[test]
+fn fused_scan_hash_join_probe_matches_unfused_with_residual_and_budget() {
+    use crate::batch::tests::store::ReadFixture;
+    use crate::pipeline::BindingBatchSource;
+    use hawdb_plan_cypher::{
+        ComparisonOp, GraphBindingImport, GraphEntityKind, GraphMatchHashJoin, GraphMatchNode,
+        GraphMatchProgram, GraphMatchStep,
+    };
+    use std::collections::BTreeSet;
+
+    struct ToggleFusedSource<'a> {
+        allow_fused: bool,
+        store: &'a ReadFixture,
+        catalog: &'a Catalog,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl BindingBatchSource for ToggleFusedSource<'_> {
+        fn execute(
+            &mut self,
+            input: &PhysicalPlan,
+            _: ExecutionLimit,
+            emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            self.calls.set(self.calls.get() + 1);
+            let (variable, label, include_value_col) = match input {
+                PhysicalPlan::SeqNodeScan { variable, label } => (variable, label, false),
+                PhysicalPlan::ProjectExec { input: inner, .. } => {
+                    let PhysicalPlan::SeqNodeScan { variable, label } = inner.as_ref() else {
+                        panic!("unexpected wrapped input plan: {inner:?}");
+                    };
+                    (variable, label, true)
+                }
+                other => panic!("unexpected input plan: {other:?}"),
+            };
+            let label_id = self.catalog.label_id(label).expect("label");
+            let mut rows = Vec::new();
+            for node in &self.store.nodes {
+                if node.labels.contains(&label_id) {
+                    let mut values = BTreeMap::new();
+                    if include_value_col {
+                        values.insert(
+                            variable.clone(),
+                            crate::expression::node_value(node, self.catalog),
+                        );
+                    }
+                    rows.push(Binding {
+                        values,
+                        nodes: crate::binding::GraphSlots::singleton(variable, node.clone()),
+                        relationships: crate::binding::GraphSlots::new(),
+                    });
+                }
+            }
+            emit(rows)
+        }
+
+        fn allows_fused_resident_node_scan(&self) -> bool {
+            self.allow_fused
+        }
+    }
+
+    let mut catalog = Catalog::default();
+    let person = catalog.get_or_create_label("Person");
+    let org = catalog.get_or_create_label("Org");
+    let work_at = catalog.get_or_create_rel_type("WORK_AT");
+    let mut nodes = Vec::new();
+    for id in 1..=6u64 {
+        nodes.push(NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([person]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::Int(id as i64)),
+                ("age".to_string(), Value::Int(20 + id as i64 * 10)),
+            ]),
+        });
+    }
+    nodes.push(NodeRecord {
+        id: NodeId(100),
+        labels: BTreeSet::from([org]),
+        properties: BTreeMap::from([("id".to_string(), Value::Int(100))]),
+    });
+    // Only persons 2, 4, 6 connect to Org(100); persons 1, 3, 5 miss.
+    let relationships = vec![2u64, 4, 6]
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| RelRecord {
+            id: RelId(1 + i as u64),
+            source: NodeId(p),
+            target: NodeId(100),
+            rel_type: work_at,
+            properties: BTreeMap::from([("year".to_string(), Value::Int(2020 + i as i64))]),
+        })
+        .collect();
+    let store = ReadFixture {
+        nodes,
+        relationships,
+        supports_projected_node_scans: true,
+        ..Default::default()
+    };
+    let input = PhysicalPlan::SeqNodeScan {
+        variable: "f".to_string(),
+        label: "Person".to_string(),
+    };
+    let make_program = |residual: bool| GraphMatchProgram {
+        steps: vec![
+            GraphMatchStep::Node(GraphMatchNode {
+                variable: "o".to_string(),
+                label: "Org".to_string(),
+                properties: BTreeMap::new(),
+            }),
+            GraphMatchStep::Expand {
+                source: "o".to_string(),
+                relationship: Some("w".to_string()),
+                rel_type: "WORK_AT".to_string(),
+                rel_types: Vec::new(),
+                properties: BTreeMap::new(),
+                direction: RelationshipDirection::Incoming,
+                min_hops: 1,
+                max_hops: 1,
+                target: GraphMatchNode {
+                    variable: "f".to_string(),
+                    label: String::new(),
+                    properties: BTreeMap::new(),
+                },
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
+            },
+        ],
+        imports: vec![GraphBindingImport {
+            variable: "f".to_string(),
+            column: "f".to_string(),
+            kind: GraphEntityKind::Node,
+        }],
+        introduced: vec!["o".to_string(), "w".to_string()],
+        optional: false,
+        predicate: residual.then_some(Predicate::PropertyCompare {
+            variable: "f".to_string(),
+            property: "age".to_string(),
+            op: ComparisonOp::Gte,
+            value: Value::Int(60),
+        }),
+        predicate_steps: Vec::new(),
+        edge_predicates: Vec::new(),
+        hash_join: Some(GraphMatchHashJoin {
+            key: "f".to_string(),
+            build_conjuncts: Vec::new(),
+            residual_order: if residual { vec![0] } else { Vec::new() },
+            residual_placed: usize::from(residual),
+            probe_conjuncts: 0,
+        }),
+        projected_nodes: BTreeMap::from([
+            ("o".to_string(), BTreeSet::from(["id".to_string()])),
+            (
+                "f".to_string(),
+                BTreeSet::from(["id".to_string(), "age".to_string()]),
+            ),
+        ]),
+        projected_relationships: BTreeMap::from([(
+            "w".to_string(),
+            BTreeSet::from(["year".to_string()]),
+        )]),
+        seeded_union: Vec::new(),
+        id_set_conjuncts: Vec::new(),
+    };
+
+    for (residual, expected_ids) in [(false, vec![2u64, 4, 6]), (true, vec![4, 6])] {
+        let program = make_program(residual);
+        let run = |allow_fused: bool, budget_bytes: usize| {
+            let memory = ExecutionMemoryConfig {
+                query_memory_bytes: NonZeroUsize::new(budget_bytes).unwrap(),
+                blocking_operator_bytes: NonZeroUsize::new(budget_bytes).unwrap(),
+                batch_payload_bytes: NonZeroUsize::new(budget_bytes).unwrap(),
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let parameters = BTreeMap::new();
+            let mut external = NoExternalReadOperator;
+            let external = BatchExternalReadAdapter::new(&mut external);
+            let observer = QueryExecutionObserver::new(&input);
+            let mut source = ToggleFusedSource {
+                allow_fused,
+                store: &store,
+                catalog: &catalog,
+                calls: std::cell::Cell::new(0),
+            };
+            let mut rows = Vec::new();
+            let batch_ctx = BatchReadContext {
+                catalog: &catalog,
+                store: &store,
+                memory: &memory,
+                memory_ledger: &ledger,
+                parameters: &parameters,
+                external: &external,
+                observer: &observer,
+                host_scorer: None,
+                task_context: None,
+            };
+            let res = crate::graph_match::stream_graph_match_spec(
+                crate::graph_match::GraphMatchExecutionSpec {
+                    program: &program,
+                    input: Some(&input),
+                    drop_import_column: false,
+                },
+                &mut source,
+                &store,
+                batch_ctx.kernel_context(),
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    rows.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            );
+            (res, rows, source.calls.get(), observer, ledger)
+        };
+
+        let (unfused_res, unfused_rows, unfused_calls, _, unfused_ledger) =
+            run(false, 4 * 1024 * 1024);
+        unfused_res.expect("unfused hash join");
+        assert_eq!(unfused_calls, 1);
+
+        let (fused_res, fused_rows, fused_calls, fused_observer, fused_ledger) =
+            run(true, 4 * 1024 * 1024);
+        fused_res.expect("fused hash join");
+        assert_eq!(fused_calls, 0, "fused path must bypass source.execute");
+        let mut unfused_ids: Vec<u64> = unfused_rows
+            .iter()
+            .map(|r| r.nodes.get("f").unwrap().id.0)
+            .collect();
+        let mut fused_ids: Vec<u64> = fused_rows
+            .iter()
+            .map(|r| r.nodes.get("f").unwrap().id.0)
+            .collect();
+        unfused_ids.sort_unstable();
+        fused_ids.sort_unstable();
+        assert_eq!(fused_ids, expected_ids);
+        assert_eq!(fused_ids, unfused_ids);
+        let reports = fused_observer.into_reports();
+        assert!(
+            !reports.scan_pruning.is_empty(),
+            "fused path must emit ScanPruningReport"
+        );
+        assert_eq!(reports.pipeline_memory.borrowed_node_projection_rows, 6);
+        drop(unfused_rows);
+        drop(fused_rows);
+        assert_eq!(unfused_ledger.snapshot().used_bytes, 0);
+        assert_eq!(fused_ledger.snapshot().used_bytes, 0);
+
+        // Tight budget fails closed and returns used_bytes cleanly to 0.
+        let (tight_res, tight_rows, _, _, tight_ledger) = run(true, 128);
+        assert!(tight_res.is_err());
+        drop(tight_rows);
+        assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+    }
+
+    // Also cover `MATCH (f:Person) WITH f MATCH (f)-...`, where a pass-through
+    // single-column `ProjectExec` wraps `SeqNodeScan`.
+    let wrapped_input = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "f".to_string(),
+            expression: ProjectionExpression::Variable {
+                variable: "f".to_string(),
+            },
+        }],
+        input: Box::new(input),
+    };
+    let program = make_program(true);
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let parameters = BTreeMap::new();
+    let mut external = NoExternalReadOperator;
+    let external = BatchExternalReadAdapter::new(&mut external);
+    let observer = QueryExecutionObserver::new(&wrapped_input);
+    let mut source = ToggleFusedSource {
+        allow_fused: true,
+        store: &store,
+        catalog: &catalog,
+        calls: std::cell::Cell::new(0),
+    };
+    let mut rows = Vec::new();
+    let batch_ctx = BatchReadContext {
+        catalog: &catalog,
+        store: &store,
+        memory: &memory,
+        memory_ledger: &ledger,
+        parameters: &parameters,
+        external: &external,
+        observer: &observer,
+        host_scorer: None,
+        task_context: None,
+    };
+    crate::graph_match::stream_graph_match_spec(
+        crate::graph_match::GraphMatchExecutionSpec {
+            program: &program,
+            input: Some(&wrapped_input),
+            drop_import_column: true,
+        },
+        &mut source,
+        &store,
+        batch_ctx.kernel_context(),
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .expect("wrapped pass-through fused hash join");
+    assert_eq!(source.calls.get(), 0, "wrapped ProjectExec must fuse");
+    let mut ids: Vec<u64> = rows
+        .iter()
+        .map(|r| r.nodes.get("f").unwrap().id.0)
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![4, 6]);
+    assert_eq!(
+        observer
+            .into_reports()
+            .pipeline_memory
+            .borrowed_node_projection_rows,
+        6
+    );
+    drop(rows);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // When `drop_import_column` is false, a pass-through `ProjectExec` must NOT
+    // fuse because the unfused path preserves `values[import.column]`.
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&wrapped_input);
+    let mut source = ToggleFusedSource {
+        allow_fused: true,
+        store: &store,
+        catalog: &catalog,
+        calls: std::cell::Cell::new(0),
+    };
+    let mut rows = Vec::new();
+    let batch_ctx = BatchReadContext {
+        catalog: &catalog,
+        store: &store,
+        memory: &memory,
+        memory_ledger: &ledger,
+        parameters: &parameters,
+        external: &external,
+        observer: &observer,
+        host_scorer: None,
+        task_context: None,
+    };
+    crate::graph_match::stream_graph_match_spec(
+        crate::graph_match::GraphMatchExecutionSpec {
+            program: &program,
+            input: Some(&wrapped_input),
+            drop_import_column: false,
+        },
+        &mut source,
+        &store,
+        batch_ctx.kernel_context(),
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .expect("wrapped ProjectExec with drop_import_column=false");
+    assert_eq!(
+        source.calls.get(),
+        1,
+        "wrapped ProjectExec must fall back to unfused when drop_import_column=false"
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|r| r.values.contains_key("f")),
+        "unfused path must preserve projected import column when drop_import_column=false"
+    );
+    drop(rows);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}

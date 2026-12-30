@@ -885,15 +885,15 @@ fn bind_outer_expression(
             .iter()
             .filter(|binding| {
                 column.qualifier.as_deref().is_none_or(|qualifier| {
-                    qualifier == binding.qualifier || qualifier == binding.table
-                }) && binding.schema.column_position(&column.name).is_some()
+                    qualifier == binding.qualifier() || qualifier == binding.table()
+                }) && binding.schema().column_position(&column.name).is_some()
             })
             .collect::<Vec<_>>();
         match bindings.as_slice() {
             [] => Ok(()),
             [binding] => {
                 let position = binding
-                    .schema
+                    .schema()
                     .column_position(&column.name)
                     .expect("matched outer column has an ordinal");
                 let value = relational_to_value(binding.value(position)?)?;

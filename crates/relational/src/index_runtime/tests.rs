@@ -1266,3 +1266,56 @@ fn metadata_first_identity_fence_allows_binding_after_fallback() {
         assert_eq!(evidence[0].canonical_fallback_lookups, 1);
     }
 }
+
+#[test]
+fn evidence_preserves_sorted_order_and_hit_counts_without_growth_on_hits() {
+    let reader = Reader::script(Outcome::Success, false);
+    let runtime = Runtime::new(Mode::DemandPaged(&reader), Default::default());
+    let keys = [
+        ("zeta", "idx_b"),
+        ("alpha", "idx_b"),
+        ("alpha", "idx_a"),
+        ("zeta", "idx_a"),
+    ];
+    for (table, index) in keys {
+        runtime
+            .record_fallback(table, index, "read_view_unavailable")
+            .unwrap();
+    }
+    let (ptr_before, cap_before) = {
+        let state = runtime.context.state.borrow();
+        (state.evidence.as_ptr(), state.evidence.capacity())
+    };
+    for _ in 0..16 {
+        for (table, index) in keys {
+            runtime
+                .record_fallback(table, index, "read_view_unavailable")
+                .unwrap();
+        }
+    }
+    {
+        let state = runtime.context.state.borrow();
+        assert_eq!(state.evidence.len(), keys.len());
+        assert_eq!(state.evidence.as_ptr(), ptr_before);
+        assert_eq!(state.evidence.capacity(), cap_before);
+    }
+    let evidence = runtime.evidence();
+    let ordered_keys: Vec<_> = evidence
+        .iter()
+        .map(|entry| (entry.table.as_str(), entry.index.as_str()))
+        .collect();
+    assert_eq!(
+        ordered_keys,
+        vec![
+            ("alpha", "idx_a"),
+            ("alpha", "idx_b"),
+            ("zeta", "idx_a"),
+            ("zeta", "idx_b"),
+        ]
+    );
+    for entry in &evidence {
+        assert_eq!(entry.lookups, 17);
+        assert_eq!(entry.canonical_fallback_lookups, 17);
+        assert!(entry.fallback_reasons.contains("read_view_unavailable"));
+    }
+}

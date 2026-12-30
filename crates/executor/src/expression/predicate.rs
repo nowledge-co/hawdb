@@ -244,6 +244,374 @@ impl<'a> PreparedPredicate<'a> {
         };
         Ok(evaluate_predicate_truth(self.predicate, binding, &context)?.is_true())
     }
+
+    /// Evaluates pure, infallible `conjuncts` directly over a `(left, right)`
+    /// join pair with right-wins shadowing, matching
+    /// `evaluate_predicate_with_context` on `merge_cartesian_bindings(left, right)`
+    /// without allocating a merged `Binding` or `GraphSlots` storage.
+    pub(crate) fn evaluate_pair_conjuncts_with_context(
+        &self,
+        conjuncts: &[&Predicate],
+        left: &Binding,
+        right: &Binding,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        crate::pipeline::runtime_checkpoint(task_context)?;
+        if let Some(task) = task_context {
+            task.charge_work(1)?;
+        }
+        let mut truth = PredicateTruth::True;
+        for conjunct in conjuncts {
+            truth = truth.and(evaluate_pair_predicate_truth(
+                conjunct,
+                left,
+                right,
+                Some(self),
+            )?);
+            if truth == PredicateTruth::False {
+                break;
+            }
+        }
+        Ok(truth.is_true())
+    }
+}
+
+fn is_pair_simple_expr(expression: &ProjectionExpression) -> bool {
+    matches!(
+        expression,
+        ProjectionExpression::Literal(_) | ProjectionExpression::Property { .. }
+    )
+}
+
+/// Returns `true` when `predicate` is pure, infallible, and can be evaluated
+/// directly over `(left, right)` without store reads or binding merging.
+pub(crate) fn can_evaluate_pair_predicate(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::And(predicates) | Predicate::Or(predicates) => {
+            predicates.iter().all(can_evaluate_pair_predicate)
+        }
+        Predicate::Not(predicate) => can_evaluate_pair_predicate(predicate),
+        Predicate::ConstantBool(_)
+        | Predicate::IdEq { .. }
+        | Predicate::IdNotEq { .. }
+        | Predicate::IdCompare { .. }
+        | Predicate::IdIn { .. }
+        | Predicate::PropertyEq { .. }
+        | Predicate::PropertyNotEq { .. }
+        | Predicate::PropertyCompare { .. }
+        | Predicate::PropertyListContains { .. }
+        | Predicate::PropertyListContainsLower { .. }
+        | Predicate::PropertyContains { .. }
+        | Predicate::PropertyStartsWith { .. }
+        | Predicate::PropertyEndsWith { .. }
+        | Predicate::PropertyRegexMatch { .. }
+        | Predicate::PropertyIsNull { .. }
+        | Predicate::PropertyIsNotNull { .. }
+        | Predicate::PropertyIn { .. } => true,
+        Predicate::ExpressionEq { expression, value }
+        | Predicate::ExpressionNotEq { expression, value }
+        | Predicate::ExpressionCompare {
+            expression, value, ..
+        }
+        | Predicate::ExpressionContains { expression, value } => {
+            is_pair_simple_expr(expression) && is_pair_simple_expr(value)
+        }
+        Predicate::ExpressionIn { expression, .. } => is_pair_simple_expr(expression),
+        Predicate::RelationshipExists { .. }
+        | Predicate::BoundRelationshipExists { .. }
+        | Predicate::ExpressionRegexMatch { .. } => false,
+    }
+}
+
+/// Mirrors `binding_property(&merge_cartesian_bindings(left, right), ..)`:
+/// merged `nodes` win over merged `relationships`, and `right` wins over
+/// `left` within each slot map.
+#[inline]
+fn pair_property<'a>(
+    left: &'a Binding,
+    right: &'a Binding,
+    variable: &str,
+    property: &str,
+) -> Option<&'a Value> {
+    right
+        .nodes
+        .get(variable)
+        .or_else(|| left.nodes.get(variable))
+        .and_then(|node| node.properties.get(property))
+        .or_else(|| {
+            right
+                .relationships
+                .get(variable)
+                .or_else(|| left.relationships.get(variable))
+                .and_then(|relationship| relationship.properties.get(property))
+        })
+}
+
+/// Mirrors `binding_id(&merge_cartesian_bindings(left, right), ..)`.
+#[inline]
+fn pair_id(left: &Binding, right: &Binding, variable: &str) -> Option<Value> {
+    right
+        .nodes
+        .get(variable)
+        .or_else(|| left.nodes.get(variable))
+        .map(|node| Value::Int(node.id.0 as i64))
+        .or_else(|| {
+            right
+                .relationships
+                .get(variable)
+                .or_else(|| left.relationships.get(variable))
+                .map(|relationship| Value::Int(relationship.id.0 as i64))
+        })
+}
+
+#[inline]
+fn pair_declares_variable(left: &Binding, right: &Binding, variable: &str) -> bool {
+    right.nodes.contains_key(variable)
+        || left.nodes.contains_key(variable)
+        || right.relationships.contains_key(variable)
+        || left.relationships.contains_key(variable)
+        || right
+            .values
+            .get(variable)
+            .or_else(|| left.values.get(variable))
+            == Some(&Value::Null)
+}
+
+#[inline]
+fn pair_simple_expr<'a>(
+    expression: &'a ProjectionExpression,
+    left: &'a Binding,
+    right: &'a Binding,
+) -> Result<Option<&'a Value>> {
+    match expression {
+        ProjectionExpression::Literal(value) => Ok(Some(value)),
+        ProjectionExpression::Property { variable, property } => {
+            if !pair_declares_variable(left, right, variable) {
+                return Err(HawDBError::Execution(format!(
+                    "missing variable '{variable}' during projection"
+                )));
+            }
+            Ok(pair_property(left, right, variable, property))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn evaluate_pair_predicate_truth(
+    predicate: &Predicate,
+    left: &Binding,
+    right: &Binding,
+    prepared: Option<&PreparedPredicate<'_>>,
+) -> Result<PredicateTruth> {
+    Ok(match predicate {
+        Predicate::And(predicates) => {
+            let mut truth = PredicateTruth::True;
+            for child in predicates {
+                truth = truth.and(evaluate_pair_predicate_truth(child, left, right, prepared)?);
+                if truth == PredicateTruth::False {
+                    break;
+                }
+            }
+            truth
+        }
+        Predicate::Or(predicates) => {
+            let mut truth = PredicateTruth::False;
+            for child in predicates {
+                truth = truth.or(evaluate_pair_predicate_truth(child, left, right, prepared)?);
+                if truth == PredicateTruth::True {
+                    break;
+                }
+            }
+            truth
+        }
+        Predicate::Not(child) => evaluate_pair_predicate_truth(child, left, right, prepared)?.not(),
+        Predicate::ConstantBool(value) => PredicateTruth::from_bool(*value),
+        Predicate::IdEq { variable, value } => {
+            let actual = pair_id(left, right, variable);
+            predicate_comparison_truth(actual.as_ref(), value, |actual, expected| {
+                actual == expected
+            })
+        }
+        Predicate::IdNotEq { variable, value } => {
+            let actual = pair_id(left, right, variable);
+            predicate_comparison_truth(actual.as_ref(), value, |actual, expected| {
+                actual != expected
+            })
+        }
+        Predicate::IdCompare {
+            variable,
+            op,
+            value,
+        } => {
+            let actual = pair_id(left, right, variable);
+            predicate_ordering_truth(actual.as_ref(), *op, value)
+        }
+        Predicate::IdIn { variable, values } => {
+            let actual = pair_id(left, right, variable);
+            predicate_in_truth_with_prepared(predicate, actual.as_ref(), values, prepared)
+        }
+        Predicate::PropertyEq {
+            variable,
+            property,
+            value,
+        } => predicate_comparison_truth(
+            pair_property(left, right, variable, property),
+            value,
+            |actual, expected| actual == expected,
+        ),
+        Predicate::PropertyNotEq {
+            variable,
+            property,
+            value,
+        } => predicate_comparison_truth(
+            pair_property(left, right, variable, property),
+            value,
+            |actual, expected| actual != expected,
+        ),
+        Predicate::PropertyCompare {
+            variable,
+            property,
+            op,
+            value,
+        } => predicate_ordering_truth(pair_property(left, right, variable, property), *op, value),
+        Predicate::ExpressionEq { expression, value } => {
+            let actual = pair_simple_expr(expression, left, right)?;
+            match pair_simple_expr(value, left, right)? {
+                Some(expected) => {
+                    predicate_comparison_truth(actual, expected, |actual, expected| {
+                        actual == expected
+                    })
+                }
+                None => PredicateTruth::Unknown,
+            }
+        }
+        Predicate::ExpressionNotEq { expression, value } => {
+            let actual = pair_simple_expr(expression, left, right)?;
+            match pair_simple_expr(value, left, right)? {
+                Some(expected) => {
+                    predicate_comparison_truth(actual, expected, |actual, expected| {
+                        actual != expected
+                    })
+                }
+                None => PredicateTruth::Unknown,
+            }
+        }
+        Predicate::ExpressionCompare {
+            expression,
+            op,
+            value,
+        } => {
+            let actual = pair_simple_expr(expression, left, right)?;
+            match pair_simple_expr(value, left, right)? {
+                Some(expected) => predicate_ordering_truth(actual, *op, expected),
+                None => PredicateTruth::Unknown,
+            }
+        }
+        Predicate::ExpressionContains { expression, value } => match (
+            pair_simple_expr(expression, left, right)?,
+            pair_simple_expr(value, left, right)?,
+        ) {
+            (None | Some(Value::Null), _) | (_, None | Some(Value::Null)) => {
+                PredicateTruth::Unknown
+            }
+            (Some(Value::String(actual)), Some(Value::String(expected))) => {
+                PredicateTruth::from_bool(actual.contains(expected.as_str()))
+            }
+            _ => PredicateTruth::False,
+        },
+        Predicate::ExpressionIn { expression, values } => predicate_in_truth_with_prepared(
+            predicate,
+            pair_simple_expr(expression, left, right)?,
+            values,
+            prepared,
+        ),
+        Predicate::PropertyListContains {
+            variable,
+            property,
+            value,
+        } => match pair_property(left, right, variable, property) {
+            None | Some(Value::Null) => PredicateTruth::Unknown,
+            Some(Value::List(values)) => {
+                PredicateTruth::from_bool(values.iter().any(|actual| actual == value))
+            }
+            Some(_) => PredicateTruth::False,
+        },
+        Predicate::PropertyListContainsLower {
+            variable,
+            property,
+            value,
+        } => match pair_property(left, right, variable, property) {
+            None | Some(Value::Null) => PredicateTruth::Unknown,
+            Some(Value::List(values)) => {
+                PredicateTruth::from_bool(values.iter().any(|actual| match actual {
+                    Value::String(actual) => contains_lowercase_needle(actual, value),
+                    _ => false,
+                }))
+            }
+            Some(_) => PredicateTruth::False,
+        },
+        Predicate::PropertyContains {
+            variable,
+            property,
+            value,
+        } => match pair_property(left, right, variable, property) {
+            None | Some(Value::Null) => PredicateTruth::Unknown,
+            Some(Value::String(actual)) => PredicateTruth::from_bool(actual.contains(value)),
+            Some(_) => PredicateTruth::False,
+        },
+        Predicate::PropertyStartsWith {
+            variable,
+            property,
+            value,
+        } => match pair_property(left, right, variable, property) {
+            None | Some(Value::Null) => PredicateTruth::Unknown,
+            Some(Value::String(actual)) => PredicateTruth::from_bool(actual.starts_with(value)),
+            Some(_) => PredicateTruth::False,
+        },
+        Predicate::PropertyEndsWith {
+            variable,
+            property,
+            value,
+        } => match pair_property(left, right, variable, property) {
+            None | Some(Value::Null) => PredicateTruth::Unknown,
+            Some(Value::String(actual)) => PredicateTruth::from_bool(actual.ends_with(value)),
+            Some(_) => PredicateTruth::False,
+        },
+        Predicate::PropertyRegexMatch {
+            variable,
+            property,
+            pattern,
+        } => match pair_property(left, right, variable, property) {
+            None | Some(Value::Null) => PredicateTruth::Unknown,
+            Some(Value::String(actual)) => PredicateTruth::from_bool(pattern.is_match(actual)),
+            Some(_) => PredicateTruth::False,
+        },
+        Predicate::PropertyIsNull { variable, property } => PredicateTruth::from_bool(
+            pair_property(left, right, variable, property)
+                .map(|actual| actual == &Value::Null)
+                .unwrap_or(true),
+        ),
+        Predicate::PropertyIsNotNull { variable, property } => PredicateTruth::from_bool(
+            pair_property(left, right, variable, property)
+                .map(|actual| actual != &Value::Null)
+                .unwrap_or(false),
+        ),
+        Predicate::PropertyIn {
+            variable,
+            property,
+            values,
+        } => predicate_in_truth_with_prepared(
+            predicate,
+            pair_property(left, right, variable, property),
+            values,
+            prepared,
+        ),
+        Predicate::RelationshipExists { .. }
+        | Predicate::BoundRelationshipExists { .. }
+        | Predicate::ExpressionRegexMatch { .. } => {
+            unreachable!("caller must verify can_evaluate_pair_predicate")
+        }
+    })
 }
 
 pub fn evaluate_predicate(
@@ -465,13 +833,13 @@ fn predicate_in_truth(actual: Option<&Value>, values: &[Value]) -> PredicateTrut
     }
 }
 
-fn predicate_in_truth_prepared(
+fn predicate_in_truth_with_prepared(
     predicate: &Predicate,
     actual: Option<&Value>,
     values: &[Value],
-    context: &PredicateEvaluationContext<'_>,
+    prepared: Option<&PreparedPredicate<'_>>,
 ) -> PredicateTruth {
-    if let Some(prepared) = context.prepared
+    if let Some(prepared) = prepared
         && !prepared.in_sets.is_empty()
         && let Some(set) = prepared.find_in_set(predicate)
     {
@@ -487,6 +855,15 @@ fn predicate_in_truth_prepared(
         };
     }
     predicate_in_truth(actual, values)
+}
+
+fn predicate_in_truth_prepared(
+    predicate: &Predicate,
+    actual: Option<&Value>,
+    values: &[Value],
+    context: &PredicateEvaluationContext<'_>,
+) -> PredicateTruth {
+    predicate_in_truth_with_prepared(predicate, actual, values, context.prepared)
 }
 
 fn contains_lowercase_needle(haystack: &str, lower_needle: &str) -> bool {
@@ -1302,5 +1679,216 @@ mod tests {
                     },
                 ] if property == "space" && range_property == "importance" && *value == 0.5)
         ));
+    }
+
+    #[test]
+    fn pair_predicate_matches_merged_binding_with_shadowing_and_in_sets() {
+        use crate::QueryMemoryLedger;
+        use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
+        use std::collections::BTreeSet;
+        use std::num::NonZeroUsize;
+
+        let make_node = |id: u64, props: BTreeMap<String, Value>| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::new(),
+            properties: props,
+        };
+        let make_rel = |id: u64, props: BTreeMap<String, Value>| RelRecord {
+            id: RelId(id),
+            rel_type: hawdb_core::RelTypeId(1),
+            source: NodeId(1),
+            target: NodeId(2),
+            properties: props,
+        };
+        let left = Binding {
+            values: BTreeMap::new(),
+            nodes: BTreeMap::from([
+                (
+                    "a".to_string(),
+                    make_node(
+                        1,
+                        BTreeMap::from([
+                            ("id".to_string(), Value::Int(10)),
+                            ("name".to_string(), Value::String("alpha-beta".to_string())),
+                        ]),
+                    ),
+                ),
+                (
+                    "shared".to_string(),
+                    make_node(2, BTreeMap::from([("v".to_string(), Value::Int(1))])),
+                ),
+            ])
+            .into(),
+            relationships: BTreeMap::new().into(),
+        };
+        let right = Binding {
+            values: BTreeMap::new(),
+            nodes: BTreeMap::from([(
+                "b".to_string(),
+                make_node(
+                    3,
+                    BTreeMap::from([
+                        ("id".to_string(), Value::Int(20)),
+                        ("tag".to_string(), Value::String("beta".to_string())),
+                    ]),
+                ),
+            )])
+            .into(),
+            relationships: BTreeMap::from([(
+                "shared".to_string(),
+                make_rel(9, BTreeMap::from([("v".to_string(), Value::Int(999))])),
+            )])
+            .into(),
+        };
+        let mut merged_nodes = left.nodes.clone();
+        merged_nodes.extend_shared(&right.nodes);
+        let mut merged_rels = left.relationships.clone();
+        merged_rels.extend_shared(&right.relationships);
+        let merged = Binding {
+            values: BTreeMap::new(),
+            nodes: merged_nodes,
+            relationships: merged_rels,
+        };
+
+        let in_values: Vec<Value> = (0..12).map(Value::Int).collect();
+        let predicates = vec![
+            Predicate::ExpressionCompare {
+                expression: ProjectionExpression::Property {
+                    variable: "a".to_string(),
+                    property: "id".to_string(),
+                },
+                op: ComparisonOp::Lt,
+                value: ProjectionExpression::Property {
+                    variable: "b".to_string(),
+                    property: "id".to_string(),
+                },
+            },
+            Predicate::ExpressionContains {
+                expression: ProjectionExpression::Property {
+                    variable: "a".to_string(),
+                    property: "name".to_string(),
+                },
+                value: ProjectionExpression::Property {
+                    variable: "b".to_string(),
+                    property: "tag".to_string(),
+                },
+            },
+            Predicate::ExpressionContains {
+                expression: ProjectionExpression::Property {
+                    variable: "a".to_string(),
+                    property: "missing".to_string(),
+                },
+                value: ProjectionExpression::Property {
+                    variable: "b".to_string(),
+                    property: "tag".to_string(),
+                },
+            },
+            Predicate::PropertyEq {
+                variable: "shared".to_string(),
+                property: "v".to_string(),
+                value: Value::Int(1),
+            },
+            Predicate::IdEq {
+                variable: "shared".to_string(),
+                value: Value::Int(2),
+            },
+            Predicate::PropertyIn {
+                variable: "a".to_string(),
+                property: "id".to_string(),
+                values: in_values.clone(),
+            },
+            Predicate::ExpressionIn {
+                expression: ProjectionExpression::Property {
+                    variable: "b".to_string(),
+                    property: "id".to_string(),
+                },
+                values: in_values,
+            },
+            Predicate::PropertyIsNull {
+                variable: "a".to_string(),
+                property: "missing".to_string(),
+            },
+            Predicate::PropertyIsNotNull {
+                variable: "a".to_string(),
+                property: "id".to_string(),
+            },
+        ];
+
+        let catalog = Catalog::default();
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(64 * 1024).unwrap());
+        let account = ledger.account(
+            crate::QueryMemoryClass::BlockingState,
+            "pair predicate test",
+            NonZeroUsize::new(64 * 1024).unwrap(),
+        );
+        let store = crate::batch::tests::store::ReadFixture::default();
+        let observer = crate::observer::NoopExecutionObserver;
+        for predicate in &predicates {
+            assert!(can_evaluate_pair_predicate(predicate));
+            let prepared =
+                PreparedPredicate::with_memory_account(predicate, &catalog, Some(&account));
+            let expected = prepared
+                .evaluate_with_context(
+                    &catalog,
+                    &store,
+                    &merged,
+                    &observer,
+                    AdjacencyReadMemory {
+                        budget_bytes: 64 * 1024,
+                        account: Some(&account),
+                    },
+                    None,
+                )
+                .unwrap();
+            let actual = prepared
+                .evaluate_pair_conjuncts_with_context(&[predicate], &left, &right, None)
+                .unwrap();
+            assert_eq!(actual, expected, "predicate={predicate:?}");
+        }
+
+        assert!(!can_evaluate_pair_predicate(
+            &Predicate::RelationshipExists {
+                variable: "a".to_string(),
+                rel_type: "KNOWS".to_string(),
+                direction: RelationshipDirection::Outgoing,
+                target_label: String::new(),
+            }
+        ));
+        assert!(!can_evaluate_pair_predicate(
+            &Predicate::BoundRelationshipExists {
+                source_variable: "a".to_string(),
+                rel_type: "KNOWS".to_string(),
+                direction: RelationshipDirection::Outgoing,
+                target_variable: "b".to_string(),
+            }
+        ));
+
+        // Undeclared variable in ExpressionEq must raise the same error as evaluate_with_context.
+        let missing_var_pred = Predicate::ExpressionEq {
+            expression: ProjectionExpression::Property {
+                variable: "ghost".to_string(),
+                property: "id".to_string(),
+            },
+            value: ProjectionExpression::Literal(Value::Int(1)),
+        };
+        let prepared_missing =
+            PreparedPredicate::with_memory_account(&missing_var_pred, &catalog, Some(&account));
+        let expected_err = prepared_missing
+            .evaluate_with_context(
+                &catalog,
+                &store,
+                &merged,
+                &observer,
+                AdjacencyReadMemory {
+                    budget_bytes: 64 * 1024,
+                    account: Some(&account),
+                },
+                None,
+            )
+            .unwrap_err();
+        let actual_err = prepared_missing
+            .evaluate_pair_conjuncts_with_context(&[&missing_var_pred], &left, &right, None)
+            .unwrap_err();
+        assert_eq!(actual_err.to_string(), expected_err.to_string());
     }
 }

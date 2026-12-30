@@ -21,6 +21,7 @@ use hawdb_optimizer::relational_sargability::{
     predicate_is_covered_by_equalities, predicate_is_covered_by_range,
     visit_conjunctive_equalities,
 };
+use std::hash::{Hash, Hasher};
 
 const INLINE_EQUALITIES: usize = 4;
 
@@ -84,8 +85,9 @@ use super::{
     RelationalAccessPathKind, RelationalBaseAccess, RelationalIndexRangeScan,
     RelationalIndexReadMode, RelationalIndexRuntime, RelationalIndexScanDirection,
     RelationalJoinAccess, RelationalJoinAccessCandidate, RelationalKey, RelationalReadRow,
-    RelationalRowReadMode, RelationalRowRuntime, RelationalState, RelationalTableSchema,
-    RelationalValue, Result, SqlColumnRef, SqlNullOrder, SqlOrderDirection, SqlPredicate, Value,
+    RelationalRowReadMode, RelationalRowRuntime, RelationalRowSource, RelationalState,
+    RelationalTableSchema, RelationalValue, Result, SqlColumnRef, SqlNullOrder, SqlOrderDirection,
+    SqlPredicate, Value,
 };
 use hawdb_optimizer::RelationalAccessCostContext;
 use hawdb_storage::relational::{RelationalPredicate, RelationalScalarType};
@@ -1398,6 +1400,249 @@ fn index_prefix_covers_matches(
         })
 }
 
+pub(super) struct ResolvedProbeJoinColumn<'a> {
+    pub(super) join_column: &'a str,
+    pub(super) outer_column: &'a SqlColumnRef,
+    pub(super) target_type: Option<RelationalScalarType>,
+}
+
+pub(super) fn resolve_probe_join_columns<'a>(
+    schema: &RelationalTableSchema,
+    columns: &'a [(String, SqlColumnRef)],
+) -> Vec<ResolvedProbeJoinColumn<'a>> {
+    columns
+        .iter()
+        .map(|(join_column, outer_column)| ResolvedProbeJoinColumn {
+            join_column: join_column.as_str(),
+            outer_column,
+            target_type: schema
+                .column_position(join_column)
+                .map(|position| schema.columns[position].scalar_type),
+        })
+        .collect()
+}
+
+const INLINE_PROBE_JOIN_COLUMNS: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(super) enum ProbeValue<'a> {
+    Ref(hawdb_storage::relational::RelationalValueRef<'a>),
+    Decimal(hawdb_core::Decimal),
+    BigInt(i64),
+}
+
+impl<'a> ProbeValue<'a> {
+    #[inline]
+    fn as_ref(&self) -> hawdb_storage::relational::RelationalValueRef<'a> {
+        match self {
+            Self::Ref(value) => *value,
+            Self::Decimal(value) => hawdb_storage::relational::RelationalValueRef::Decimal(*value),
+            Self::BigInt(value) => hawdb_storage::relational::RelationalValueRef::BigInt(*value),
+        }
+    }
+
+    #[inline]
+    pub(super) fn hash_into(self, state: &mut impl Hasher) {
+        hash_relational_value_ref(self.as_ref(), state);
+    }
+
+    #[inline]
+    fn eq_owned(self, other: &RelationalValue) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+#[inline]
+pub(super) fn hash_relational_value_ref(
+    value: hawdb_storage::relational::RelationalValueRef<'_>,
+    state: &mut impl Hasher,
+) {
+    use hawdb_storage::relational::RelationalValueRef as V;
+    match value {
+        V::Null => 0u8.hash(state),
+        V::Boolean(value) => {
+            1u8.hash(state);
+            value.hash(state);
+        }
+        V::BigInt(value) => {
+            2u8.hash(state);
+            value.hash(state);
+        }
+        V::DoublePrecision(value) => {
+            3u8.hash(state);
+            value.to_bits().hash(state);
+        }
+        V::Text(value) => {
+            4u8.hash(state);
+            value.hash(state);
+        }
+        V::Bytea(value) => {
+            5u8.hash(state);
+            value.hash(state);
+        }
+        V::Uuid(value) => {
+            6u8.hash(state);
+            value.hash(state);
+        }
+        V::Overflow(reference) => {
+            7u8.hash(state);
+            reference.hash(state);
+        }
+        V::Vector(value) => {
+            8u8.hash(state);
+            value.hash(state);
+        }
+        V::Decimal(value) => {
+            9u8.hash(state);
+            value.hash(state);
+        }
+        V::Timestamp(value) => {
+            10u8.hash(state);
+            value.hash(state);
+        }
+        V::TimestampTz(value) => {
+            11u8.hash(state);
+            value.hash(state);
+        }
+    }
+}
+
+pub(super) struct ProbeJoinKey<'a> {
+    inline: [ProbeValue<'a>; INLINE_PROBE_JOIN_COLUMNS],
+    heap: Vec<ProbeValue<'a>>,
+    len: usize,
+}
+
+impl<'a> ProbeJoinKey<'a> {
+    #[inline]
+    pub(super) fn from_inline(
+        values: [ProbeValue<'a>; INLINE_PROBE_JOIN_COLUMNS],
+        len: usize,
+    ) -> Self {
+        Self {
+            inline: values,
+            heap: Vec::new(),
+            len,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[ProbeValue<'a>] {
+        if self.len <= INLINE_PROBE_JOIN_COLUMNS {
+            &self.inline[..self.len]
+        } else {
+            self.heap.as_slice()
+        }
+    }
+
+    #[inline]
+    pub(super) fn hash_into(&self, state: &mut impl Hasher) {
+        let slice = self.as_slice();
+        slice.len().hash(state);
+        for value in slice {
+            value.hash_into(state);
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches_owned(&self, key: &RelationalKey) -> bool {
+        let slice = self.as_slice();
+        slice.len() == key.0.len()
+            && slice
+                .iter()
+                .zip(key.0.iter())
+                .all(|(left, right)| left.eq_owned(right))
+    }
+
+    #[inline]
+    pub(super) fn to_owned_key(&self) -> RelationalKey {
+        RelationalKey(
+            self.as_slice()
+                .iter()
+                .map(|value| match value {
+                    ProbeValue::Ref(borrowed) => borrowed.to_owned_value(),
+                    ProbeValue::Decimal(value) => RelationalValue::Decimal(*value),
+                    ProbeValue::BigInt(value) => RelationalValue::BigInt(*value),
+                })
+                .collect(),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(super) fn hash_relational_key_for_probe(key: &RelationalKey, state: &mut impl Hasher) {
+    key.0.len().hash(state);
+    for value in &key.0 {
+        ProbeValue::Ref(value.as_ref()).hash_into(state);
+    }
+}
+
+pub(super) fn resolve_probe_join_key<'a>(
+    row: &'a BoundRow<'a>,
+    columns: &[ResolvedProbeJoinColumn<'_>],
+    schema_name: &str,
+) -> Result<Option<ProbeJoinKey<'a>>> {
+    let mut inline = [ProbeValue::Ref(hawdb_storage::relational::RelationalValueRef::Null);
+        INLINE_PROBE_JOIN_COLUMNS];
+    let use_inline = columns.len() <= INLINE_PROBE_JOIN_COLUMNS;
+    let mut heap = if use_inline {
+        Vec::new()
+    } else {
+        Vec::with_capacity(columns.len())
+    };
+    for (index, column) in columns.iter().enumerate() {
+        let borrowed = resolve_column(row, column.outer_column)?;
+        if matches!(borrowed, RelationalValue::Null) {
+            return Ok(None);
+        }
+        let target_type = column.target_type.ok_or_else(|| {
+            HawDBError::Semantic(format!(
+                "relational join table {schema_name} has no column {}",
+                column.join_column
+            ))
+        })?;
+        let (coerced, coerced_type) = match (target_type, borrowed) {
+            (RelationalScalarType::Decimal(_), RelationalValue::BigInt(value)) => {
+                let decimal: hawdb_core::Decimal = (*value).into();
+                let scalar_type = Some(RelationalScalarType::Decimal(decimal.decimal_type()));
+                (ProbeValue::Decimal(decimal), scalar_type)
+            }
+            (RelationalScalarType::BigInt, RelationalValue::Decimal(value)) => {
+                // A fractional or out-of-range Decimal cannot equal any BIGINT
+                // index key. Assignment rounding must never affect a join.
+                let Ok(value) = value.to_i64() else {
+                    return Ok(None);
+                };
+                (
+                    ProbeValue::BigInt(value),
+                    Some(RelationalScalarType::BigInt),
+                )
+            }
+            (_, value) => (ProbeValue::Ref(value.as_ref()), value.scalar_type()),
+        };
+        if !target_type.same_value_domain(coerced_type) {
+            return Err(HawDBError::Semantic(format!(
+                "relational join comparison on {} has an incompatible scalar type",
+                column.join_column
+            )));
+        }
+        if use_inline {
+            inline[index] = coerced;
+        } else {
+            heap.push(coerced);
+        }
+    }
+    Ok(Some(if use_inline {
+        ProbeJoinKey::from_inline(inline, columns.len())
+    } else {
+        ProbeJoinKey {
+            inline,
+            heap,
+            len: columns.len(),
+        }
+    }))
+}
+
 pub(super) fn bound_join_key(
     row: &BoundRow<'_>,
     schema: &RelationalTableSchema,
@@ -1491,22 +1736,26 @@ pub(super) fn visit_base_entries<'a>(
     table: &str,
     access: &RelationalBaseAccess,
     descriptor: Option<&RelationalAccessPathDescriptor>,
-    visit: &mut dyn FnMut(RelationalReadRow) -> Result<bool>,
+    visit: &mut dyn FnMut(RelationalRowSource<'a>) -> Result<bool>,
 ) -> Result<bool> {
     match access {
-        RelationalBaseAccess::PrimaryKey(key) => match row_runtime.read_point(table, key)? {
-            Some(row) => visit(row),
+        RelationalBaseAccess::PrimaryKey(key) => match row_runtime.read_point_source(table, key)? {
+            Some(source) => visit(source),
             None => Ok(true),
         },
         RelationalBaseAccess::PrimaryKeyIn(keys) => {
             if keys.is_empty() {
                 return Ok(true);
             }
+            let mut sorted_key_ids = Vec::with_capacity(keys.len().min(IN_LIST_ROW_BATCH_SIZE));
             for chunk in keys.chunks(IN_LIST_ROW_BATCH_SIZE) {
-                let rows = row_runtime.read_points(table, chunk)?;
-                for key in chunk {
-                    if let Some(row) = rows.get(key).cloned()
-                        && !visit(row)?
+                sorted_key_ids.clear();
+                sorted_key_ids.extend(0..chunk.len());
+                sorted_key_ids.sort_unstable_by(|&a, &b| chunk[a].cmp(&chunk[b]));
+                let rows = row_runtime.read_points_sources(table, chunk, &sorted_key_ids)?;
+                for source in rows {
+                    if let Some(source) = source
+                        && !visit(source)?
                     {
                         return Ok(false);
                     }
@@ -1515,20 +1764,21 @@ pub(super) fn visit_base_entries<'a>(
             Ok(true)
         }
         RelationalBaseAccess::PrimaryKeyRange(range) => {
-            row_runtime.visit_primary_key_range(table, range, visit)
+            row_runtime.visit_primary_key_range_source(table, range, visit)
         }
         RelationalBaseAccess::Index { name, scan } => {
             let covered_columns = descriptor
                 .filter(|descriptor| descriptor.covering)
                 .map(|descriptor| descriptor.index_columns.as_slice());
             index_runtime.visit_range_entries(state, table, name, scan, |index_key, key| {
-                let row = match covered_columns {
+                let source = match covered_columns {
                     Some(index_columns) => row_runtime
-                        .read_index_covered(table, name, index_columns, index_key, key)?,
-                    None => row_runtime.read_point(table, key)?,
+                        .read_index_covered(table, name, index_columns, index_key, key)?
+                        .map(RelationalRowSource::Owned),
+                    None => row_runtime.read_point_source(table, key)?,
                 };
-                match row {
-                    Some(row) => visit(row),
+                match source {
+                    Some(source) => visit(source),
                     None => Err(HawDBError::StorageIntegrity(format!(
                         "relational index {name} on table {table} points to missing or non-coverable row {key:?}"
                     ))),
@@ -1561,26 +1811,33 @@ pub(super) fn visit_base_entries<'a>(
                                 "relational index {name} on table {table} points to missing or non-coverable row {key:?}"
                             )));
                         };
-                        visit(row)
+                        visit(RelationalRowSource::Owned(row))
                     },
                 );
             }
-            let mut batch_pks = Vec::with_capacity(IN_LIST_ROW_BATCH_SIZE);
+            let mut batch_pks: Vec<RelationalKey> = Vec::with_capacity(IN_LIST_ROW_BATCH_SIZE);
+            let mut batch_len = 0usize;
+            let mut sorted_key_ids = Vec::with_capacity(IN_LIST_ROW_BATCH_SIZE);
             let mut stopped = false;
-            let flush_batch = |pks: &mut Vec<RelationalKey>,
-                               visit: &mut dyn FnMut(RelationalReadRow) -> Result<bool>|
+            let flush_batch = |pks: &[RelationalKey],
+                               sorted_key_ids: &mut Vec<usize>,
+                               visit: &mut dyn FnMut(RelationalRowSource<'a>) -> Result<bool>|
              -> Result<bool> {
                 if pks.is_empty() {
                     return Ok(true);
                 }
-                let rows = row_runtime.read_points(table, pks)?;
-                for pk in pks.drain(..) {
-                    let Some(row) = rows.get(&pk).cloned() else {
+                sorted_key_ids.clear();
+                sorted_key_ids.extend(0..pks.len());
+                sorted_key_ids.sort_unstable_by(|&a, &b| pks[a].cmp(&pks[b]));
+                let rows = row_runtime.read_points_sources(table, pks, sorted_key_ids)?;
+                for (index, source) in rows.into_iter().enumerate() {
+                    let Some(source) = source else {
+                        let pk = &pks[index];
                         return Err(HawDBError::StorageIntegrity(format!(
                             "relational index {name} on table {table} points to missing or non-coverable row {pk:?}"
                         )));
                     };
-                    if !visit(row)? {
+                    if !visit(source)? {
                         return Ok(false);
                     }
                 }
@@ -1592,12 +1849,22 @@ pub(super) fn visit_base_entries<'a>(
                 name,
                 prefixes,
                 |_, _, key| {
-                    batch_pks.push(key.clone());
-                    if batch_pks.len() >= IN_LIST_ROW_BATCH_SIZE
-                        && !flush_batch(&mut batch_pks, visit)?
-                    {
-                        stopped = true;
-                        return Ok(false);
+                    // Reuse pooled key Vec buffers across batches to avoid
+                    // reallocating one Vec<RelationalValue> per matched row.
+                    if let Some(slot) = batch_pks.get_mut(batch_len) {
+                        slot.0.clone_from(&key.0);
+                    } else {
+                        batch_pks.push(key.clone());
+                    }
+                    batch_len += 1;
+                    if batch_len >= IN_LIST_ROW_BATCH_SIZE {
+                        let keep_going =
+                            flush_batch(&batch_pks[..batch_len], &mut sorted_key_ids, visit)?;
+                        batch_len = 0;
+                        if !keep_going {
+                            stopped = true;
+                            return Ok(false);
+                        }
                     }
                     Ok(true)
                 },
@@ -1605,12 +1872,12 @@ pub(super) fn visit_base_entries<'a>(
             if stopped {
                 return Ok(false);
             }
-            if !flush_batch(&mut batch_pks, visit)? {
+            if !flush_batch(&batch_pks[..batch_len], &mut sorted_key_ids, visit)? {
                 return Ok(false);
             }
             Ok(fully_consumed)
         }
-        RelationalBaseAccess::FullScan => row_runtime.visit_all(table, visit),
+        RelationalBaseAccess::FullScan => row_runtime.visit_all_source(table, visit),
     }
 }
 
@@ -1845,5 +2112,205 @@ mod partial_index_tests {
             .map(|(c, _)| c.name.as_str())
             .collect();
         assert_eq!(names, vec!["c0", "c1", "c2", "c3", "c4", "c5"]);
+    }
+
+    #[test]
+    fn visit_base_entries_uses_borrowed_lookups_and_reuses_batch_key_slots() {
+        use hawdb_storage::relational::{
+            RelationalIndexReadLimits, RelationalMutationLimits, RelationalOverflowConfig,
+            RelationalRowPageSnapshotReadLimits,
+        };
+
+        let big = "overflow-".repeat(2048);
+        let mut state = RelationalState::default();
+        let mut sqls = vec![
+            "CREATE TABLE acc_test (id BIGINT PRIMARY KEY, cat TEXT, val BIGINT, body TEXT)"
+                .to_string(),
+            "CREATE INDEX idx_acc_cat ON acc_test (cat)".to_string(),
+        ];
+        for id in 0..150i64 {
+            let cat = if id < 140 { "hot" } else { "warm" };
+            let body = if id == 77 {
+                big.clone()
+            } else {
+                format!("b{id}")
+            };
+            sqls.push(format!(
+                "INSERT INTO acc_test (id, cat, val, body) VALUES ({id}, '{cat}', {}, '{body}')",
+                id * 10
+            ));
+        }
+        for sql in &sqls {
+            let tx = crate::compile_relational_statement_sql(sql, &[], &state)
+                .unwrap_or_else(|e| panic!("compile '{sql}': {e}"));
+            state = state
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .unwrap_or_else(|e| panic!("apply '{sql}': {e}"));
+        }
+
+        let task = hawdb_core::RuntimeTaskContext::default();
+        let make_runtime = || {
+            let hawdb_sql::SqlStatement::Select(select) =
+                hawdb_sql::prepare_postgres_sql("SELECT id, val, body FROM acc_test")
+                    .unwrap()
+                    .statement
+            else {
+                panic!("expected SELECT");
+            };
+            let field_plan =
+                crate::field_plan::plan_relational_field_plan(&select, &state).unwrap();
+            let index_runtime =
+                RelationalIndexRuntime::new(
+                    crate::index_runtime::RelationalIndexReadMode::<
+                        crate::RelationalMaterializedReader,
+                    >::Materialized,
+                    RelationalIndexReadLimits::default(),
+                );
+            let row_runtime = RelationalRowRuntime::new(
+                &state,
+                None,
+                None,
+                field_plan,
+                RelationalRowPageSnapshotReadLimits::default(),
+                hawdb_storage::relational::RelationalHydrationBudget::default(),
+                &task,
+            );
+            (index_runtime, row_runtime)
+        };
+
+        // 1. PrimaryKey point lookup: BorrowedMemory for normal, Owned for overflow.
+        let (index_runtime, row_runtime) = make_runtime();
+        let mut seen = Vec::new();
+        assert!(visit_base_entries(
+            &state,
+            &index_runtime,
+            &row_runtime,
+            "acc_test",
+            &RelationalBaseAccess::PrimaryKey(RelationalKey(vec![RelationalValue::BigInt(5)])),
+            None,
+            &mut |source| {
+                assert!(source.is_borrowed_memory());
+                seen.push(source.value(0)?.clone());
+                Ok(true)
+            },
+        )
+        .unwrap());
+        assert_eq!(seen, vec![RelationalValue::BigInt(5)]);
+
+        let mut ovf_borrowed = true;
+        assert!(visit_base_entries(
+            &state,
+            &index_runtime,
+            &row_runtime,
+            "acc_test",
+            &RelationalBaseAccess::PrimaryKey(RelationalKey(vec![RelationalValue::BigInt(77)])),
+            None,
+            &mut |source| {
+                ovf_borrowed = source.is_borrowed_memory();
+                assert_eq!(source.value(3)?, &RelationalValue::Text(big.clone()));
+                Ok(true)
+            },
+        )
+        .unwrap());
+        assert!(!ovf_borrowed);
+
+        // 2. PrimaryKeyIn (>64 keys, with duplicates and a missing key) preserves exact input order.
+        let (index_runtime, row_runtime) = make_runtime();
+        let mut keys: Vec<RelationalKey> = (0..70i64)
+            .rev()
+            .map(|id| RelationalKey(vec![RelationalValue::BigInt(id)]))
+            .collect();
+        keys.push(RelationalKey(vec![RelationalValue::BigInt(999)]));
+        keys.push(RelationalKey(vec![RelationalValue::BigInt(5)]));
+        let mut in_ids = Vec::new();
+        assert!(visit_base_entries(
+            &state,
+            &index_runtime,
+            &row_runtime,
+            "acc_test",
+            &RelationalBaseAccess::PrimaryKeyIn(keys),
+            None,
+            &mut |source| {
+                assert!(source.is_borrowed_memory());
+                let RelationalValue::BigInt(id) = source.value(0)? else {
+                    panic!("expected BIGINT id");
+                };
+                in_ids.push(*id);
+                Ok(true)
+            },
+        )
+        .unwrap());
+        let mut expected_in: Vec<i64> = (0..70i64).rev().collect();
+        expected_in.push(5);
+        assert_eq!(in_ids, expected_in);
+
+        // 3. IndexIn spanning 3 batches (140 rows / 64 batch size) reuses batch_pks slots.
+        let (index_runtime, row_runtime) = make_runtime();
+        let mut idx_ids = Vec::new();
+        let mut idx_borrowed = 0usize;
+        let mut idx_owned = 0usize;
+        assert!(visit_base_entries(
+            &state,
+            &index_runtime,
+            &row_runtime,
+            "acc_test",
+            &RelationalBaseAccess::IndexIn {
+                name: "idx_acc_cat".to_string(),
+                prefixes: vec![RelationalKey(vec![RelationalValue::Text("hot".into())])],
+            },
+            None,
+            &mut |source| {
+                if source.is_borrowed_memory() {
+                    idx_borrowed += 1;
+                } else {
+                    idx_owned += 1;
+                }
+                let RelationalValue::BigInt(id) = source.value(0)? else {
+                    panic!("expected BIGINT id");
+                };
+                idx_ids.push(*id);
+                Ok(true)
+            },
+        )
+        .unwrap());
+        idx_ids.sort_unstable();
+        assert_eq!(idx_ids, (0..140i64).collect::<Vec<_>>());
+        assert_eq!(idx_borrowed, 139);
+        assert_eq!(idx_owned, 1);
+
+        // 4. Index range scan emits BorrowedMemory for non-overflow rows.
+        let (index_runtime, row_runtime) = make_runtime();
+        let mut range_ids = Vec::new();
+        assert!(visit_base_entries(
+            &state,
+            &index_runtime,
+            &row_runtime,
+            "acc_test",
+            &RelationalBaseAccess::Index {
+                name: "idx_acc_cat".to_string(),
+                scan: hawdb_storage::relational::RelationalIndexRangeScan {
+                    prefix: RelationalKey(vec![RelationalValue::Text("warm".into())]),
+                    bounds: None,
+                    exclusive_bound: None,
+                    direction: hawdb_storage::relational::RelationalIndexScanDirection::Forward,
+                },
+            },
+            None,
+            &mut |source| {
+                assert!(source.is_borrowed_memory());
+                let RelationalValue::BigInt(id) = source.value(0)? else {
+                    panic!("expected BIGINT id");
+                };
+                range_ids.push(*id);
+                Ok(true)
+            },
+        )
+        .unwrap());
+        range_ids.sort_unstable();
+        assert_eq!(range_ids, (140..150i64).collect::<Vec<_>>());
     }
 }

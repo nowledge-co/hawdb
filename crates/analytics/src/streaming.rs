@@ -364,7 +364,9 @@ pub(crate) fn page_rank(
     } else {
         1.0
     };
+    let base_rank = (1.0 - damping) * initial_rank;
     let mut ranks = vec![initial_rank; count];
+    let mut next = Vec::new();
     for _ in 0..options.iterations {
         algorithm_checkpoint(context)?;
         let mut dangling = 0.0;
@@ -374,7 +376,11 @@ pub(crate) fn page_rank(
                 dangling += rank;
             }
         }
-        let mut next = vec![(1.0 - damping) * initial_rank; count];
+        if next.is_empty() {
+            next.resize(count, base_rank);
+        } else {
+            next.fill(base_rank);
+        }
         let share = damping * dangling / count as f64;
         for score in &mut next {
             *score += share;
@@ -396,7 +402,7 @@ pub(crate) fn page_rank(
             .zip(&next)
             .map(|(current, next)| (current - next).abs())
             .sum::<f64>();
-        ranks = next;
+        std::mem::swap(&mut ranks, &mut next);
         if difference < options.tolerance {
             break;
         }
@@ -416,6 +422,79 @@ pub(crate) fn page_rank(
     });
     algorithm_checkpoint(context)?;
     Ok(scores)
+}
+
+struct CommunityMembers<'a> {
+    nodes: &'a [NodeId],
+    head: Vec<usize>,
+    prev: Vec<usize>,
+    next: Vec<usize>,
+    min_node: Vec<NodeId>,
+}
+
+impl<'a> CommunityMembers<'a> {
+    fn singletons(nodes: &'a [NodeId]) -> Self {
+        let count = nodes.len();
+        Self {
+            nodes,
+            head: (0..count).collect(),
+            prev: vec![usize::MAX; count],
+            next: vec![usize::MAX; count],
+            min_node: nodes.to_vec(),
+        }
+    }
+
+    #[inline]
+    fn min_node_of(&self, community: usize) -> NodeId {
+        if self.head[community] == usize::MAX {
+            self.nodes[community]
+        } else {
+            self.min_node[community]
+        }
+    }
+
+    fn move_node(&mut self, node: usize, from: usize, to: usize) {
+        debug_assert_ne!(from, to);
+        let prev = self.prev[node];
+        let next = self.next[node];
+        if prev == usize::MAX {
+            debug_assert_eq!(self.head[from], node);
+            self.head[from] = next;
+        } else {
+            self.next[prev] = next;
+        }
+        if next != usize::MAX {
+            self.prev[next] = prev;
+        }
+
+        let moved_id = self.nodes[node];
+        if self.head[from] == usize::MAX {
+            self.min_node[from] = self.nodes[from];
+        } else if moved_id == self.min_node[from] {
+            let mut cursor = self.head[from];
+            let mut min_id = self.nodes[cursor];
+            cursor = self.next[cursor];
+            while cursor != usize::MAX {
+                let id = self.nodes[cursor];
+                if id < min_id {
+                    min_id = id;
+                }
+                cursor = self.next[cursor];
+            }
+            self.min_node[from] = min_id;
+        }
+
+        let old_head = self.head[to];
+        self.prev[node] = usize::MAX;
+        self.next[node] = old_head;
+        if old_head != usize::MAX {
+            self.prev[old_head] = node;
+        }
+        self.head[to] = node;
+        if old_head == usize::MAX || moved_id < self.min_node[to] {
+            self.min_node[to] = moved_id;
+        }
+    }
 }
 
 pub(crate) fn single_level_louvain(
@@ -452,16 +531,11 @@ fn single_level_louvain_internal(
     }
     let total = degrees.iter().sum::<f64>();
     let mut communities: Vec<_> = (0..count).collect();
-    let mut community_degrees = degrees.clone();
-    let mut links = vec![0.0; count];
-    let mut candidates = Vec::with_capacity(count);
-    let mut members: Vec<_> = graph
-        .nodes()
-        .iter()
-        .copied()
-        .map(|node| BTreeSet::from([node]))
-        .collect();
     if total != 0.0 {
+        let mut community_degrees = degrees.clone();
+        let mut links = vec![0.0; count];
+        let mut candidates = Vec::with_capacity(count);
+        let mut members = CommunityMembers::singletons(graph.nodes());
         for _ in 0..options.max_iterations {
             algorithm_checkpoint(context)?;
             let mut changed = false;
@@ -503,27 +577,18 @@ fn single_level_louvain_internal(
                             best = candidate;
                             best_gain = gain;
                         }
-                        Ordering::Equal => {
-                            let candidate_id = members[candidate]
-                                .first()
-                                .copied()
-                                .unwrap_or(graph.nodes()[candidate]);
-                            let best_id = members[best]
-                                .first()
-                                .copied()
-                                .unwrap_or(graph.nodes()[best]);
-                            if candidate_id < best_id {
-                                best = candidate;
-                                best_gain = gain;
-                            }
+                        Ordering::Equal
+                            if members.min_node_of(candidate) < members.min_node_of(best) =>
+                        {
+                            best = candidate;
+                            best_gain = gain;
                         }
                         _ => {}
                     }
                 }
                 community_degrees[best] += degree;
                 if best != current {
-                    members[current].remove(&graph.nodes()[node]);
-                    members[best].insert(graph.nodes()[node]);
+                    members.move_node(node, current, best);
                     communities[node] = best;
                     changed = true;
                 }
@@ -686,5 +751,288 @@ mod tests {
             modularity > 1.0 - 0.8,
             "collapsing all nodes decreases modularity"
         );
+    }
+
+    #[test]
+    fn community_members_matches_btreeset_on_min_removal_empty_and_repopulate() {
+        let nodes = [NodeId(10), NodeId(20), NodeId(30), NodeId(40), NodeId(50)];
+        let mut fast = CommunityMembers::singletons(&nodes);
+        let mut oracle: Vec<BTreeSet<NodeId>> =
+            nodes.iter().copied().map(|n| BTreeSet::from([n])).collect();
+        let assert_all = |fast: &CommunityMembers<'_>, oracle: &[BTreeSet<NodeId>]| {
+            for (community, set) in oracle.iter().enumerate() {
+                let expected = set.first().copied().unwrap_or(nodes[community]);
+                assert_eq!(fast.min_node_of(community), expected);
+            }
+        };
+        let moves = [
+            // Merge 1 (20) and 2 (30) into 0 (10), emptying 1 and 2.
+            (1, 1, 0),
+            (2, 2, 0),
+            // Remove current minimum (10) from community 0 -> recompute to 20.
+            (0, 0, 1),
+            // Move larger node (50) into emptied community 2 (fallback was 30!)
+            // -> min must become 50, not remain 30.
+            (4, 4, 2),
+            // Move 30 into 2 -> min drops from 50 to 30.
+            (2, 0, 2),
+            // Move 20 out of 0 -> community 0 becomes empty (fallback 10).
+            (1, 0, 3),
+            // Move 50 out of 2 -> min stays 30.
+            (4, 2, 3),
+            // Move 30 out of 2 -> community 2 becomes empty (fallback 30).
+            (2, 2, 0),
+            // Re-insert 40 (> 10) into emptied community 0 -> min must be 40.
+            (3, 3, 0),
+        ];
+        for (node, from, to) in moves {
+            fast.move_node(node, from, to);
+            assert!(oracle[from].remove(&nodes[node]));
+            assert!(oracle[to].insert(nodes[node]));
+            assert_all(&fast, &oracle);
+        }
+    }
+
+    #[test]
+    fn louvain_equal_gain_tie_break_matches_btreeset_oracle() {
+        // Two symmetric cliques connected equally to a bridge node so the
+        // bridge sees equal modularity gain and must pick the smallest NodeId.
+        let source = Edges(vec![
+            (10, 20),
+            (20, 30),
+            (30, 10),
+            (40, 50),
+            (50, 60),
+            (60, 40),
+            (25, 10),
+            (25, 40),
+        ]);
+        let nodes = vec![10, 20, 25, 30, 40, 50, 60]
+            .into_iter()
+            .map(NodeId)
+            .collect::<Vec<_>>();
+        let graph = StreamingGraph::new(&source, nodes.clone(), true).unwrap();
+        let reference = |weighted: bool, options: LouvainProcedureOptions| {
+            let count = graph.nodes().len();
+            let mut neighbors = Vec::new();
+            let mut weights = Vec::new();
+            let mut degrees = Vec::with_capacity(count);
+            for index in 0..count {
+                if weighted {
+                    graph
+                        .read_weighted_neighbors(index, &mut neighbors, &mut weights)
+                        .unwrap();
+                    degrees.push(weights.iter().sum());
+                } else {
+                    graph.read_neighbors(index, &mut neighbors).unwrap();
+                    degrees.push(neighbors.len() as f64);
+                }
+            }
+            let total = degrees.iter().sum::<f64>();
+            let mut communities: Vec<_> = (0..count).collect();
+            let mut community_degrees = degrees.clone();
+            let mut links = vec![0.0; count];
+            let mut candidates = Vec::new();
+            let mut members: Vec<_> = graph
+                .nodes()
+                .iter()
+                .copied()
+                .map(|n| BTreeSet::from([n]))
+                .collect();
+            for _ in 0..options.max_iterations {
+                let mut changed = false;
+                for node in 0..count {
+                    let current = communities[node];
+                    let degree = degrees[node];
+                    community_degrees[current] -= degree;
+                    if weighted {
+                        graph
+                            .read_weighted_neighbors(node, &mut neighbors, &mut weights)
+                            .unwrap();
+                    } else {
+                        graph.read_neighbors(node, &mut neighbors).unwrap();
+                    }
+                    for candidate in &candidates {
+                        links[*candidate] = 0.0;
+                    }
+                    candidates.clear();
+                    candidates.push(current);
+                    for (ordinal, neighbor) in neighbors.iter().copied().enumerate() {
+                        if weighted && neighbor == node {
+                            continue;
+                        }
+                        let community = communities[neighbor];
+                        if links[community] == 0.0 && community != current {
+                            candidates.push(community);
+                        }
+                        links[community] += if weighted { weights[ordinal] } else { 1.0 };
+                    }
+                    candidates.sort_unstable();
+                    let mut best = current;
+                    let mut best_gain = 0.0;
+                    for candidate in candidates.iter().copied() {
+                        let gain = links[candidate]
+                            - options.resolution * (degree * community_degrees[candidate] / total);
+                        match gain.total_cmp(&best_gain) {
+                            Ordering::Greater => {
+                                best = candidate;
+                                best_gain = gain;
+                            }
+                            Ordering::Equal => {
+                                let cid = members[candidate]
+                                    .first()
+                                    .copied()
+                                    .unwrap_or(graph.nodes()[candidate]);
+                                let bid = members[best]
+                                    .first()
+                                    .copied()
+                                    .unwrap_or(graph.nodes()[best]);
+                                if cid < bid {
+                                    best = candidate;
+                                    best_gain = gain;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    community_degrees[best] += degree;
+                    if best != current {
+                        members[current].remove(&graph.nodes()[node]);
+                        members[best].insert(graph.nodes()[node]);
+                        communities[node] = best;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let mut reps = vec![NodeId(u64::MAX); count];
+            for (index, community) in communities.iter().copied().enumerate() {
+                reps[community] = reps[community].min(graph.nodes()[index]);
+            }
+            graph
+                .nodes()
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, node)| CommunityAssignment {
+                    node,
+                    community: reps[communities[index]],
+                })
+                .collect::<Vec<_>>()
+        };
+        for weighted in [false, true] {
+            for resolution in [0.5, 1.0, 1.5] {
+                let options = LouvainProcedureOptions {
+                    resolution,
+                    ..LouvainProcedureOptions::default()
+                };
+                assert_eq!(
+                    single_level_louvain_internal(&graph, options, weighted, None).unwrap(),
+                    reference(weighted, options)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_rank_double_buffer_is_bit_exact_and_handles_zero_iterations() {
+        let source = Edges(vec![(0, 1), (1, 2), (2, 0), (2, 3), (3, 4)]);
+        let nodes: Vec<_> = (0..6).map(NodeId).collect(); // node 5 isolated, node 4 sink
+        let graph = StreamingGraph::new(&source, nodes, false).unwrap();
+        let reference = |config: &PageRankConfig| {
+            let options = config.options;
+            let count = graph.nodes().len();
+            let mut neighbors = Vec::new();
+            let mut degrees = Vec::with_capacity(count);
+            for index in 0..count {
+                graph.read_neighbors(index, &mut neighbors).unwrap();
+                degrees.push(neighbors.len());
+            }
+            let damping = options.damping.clamp(0.0, 1.0);
+            let initial_rank = if options.normalize_initial {
+                1.0 / count as f64
+            } else {
+                1.0
+            };
+            let mut ranks = vec![initial_rank; count];
+            for _ in 0..options.iterations {
+                let mut dangling = 0.0;
+                for (index, rank) in ranks.iter().enumerate() {
+                    if config.redistribute_dangling && degrees[index] == 0 {
+                        dangling += rank;
+                    }
+                }
+                let mut next = vec![(1.0 - damping) * initial_rank; count];
+                let share = damping * dangling / count as f64;
+                for score in &mut next {
+                    *score += share;
+                }
+                for (source, rank) in ranks.iter().enumerate() {
+                    if degrees[source] == 0 {
+                        continue;
+                    }
+                    let contribution = damping * rank / degrees[source] as f64;
+                    graph.read_neighbors(source, &mut neighbors).unwrap();
+                    for target in neighbors.iter().copied() {
+                        next[target] += contribution;
+                    }
+                }
+                let difference = ranks
+                    .iter()
+                    .zip(&next)
+                    .map(|(current, next)| (current - next).abs())
+                    .sum::<f64>();
+                ranks = next;
+                if difference < options.tolerance {
+                    break;
+                }
+            }
+            let mut scores: Vec<_> = graph
+                .nodes()
+                .iter()
+                .copied()
+                .zip(ranks)
+                .map(|(node, score)| PageRankScore { node, score })
+                .collect();
+            scores.sort_unstable_by(|left, right| {
+                right
+                    .score
+                    .total_cmp(&left.score)
+                    .then_with(|| left.node.cmp(&right.node))
+            });
+            scores
+        };
+        for iterations in [0, 1, 20] {
+            for redistribute_dangling in [false, true] {
+                for normalize_initial in [false, true] {
+                    let config = PageRankConfig {
+                        options: PageRankProcedureOptions {
+                            iterations,
+                            damping: 0.85,
+                            tolerance: 0.0,
+                            normalize_initial,
+                        },
+                        redistribute_dangling,
+                    };
+                    let got = page_rank(
+                        &graph,
+                        PageRankConfig {
+                            options: config.options,
+                            redistribute_dangling: config.redistribute_dangling,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                    let expected = reference(&config);
+                    assert_eq!(got.len(), expected.len());
+                    for (a, b) in got.iter().zip(&expected) {
+                        assert_eq!(a.node, b.node);
+                        assert_eq!(a.score.to_bits(), b.score.to_bits());
+                    }
+                }
+            }
+        }
     }
 }

@@ -10,8 +10,9 @@ use hawdb_executor::{
     VectorCandidate, VectorCandidateBatch, VectorCandidateScanMetrics, VectorScoreSource,
 };
 use hawdb_vector_projection::diskann::{
-    search_diskann_with_scratch, DiskAnnBuildConfig, DiskAnnIndex, DiskAnnRead,
-    DiskAnnSearchOptions, DiskAnnSearchOutput, DiskAnnSearchScratch, FileDiskAnn,
+    search_diskann_with_scratch, search_diskann_with_scratch_and_excluded, DiskAnnBuildConfig,
+    DiskAnnIndex, DiskAnnRead, DiskAnnSearchOptions, DiskAnnSearchOutput, DiskAnnSearchReport,
+    DiskAnnSearchScratch, FileDiskAnn,
 };
 use hawdb_vector_projection::{CandidateSet, ProjectionError};
 #[cfg(test)]
@@ -97,6 +98,34 @@ impl Graph {
                 query,
                 limit,
                 candidates,
+                options,
+                scratch,
+            ),
+        }
+    }
+
+    fn search_with_excluded(
+        &self,
+        query: &[f32],
+        limit: usize,
+        excluded: &[bool],
+        options: DiskAnnSearchOptions<'_>,
+        scratch: &mut DiskAnnSearchScratch,
+    ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
+        match self {
+            Self::Memory(graph) => search_diskann_with_scratch_and_excluded(
+                graph.as_ref(),
+                query,
+                limit,
+                excluded,
+                options,
+                scratch,
+            ),
+            Self::File(graph) => search_diskann_with_scratch_and_excluded(
+                graph.as_ref(),
+                query,
+                limit,
+                excluded,
                 options,
                 scratch,
             ),
@@ -492,7 +521,77 @@ impl ResidentDiskAnn {
         } else {
             false
         };
-        if !all_graph_unfiltered {
+        let mut use_excluded = false;
+        let mut skip_graph = false;
+        let mut excluded_count = 0usize;
+        if projection.dirty && projection.changed.len() == projection.graph.len() {
+            excluded_count = projection.changed.iter().filter(|&&flag| flag).count();
+            let eligible_count = projection.ids.len().saturating_sub(excluded_count);
+            if eligible_count == 0 {
+                skip_graph = true;
+                for document in documents.iter() {
+                    checkpoint()?;
+                    if document.embedding.is_some() {
+                        overlay.push(document);
+                    }
+                }
+            } else if excluded_count.saturating_mul(2) <= projection.ids.len()
+                && eligible_count > graph_options.beam_width
+            {
+                let mut proj_cursor = 0usize;
+                let mut prev_id: Option<&str> = None;
+                let mut all_clean_present = true;
+                for document in documents.iter() {
+                    checkpoint()?;
+                    if prev_id.is_some_and(|prior| prior >= document.id.as_str()) {
+                        all_clean_present = false;
+                        break;
+                    }
+                    prev_id = Some(document.id.as_str());
+                    while proj_cursor < projection.ids.len()
+                        && projection.ids[proj_cursor].as_str() < document.id.as_str()
+                    {
+                        if !projection.changed[proj_cursor] {
+                            all_clean_present = false;
+                            break;
+                        }
+                        proj_cursor += 1;
+                    }
+                    if !all_clean_present {
+                        break;
+                    }
+                    let matched_ordinal = if proj_cursor < projection.ids.len()
+                        && projection.ids[proj_cursor].as_str() == document.id.as_str()
+                    {
+                        let ordinal = proj_cursor;
+                        proj_cursor += 1;
+                        Some(ordinal)
+                    } else {
+                        None
+                    };
+                    if let Some(ordinal) = matched_ordinal
+                        && !projection.changed[ordinal]
+                    {
+                        if document.embedding.is_none() {
+                            all_clean_present = false;
+                            break;
+                        }
+                    } else if document.embedding.is_some() {
+                        overlay.push(document);
+                    }
+                }
+                if all_clean_present && projection.changed[proj_cursor..].iter().any(|&flag| !flag)
+                {
+                    all_clean_present = false;
+                }
+                if all_clean_present {
+                    use_excluded = true;
+                } else {
+                    overlay.clear();
+                }
+            }
+        }
+        if !all_graph_unfiltered && !use_excluded && !skip_graph {
             allowed.reserve(documents.len().min(projection.ids.len()));
             let sparse_filter = documents.len().saturating_mul(8) < projection.ids.len();
             let mut proj_cursor = 0usize;
@@ -554,14 +653,15 @@ impl ResidentDiskAnn {
                 allowed.dedup();
             }
         }
-        let candidate_set = if all_graph_unfiltered || allowed.len() == projection.graph.len() {
-            None
-        } else {
-            Some(CandidateSet {
-                ids: &allowed,
-                exact: true,
-            })
-        };
+        let candidate_set =
+            if all_graph_unfiltered || use_excluded || allowed.len() == projection.graph.len() {
+                None
+            } else {
+                Some(CandidateSet {
+                    ids: &allowed,
+                    exact: true,
+                })
+            };
         struct ReleaseGuard<'a>(&'a Graph, bool);
         impl Drop for ReleaseGuard<'_> {
             fn drop(&mut self) {
@@ -572,16 +672,34 @@ impl ResidentDiskAnn {
         }
         let _release_guard = ReleaseGuard(&projection.graph, options.releases_mapped_pages());
         let mut search_scratch = self.take_scratch();
-        let output = projection
-            .graph
-            .search(
-                query,
-                limit,
-                candidate_set,
-                graph_options,
-                &mut search_scratch,
-            )
-            .map_err(projection_error)?;
+        let output = if skip_graph {
+            DiskAnnSearchOutput {
+                hits: Vec::new(),
+                report: DiskAnnSearchReport::default(),
+            }
+        } else if use_excluded && excluded_count > 0 {
+            projection
+                .graph
+                .search_with_excluded(
+                    query,
+                    limit,
+                    &projection.changed,
+                    graph_options,
+                    &mut search_scratch,
+                )
+                .map_err(projection_error)?
+        } else {
+            projection
+                .graph
+                .search(
+                    query,
+                    limit,
+                    candidate_set,
+                    graph_options,
+                    &mut search_scratch,
+                )
+                .map_err(projection_error)?
+        };
         let query_scorer =
             crate::VectorRelevanceQuery::with_work(query, index.vector_metric(), checkpoint)?
                 .with_scoring(index.vector_scoring);

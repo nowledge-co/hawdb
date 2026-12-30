@@ -443,14 +443,12 @@ pub(super) fn resolve_column_with_type<'a>(
 ) -> Result<(&'a RelationalValue, RelationalScalarType)> {
     let mut matched: Option<(&super::Binding<'a>, usize)> = None;
     for binding in &row.bindings {
-        if column
-            .qualifier
-            .as_deref()
-            .is_some_and(|qualifier| qualifier != binding.qualifier && qualifier != binding.table)
-        {
+        if column.qualifier.as_deref().is_some_and(|qualifier| {
+            qualifier != binding.qualifier() && qualifier != binding.table()
+        }) {
             continue;
         }
-        if let Some(position) = binding.schema.column_position(&column.name) {
+        if let Some(position) = binding.schema().column_position(&column.name) {
             if matched.is_some() {
                 return Err(HawDBError::Semantic(format!(
                     "column {} is unknown or ambiguous",
@@ -468,7 +466,7 @@ pub(super) fn resolve_column_with_type<'a>(
     };
     Ok((
         binding.value(position)?,
-        binding.schema.columns[position].scalar_type,
+        binding.schema().columns[position].scalar_type,
     ))
 }
 
@@ -530,7 +528,7 @@ pub(super) fn project_bound_row(
         match item {
             SelectProjection::Wildcard => {
                 for binding in &row.bindings {
-                    for (position, column) in binding.schema.columns.iter().enumerate() {
+                    for (position, column) in binding.schema().columns.iter().enumerate() {
                         let value = projected_value(position, binding)?;
                         insert_output(&mut output, column.name.clone(), value)?;
                     }
@@ -795,10 +793,10 @@ pub(super) fn resolve_binding<'a>(
         .enumerate()
         .filter_map(|(index, binding)| {
             let qualifier_matches = column.qualifier.as_deref().is_none_or(|qualifier| {
-                qualifier == binding.qualifier || qualifier == binding.table
+                qualifier == binding.qualifier() || qualifier == binding.table()
             });
             qualifier_matches
-                .then(|| binding.schema.column_position(&column.name))
+                .then(|| binding.schema().column_position(&column.name))
                 .flatten()
                 .map(|position| (index, binding, position))
         });

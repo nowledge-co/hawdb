@@ -1171,7 +1171,11 @@ impl PersistentPropertyProjectionWriter {
         let max_entries = self.config.max_generated_entries.get();
 
         let mut push_entry = |artifact: &mut ProjectionArtifactBuilder,
-                              entry: EntryKey|
+                              kind: PersistentPropertyProjectionKind,
+                              label_id: LabelId,
+                              property: &str,
+                              value: &Value,
+                              node_id: NodeId|
          -> Result<(), PersistentPropertyProjectionError> {
             let unit = work.start_unit()?;
             let required_entries = generated_entries.saturating_add(1);
@@ -1184,7 +1188,7 @@ impl PersistentPropertyProjectionWriter {
                 );
             }
             generated_entries = required_entries;
-            artifact.push(entry)?;
+            artifact.push_borrowed(kind, label_id, property, value, node_id)?;
             unit.finish();
             Ok(())
         };
@@ -1222,13 +1226,11 @@ impl PersistentPropertyProjectionWriter {
                         for node_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: value.clone(),
-                                    node_id,
-                                },
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                value,
+                                node_id,
                             )?;
                         }
                     }
@@ -1251,16 +1253,15 @@ impl PersistentPropertyProjectionWriter {
                         .full_text_property_index
                         .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
                     {
+                        let value = Value::String(token.clone());
                         for node_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: Value::String(token.clone()),
-                                    node_id,
-                                },
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                &value,
+                                node_id,
                             )?;
                         }
                     }
@@ -1287,13 +1288,11 @@ impl PersistentPropertyProjectionWriter {
                         for node_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: value.clone(),
-                                    node_id,
-                                },
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                &value,
+                                node_id,
                             )?;
                         }
                     }
@@ -1326,13 +1325,11 @@ impl PersistentPropertyProjectionWriter {
                         for rel_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: value.clone(),
-                                    node_id: NodeId(rel_id.0),
-                                },
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                value,
+                                NodeId(rel_id.0),
                             )?;
                         }
                     }
@@ -2632,6 +2629,15 @@ fn merge_projection_run_group(
     Ok(bytes)
 }
 
+struct PendingProjectionBlock {
+    kind: PersistentPropertyProjectionKind,
+    label_id: LabelId,
+    property: String,
+    min_key: Value,
+    max_key: Value,
+    entry_count: u32,
+}
+
 struct ProjectionArtifactBuilder {
     work: CheckpointWorkContext,
     writer: BufWriter<File>,
@@ -2643,7 +2649,9 @@ struct ProjectionArtifactBuilder {
     next_block_id: u64,
     entry_count: u64,
     block_count: u64,
-    pending: Vec<EntryKey>,
+    pending_block: Option<PendingProjectionBlock>,
+    pending_encoded: Vec<u8>,
+    last_encoded_value: std::ops::Range<usize>,
     pending_memory: CheckpointMemoryCharge,
     pending_bytes: u64,
     pending_resident_bytes: u64,
@@ -2682,7 +2690,9 @@ impl ProjectionArtifactBuilder {
             next_block_id: BLOCK_ID_BASE,
             entry_count: 0,
             block_count: 0,
-            pending: Vec::new(),
+            pending_block: None,
+            pending_encoded: Vec::new(),
+            last_encoded_value: 0..0,
             pending_memory: CheckpointMemoryCharge::new(
                 &work,
                 usize::try_from(config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
@@ -2795,13 +2805,34 @@ impl ProjectionArtifactBuilder {
     }
 
     fn push(&mut self, entry: EntryKey) -> Result<(), PersistentPropertyProjectionError> {
+        self.push_borrowed(
+            entry.kind,
+            entry.label_id,
+            &entry.property,
+            &entry.value,
+            entry.node_id,
+        )
+    }
+
+    fn push_borrowed(
+        &mut self,
+        kind: PersistentPropertyProjectionKind,
+        label_id: LabelId,
+        property: &str,
+        value: &Value,
+        node_id: NodeId,
+    ) -> Result<(), PersistentPropertyProjectionError> {
         self.work.checkpoint()?;
-        let value_len = encoded_standalone_value_len(&entry.value)?;
+        encode_standalone_value_into(value, &mut self.encode_scratch)?;
+        let value_len = self.encode_scratch.len() as u64;
+        let value_len_u32 = u32::try_from(value_len).map_err(|_| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection encoded value exceeds u32".to_string(),
+            )
+        })?;
         let entry_bytes = 4u64.saturating_add(value_len).saturating_add(8);
-        let group_changed = self.pending.first().is_some_and(|first| {
-            first.kind != entry.kind
-                || first.label_id != entry.label_id
-                || first.property != entry.property
+        let group_changed = self.pending_block.as_ref().is_some_and(|block| {
+            block.kind != kind || block.label_id != label_id || block.property != property
         });
         let projected_header = 8u64
             .saturating_add(8)
@@ -2809,12 +2840,12 @@ impl ProjectionArtifactBuilder {
             .saturating_add(1)
             .saturating_add(4)
             .saturating_add(4)
-            .saturating_add(entry.property.len() as u64)
+            .saturating_add(property.len() as u64)
             .saturating_add(4);
         let entry_resident_bytes = 1u64
             .saturating_add(4)
             .saturating_add(4)
-            .saturating_add(entry.property.len() as u64)
+            .saturating_add(property.len() as u64)
             .saturating_add(4)
             .saturating_add(value_len)
             .saturating_add(8)
@@ -2825,7 +2856,7 @@ impl ProjectionArtifactBuilder {
                 max_bytes: self.config.memory_budget_bytes.get(),
             });
         }
-        if !self.pending.is_empty()
+        if self.pending_block.is_some()
             && (group_changed
                 || projected_header
                     .saturating_add(self.pending_bytes)
@@ -2841,49 +2872,71 @@ impl ProjectionArtifactBuilder {
         let next_pending_resident = self
             .pending_resident_bytes
             .saturating_add(entry_resident_bytes);
-        let next_len = self.pending.len().saturating_add(1);
-        let next_cap = if next_len <= self.pending.capacity() {
-            self.pending.capacity()
+        let entry_bytes_usize = usize::try_from(entry_bytes).unwrap_or(usize::MAX);
+        let next_encoded_len = self.pending_encoded.len().saturating_add(entry_bytes_usize);
+        let next_encoded_cap = if next_encoded_len <= self.pending_encoded.capacity() {
+            self.pending_encoded.capacity()
         } else {
-            next_len.max(self.pending.capacity().saturating_mul(2))
+            next_encoded_len.max(self.pending_encoded.capacity().saturating_mul(2))
         };
-        let extra_cap_bytes = next_cap
-            .saturating_sub(next_len)
-            .saturating_mul(std::mem::size_of::<EntryKey>());
+        let extra_cap_bytes = next_encoded_cap.saturating_sub(next_encoded_len);
         self.pending_memory.charge_to(
             usize::try_from(next_pending_resident)
                 .unwrap_or(usize::MAX)
                 .saturating_add(extra_cap_bytes),
         )?;
+        if let Some(block) = self.pending_block.as_mut() {
+            block.entry_count = block.entry_count.checked_add(1).ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection block count exceeds u32".to_string(),
+                )
+            })?;
+            // Compare canonical encoded bytes so -0.0/+0.0, NaN, and Int/Float
+            // retain exact last-entry min_key/max_key semantics.
+            if self.pending_encoded[self.last_encoded_value.clone()] != self.encode_scratch[..] {
+                block.max_key.clone_from(value);
+            }
+        } else {
+            self.pending_block = Some(PendingProjectionBlock {
+                kind,
+                label_id,
+                property: property.to_owned(),
+                min_key: value.clone(),
+                max_key: value.clone(),
+                entry_count: 1,
+            });
+        }
+        let value_start = self.pending_encoded.len().saturating_add(4);
+        let value_end = value_start.saturating_add(self.encode_scratch.len());
+        self.pending_encoded
+            .extend_from_slice(&value_len_u32.to_le_bytes());
+        self.pending_encoded.extend_from_slice(&self.encode_scratch);
+        self.pending_encoded
+            .extend_from_slice(&node_id.0.to_le_bytes());
+        self.last_encoded_value = value_start..value_end;
         self.pending_bytes = self.pending_bytes.saturating_add(entry_bytes);
         self.pending_resident_bytes = next_pending_resident;
-        self.pending.push(entry);
         Ok(())
     }
 
     fn flush_block(&mut self) -> Result<(), PersistentPropertyProjectionError> {
-        if self.pending.is_empty() {
+        let Some(block) = self.pending_block.take() else {
             return Ok(());
-        }
+        };
         let unit = self.work.start_unit()?;
-        let first = self.pending.first().expect("projection block is non-empty");
-        let property_len = u32::try_from(first.property.len()).map_err(|_| {
+        let property_len = u32::try_from(block.property.len()).map_err(|_| {
             PersistentPropertyProjectionError::Corrupt(
                 "property projection property name exceeds u32".to_string(),
             )
         })?;
-        let entry_count = u32::try_from(self.pending.len()).map_err(|_| {
-            PersistentPropertyProjectionError::Corrupt(
-                "property projection block count exceeds u32".to_string(),
-            )
-        })?;
+        let entry_count = block.entry_count;
         let header_bytes = 8u64
             .saturating_add(8)
             .saturating_add(8)
             .saturating_add(1)
             .saturating_add(4)
             .saturating_add(4)
-            .saturating_add(first.property.len() as u64)
+            .saturating_add(block.property.len() as u64)
             .saturating_add(4);
         let block_bytes = header_bytes.saturating_add(self.pending_bytes);
         let hard_max = self.config.target_block_bytes.get().max(
@@ -2899,24 +2952,18 @@ impl ProjectionArtifactBuilder {
                 max_bytes: hard_max,
             });
         }
-        let min_key = first.value.clone();
-        let max_key = self
-            .pending
-            .last()
-            .expect("projection block is non-empty")
-            .value
-            .clone();
         let mut block_digest = Crc32cHasher::new();
         let wave = self.work.io_wave()?;
         for bytes in [
             BLOCK_HEADER.as_slice(),
             &self.generation.0.to_le_bytes(),
             &self.next_block_id.to_le_bytes(),
-            &[kind_tag(first.kind)],
-            &first.label_id.0.to_le_bytes(),
+            &[kind_tag(block.kind)],
+            &block.label_id.0.to_le_bytes(),
             &property_len.to_le_bytes(),
-            first.property.as_bytes(),
+            block.property.as_bytes(),
             &entry_count.to_le_bytes(),
+            self.pending_encoded.as_slice(),
         ] {
             write_double_hashed(
                 &mut self.writer,
@@ -2925,35 +2972,14 @@ impl ProjectionArtifactBuilder {
                 bytes,
             )?;
         }
-        for entry in &self.pending {
-            encode_standalone_value_into(&entry.value, &mut self.encode_scratch)?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.artifact_digest,
-                &mut block_digest,
-                &(self.encode_scratch.len() as u32).to_le_bytes(),
-            )?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.artifact_digest,
-                &mut block_digest,
-                &self.encode_scratch,
-            )?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.artifact_digest,
-                &mut block_digest,
-                &entry.node_id.0.to_le_bytes(),
-            )?;
-        }
         let length = NonZeroU64::new(block_bytes).expect("projection block is non-empty");
         let descriptor = PersistentPropertyProjectionBlockDescriptor {
             block_id: self.next_block_id,
-            label_id: first.label_id,
-            property: first.property.clone(),
-            kind: first.kind,
-            min_key,
-            max_key,
+            label_id: block.label_id,
+            property: block.property,
+            kind: block.kind,
+            min_key: block.min_key,
+            max_key: block.max_key,
             offset: self.artifact_len,
             length,
             content_digest: ContentDigest(block_digest.finish()),
@@ -2987,7 +3013,18 @@ impl ProjectionArtifactBuilder {
                 "property projection block count overflows u64".to_string(),
             )
         })?;
-        self.pending.clear();
+        self.pending_encoded.clear();
+        self.last_encoded_value = 0..0;
+        let max_retained_encoded = usize::try_from(
+            self.config
+                .target_block_bytes
+                .get()
+                .min(self.config.memory_budget_bytes.get()),
+        )
+        .unwrap_or(usize::MAX);
+        if self.pending_encoded.capacity() > max_retained_encoded {
+            self.pending_encoded = Vec::new();
+        }
         self.pending_bytes = 0;
         self.pending_resident_bytes = 0;
         unit.finish();
@@ -8084,6 +8121,100 @@ mod tests {
             .unwrap();
         assert_eq!(both_hits, vec![303, 304]);
         drop(both_reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn borrowed_resident_writer_matches_owned_artifact_bytes_and_signed_zero_bounds() {
+        let root = std::env::temp_dir().join(format!(
+            "hawdb_borrowed_resident_writer_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let defs = vec![PersistentPropertyProjectionDefinition {
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "v".to_string(),
+            complete: true,
+        }];
+        let mut prop_index = crate::graph_index::NodePropertyIndex::default();
+        let values = [
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::String("hello".to_string()),
+        ];
+        let mut records = Vec::new();
+        for (idx, value) in values.into_iter().enumerate() {
+            let id = NodeId(idx as u64 + 1);
+            prop_index
+                .entry_or_default((LabelId(1), Arc::<str>::from("v"), value.clone()))
+                .insert(id);
+            let mut n = node(id.0, 1, "");
+            n.labels = BTreeSet::from([LabelId(1)]);
+            n.properties.insert("v".to_string(), value);
+            records.push(PersistentPropertyProjectionRecord::Node(n));
+        }
+
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(96).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let owned_path = root.join("owned.hawdb");
+        let owned_desc = test_descriptor_paths(&root, "owned");
+        let owned_out = PersistentPropertyProjectionWriter::new(config)
+            .write_fallible(
+                &owned_path,
+                ManifestGeneration(1),
+                1,
+                defs.clone(),
+                records.into_iter().map(Ok),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    owned_desc.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+
+        let res_path = root.join("resident.hawdb");
+        let res_desc = test_descriptor_paths(&root, "resident");
+        let empty_comp = crate::graph_index::CompositePropertyIndex::default();
+        let empty_ft = crate::graph_index::FullTextPropertyIndex::default();
+        let empty_rel = crate::graph_index::RelationshipPropertyIndex::default();
+        let res_out = PersistentPropertyProjectionWriter::new(config)
+            .write_from_resident_indexes(
+                &res_path,
+                ManifestGeneration(1),
+                1,
+                defs,
+                ResidentPropertyProjectionIndexes {
+                    property_index: &prop_index,
+                    composite_property_index: &empty_comp,
+                    full_text_property_index: &empty_ft,
+                    relationship_property_index: &empty_rel,
+                    input_record_count: 6,
+                },
+                PersistentPropertyProjectionDescriptorTree::new(
+                    res_desc.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(fs::read(&owned_path).unwrap(), fs::read(&res_path).unwrap());
+        assert_eq!(
+            fs::read(&owned_desc.page_artifact).unwrap(),
+            fs::read(&res_desc.page_artifact).unwrap()
+        );
+        assert_eq!(
+            owned_out.manifest.artifact_sha256,
+            res_out.manifest.artifact_sha256
+        );
+        assert_eq!(owned_out.manifest.entry_count, res_out.manifest.entry_count);
+        assert_eq!(owned_out.manifest.block_count, res_out.manifest.block_count);
         fs::remove_dir_all(root).unwrap();
     }
 }

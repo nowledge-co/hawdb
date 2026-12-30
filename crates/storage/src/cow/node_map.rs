@@ -95,6 +95,26 @@ impl From<BTreeMap<NodeId, NodeRecord>> for CowNodeMap {
         ))
     }
 }
+// Keep `CowData<NodeRecord>` retained overhead strictly within the executor's
+// compile-time `MAX_SHARED_NODE_BACKING_OVERHEAD_BYTES` upper bound on every
+// pointer width (#2341).
+const _: () = assert!(
+    2 * std::mem::size_of::<usize>()
+        + (std::mem::size_of::<super::CowData<NodeRecord>>() - std::mem::size_of::<NodeRecord>())
+        <= hawdb_core::ids::MAX_SHARED_NODE_BACKING_OVERHEAD_BYTES
+);
+
+impl CowSegment<NodeRecord> {
+    /// Share this immutable row owner without copying the record or allocating
+    /// a second `Arc` control block. Subsequent mutations to [`CowNodeMap`]
+    /// detach via `Arc::make_mut`, leaving this handle unchanged (#2341).
+    #[doc(hidden)]
+    #[inline]
+    pub fn to_shared_node_record(&self) -> hawdb_core::ids::SharedNodeRecord {
+        hawdb_core::ids::SharedNodeRecord::from_shared(Arc::clone(&self.0))
+    }
+}
+
 impl CowNodeMap {
     pub fn len(&self) -> usize {
         self.0.len()
@@ -104,6 +124,16 @@ impl CowNodeMap {
     }
     pub fn get(&self, id: &NodeId) -> Option<&NodeRecord> {
         self.0.get(id).map(|owner| &*owner.0)
+    }
+    #[doc(hidden)]
+    pub fn get_shared_node(&self, id: &NodeId) -> Option<hawdb_core::ids::SharedNodeRecord> {
+        self.0.get(id).map(|owner| owner.0.to_shared_node_record())
+    }
+    pub(crate) fn get_segment(&self, id: &NodeId) -> Option<&CowSegment<NodeRecord>> {
+        self.0.get(id).map(|owner| &owner.0)
+    }
+    pub(crate) fn segment_values(&self) -> impl Iterator<Item = &CowSegment<NodeRecord>> {
+        self.0.iter().map(|(_, owner)| &owner.0)
     }
     pub(crate) fn range<'a>(
         &'a self,
@@ -392,5 +422,54 @@ mod tests {
         assert!(bound.is_none());
         assert_eq!(row.owner_count(), 1);
         assert!(map.retained_capacity_preflight().0.is_none());
+    }
+
+    #[test]
+    fn shared_node_record_detaches_on_cow_mutation_and_preserves_old_value() {
+        let mut map = CowNodeMap::from(BTreeMap::from([
+            (NodeId(1), node(1, 64)),
+            (NodeId(2), node(2, 64)),
+        ]));
+        let shared = map.get_shared_node(&NodeId(1)).expect("node 1 present");
+        let shared_clone = shared.clone();
+        assert!(hawdb_core::ids::SharedNodeRecord::ptr_eq(
+            &shared,
+            &shared_clone
+        ));
+        assert!(std::ptr::eq(
+            shared.as_record(),
+            map.get(&NodeId(1)).expect("borrowed node 1")
+        ));
+        let untouched_ptr = std::ptr::from_ref(map.get(&NodeId(2)).expect("node 2"));
+
+        // Mutating row 1 must detach its CowSegment without disturbing the old
+        // handle or sibling row 2.
+        map.get_mut(&NodeId(1))
+            .expect("mutable node 1")
+            .properties
+            .insert("text".into(), Value::String("mutated".into()));
+        assert!(!std::ptr::eq(
+            shared.as_record(),
+            map.get(&NodeId(1)).expect("updated node 1")
+        ));
+        assert_eq!(
+            shared.as_record().properties.get("text"),
+            Some(&Value::String("original".into()))
+        );
+        assert_eq!(
+            shared_clone.as_record().properties.get("text"),
+            Some(&Value::String("original".into()))
+        );
+        assert_eq!(
+            map.get(&NodeId(1))
+                .expect("updated node 1")
+                .properties
+                .get("text"),
+            Some(&Value::String("mutated".into()))
+        );
+        assert_eq!(
+            std::ptr::from_ref(map.get(&NodeId(2)).expect("node 2")),
+            untouched_ptr
+        );
     }
 }

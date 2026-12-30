@@ -16,7 +16,7 @@
 
 mod graph_slots;
 pub use graph_slots::GraphSlots;
-pub(crate) use graph_slots::SharedGraphRecord;
+pub(crate) use graph_slots::{GraphSlotPairPool, SharedGraphRecord};
 
 use hawdb_core::{LabelId, Value};
 use hawdb_plan_cypher::SortDirection;

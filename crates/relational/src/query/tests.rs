@@ -1400,24 +1400,22 @@ fn prepared_bushy_physical_join_plan_materializes_the_composite_right_input_once
 #[test]
 fn physical_schema_adapter_keeps_null_extended_binding_identity_without_hydration() {
     let state = batched_index_join_state();
-    let row = BoundRow {
-        bindings: vec![
-            Binding {
-                binding: BindingId::new(0),
-                table: "batch_outer",
-                qualifier: "o",
-                schema: state.table_schema("batch_outer").unwrap(),
-                row: None,
-            },
-            Binding {
-                binding: BindingId::new(1),
-                table: "batch_inner",
-                qualifier: "i",
-                schema: state.table_schema("batch_inner").unwrap(),
-                row: None,
-            },
-        ],
-    };
+    let metas = [
+        BindingMeta {
+            binding: BindingId::new(0),
+            qualifier: "o",
+            schema: state.table_schema("batch_outer").unwrap(),
+        },
+        BindingMeta {
+            binding: BindingId::new(1),
+            qualifier: "i",
+            schema: state.table_schema("batch_inner").unwrap(),
+        },
+    ];
+    let mut bindings = BoundRowBindings::new();
+    bindings.push(Binding::new(&metas[0], None));
+    bindings.push(Binding::new(&metas[1], None));
+    let row = BoundRow { bindings };
     let schema = RelationalPhysicalOutputSchema::join(
         &RelationalPhysicalOutputSchema::relation(BindingId::new(0), "batch_outer", "o"),
         &RelationalPhysicalOutputSchema::relation(BindingId::new(1), "batch_inner", "i"),
@@ -1432,8 +1430,13 @@ fn physical_schema_adapter_keeps_null_extended_binding_identity_without_hydratio
         .unwrap_err()
         .to_string()
         .contains("schema binding 0"));
+    let wrong_meta = BindingMeta {
+        binding: BindingId::new(1),
+        qualifier: "wrong",
+        schema: metas[1].schema,
+    };
     let mut renamed = row.clone();
-    renamed.bindings[1].qualifier = "wrong";
+    renamed.bindings[1] = Binding::new(&wrong_meta, None);
     assert!(schema
         .ensure_matches(renamed.schema_bindings())
         .unwrap_err()
@@ -1725,4 +1728,192 @@ fn cached_bound_select_caches_streaming_projection_for_single_table_paths() {
         assert_eq!(second_out.rows, first_out.rows);
         assert_eq!(second_out.rows.len(), 1);
     }
+}
+
+#[test]
+fn inline_bound_row_bindings_preserve_overflow_order_accounting_and_three_way_joins() {
+    let mut state = RelationalState::default();
+    for ddl in [
+        "CREATE TABLE t0 (id BIGINT PRIMARY KEY, k BIGINT, v0 TEXT)",
+        "CREATE TABLE t1 (id BIGINT PRIMARY KEY, k BIGINT, v1 TEXT)",
+        "CREATE TABLE t2 (id BIGINT PRIMARY KEY, k BIGINT, v2 TEXT)",
+    ] {
+        let tx = crate::compile_relational_statement_sql(ddl, &[], &state).unwrap();
+        state = state
+            .stage_transaction(
+                tx,
+                hawdb_storage::relational::RelationalMutationLimits::default(),
+                hawdb_storage::relational::RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+    }
+    let schemas = [
+        state.table_schema("t0").unwrap(),
+        state.table_schema("t1").unwrap(),
+        state.table_schema("t2").unwrap(),
+    ];
+    let metas: Vec<BindingMeta<'_>> = (0..=5usize)
+        .map(|idx| BindingMeta {
+            binding: BindingId::new(idx as u32),
+            qualifier: ["a", "b", "c", "d"][idx % 4],
+            schema: schemas[idx % 3],
+        })
+        .collect();
+
+    // 1. Overflow boundary for 0..=5 bindings: exact order, ExactSizeIterator,
+    //    reverse/pop, zero heap spill for 0..=2, heap accounting for 3..=5.
+    assert!(std::mem::size_of::<BindingMeta<'_>>() <= 32);
+    assert!(std::mem::size_of::<Binding<'_>>() <= 48);
+    assert!(std::mem::size_of::<BoundRowBindings<'_>>() <= 120);
+    assert_eq!(
+        std::mem::size_of::<BoundRow<'_>>(),
+        2 * std::mem::size_of::<Option<Binding<'_>>>() + std::mem::size_of::<Vec<Binding<'_>>>()
+    );
+    for count in 0..=5usize {
+        let mut bindings = BoundRowBindings::with_capacity(count);
+        for meta in metas.iter().take(count) {
+            bindings.push(Binding::new(meta, None));
+        }
+        assert_eq!(bindings.len(), count);
+        if count <= 2 {
+            assert_eq!(bindings.extra_capacity(), 0);
+        } else {
+            assert!(bindings.extra_capacity() >= count - 2);
+        }
+        let iter = bindings.iter();
+        assert_eq!(iter.len(), count);
+        let ids: Vec<_> = iter.map(Binding::binding).collect();
+        let expected_ids: Vec<_> = (0..count).map(|i| BindingId::new(i as u32)).collect();
+        assert_eq!(ids, expected_ids);
+        for idx in 0..count {
+            assert_eq!(bindings[idx].binding(), BindingId::new(idx as u32));
+        }
+        let row = BoundRow {
+            bindings: bindings.clone(),
+        };
+        let expected_resident = std::mem::size_of::<BoundRow<'_>>()
+            + row.bindings.extra_capacity() * std::mem::size_of::<Binding<'_>>();
+        assert_eq!(bound_row_resident_bytes(&row), expected_resident);
+
+        let mut rev = bindings.clone();
+        rev.reverse();
+        assert_eq!(
+            rev.iter().map(Binding::binding).collect::<Vec<_>>(),
+            expected_ids.iter().copied().rev().collect::<Vec<_>>()
+        );
+        let mut popped = Vec::new();
+        while let Some(b) = rev.pop() {
+            popped.push(b.binding());
+        }
+        assert_eq!(popped, expected_ids);
+        let moved: Vec<_> = bindings.into_iter().map(|b| b.binding()).collect();
+        assert_eq!(moved, expected_ids);
+    }
+
+    // 2. Three-table INNER and LEFT hash joins preserve exact binding order and null extension.
+    for insert in [
+        "INSERT INTO t0 (id, k, v0) VALUES (1, 10, 'a1'), (2, 20, 'a2'), (3, 30, 'a3')",
+        "INSERT INTO t1 (id, k, v1) VALUES (1, 10, 'b1'), (2, 20, 'b2')",
+        "INSERT INTO t2 (id, k, v2) VALUES (1, 10, 'c1')",
+    ] {
+        let tx = crate::compile_relational_statement_sql(insert, &[], &state).unwrap();
+        state = state
+            .stage_transaction(
+                tx,
+                hawdb_storage::relational::RelationalMutationLimits::default(),
+                hawdb_storage::relational::RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+    }
+    let limits = RelationalQueryLimits {
+        max_output_rows: 1_000,
+        max_output_payload_bytes: 1024 * 1024,
+        max_intermediate_rows: 1_000,
+        max_candidate_work: 10_000,
+        hydration: hawdb_storage::relational::RelationalHydrationBudget::default(),
+        index_read: hawdb_storage::relational::RelationalIndexReadLimits::default(),
+        row_read: hawdb_storage::relational::RelationalRowPageSnapshotReadLimits::default(),
+    };
+    let memory = hawdb_executor::ExecutionMemoryConfig::default();
+    let read_modes = RelationalQueryReadModes::new(
+        crate::index_access::RelationalIndexReadMode::Materialized,
+        crate::row_access::RelationalRowReadMode::CanonicalMemory,
+    );
+    let left_sql = "SELECT t0.id AS i0, t1.v1 AS v1, t2.v2 AS v2 FROM t0 LEFT JOIN t1 ON t0.k = t1.k LEFT JOIN t2 ON t1.k = t2.k ORDER BY t0.id";
+    let prepared_left = prepare_relational_select(
+        match hawdb_sql::prepare_postgres_sql(left_sql).unwrap().statement {
+            hawdb_sql::SqlStatement::Select(select) => select,
+            other => panic!("expected SELECT, got {other:?}"),
+        },
+        &[],
+        &state,
+        read_modes,
+        limits,
+        RelationalJoinPlanningContext::default(),
+        RelationalSqlStageTimings::default(),
+    )
+    .unwrap();
+    let left_plan = prepared_left.access_plan.physical_join_plan().unwrap();
+    let mut tree_metas = BindingMetaTable::new();
+    left_plan.root.visit_relations(&mut |relation| {
+        tree_metas.push(BindingMeta {
+            binding: relation.binding,
+            qualifier: relation.qualifier.as_str(),
+            schema: state.table_schema(&relation.table).unwrap(),
+        });
+    });
+    let null_row = null_extended_tree_row(&left_plan.root, &state, &tree_metas).unwrap();
+    assert_eq!(null_row.bindings.len(), 3);
+    assert!(null_row.bindings.extra_capacity() >= 1);
+    let expected_tree_ids: Vec<_> = left_plan
+        .root
+        .output_schema()
+        .bindings
+        .iter()
+        .map(|binding| binding.binding)
+        .collect();
+    assert_eq!(
+        null_row
+            .bindings
+            .iter()
+            .map(Binding::binding)
+            .collect::<Vec<_>>(),
+        expected_tree_ids
+    );
+    assert_eq!(
+        null_row.bindings[2].value(0).unwrap(),
+        &RelationalValue::Null
+    );
+
+    let inner = super::execute_relational_query_sql_with_runtime(
+        "SELECT t0.id AS i0, t1.v1 AS v1, t2.v2 AS v2 FROM t0 INNER JOIN t1 ON t0.k = t1.k INNER JOIN t2 ON t1.k = t2.k ORDER BY t0.id",
+        &[],
+        &state,
+        read_modes,
+        limits,
+        &memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inner.rows.len(), 1);
+    assert_eq!(inner.rows[0].get("i0"), Some(&Value::Int(1)));
+    assert_eq!(inner.rows[0].get("v1"), Some(&Value::String("b1".into())));
+    assert_eq!(inner.rows[0].get("v2"), Some(&Value::String("c1".into())));
+
+    let left = super::execute_relational_query_sql_with_runtime(
+        left_sql,
+        &[],
+        &state,
+        read_modes,
+        limits,
+        &memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(left.rows.len(), 3);
+    assert_eq!(left.rows[0].get("v2"), Some(&Value::String("c1".into())));
+    assert_eq!(left.rows[1].get("v1"), Some(&Value::String("b2".into())));
+    assert_eq!(left.rows[1].get("v2"), Some(&Value::Null));
+    assert_eq!(left.rows[2].get("v1"), Some(&Value::Null));
+    assert_eq!(left.rows[2].get("v2"), Some(&Value::Null));
 }

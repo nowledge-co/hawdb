@@ -370,10 +370,10 @@ fn normalize_memo(memo: &JoinMemo) -> Pairs {
                     } => {
                         assert!(operator_id.is_none());
                         assert_eq!(*operator_kind, RelationalJoinOperatorKind::Inner);
-                        assert_eq!(memo.keys[right].bindings.len(), 1);
+                        assert_eq!(memo.keys[right.index()].bindings.len(), 1);
                         pairs.push((
-                            memo.keys[left].bindings.clone(),
-                            memo.keys[right].bindings.iter().next().unwrap(),
+                            memo.keys[left.index()].bindings.clone(),
+                            memo.keys[right.index()].bindings.iter().next().unwrap(),
                             predicate_ids.clone(),
                         ));
                     }
@@ -574,4 +574,54 @@ fn chain(count: usize) -> RelationalJoinGraph {
         relations,
         predicates,
     }
+}
+
+#[test]
+fn plan_cache_isolates_root_required_and_default_slots_and_preserves_ties() {
+    let mut graph = chain(3);
+    let ordered = PhysicalProperties {
+        ordering: vec!["k".to_owned()],
+        ..PhysicalProperties::default()
+    };
+    graph.relations[0].access_paths[0].properties = ordered.clone();
+    let required = RequiredProperties {
+        ordering: vec!["k".to_owned()],
+        ..RequiredProperties::default()
+    };
+    let req_plan = enumerate_inner_graph(
+        &graph,
+        &required,
+        RelationalJoinEnumerationConfig::default(),
+        &RelationalJoinCostContexts::default(),
+    )
+    .unwrap();
+    assert_eq!(req_plan.plan.base_binding, BindingId::new(0));
+    assert_eq!(req_plan.plan.properties.ordering, vec!["k"]);
+
+    // Default-properties slot must remain unaffected when both slots are used.
+    let cache = PlanCache::new(1, &required);
+    assert_eq!(cache.slot(false), 0);
+    assert_eq!(cache.slot(true), 1);
+    assert!(!cache.root_is_default);
+    assert_eq!(cache.required(false), &DEFAULT_REQUIRED_PROPERTIES);
+    assert_eq!(cache.required(true), &required);
+
+    // Equal-cost 4-relation chain must break ties deterministically via stable keys.
+    let tied = chain(4);
+    let first = enumerate_inner_graph(
+        &tied,
+        &RequiredProperties::default(),
+        RelationalJoinEnumerationConfig::default(),
+        &RelationalJoinCostContexts::default(),
+    )
+    .unwrap();
+    let second = enumerate_inner_graph(
+        &tied,
+        &RequiredProperties::default(),
+        RelationalJoinEnumerationConfig::default(),
+        &RelationalJoinCostContexts::default(),
+    )
+    .unwrap();
+    assert_eq!(first.plan, second.plan);
+    assert_eq!(first.plan.base_binding, BindingId::new(0));
 }

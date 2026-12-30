@@ -753,6 +753,111 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         .map(to_execution_control)
     }
 
+    fn visit_ordered_adjacent_relationships_with_lease(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        memory: AdjacencyReadMemory<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::store::ScopedNodeLease>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        if !self
+            .0
+            .supports_resident_typed_relationship_permits(adjacency.1)
+        {
+            let mut fallback_admit = |bytes| memory.admit_node(bytes, 0, task_context).map(Some);
+            let mut allocator = hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut fallback_admit,
+                task_context,
+            );
+            return GraphStore::visit_ordered_adjacent_relationships_with_allocation(
+                &self.0,
+                adjacency.0,
+                adjacency.1,
+                adjacency.2,
+                memory.budget_bytes,
+                &mut allocator,
+                |admitted| {
+                    let (relationship, _allocation) = admitted.into_parts();
+                    consumer(relationship).map(to_store_control)
+                },
+            )
+            .map(to_execution_control);
+        }
+        GraphStore::visit_ordered_adjacent_relationships_with_permit(
+            &self.0,
+            adjacency,
+            memory.budget_bytes,
+            task_context,
+            admit,
+            &mut |relationship| consumer(relationship).map(to_store_control),
+        )
+        .map(to_execution_control)
+    }
+
+    fn visit_filtered_ordered_relationships_with_lease(
+        &self,
+        read: hawdb_executor::store::FilteredOrderedRelationshipRead<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::store::ScopedNodeLease>>,
+        admit_retained: &mut dyn FnMut(
+            usize,
+        )
+            -> Result<Option<hawdb_executor::store::ScopedNodeLease>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+    ) -> Result<(ScanControl, Option<hawdb_storage::scan::ScanPruningReport>)> {
+        if !self
+            .0
+            .supports_resident_typed_relationship_permits(read.adjacency.1)
+        {
+            let mut fallback_admit =
+                |bytes| read.memory.admit_node(bytes, 0, task_context).map(Some);
+            let mut allocator = hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut fallback_admit,
+                task_context,
+            );
+            let emit = |admitted: hawdb_storage::read_view::AdmittedRelationshipRecord| {
+                let (relationship, _allocation) = admitted.into_parts();
+                consumer(relationship).map(to_store_control)
+            };
+            let result = if let Some(required_properties) = read.required_properties {
+                GraphStore::visit_filtered_ordered_relationships_projected_with_allocation(
+                    &self.0,
+                    read.adjacency,
+                    read.filter,
+                    required_properties,
+                    read.memory.budget_bytes,
+                    &mut allocator,
+                    emit,
+                )
+            } else {
+                GraphStore::visit_filtered_ordered_relationships_with_allocation(
+                    &self.0,
+                    read.adjacency,
+                    read.filter,
+                    read.memory.budget_bytes,
+                    &mut allocator,
+                    emit,
+                )
+            };
+            return result.map(|(control, report)| (to_execution_control(control), report));
+        }
+        GraphStore::visit_filtered_ordered_relationships_with_permit(
+            &self.0,
+            hawdb_storage::store::FilteredOrderedRelationshipRead {
+                selection: read.adjacency,
+                filter: read.filter,
+                required_properties: read.required_properties,
+                memory_budget_bytes: read.memory.budget_bytes,
+            },
+            task_context,
+            admit,
+            admit_retained,
+            &mut |relationship| consumer(relationship).map(to_store_control),
+        )
+        .map(|(control, report)| (to_execution_control(control), report))
+    }
+
     fn visit_ordered_projected_relationships_with_allocation(
         &self,
         adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
@@ -783,6 +888,28 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::store::ScopedNodeLease>>,
         consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
+        if !self
+            .0
+            .supports_resident_typed_relationship_permits(adjacency.1)
+        {
+            let mut fallback_admit = |bytes| memory.admit_node(bytes, 0, task_context).map(Some);
+            let mut allocator = hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut fallback_admit,
+                task_context,
+            );
+            return GraphStore::visit_ordered_projected_relationships_with_allocation(
+                &self.0,
+                adjacency,
+                required_properties,
+                memory.budget_bytes,
+                &mut allocator,
+                |admitted| {
+                    let (relationship, _allocation) = admitted.into_parts();
+                    consumer(relationship).map(to_store_control)
+                },
+            )
+            .map(to_execution_control);
+        }
         GraphStore::visit_ordered_projected_relationships_with_permit(
             &self.0,
             adjacency,
@@ -803,6 +930,32 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         filter: &mut dyn FnMut(&RelRecord) -> Result<bool>,
         consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
+        if !self
+            .0
+            .supports_resident_typed_relationship_permits(read.adjacency.1)
+        {
+            let mut fallback_admit =
+                |bytes| read.memory.admit_node(bytes, 0, task_context).map(Some);
+            let mut allocator = hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut fallback_admit,
+                task_context,
+            );
+            return GraphStore::visit_ordered_projected_relationships_with_allocation(
+                &self.0,
+                read.adjacency,
+                read.required_properties,
+                read.memory.budget_bytes,
+                &mut allocator,
+                |admitted| {
+                    let (record, _allocation) = admitted.into_parts();
+                    if !filter(&record)? {
+                        return Ok(GraphScanControl::Continue);
+                    }
+                    consumer(record).map(to_store_control)
+                },
+            )
+            .map(to_execution_control);
+        }
         GraphStore::visit_ordered_projected_relationships_filtered_with_permit(
             &self.0,
             hawdb_storage::store::OrderedProjectedRelationshipRead {
@@ -849,6 +1002,29 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
             &self.0,
             adjacency,
             filter,
+            memory.budget_bytes,
+            admit,
+            |row| consumer(row).map(to_store_control),
+        )
+        .map(|(control, report)| (to_execution_control(control), report))
+    }
+
+    fn visit_filtered_ordered_relationships_projected_with_allocation(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        filter: &PropertyFilter,
+        required_properties: &BTreeSet<String>,
+        memory: AdjacencyReadMemory<'_>,
+        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        consumer: &mut dyn FnMut(
+            hawdb_storage::read_view::AdmittedRelationshipRecord,
+        ) -> Result<ScanControl>,
+    ) -> Result<(ScanControl, Option<hawdb_storage::scan::ScanPruningReport>)> {
+        GraphStore::visit_filtered_ordered_relationships_projected_with_allocation(
+            &self.0,
+            adjacency,
+            filter,
+            required_properties,
             memory.budget_bytes,
             admit,
             |row| consumer(row).map(to_store_control),
@@ -967,6 +1143,28 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
             })),
             report: scan.report,
         })
+    }
+
+    fn scan_shared_nodes_with_filter_pruning_admitted<'a>(
+        &'a self,
+        catalog: &Catalog,
+        label_id: Option<LabelId>,
+        filter: Option<&PropertyFilter>,
+        admit: &mut dyn FnMut(
+            usize,
+        )
+            -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>>,
+    ) -> Result<Option<hawdb_executor::store::SharedPrunedNodeScan<'a>>> {
+        let (scan, allocation) = GraphStore::scan_shared_nodes_with_filter_pruning_admitted(
+            &self.0, catalog, label_id, filter, admit,
+        )?;
+        Ok(Some(hawdb_executor::store::SharedPrunedNodeScan {
+            nodes: Box::new(scan.nodes.into_iter().map(move |segment| {
+                let _retained_allocation = &allocation;
+                segment.to_shared_node_record()
+            })),
+            report: scan.report,
+        }))
     }
 }
 
@@ -1536,5 +1734,188 @@ mod node_lease_tests {
             .unwrap();
         assert_eq!(fallback_seen, vec![target_a, target_b]);
         assert_eq!(probe_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn storage_adapter_one_hop_relationships_with_lease_preserves_charges_reports_and_limits() {
+        use std::cell::Cell;
+        use std::collections::BTreeSet;
+
+        use hawdb_executor::store::{AdjacencyReadMemory, FilteredOrderedRelationshipRead};
+        use hawdb_storage::adjacency::AdjacencyDirection;
+        use hawdb_storage::mutation::PropertyFilter;
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let source = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let target_a = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let target_b = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                source,
+                target_a,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(5)),
+                    ("tag".to_string(), Value::String("rare".into())),
+                    ("extra".to_string(), Value::String("payload".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                source,
+                target_b,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(12)),
+                    ("tag".to_string(), Value::String("common".into())),
+                    ("extra".to_string(), Value::String("payload".into())),
+                ]),
+            )
+            .unwrap();
+        let knows = catalog.rel_type_id("KNOWS").unwrap();
+        let required = BTreeSet::from(["w".to_string()]);
+        let adapter = GraphStoreExecutionAdapter(&store);
+        let budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "one-hop", budget);
+        let mem = AdjacencyReadMemory {
+            budget_bytes: budget.get(),
+            account: Some(&account),
+        };
+
+        // 1. Unfiltered full relationship path holds primary charge and releases cleanly.
+        let mut seen_full = Vec::new();
+        adapter
+            .visit_ordered_adjacent_relationships_with_lease(
+                (source, Some(knows), AdjacencyDirection::Outgoing),
+                mem,
+                None,
+                &mut |bytes| mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                &mut |rel| {
+                    assert!(ledger.snapshot().used_bytes > 0);
+                    assert!(rel.properties.contains_key("extra"));
+                    seen_full.push(rel.target);
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(seen_full, vec![target_a, target_b]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 2. Filtered + projected index-pruned path invokes retained permit callback and reports pruning.
+        let eq_rare = PropertyFilter::Eq {
+            property: "tag".into(),
+            value: Value::String("rare".into()),
+        };
+        let retained_calls = Cell::new(0usize);
+        let mut seen_pruned = Vec::new();
+        let (ctrl, report) = adapter
+            .visit_filtered_ordered_relationships_with_lease(
+                FilteredOrderedRelationshipRead {
+                    adjacency: (source, Some(knows), AdjacencyDirection::Outgoing),
+                    filter: &eq_rare,
+                    required_properties: Some(&required),
+                    memory: mem,
+                },
+                None,
+                &mut |bytes| mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                &mut |bytes| {
+                    retained_calls.set(retained_calls.get() + 1);
+                    mem.admit_retained_scoped_node_lease(bytes, 0, None)
+                        .map(Some)
+                },
+                &mut |rel| {
+                    assert!(ledger.snapshot().used_bytes > 0);
+                    assert!(retained_calls.get() >= 2);
+                    assert!(!rel.properties.contains_key("extra"));
+                    seen_pruned.push(rel.target);
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(ctrl, ScanControl::Continue);
+        assert_eq!(seen_pruned, vec![target_a]);
+        assert!(report.is_some_and(|r| r.pruned && r.output_count == 1));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // 3. Budget refusal from admit_scoped_node_lease fails closed with 0 leaked bytes.
+        let tiny_budget = NonZeroUsize::new(8).unwrap();
+        let tiny_ledger = QueryMemoryLedger::new(tiny_budget);
+        let tiny_account = tiny_ledger.account(QueryMemoryClass::ExternalRead, "tiny", tiny_budget);
+        let tiny_mem = AdjacencyReadMemory {
+            budget_bytes: tiny_budget.get(),
+            account: Some(&tiny_account),
+        };
+        assert!(adapter
+            .visit_ordered_adjacent_relationships_with_lease(
+                (source, Some(knows), AdjacencyDirection::Outgoing),
+                tiny_mem,
+                None,
+                &mut |bytes| tiny_mem.admit_scoped_node_lease(bytes, 0, None).map(Some),
+                &mut |_| Ok(ScanControl::Continue),
+            )
+            .is_err());
+        assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+
+        // 4. Untyped fallback (rel_type = None) routes through memory.admit_node
+        // and preserves ledger lifecycle without hitting ScopedNodeLease::retain_state().
+        let mut admit_unused = |_: usize| -> hawdb_core::error::Result<
+            Option<hawdb_executor::store::ScopedNodeLease>,
+        > {
+            panic!("untyped fallback must route through memory.admit_node")
+        };
+        let mut admit_retained_unused = |_: usize| -> hawdb_core::error::Result<
+            Option<hawdb_executor::store::ScopedNodeLease>,
+        > {
+            panic!("untyped fallback must route through memory.admit_node")
+        };
+        let mut untyped_seen = Vec::new();
+        adapter
+            .visit_ordered_adjacent_relationships_with_lease(
+                (source, None, AdjacencyDirection::Outgoing),
+                mem,
+                None,
+                &mut admit_unused,
+                &mut |rel| {
+                    assert!(ledger.snapshot().used_bytes > 0);
+                    untyped_seen.push(rel.target);
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(untyped_seen, vec![target_a, target_b]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        let mut untyped_filtered_seen = Vec::new();
+        adapter
+            .visit_filtered_ordered_relationships_with_lease(
+                FilteredOrderedRelationshipRead {
+                    adjacency: (source, None, AdjacencyDirection::Outgoing),
+                    filter: &eq_rare,
+                    required_properties: Some(&required),
+                    memory: mem,
+                },
+                None,
+                &mut admit_unused,
+                &mut admit_retained_unused,
+                &mut |rel| {
+                    assert!(ledger.snapshot().used_bytes > 0);
+                    assert!(!rel.properties.contains_key("extra"));
+                    untyped_filtered_seen.push(rel.target);
+                    Ok(ScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(untyped_filtered_seen, vec![target_a]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

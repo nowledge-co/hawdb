@@ -173,14 +173,54 @@ impl<T: Ord + Copy> Clone for PropertyPostingDelta<T> {
     }
 }
 
-/// Compact posting state keeping `size_of::<PropertyPostingState<T>>()` at 32
-/// bytes (instead of carrying inline delta maps) and storing singleton buckets
-/// inline without allocating a `BTreeSet` leaf node (#2161).
+/// Compact posting state boxing `Delta` and storing degree-1/2/3 buckets
+/// inline without allocating a `BTreeSet` leaf node (#2161). `Pair` and
+/// `Triple` entries stay strictly sorted. On 64-bit targets `[T; 3]` for
+/// `NodeId`/`RelId` matches `size_of::<BTreeSet<T>>() == 24`, keeping the
+/// enum at 32 bytes with zero growth.
 #[derive(Debug, Clone)]
 enum PropertyPostingState<T: Ord + Copy> {
     Single(T),
+    Pair([T; 2]),
+    Triple([T; 3]),
     Pivot(BTreeSet<T>),
     Delta(Box<PropertyPostingDelta<T>>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<PropertyPostingState<NodeId>>() == 32);
+    assert!(std::mem::size_of::<PropertyPostingState<RelId>>() == 32);
+};
+
+fn compact_set<T: Ord + Copy>(pivot: BTreeSet<T>) -> PropertyPostingState<T> {
+    match pivot.len() {
+        1 => PropertyPostingState::Single(*pivot.first().expect("singleton pivot has one entry")),
+        2 => {
+            let mut it = pivot.into_iter();
+            let first = it.next().expect("first pair entry");
+            let second = it.next().expect("second pair entry");
+            PropertyPostingState::Pair([first, second])
+        }
+        3 => {
+            let mut it = pivot.into_iter();
+            let first = it.next().expect("first triple entry");
+            let second = it.next().expect("second triple entry");
+            let third = it.next().expect("third triple entry");
+            PropertyPostingState::Triple([first, second, third])
+        }
+        _ => PropertyPostingState::Pivot(pivot),
+    }
+}
+
+fn insert_into_pair<T: Ord + Copy>([first, second]: [T; 2], entry: T) -> [T; 3] {
+    if entry < first {
+        [entry, first, second]
+    } else if entry < second {
+        [first, entry, second]
+    } else {
+        [first, second, entry]
+    }
 }
 
 impl<T: Ord + Copy> Default for PropertyPostingList<T> {
@@ -193,14 +233,8 @@ impl<T: Ord + Copy> Default for PropertyPostingList<T> {
 
 impl<T: Ord + Copy> From<BTreeSet<T>> for PropertyPostingList<T> {
     fn from(pivot: BTreeSet<T>) -> Self {
-        if pivot.len() == 1 {
-            let entry = *pivot.first().expect("singleton pivot has one entry");
-            return Self {
-                state: Arc::new(PropertyPostingState::Single(entry)),
-            };
-        }
         Self {
-            state: Arc::new(PropertyPostingState::Pivot(pivot)),
+            state: Arc::new(compact_set(pivot)),
         }
     }
 }
@@ -214,10 +248,20 @@ impl<T: Ord + Copy> PartialEq for PropertyPostingList<T> {
 impl<T: Ord + Copy> Eq for PropertyPostingList<T> {}
 
 impl<T: Ord + Copy> PropertyPostingList<T> {
+    fn replace_state(&mut self, next: PropertyPostingState<T>) {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            *state = next;
+        } else {
+            self.state = Arc::new(next);
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         match self.state.as_ref() {
             PropertyPostingState::Single(_) => 1,
+            PropertyPostingState::Pair(_) => 2,
+            PropertyPostingState::Triple(_) => 3,
             PropertyPostingState::Pivot(pivot) => pivot.len(),
             PropertyPostingState::Delta(delta) => delta.len,
         }
@@ -232,6 +276,10 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
     pub fn contains(&self, entry: &T) -> bool {
         match self.state.as_ref() {
             PropertyPostingState::Single(single) => single == entry,
+            PropertyPostingState::Pair([first, second]) => first == entry || second == entry,
+            PropertyPostingState::Triple([first, second, third]) => {
+                first == entry || second == entry || third == entry
+            }
             PropertyPostingState::Pivot(pivot) => pivot.contains(entry),
             PropertyPostingState::Delta(delta) => {
                 override_presence(&delta.sealed, &delta.active, entry)
@@ -247,10 +295,23 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
         match self.state.as_ref() {
             PropertyPostingState::Single(single) => {
                 let single = *single;
-                self.state = Arc::new(PropertyPostingState::Pivot(BTreeSet::from([single, entry])));
+                let pair = if entry < single {
+                    [entry, single]
+                } else {
+                    [single, entry]
+                };
+                self.replace_state(PropertyPostingState::Pair(pair));
+            }
+            PropertyPostingState::Pair(pair) => {
+                let triple = insert_into_pair(*pair, entry);
+                self.replace_state(PropertyPostingState::Triple(triple));
+            }
+            PropertyPostingState::Triple([first, second, third]) => {
+                let set = BTreeSet::from([*first, *second, *third, entry]);
+                self.replace_state(PropertyPostingState::Pivot(set));
             }
             PropertyPostingState::Pivot(pivot) if pivot.is_empty() => {
-                self.state = Arc::new(PropertyPostingState::Single(entry));
+                self.replace_state(PropertyPostingState::Single(entry));
             }
             PropertyPostingState::Pivot(pivot)
                 if Arc::strong_count(&self.state) > 1
@@ -295,7 +356,21 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
         }
         match self.state.as_ref() {
             PropertyPostingState::Single(_) => {
-                self.state = Arc::new(PropertyPostingState::Pivot(BTreeSet::new()));
+                self.replace_state(PropertyPostingState::Pivot(BTreeSet::new()));
+            }
+            PropertyPostingState::Pair([first, second]) => {
+                let remaining = if first == entry { *second } else { *first };
+                self.replace_state(PropertyPostingState::Single(remaining));
+            }
+            PropertyPostingState::Triple([first, second, third]) => {
+                let pair = if first == entry {
+                    [*second, *third]
+                } else if second == entry {
+                    [*first, *third]
+                } else {
+                    [*first, *second]
+                };
+                self.replace_state(PropertyPostingState::Pair(pair));
             }
             PropertyPostingState::Pivot(pivot)
                 if Arc::strong_count(&self.state) > 1
@@ -316,9 +391,9 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
                     unreachable!("matched pivot state");
                 };
                 pivot.remove(entry);
-                if pivot.len() == 1 {
-                    let single = *pivot.first().expect("singleton pivot has one entry");
-                    self.state = Arc::new(PropertyPostingState::Single(single));
+                if pivot.len() <= 3 && !pivot.is_empty() {
+                    let owned = std::mem::take(pivot);
+                    self.replace_state(compact_set(owned));
                 }
             }
             PropertyPostingState::Delta(_) => {
@@ -341,7 +416,11 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
     #[inline]
     pub fn iter(&self) -> PropertyPostingRefIter<'_, T> {
         match self.state.as_ref() {
-            PropertyPostingState::Single(single) => PropertyPostingRefIter::Single(Some(single)),
+            PropertyPostingState::Single(single) => {
+                PropertyPostingRefIter::Inline(std::slice::from_ref(single).iter())
+            }
+            PropertyPostingState::Pair(pair) => PropertyPostingRefIter::Inline(pair.iter()),
+            PropertyPostingState::Triple(triple) => PropertyPostingRefIter::Inline(triple.iter()),
             PropertyPostingState::Pivot(pivot) => PropertyPostingRefIter::Set(pivot.iter()),
             PropertyPostingState::Delta(delta) => PropertyPostingRefIter::Set(
                 delta
@@ -359,13 +438,16 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
     }
 
     /// Exact heap bytes allocated by [`Self::iter_copied`] for this posting
-    /// list (`0` for singleton/pivot-backed buckets, `size_of::<DeltaPropertyPostingIter>`
+    /// list (`0` for inline/pivot-backed buckets, `size_of::<DeltaPropertyPostingIter>`
     /// for delta-backed buckets). Callers enforcing strict read-memory
     /// admission can reserve this before constructing the iterator.
     #[inline]
     pub fn iter_copied_heap_bytes(&self) -> usize {
         match self.state.as_ref() {
-            PropertyPostingState::Single(_) | PropertyPostingState::Pivot(_) => 0,
+            PropertyPostingState::Single(_)
+            | PropertyPostingState::Pair(_)
+            | PropertyPostingState::Triple(_)
+            | PropertyPostingState::Pivot(_) => 0,
             PropertyPostingState::Delta(_) => {
                 std::mem::size_of::<DeltaPropertyPostingIter<'_, T>>()
             }
@@ -375,6 +457,8 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
     pub fn pivot_len(&self) -> usize {
         match self.state.as_ref() {
             PropertyPostingState::Single(_) => 1,
+            PropertyPostingState::Pair(_) => 2,
+            PropertyPostingState::Triple(_) => 3,
             PropertyPostingState::Pivot(pivot) => pivot.len(),
             PropertyPostingState::Delta(delta) => pivot_set(&delta.pivot).len(),
         }
@@ -382,7 +466,10 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
 
     pub fn mini_delta_len(&self) -> usize {
         match self.state.as_ref() {
-            PropertyPostingState::Single(_) | PropertyPostingState::Pivot(_) => 0,
+            PropertyPostingState::Single(_)
+            | PropertyPostingState::Pair(_)
+            | PropertyPostingState::Triple(_)
+            | PropertyPostingState::Pivot(_) => 0,
             PropertyPostingState::Delta(delta) => {
                 delta.sealed.iter().map(|block| block.len()).sum::<usize>() + delta.active.len()
             }
@@ -391,7 +478,10 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
 
     pub fn sealed_delta_count(&self) -> usize {
         match self.state.as_ref() {
-            PropertyPostingState::Single(_) | PropertyPostingState::Pivot(_) => 0,
+            PropertyPostingState::Single(_)
+            | PropertyPostingState::Pair(_)
+            | PropertyPostingState::Triple(_)
+            | PropertyPostingState::Pivot(_) => 0,
             PropertyPostingState::Delta(delta) => delta.sealed.len(),
         }
     }
@@ -413,11 +503,7 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
             return false;
         }
         let materialized = self.materialize();
-        self.state = Arc::new(if materialized.len() == 1 {
-            PropertyPostingState::Single(*materialized.first().expect("singleton"))
-        } else {
-            PropertyPostingState::Pivot(materialized)
-        });
+        self.state = Arc::new(compact_set(materialized));
         true
     }
 
@@ -440,7 +526,10 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
         }
 
         let next_state = match self.state.as_ref() {
-            PropertyPostingState::Single(_) | PropertyPostingState::Pivot(_) => None,
+            PropertyPostingState::Single(_)
+            | PropertyPostingState::Pair(_)
+            | PropertyPostingState::Triple(_)
+            | PropertyPostingState::Pivot(_) => None,
             PropertyPostingState::Delta(delta)
                 if delta.sealed.is_empty() && delta.active.is_empty() =>
             {
@@ -451,12 +540,7 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
                     + delta.active.len()
                     >= PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES =>
             {
-                let materialized = self.materialize();
-                Some(Arc::new(if materialized.len() == 1 {
-                    PropertyPostingState::Single(*materialized.first().expect("singleton"))
-                } else {
-                    PropertyPostingState::Pivot(materialized)
-                }))
+                Some(Arc::new(compact_set(self.materialize())))
             }
             PropertyPostingState::Delta(_) => None,
         };
@@ -471,23 +555,24 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
 
     fn pivot_identity(&self) -> *const PropertyPostingState<T> {
         match self.state.as_ref() {
-            PropertyPostingState::Single(_) | PropertyPostingState::Pivot(_) => {
-                Arc::as_ptr(&self.state)
-            }
+            PropertyPostingState::Single(_)
+            | PropertyPostingState::Pair(_)
+            | PropertyPostingState::Triple(_)
+            | PropertyPostingState::Pivot(_) => Arc::as_ptr(&self.state),
             PropertyPostingState::Delta(delta) => Arc::as_ptr(&delta.pivot),
         }
     }
 }
 
 pub enum PropertyPostingRefIter<'a, T: Ord + Copy> {
-    Single(Option<&'a T>),
+    Inline(std::slice::Iter<'a, T>),
     Set(btree_set::Iter<'a, T>),
 }
 
 impl<T: Ord + Copy> Clone for PropertyPostingRefIter<'_, T> {
     fn clone(&self) -> Self {
         match self {
-            Self::Single(entry) => Self::Single(*entry),
+            Self::Inline(iter) => Self::Inline(iter.clone()),
             Self::Set(iter) => Self::Set(iter.clone()),
         }
     }
@@ -499,7 +584,7 @@ impl<'a, T: Ord + Copy> Iterator for PropertyPostingRefIter<'a, T> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Single(entry) => entry.take(),
+            Self::Inline(iter) => iter.next(),
             Self::Set(iter) => iter.next(),
         }
     }
@@ -507,10 +592,7 @@ impl<'a, T: Ord + Copy> Iterator for PropertyPostingRefIter<'a, T> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            Self::Single(entry) => {
-                let n = usize::from(entry.is_some());
-                (n, Some(n))
-            }
+            Self::Inline(iter) => iter.size_hint(),
             Self::Set(iter) => iter.size_hint(),
         }
     }
@@ -520,7 +602,7 @@ impl<T: Ord + Copy> DoubleEndedIterator for PropertyPostingRefIter<'_, T> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Single(entry) => entry.take(),
+            Self::Inline(iter) => iter.next_back(),
             Self::Set(iter) => iter.next_back(),
         }
     }
@@ -534,7 +616,7 @@ pub struct PropertyPostingIter<'a, T: Ord + Copy> {
 }
 
 enum PropertyPostingIterInner<'a, T: Ord + Copy> {
-    Single(Option<T>),
+    Inline { items: [T; 3], start: u8, end: u8 },
     Pivot(btree_set::Iter<'a, T>),
     Delta(Box<DeltaPropertyPostingIter<'a, T>>),
 }
@@ -550,7 +632,25 @@ impl<'a, T: Ord + Copy> PropertyPostingIter<'a, T> {
     fn new(posting: &'a PropertyPostingList<T>) -> Self {
         match posting.state.as_ref() {
             PropertyPostingState::Single(single) => Self {
-                inner: PropertyPostingIterInner::Single(Some(*single)),
+                inner: PropertyPostingIterInner::Inline {
+                    items: [*single, *single, *single],
+                    start: 0,
+                    end: 1,
+                },
+            },
+            PropertyPostingState::Pair([first, second]) => Self {
+                inner: PropertyPostingIterInner::Inline {
+                    items: [*first, *second, *second],
+                    start: 0,
+                    end: 2,
+                },
+            },
+            PropertyPostingState::Triple(triple) => Self {
+                inner: PropertyPostingIterInner::Inline {
+                    items: *triple,
+                    start: 0,
+                    end: 3,
+                },
             },
             PropertyPostingState::Pivot(pivot) => Self {
                 inner: PropertyPostingIterInner::Pivot(pivot.iter()),
@@ -628,7 +728,15 @@ impl<T: Ord + Copy> Iterator for PropertyPostingIter<'_, T> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
-            PropertyPostingIterInner::Single(single) => single.take(),
+            PropertyPostingIterInner::Inline { items, start, end } => {
+                if *start < *end {
+                    let value = items[*start as usize];
+                    *start += 1;
+                    Some(value)
+                } else {
+                    None
+                }
+            }
             PropertyPostingIterInner::Pivot(pivot) => pivot.next().copied(),
             PropertyPostingIterInner::Delta(delta) => delta.next(),
         }
@@ -636,8 +744,8 @@ impl<T: Ord + Copy> Iterator for PropertyPostingIter<'_, T> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.inner {
-            PropertyPostingIterInner::Single(single) => {
-                let n = usize::from(single.is_some());
+            PropertyPostingIterInner::Inline { start, end, .. } => {
+                let n = usize::from(end.saturating_sub(*start));
                 (n, Some(n))
             }
             PropertyPostingIterInner::Pivot(pivot) => pivot.size_hint(),
@@ -863,14 +971,66 @@ mod tests {
         assert!(posting.insert(RelId(7)));
         assert!(matches!(
             posting.state.as_ref(),
-            PropertyPostingState::Pivot(_)
+            PropertyPostingState::Pair([RelId(7), RelId(42)])
         ));
         assert_eq!(snap.iter_copied().collect::<Vec<_>>(), vec![RelId(42)]);
         assert_eq!(
             posting.iter_copied().collect::<Vec<_>>(),
             vec![RelId(7), RelId(42)]
         );
+        assert_eq!(posting.iter().len(), 2);
+        assert_eq!(
+            posting.iter().rev().copied().collect::<Vec<_>>(),
+            vec![RelId(42), RelId(7)]
+        );
 
+        let snap_pair = posting.clone();
+        assert!(posting.insert(RelId(20)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            PropertyPostingState::Triple([RelId(7), RelId(20), RelId(42)])
+        ));
+        assert!(!posting.insert(RelId(20)));
+        assert!(posting.contains(&RelId(20)));
+        assert_eq!(posting.pivot_len(), 3);
+        assert_eq!(posting.iter_copied_heap_bytes(), 0);
+        assert_eq!(
+            snap_pair.iter_copied().collect::<Vec<_>>(),
+            vec![RelId(7), RelId(42)]
+        );
+        assert_eq!(
+            posting.iter_copied().collect::<Vec<_>>(),
+            vec![RelId(7), RelId(20), RelId(42)]
+        );
+        assert_eq!(
+            posting.iter().rev().copied().collect::<Vec<_>>(),
+            vec![RelId(42), RelId(20), RelId(7)]
+        );
+        assert_eq!(
+            RelIdPropertyPostingList::from(BTreeSet::from([RelId(42), RelId(7), RelId(20)])),
+            posting
+        );
+
+        assert!(posting.insert(RelId(99)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            PropertyPostingState::Pivot(_)
+        ));
+        assert_eq!(
+            posting.iter_copied().collect::<Vec<_>>(),
+            vec![RelId(7), RelId(20), RelId(42), RelId(99)]
+        );
+
+        assert!(posting.remove(&RelId(99)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            PropertyPostingState::Triple([RelId(7), RelId(20), RelId(42)])
+        ));
+        assert!(posting.remove(&RelId(20)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            PropertyPostingState::Pair([RelId(7), RelId(42)])
+        ));
         assert!(posting.remove(&RelId(42)));
         assert!(matches!(
             posting.state.as_ref(),

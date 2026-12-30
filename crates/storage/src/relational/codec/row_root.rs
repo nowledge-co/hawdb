@@ -21,8 +21,8 @@
 //! requested, materialized index postings.
 
 use super::{
-    rebuild_indexes, validate_checkpoint_overflow_reachability, validate_foreign_keys,
-    validate_row, validate_table_schema, RelationalCheckpoint, RelationalCheckpointIndexLoad,
+    validate_checkpoint_overflow_reachability, validate_foreign_keys, validate_row,
+    validate_table_schema, RelationalCheckpoint, RelationalCheckpointIndexLoad,
     RelationalDecodeLimits, RelationalError, RelationalOverflowSegment, RelationalState,
     RelationalTableSegment, RelationalValue,
 };
@@ -479,7 +479,7 @@ pub fn decode_relational_checkpoint_from_row_root(
             Ok(())
         })
         .map_err(row_page_error)?;
-        let mut table_rows = BTreeMap::new();
+        let mut builder = super::super::resident_rows::SortedRowPageBuilder::default();
         for descriptor in &descriptors {
             let page = rows.read_page(descriptor).map_err(row_page_error)?;
             if page.schema_digest != table.schema_digest {
@@ -497,14 +497,10 @@ pub fn decode_relational_checkpoint_from_row_root(
                     admission.key(&entry.primary_key)?;
                 }
                 admission.row(&entry.row)?;
-                if table_rows.insert(entry.primary_key, entry.row).is_some() {
-                    return Err(RelationalError::Corruption(format!(
-                        "relational row root table {} repeats a primary key",
-                        table.table
-                    )));
-                }
+                builder.push(entry.primary_key, entry.row)?;
             }
         }
+        let table_rows = builder.finish();
         if table_rows.len() != expected_rows {
             return Err(RelationalError::Corruption(format!(
                 "relational row root table {} contains {} rows, expected {expected_rows}",
@@ -512,7 +508,7 @@ pub fn decode_relational_checkpoint_from_row_root(
                 table_rows.len()
             )));
         }
-        for (key, row) in &table_rows {
+        for (key, row) in table_rows.iter() {
             if schema.primary_key.is_empty() {
                 super::super::validate_hidden_row_handle(key, table.last_row_id)?;
             }
@@ -536,7 +532,7 @@ pub fn decode_relational_checkpoint_from_row_root(
             Arc::from(table.table.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id: table.last_row_id,
-                rows: super::super::RelationalRowPages::from_map(table_rows),
+                rows: table_rows,
                 indexes: BTreeMap::new(),
                 _memory: Default::default(),
             }),
@@ -565,7 +561,7 @@ pub fn decode_relational_checkpoint_from_row_root(
     if index_load == RelationalCheckpointIndexLoad::MaterializedPostings {
         let table_names = state.schemas.keys().cloned().collect::<Vec<_>>();
         for table in table_names {
-            rebuild_indexes(&mut state, &table)?;
+            super::super::prepare_indexes(&mut state, &table, true)?;
         }
     } else {
         state.materialized_index_postings_resident = false;

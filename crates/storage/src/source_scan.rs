@@ -645,6 +645,21 @@ pub fn load(
         .map_err(HawDBError::from_storage_error)
 }
 
+/// Splits a tab-separated line onto a fixed stack array. Lines exceeding `N`
+/// fields return `N + 1` so callers reject them without heap allocation.
+fn split_tab_fields<const N: usize>(line: &str) -> ([&str; N], usize) {
+    let mut fields = [""; N];
+    let mut count = 0usize;
+    for field in line.split('\t') {
+        if count == N {
+            return (fields, N + 1);
+        }
+        fields[count] = field;
+        count += 1;
+    }
+    (fields, count)
+}
+
 pub fn decode_payload(payload: &[u8]) -> Result<Vec<SourceScanRow>> {
     let text = read_durable_text_bytes(payload, "source scan segment")?;
     let mut rows = Vec::new();
@@ -652,8 +667,13 @@ pub fn decode_payload(payload: &[u8]) -> Result<Vec<SourceScanRow>> {
         if line == SOURCE_SCAN_SEGMENT_HEADER {
             continue;
         }
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
+        let (fields, field_count) = split_tab_fields::<4>(line);
+        let fields = if field_count <= 4 {
+            &fields[..field_count]
+        } else {
+            &[]
+        };
+        match fields {
             ["row", raw_node_id, raw_properties] => rows.push(SourceScanRow {
                 node_id: parse_u64(raw_node_id, "source scan node id")?,
                 properties: decode_properties(raw_properties)?,
@@ -950,8 +970,13 @@ fn decode_descriptor(text: &str, expected_checksum: u64) -> Result<SourceScanPro
         if line == SOURCE_SCAN_DESCRIPTOR_HEADER {
             continue;
         }
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
+        let (fields, field_count) = split_tab_fields::<12>(line);
+        let fields = if field_count <= 12 {
+            &fields[..field_count]
+        } else {
+            &[]
+        };
+        match fields {
             ["graph_epoch", raw_epoch] => {
                 graph_epoch = Some(parse_u64(raw_epoch, "source scan epoch")?)
             }

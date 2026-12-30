@@ -5,11 +5,43 @@
 //! expanding a row copies only the small slot array. Mutating a record detaches
 //! that record, preserving the owned Binding contract used by spill and writes.
 
+use hawdb_core::ids::{SharedRecordBacking, MAX_SHARED_NODE_BACKING_OVERHEAD_BYTES};
 use std::collections::BTreeMap;
 use std::ops::{Deref, Index};
 use std::sync::Arc;
 
 type Slot<T> = (Arc<str>, Arc<T>);
+
+struct SharedResident<T>(Arc<dyn SharedRecordBacking<T>>);
+
+impl<T> SharedResident<T> {
+    #[inline]
+    fn backing_overhead_bytes(&self) -> usize {
+        self.0.backing_overhead_bytes()
+    }
+}
+
+impl<T> Clone for SharedResident<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedResident<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt((*self.0).as_ref(), f)
+    }
+}
+
+impl<T> Deref for SharedResident<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        (*self.0).as_ref()
+    }
+}
 
 #[derive(Debug)]
 enum SlotStorage<T> {
@@ -17,6 +49,23 @@ enum SlotStorage<T> {
     /// `(Arc<str>, T)` is 72 B for `NodeRecord` and `RelRecord`, matching
     /// `Three([Slot<T>; 3])` so multi-slot storage does not grow.
     OneInline(Arc<str>, T),
+    /// Single slot backed by an immutable external snapshot handle (such as
+    /// `CowSegment<NodeRecord>`), avoiding both `T::clone` and a second `Arc`
+    /// allocation. `(Arc<str>, SharedResident<T>)` is 32 B on 64-bit, so
+    /// `SlotStorage<T>` does not grow (#2341).
+    OneResident(Arc<str>, SharedResident<T>),
+    /// Two sorted resident snapshot handles stored directly without nesting
+    /// outer `Arc<SlotStorage<T>>` wrappers (`64 B` on 64-bit, retained bytes
+    /// strictly within `graph_slot_memory_bytes(2)`) (#2341).
+    PairResident([(Arc<str>, SharedResident<T>); 2]),
+    /// Two sorted slots combining one resident snapshot handle (at
+    /// `resident_index`) with one plain `Slot<T>` without nesting outer
+    /// `Arc<SlotStorage<T>>` wrappers (`64 B` on 64-bit) (#2341).
+    OneResidentPlus1 {
+        resident_index: u8,
+        resident: (Arc<str>, SharedResident<T>),
+        extra: [Slot<T>; 1],
+    },
     /// Two `OneInline` bases in sorted key order, avoiding both `Arc<T>`
     /// allocation and `T` clone on joins like `gm_hash_join_basic`.
     PairInline([Arc<SlotStorage<T>>; 2]),
@@ -70,16 +119,42 @@ fn inline_parts<T>(storage: &Arc<SlotStorage<T>>) -> (&Arc<str>, &T) {
     }
 }
 
+#[inline]
+fn make_one_resident_plus1<T>(
+    resident: (Arc<str>, SharedResident<T>),
+    other: Slot<T>,
+) -> Arc<SlotStorage<T>> {
+    let resident_index = u8::from(resident.0.as_ref() > other.0.as_ref());
+    Arc::new(SlotStorage::OneResidentPlus1 {
+        resident_index,
+        resident,
+        extra: [other],
+    })
+}
+
+#[inline]
+fn inline_record_at<T>(storage: &Arc<SlotStorage<T>>) -> SharedGraphRecord<T> {
+    match storage.as_ref() {
+        SlotStorage::OneInline(..) => {
+            SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(storage)))
+        }
+        _ => unreachable!("inline base must be SlotStorage::OneInline"),
+    }
+}
+
 #[derive(Debug)]
 enum SharedGraphRecordInner<T> {
     Shared(Arc<T>),
     /// Invariant: always `SlotStorage::OneInline(_, _)`.
     Inline(Arc<SlotStorage<T>>),
+    /// External immutable snapshot handle (e.g. `CowSegment<NodeRecord>`),
+    /// keeping only the backing `Arc` without retaining `SlotStorage<T>` (#2341).
+    Resident(SharedResident<T>),
 }
 
 /// Shared immutable handle to a graph record (`NodeRecord` or `RelRecord`),
 /// avoiding an extra `Arc<T>` allocation or `T::clone` when backed by
-/// `SlotStorage::OneInline` (#2341).
+/// `SlotStorage::OneInline` or `SlotStorage::OneResident` (#2341).
 #[derive(Debug)]
 pub(crate) struct SharedGraphRecord<T>(SharedGraphRecordInner<T>);
 
@@ -93,6 +168,9 @@ impl<T> Clone for SharedGraphRecord<T> {
             SharedGraphRecordInner::Inline(base) => {
                 Self(SharedGraphRecordInner::Inline(Arc::clone(base)))
             }
+            SharedGraphRecordInner::Resident(handle) => {
+                Self(SharedGraphRecordInner::Resident(handle.clone()))
+            }
         }
     }
 }
@@ -105,6 +183,7 @@ impl<T> Deref for SharedGraphRecord<T> {
         match &self.0 {
             SharedGraphRecordInner::Shared(arc) => arc.as_ref(),
             SharedGraphRecordInner::Inline(base) => inline_parts(base).1,
+            SharedGraphRecordInner::Resident(handle) => handle.deref(),
         }
     }
 }
@@ -144,6 +223,7 @@ impl<T> SharedGraphRecord<T> {
                     .saturating_add(storage_extra)
                     .saturating_add(key_len)
             }
+            SharedGraphRecordInner::Resident(handle) => handle.backing_overhead_bytes(),
         }
     }
 
@@ -159,6 +239,9 @@ impl<T> SharedGraphRecord<T> {
                     _ => unreachable!("inline base must be SlotStorage::OneInline"),
                 })
                 .map_err(|base| Self(SharedGraphRecordInner::Inline(base))),
+            SharedGraphRecordInner::Resident(handle) => {
+                Err(Self(SharedGraphRecordInner::Resident(handle)))
+            }
         }
     }
 
@@ -171,6 +254,7 @@ impl<T> SharedGraphRecord<T> {
         match self.0 {
             SharedGraphRecordInner::Shared(arc) => arc,
             SharedGraphRecordInner::Inline(base) => Arc::new(inline_parts(&base).1.clone()),
+            SharedGraphRecordInner::Resident(handle) => Arc::new(handle.deref().clone()),
         }
     }
 }
@@ -288,6 +372,9 @@ impl<T> SlotStorage<T> {
         matches!(
             self,
             Self::OneInline(..)
+                | Self::OneResident(..)
+                | Self::PairResident(..)
+                | Self::OneResidentPlus1 { .. }
                 | Self::PairInline(..)
                 | Self::OneInlinePlus1 { .. }
                 | Self::OneInlinePlus2 { .. }
@@ -300,8 +387,12 @@ impl<T> SlotStorage<T> {
     #[inline]
     fn slot_len(&self) -> usize {
         match self {
-            Self::OneInline(..) | Self::One(_) => 1,
-            Self::PairInline(_) | Self::OneInlinePlus1 { .. } | Self::Two(_) => 2,
+            Self::OneInline(..) | Self::OneResident(..) | Self::One(_) => 1,
+            Self::PairResident(_)
+            | Self::OneResidentPlus1 { .. }
+            | Self::PairInline(_)
+            | Self::OneInlinePlus1 { .. }
+            | Self::Two(_) => 2,
             Self::OneInlinePlus2 { .. } | Self::PairInlinePlus1 { .. } | Self::Three(_) => 3,
             Self::PairInlinePlus2 { .. } => 4,
             Self::OneInlinePlusHeap { extra, .. } => extra.len() + 1,
@@ -313,6 +404,19 @@ impl<T> SlotStorage<T> {
     fn entry_ref(&self, index: usize) -> (&Arc<str>, &T) {
         match self {
             Self::OneInline(key, value) => (key, value),
+            Self::OneResident(key, handle) => (key, handle.deref()),
+            Self::PairResident(pair) => (&pair[index].0, pair[index].1.deref()),
+            Self::OneResidentPlus1 {
+                resident_index,
+                resident,
+                extra,
+            } => {
+                if index == *resident_index as usize {
+                    (&resident.0, resident.1.deref())
+                } else {
+                    (&extra[0].0, extra[0].1.as_ref())
+                }
+            }
             Self::PairInline(pair) => inline_parts(&pair[index]),
             Self::OneInlinePlus1 {
                 inline_index,
@@ -387,19 +491,32 @@ impl<T> SlotStorage<T> {
 
     fn slot_record_at(storage: &Arc<Self>, index: usize) -> SharedGraphRecord<T> {
         match storage.as_ref() {
-            Self::OneInline(..) => {
-                SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(storage)))
+            Self::OneInline(..) => inline_record_at(storage),
+            Self::OneResident(_, handle) => {
+                SharedGraphRecord(SharedGraphRecordInner::Resident(handle.clone()))
             }
-            Self::PairInline(pair) => {
-                SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(&pair[index])))
+            Self::PairResident(pair) => {
+                SharedGraphRecord(SharedGraphRecordInner::Resident(pair[index].1.clone()))
             }
+            Self::OneResidentPlus1 {
+                resident_index,
+                resident,
+                extra,
+            } => {
+                if index == *resident_index as usize {
+                    SharedGraphRecord(SharedGraphRecordInner::Resident(resident.1.clone()))
+                } else {
+                    SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra[0].1)))
+                }
+            }
+            Self::PairInline(pair) => inline_record_at(&pair[index]),
             Self::OneInlinePlus1 {
                 inline_index,
                 base,
                 extra,
             } => {
                 if index == *inline_index as usize {
-                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
+                    inline_record_at(base)
                 } else {
                     SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra[0].1)))
                 }
@@ -411,7 +528,7 @@ impl<T> SlotStorage<T> {
             } => {
                 let inline_idx = *inline_index as usize;
                 if index == inline_idx {
-                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
+                    inline_record_at(base)
                 } else {
                     let extra_idx = index - usize::from(index > inline_idx);
                     SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(
@@ -428,9 +545,7 @@ impl<T> SlotStorage<T> {
                 if index == extra_idx {
                     SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra.1)))
                 } else {
-                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(
-                        &pair[index - usize::from(index > extra_idx)],
-                    )))
+                    inline_record_at(&pair[index - usize::from(index > extra_idx)])
                 }
             }
             Self::PairInlinePlus2 {
@@ -446,7 +561,7 @@ impl<T> SlotStorage<T> {
                     SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(&extra[1].1)))
                 } else {
                     let pair_idx = index - usize::from(index > i0) - usize::from(index > i1);
-                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(&pair[pair_idx])))
+                    inline_record_at(&pair[pair_idx])
                 }
             }
             Self::OneInlinePlusHeap {
@@ -455,7 +570,7 @@ impl<T> SlotStorage<T> {
                 extra,
             } => {
                 if index == *inline_index {
-                    SharedGraphRecord(SharedGraphRecordInner::Inline(Arc::clone(base)))
+                    inline_record_at(base)
                 } else {
                     let extra_idx = index - usize::from(index > *inline_index);
                     SharedGraphRecord(SharedGraphRecordInner::Shared(Arc::clone(
@@ -473,6 +588,9 @@ impl<T> SlotStorage<T> {
     fn as_slice(&self) -> &[Slot<T>] {
         match self {
             Self::OneInline(..)
+            | Self::OneResident(..)
+            | Self::PairResident(..)
+            | Self::OneResidentPlus1 { .. }
             | Self::PairInline(..)
             | Self::OneInlinePlus1 { .. }
             | Self::OneInlinePlus2 { .. }
@@ -490,6 +608,9 @@ impl<T> SlotStorage<T> {
     fn as_mut_slice(&mut self) -> &mut [Slot<T>] {
         match self {
             Self::OneInline(..)
+            | Self::OneResident(..)
+            | Self::PairResident(..)
+            | Self::OneResidentPlus1 { .. }
             | Self::PairInline(..)
             | Self::OneInlinePlus1 { .. }
             | Self::OneInlinePlus2 { .. }
@@ -535,6 +656,31 @@ impl<T> SlotStorage<T> {
         let mut out = Vec::with_capacity(len);
         match self {
             Self::OneInline(key, value) => out.push((Arc::clone(key), Arc::new(value.clone()))),
+            Self::OneResident(key, handle) => {
+                out.push((Arc::clone(key), Arc::new(handle.deref().clone())))
+            }
+            Self::PairResident(pair) => {
+                for (key, handle) in pair {
+                    out.push((Arc::clone(key), Arc::new(handle.deref().clone())));
+                }
+            }
+            Self::OneResidentPlus1 {
+                resident_index,
+                resident,
+                extra,
+            } => {
+                let resident_slot = (
+                    Arc::clone(&resident.0),
+                    Arc::new(resident.1.deref().clone()),
+                );
+                if *resident_index == 0 {
+                    out.push(resident_slot);
+                    out.push((Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)));
+                } else {
+                    out.push((Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)));
+                    out.push(resident_slot);
+                }
+            }
             Self::PairInline(pair) => {
                 for base in pair {
                     let (key, value) = inline_parts(base);
@@ -637,6 +783,159 @@ impl<T> SlotStorage<T> {
     }
 }
 
+/// Operator-local pool that recycles uniquely owned `PairResident` `Arc`
+/// allocations across non-retaining pipeline batches (`#2341`).
+///
+/// Safety relies strictly on `Arc::get_mut` (`strong_count == 1 && weak_count == 0`):
+/// Any handle still referenced by a downstream consumer is dropped from the
+/// pool instead of being mutated or overwritten. Reclaimed `PairInline` shells
+/// are immediately reset to `SlotStorage::Heap(Box::new([]))` so the idle
+/// pool retains zero owned node/relationship payload bytes.
+pub(crate) struct GraphSlotPairPool<T> {
+    slots: Vec<Arc<SlotStorage<T>>>,
+    may_have_pairs: bool,
+    disabled: bool,
+}
+
+impl<T> GraphSlotPairPool<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            may_have_pairs: false,
+            disabled: false,
+        }
+    }
+
+    #[inline]
+    fn acquire_pair(
+        &mut self,
+        first_k: &Arc<str>,
+        first_h: &SharedResident<T>,
+        second_k: &Arc<str>,
+        second_h: &SharedResident<T>,
+    ) -> Arc<SlotStorage<T>> {
+        if !self.disabled {
+            self.may_have_pairs = true;
+            while let Some(mut recycled) = self.slots.pop() {
+                if let Some(storage) = Arc::get_mut(&mut recycled) {
+                    match storage {
+                        SlotStorage::PairResident(pair) => {
+                            if !Arc::ptr_eq(&pair[0].0, first_k) {
+                                pair[0].0 = Arc::clone(first_k);
+                            }
+                            pair[0].1 = first_h.clone();
+                            if !Arc::ptr_eq(&pair[1].0, second_k) {
+                                pair[1].0 = Arc::clone(second_k);
+                            }
+                            pair[1].1 = second_h.clone();
+                        }
+                        _ => {
+                            *storage = SlotStorage::PairResident([
+                                (Arc::clone(first_k), first_h.clone()),
+                                (Arc::clone(second_k), second_h.clone()),
+                            ]);
+                        }
+                    }
+                    return recycled;
+                }
+            }
+        }
+        Arc::new(SlotStorage::PairResident([
+            (Arc::clone(first_k), first_h.clone()),
+            (Arc::clone(second_k), second_h.clone()),
+        ]))
+    }
+
+    #[inline]
+    fn acquire_pair_inline(
+        &mut self,
+        first: &Arc<SlotStorage<T>>,
+        second: &Arc<SlotStorage<T>>,
+    ) -> Arc<SlotStorage<T>> {
+        if !self.disabled {
+            self.may_have_pairs = true;
+            while let Some(mut recycled) = self.slots.pop() {
+                if let Some(storage) = Arc::get_mut(&mut recycled) {
+                    *storage = SlotStorage::PairInline([Arc::clone(first), Arc::clone(second)]);
+                    return recycled;
+                }
+            }
+        }
+        Arc::new(SlotStorage::PairInline([
+            Arc::clone(first),
+            Arc::clone(second),
+        ]))
+    }
+
+    pub(crate) fn track_batch<'a>(
+        &mut self,
+        slots: impl Iterator<Item = &'a GraphSlots<T>>,
+    ) -> Option<usize>
+    where
+        T: 'a,
+    {
+        if self.disabled || !self.may_have_pairs {
+            self.may_have_pairs = false;
+            return None;
+        }
+        self.may_have_pairs = false;
+        let pending_start = self.slots.len();
+        for slot in slots {
+            if let Some(arc) = slot.slots.as_ref()
+                && matches!(
+                    arc.as_ref(),
+                    SlotStorage::PairResident(_) | SlotStorage::PairInline(_)
+                )
+            {
+                self.slots.push(Arc::clone(arc));
+            }
+        }
+        (self.slots.len() > pending_start).then_some(pending_start)
+    }
+
+    pub(crate) fn reclaim_batch(&mut self, pending_start: usize) {
+        let pushed = self.slots.len().saturating_sub(pending_start);
+        let mut reclaimed = 0usize;
+        let mut idx = self.slots.len();
+        while idx > pending_start {
+            idx -= 1;
+            if let Some(storage) = Arc::get_mut(&mut self.slots[idx]) {
+                // Immediately drop owned OneInline payloads so the idle pool
+                // holds only the 96 B Arc shell with zero retained heap data.
+                if matches!(storage, SlotStorage::PairInline(_)) {
+                    *storage = SlotStorage::Heap(Box::new([]));
+                }
+                reclaimed += 1;
+            } else {
+                self.slots.swap_remove(idx);
+            }
+        }
+        if pushed > 0 && reclaimed == 0 {
+            // Downstream retained every pair in this batch; stop pooling and
+            // free the side vector so retaining queries pay no further churn.
+            self.disabled = true;
+            self.slots = Vec::new();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.may_have_pairs = false;
+        self.slots.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphSlots<T> {
     slots: Option<Arc<SlotStorage<T>>>,
@@ -679,20 +978,48 @@ const fn nested_inline_slot_storage_retained_bytes<T>(
         + plain * plain_record_overhead
 }
 
+const fn resident_slot_storage_retained_bytes<T>(
+    resident_entries: usize,
+    plain_entries: usize,
+) -> usize {
+    let word = std::mem::size_of::<usize>();
+    let outer_arc = std::mem::size_of::<SlotStorage<T>>() + 2 * word;
+    let key_overhead = 3 * word;
+    let plain_record_overhead = 2 * word;
+    // Resident handles (`OneResident`, `PairResident`, `OneResidentPlus1`) are
+    // stored directly inside the outer `SlotStorage<T>` without nesting another
+    // `Arc<SlotStorage<T>>`: retain the outer `ArcInner<SlotStorage<T>>`, each
+    // `Arc<str>` key header/rounding, each backing `ArcInner<CowData<T>>`
+    // overhead beyond `size_of::<T>()`, and any plain `ArcInner<T>` headers.
+    outer_arc
+        + (resident_entries + plain_entries) * key_overhead
+        + resident_entries * MAX_SHARED_NODE_BACKING_OVERHEAD_BYTES
+        + plain_entries * plain_record_overhead
+}
+
 pub(crate) const fn slot_storage_retained_upper_bound<T>(entries: usize) -> usize {
     match entries {
         0 => 0,
-        // `One` (1 plain `Arc<T>`) upper-bounds `OneInline` (no nested `Arc`).
-        1 => flat_slot_storage_retained_bytes::<T>(1, 0),
-        // `Two`, `OneInlinePlus1`, `PairInline` (up to 2 nested `OneInline` bases).
+        // `One`, `OneInline`, `OneResident`.
+        1 => max_usize(
+            flat_slot_storage_retained_bytes::<T>(1, 0),
+            resident_slot_storage_retained_bytes::<T>(1, 0),
+        ),
+        // `Two`, `OneInlinePlus1`, `PairInline`, `PairResident`, `OneResidentPlus1`.
         2 => max_usize(
             flat_slot_storage_retained_bytes::<T>(2, 0),
             max_usize(
-                nested_inline_slot_storage_retained_bytes::<T>(2, 1, 0),
-                nested_inline_slot_storage_retained_bytes::<T>(2, 2, 0),
+                max_usize(
+                    nested_inline_slot_storage_retained_bytes::<T>(2, 1, 0),
+                    nested_inline_slot_storage_retained_bytes::<T>(2, 2, 0),
+                ),
+                max_usize(
+                    resident_slot_storage_retained_bytes::<T>(2, 0),
+                    resident_slot_storage_retained_bytes::<T>(1, 1),
+                ),
             ),
         ),
-        // `Three`, `OneInlinePlus2`, `PairInlinePlus1`.
+        // `Three`, `OneInlinePlus2`, `PairInlinePlus1` (resident handles never nest).
         3 => max_usize(
             flat_slot_storage_retained_bytes::<T>(3, 0),
             max_usize(
@@ -898,6 +1225,20 @@ impl<T> GraphSlots<T> {
         }
     }
 
+    /// Build one graph slot backed by an immutable external snapshot handle
+    /// without cloning `T` or allocating an extra `Arc<T>` (#2341).
+    pub(crate) fn singleton_resident(
+        name: Arc<str>,
+        handle: Arc<dyn SharedRecordBacking<T>>,
+    ) -> Self {
+        Self {
+            slots: Some(Arc::new(SlotStorage::OneResident(
+                name,
+                SharedResident(handle),
+            ))),
+        }
+    }
+
     fn entries(&self) -> &[Slot<T>] {
         self.slots.as_deref().map_or(&[], SlotStorage::as_slice)
     }
@@ -1006,6 +1347,59 @@ impl<T: Clone> GraphSlots<T> {
                     make_one_inline_plus1(Arc::clone(storage), (key_for_insert(key_cache), value))
                 }
             },
+            SlotStorage::OneResident(existing_key, existing_handle) => match position {
+                Ok(_) => Arc::new(SlotStorage::One([(Arc::clone(existing_key), value)])),
+                Err(_) => make_one_resident_plus1(
+                    (Arc::clone(existing_key), existing_handle.clone()),
+                    (key_for_insert(key_cache), value),
+                ),
+            },
+            SlotStorage::PairResident([left, right]) => match position {
+                Ok(0) => make_one_resident_plus1(
+                    (Arc::clone(&right.0), right.1.clone()),
+                    (Arc::clone(&left.0), value),
+                ),
+                Ok(1) => make_one_resident_plus1(
+                    (Arc::clone(&left.0), left.1.clone()),
+                    (Arc::clone(&right.0), value),
+                ),
+                Err(idx) => {
+                    let promoted = storage.promote_to_slots();
+                    build_slot_slice(&promoted, Err(idx), (key_for_insert(key_cache), value))
+                }
+                Ok(_) => unreachable!("PairResident has length 2"),
+            },
+            SlotStorage::OneResidentPlus1 {
+                resident_index,
+                resident,
+                extra,
+            } => {
+                let resident_idx = *resident_index as usize;
+                match position {
+                    Ok(i) if i == resident_idx => {
+                        Arc::new(SlotStorage::Two(if resident_idx == 0 {
+                            [
+                                (Arc::clone(&resident.0), value),
+                                (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                            ]
+                        } else {
+                            [
+                                (Arc::clone(&extra[0].0), Arc::clone(&extra[0].1)),
+                                (Arc::clone(&resident.0), value),
+                            ]
+                        }))
+                    }
+                    Ok(_) => Arc::new(SlotStorage::OneResidentPlus1 {
+                        resident_index: *resident_index,
+                        resident: (Arc::clone(&resident.0), resident.1.clone()),
+                        extra: [(Arc::clone(&extra[0].0), value)],
+                    }),
+                    Err(idx) => {
+                        let promoted = storage.promote_to_slots();
+                        build_slot_slice(&promoted, Err(idx), (key_for_insert(key_cache), value))
+                    }
+                }
+            }
             SlotStorage::PairInline([left, right]) => match position {
                 Ok(0) => make_one_inline_plus1(
                     Arc::clone(right),
@@ -1270,6 +1664,12 @@ impl<T: Clone> GraphSlots<T> {
         let position = self.position(&name);
         match position {
             Ok(i) => {
+                if let Some(SlotStorage::OneResident(key, existing)) = self.slots.as_deref() {
+                    let previous = existing.deref().clone();
+                    let key = Arc::clone(key);
+                    self.slots = Some(Arc::new(SlotStorage::OneInline(key, value)));
+                    return Some(previous);
+                }
                 if matches!(self.slots.as_deref(), Some(SlotStorage::OneInline(..))) {
                     if let Some(SlotStorage::OneInline(_, existing)) =
                         self.slots.as_mut().and_then(Arc::get_mut)
@@ -1320,6 +1720,14 @@ impl<T: Clone> GraphSlots<T> {
         }
     }
     pub fn remove(&mut self, name: &str) -> Option<T> {
+        if let Some(SlotStorage::OneResident(key, handle)) = self.slots.as_deref() {
+            if key.as_ref() != name {
+                return None;
+            }
+            let previous = handle.deref().clone();
+            self.slots = None;
+            return Some(previous);
+        }
         if let Some(SlotStorage::OneInline(key, _)) = self.slots.as_deref() {
             if key.as_ref() != name {
                 return None;
@@ -1342,7 +1750,9 @@ impl<T: Clone> GraphSlots<T> {
     }
     /// Release a temporary binding without materializing a shared record.
     pub(crate) fn discard(&mut self, name: &str) {
-        if let Some(SlotStorage::OneInline(key, _)) = self.slots.as_deref() {
+        if let Some(SlotStorage::OneInline(key, _) | SlotStorage::OneResident(key, _)) =
+            self.slots.as_deref()
+        {
             if key.as_ref() == name {
                 self.slots = None;
             }
@@ -1360,7 +1770,28 @@ impl<T: Clone> GraphSlots<T> {
         let i = storage.position(name).ok()?;
         let removed = SlotStorage::slot_record_at(storage, i);
         let next = match storage.as_ref() {
-            SlotStorage::OneInline(..) | SlotStorage::One(_) => None,
+            SlotStorage::OneInline(..) | SlotStorage::OneResident(..) | SlotStorage::One(_) => None,
+            SlotStorage::PairResident(pair) => Some(Arc::new(SlotStorage::OneResident(
+                Arc::clone(&pair[1 - i].0),
+                pair[1 - i].1.clone(),
+            ))),
+            SlotStorage::OneResidentPlus1 {
+                resident_index,
+                resident,
+                extra,
+            } => {
+                if i == *resident_index as usize {
+                    Some(Arc::new(SlotStorage::One([(
+                        Arc::clone(&extra[0].0),
+                        Arc::clone(&extra[0].1),
+                    )])))
+                } else {
+                    Some(Arc::new(SlotStorage::OneResident(
+                        Arc::clone(&resident.0),
+                        resident.1.clone(),
+                    )))
+                }
+            }
             SlotStorage::PairInline(pair) => Some(Arc::clone(&pair[1 - i])),
             SlotStorage::OneInlinePlus1 {
                 inline_index,
@@ -1581,6 +2012,43 @@ impl<T: Clone> GraphSlots<T> {
                 self.insert_arc_shared(name, arc);
                 return;
             }
+            SharedGraphRecordInner::Resident(handle) => {
+                match self.slots.as_deref() {
+                    None => {
+                        self.slots =
+                            Some(Arc::new(SlotStorage::OneResident(Arc::clone(name), handle)));
+                    }
+                    Some(SlotStorage::OneResident(existing_key, existing_handle)) => {
+                        if existing_key.as_ref() == name.as_ref() {
+                            self.slots =
+                                Some(Arc::new(SlotStorage::OneResident(Arc::clone(name), handle)));
+                        } else {
+                            let existing = (Arc::clone(existing_key), existing_handle.clone());
+                            let added = (Arc::clone(name), handle);
+                            let pair = if existing.0.as_ref() < added.0.as_ref() {
+                                [existing, added]
+                            } else {
+                                [added, existing]
+                            };
+                            self.slots = Some(Arc::new(SlotStorage::PairResident(pair)));
+                        }
+                    }
+                    Some(SlotStorage::One([existing])) => {
+                        if existing.0.as_ref() == name.as_ref() {
+                            self.slots =
+                                Some(Arc::new(SlotStorage::OneResident(Arc::clone(name), handle)));
+                        } else {
+                            let other = (Arc::clone(&existing.0), Arc::clone(&existing.1));
+                            self.slots =
+                                Some(make_one_resident_plus1((Arc::clone(name), handle), other));
+                        }
+                    }
+                    Some(_) => {
+                        self.insert_arc_shared(name, Arc::new(handle.deref().clone()));
+                    }
+                }
+                return;
+            }
             SharedGraphRecordInner::Inline(base) => base,
         };
         let inline_key = inline_parts(&base).0.as_ref();
@@ -1639,6 +2107,53 @@ impl<T: Clone> GraphSlots<T> {
             value,
         ));
     }
+    /// Like [`Self::extend_shared`], but recycles uniquely owned
+    /// `PairResident` and `PairInline` `Arc` allocations through `pool` on
+    /// `(OneResident, OneResident)` and `(OneInline, OneInline)` joins (#2341).
+    pub(crate) fn extend_shared_pooled(&mut self, other: &Self, pool: &mut GraphSlotPairPool<T>) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.slots = other.slots.clone();
+            return;
+        }
+        if let (Some(left_arc), Some(right_arc)) = (self.slots.as_ref(), other.slots.as_ref()) {
+            match (left_arc.as_ref(), right_arc.as_ref()) {
+                (SlotStorage::OneResident(lk, lh), SlotStorage::OneResident(rk, rh)) => {
+                    match lk.as_ref().cmp(rk.as_ref()) {
+                        std::cmp::Ordering::Equal => {
+                            self.slots = Some(Arc::clone(right_arc));
+                        }
+                        std::cmp::Ordering::Less => {
+                            self.slots = Some(pool.acquire_pair(lk, lh, rk, rh));
+                        }
+                        std::cmp::Ordering::Greater => {
+                            self.slots = Some(pool.acquire_pair(rk, rh, lk, lh));
+                        }
+                    }
+                    return;
+                }
+                (SlotStorage::OneInline(lk, _), SlotStorage::OneInline(rk, _)) => {
+                    match lk.as_ref().cmp(rk.as_ref()) {
+                        std::cmp::Ordering::Equal => {
+                            self.slots = Some(Arc::clone(right_arc));
+                        }
+                        std::cmp::Ordering::Less => {
+                            self.slots = Some(pool.acquire_pair_inline(left_arc, right_arc));
+                        }
+                        std::cmp::Ordering::Greater => {
+                            self.slots = Some(pool.acquire_pair_inline(right_arc, left_arc));
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.extend_shared(other);
+    }
+
     /// Join graph slots without converting shared records back to owned values.
     pub(crate) fn extend_shared(&mut self, other: &Self) {
         if other.is_empty() {
@@ -1658,8 +2173,66 @@ impl<T: Clone> GraphSlots<T> {
             self.slots = Some(Arc::clone(right_arc));
             return;
         }
-        // Fast paths preserving OneInline bases with 1 alloc and zero T clone.
+        // Fast paths preserving OneInline / OneResident handles with 1 alloc and zero T clone
+        // without ever nesting `OneResident` inside `PairInline` / `OneInlinePlus*`.
         match (left_arc.as_ref(), right_arc.as_ref()) {
+            (SlotStorage::OneResident(lk, lh), SlotStorage::OneResident(rk, rh)) => {
+                match lk.as_ref().cmp(rk.as_ref()) {
+                    std::cmp::Ordering::Equal => {
+                        self.slots = Some(Arc::clone(right_arc));
+                    }
+                    std::cmp::Ordering::Less => {
+                        self.slots = Some(Arc::new(SlotStorage::PairResident([
+                            (Arc::clone(lk), lh.clone()),
+                            (Arc::clone(rk), rh.clone()),
+                        ])));
+                    }
+                    std::cmp::Ordering::Greater => {
+                        self.slots = Some(Arc::new(SlotStorage::PairResident([
+                            (Arc::clone(rk), rh.clone()),
+                            (Arc::clone(lk), lh.clone()),
+                        ])));
+                    }
+                }
+                return;
+            }
+            (SlotStorage::OneResident(lk, lh), SlotStorage::One([r])) => {
+                self.slots = Some(if lk.as_ref() == r.0.as_ref() {
+                    Arc::clone(right_arc)
+                } else {
+                    make_one_resident_plus1(
+                        (Arc::clone(lk), lh.clone()),
+                        (Arc::clone(&r.0), Arc::clone(&r.1)),
+                    )
+                });
+                return;
+            }
+            (SlotStorage::One([l]), SlotStorage::OneResident(rk, rh)) => {
+                self.slots = Some(if l.0.as_ref() == rk.as_ref() {
+                    Arc::clone(right_arc)
+                } else {
+                    make_one_resident_plus1(
+                        (Arc::clone(rk), rh.clone()),
+                        (Arc::clone(&l.0), Arc::clone(&l.1)),
+                    )
+                });
+                return;
+            }
+            (
+                SlotStorage::OneResidentPlus1 {
+                    resident_index,
+                    resident,
+                    extra,
+                },
+                SlotStorage::One([r]),
+            ) if r.0.as_ref() == extra[0].0.as_ref() => {
+                self.slots = Some(Arc::new(SlotStorage::OneResidentPlus1 {
+                    resident_index: *resident_index,
+                    resident: (Arc::clone(&resident.0), resident.1.clone()),
+                    extra: [(Arc::clone(&r.0), Arc::clone(&r.1))],
+                }));
+                return;
+            }
             (SlotStorage::OneInline(lk, _), SlotStorage::OneInline(rk, _)) => {
                 match lk.as_ref().cmp(rk.as_ref()) {
                     std::cmp::Ordering::Equal => {
@@ -1974,11 +2547,45 @@ impl<T: Clone> GraphSlots<T> {
             && current.is_inline_backed()
         {
             let action = match current.as_ref() {
-                SlotStorage::OneInline(name, _) => {
+                SlotStorage::OneInline(name, _) | SlotStorage::OneResident(name, _) => {
                     if keep.contains(name.as_ref()) {
                         RetainAction::Keep
                     } else {
                         RetainAction::Clear
+                    }
+                }
+                SlotStorage::PairResident(pair) => {
+                    let k0 = keep.contains(pair[0].0.as_ref());
+                    let k1 = keep.contains(pair[1].0.as_ref());
+                    match (k0, k1) {
+                        (true, true) => RetainAction::Keep,
+                        (true, false) => RetainAction::Rewrite(SlotStorage::OneResident(
+                            Arc::clone(&pair[0].0),
+                            pair[0].1.clone(),
+                        )),
+                        (false, true) => RetainAction::Rewrite(SlotStorage::OneResident(
+                            Arc::clone(&pair[1].0),
+                            pair[1].1.clone(),
+                        )),
+                        (false, false) => RetainAction::Clear,
+                    }
+                }
+                SlotStorage::OneResidentPlus1 {
+                    resident, extra, ..
+                } => {
+                    let keep_resident = keep.contains(resident.0.as_ref());
+                    let keep_extra = keep.contains(extra[0].0.as_ref());
+                    match (keep_resident, keep_extra) {
+                        (true, true) => RetainAction::Keep,
+                        (true, false) => RetainAction::Rewrite(SlotStorage::OneResident(
+                            Arc::clone(&resident.0),
+                            resident.1.clone(),
+                        )),
+                        (false, true) => RetainAction::Rewrite(SlotStorage::One([(
+                            Arc::clone(&extra[0].0),
+                            Arc::clone(&extra[0].1),
+                        )])),
+                        (false, false) => RetainAction::Clear,
                     }
                 }
                 SlotStorage::PairInline(pair) => {
@@ -2983,6 +3590,22 @@ mod tests {
                 3, 2, 0
             ) <= crate::binding::graph_slot_memory_bytes(3)
         );
+        // Verify non-nested OneResident / PairResident / OneResidentPlus1 overheads
+        // stay strictly within unchanged graph_slot_memory_bytes on all pointer widths.
+        assert!(
+            resident_slot_storage_retained_bytes::<hawdb_storage_contracts::NodeRecord>(1, 0)
+                <= crate::binding::graph_slot_memory_bytes(1)
+        );
+        assert!(
+            resident_slot_storage_retained_bytes::<hawdb_storage_contracts::NodeRecord>(2, 0)
+                <= crate::binding::graph_slot_memory_bytes(2)
+        );
+        assert!(
+            resident_slot_storage_retained_bytes::<hawdb_storage_contracts::NodeRecord>(1, 1)
+                <= crate::binding::graph_slot_memory_bytes(2)
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(crate::binding::graph_slot_memory_bytes(2), 224);
         assert!(node_actual <= crate::binding::graph_slot_memory_bytes(1));
         assert!(rel_actual <= crate::binding::graph_slot_memory_bytes(1));
     }
@@ -3099,5 +3722,297 @@ mod tests {
         assert!(Arc::ptr_eq(&slots.entries()[0].0, &orig_key));
         assert!(Arc::ptr_eq(slots.get_shared("f").unwrap(), &v3));
         assert!(Arc::ptr_eq(sibling.get_shared("f").unwrap(), &v2));
+    }
+
+    #[test]
+    fn one_resident_preserves_zero_clone_and_cow_semantics() {
+        struct WrapU64 {
+            value: u64,
+            _extra_meta: [usize; 2],
+        }
+        impl AsRef<u64> for WrapU64 {
+            fn as_ref(&self) -> &u64 {
+                &self.value
+            }
+        }
+        let external = Arc::new(WrapU64 {
+            value: 42,
+            _extra_meta: [0; 2],
+        });
+        let key_a: Arc<str> = Arc::from("a");
+        let key_b: Arc<str> = Arc::from("b");
+        let mut resident = GraphSlots::singleton_resident(
+            Arc::clone(&key_a),
+            Arc::clone(&external) as Arc<dyn SharedRecordBacking<u64>>,
+        );
+        assert!(matches!(
+            resident.slots.as_deref(),
+            Some(SlotStorage::OneResident(..))
+        ));
+        assert_eq!(resident.get("a"), Some(&42));
+        assert!(std::ptr::eq(resident.get("a").unwrap(), &external.value));
+
+        // Extracting SharedGraphRecord detaches from SlotStorage<T> (keeps only the
+        // backing Arc), accounts for ArcInner + wrapper metadata without subtracting
+        // size_of::<T>(), and refuses try_unwrap.
+        let handle = resident.get_shared_record("a").unwrap();
+        assert_eq!(
+            Arc::strong_count(resident.slots.as_ref().unwrap()),
+            1,
+            "SharedGraphRecord::Resident must not retain outer SlotStorage Arc"
+        );
+        let expected_overhead = 2 * std::mem::size_of::<usize>()
+            + (std::mem::size_of::<WrapU64>() - std::mem::size_of::<u64>());
+        assert_eq!(handle.retained_overhead_bytes(), expected_overhead);
+        assert!(handle.try_unwrap().is_err());
+
+        // extend_shared with another OneResident produces PairResident (non-nested) with zero clone.
+        let other_ext = Arc::new(WrapU64 {
+            value: 99,
+            _extra_meta: [0; 2],
+        });
+        let other = GraphSlots::singleton_resident(
+            Arc::clone(&key_b),
+            Arc::clone(&other_ext) as Arc<dyn SharedRecordBacking<u64>>,
+        );
+        let mut joined = resident.clone();
+        joined.extend_shared(&other);
+        assert!(matches!(
+            joined.slots.as_deref(),
+            Some(SlotStorage::PairResident(..))
+        ));
+        assert!(std::ptr::eq(joined.get("a").unwrap(), &external.value));
+        assert!(std::ptr::eq(joined.get("b").unwrap(), &other_ext.value));
+        assert_eq!(
+            joined
+                .get_shared_record("b")
+                .unwrap()
+                .retained_overhead_bytes(),
+            expected_overhead
+        );
+
+        // extend_shared with a plain One slot produces OneResidentPlus1 with zero clone.
+        let mut with_plain = resident.clone();
+        let plain = GraphSlots {
+            slots: Some(Arc::new(SlotStorage::One([(
+                Arc::clone(&key_b),
+                Arc::new(123u64),
+            )]))),
+        };
+        with_plain.extend_shared(&plain);
+        assert!(matches!(
+            with_plain.slots.as_deref(),
+            Some(SlotStorage::OneResidentPlus1 { .. })
+        ));
+        assert!(std::ptr::eq(with_plain.get("a").unwrap(), &external.value));
+        assert_eq!(with_plain.get("b"), Some(&123));
+
+        // retain_keys shrinks PairResident back to OneResident with zero clone.
+        let keep_a = std::collections::BTreeSet::from(["a".to_string()]);
+        joined.retain_keys(&keep_a);
+        assert!(matches!(
+            joined.slots.as_deref(),
+            Some(SlotStorage::OneResident(..))
+        ));
+        assert!(std::ptr::eq(joined.get("a").unwrap(), &external.value));
+
+        // Overwrite via insert leaves external handle untouched.
+        let prev = resident.insert("a".to_string(), 7);
+        assert_eq!(prev, Some(42));
+        assert_eq!(resident.get("a"), Some(&7));
+        assert_eq!(external.value, 42);
+
+        // remove returns owned clone and clears without touching external handle.
+        let mut rem = GraphSlots::singleton_resident(
+            Arc::clone(&key_a),
+            Arc::clone(&external) as Arc<dyn SharedRecordBacking<u64>>,
+        );
+        assert_eq!(rem.remove("a"), Some(42));
+        assert!(rem.is_empty());
+        assert_eq!(external.value, 42);
+
+        // discard clears without cloning; IntoIterator yields owned entry.
+        let mut disc = GraphSlots::singleton_resident(
+            Arc::clone(&key_a),
+            Arc::clone(&external) as Arc<dyn SharedRecordBacking<u64>>,
+        );
+        disc.discard("b");
+        assert_eq!(disc.len(), 1);
+        disc.discard("a");
+        assert!(disc.is_empty());
+
+        let owned_entries: Vec<_> = GraphSlots::singleton_resident(
+            Arc::clone(&key_a),
+            Arc::clone(&external) as Arc<dyn SharedRecordBacking<u64>>,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(owned_entries, vec![("a".to_string(), 42)]);
+        assert_eq!(external.value, 42);
+    }
+
+    #[test]
+    fn pair_resident_pool_reuses_unique_arc_and_detaches_retained_handles() {
+        #[derive(Debug)]
+        struct TestResident(u64);
+        impl AsRef<u64> for TestResident {
+            fn as_ref(&self) -> &u64 {
+                &self.0
+            }
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                std::mem::size_of::<GraphSlots<hawdb_storage_contracts::NodeRecord>>(),
+                8
+            );
+            assert_eq!(
+                std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>(),
+                80
+            );
+        }
+
+        let key_a: Arc<str> = Arc::from("a");
+        let key_b: Arc<str> = Arc::from("b");
+        let key_c: Arc<str> = Arc::from("c");
+        let mk = |value: u64| Arc::new(TestResident(value)) as Arc<dyn SharedRecordBacking<u64>>;
+        let a1 = GraphSlots::singleton_resident(Arc::clone(&key_a), mk(1));
+        let b1 = GraphSlots::singleton_resident(Arc::clone(&key_b), mk(2));
+        let a2 = GraphSlots::singleton_resident(Arc::clone(&key_a), mk(10));
+        let b2 = GraphSlots::singleton_resident(Arc::clone(&key_b), mk(20));
+        let c1 = GraphSlots::singleton_resident(Arc::clone(&key_c), mk(30));
+
+        let mut pool = GraphSlotPairPool::<u64>::new();
+
+        // Batch 1: allocate a fresh PairResident, track it, and drop it (non-retaining).
+        let mut pair1 = a1.clone();
+        pair1.extend_shared_pooled(&b1, &mut pool);
+        let pair1_ptr = Arc::as_ptr(pair1.slots.as_ref().expect("pair1"));
+        let pending = pool.track_batch(std::iter::once(&pair1)).expect("tracked");
+        drop(pair1);
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 1);
+        assert!(!pool.is_disabled());
+
+        // Batch 2 (reversed key order): reuses the exact same PairResident Arc allocation.
+        let mut pair2 = b2.clone();
+        pair2.extend_shared_pooled(&a2, &mut pool);
+        let pair2_ptr = Arc::as_ptr(pair2.slots.as_ref().expect("pair2"));
+        assert_eq!(pair1_ptr, pair2_ptr);
+        assert_eq!(pair2.get("a"), Some(&10));
+        assert_eq!(pair2.get("b"), Some(&20));
+
+        // Retaining consumer keeps a clone of pair2: pool must drop its handle,
+        // disable itself (0 reclaimed), and never mutate the retained binding.
+        let retained = pair2.clone();
+        let pending = pool.track_batch(std::iter::once(&pair2)).expect("tracked");
+        drop(pair2);
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 0);
+        assert!(pool.is_disabled());
+
+        // Subsequent join allocates an independent PairResident; retained stays untouched.
+        let mut pair3 = a1.clone();
+        pair3.extend_shared_pooled(&c1, &mut pool);
+        let pair3_ptr = Arc::as_ptr(pair3.slots.as_ref().expect("pair3"));
+        assert_ne!(pair3_ptr, pair2_ptr);
+        assert_eq!(retained.get("a"), Some(&10));
+        assert_eq!(retained.get("b"), Some(&20));
+        assert_eq!(pair3.get("a"), Some(&1));
+        assert_eq!(pair3.get("c"), Some(&30));
+
+        // Weak-ref safety: Arc::get_mut also refuses recycling when a Weak handle exists.
+        let mut weak_pool = GraphSlotPairPool::<u64>::new();
+        let mut pair_w = a1.clone();
+        pair_w.extend_shared_pooled(&b1, &mut weak_pool);
+        let weak = Arc::downgrade(pair_w.slots.as_ref().expect("pair_w"));
+        let pending_w = weak_pool
+            .track_batch(std::iter::once(&pair_w))
+            .expect("tracked");
+        drop(pair_w);
+        weak_pool.reclaim_batch(pending_w);
+        assert_eq!(weak_pool.pooled_len(), 0);
+        assert!(weak_pool.is_disabled());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn graph_slot_pair_pool_reuses_pair_inline_drops_payload_and_respects_retainers() {
+        let key_a: Arc<str> = Arc::from("a");
+        let key_b: Arc<str> = Arc::from("b");
+        let key_c: Arc<str> = Arc::from("c");
+        let a1 = GraphSlots::singleton_shared(Arc::clone(&key_a), String::from("alpha"));
+        let b1 = GraphSlots::singleton_shared(Arc::clone(&key_b), String::from("beta"));
+        let a2 = GraphSlots::singleton_shared(Arc::clone(&key_a), String::from("gamma"));
+        let b2 = GraphSlots::singleton_shared(Arc::clone(&key_b), String::from("delta"));
+        let c1 = GraphSlots::singleton_shared(Arc::clone(&key_c), String::from("epsilon"));
+
+        let mut pool = GraphSlotPairPool::<String>::new();
+
+        // Batch 1: allocate a fresh PairInline, track it, drop inputs and output,
+        // and verify reclaim_batch resets the shell so inner OneInline payloads drop immediately.
+        let mut pair1 = a1.clone();
+        pair1.extend_shared_pooled(&b1, &mut pool);
+        let pair1_ptr = Arc::as_ptr(pair1.slots.as_ref().expect("pair1"));
+        let (weak_a1, weak_b1) = match pair1.slots.as_ref().expect("pair1").as_ref() {
+            SlotStorage::PairInline([left, right]) => (Arc::downgrade(left), Arc::downgrade(right)),
+            other => panic!("expected PairInline, got {other:?}"),
+        };
+        let pending = pool.track_batch(std::iter::once(&pair1)).expect("tracked");
+        drop((a1, b1, pair1));
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 1);
+        assert!(!pool.is_disabled());
+        assert!(
+            weak_a1.upgrade().is_none() && weak_b1.upgrade().is_none(),
+            "reclaimed PairInline shell must release owned OneInline payloads immediately"
+        );
+
+        // Batch 2 (reversed key order): reuses the exact same Arc shell.
+        let mut pair2 = b2.clone();
+        pair2.extend_shared_pooled(&a2, &mut pool);
+        let pair2_ptr = Arc::as_ptr(pair2.slots.as_ref().expect("pair2"));
+        assert_eq!(pair1_ptr, pair2_ptr);
+        assert_eq!(pair2.get("a").map(String::as_str), Some("gamma"));
+        assert_eq!(pair2.get("b").map(String::as_str), Some("delta"));
+
+        // Retaining consumer keeps a clone of pair2: pool drops its handle,
+        // disables itself, and subsequent join forks cleanly without mutating retained.
+        let retained = pair2.clone();
+        let pending = pool.track_batch(std::iter::once(&pair2)).expect("tracked");
+        drop(pair2);
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 0);
+        assert!(pool.is_disabled());
+
+        let mut pair3 = a2.clone();
+        pair3.extend_shared_pooled(&c1, &mut pool);
+        let pair3_ptr = Arc::as_ptr(pair3.slots.as_ref().expect("pair3"));
+        assert_ne!(pair3_ptr, pair2_ptr);
+        assert_eq!(retained.get("a").map(String::as_str), Some("gamma"));
+        assert_eq!(retained.get("b").map(String::as_str), Some("delta"));
+        assert_eq!(pair3.get("a").map(String::as_str), Some("gamma"));
+        assert_eq!(pair3.get("c").map(String::as_str), Some("epsilon"));
+
+        // Weak-ref safety: Arc::get_mut refuses recycling while a Weak handle exists.
+        let mut weak_pool = GraphSlotPairPool::<String>::new();
+        let mut pair_w = a2.clone();
+        pair_w.extend_shared_pooled(&b2, &mut weak_pool);
+        let weak = Arc::downgrade(pair_w.slots.as_ref().expect("pair_w"));
+        let pending_w = weak_pool
+            .track_batch(std::iter::once(&pair_w))
+            .expect("tracked");
+        drop(pair_w);
+        weak_pool.reclaim_batch(pending_w);
+        assert_eq!(weak_pool.pooled_len(), 0);
+        assert!(weak_pool.is_disabled());
+        assert!(weak.upgrade().is_none());
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>(),
+            80
+        );
     }
 }

@@ -162,6 +162,7 @@ impl GraphStore {
                     transaction,
                     relational: retained.relational.unwrap_or_default(),
                     pending_relational: retained.pending_relational.unwrap_or_default(),
+                    pre_staged_relational: retained.pre_staged_relational,
                     append: retained.append.unwrap_or_default(),
                     capture_relational_mutation_rows,
                 },
@@ -242,6 +243,7 @@ impl GraphStore {
                 transaction: prepared,
                 relational: relational_transaction,
                 pending_relational: Vec::new(),
+                pre_staged_relational: None,
                 append: append_transaction,
                 capture_relational_mutation_rows,
             },
@@ -263,6 +265,7 @@ impl GraphStore {
             transaction: prepared,
             relational: relational_transaction,
             pending_relational,
+            pre_staged_relational,
             append: append_transaction,
             capture_relational_mutation_rows,
         } = inputs;
@@ -311,6 +314,7 @@ impl GraphStore {
                 MutationCommitOptions {
                     relational: Some(relational_transaction),
                     pending_relational: pending_opt,
+                    pre_staged_relational,
                     capture_relational_mutation_rows: Some(capture_relational_mutation_rows),
                     append: Some(append_transaction),
                     mvcc_read_epoch,
@@ -329,6 +333,7 @@ impl GraphStore {
             MutationCommitOptions {
                 relational: Some(relational_transaction),
                 pending_relational: pending_opt,
+                pre_staged_relational,
                 capture_relational_mutation_rows: Some(capture_relational_mutation_rows),
                 append: Some(append_transaction),
                 mvcc_read_epoch,
@@ -478,6 +483,7 @@ impl GraphStore {
         let MutationCommitOptions {
             relational: relational_transaction,
             pending_relational,
+            mut pre_staged_relational,
             capture_relational_mutation_rows,
             append: append_transaction,
             preserve_single_create_wal,
@@ -513,6 +519,7 @@ impl GraphStore {
         let graph_op_count = ops.len();
         let mut retained_relational = None;
         let mut retained_pending_relational = None;
+        let mut retained_pre_staged_relational = None;
         let mut retained_append = None;
         if let Some(pending) = pending_relational.filter(|value| !value.is_empty()) {
             if self.relational_state.canonical_row_metadata_only() {
@@ -632,49 +639,93 @@ impl GraphStore {
                 let row_limits = self
                     .relational_row_live_capture_limits()
                     .or_else(|| tracking.then(Default::default));
-                let staged = self
-                    .relational_state
-                    .stage_pending_transaction_with_primary_key_changes_and_row_capture_ref(
-                        &pending,
-                        hawdb_storage::relational::RelationalPendingStageOptions {
-                            limits: self.relational_mutation_limits,
-                            overflow_config: self.relational_overflow_config,
-                            index_capture_limits: index_limits,
-                            row_capture_limits: row_limits,
-                            primary_key_capture_limits: self
-                                .search_projection_primary_key_capture_limits,
-                            constraint_index: authoritative_index.as_ref().map(|index| {
-                                index as &dyn hawdb_storage::relational::RelationalConstraintIndex
-                            }),
-                            capture_mutation_rows: capture_relational_mutation_rows,
-                        },
-                    )
-                    .map_err(map_relational_staging_error)?;
-                staged_relational_state = Some(staged.state);
-                staged_relational_index_capture = staged.index_capture;
-                staged_relational_row_capture = staged.row_capture;
-                relational_mutation_outcomes = staged.mutation_outcomes;
-                let replay_access = staged.replay_access.filter(|_| {
-                    matches!(
-                        staged_relational_row_capture.as_ref(),
-                        Some(
-                            hawdb_storage::relational::RelationalRowChangeCapture::Captured { .. }
+                let can_fast_adopt = !capture_relational_mutation_rows
+                    && ops.is_empty()
+                    && authoritative_index.is_none()
+                    && index_limits.is_none()
+                    && row_limits.is_none()
+                    && !tracking
+                    && !self.relational_state.has_overflow_segments()
+                    && mvcc_read_epoch == Some(self.commit_epoch)
+                    && pre_staged_relational.as_ref().is_some_and(|pre| {
+                        pre.mutation_outcomes.len() == pending.len()
+                            && !pre.state.has_overflow_segments()
+                    });
+                if can_fast_adopt {
+                    let pre = pre_staged_relational
+                        .take()
+                        .expect("pre-staged relational state checked");
+                    let primary_key_changes =
+                        hawdb_storage::relational::capture_primary_key_changes_from_owned_keys(
+                            &self.relational_state,
+                            &pre.state,
+                            pre.changed_keys,
+                            self.search_projection_primary_key_capture_limits,
+                        );
+                    let encoded =
+                        hawdb_storage::relational::encode_relational_wal_batch_with_pending(
+                            next_commit_epoch,
+                            &pending,
+                            None,
+                            primary_key_changes,
                         )
-                    )
-                });
-                let encoded = hawdb_storage::relational::encode_relational_wal_batch_with_pending(
-                    next_commit_epoch,
-                    &pending,
-                    replay_access.as_ref(),
-                    staged.primary_key_changes,
-                )
-                .map_err(HawDBError::from_storage_error)?;
-                staged_relational_primary_key_changes = Some(encoded.primary_key_changes);
-                ops.push(WalOp::Relational {
-                    record: Arc::from(encoded.record),
-                });
-                if retain_on_live_headroom.is_some() {
-                    retained_pending_relational = Some(pending);
+                        .map_err(HawDBError::from_storage_error)?;
+                    staged_relational_state = Some(pre.state);
+                    relational_mutation_outcomes = pre.mutation_outcomes;
+                    staged_relational_primary_key_changes = Some(encoded.primary_key_changes);
+                    ops.push(WalOp::Relational {
+                        record: Arc::from(encoded.record),
+                    });
+                    if retain_on_live_headroom.is_some() {
+                        retained_pending_relational = Some(pending);
+                    }
+                } else {
+                    let staged = self
+                        .relational_state
+                        .stage_pending_transaction_with_primary_key_changes_and_row_capture_ref(
+                            &pending,
+                            hawdb_storage::relational::RelationalPendingStageOptions {
+                                limits: self.relational_mutation_limits,
+                                overflow_config: self.relational_overflow_config,
+                                index_capture_limits: index_limits,
+                                row_capture_limits: row_limits,
+                                primary_key_capture_limits: self
+                                    .search_projection_primary_key_capture_limits,
+                                constraint_index: authoritative_index.as_ref().map(|index| {
+                                    index as &dyn hawdb_storage::relational::RelationalConstraintIndex
+                                }),
+                                capture_mutation_rows: capture_relational_mutation_rows,
+                            },
+                        )
+                        .map_err(map_relational_staging_error)?;
+                    staged_relational_state = Some(staged.state);
+                    staged_relational_index_capture = staged.index_capture;
+                    staged_relational_row_capture = staged.row_capture;
+                    relational_mutation_outcomes = staged.mutation_outcomes;
+                    let replay_access = staged.replay_access.filter(|_| {
+                        matches!(
+                            staged_relational_row_capture.as_ref(),
+                            Some(
+                                hawdb_storage::relational::RelationalRowChangeCapture::Captured { .. }
+                            )
+                        )
+                    });
+                    let encoded =
+                        hawdb_storage::relational::encode_relational_wal_batch_with_pending(
+                            next_commit_epoch,
+                            &pending,
+                            replay_access.as_ref(),
+                            staged.primary_key_changes,
+                        )
+                        .map_err(HawDBError::from_storage_error)?;
+                    staged_relational_primary_key_changes = Some(encoded.primary_key_changes);
+                    ops.push(WalOp::Relational {
+                        record: Arc::from(encoded.record),
+                    });
+                    if retain_on_live_headroom.is_some() {
+                        retained_pending_relational = Some(pending);
+                        retained_pre_staged_relational = pre_staged_relational.take();
+                    }
                 }
             }
         } else if let Some(transaction) =
@@ -874,6 +925,7 @@ impl GraphStore {
                 rows,
                 relational: retained_relational,
                 pending_relational: retained_pending_relational,
+                pre_staged_relational: retained_pre_staged_relational,
                 append: retained_append,
             });
             return Err(error);
@@ -1540,7 +1592,7 @@ impl GraphStore {
         for relationship in relationship_changes.values().flatten() {
             validate_relationship_record_constraints(catalog, relationship)?;
         }
-        if wal_ops_touched_records(ops).is_none() {
+        if !wal_ops_are_pure_data(ops) {
             self.validate_out_of_core_ddl_constraints(
                 catalog,
                 &node_changes,
@@ -3333,7 +3385,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                             );
                         }
                     } else {
-                        if store.relationship_owned(id)?.is_none() {
+                        if !relationship_exists_for_update(store, id)? {
                             return Err(HawDBError::Storage(format!(
                                 "relationship {} disappeared during property update",
                                 id.0
@@ -3586,7 +3638,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         )?;
         let mut committed_ids = Vec::new();
         for id in &ids {
-            if store.node_owned(*id)?.is_some() {
+            if store.contains_node(*id)? {
                 committed_ids.push(*id);
             }
         }
@@ -5814,6 +5866,28 @@ fn map_append_staging_error(error: hawdb_storage::append_table::AppendTableError
     }
 }
 
+/// Checks relationship visibility without cloning resident properties or
+/// decoding canonical property maps.
+fn relationship_exists_for_update(store: &GraphStore, id: RelId) -> Result<bool> {
+    ensure_graph_read_flags_usable(&store.integrity_poisoned, &store.post_wal_apply_poisoned)?;
+    if store.relationship_tombstones.contains(&id) {
+        return Ok(false);
+    }
+    if store.relationships.contains_key(&id) {
+        return Ok(true);
+    }
+    store
+        .canonical_base
+        .as_ref()
+        .map(|reader| {
+            reader
+                .relationship_identity(id)
+                .map_err(canonical_segment_error)
+        })
+        .transpose()
+        .map(|found| found.flatten().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6748,5 +6822,110 @@ mod tests {
         assert!(collect_relational_version_writes(&mut byte_bounded, &dup_tx, &state).is_err());
         assert!(byte_bounded.is_empty());
         assert_eq!(byte_bounded.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn graph_commit_existence_checks_skip_large_property_clones() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-graph-commit-exists-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+        let big = "y".repeat(64 * 1024);
+        let src = store
+            .create_node(&mut catalog, "Src", BTreeMap::new())
+            .unwrap();
+        let dst = store
+            .create_node(
+                &mut catalog,
+                "Dst",
+                BTreeMap::from([("payload".into(), Value::String(big.clone()))]),
+            )
+            .unwrap();
+        let rel = store
+            .create_relationship(
+                &mut catalog,
+                src,
+                dst,
+                "LINK",
+                BTreeMap::from([("payload".into(), Value::String(big))]),
+            )
+            .unwrap();
+
+        // Resident relationship existence check skips cloning the 64 KiB payload.
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let res_stats = obs.finish_stats();
+        assert_eq!(
+            res_stats.allocations, 0,
+            "resident check allocated: {res_stats:?}"
+        );
+        assert!(!relationship_exists_for_update(&store, RelId(999_999)).unwrap());
+
+        // Out-of-core canonical relationship check skips decoding the 64 KiB property map
+        // compared to relationship_owned (only reading the cached segment buffer once).
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.is_out_of_core());
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let ooc_exists_stats = obs.finish_stats();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(store.relationship_owned(rel).unwrap().is_some());
+        let ooc_owned_stats = obs.finish_stats();
+        assert!(
+            ooc_exists_stats.allocations < ooc_owned_stats.allocations
+                && ooc_exists_stats.allocated_bytes + 64 * 1024 <= ooc_owned_stats.allocated_bytes,
+            "ooc check did not skip 64 KiB property decode: exists={ooc_exists_stats:?} owned={ooc_owned_stats:?}"
+        );
+
+        // Missing relationship still fails with the exact update error.
+        let err = store
+            .commit_mutations(
+                &mut catalog,
+                vec![GraphMutation::SetEntityProperties(vec![
+                    EntityPropertyUpdate {
+                        entity: MutationEntity::Relationship(RelId(999_999)),
+                        assignments: vec![("k".into(), Value::Int(1))],
+                    },
+                ])],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does not exist") || err.contains("disappeared"),
+            "unexpected error: {err}"
+        );
+
+        // Tombstoned relationship reports absent.
+        store
+            .commit_mutations(
+                &mut catalog,
+                vec![GraphMutation::DeleteRelationshipTargetNodes(
+                    RelationshipTargetNodeDelete {
+                        source_label: "Src".into(),
+                        source_filter: None,
+                        rel_type: "LINK".into(),
+                        rel_filter: None,
+                        target_label: "Dst".into(),
+                        target_filter: None,
+                        detach: true,
+                    },
+                )],
+            )
+            .unwrap();
+        assert!(!relationship_exists_for_update(&store, rel).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

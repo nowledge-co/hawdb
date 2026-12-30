@@ -41,11 +41,41 @@ struct WindowCall {
 }
 
 struct BindingLayout<'a> {
-    table: &'a str,
-    qualifier: &'a str,
-    schema: &'a RelationalTableSchema,
+    meta: BindingMeta<'a>,
     start_col: usize,
-    col_count: usize,
+}
+
+fn binding_layouts<'a>(
+    select: &'a SelectStatement,
+    state: &'a RelationalState,
+) -> Result<(Vec<BindingLayout<'a>>, usize)> {
+    let sources = select
+        .from
+        .iter()
+        .map(|from| (&from.name, select.from_alias.as_deref()))
+        .chain(
+            select
+                .joins
+                .iter()
+                .map(|join| (&join.table.name, join.alias.as_deref())),
+        );
+    let mut layouts = Vec::new();
+    let mut next_col = 0;
+    for (idx, (name, alias)) in sources.enumerate() {
+        let schema = state
+            .table_schema(name)
+            .ok_or_else(|| HawDBError::Semantic(format!("unknown relational table {name}")))?;
+        layouts.push(BindingLayout {
+            meta: BindingMeta {
+                binding: BindingId::new(u32::try_from(idx).expect("binding index fits u32")),
+                qualifier: alias.unwrap_or(name),
+                schema,
+            },
+            start_col: next_col,
+        });
+        next_col += schema.columns.len();
+    }
+    Ok((layouts, next_col))
 }
 
 fn rewrite_window_expression(expr: &SqlExpression, calls: &mut Vec<WindowCall>) -> SqlExpression {
@@ -479,27 +509,21 @@ fn make_read_row(values: Vec<RelationalValue>) -> RelationalReadRow {
 fn build_bound_row<'a>(
     layouts: &'a [BindingLayout<'a>],
     rows_for_index: &[RelationalReadRow],
-    window_schema: Option<&'a RelationalTableSchema>,
-    window_row: Option<RelationalReadRow>,
+    window: Option<(&'a BindingMeta<'a>, RelationalReadRow)>,
 ) -> BoundRow<'a> {
-    let mut bindings = Vec::with_capacity(layouts.len() + usize::from(window_schema.is_some()));
+    let mut bindings =
+        BoundRowBindings::with_capacity(layouts.len() + usize::from(window.is_some()));
     for (idx, layout) in layouts.iter().enumerate() {
-        bindings.push(Binding {
-            binding: BindingId::new(u32::try_from(idx).expect("binding index fits u32")),
-            table: layout.table,
-            qualifier: layout.qualifier,
-            schema: layout.schema,
-            row: rows_for_index.get(idx).cloned(),
-        });
+        bindings.push(Binding::new(
+            &layout.meta,
+            rows_for_index
+                .get(idx)
+                .cloned()
+                .map(RelationalRowSource::Owned),
+        ));
     }
-    if let Some(win_schema) = window_schema {
-        bindings.push(Binding {
-            binding: BindingId::new(u32::try_from(layouts.len()).expect("binding index fits u32")),
-            table: WINDOW_BINDING_NAME,
-            qualifier: WINDOW_BINDING_NAME,
-            schema: win_schema,
-            row: window_row,
-        });
+    if let Some((meta, row)) = window {
+        bindings.push(Binding::new(meta, Some(RelationalRowSource::Owned(row))));
     }
     BoundRow { bindings }
 }
@@ -548,8 +572,8 @@ fn validate_column_ref(
         }
         let mut matched = 0usize;
         for layout in layouts {
-            if layout.qualifier == qualifier || layout.table == qualifier {
-                if layout.schema.column_position(&col.name).is_some() {
+            if layout.meta.qualifier == qualifier || layout.meta.table() == qualifier {
+                if layout.meta.schema.column_position(&col.name).is_some() {
                     matched += 1;
                 } else {
                     return Err(HawDBError::Semantic(format!(
@@ -575,7 +599,7 @@ fn validate_column_ref(
     }
     let mut matched = 0usize;
     for layout in layouts {
-        if layout.schema.column_position(&col.name).is_some() {
+        if layout.meta.schema.column_position(&col.name).is_some() {
             matched += 1;
         }
     }
@@ -718,7 +742,7 @@ fn evaluate_window_call(
     if !call.window.partition_by.is_empty() {
         for row_bindings in input_rows {
             hawdb_executor::pipeline::runtime_checkpoint(task)?;
-            let bound = build_bound_row(layouts, row_bindings, None, None);
+            let bound = build_bound_row(layouts, row_bindings, None);
             let mut key = Vec::with_capacity(call.window.partition_by.len());
             for expr in &call.window.partition_by {
                 let val = evaluate_projection_expression(expr, &bound, parameters)?;
@@ -742,7 +766,7 @@ fn evaluate_window_call(
     if !call.window.order_by.is_empty() {
         for row_bindings in input_rows {
             hawdb_executor::pipeline::runtime_checkpoint(task)?;
-            let bound = build_bound_row(layouts, row_bindings, None, None);
+            let bound = build_bound_row(layouts, row_bindings, None);
             let mut key = Vec::with_capacity(call.window.order_by.len());
             for item in &call.window.order_by {
                 let val = evaluate_projection_expression(&item.expression, &bound, parameters)?;
@@ -914,7 +938,7 @@ fn evaluate_window_call(
                 for (pos, &row_idx) in part.iter().enumerate() {
                     hawdb_executor::pipeline::runtime_checkpoint(task)?;
                     let offset = if let Some(offset_expr) = call.arguments.get(1) {
-                        let bound = build_bound_row(layouts, &input_rows[row_idx], None, None);
+                        let bound = build_bound_row(layouts, &input_rows[row_idx], None);
                         match evaluate_projection_expression(offset_expr, &bound, parameters)? {
                             RelationalValue::BigInt(v) => Some(v),
                             RelationalValue::Null => None,
@@ -947,7 +971,7 @@ fn evaluate_window_call(
                             cached.clone()
                         } else {
                             let target_bound =
-                                build_bound_row(layouts, &input_rows[target_row_idx], None, None);
+                                build_bound_row(layouts, &input_rows[target_row_idx], None);
                             let evaluated = evaluate_projection_expression(
                                 &call.arguments[0],
                                 &target_bound,
@@ -965,7 +989,7 @@ fn evaluate_window_call(
                         };
                         results[row_idx] = val;
                     } else if let Some(default_expr) = call.arguments.get(2) {
-                        let bound = build_bound_row(layouts, &input_rows[row_idx], None, None);
+                        let bound = build_bound_row(layouts, &input_rows[row_idx], None);
                         let raw_default =
                             evaluate_projection_expression(default_expr, &bound, parameters)?;
                         let resolved = if observed_val_type.is_some() {
@@ -1054,39 +1078,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
         resources.execution_memory.blocking_operator_bytes,
     );
 
-    // Build layout for all FROM + JOIN relations
-    let mut layouts = Vec::new();
-    let mut next_col = 0usize;
-    if let Some(from) = &select.from {
-        let schema = state.table_schema(&from.name).ok_or_else(|| {
-            HawDBError::Semantic(format!("unknown relational table {}", from.name))
-        })?;
-        let qualifier = select.from_alias.as_deref().unwrap_or(from.name.as_str());
-        let col_count = schema.columns.len();
-        layouts.push(BindingLayout {
-            table: from.name.as_str(),
-            qualifier,
-            schema,
-            start_col: next_col,
-            col_count,
-        });
-        next_col += col_count;
-    }
-    for join in &select.joins {
-        let schema = state.table_schema(&join.table.name).ok_or_else(|| {
-            HawDBError::Semantic(format!("unknown relational table {}", join.table.name))
-        })?;
-        let qualifier = join.alias.as_deref().unwrap_or(join.table.name.as_str());
-        let col_count = schema.columns.len();
-        layouts.push(BindingLayout {
-            table: join.table.name.as_str(),
-            qualifier,
-            schema,
-            start_col: next_col,
-            col_count,
-        });
-        next_col += col_count;
-    }
+    let (layouts, next_col) = binding_layouts(select, state)?;
 
     // Build virtual window schema
     let mut win_columns = Vec::with_capacity(calls.len());
@@ -1132,7 +1124,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
     ) = if select.from.is_none() {
         let qualifies = match subquery_filter {
             Some(filter) => filter.matches(&BoundRow {
-                bindings: Vec::new(),
+                bindings: BoundRowBindings::new(),
             })?,
             None => true,
         };
@@ -1148,10 +1140,10 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
         let mut base_projection = Vec::with_capacity(next_col);
         let mut col_idx = 0usize;
         for layout in &layouts {
-            for column in &layout.schema.columns {
+            for column in &layout.meta.schema.columns {
                 base_projection.push(SelectProjection::Expression {
                     expression: hawdb_sql::Expr::column(SqlColumnRef {
-                        qualifier: Some(layout.qualifier.to_owned()),
+                        qualifier: Some(layout.meta.qualifier.to_owned()),
                         name: column.name.clone(),
                     }),
                     alias: Some(format!("__hawdb_base_{col_idx}")),
@@ -1198,8 +1190,9 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
             let mut per_binding = Vec::with_capacity(layouts.len());
             let mut row_bytes = 256usize;
             for layout in &layouts {
-                let mut values = Vec::with_capacity(layout.col_count);
-                for (offset_in_layout, col_schema) in layout.schema.columns.iter().enumerate() {
+                let mut values = Vec::with_capacity(layout.meta.schema.columns.len());
+                for (offset_in_layout, col_schema) in layout.meta.schema.columns.iter().enumerate()
+                {
                     let raw = &row_values[layout.start_col + offset_in_layout];
                     let rel = if matches!(raw, Value::Null) {
                         RelationalValue::Null
@@ -1237,6 +1230,11 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
         per_call_results.push(col_values);
     }
 
+    let window_meta = BindingMeta {
+        binding: BindingId::new(u32::try_from(layouts.len()).expect("binding index fits u32")),
+        qualifier: WINDOW_BINDING_NAME,
+        schema: &window_schema,
+    };
     // Step 3: Project outer_projection + sort keys onto rows (charged to `projected_memory`
     // before pushing, and kept alive inside `WindowRowsSource` until drained).
     let n = input_rows.len();
@@ -1249,7 +1247,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
             .map(|(col, _)| col[row_idx].clone())
             .collect();
         let win_row = make_read_row(win_values);
-        let bound = build_bound_row(&layouts, row_bindings, Some(&window_schema), Some(win_row));
+        let bound = build_bound_row(&layouts, row_bindings, Some((&window_meta, win_row)));
         let mut projected = project_bound_row(&bound, &outer_select.projection, parameters)?;
         add_relational_order_keys(&outer_select, &bound, &mut projected)?;
         projected_memory.grow(row_memory_bytes(&projected))?;
@@ -1421,37 +1419,7 @@ pub(super) fn explain_window_select<R: RelationalQueryStoreReader>(
 
     // Validate all column/window bindings even for non-ANALYZE EXPLAIN
     if !analyze {
-        let mut layouts = Vec::new();
-        let mut next_col = 0usize;
-        if let Some(from) = &select.from {
-            let schema = state.table_schema(&from.name).ok_or_else(|| {
-                HawDBError::Semantic(format!("unknown relational table {}", from.name))
-            })?;
-            let qualifier = select.from_alias.as_deref().unwrap_or(from.name.as_str());
-            layouts.push(BindingLayout {
-                table: from.name.as_str(),
-                qualifier,
-                schema,
-                start_col: next_col,
-                col_count: schema.columns.len(),
-            });
-            next_col += schema.columns.len();
-        }
-        for join in &select.joins {
-            let schema = state.table_schema(&join.table.name).ok_or_else(|| {
-                HawDBError::Semantic(format!("unknown relational table {}", join.table.name))
-            })?;
-            let qualifier = join.alias.as_deref().unwrap_or(join.table.name.as_str());
-            layouts.push(BindingLayout {
-                table: join.table.name.as_str(),
-                qualifier,
-                schema,
-                start_col: next_col,
-                col_count: schema.columns.len(),
-            });
-            next_col += schema.columns.len();
-        }
-        let _ = next_col;
+        let (layouts, _) = binding_layouts(select, state)?;
         let mut win_columns = Vec::with_capacity(calls.len());
         for call in &calls {
             let scalar_type = infer_window_column_type(call, select, parameters, state)?;

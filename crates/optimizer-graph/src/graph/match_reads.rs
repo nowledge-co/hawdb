@@ -76,60 +76,75 @@ struct Demand(BTreeMap<String, Need>);
 
 impl Demand {
     fn whole(&mut self, variable: &str) {
-        self.0.insert(variable.to_string(), Need::Whole);
+        if let Some(need) = self.0.get_mut(variable) {
+            *need = Need::Whole;
+        } else {
+            self.0.insert(variable.to_string(), Need::Whole);
+        }
     }
 
     fn identity(&mut self, variable: &str) {
-        let need = self
-            .0
-            .entry(variable.to_string())
-            .or_insert_with(|| Need::Properties(BTreeSet::new()));
-        if matches!(need, Need::PathLengthOnly | Need::PathNodeProperties(_)) {
-            *need = Need::Whole;
+        if let Some(need) = self.0.get_mut(variable) {
+            if matches!(need, Need::PathLengthOnly | Need::PathNodeProperties(_)) {
+                *need = Need::Whole;
+            }
+            return;
         }
+        self.0
+            .insert(variable.to_string(), Need::Properties(BTreeSet::new()));
     }
 
     fn property(&mut self, variable: &str, property: &str) {
-        let need = self
-            .0
-            .entry(variable.to_string())
-            .or_insert_with(|| Need::Properties(BTreeSet::new()));
-        match need {
-            Need::Properties(properties) => {
-                properties.insert(property.to_string());
+        if let Some(need) = self.0.get_mut(variable) {
+            match need {
+                Need::Properties(properties) => {
+                    if !properties.contains(property) {
+                        properties.insert(property.to_string());
+                    }
+                }
+                Need::PathLengthOnly | Need::PathNodeProperties(_) => {
+                    *need = Need::Whole;
+                }
+                Need::Whole => {}
             }
-            Need::PathLengthOnly | Need::PathNodeProperties(_) => {
-                *need = Need::Whole;
-            }
-            Need::Whole => {}
+            return;
         }
+        self.0.insert(
+            variable.to_string(),
+            Need::Properties(BTreeSet::from([property.to_string()])),
+        );
     }
 
     fn path_length(&mut self, variable: &str) {
-        let need = self
-            .0
-            .entry(variable.to_string())
-            .or_insert(Need::PathLengthOnly);
-        if matches!(need, Need::Properties(_)) {
-            *need = Need::Whole;
+        if let Some(need) = self.0.get_mut(variable) {
+            if matches!(need, Need::Properties(_)) {
+                *need = Need::Whole;
+            }
+            return;
         }
+        self.0.insert(variable.to_string(), Need::PathLengthOnly);
     }
 
     fn path_node_property(&mut self, variable: &str, property: &str) {
-        let need = self
-            .0
-            .entry(variable.to_string())
-            .or_insert_with(|| Need::PathNodeProperties(BTreeSet::new()));
-        match need {
-            Need::PathNodeProperties(properties) => {
-                properties.insert(property.to_string());
+        if let Some(need) = self.0.get_mut(variable) {
+            match need {
+                Need::PathNodeProperties(properties) => {
+                    if !properties.contains(property) {
+                        properties.insert(property.to_string());
+                    }
+                }
+                Need::PathLengthOnly => {
+                    *need = Need::PathNodeProperties(BTreeSet::from([property.to_string()]));
+                }
+                Need::Properties(_) => *need = Need::Whole,
+                Need::Whole => {}
             }
-            Need::PathLengthOnly => {
-                *need = Need::PathNodeProperties(BTreeSet::from([property.to_string()]));
-            }
-            Need::Properties(_) => *need = Need::Whole,
-            Need::Whole => {}
+            return;
         }
+        self.0.insert(
+            variable.to_string(),
+            Need::PathNodeProperties(BTreeSet::from([property.to_string()])),
+        );
     }
 
     fn merge_need(&mut self, variable: &str, need: &Need) {
@@ -163,6 +178,25 @@ impl Demand {
             Some(Need::Whole | Need::PathLengthOnly | Need::PathNodeProperties(_)) => None,
         }
     }
+
+    fn take_projection(&mut self, variable: &str) -> Option<BTreeSet<String>> {
+        match self.0.remove(variable) {
+            None => Some(BTreeSet::new()),
+            Some(Need::Properties(properties)) => Some(properties),
+            Some(Need::Whole | Need::PathLengthOnly | Need::PathNodeProperties(_)) => None,
+        }
+    }
+}
+
+fn format_props(props: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    for (index, prop) in props.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(prop);
+    }
+    out
 }
 
 /// Fills `projected_nodes` for every `GraphMatchExec` the analysis reaches,
@@ -371,7 +405,7 @@ fn project(
         }
         PhysicalPlan::GraphMatchExec { program, input } => {
             let (program, mut input_demand) =
-                project_program(program, &demand, compared, &mut walk.projected);
+                project_program(program, demand, compared, &mut walk.projected);
             // Imports read their columns from the input row.
             for import in &program.imports {
                 input_demand.identity(&import.column);
@@ -416,53 +450,11 @@ fn project(
 /// demand on its input rows.
 fn project_program(
     mut program: GraphMatchProgram,
-    demand: &Demand,
+    mut total: Demand,
     compared: bool,
     projected: &mut Vec<String>,
 ) -> (GraphMatchProgram, Demand) {
-    let own = program_demand(&program);
-    // The program clears introduced names and re-reads imports, so neither
-    // reaches its input.
-    let bound = program
-        .introduced
-        .iter()
-        .chain(program.imports.iter().map(|import| &import.variable))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut nodes = program
-        .imports
-        .iter()
-        .filter(|import| import.kind == GraphEntityKind::Node)
-        .map(|import| import.variable.clone())
-        .collect::<BTreeSet<_>>();
-    let mut relationships = BTreeSet::new();
-    for step in &program.steps {
-        match step {
-            GraphMatchStep::Node(node) => nodes.insert(node.variable.clone()),
-            GraphMatchStep::Expand {
-                relationship,
-                target,
-                min_hops,
-                max_hops,
-                ..
-            } => {
-                if let Some(relationship) = relationship
-                    && *min_hops == 1
-                    && *max_hops == 1
-                {
-                    relationships.insert(relationship.clone());
-                }
-                nodes.insert(target.variable.clone())
-            }
-            GraphMatchStep::ShortestPath(_) => false,
-        };
-    }
-    // An imported relationship is re-read in full when the program starts.
-    for import in &program.imports {
-        relationships.remove(&import.variable);
-    }
-    let mut total = demand.clone();
-    total.merge(&own);
+    record_program_demand(&program, &mut total);
     let mut projected_relationships = BTreeMap::new();
     for step in &mut program.steps {
         if let GraphMatchStep::Expand {
@@ -478,10 +470,10 @@ fn project_program(
             ..
         } = step
         {
-            let path_live = if let Some(path_var) = path_variable.clone() {
-                if !compared && !total.0.contains_key(&path_var) {
-                    *path_variable = None;
+            let path_live = if let Some(path_var) = path_variable.as_deref() {
+                if !compared && !total.0.contains_key(path_var) {
                     projected.push(format!("demoted path {path_var}"));
+                    *path_variable = None;
                     false
                 } else {
                     total.whole(source);
@@ -507,11 +499,8 @@ fn project_program(
                     if let Some(hp) = hop_predicate {
                         self::predicate(hp, &mut hop_demand);
                     }
-                    if let Some(props) = hop_demand.projection(rel_var) {
-                        projected.push(format!(
-                            "relationship {rel_var}[{}]",
-                            props.iter().cloned().collect::<Vec<_>>().join(",")
-                        ));
+                    if let Some(props) = hop_demand.take_projection(rel_var) {
+                        projected.push(format!("relationship {rel_var}[{}]", format_props(&props)));
                         projected_relationships.insert(rel_var.clone(), props);
                     }
                 }
@@ -525,72 +514,116 @@ fn project_program(
                     projected.push(format!("path {}[length]", step.path));
                 }
                 Some(Need::PathNodeProperties(properties)) => {
-                    step.projection =
-                        ShortestPathProjectionMode::NodeProperties(properties.clone());
                     projected.push(format!(
                         "path {}[nodes:{}]",
                         step.path,
-                        properties.iter().cloned().collect::<Vec<_>>().join(",")
+                        format_props(properties)
                     ));
+                    step.projection =
+                        ShortestPathProjectionMode::NodeProperties(properties.clone());
                 }
                 Some(Need::Whole | Need::Properties(_)) => {}
             }
         }
     }
+    // The program clears introduced names and re-reads imports, so neither
+    // reaches its input. Borrow variable names without cloning them into sets.
+    let bound = program
+        .introduced
+        .iter()
+        .chain(program.imports.iter().map(|import| &import.variable))
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let mut nodes = program
+        .imports
+        .iter()
+        .filter(|import| import.kind == GraphEntityKind::Node)
+        .map(|import| import.variable.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut relationships = BTreeSet::new();
+    for step in &program.steps {
+        match step {
+            GraphMatchStep::Node(node) => {
+                nodes.insert(node.variable.as_str());
+            }
+            GraphMatchStep::Expand {
+                relationship,
+                target,
+                min_hops,
+                max_hops,
+                ..
+            } => {
+                if let Some(relationship) = relationship
+                    && *min_hops == 1
+                    && *max_hops == 1
+                {
+                    relationships.insert(relationship.as_str());
+                }
+                nodes.insert(target.variable.as_str());
+            }
+            GraphMatchStep::ShortestPath(_) => {}
+        }
+    }
+    // An imported relationship is re-read in full when the program starts.
+    for import in &program.imports {
+        relationships.remove(import.variable.as_str());
+    }
     let mut projected_nodes = BTreeMap::new();
-    for variable in nodes.iter().filter(|variable| bound.contains(*variable)) {
-        if let Some(properties) = total.projection(variable) {
+    for variable in nodes
+        .iter()
+        .copied()
+        .filter(|variable| bound.contains(variable))
+    {
+        let props = if relationships.contains(variable) {
+            total.projection(variable)
+        } else {
+            total.take_projection(variable)
+        };
+        if let Some(properties) = props {
+            projected.push(format!("{variable}[{}]", format_props(&properties)));
+            projected_nodes.insert(variable.to_string(), properties);
+        }
+    }
+    for variable in relationships
+        .iter()
+        .copied()
+        .filter(|variable| bound.contains(variable))
+    {
+        if let Some(properties) = total.take_projection(variable) {
             projected.push(format!(
-                "{variable}[{}]",
-                properties.iter().cloned().collect::<Vec<_>>().join(",")
+                "relationship {variable}[{}]",
+                format_props(&properties)
             ));
-            projected_nodes.insert(variable.clone(), properties);
+            projected_relationships.insert(variable.to_string(), properties);
         }
     }
     program.projected_nodes = projected_nodes;
-    for variable in relationships
-        .iter()
-        .filter(|variable| bound.contains(*variable))
-    {
-        if let Some(properties) = total.projection(variable) {
-            projected.push(format!(
-                "relationship {variable}[{}]",
-                properties.iter().cloned().collect::<Vec<_>>().join(",")
-            ));
-            projected_relationships.insert(variable.clone(), properties);
-        }
-    }
     program.projected_relationships = projected_relationships;
     // Seeded branches bind the same variables; their seeks and guards read
-    // only properties in the program's own demand, merged below.
+    // only properties in the program's own demand, merged above.
     for branch in &mut program.seeded_union {
         branch.projected_nodes = program.projected_nodes.clone();
         branch.projected_relationships = program.projected_relationships.clone();
     }
     // A variable bound by the input keeps the demand of both the program and
     // the operators above it.
-    let input = Demand(
-        total
-            .0
-            .into_iter()
-            .filter(|(variable, _)| !bound.contains(variable))
-            .collect(),
-    );
-    (program, input)
+    total
+        .0
+        .retain(|variable, _| !bound.contains(variable.as_str()));
+    (program, total)
 }
 
-/// What the program's own steps and predicate read.
-fn program_demand(program: &GraphMatchProgram) -> Demand {
+/// Records what the program's own steps and predicate read directly into `demand`.
+fn record_program_demand(program: &GraphMatchProgram, demand: &mut Demand) {
     fn node(node: &GraphMatchNode, demand: &mut Demand) {
         demand.identity(&node.variable);
         for property in node.properties.keys() {
             demand.property(&node.variable, property);
         }
     }
-    let mut demand = Demand::default();
     for step in &program.steps {
         match step {
-            GraphMatchStep::Node(pattern) => node(pattern, &mut demand),
+            GraphMatchStep::Node(pattern) => node(pattern, demand),
             GraphMatchStep::Expand {
                 source,
                 relationship,
@@ -621,10 +654,10 @@ fn program_demand(program: &GraphMatchProgram) -> Demand {
                         }
                     }
                     if let Some(hp) = hop_predicate {
-                        self::predicate(hp, &mut demand);
+                        self::predicate(hp, demand);
                     }
                 }
-                node(target, &mut demand);
+                node(target, demand);
             }
             // Endpoints are compared by id; path consumption comes from
             // `program.predicate` and operators above.
@@ -635,12 +668,11 @@ fn program_demand(program: &GraphMatchProgram) -> Demand {
         }
     }
     if let Some(predicate) = &program.predicate {
-        self::predicate(predicate, &mut demand);
+        self::predicate(predicate, demand);
     }
     for branch in &program.seeded_union {
-        demand.merge(&program_demand(branch));
+        record_program_demand(branch, demand);
     }
-    demand
 }
 
 fn sort_items(items: &[SortItem], demand: &mut Demand) {

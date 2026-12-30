@@ -2052,3 +2052,151 @@ fn search_scratch_is_reused_bounded_and_isolated_on_error_cancel_capture_and_poi
         .unwrap();
     assert!(!degraded.batch.candidates.is_empty());
 }
+
+#[test]
+fn dirty_excluded_bitmap_handles_updates_deletes_embedding_removal_inserts_and_all_dirty() {
+    let count = 200usize;
+    let dim = 8usize;
+    let make_vec = |seed: usize| -> Vec<f32> {
+        (0..dim)
+            .map(|d| ((seed as f32 * 0.19) + (d as f32 * 0.71)).sin())
+            .collect()
+    };
+    let mut index = SearchIndex::in_memory();
+    for id in 0..count {
+        index.upsert(document(id, Some(make_vec(id)))).unwrap();
+    }
+    let query = make_vec(999);
+    let exec_opts = VectorSearchExecutionOptions::default();
+    // Warm the resident graph projection.
+    let _ = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+
+    // 1. Insert-only dirty state (excluded_count == 0) must keep all clean docs + score insert.
+    let mut inserted = document(count, Some(query.clone()));
+    inserted.id = format!("{count:04}");
+    index.upsert(inserted).unwrap();
+    let after_insert = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(after_insert.batch.candidates[0].id, format!("{count:04}"));
+
+    // 2. Mixed updates, delete, and embedding removal must never return retracted or deleted IDs.
+    let mut updated = document(3, Some(query.clone()));
+    updated.id = "0003".into();
+    index.upsert(updated).unwrap();
+    index.delete("0005");
+    index.upsert(document(7, None)).unwrap();
+    let mixed = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            12,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(mixed
+        .batch
+        .candidates
+        .iter()
+        .all(|c| c.id != "0005" && c.id != "0007"));
+    assert!(mixed.batch.candidates.iter().any(|c| c.id == "0003"));
+    assert!(mixed
+        .batch
+        .candidates
+        .iter()
+        .any(|c| c.id == format!("{count:04}")));
+    assert!(mixed.batch.candidates.windows(2).all(|pair| {
+        pair[0].score > pair[1].score
+            || (pair[0].score == pair[1].score && pair[0].id <= pair[1].id)
+    }));
+
+    // 3. Filtered subset query falls back to allowlist cleanly and keeps only matching docs.
+    let filtered_docs: Vec<&SearchDocument> = index
+        .documents
+        .values()
+        .filter(|doc| doc.metadata.get("group").map(String::as_str) == Some("even"))
+        .collect();
+    let filtered_out = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::Filtered(&filtered_docs),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(filtered_out.batch.candidates.iter().all(|c| {
+        index
+            .documents
+            .get(&c.id)
+            .and_then(|d| d.metadata.get("group"))
+            .map(String::as_str)
+            == Some("even")
+    }));
+
+    // 4. High dirty ratio (>50%) falls back cleanly.
+    for id in (0..count).step_by(2).chain((1..count).step_by(4)) {
+        index
+            .upsert(document(id, Some(make_vec(id + 500))))
+            .unwrap();
+    }
+    let high_dirty = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(high_dirty.batch.candidates.len(), 10);
+
+    // 5. 100% dirty (all original ordinals retracted) scores live overlay only.
+    for id in 0..count {
+        index
+            .upsert(document(id, Some(make_vec(id + 1000))))
+            .unwrap();
+    }
+    let all_dirty = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(all_dirty.batch.candidates.len(), 10);
+    assert!(all_dirty
+        .batch
+        .candidates
+        .iter()
+        .all(|c| index.documents.contains_key(&c.id)));
+}

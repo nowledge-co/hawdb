@@ -243,7 +243,7 @@ fn cached(
         }),
     };
     let value = Arc::new(CachedPlan {
-        physical_template,
+        physical_template: Arc::new(physical_template),
         output_columns: output_schema::logical_output_columns(parameterized.logical(), false)
             .map(Arc::from),
         trace,
@@ -355,7 +355,7 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
         });
         let mut field = String::with_capacity(1024);
         field.push_str("temporal");
-        Arc::get_mut(&mut value).unwrap().physical_template = PhysicalPlan::ProjectExec {
+        Arc::get_mut(&mut value).unwrap().physical_template = Arc::new(PhysicalPlan::ProjectExec {
             items: vec![Projection {
                 name: "temporal".into(),
                 expression: ProjectionExpression::PropertyAccess {
@@ -367,7 +367,7 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
                 },
             }],
             input: Box::new(PhysicalPlan::EmptyExec),
-        };
+        });
         let charge = key
             .retained_heap_bytes()
             .unwrap()
@@ -453,13 +453,13 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
             },
         })
         .collect();
-        Arc::get_mut(&mut value).unwrap().physical_template = PhysicalPlan::ProjectExec {
+        Arc::get_mut(&mut value).unwrap().physical_template = Arc::new(PhysicalPlan::ProjectExec {
             items,
             input: Box::new(PhysicalPlan::GraphMatchExec {
                 program,
                 input: None,
             }),
-        };
+        });
         let charge = key
             .retained_heap_bytes()
             .unwrap()

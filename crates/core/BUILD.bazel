@@ -32,3 +32,12 @@ rust_test(
     deps = all_crate_deps(normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
 )
+
+rust_test(
+    name = "hawdb_core_catalog_lookup_allocations_test",
+    size = "small",
+    srcs = ["tests/catalog_lookup_allocations.rs"],
+    crate_root = "tests/catalog_lookup_allocations.rs",
+    edition = "2024",
+    deps = [":hawdb_core"],
+)
