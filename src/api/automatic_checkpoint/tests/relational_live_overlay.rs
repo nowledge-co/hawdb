@@ -262,7 +262,7 @@ fn strict_append_large_batch_scales_admission_triggers_soft_pressure_and_backs_u
         let mut rows = Vec::with_capacity(12);
         for i in 0..12i64 {
             let mut buf = vec![0u8; 1024 * 1024];
-            for chunk in buf.chunks_exact_mut(8) {
+            for chunk in buf.as_chunks_mut::<8>().0 {
                 rng = rng
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
