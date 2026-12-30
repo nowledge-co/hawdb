@@ -44,22 +44,30 @@ pub(super) fn place_graph_match_predicates(program: &mut GraphMatchProgram) -> O
     program.edge_predicates.clear();
     let end = program.steps.len();
     let (steps, edge) = {
-        let mut conjuncts = Vec::new();
-        conjunction_parts(program.predicate.as_ref()?, &mut conjuncts);
+        let predicate = program.predicate.as_ref()?;
         let bound_after = bound_after_steps(program);
-        let steps = conjuncts
-            .iter()
-            .map(|conjunct| conjunct_step(conjunct, &bound_after, end))
-            .collect::<Vec<_>>();
-        let edge = conjuncts
-            .iter()
-            .zip(&steps)
-            .enumerate()
-            .filter(|(_, (conjunct, step))| {
-                reads_only_relationship_of_step(conjunct, program, &bound_after, **step)
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
+        let mut steps = Vec::new();
+        let mut edge = Vec::new();
+        let mut single_buf = [predicate];
+        let mut conjuncts = Vec::new();
+        let parts: &[&Predicate] = if matches!(predicate, Predicate::And(_)) {
+            conjunction_parts(predicate, &mut conjuncts);
+            &conjuncts
+        } else {
+            single_buf[0] = predicate;
+            &single_buf
+        };
+        steps.reserve_exact(parts.len());
+        for (index, conjunct) in parts.iter().enumerate() {
+            // Compute variable dependencies once per conjunct for both step
+            // placement and single-hop relationship pushdown.
+            let names = hawdb_plan_cypher::predicate_variables(conjunct);
+            let step = conjunct_step(&names, &bound_after, end);
+            if reads_only_relationship_of_step(&names, program, &bound_after, step) {
+                edge.push(index);
+            }
+            steps.push(step);
+        }
         (steps, edge)
     };
     let placed = steps.iter().filter(|step| **step < end).count();
@@ -92,7 +100,7 @@ pub(super) fn place_graph_match_predicates(program: &mut GraphMatchProgram) -> O
 /// relationship variable that the one-hop step `step - 1` introduces.
 /// Constants and parameters are bound values, not names, so they qualify.
 fn reads_only_relationship_of_step(
-    conjunct: &Predicate,
+    names: &BTreeSet<String>,
     program: &GraphMatchProgram,
     bound_after: &BTreeMap<&str, usize>,
     step: usize,
@@ -112,8 +120,6 @@ fn reads_only_relationship_of_step(
     if bound_after.get(relationship.as_str()) != Some(&step) {
         return false;
     }
-    let mut names = BTreeSet::new();
-    predicate_names(conjunct, &mut names);
     names.len() == 1 && names.contains(relationship)
 }
 
@@ -145,51 +151,64 @@ fn flatten_conjunction(predicate: Predicate, output: &mut Vec<Predicate>) {
 /// which it is bound. Imports and variables bound before the clause are
 /// available before the first step and are absent from the map.
 fn bound_after_steps(program: &GraphMatchProgram) -> BTreeMap<&str, usize> {
-    let imported = program
-        .imports
-        .iter()
-        .map(|import| import.variable.as_str())
-        .collect::<BTreeSet<_>>();
-    let introduced = program
-        .introduced
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !imported.contains(name))
-        .collect::<BTreeSet<_>>();
     let mut bound = BTreeMap::new();
+    let imported_set = (program.imports.len() > 8).then(|| {
+        program
+            .imports
+            .iter()
+            .map(|import| import.variable.as_str())
+            .collect::<BTreeSet<_>>()
+    });
+    for name in &program.introduced {
+        let is_imported = match &imported_set {
+            Some(set) => set.contains(name.as_str()),
+            None => program
+                .imports
+                .iter()
+                .any(|import| import.variable == *name),
+        };
+        if !is_imported {
+            // An introduced name that no step binds stays `usize::MAX` so
+            // conjuncts that read it keep their end-of-match position.
+            bound.insert(name.as_str(), usize::MAX);
+        }
+    }
+    if bound.is_empty() {
+        return bound;
+    }
     for (index, step) in program.steps.iter().enumerate() {
-        let names: Vec<&str> = match step {
-            GraphMatchStep::Node(node) => vec![&node.variable],
+        let mut bind = |name: &str| {
+            if let Some(slot) = bound.get_mut(name)
+                && *slot == usize::MAX
+            {
+                *slot = index + 1;
+            }
+        };
+        match step {
+            GraphMatchStep::Node(node) => bind(&node.variable),
             // A variable-length step binds its target only when a whole trail
             // is found; it cannot bind a relationship variable.
             GraphMatchStep::Expand {
                 relationship,
                 target,
                 ..
-            } => relationship
-                .iter()
-                .map(String::as_str)
-                .chain([target.variable.as_str()])
-                .collect(),
-            GraphMatchStep::ShortestPath(path) => vec![&path.path],
-        };
-        for name in names {
-            if introduced.contains(name) {
-                bound.entry(name).or_insert(index + 1);
+            } => {
+                if let Some(relationship) = relationship {
+                    bind(relationship);
+                }
+                bind(&target.variable);
             }
+            GraphMatchStep::ShortestPath(path) => bind(&path.path),
         }
-    }
-    // An introduced name that no step binds stays unknown: conjuncts that
-    // read it keep their end-of-match position.
-    for name in introduced {
-        bound.entry(name).or_insert(usize::MAX);
     }
     bound
 }
 
-fn conjunct_step(conjunct: &Predicate, bound_after: &BTreeMap<&str, usize>, end: usize) -> usize {
-    let mut names = BTreeSet::new();
-    predicate_names(conjunct, &mut names);
+fn conjunct_step(
+    names: &BTreeSet<String>,
+    bound_after: &BTreeMap<&str, usize>,
+    end: usize,
+) -> usize {
     names
         .iter()
         .map(|name| bound_after.get(name.as_str()).copied().unwrap_or(0))
@@ -201,10 +220,6 @@ fn conjunct_step(conjunct: &Predicate, bound_after: &BTreeMap<&str, usize>, end:
 /// Every row variable or column `predicate` reads.
 pub(in crate::graph) fn predicate_variables(predicate: &Predicate) -> BTreeSet<String> {
     hawdb_plan_cypher::predicate_variables(predicate)
-}
-
-fn predicate_names(predicate: &Predicate, names: &mut BTreeSet<String>) {
-    names.extend(hawdb_plan_cypher::predicate_variables(predicate));
 }
 
 #[cfg(test)]
