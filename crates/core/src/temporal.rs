@@ -354,6 +354,25 @@ pub fn evaluate(
     arguments: &[Value],
     now: OffsetDateTime,
 ) -> TemporalResult<Value> {
+    if arguments.len() <= 4 {
+        let mut refs: [&Value; 4] = [&Value::Null; 4];
+        for (slot, value) in refs.iter_mut().zip(arguments) {
+            *slot = value;
+        }
+        return evaluate_refs(function, &refs[..arguments.len()], now);
+    }
+    let refs: Vec<&Value> = arguments.iter().collect();
+    evaluate_refs(function, &refs, now)
+}
+
+/// Evaluates a temporal function over borrowed argument references without
+/// cloning input strings or maps. NULL arguments produce NULL, except that a
+/// missing argument to a constructor reads `now`.
+pub fn evaluate_refs(
+    function: TemporalFunction,
+    arguments: &[&Value],
+    now: OffsetDateTime,
+) -> TemporalResult<Value> {
     let (min, max) = function.arity();
     if !(min..=max).contains(&arguments.len()) {
         return Err(TemporalError::new(format!(
@@ -375,45 +394,41 @@ pub fn evaluate(
             let now = now.checked_to_offset(UtcOffset::UTC).ok_or_else(|| {
                 TemporalError::new("statement clock UTC datetime is out of range")
             })?;
-            construct(kind, arguments.first(), now)
+            construct(kind, arguments.first().copied(), now)
         }
-        TemporalFunction::Duration => construct::duration(&arguments[0]),
+        TemporalFunction::Duration => construct::duration(arguments[0]),
         TemporalFunction::DurationBetween => {
-            between(&arguments[0], &arguments[1], arithmetic::BetweenMode::Full)
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Full)
         }
-        TemporalFunction::DurationInMonths => between(
-            &arguments[0],
-            &arguments[1],
-            arithmetic::BetweenMode::Months,
-        ),
+        TemporalFunction::DurationInMonths => {
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Months)
+        }
         TemporalFunction::DurationInDays => {
-            between(&arguments[0], &arguments[1], arithmetic::BetweenMode::Days)
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Days)
         }
-        TemporalFunction::DurationInSeconds => between(
-            &arguments[0],
-            &arguments[1],
-            arithmetic::BetweenMode::Seconds,
-        ),
+        TemporalFunction::DurationInSeconds => {
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Seconds)
+        }
         TemporalFunction::Truncate(kind) => {
-            let Value::String(unit) = &arguments[0] else {
+            let Value::String(unit) = arguments[0] else {
                 return Err(TemporalError::new(format!(
                     "{}() unit must be a string",
                     function.function_name()
                 )));
             };
-            truncate(kind, unit, &arguments[1])
+            truncate(kind, unit, arguments[1])
         }
-        TemporalFunction::DateBounds => bounds::evaluate_date_bounds(&arguments[0]),
+        TemporalFunction::DateBounds => bounds::evaluate_date_bounds(arguments[0]),
         TemporalFunction::DateTimeBounds => {
-            bounds::evaluate_datetime_bounds(&arguments[0], arguments.get(1))
+            bounds::evaluate_datetime_bounds(arguments[0], arguments.get(1).copied())
         }
-        TemporalFunction::DateTimeFromEpoch => match (&arguments[0], &arguments[1]) {
+        TemporalFunction::DateTimeFromEpoch => match (arguments[0], arguments[1]) {
             (Value::Int(seconds), Value::Int(nanos)) => from_epoch(*seconds, *nanos),
             _ => Err(TemporalError::new(
                 "datetime.fromepoch() expects integer seconds and nanoseconds",
             )),
         },
-        TemporalFunction::DateTimeFromEpochMillis => match &arguments[0] {
+        TemporalFunction::DateTimeFromEpochMillis => match arguments[0] {
             Value::Int(millis) => from_epoch_millis(*millis),
             _ => Err(TemporalError::new(
                 "datetime.fromepochmillis() expects integer milliseconds",
