@@ -7,7 +7,8 @@ use crate::binding::{
     binding_memory_bytes, node_memory_bytes, relationship_memory_bytes, value_memory_bytes, Binding,
 };
 use crate::expression::{
-    node_value, path_length_value, path_nodes_value, path_value, relationship_value,
+    node_value, node_value_record_owned, path_length_value, path_nodes_value, path_value,
+    relationship_value, relationship_value_owned,
 };
 use crate::kernel::OperatorMemoryTracker;
 use crate::pipeline::{
@@ -39,7 +40,7 @@ use hawdb_storage_contracts::read_view::{
 };
 use hawdb_storage_contracts::{adjacency::AdjacencyDirection, NodeId, NodeRecord, RelId};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod hash_join;
@@ -47,6 +48,111 @@ mod indexed_node;
 mod membership;
 
 const MAX_MATCH_STEPS: usize = 32;
+const MAX_PATH_CACHE_ENTRIES: usize = 1024;
+const MAX_PATH_CACHE_BYTES: usize = 1024 * 1024;
+
+/// Output sink internal to `graph_match.rs` allowing final-step shortest-path
+/// rows to move their newly built `Value::Path` into `AccountedBindingBatch`
+/// without cloning it (#2341/#1615).
+enum EmitSlot<'a> {
+    Borrowed(&'a mut dyn FnMut(&Binding) -> Result<ScanControl>),
+    Cow(&'a mut dyn FnMut(Cow<'_, Binding>) -> Result<ScanControl>),
+}
+
+impl EmitSlot<'_> {
+    fn is_owned_capable(&self) -> bool {
+        matches!(self, Self::Cow(_))
+    }
+
+    fn emit_borrowed(&mut self, row: &Binding) -> Result<ScanControl> {
+        match self {
+            Self::Borrowed(emit) => emit(row),
+            Self::Cow(emit) => emit(Cow::Borrowed(row)),
+        }
+    }
+
+    fn emit_cow(&mut self, row: Cow<'_, Binding>) -> Result<ScanControl> {
+        match self {
+            Self::Borrowed(emit) => emit(row.as_ref()),
+            Self::Cow(emit) => emit(row),
+        }
+    }
+}
+
+struct PathVisit<'a> {
+    step: &'a GraphMatchShortestPath,
+    nodes: &'a [NodeId],
+    relationships: &'a [RelId],
+    cache: Option<&'a mut PathValueCache>,
+}
+
+/// Per-`visit_shortest_paths` memo cache for converted node and relationship
+/// `Value`s across `allShortestPaths` results. Bounded and refusal-neutral:
+/// entries are skipped when budget headroom is tight (#2341/#1615).
+struct PathValueCache {
+    nodes: BTreeMap<NodeId, Value>,
+    relationships: BTreeMap<RelId, Value>,
+    bytes: usize,
+    cap_bytes: usize,
+    lease: Option<QueryMemoryLease>,
+}
+
+impl PathValueCache {
+    fn new(account: &QueryMemoryAccount) -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            relationships: BTreeMap::new(),
+            bytes: 0,
+            cap_bytes: MAX_PATH_CACHE_BYTES.min(account.budget_bytes().get() / 8),
+            lease: None,
+        }
+    }
+
+    fn try_reserve(&mut self, entry_bytes: usize, account: &QueryMemoryAccount) -> bool {
+        if self.bytes.saturating_add(entry_bytes) > self.cap_bytes {
+            return false;
+        }
+        // Keep a generous safety margin so caching never flips a tight-budget
+        // query from passing to refused.
+        if account.available_bytes() < entry_bytes.saturating_mul(4) {
+            return false;
+        }
+        let ok = match &mut self.lease {
+            Some(lease) => lease.grow(entry_bytes).is_ok(),
+            None => match account.reserve(entry_bytes) {
+                Ok(lease) => {
+                    self.lease = Some(lease);
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        if ok {
+            self.bytes = self.bytes.saturating_add(entry_bytes);
+        }
+        ok
+    }
+
+    fn insert_node(&mut self, id: NodeId, value: &Value, account: &QueryMemoryAccount) {
+        if self.nodes.len() >= MAX_PATH_CACHE_ENTRIES {
+            return;
+        }
+        let entry_bytes = value_memory_bytes(value).saturating_add(64);
+        if self.try_reserve(entry_bytes, account) {
+            self.nodes.insert(id, value.clone());
+        }
+    }
+
+    fn insert_relationship(&mut self, id: RelId, value: &Value, account: &QueryMemoryAccount) {
+        if self.relationships.len() >= MAX_PATH_CACHE_ENTRIES {
+            return;
+        }
+        let entry_bytes = value_memory_bytes(value).saturating_add(64);
+        if self.try_reserve(entry_bytes, account) {
+            self.relationships.insert(id, value.clone());
+        }
+    }
+}
 
 /// WHERE conjuncts grouped by the number of steps completed before they run.
 struct PlacedPredicate<'a> {
@@ -252,6 +358,7 @@ pub(crate) fn stream_graph_match_spec(
         placed,
         prepared_predicate,
         resolved_labels,
+        variable_keys: RefCell::new(Vec::new()),
         deferred: Cell::new(false),
         store,
         context: context.into(),
@@ -293,10 +400,15 @@ pub(crate) fn stream_graph_match_spec(
         runtime.memberships.reset();
         let mut matched = false;
         // Steps extend this one row in place and restore it on return.
-        let control = runtime.visit(0, &mut binding, &mut BTreeSet::new(), &mut |row| {
-            matched = true;
-            append(Cow::Borrowed(row))
-        })?;
+        let control = runtime.visit_with_slot(
+            0,
+            &mut binding,
+            &mut BTreeSet::new(),
+            &mut EmitSlot::Cow(&mut |row| {
+                matched = true;
+                append(row)
+            }),
+        )?;
         if control == ScanControl::Stop {
             return Ok(BatchControl::Stop);
         }
@@ -441,6 +553,7 @@ pub(crate) fn visit_correlated_matches(
         placed: PlacedPredicate::new(program)?,
         prepared_predicate,
         resolved_labels,
+        variable_keys: RefCell::new(Vec::new()),
         deferred: Cell::new(false),
         store,
         context,
@@ -669,6 +782,9 @@ struct MatchRuntime<'a> {
     placed: PlacedPredicate<'a>,
     prepared_predicate: Option<crate::expression::PreparedPredicate<'a>>,
     resolved_labels: MatchLabelCache<'a>,
+    /// Bounded cache of unique variable-name keys (`<= program` variables)
+    /// reused across fanout slots and relationship bindings (#2341).
+    variable_keys: RefCell<Vec<std::sync::Arc<str>>>,
     /// Set while the current partial candidate carries an early conjunct
     /// whose evaluation failed. Its descendants then skip early filtering
     /// and evaluate the whole predicate after the last step, so a candidate
@@ -737,6 +853,16 @@ impl PreparedRowLeases {
 }
 
 impl MatchRuntime<'_> {
+    fn cached_variable_key(&self, variable: &str) -> std::sync::Arc<str> {
+        let mut keys = self.variable_keys.borrow_mut();
+        if let Some(key) = keys.iter().find(|key| key.as_ref() == variable) {
+            return std::sync::Arc::clone(key);
+        }
+        let key: std::sync::Arc<str> = std::sync::Arc::from(variable);
+        keys.push(std::sync::Arc::clone(&key));
+        key
+    }
+
     fn labels_for(&self, label: &str) -> Option<Cow<'_, [hawdb_core::LabelId]>> {
         self.resolved_labels
             .get_or_resolve(self.context.catalog, label)
@@ -981,6 +1107,16 @@ impl MatchRuntime<'_> {
         used: &mut BTreeSet<RelId>,
         emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
+        self.visit_with_slot(index, row, used, &mut EmitSlot::Borrowed(emit))
+    }
+
+    fn visit_with_slot(
+        &self,
+        index: usize,
+        row: &mut Binding,
+        used: &mut BTreeSet<RelId>,
+        emit: &mut EmitSlot<'_>,
+    ) -> Result<ScanControl> {
         runtime_checkpoint(self.context.task_context)?;
         self.charge_candidate()?;
         let conjuncts = self
@@ -1053,19 +1189,19 @@ impl MatchRuntime<'_> {
         index: usize,
         row: &mut Binding,
         used: &mut BTreeSet<RelId>,
-        emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
+        emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         let Some(step) = self.program.steps.get(index) else {
             if !self.complete_match_holds(row)? {
                 return Ok(ScanControl::Continue);
             }
-            return emit(row);
+            return emit.emit_borrowed(row);
         };
         match step {
             GraphMatchStep::Node(pattern) => {
                 if let Some(node) = row.nodes.get(&pattern.variable) {
                     return if self.node_matches(pattern, node) {
-                        self.visit(index + 1, row, used, emit)
+                        self.visit_with_slot(index + 1, row, used, emit)
                     } else {
                         Ok(ScanControl::Continue)
                     };
@@ -1115,10 +1251,10 @@ impl MatchRuntime<'_> {
                         },
                         row,
                         used,
-                        &mut |row| {
+                        &mut EmitSlot::Cow(&mut |row| {
                             matched.set(matched.get().saturating_add(1));
-                            emit(row)
-                        },
+                            emit.emit_cow(row)
+                        }),
                     )
                 };
                 let control = match (lookup.as_ref(), self.projection(&pattern.variable)) {
@@ -1214,10 +1350,10 @@ impl MatchRuntime<'_> {
                                 },
                                 row,
                                 used,
-                                &mut |row| {
+                                &mut EmitSlot::Cow(&mut |row| {
                                     matched.set(matched.get().saturating_add(1));
-                                    emit(row)
-                                },
+                                    emit.emit_cow(row)
+                                }),
                             )
                         },
                     ),
@@ -1428,7 +1564,7 @@ impl MatchRuntime<'_> {
                     } else {
                         None
                     };
-                    struct BoundedHopVisitor<'a, 'b, 'r, 'u, 'e> {
+                    struct BoundedHopVisitor<'a, 'b, 'r, 'u, 'e, 's> {
                         runtime: &'a MatchRuntime<'b>,
                         row: &'r mut Binding,
                         used: &'u mut BTreeSet<RelId>,
@@ -1440,9 +1576,9 @@ impl MatchRuntime<'_> {
                         hop_predicate: Option<&'a Predicate>,
                         materialize_relationships: bool,
                         path_variable: Option<&'a str>,
-                        emit: &'e mut dyn FnMut(&Binding) -> Result<ScanControl>,
+                        emit: &'e mut EmitSlot<'s>,
                     }
-                    impl FilteredTrailHooks for BoundedHopVisitor<'_, '_, '_, '_, '_> {
+                    impl FilteredTrailHooks for BoundedHopVisitor<'_, '_, '_, '_, '_, '_> {
                         fn accept_hop(
                             &mut self,
                             rel: hawdb_storage_contracts::RelRecord,
@@ -1468,9 +1604,9 @@ impl MatchRuntime<'_> {
                                 prepared: None,
                             };
                             if let Some(rel_var) = self.relationship {
-                                let key = self
-                                    .relationship_key
-                                    .get_or_insert_with(|| std::sync::Arc::from(rel_var));
+                                let key = self.relationship_key.get_or_insert_with(|| {
+                                    self.runtime.cached_variable_key(rel_var)
+                                });
                                 self.row.relationships.insert_inline_shared(key, rel);
                                 let eval =
                                     crate::expression::evaluate_predicate_with_prepared_context(
@@ -1724,7 +1860,7 @@ impl MatchRuntime<'_> {
                 };
                 let relationship_key: Option<std::sync::Arc<str>> = match relationship {
                     Some(variable) if bound_relationship.is_none() => {
-                        Some(std::sync::Arc::from(variable.as_str()))
+                        Some(self.cached_variable_key(variable.as_str()))
                     }
                     _ => None,
                 };
@@ -1870,7 +2006,7 @@ impl MatchRuntime<'_> {
         row: &mut Binding,
         used: &mut BTreeSet<RelId>,
         edge: EdgeTarget<'_, '_>,
-        emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
+        emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         let EdgeTarget {
             conjuncts,
@@ -1925,7 +2061,7 @@ impl MatchRuntime<'_> {
         step: BoundNodeStep<'_>,
         row: &mut Binding,
         used: &mut BTreeSet<RelId>,
-        emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
+        emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         let BoundNodeStep {
             index,
@@ -1944,15 +2080,18 @@ impl MatchRuntime<'_> {
             if let Some(hop) = hop {
                 crate::scoring::advance_seed_hop(&mut next, hop, true)?;
             }
-            return self.visit(index + 1, &mut next, used, emit);
+            return self.visit_with_slot(index + 1, &mut next, used, emit);
         }
         let _lease = self
             .source_account
             .reserve(node_memory_bytes(&node).saturating_add(graph_slot_entry_bytes(variable)))?;
-        let next_nodes = row.nodes.with_replaced_shared(variable, None, node);
+        let mut key_cache = Some(self.cached_variable_key(variable));
+        let next_nodes = row
+            .nodes
+            .with_replaced_shared(variable, Some(&mut key_cache), node);
         let previous_nodes = std::mem::replace(&mut row.nodes, next_nodes);
         // Evaluate placed conjuncts while this candidate's slot is bound.
-        let control = self.visit(index + 1, row, used, emit);
+        let control = self.visit_with_slot(index + 1, row, used, emit);
         row.nodes = previous_nodes;
         control
     }
@@ -1966,7 +2105,7 @@ impl MatchRuntime<'_> {
         row: &mut Binding,
         used: &mut BTreeSet<RelId>,
         step: &GraphMatchShortestPath,
-        emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
+        emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         let endpoint = |name: &str| match row.nodes.get(name) {
             Some(node) => Ok(Some(node.id)),
@@ -2113,17 +2252,53 @@ impl MatchRuntime<'_> {
         let search = match outcome {
             ShortestPathBfsOutcome::NotFound => return Ok(ScanControl::Continue),
             ShortestPathBfsOutcome::ZeroLength => {
-                return self.visit_path(index, row, used, step, (&[source], &[]), emit)
+                return self.visit_path(
+                    index,
+                    row,
+                    used,
+                    PathVisit {
+                        step,
+                        nodes: &[source],
+                        relationships: &[],
+                        cache: None,
+                    },
+                    emit,
+                );
             }
             ShortestPathBfsOutcome::Found(search) => search,
+        };
+        let mut cache = if spec.all
+            && !matches!(
+                if self.scoring {
+                    &ShortestPathProjectionMode::Full
+                } else {
+                    &step.projection
+                },
+                ShortestPathProjectionMode::LengthOnly
+            ) {
+            Some(PathValueCache::new(self.source_account))
+        } else {
+            None
         };
         let control = search.visit_paths(
             &mut tracker,
             &mut checkpoint,
             &mut |nodes, relationships| {
-                self.visit_path(index, row, used, step, (nodes, relationships), emit)
+                self.visit_path(
+                    index,
+                    row,
+                    used,
+                    PathVisit {
+                        step,
+                        nodes,
+                        relationships,
+                        cache: cache.as_mut(),
+                    },
+                    emit,
+                )
             },
         );
+        drop(cache);
         (*search).release(&mut tracker);
         control
     }
@@ -2133,12 +2308,16 @@ impl MatchRuntime<'_> {
         index: usize,
         row: &mut Binding,
         used: &mut BTreeSet<RelId>,
-        step: &GraphMatchShortestPath,
-        path: (&[NodeId], &[RelId]),
-        emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
+        visit: PathVisit<'_>,
+        emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
+        let PathVisit {
+            step,
+            nodes: node_ids,
+            relationships: relationship_ids,
+            mut cache,
+        } = visit;
         runtime_checkpoint(self.context.task_context)?;
-        let (node_ids, relationship_ids) = path;
         let catalog = self.context.catalog;
         let task_context = self.context.task_context;
         let projection = if self.scoring {
@@ -2164,23 +2343,33 @@ impl MatchRuntime<'_> {
                 )?;
                 let mut nodes = Vec::with_capacity(node_ids.len());
                 for &id in node_ids {
-                    let Some((node, _lease)) = projected_node_with_lease(
-                        self.store,
-                        id,
-                        None,
-                        properties,
-                        &mut |bytes| {
-                            admit_graph_read_lease(self.source_account, task_context, bytes)
-                                .map(Some)
-                        },
-                        task_context,
-                    )?
-                    else {
-                        return Err(HawDBError::Execution(
-                            "shortestPath node disappeared during MATCH".to_string(),
-                        ));
+                    let value = if let Some(cached) =
+                        cache.as_deref().and_then(|cache| cache.nodes.get(&id))
+                    {
+                        cached.clone()
+                    } else {
+                        let Some((node, _lease)) = projected_node_with_lease(
+                            self.store,
+                            id,
+                            None,
+                            properties,
+                            &mut |bytes| {
+                                admit_graph_read_lease(self.source_account, task_context, bytes)
+                                    .map(Some)
+                            },
+                            task_context,
+                        )?
+                        else {
+                            return Err(HawDBError::Execution(
+                                "shortestPath node disappeared during MATCH".to_string(),
+                            ));
+                        };
+                        let value = node_value_record_owned(node, catalog);
+                        if let Some(cache) = cache.as_deref_mut() {
+                            cache.insert_node(id, &value, self.source_account);
+                        }
+                        value
                     };
-                    let value = node_value(&node, catalog);
                     payload.grow(value_memory_bytes(&value))?;
                     nodes.push(value);
                 }
@@ -2196,42 +2385,63 @@ impl MatchRuntime<'_> {
                 )?;
                 let mut nodes = Vec::with_capacity(node_ids.len());
                 for &id in node_ids {
-                    let AdmittedNodeRead::Node(node) = self.store.node_with_allocation(
-                        id,
-                        None,
-                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                            &mut admit,
-                            task_context,
-                        ),
-                    )?
-                    else {
-                        return Err(HawDBError::Execution(
-                            "shortestPath node disappeared during MATCH".to_string(),
-                        ));
+                    let value = if let Some(cached) =
+                        cache.as_deref().and_then(|cache| cache.nodes.get(&id))
+                    {
+                        cached.clone()
+                    } else {
+                        let AdmittedNodeRead::Node(node) = self.store.node_with_allocation(
+                            id,
+                            None,
+                            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                                &mut admit,
+                                task_context,
+                            ),
+                        )?
+                        else {
+                            return Err(HawDBError::Execution(
+                                "shortestPath node disappeared during MATCH".to_string(),
+                            ));
+                        };
+                        let (node, _allocation) = node.into_parts();
+                        let value = node_value_record_owned(node, catalog);
+                        if let Some(cache) = cache.as_deref_mut() {
+                            cache.insert_node(id, &value, self.source_account);
+                        }
+                        value
                     };
-                    let (node, _allocation) = node.into_parts();
-                    let value = node_value(&node, catalog);
                     payload.grow(value_memory_bytes(&value))?;
                     nodes.push(value);
                 }
                 let mut relationships = Vec::with_capacity(relationship_ids.len());
                 for &id in relationship_ids {
-                    let AdmittedRelationshipRead::Relationship(relationship) = self
-                        .store
-                        .relationship_with_allocation(
-                        id,
-                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                            &mut admit,
-                            task_context,
-                        ),
-                    )?
-                    else {
-                        return Err(HawDBError::Execution(
-                            "shortestPath relationship disappeared during MATCH".to_string(),
-                        ));
+                    let value = if let Some(cached) = cache
+                        .as_deref()
+                        .and_then(|cache| cache.relationships.get(&id))
+                    {
+                        cached.clone()
+                    } else {
+                        let AdmittedRelationshipRead::Relationship(relationship) = self
+                            .store
+                            .relationship_with_allocation(
+                                id,
+                                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                                    &mut admit,
+                                    task_context,
+                                ),
+                            )?
+                        else {
+                            return Err(HawDBError::Execution(
+                                "shortestPath relationship disappeared during MATCH".to_string(),
+                            ));
+                        };
+                        let (relationship, _allocation) = relationship.into_parts();
+                        let value = relationship_value_owned(relationship, catalog);
+                        if let Some(cache) = cache.as_deref_mut() {
+                            cache.insert_relationship(id, &value, self.source_account);
+                        }
+                        value
                     };
-                    let (relationship, _allocation) = relationship.into_parts();
-                    let value = relationship_value(&relationship, catalog);
                     payload.grow(value_memory_bytes(&value))?;
                     relationships.push(value);
                 }
@@ -2245,15 +2455,50 @@ impl MatchRuntime<'_> {
                     .saturating_mul(USED_RELATIONSHIP_BYTES),
             ),
         )?;
-        // The path variable is introduced by this clause, so the row has no
-        // value under its name to restore.
-        row.values.insert(step.path.clone(), value);
         used.extend(relationship_ids.iter().copied());
-        let control = self.visit(index + 1, row, used, emit);
+        let can_move_final = emit.is_owned_capable()
+            && index + 1 == self.program.steps.len()
+            && self.placed.early.get(index + 1).is_none_or(Vec::is_empty);
+        let control = if can_move_final {
+            let needs_final_predicate = !self.placed.last.is_empty() || self.deferred.get();
+            let result = (|| -> Result<ScanControl> {
+                runtime_checkpoint(self.context.task_context)?;
+                self.charge_candidate()?;
+                let (path_key, path_val) = if needs_final_predicate {
+                    row.values.insert(step.path.clone(), value);
+                    if !self.complete_match_holds(row)? {
+                        return Ok(ScanControl::Continue);
+                    }
+                    row.values
+                        .remove_entry(&step.path)
+                        .expect("inserted path entry")
+                } else {
+                    (step.path.clone(), value)
+                };
+                let mut values = row.values.clone();
+                values.insert(path_key, path_val);
+                let owned = Binding {
+                    values,
+                    nodes: row.nodes.clone(),
+                    relationships: row.relationships.clone(),
+                };
+                emit.emit_cow(Cow::Owned(owned))
+            })();
+            if needs_final_predicate {
+                row.values.remove(&step.path);
+            }
+            result
+        } else {
+            // The path variable is introduced by this clause, so the row has no
+            // value under its name to restore.
+            row.values.insert(step.path.clone(), value);
+            let control = self.visit_with_slot(index + 1, row, used, emit);
+            row.values.remove(&step.path);
+            control
+        };
         for id in relationship_ids {
             used.remove(id);
         }
-        row.values.remove(&step.path);
         control
     }
 
@@ -2264,7 +2509,7 @@ impl MatchRuntime<'_> {
         used: &mut BTreeSet<RelId>,
         pattern: &GraphMatchNode,
         observed_target: (Target, usize),
-        emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
+        emit: &mut EmitSlot<'_>,
     ) -> Result<ScanControl> {
         let (target, hop) = observed_target;
         self.charge_candidate()?;
@@ -2283,7 +2528,7 @@ impl MatchRuntime<'_> {
                     return Ok(ScanControl::Continue);
                 }
                 if !self.scoring {
-                    return self.visit(index + 1, row, used, emit);
+                    return self.visit_with_slot(index + 1, row, used, emit);
                 }
                 bound.clone()
             }
@@ -2296,7 +2541,7 @@ impl MatchRuntime<'_> {
                 }
                 // The same node is already bound; keep its record.
                 if bound.is_some() && !self.scoring {
-                    return self.visit(index + 1, row, used, emit);
+                    return self.visit_with_slot(index + 1, row, used, emit);
                 }
                 node
             }
@@ -2712,6 +2957,7 @@ mod label_cache_tests {
                 placed,
                 prepared_predicate: None,
                 resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                variable_keys: RefCell::new(Vec::new()),
                 deferred: Cell::new(false),
                 store: &fixture,
                 context,
@@ -2742,15 +2988,16 @@ mod label_cache_tests {
                     0,
                     &mut row,
                     &mut used,
-                    &step,
-                    (
-                        &[NodeId(1), NodeId(2), NodeId(3), NodeId(4)],
-                        &[RelId(10), RelId(11), RelId(12)],
-                    ),
-                    &mut |binding| {
+                    PathVisit {
+                        step: &step,
+                        nodes: &[NodeId(1), NodeId(2), NodeId(3), NodeId(4)],
+                        relationships: &[RelId(10), RelId(11), RelId(12)],
+                        cache: None,
+                    },
+                    &mut EmitSlot::Borrowed(&mut |binding| {
                         captured = binding.values.get("p").cloned();
                         Ok(ScanControl::Continue)
-                    },
+                    }),
                 )
                 .unwrap();
             assert_eq!(ledger.snapshot().used_bytes, 0);
@@ -2906,6 +3153,7 @@ mod label_cache_tests {
                 placed,
                 prepared_predicate: None,
                 resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                variable_keys: RefCell::new(Vec::new()),
                 deferred: Cell::new(false),
                 store: &fixture,
                 context,
@@ -3003,6 +3251,7 @@ mod label_cache_tests {
                 placed,
                 prepared_predicate: None,
                 resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                variable_keys: RefCell::new(Vec::new()),
                 deferred: Cell::new(false),
                 store: &fixture,
                 context: MatchContext {
@@ -3071,5 +3320,399 @@ mod label_cache_tests {
         let (live_used, _, _, after_used) = run(128 * 1024, input, true, Some(&cancelled));
         assert_eq!(live_used, 0);
         assert_eq!(after_used, 0);
+    }
+
+    #[test]
+    fn cached_variable_key_reuses_arc_str_across_visit_bound_slots() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::observer::NoopExecutionObserver;
+        use hawdb_core::Catalog;
+        use std::num::NonZeroUsize;
+
+        let catalog = Catalog::default();
+        let observer = NoopExecutionObserver;
+        let budget_nz = NonZeroUsize::new(128 * 1024).expect("non-zero");
+        let ledger = crate::QueryMemoryLedger::new(budget_nz);
+        let account = ledger.account(QueryMemoryClass::BlockingState, "test", budget_nz);
+        let source_account = account.clone();
+        let fixture = ReadFixture::default();
+        let program = GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["target".to_string()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: Vec::new(),
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            id_set_conjuncts: Vec::new(),
+            hash_join: None,
+            optional: false,
+            seeded_union: Vec::new(),
+        };
+        let placed = PlacedPredicate::new(&program).expect("placed");
+        let runtime = MatchRuntime {
+            program: &program,
+            placed,
+            prepared_predicate: None,
+            resolved_labels: precompute_match_labels(&catalog, &program, &account),
+            variable_keys: RefCell::new(Vec::new()),
+            deferred: Cell::new(false),
+            store: &fixture,
+            context: MatchContext {
+                spill: None,
+                catalog: &catalog,
+                observer: &observer,
+                query_memory_bytes: budget_nz,
+                blocking_operator_bytes: budget_nz,
+                task_context: None,
+            },
+            account: &account,
+            source_account: &source_account,
+            indexed: indexed_node::IndexedNodeStats::default(),
+            scoring: false,
+            candidate: None,
+            memberships: membership::MembershipSets::default(),
+        };
+
+        let k1 = runtime.cached_variable_key("target");
+        let k2 = runtime.cached_variable_key("target");
+        assert!(std::sync::Arc::ptr_eq(&k1, &k2));
+        assert_eq!(runtime.variable_keys.borrow().len(), 1);
+
+        let k_edge = runtime.cached_variable_key("edge");
+        assert!(!std::sync::Arc::ptr_eq(&k1, &k_edge));
+        assert_eq!(runtime.variable_keys.borrow().len(), 2);
+
+        let mut row = Binding::values(BTreeMap::new());
+        row.nodes.insert(
+            "anchor".to_string(),
+            NodeRecord {
+                id: NodeId(1),
+                labels: BTreeSet::new(),
+                properties: BTreeMap::new(),
+            },
+        );
+        let mut seen_keys: Vec<std::sync::Arc<str>> = Vec::new();
+        for node_id in [2u64, 3u64] {
+            let mut used = BTreeSet::new();
+            runtime
+                .visit_bound(
+                    BoundNodeStep {
+                        index: 0,
+                        variable: "target",
+                        node: NodeRecord {
+                            id: NodeId(node_id),
+                            labels: BTreeSet::new(),
+                            properties: BTreeMap::new(),
+                        },
+                        hop: None,
+                    },
+                    &mut row,
+                    &mut used,
+                    &mut EmitSlot::Borrowed(&mut |bound| {
+                        let target_key = bound
+                            .nodes
+                            .iter_arc()
+                            .find_map(|(name, _)| (name.as_ref() == "target").then_some(name))
+                            .expect("target slot present");
+                        seen_keys.push(target_key);
+                        Ok(ScanControl::Continue)
+                    }),
+                )
+                .expect("visit_bound succeeds");
+        }
+        assert_eq!(seen_keys.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&k1, &seen_keys[0]));
+        assert!(std::sync::Arc::ptr_eq(&seen_keys[0], &seen_keys[1]));
+        assert_eq!(runtime.variable_keys.borrow().len(), 2);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn all_shortest_paths_reuses_path_value_cache_and_releases_ledger() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::observer::NoopExecutionObserver;
+        use hawdb_core::{Catalog, RelationshipDirection};
+        use hawdb_storage_contracts::RelRecord;
+        use std::num::NonZeroUsize;
+
+        let mut catalog = Catalog::default();
+        let node_label = catalog.get_or_create_label("Node");
+        let edge_type = catalog.get_or_create_rel_type("E");
+        let make_node = |id: u64| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([node_label]),
+            properties: BTreeMap::from([("name".to_string(), Value::String(format!("n{id}")))]),
+        };
+        let make_rel = |id: u64, src: u64, dst: u64| RelRecord {
+            id: RelId(id),
+            source: NodeId(src),
+            target: NodeId(dst),
+            rel_type: edge_type,
+            properties: BTreeMap::from([("w".to_string(), Value::Int(id as i64))]),
+        };
+        let fixture = ReadFixture {
+            nodes: vec![make_node(1), make_node(2), make_node(3), make_node(4)],
+            relationships: vec![
+                make_rel(10, 1, 2),
+                make_rel(11, 2, 4),
+                make_rel(12, 1, 3),
+                make_rel(13, 3, 4),
+            ],
+            ..ReadFixture::default()
+        };
+        let program = GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["p".to_string()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: vec![GraphMatchStep::ShortestPath(Box::new(
+                GraphMatchShortestPath {
+                    path: "p".to_string(),
+                    source: "a".to_string(),
+                    target: "b".to_string(),
+                    rel_type: "E".to_string(),
+                    direction: RelationshipDirection::Outgoing,
+                    min_hops: 1,
+                    max_hops: 4,
+                    bounded: true,
+                    selection: ShortestPathSelection::All,
+                    projection: ShortestPathProjectionMode::Full,
+                },
+            ))],
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            id_set_conjuncts: Vec::new(),
+            hash_join: None,
+            optional: false,
+            seeded_union: Vec::new(),
+        };
+        let budget = NonZeroUsize::new(1024 * 1024).expect("non-zero");
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::BlockingState, "test", budget);
+        let source_account = account.clone();
+        let observer = NoopExecutionObserver;
+        let placed = PlacedPredicate::new(&program).expect("placed");
+        let runtime = MatchRuntime {
+            program: &program,
+            placed,
+            prepared_predicate: None,
+            resolved_labels: precompute_match_labels(&catalog, &program, &account),
+            variable_keys: RefCell::new(Vec::new()),
+            deferred: Cell::new(false),
+            store: &fixture,
+            context: MatchContext {
+                spill: None,
+                catalog: &catalog,
+                observer: &observer,
+                query_memory_bytes: budget,
+                blocking_operator_bytes: budget,
+                task_context: None,
+            },
+            account: &account,
+            source_account: &source_account,
+            indexed: indexed_node::IndexedNodeStats::default(),
+            scoring: false,
+            candidate: None,
+            memberships: membership::MembershipSets::default(),
+        };
+        let mut row = Binding::values(BTreeMap::from([("seed".to_string(), Value::Int(7))]));
+        row.nodes.insert("a".to_string(), make_node(1));
+        row.nodes.insert("b".to_string(), make_node(4));
+        let mut used = BTreeSet::new();
+        let mut out = Vec::new();
+        runtime
+            .visit_with_slot(
+                0,
+                &mut row,
+                &mut used,
+                &mut EmitSlot::Cow(&mut |binding| {
+                    out.push(binding.into_owned());
+                    Ok(ScanControl::Continue)
+                }),
+            )
+            .expect("allShortestPaths succeeds");
+        assert_eq!(out.len(), 2);
+        for binding in &out {
+            assert_eq!(binding.values.get("seed"), Some(&Value::Int(7)));
+            let Some(Value::Map(path_map)) = binding.values.get("p") else {
+                panic!("expected path map");
+            };
+            assert_eq!(path_map.get("length"), Some(&Value::Int(2)));
+        }
+        // Only the 4 unique nodes were decoded across 2 paths (6 node slots total).
+        assert_eq!(fixture.node_with_allocation_decodes.get(), 4);
+        assert_eq!(fixture.relationship_copies.get(), 4);
+        assert!(used.is_empty());
+        assert!(!row.values.contains_key("p"));
+        assert_eq!(row.values.get("seed"), Some(&Value::Int(7)));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Tight headroom skips caching without failing or leaking bytes.
+        let tight = NonZeroUsize::new(64).expect("non-zero");
+        let tight_ledger = crate::QueryMemoryLedger::new(tight);
+        let tight_account = tight_ledger.account(QueryMemoryClass::BlockingState, "tight", tight);
+        let mut cache = PathValueCache::new(&tight_account);
+        cache.insert_node(
+            NodeId(1),
+            &Value::String("payload_exceeding_tight_budget".to_string()),
+            &tight_account,
+        );
+        assert!(cache.nodes.is_empty());
+        assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn visit_path_cow_emit_preserves_final_predicate_and_existing_values() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::observer::NoopExecutionObserver;
+        use hawdb_core::{Catalog, RelationshipDirection};
+        use hawdb_plan_cypher::ProjectionExpression;
+        use hawdb_storage_contracts::RelRecord;
+        use std::num::NonZeroUsize;
+
+        let mut catalog = Catalog::default();
+        let edge_type = catalog.get_or_create_rel_type("E");
+        let make_node = |id: u64| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::new(),
+        };
+        let fixture = ReadFixture {
+            nodes: vec![make_node(1), make_node(2), make_node(3)],
+            relationships: vec![
+                RelRecord {
+                    id: RelId(10),
+                    source: NodeId(1),
+                    target: NodeId(2),
+                    rel_type: edge_type,
+                    properties: BTreeMap::new(),
+                },
+                RelRecord {
+                    id: RelId(11),
+                    source: NodeId(2),
+                    target: NodeId(3),
+                    rel_type: edge_type,
+                    properties: BTreeMap::new(),
+                },
+            ],
+            ..ReadFixture::default()
+        };
+        let step = GraphMatchShortestPath {
+            path: "p".to_string(),
+            source: "a".to_string(),
+            target: "b".to_string(),
+            rel_type: "E".to_string(),
+            direction: RelationshipDirection::Outgoing,
+            min_hops: 1,
+            max_hops: 4,
+            bounded: true,
+            selection: ShortestPathSelection::All,
+            projection: ShortestPathProjectionMode::LengthOnly,
+        };
+        let predicate = Predicate::ExpressionEq {
+            expression: ProjectionExpression::Path {
+                function: hawdb_plan_cypher::PathFunction::Length,
+                column: "p".to_string(),
+            },
+            value: ProjectionExpression::Literal(Value::Int(2)),
+        };
+        let program = GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["p".to_string()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: vec![GraphMatchStep::ShortestPath(Box::new(step.clone()))],
+            predicate: Some(predicate),
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            id_set_conjuncts: Vec::new(),
+            hash_join: None,
+            optional: false,
+            seeded_union: Vec::new(),
+        };
+        let budget = NonZeroUsize::new(128 * 1024).expect("non-zero");
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::BlockingState, "test", budget);
+        let source_account = account.clone();
+        let observer = NoopExecutionObserver;
+        let placed = PlacedPredicate::new(&program).expect("placed");
+        let runtime = MatchRuntime {
+            program: &program,
+            placed,
+            prepared_predicate: None,
+            resolved_labels: precompute_match_labels(&catalog, &program, &account),
+            variable_keys: RefCell::new(Vec::new()),
+            deferred: Cell::new(false),
+            store: &fixture,
+            context: MatchContext {
+                spill: None,
+                catalog: &catalog,
+                observer: &observer,
+                query_memory_bytes: budget,
+                blocking_operator_bytes: budget,
+                task_context: None,
+            },
+            account: &account,
+            source_account: &source_account,
+            indexed: indexed_node::IndexedNodeStats::default(),
+            scoring: false,
+            candidate: None,
+            memberships: membership::MembershipSets::default(),
+        };
+        let mut row = Binding::values(BTreeMap::from([("seed".to_string(), Value::Int(42))]));
+        let mut used = BTreeSet::new();
+        let mut out = Vec::new();
+        // Length 1 path rejected by final predicate.
+        runtime
+            .visit_path(
+                0,
+                &mut row,
+                &mut used,
+                PathVisit {
+                    step: &step,
+                    nodes: &[NodeId(1), NodeId(2)],
+                    relationships: &[RelId(10)],
+                    cache: None,
+                },
+                &mut EmitSlot::Cow(&mut |binding| {
+                    out.push(binding.into_owned());
+                    Ok(ScanControl::Continue)
+                }),
+            )
+            .expect("length-1 path");
+        assert!(out.is_empty());
+        assert!(!row.values.contains_key("p"));
+        assert!(used.is_empty());
+        // Length 2 path kept with existing `seed` column preserved.
+        runtime
+            .visit_path(
+                0,
+                &mut row,
+                &mut used,
+                PathVisit {
+                    step: &step,
+                    nodes: &[NodeId(1), NodeId(2), NodeId(3)],
+                    relationships: &[RelId(10), RelId(11)],
+                    cache: None,
+                },
+                &mut EmitSlot::Cow(&mut |binding| {
+                    out.push(binding.into_owned());
+                    Ok(ScanControl::Continue)
+                }),
+            )
+            .expect("length-2 path");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].values.get("seed"), Some(&Value::Int(42)));
+        let Some(Value::Map(path_map)) = out[0].values.get("p") else {
+            panic!("expected path map");
+        };
+        assert_eq!(path_map.get("length"), Some(&Value::Int(2)));
+        assert!(!row.values.contains_key("p"));
+        assert_eq!(row.values.get("seed"), Some(&Value::Int(42)));
+        assert!(used.is_empty());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

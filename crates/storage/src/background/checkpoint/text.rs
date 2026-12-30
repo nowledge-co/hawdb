@@ -73,6 +73,27 @@ impl CheckpointText {
         self.text.truncate(length);
     }
 
+    /// Clears the text while keeping its admitted backing capacity for reuse.
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+    }
+
+    /// Drops the backing `String` before releasing its permit when capacity
+    /// exceeds `max_bytes` so a single oversized key never pins memory across
+    /// the rest of a checkpoint.
+    pub(crate) fn release_if_larger_than(&mut self, max_bytes: usize) {
+        if self.text.capacity() > max_bytes {
+            let text = std::mem::take(&mut self.text);
+            drop(text);
+            self.memory = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.text.capacity()
+    }
+
     fn reserve(&mut self, additional: usize, work: &CheckpointWorkContext) -> Result<()> {
         let required = self.text.len().checked_add(additional).ok_or_else(|| {
             HawDBError::from_storage_error(work.record_failure(CheckpointWorkError::Allocation {

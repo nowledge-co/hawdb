@@ -1493,6 +1493,10 @@ impl PendingCsrBlock {
     }
 }
 
+/// Upper bound on retained per-group scratch buffers reused across
+/// consecutive adjacency groups in `ArtifactBuilder` (#2161).
+const MAX_RETAINED_GROUP_BYTES: usize = 64 * 1024;
+
 struct ArtifactBuilder {
     work: CheckpointWorkContext,
     writer: BufWriter<File>,
@@ -1502,6 +1506,8 @@ struct ArtifactBuilder {
     artifact_len: u64,
     resident_blocks: Option<Vec<CanonicalAdjacencyBlockDescriptor>>,
     group: Option<PendingGroup>,
+    reused_buffer: Vec<(u64, u64)>,
+    reused_dense_entries: Vec<(u64, u64)>,
     group_memory: CheckpointMemoryCharge,
     sparse_block: PendingCsrBlock,
     next_block_id: u64,
@@ -1545,6 +1551,8 @@ impl ArtifactBuilder {
             artifact_len: ARTIFACT_MAGIC.len() as u64 + 8,
             resident_blocks: collect_resident_manifest.then(Vec::new),
             group: None,
+            reused_buffer: Vec::new(),
+            reused_dense_entries: Vec::new(),
             group_memory: CheckpointMemoryCharge::new(
                 &work,
                 usize::try_from(config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
@@ -1565,6 +1573,23 @@ impl ArtifactBuilder {
             .min(self.config.memory_budget_bytes.get())
     }
 
+    fn retained_group_cap_bytes(&self) -> usize {
+        MAX_RETAINED_GROUP_BYTES
+            .min(usize::try_from(self.config.memory_budget_bytes.get()).unwrap_or(usize::MAX))
+    }
+
+    fn recycle_group_vec(slot: &mut Vec<(u64, u64)>, mut vec: Vec<(u64, u64)>, cap_bytes: usize) {
+        vec.clear();
+        if vec
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u64, u64)>())
+            <= cap_bytes
+            && vec.capacity() > slot.capacity()
+        {
+            *slot = vec;
+        }
+    }
+
     fn push(&mut self, entry: EntryKey) -> Result<(), CanonicalAdjacencyError> {
         self.work.checkpoint()?;
         let key = GroupKey::from_entry(entry)?;
@@ -1572,11 +1597,24 @@ impl ArtifactBuilder {
             self.finish_group()?;
         }
         if self.group.is_none() {
-            self.group = Some(PendingGroup::new(key));
+            let mut buffer = std::mem::take(&mut self.reused_buffer);
+            buffer.clear();
+            let mut dense_entries = std::mem::take(&mut self.reused_dense_entries);
+            dense_entries.clear();
+            self.group = Some(PendingGroup {
+                key,
+                dense: false,
+                buffer,
+                buffer_bytes: 0,
+                dense_entries,
+                dense_entries_encoded_bytes: 0,
+            });
         }
+        let cap_bytes = self.retained_group_cap_bytes();
         let threshold = self.config.dense_degree_threshold.get();
         let pair = (entry.neighbor, entry.rel_id);
-        let pair_resident = std::mem::size_of::<(u64, u64)>() as u64;
+        let pair_size = std::mem::size_of::<(u64, u64)>();
+        let pair_resident = pair_size as u64;
         let mut group = self.group.take().expect("adjacency group was initialized");
         if !group.dense {
             let exceeds_group_budget = !group.buffer.is_empty()
@@ -1585,12 +1623,15 @@ impl ArtifactBuilder {
             if exceeds_group_budget {
                 self.flush_sparse_block()?;
                 group.dense = true;
-                for buffered in std::mem::take(&mut group.buffer) {
+                let mut buffered = std::mem::take(&mut group.buffer);
+                let buffered_cap = buffered.capacity();
+                for buffered_pair in buffered.drain(..) {
                     self.work.checkpoint()?;
-                    self.push_dense_pair(&mut group, buffered)?;
+                    self.push_dense_pair(&mut group, buffered_pair, buffered_cap)?;
                 }
+                Self::recycle_group_vec(&mut self.reused_buffer, buffered, cap_bytes);
                 group.buffer_bytes = 0;
-                self.push_dense_pair(&mut group, pair)?;
+                self.push_dense_pair(&mut group, pair, self.reused_buffer.capacity())?;
             } else {
                 let next_len = group.buffer.len().saturating_add(1);
                 let next_cap = if next_len <= group.buffer.capacity() {
@@ -1598,22 +1639,35 @@ impl ArtifactBuilder {
                 } else {
                     next_len.max(group.buffer.capacity().saturating_mul(2))
                 };
-                self.group_memory
-                    .charge_to(next_cap.saturating_mul(std::mem::size_of::<(u64, u64)>()))?;
+                if next_cap
+                    .saturating_add(group.dense_entries.capacity())
+                    .saturating_mul(pair_size)
+                    > cap_bytes
+                {
+                    group.dense_entries = Vec::new();
+                }
+                self.group_memory.charge_to(
+                    next_cap
+                        .saturating_add(group.dense_entries.capacity())
+                        .saturating_mul(pair_size),
+                )?;
                 group.buffer_bytes = group.buffer_bytes.saturating_add(pair_resident);
                 group.buffer.push(pair);
                 if group.buffer.len() >= threshold {
                     self.flush_sparse_block()?;
                     group.dense = true;
-                    for buffered in std::mem::take(&mut group.buffer) {
+                    let mut buffered = std::mem::take(&mut group.buffer);
+                    let buffered_cap = buffered.capacity();
+                    for buffered_pair in buffered.drain(..) {
                         self.work.checkpoint()?;
-                        self.push_dense_pair(&mut group, buffered)?;
+                        self.push_dense_pair(&mut group, buffered_pair, buffered_cap)?;
                     }
+                    Self::recycle_group_vec(&mut self.reused_buffer, buffered, cap_bytes);
                     group.buffer_bytes = 0;
                 }
             }
         } else {
-            self.push_dense_pair(&mut group, pair)?;
+            self.push_dense_pair(&mut group, pair, self.reused_buffer.capacity())?;
         }
         self.group = Some(group);
         self.entry_count = self.entry_count.checked_add(1).ok_or_else(|| {
@@ -1626,6 +1680,7 @@ impl ArtifactBuilder {
         &mut self,
         group: &mut PendingGroup,
         pair: (u64, u64),
+        live_sparse_cap: usize,
     ) -> Result<(), CanonicalAdjacencyError> {
         let target = self.target_block_bytes();
         let (prev_neighbor, prev_rel_id) = group.dense_entries.last().copied().unwrap_or((0, 0));
@@ -1652,8 +1707,24 @@ impl ArtifactBuilder {
         } else {
             next_len.max(group.dense_entries.capacity().saturating_mul(2))
         };
-        self.group_memory
-            .charge_to(next_cap.saturating_mul(std::mem::size_of::<(u64, u64)>()))?;
+        let pair_size = std::mem::size_of::<(u64, u64)>();
+        let cap_bytes = self.retained_group_cap_bytes();
+        let charged_sparse_cap = if self.reused_buffer.capacity() > 0
+            && next_cap
+                .saturating_add(live_sparse_cap)
+                .saturating_mul(pair_size)
+                > cap_bytes
+        {
+            self.reused_buffer = Vec::new();
+            0
+        } else {
+            live_sparse_cap
+        };
+        self.group_memory.charge_to(
+            next_cap
+                .saturating_add(charged_sparse_cap)
+                .saturating_mul(pair_size),
+        )?;
         group.dense_entries_encoded_bytes += entry_encoded_bytes;
         group.dense_entries.push(pair);
         Ok(())
@@ -1675,6 +1746,33 @@ impl ArtifactBuilder {
             }
         } else if !group.buffer.is_empty() {
             self.push_sparse_run(group.key, &group.buffer)?;
+        }
+        let pair_size = std::mem::size_of::<(u64, u64)>();
+        let cap_bytes = self.retained_group_cap_bytes();
+        Self::recycle_group_vec(&mut self.reused_buffer, group.buffer, cap_bytes);
+        Self::recycle_group_vec(
+            &mut self.reused_dense_entries,
+            group.dense_entries,
+            cap_bytes,
+        );
+        if self
+            .reused_buffer
+            .capacity()
+            .saturating_add(self.reused_dense_entries.capacity())
+            .saturating_mul(pair_size)
+            > cap_bytes
+        {
+            self.reused_dense_entries = Vec::new();
+        }
+        let retained_bytes = self
+            .reused_buffer
+            .capacity()
+            .saturating_add(self.reused_dense_entries.capacity())
+            .saturating_mul(pair_size);
+        if self.group_memory.charge_to(retained_bytes).is_err() {
+            self.reused_buffer = Vec::new();
+            self.reused_dense_entries = Vec::new();
+            let _ = self.group_memory.charge_to(0);
         }
         Ok(())
     }
@@ -1912,6 +2010,9 @@ impl ArtifactBuilder {
         relationship_count: u64,
     ) -> Result<FinishedArtifact, CanonicalAdjacencyError> {
         self.finish_group()?;
+        self.reused_buffer = Vec::new();
+        self.reused_dense_entries = Vec::new();
+        let _ = self.group_memory.charge_to(0);
         self.flush_sparse_block()?;
         {
             let unit = self.work.start_unit()?;
@@ -1993,19 +2094,6 @@ struct PendingGroup {
     buffer_bytes: u64,
     dense_entries: Vec<(u64, u64)>,
     dense_entries_encoded_bytes: usize,
-}
-
-impl PendingGroup {
-    fn new(key: GroupKey) -> Self {
-        Self {
-            key,
-            dense: false,
-            buffer: Vec::new(),
-            buffer_bytes: 0,
-            dense_entries: Vec::new(),
-            dense_entries_encoded_bytes: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -5023,6 +5111,76 @@ mod tests {
         assert_eq!(output.report.relationship_count, 128);
         assert!(ample.peak.load(Ordering::SeqCst) > 0);
         assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn artifact_builder_reuses_bounded_group_buffers_across_sparse_and_dense_groups() {
+        use crate::background::checkpoint_charge_tests::BudgetController;
+
+        let root = std::env::temp_dir().join(format!(
+            "hawdb_canonical_adj_group_reuse_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let path = root.join("reuse.hawdb");
+        let file = File::create(&path).unwrap();
+        let config = CanonicalAdjacencyConfig {
+            dense_degree_threshold: NonZeroUsize::new(4).unwrap(),
+            memory_budget_bytes: NonZeroU64::new(4096).unwrap(),
+            ..CanonicalAdjacencyConfig::default()
+        };
+        let controller = BudgetController::new(u64::MAX);
+        let mut builder =
+            ArtifactBuilder::new(file, ManifestGeneration(1), config, None, controller.work())
+                .unwrap();
+
+        // Feed 16 alternating sparse (degree 2) and dense (degree 6) groups in
+        // both directions so `entry_count == 2 * relationship_count`.
+        let mut total_rels = 0u64;
+        for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
+            let mut rel_id = 1u64;
+            for ep in 1..=16u64 {
+                let deg = if ep % 2 == 0 { 6u64 } else { 2u64 };
+                for n in 1..=deg {
+                    builder
+                        .push(EntryKey {
+                            direction: direction_tag(direction),
+                            endpoint: ep,
+                            rel_type: 1,
+                            neighbor: n * 10,
+                            rel_id,
+                        })
+                        .unwrap();
+                    rel_id += 1;
+                    if direction == AdjacencyDirection::Outgoing {
+                        total_rels += 1;
+                    }
+                }
+                if direction == AdjacencyDirection::Outgoing && ep == 2 {
+                    // First dense group warms both reused buffers; later groups
+                    // must reuse them without growing capacity past the cap.
+                    builder.finish_group().unwrap();
+                    assert!(builder.reused_buffer.capacity() >= 4);
+                    assert!(builder.reused_dense_entries.capacity() >= 6);
+                    let cap_bytes = builder.retained_group_cap_bytes();
+                    assert!(
+                        builder
+                            .reused_buffer
+                            .capacity()
+                            .saturating_add(builder.reused_dense_entries.capacity())
+                            .saturating_mul(std::mem::size_of::<(u64, u64)>())
+                            <= cap_bytes
+                    );
+                }
+            }
+        }
+        let finished = builder.finish(total_rels).unwrap();
+        assert_eq!(finished.entry_count, total_rels * 2);
+        assert_eq!(controller.live.load(Ordering::SeqCst), 0);
+        assert!(finished.artifact.encoded_len > 0);
         fs::remove_dir_all(root).unwrap();
     }
 }

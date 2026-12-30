@@ -31,7 +31,6 @@ use crate::checkpoint_block_table::{
 };
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use hawdb_storage_contracts::{ObjectKind, ObjectReference};
-use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
 
 pub const BLOCK_MANIFEST_MAGIC: &[u8; 8] = b"SKNBMF01";
@@ -140,7 +139,7 @@ impl CheckpointBlockManifest {
                 "checkpoint block manifest block count does not match the supplied table",
             ));
         }
-        if self.spill_namespaces != derived_spill_namespaces(table) {
+        if !spill_namespaces_match(&self.spill_namespaces, table) {
             return Err(CheckpointBlockManifestCodecError::Corrupt(
                 "checkpoint block manifest spill namespaces do not match the bound table",
             ));
@@ -274,15 +273,75 @@ fn validate_descriptor_reference(
     Ok(())
 }
 
-#[doc(hidden)]
-pub fn derived_spill_namespaces(table: &CheckpointBlockTable) -> Vec<Sha256Digest> {
-    table
+fn spill_namespaces_match(expected: &[Sha256Digest], table: &CheckpointBlockTable) -> bool {
+    if expected.len() > u64::BITS as usize {
+        return expected == derived_spill_namespaces(table);
+    }
+    let mut seen = 0u64;
+    let mut last: Option<Sha256Digest> = None;
+    for namespace in table
         .entries()
         .iter()
         .filter_map(|entry| entry.spill_namespace)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    {
+        if last == Some(namespace) {
+            continue;
+        }
+        let Some(index) = (if expected.len() <= 32 {
+            // `==` on `[u8; 32]` avoids 3-way `Ord::cmp` (`memcmp`) per probe.
+            expected
+                .iter()
+                .position(|candidate| *candidate == namespace)
+        } else {
+            expected.binary_search(&namespace).ok()
+        }) else {
+            return false;
+        };
+        seen |= 1u64 << index;
+        last = Some(namespace);
+    }
+    let full_mask = if expected.len() == u64::BITS as usize {
+        u64::MAX
+    } else {
+        (1u64 << expected.len()) - 1
+    };
+    seen == full_mask
+}
+
+#[doc(hidden)]
+pub fn derived_spill_namespaces(table: &CheckpointBlockTable) -> Vec<Sha256Digest> {
+    const LINEAR_DEDUP_LIMIT: usize = 32;
+    let entries = table.entries();
+    let mut namespaces: Vec<Sha256Digest> = Vec::new();
+    let mut sorted = true;
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(namespace) = entry.spill_namespace else {
+            continue;
+        };
+        if namespaces.last() == Some(&namespace) {
+            continue;
+        }
+        if namespaces.len() < LINEAR_DEDUP_LIMIT {
+            if !namespaces.contains(&namespace) {
+                if namespaces.is_empty() {
+                    namespaces.reserve((entries.len() - idx).min(16));
+                } else if namespaces.last().is_some_and(|prev| namespace < *prev) {
+                    sorted = false;
+                }
+                namespaces.push(namespace);
+            }
+            continue;
+        }
+        if sorted && namespaces.last().is_some_and(|prev| namespace < *prev) {
+            sorted = false;
+        }
+        namespaces.push(namespace);
+    }
+    if !sorted {
+        namespaces.sort_unstable();
+    }
+    namespaces.dedup();
+    namespaces
 }
 
 #[derive(Debug)]
@@ -641,5 +700,88 @@ mod version_tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn derived_spill_namespaces_and_verify_table_match_btreeset_across_cardinalities() {
+        use crate::checkpoint_block::{BLOCK_FORMAT_VERSION, MIN_CHECKPOINT_BLOCK_BYTES};
+        use crate::checkpoint_block_table::CheckpointBlockEntry;
+        use std::collections::BTreeSet;
+
+        let digest = |seed: u64| {
+            let mut bytes = [0u8; SHA256_BYTES];
+            let mut x = seed.wrapping_add(1);
+            for chunk in bytes.as_chunks_mut::<8>().0 {
+                x = x
+                    .wrapping_mul(0x9e3779b97f4a7c15)
+                    .wrapping_add(0xbf58476d1ce4e5b9);
+                chunk.copy_from_slice(&x.to_le_bytes());
+            }
+            if bytes == [0u8; SHA256_BYTES] {
+                bytes[0] = 1;
+            }
+            Sha256Digest::from_bytes(bytes)
+        };
+        let make_table = |count: usize, unique: usize, scramble: usize| {
+            let entries = (0..count)
+                .map(|i| CheckpointBlockEntry {
+                    kind: CheckpointBlockKind::CanonicalNodes,
+                    bucket_start: (i as u64) * 2,
+                    bucket_end: (i as u64) * 2 + 1,
+                    first_key: (i as u64) * 2,
+                    last_key: (i as u64) * 2 + 1,
+                    part: 0,
+                    record_count: 1,
+                    block: ObjectReference {
+                        kind: ObjectKind::CheckpointBlock,
+                        format_version: BLOCK_FORMAT_VERSION,
+                        byte_length: MIN_CHECKPOINT_BLOCK_BYTES,
+                        sha256: digest(100_000 + i as u64),
+                    },
+                    spill_namespace: (unique > 0)
+                        .then(|| digest(((i * scramble + 3) % unique) as u64)),
+                })
+                .collect();
+            CheckpointBlockTable::new(entries).unwrap()
+        };
+
+        for (count, unique, scramble) in [
+            (0, 0, 1),
+            (12, 0, 1),
+            (64, 1, 1),
+            (120, 16, 7),
+            (120, 32, 11),
+            (180, 64, 13),
+            (200, 128, 17),
+        ] {
+            let table = make_table(count, unique, scramble);
+            let expected: Vec<Sha256Digest> = table
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.spill_namespace)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            assert_eq!(
+                derived_spill_namespaces(&table),
+                expected,
+                "count={count} unique={unique}"
+            );
+            let manifest = CheckpointBlockManifest::from_table(1, 2, &table).unwrap();
+            manifest.verify_table(&table).unwrap();
+            if unique > 0 {
+                let mut truncated = expected.clone();
+                truncated.pop();
+                let bad = CheckpointBlockManifest::from_parts(
+                    1,
+                    2,
+                    table.object_reference().unwrap(),
+                    Vec::new(),
+                    truncated,
+                )
+                .unwrap();
+                assert!(bad.verify_table(&table).is_err());
+            }
+        }
     }
 }

@@ -1338,19 +1338,18 @@ impl GraphStore {
         if self.canonical_base_out_of_core {
             return self.validate_out_of_core_record_changes(catalog, ops);
         }
-        let touched = wal_ops_touched_records(ops);
-        if touched.is_some()
-            && catalog.unique_constraints().next().is_none()
-            && catalog.relationship_unique_constraints().next().is_none()
-            && catalog.node_property_exists_constraints().next().is_none()
-            && catalog
+        let has_constraints = catalog.unique_constraints().next().is_some()
+            || catalog.relationship_unique_constraints().next().is_some()
+            || catalog.node_property_exists_constraints().next().is_some()
+            || catalog
                 .relationship_property_exists_constraints()
                 .next()
-                .is_none()
-            && catalog.property_descriptors().next().is_none()
-        {
+                .is_some()
+            || catalog.property_descriptors().next().is_some();
+        if !has_constraints && wal_ops_are_pure_data(ops) {
             return Ok(());
         }
+        let touched = wal_ops_touched_records(ops);
         let mut nodes = self.nodes.clone();
         let mut relationships = self.relationships.clone();
         for op in ops {
@@ -1676,23 +1675,70 @@ impl GraphStore {
                 node_ids.insert(node.id.0);
                 GraphScanControl::Continue
             })?;
-            let mut validation_error = None;
-            self.visit_relationships_owned(None, |relationship| {
-                for (kind, node_id) in [
-                    ("source", relationship.source),
-                    ("target", relationship.target),
-                ] {
+            let check = |id: RelId, source: NodeId, target: NodeId| -> Result<()> {
+                for (kind, node_id) in [("source", source), ("target", target)] {
                     if !node_ids.contains(node_id.0) {
-                        validation_error = Some(HawDBError::Storage(format!(
+                        return Err(HawDBError::Storage(format!(
                             "relationship {} references missing {kind} node {}",
-                            relationship.id.0, node_id.0
+                            id.0, node_id.0
                         )));
-                        return GraphScanControl::Stop;
                     }
                 }
-                GraphScanControl::Continue
-            })?;
-            return validation_error.map_or(Ok(()), Err);
+                Ok(())
+            };
+            let Some(reader) = &self.canonical_base else {
+                for relationship in self.relationships.values() {
+                    check(relationship.id, relationship.source, relationship.target)?;
+                }
+                return Ok(());
+            };
+            // Inspect canonical relationship layouts without decoding their
+            // properties into owned `RelRecord` / `BTreeMap` allocations (#2161).
+            let mut delta = self.relationships.iter().peekable();
+            let mut validation_error = None;
+            let (_, control) = reader
+                .scan_relationship_inputs_control(|base| {
+                    while delta.peek().is_some_and(|(id, _)| **id < base.id) {
+                        let (id, relationship) =
+                            delta.next().expect("peeked delta relationship exists");
+                        if !self.relationship_tombstones.contains(id)
+                            && let Err(error) =
+                                check(relationship.id, relationship.source, relationship.target)
+                        {
+                            validation_error = Some(error);
+                            return Ok(CanonicalScanControl::Stop);
+                        }
+                    }
+                    if delta.peek().is_some_and(|(id, _)| **id == base.id) {
+                        let (id, relationship) =
+                            delta.next().expect("matching delta relationship exists");
+                        if !self.relationship_tombstones.contains(id)
+                            && let Err(error) =
+                                check(relationship.id, relationship.source, relationship.target)
+                        {
+                            validation_error = Some(error);
+                            return Ok(CanonicalScanControl::Stop);
+                        }
+                        return Ok(CanonicalScanControl::Continue);
+                    }
+                    if !self.relationship_tombstones.contains(&base.id)
+                        && let Err(error) = check(base.id, base.layout.source, base.layout.target)
+                    {
+                        validation_error = Some(error);
+                        return Ok(CanonicalScanControl::Stop);
+                    }
+                    Ok(CanonicalScanControl::Continue)
+                })
+                .map_err(canonical_segment_error)?;
+            if control == CanonicalScanControl::Stop {
+                return validation_error.map_or(Ok(()), Err);
+            }
+            for (id, relationship) in delta {
+                if !self.relationship_tombstones.contains(id) {
+                    check(relationship.id, relationship.source, relationship.target)?;
+                }
+            }
+            return Ok(());
         }
         for relationship in self.relationships.values() {
             if !self.nodes.contains_key(&relationship.source) {

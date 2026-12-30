@@ -15,6 +15,7 @@
 //! Self-contained automated performance benchmark library for HawDB.
 
 pub mod corpus;
+pub mod hybrid;
 pub mod junit;
 pub mod metrics;
 pub mod runner;

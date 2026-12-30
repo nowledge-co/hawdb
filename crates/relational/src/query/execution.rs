@@ -361,6 +361,13 @@ fn execute_select_parts_with_filter<'state>(
         memory_ledger: &memory_ledger,
         reports: RefCell::new(Vec::new()),
     };
+    let binding_metas = super::build_binding_metas(
+        state,
+        base_schema,
+        base_qualifier,
+        &planned_joins,
+        Some(&physical_execution),
+    )?;
     let scan = super::RelationalQueryScanContext {
         select,
         parameters,
@@ -370,6 +377,7 @@ fn execute_select_parts_with_filter<'state>(
         base_access,
         joins: &planned_joins,
         tree_execution: Some(&physical_execution),
+        binding_metas: &binding_metas,
         index_runtime: &index_runtime,
         row_runtime: &row_runtime,
         subquery_filter,

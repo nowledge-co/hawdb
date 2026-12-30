@@ -18,6 +18,7 @@
 //! retrieval execution here; this module does not control production activation.
 
 mod consumption;
+mod diagnostics;
 mod execution;
 mod probe;
 mod report;
@@ -26,6 +27,7 @@ mod shadow;
 pub use consumption::{
     BoundedSearchCandidateOutput, ExhaustiveSearchCandidates, SearchCandidateExhaustionError,
 };
+pub use diagnostics::HybridExecutionDiagnostics;
 pub use probe::parse_search_candidate_shadow_probe;
 pub use report::{
     advised_compressed_vector_search_mode, effective_search_candidate_mode,

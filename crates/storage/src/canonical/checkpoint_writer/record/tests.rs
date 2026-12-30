@@ -681,3 +681,273 @@ fn retained_record_body_finishes_many_properties_for_nodes_and_relationships() {
     drop(permit);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+#[test]
+fn planning_reuses_bounded_buffers_handles_empty_key_and_releases_oversized_key() {
+    let ceiling = 16 * 1024 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = CheckpointWorkContext::new(task.clone());
+    let config = CanonicalSegmentConfig::default();
+
+    let big_key = "k".repeat(MAX_REUSED_PROPERTY_KEY_BYTES + 1024);
+    let nodes = [
+        NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([
+                (String::new(), Value::String("empty-key".into())),
+                ("alpha".into(), Value::Int(1)),
+                (big_key, Value::Int(2)),
+                ("zeta".into(), Value::Int(3)),
+            ]),
+        },
+        NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([
+                (String::new(), Value::Int(9)),
+                ("beta".into(), Value::String("ok".into())),
+            ]),
+        },
+    ];
+    let mut expected_dict = PropertyKeyDictionary::default();
+    let expected: Vec<Vec<u8>> = nodes
+        .iter()
+        .map(|node| encode_node_with_property_spills(node, None, Some(&mut expected_dict)).unwrap())
+        .collect();
+
+    let mut dictionary = PropertyKeyDictionary::with_work_context(work.clone());
+    let mut planning = None;
+    for (node, expected_bytes) in nodes.iter().zip(&expected) {
+        let encoded =
+            node_with_preparation(node, None, &mut dictionary, config, &mut planning).unwrap();
+        assert_eq!(&*encoded, expected_bytes.as_slice());
+        drop(encoded);
+        let plan = planning.as_mut().expect("retained planning");
+        plan.reset_for_next_record();
+        // Oversized key buffer must have been released; normal small buffer stays reusable.
+        for text in [&plan.previous_property, &plan.current_property]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                text.capacity() <= MAX_REUSED_PROPERTY_KEY_BYTES,
+                "retained key capacity {} exceeded cap {}",
+                text.capacity(),
+                MAX_REUSED_PROPERTY_KEY_BYTES
+            );
+            assert!(text.is_empty());
+        }
+        assert!(plan.ids.capacity() <= MAX_REUSED_PROPERTY_IDS);
+        assert!(plan.ids.is_empty());
+    }
+    assert_eq!(
+        dictionary.checkpoint.as_ref().unwrap().keys,
+        expected_dict.keys
+    );
+    drop(planning);
+    drop(dictionary);
+    assert_eq!(used(&task, ceiling), 0);
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn relationship_header_stack_buffer_matches_reference_across_varint_bounds() {
+    let ceiling = 16 * 1024 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = CheckpointWorkContext::new(task.clone());
+    let config = CanonicalSegmentConfig::default();
+
+    let cases = [
+        (0u64, 0u64, 0u32),
+        (0x7f, 0x80, 0x7f),
+        (0x80, 0x3fff, 0x80),
+        (u64::MAX, u64::MAX, u32::MAX),
+    ];
+    let relationships: Vec<RelRecord> = cases
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (source, target, rel_type))| RelRecord {
+            id: RelId(idx as u64 + 1),
+            source: NodeId(source),
+            target: NodeId(target),
+            rel_type: RelTypeId(rel_type),
+            properties: BTreeMap::from([("w".into(), Value::Int(idx as i64))]),
+        })
+        .collect();
+
+    let mut expected_dict = PropertyKeyDictionary::default();
+    let expected: Vec<Vec<u8>> = relationships
+        .iter()
+        .map(|rel| {
+            encode_relationship_with_property_spills(rel, None, Some(&mut expected_dict)).unwrap()
+        })
+        .collect();
+
+    let mut dictionary = PropertyKeyDictionary::with_work_context(work.clone());
+    let mut planning = None;
+    for (rel, expected_bytes) in relationships.iter().zip(&expected) {
+        let encoded =
+            relationship_with_preparation(rel, None, &mut dictionary, config, &mut planning)
+                .unwrap();
+        assert_eq!(&*encoded, expected_bytes.as_slice());
+        drop(encoded);
+        planning
+            .as_mut()
+            .expect("retained planning")
+            .reset_for_next_record();
+    }
+    // Verify the final (max, max, max) record produced the full 25-byte header + properties.
+    let (s_len, t_len, r_len) = (
+        encode_varint_u64_array(u64::MAX).1,
+        encode_varint_u64_array(u64::MAX).1,
+        encode_varint_u32_array(u32::MAX).1,
+    );
+    assert_eq!(s_len + t_len + r_len, 25);
+    assert_eq!(
+        dictionary.checkpoint.as_ref().unwrap().keys,
+        expected_dict.keys
+    );
+    drop(planning);
+    drop(dictionary);
+    assert_eq!(used(&task, ceiling), 0);
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn reused_record_body_buffer_recycles_within_cap_and_drops_oversized() {
+    let ceiling = 128 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = CheckpointWorkContext::new(task.clone());
+    let config = CanonicalSegmentConfig {
+        target_segment_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+        max_record_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+    };
+    let small = NodeRecord {
+        id: NodeId(1),
+        labels: BTreeSet::from([LabelId(1)]),
+        properties: BTreeMap::from([("v".into(), Value::String("abc".into()))]),
+    };
+    let medium = NodeRecord {
+        id: NodeId(2),
+        labels: BTreeSet::from([LabelId(1)]),
+        properties: BTreeMap::from([("v".into(), Value::String("m".repeat(512)))]),
+    };
+    let oversized = NodeRecord {
+        id: NodeId(3),
+        labels: BTreeSet::from([LabelId(1)]),
+        properties: BTreeMap::from([(
+            "v".into(),
+            Value::String("x".repeat(MAX_REUSED_RECORD_BODY_BYTES + 1024)),
+        )]),
+    };
+    let mut expected_dict = PropertyKeyDictionary::default();
+    let expected = [&small, &medium, &small, &oversized, &small]
+        .into_iter()
+        .map(|node| encode_node_with_property_spills(node, None, Some(&mut expected_dict)).unwrap())
+        .collect::<Vec<_>>();
+
+    let mut dictionary = PropertyKeyDictionary::with_work_context(work.clone());
+    let mut planning = None;
+
+    // 1. Small record recycles its admitted buffer.
+    let buf1 = node_with_preparation(&small, None, &mut dictionary, config, &mut planning).unwrap();
+    assert_eq!(&*buf1, expected[0].as_slice());
+    let cap1 = buf1.capacity();
+    let ptr1 = buf1.as_ptr();
+    assert!(cap1 <= MAX_REUSED_RECORD_BODY_BYTES);
+    let plan = planning.as_mut().unwrap();
+    plan.recycle_output(buf1);
+    plan.reset_for_next_record();
+    assert_eq!(plan.reused_output.as_ref().unwrap().capacity(), cap1);
+
+    // 2. Same-size record reuses the exact same allocation without reallocating.
+    let buf1b =
+        node_with_preparation(&small, None, &mut dictionary, config, &mut planning).unwrap();
+    assert_eq!(&*buf1b, expected[0].as_slice());
+    assert_eq!(buf1b.as_ptr(), ptr1);
+    assert_eq!(buf1b.capacity(), cap1);
+    let plan = planning.as_mut().unwrap();
+    plan.recycle_output(buf1b);
+    plan.reset_for_next_record();
+
+    // 3. Larger record within cap releases smaller buffer first and grows cleanly.
+    let buf2 =
+        node_with_preparation(&medium, None, &mut dictionary, config, &mut planning).unwrap();
+    assert_eq!(&*buf2, expected[1].as_slice());
+    let cap2 = buf2.capacity();
+    let ptr2 = buf2.as_ptr();
+    assert!(cap2 > cap1 && cap2 <= MAX_REUSED_RECORD_BODY_BYTES);
+    let plan = planning.as_mut().unwrap();
+    plan.recycle_output(buf2);
+    plan.reset_for_next_record();
+
+    // 4. Subsequent smaller record reuses the medium buffer directly.
+    let buf3 = node_with_preparation(&small, None, &mut dictionary, config, &mut planning).unwrap();
+    assert_eq!(&*buf3, expected[2].as_slice());
+    assert_eq!(buf3.as_ptr(), ptr2);
+    assert_eq!(buf3.capacity(), cap2);
+    let plan = planning.as_mut().unwrap();
+    plan.recycle_output(buf3);
+    plan.reset_for_next_record();
+
+    // 5. Oversized record (> 4 KiB) is dropped immediately upon recycle.
+    let buf4 =
+        node_with_preparation(&oversized, None, &mut dictionary, config, &mut planning).unwrap();
+    assert_eq!(&*buf4, expected[3].as_slice());
+    assert!(buf4.capacity() > MAX_REUSED_RECORD_BODY_BYTES);
+    let plan = planning.as_mut().unwrap();
+    plan.recycle_output(buf4);
+    plan.reset_for_next_record();
+    assert!(plan.reused_output.is_none());
+
+    // 6. Explicit release_reused_output drops the retained buffer and its permit.
+    let buf5 = node_with_preparation(&small, None, &mut dictionary, config, &mut planning).unwrap();
+    assert_eq!(&*buf5, expected[4].as_slice());
+    let plan = planning.as_mut().unwrap();
+    plan.recycle_output(buf5);
+    plan.reset_for_next_record();
+    assert!(plan.reused_output.is_some());
+    plan.release_reused_output();
+    assert!(plan.reused_output.is_none());
+
+    // 7. RecordTooLarge drops any previously retained buffer instead of leaking it.
+    let buf6 = node_with_preparation(&small, None, &mut dictionary, config, &mut planning).unwrap();
+    let plan = planning.as_mut().unwrap();
+    plan.recycle_output(buf6);
+    plan.reset_for_next_record();
+    let tiny_config = CanonicalSegmentConfig {
+        target_segment_bytes: NonZeroU64::new(16).unwrap(),
+        max_record_bytes: NonZeroU64::new(16).unwrap(),
+    };
+    let err = node_with_preparation(&small, None, &mut dictionary, tiny_config, &mut planning)
+        .unwrap_err();
+    assert!(matches!(err, CanonicalSegmentError::RecordTooLarge { .. }));
+    assert!(planning.as_ref().unwrap().reused_output.is_none());
+
+    drop(planning);
+    drop(dictionary);
+    assert_eq!(used(&task, ceiling), 0);
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

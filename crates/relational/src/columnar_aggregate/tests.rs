@@ -485,3 +485,53 @@ fn recognizes_coalesced_sum_octet_length_as_columnar_aggregate() {
     ));
     assert_eq!(executor.projections[0].null_fallback, Some(Value::Int(0)));
 }
+
+#[test]
+fn reuses_column_buffers_across_batches_with_exact_accounting_and_overflow() {
+    let buffer_identities = |buffers: &[ColumnBuffer]| -> Vec<(usize, usize)> {
+        buffers
+            .iter()
+            .map(|buffer| match buffer {
+                ColumnBuffer::Bool { values, .. } => (values.as_ptr() as usize, values.capacity()),
+                ColumnBuffer::Int64 { values, .. } => (values.as_ptr() as usize, values.capacity()),
+            })
+            .collect()
+    };
+
+    // 1. Multi-batch reuse across mixed NULL / non-NULL batches keeps identical
+    //    heap allocations, capacities, blocking_state_bytes, and ledger usage.
+    let mut rng = Rng(99);
+    let rows = rng.rows(600);
+    let reuse_ledger = ledger();
+    let mut aggregate = executor(PROJECTION, 8, &reuse_ledger);
+    let reserved = reuse_ledger.snapshot().used_bytes;
+    let blocking = aggregate.blocking_state_bytes();
+    let initial_ptrs = buffer_identities(&aggregate.buffers);
+    for row in &rows {
+        push_row(&mut aggregate, row).unwrap();
+        assert_eq!(buffer_identities(&aggregate.buffers), initial_ptrs);
+        assert_eq!(reuse_ledger.snapshot().used_bytes, reserved);
+        assert_eq!(aggregate.blocking_state_bytes(), blocking);
+    }
+    assert_eq!(aggregate.finish().unwrap(), reference(&rows));
+    assert_eq!(reuse_ledger.snapshot().used_bytes, 0);
+
+    // 2. Overflow after reusing buffers releases the lease cleanly.
+    let overflow_ledger = ledger();
+    let mut overflow_exec = executor("SUM(n)", 4, &overflow_ledger);
+    let reserved = overflow_ledger.snapshot().used_bytes;
+    let initial_ptrs = buffer_identities(&overflow_exec.buffers);
+    for _ in 0..4 {
+        let v = RelationalValue::BigInt(0);
+        overflow_exec.push(|_| Ok(&v)).unwrap();
+    }
+    assert_eq!(buffer_identities(&overflow_exec.buffers), initial_ptrs);
+    let max_val = RelationalValue::BigInt(i64::MAX);
+    overflow_exec.push(|_| Ok(&max_val)).unwrap();
+    let one = RelationalValue::BigInt(1);
+    overflow_exec.push(|_| Ok(&one)).unwrap();
+    let err = overflow_exec.finish().unwrap_err();
+    assert!(matches!(err, HawDBError::Execution(ref m) if m == "BIGINT SUM overflow"));
+    assert_eq!(overflow_ledger.snapshot().used_bytes, 0);
+    assert_eq!(overflow_ledger.snapshot().peak_bytes, reserved);
+}

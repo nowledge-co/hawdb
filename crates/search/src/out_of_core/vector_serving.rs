@@ -33,6 +33,77 @@ use std::num::NonZeroUsize;
 
 const VECTOR_SCORE_ENTRY_WORKING_BYTES: usize = 128;
 
+/// Upper bound on retained DiskANN traversal scratch kept in the reader-wide
+/// single-slot pool so an outlier large graph or beam cannot pin unbounded memory.
+#[cfg(feature = "vector-search")]
+const MAX_POOLED_SCRATCH_BYTES: usize = 4 << 20;
+
+/// Bounded single-slot pool of reusable DiskANN traversal scratch shared
+/// across queries on an out-of-core reader (#1918), matching `ResidentDiskAnn`.
+///
+/// Only scratches within `MAX_POOLED_SCRATCH_BYTES` and the calling query's
+/// `projection_working_bytes` are returned; errors and cancellations simply
+/// drop the borrowed scratch so it never lingers across queries. Pooling never
+/// waives per-query admission: every DiskANN layer still reserves its full
+/// `projection_working_bytes` before searching.
+#[cfg(feature = "vector-search")]
+#[derive(Clone, Default)]
+pub(in crate::out_of_core) struct DiskAnnScratchPool(
+    std::sync::Arc<
+        std::sync::Mutex<Option<hawdb_vector_projection::diskann::DiskAnnSearchScratch>>,
+    >,
+);
+
+#[cfg(feature = "vector-search")]
+impl std::fmt::Debug for DiskAnnScratchPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskAnnScratchPool").finish()
+    }
+}
+
+#[cfg(feature = "vector-search")]
+impl DiskAnnScratchPool {
+    pub(super) fn take(&self) -> hawdb_vector_projection::diskann::DiskAnnSearchScratch {
+        self.0
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn put_bounded(
+        &self,
+        mut scratch: hawdb_vector_projection::diskann::DiskAnnSearchScratch,
+        max_working_bytes: usize,
+    ) {
+        let cap = MAX_POOLED_SCRATCH_BYTES.min(max_working_bytes);
+        let bytes = scratch.allocated_bytes();
+        if bytes == 0 || bytes > cap {
+            scratch.release();
+            return;
+        }
+        if let Ok(mut slot) = self.0.try_lock()
+            && slot.is_none()
+        {
+            *slot = Some(scratch);
+        } else {
+            scratch.release();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_bytes(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(
+                0,
+                hawdb_vector_projection::diskann::DiskAnnSearchScratch::allocated_bytes,
+            )
+    }
+}
+
 /// The option that binds the RaBitQ scan working set, which is the smaller of
 /// the reader's configured cap and the per-query execution admission.
 #[cfg(feature = "vector-search")]
@@ -498,14 +569,20 @@ impl BoundedLayeredProjectionHits {
         })
     }
 
-    fn finish(self) -> (Vec<LayeredProjectionHit>, Option<QueryMemoryLease>) {
-        let mut hits = self
+    fn into_unsorted_vec(self) -> (Vec<LayeredProjectionHit>, Option<QueryMemoryLease>) {
+        let hits = self
             .heap
             .into_iter()
             .map(|Reverse(hit)| hit)
             .collect::<Vec<_>>();
-        hits.sort_by(|left, right| right.cmp(left));
         (hits, self.id_memory)
+    }
+
+    #[cfg(test)]
+    fn finish(self) -> (Vec<LayeredProjectionHit>, Option<QueryMemoryLease>) {
+        let (mut hits, id_memory) = self.into_unsorted_vec();
+        hits.sort_by(|left, right| right.cmp(left));
+        (hits, id_memory)
     }
 }
 
@@ -1595,8 +1672,9 @@ impl SearchOutOfCoreReader {
         let mut candidate_scan_payload_bytes_read = 0u64;
         let mut candidate_scan_admitted_working_bytes = 0usize;
         let mut candidate_scan_kernel = None;
-        let mut diskann_scratch = hawdb_vector_projection::diskann::DiskAnnSearchScratch::default();
+        let mut diskann_scratch = self.diskann_scratch_pool.take();
         let mut diskann_scratch_memory = None;
+        let mut diskann_pool_cap: Option<usize> = None;
 
         for (layer, artifact) in self.segments.iter().enumerate() {
             checkpoint_vector_task(task_context)?;
@@ -1711,6 +1789,12 @@ impl SearchOutOfCoreReader {
             let has_later_vector_layer = self.segments[layer + 1..]
                 .iter()
                 .any(Self::layer_has_vectors);
+            if projection.is_diskann() && diskann_scratch.allocated_bytes() > 0 {
+                diskann_pool_cap =
+                    Some(diskann_pool_cap.map_or(projection_working_bytes, |prev| {
+                        prev.min(projection_working_bytes)
+                    }));
+            }
             if has_later_vector_layer && diskann_scratch.allocated_bytes() > 0 {
                 let retain_bytes = diskann_scratch.allocated_bytes();
                 diskann_scratch_memory = match policy.query {
@@ -1718,13 +1802,18 @@ impl SearchOutOfCoreReader {
                         Ok(lease) => Some(lease),
                         Err(_) => {
                             diskann_scratch.release();
+                            diskann_pool_cap = None;
                             None
                         }
                     },
                     None => None,
                 };
-            } else {
+            } else if !has_later_vector_layer
+                && diskann_scratch.allocated_bytes()
+                    > MAX_POOLED_SCRATCH_BYTES.min(projection_working_bytes)
+            {
                 diskann_scratch.release();
+                diskann_pool_cap = None;
             }
             // Returned hits are covered by the separately retained candidate
             // envelope; scratch is released before metadata/raw hydration.
@@ -1805,10 +1894,17 @@ impl SearchOutOfCoreReader {
         }
 
         // Finishing materializes the representation whose reservation these used.
-        drop(diskann_scratch);
+        // Return the bounded scratch to the reader-wide single-slot pool only
+        // after every layer completes cleanly (errors/cancellations drop it).
         drop(diskann_scratch_memory);
+        if let Some(pool_cap) = diskann_pool_cap {
+            self.diskann_scratch_pool
+                .put_bounded(diskann_scratch, pool_cap);
+        } else {
+            drop(diskann_scratch);
+        }
         drop(result_distances);
-        let (mut selected, mut selected_id_memory) = selected.finish();
+        let (mut selected, mut selected_id_memory) = selected.into_unsorted_vec();
         let all_diskann = self.vector_layers_use_diskann();
         let drops_raw = self.manifest.vector_quantization.drops_raw_vectors();
         if !all_diskann && !drops_raw {
@@ -1819,7 +1915,11 @@ impl SearchOutOfCoreReader {
             }
             drop(selected_id_memory.take());
         }
-        selected.sort_by(|left, right| {
+        // Score order is discarded here and recomputed by `collector`, and any
+        // duplicate `(layer, ordinal)` pair is rejected immediately below, so
+        // an unstable sort avoids `driftsort_main` temp allocations while
+        // preserving exact output bytes.
+        selected.sort_unstable_by(|left, right| {
             left.layer
                 .cmp(&right.layer)
                 .then_with(|| left.ordinal.cmp(&right.ordinal))
@@ -3531,5 +3631,235 @@ mod tests {
             0,
             "ledger must return to 0 after normal completion"
         );
+    }
+
+    #[test]
+    fn into_unsorted_vec_preserves_hits_lease_and_duplicate_detection() {
+        let ledger =
+            hawdb_executor::QueryMemoryLedger::new(std::num::NonZeroUsize::new(64).unwrap());
+        let account = ledger.account(
+            hawdb_executor::QueryMemoryClass::ExternalRead,
+            "test-unsorted-finish",
+            std::num::NonZeroUsize::new(64).unwrap(),
+        );
+        let mut hits = BoundedLayeredProjectionHits::new(4, 32);
+        hits.id_memory = Some(account.reserve(0).unwrap());
+        hits.push_borrowed_id(1, 3, 2.0, "d13", None).unwrap();
+        hits.push_borrowed_id(0, 7, 5.0, "d07", None).unwrap();
+        hits.push_borrowed_id(1, 1, 3.0, "d11", None).unwrap();
+        hits.push_borrowed_id(0, 2, 1.0, "d02", None).unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, 12);
+
+        let (mut unsorted, lease) = hits.into_unsorted_vec();
+        assert_eq!(ledger.snapshot().used_bytes, 12);
+        drop(lease);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        unsorted.sort_unstable_by(|left, right| {
+            left.layer
+                .cmp(&right.layer)
+                .then_with(|| left.ordinal.cmp(&right.ordinal))
+        });
+        assert_eq!(
+            unsorted
+                .iter()
+                .map(|hit| (hit.layer, hit.ordinal, hit.logical_id.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 2, Some("d02")),
+                (0, 7, Some("d07")),
+                (1, 1, Some("d11")),
+                (1, 3, Some("d13")),
+            ]
+        );
+        assert!(!unsorted
+            .windows(2)
+            .any(|pair| pair[0].layer == pair[1].layer && pair[0].ordinal == pair[1].ordinal));
+
+        // Duplicate `(layer, ordinal)` with distinct scores stays adjacent after unstable sort.
+        unsorted.push(LayeredProjectionHit {
+            layer: 0,
+            ordinal: 7,
+            score: 9.0,
+            logical_id: OptionalLogicalId::from_str("dup"),
+        });
+        unsorted.sort_unstable_by(|left, right| {
+            left.layer
+                .cmp(&right.layer)
+                .then_with(|| left.ordinal.cmp(&right.ordinal))
+        });
+        assert!(unsorted
+            .windows(2)
+            .any(|pair| pair[0].layer == pair[1].layer && pair[0].ordinal == pair[1].ordinal));
+    }
+
+    #[test]
+    fn diskann_scratch_pool_reuses_within_cap_and_releases_on_oversize_or_tight_budget() {
+        use super::{DiskAnnScratchPool, MAX_POOLED_SCRATCH_BYTES};
+        use crate::{
+            SearchDocument, SearchEmbeddingManifest, SearchHitHydration, SearchMode,
+            SearchOutOfCoreExecutionContext, SearchOutOfCoreGenerationBuildOptions,
+            SearchOutOfCoreGenerationWriter, SearchOutOfCoreReader, SearchQueryOptions,
+        };
+        use hawdb_core::VectorIndexBackend;
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb_ooc_scratch_pool_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dim = 16usize;
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &dir,
+            SearchOutOfCoreGenerationBuildOptions {
+                embedding_manifest: Some(SearchEmbeddingManifest {
+                    model: "pool-test".into(),
+                    version: Some("v1".into()),
+                    dimension: dim,
+                }),
+                vector_backend: Some(VectorIndexBackend::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for id in 0..32usize {
+            let mut embedding = vec![0.0f32; dim];
+            embedding[id % dim] = 1.0;
+            embedding[(id + 3) % dim] = 0.5;
+            writer
+                .push(SearchDocument {
+                    id: format!("doc-{id:03}"),
+                    title: format!("title {id}"),
+                    content: format!("body {id}"),
+                    embedding: Some(embedding),
+                    metadata: BTreeMap::new(),
+                })
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let reader = SearchOutOfCoreReader::open(&dir).unwrap();
+        assert_eq!(reader.diskann_scratch_pool.pooled_bytes(), 0);
+        let mut query = vec![0.0f32; dim];
+        query[0] = 1.0;
+        let opts = SearchQueryOptions {
+            limit: 5,
+            offset: 0,
+            rank_window: None,
+            fusion_weights: Default::default(),
+            metadata_filters: BTreeMap::new(),
+            policy_epoch: None,
+        };
+
+        let first = reader
+            .search_with_hydration(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts.clone(),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Documents,
+            )
+            .unwrap();
+        let first_bytes = reader.diskann_scratch_pool.pooled_bytes();
+        assert!(first_bytes > 0 && first_bytes <= MAX_POOLED_SCRATCH_BYTES);
+
+        // Second query reuses the pooled scratch and produces identical ranked IDs and scores.
+        let second = reader
+            .search_with_hydration(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts.clone(),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Documents,
+            )
+            .unwrap();
+        assert_eq!(
+            first
+                .result
+                .hits
+                .iter()
+                .map(|h| (h.id.as_str(), h.score.to_bits(), h.vector_score.to_bits()))
+                .collect::<Vec<_>>(),
+            second
+                .result
+                .hits
+                .iter()
+                .map(|h| (h.id.as_str(), h.score.to_bits(), h.vector_score.to_bits()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(reader.diskann_scratch_pool.pooled_bytes(), first_bytes);
+
+        // Tight per-query budget failing before `take()` leaves the healthy pooled scratch intact.
+        let pre_take_tight = SearchOutOfCoreExecutionContext {
+            access_control: None,
+            compressed_vector_search_mode: crate::CompressedVectorSearchMode::Disabled,
+            vector_execution_options: crate::VectorSearchExecutionOptions {
+                max_working_bytes: 1,
+                ..Default::default()
+            },
+        };
+        assert!(reader
+            .search_with_hydration(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts.clone(),
+                pre_take_tight,
+                SearchHitHydration::Documents,
+            )
+            .is_err());
+        assert_eq!(reader.diskann_scratch_pool.pooled_bytes(), first_bytes);
+
+        // Tight budget that enters `scan_rabitq_vector_scores`, borrows the pooled
+        // scratch, releases it before searching, and fails inside projection admission
+        // must drop the scratch so `pooled_bytes() == 0`.
+        let in_scan_tight = SearchOutOfCoreExecutionContext {
+            access_control: None,
+            compressed_vector_search_mode: crate::CompressedVectorSearchMode::Disabled,
+            vector_execution_options: crate::VectorSearchExecutionOptions {
+                max_working_bytes: super::candidate_working_bytes(128).unwrap() + 32,
+                ..Default::default()
+            },
+        };
+        assert!(reader
+            .search_with_hydration(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts.clone(),
+                in_scan_tight,
+                SearchHitHydration::Documents,
+            )
+            .is_err());
+        assert_eq!(reader.diskann_scratch_pool.pooled_bytes(), 0);
+
+        // Refill the pool and verify `put_bounded` drops a non-empty scratch
+        // when its allocated bytes exceed `max_working_bytes` or the slot is full.
+        let _ = reader
+            .search_with_hydration(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts,
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Documents,
+            )
+            .unwrap();
+        let populated = reader.diskann_scratch_pool.take();
+        let allocated = populated.allocated_bytes();
+        assert!(allocated > 0);
+        let pool = DiskAnnScratchPool::default();
+        pool.put_bounded(populated, allocated - 1);
+        assert_eq!(pool.pooled_bytes(), 0);
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

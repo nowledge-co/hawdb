@@ -4672,7 +4672,17 @@ impl RelationalState {
                 let primary_key =
                     small_column_positions_with_allocations(&schema, &schema.primary_key, None)?;
                 let key = row_key_with_allocations(&row, primary_key.as_slice(), None)?;
-                let mut prepared_index_inserts: Vec<(String, RelationalKey)> = Vec::new();
+                let mut prepared_index_inserts: Vec<(std::borrow::Cow<'_, str>, RelationalKey)> =
+                    if has_secondary_indexes {
+                        Vec::with_capacity(
+                            schema
+                                .unique_constraints
+                                .len()
+                                .saturating_add(schema.indexes.len()),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                 {
                     let segment = self.segments.get(table).ok_or_else(|| {
                         RelationalError::Schema(format!("missing row segment for table {table}"))
@@ -4705,7 +4715,7 @@ impl RelationalState {
                                     "unique index {name} on table {table} has a duplicate key"
                                 )));
                             }
-                            prepared_index_inserts.push((name, index_key));
+                            prepared_index_inserts.push((std::borrow::Cow::Owned(name), index_key));
                         }
                         for index in &schema.indexes {
                             let positions =
@@ -4746,7 +4756,10 @@ impl RelationalState {
                                         None,
                                     )?
                                 };
-                                prepared_index_inserts.push((index.name.clone(), index_key));
+                                prepared_index_inserts.push((
+                                    std::borrow::Cow::Borrowed(index.name.as_str()),
+                                    index_key,
+                                ));
                             } else {
                                 let index_key = index_storage_key_with_allocations(
                                     &row,
@@ -4754,7 +4767,10 @@ impl RelationalState {
                                     &included_positions,
                                     None,
                                 )?;
-                                prepared_index_inserts.push((index.name.clone(), index_key));
+                                prepared_index_inserts.push((
+                                    std::borrow::Cow::Borrowed(index.name.as_str()),
+                                    index_key,
+                                ));
                             }
                         }
                     }
@@ -4771,35 +4787,21 @@ impl RelationalState {
                     segment.rows.insert(key, row);
                     saved.map_or(InPlaceChangedKey::None, InPlaceChangedKey::One)
                 } else {
-                    let row_key = key.clone();
-                    segment.rows.insert(row_key, row);
-                    let mut applied_count = 0usize;
-                    let mut index_err = None;
-                    for (name, index_key) in &prepared_index_inserts {
-                        let Some(postings) = segment.indexes.get_mut(name) else {
-                            index_err = Some(RelationalError::Corruption(format!(
+                    for (name, _) in &prepared_index_inserts {
+                        if !segment.indexes.contains_key(name.as_ref()) {
+                            return Err(RelationalError::Corruption(format!(
                                 "table {table} is missing materialized index {name}"
                             )));
-                            break;
-                        };
-                        if let Err(err) = postings.insert_posting_with_allocations(
-                            index_key.clone(),
-                            key.clone(),
-                            None,
-                        ) {
-                            index_err = Some(err);
-                            break;
                         }
-                        applied_count += 1;
                     }
-                    if let Some(err) = index_err {
-                        for (name, index_key) in &prepared_index_inserts[..applied_count] {
-                            if let Some(postings) = segment.indexes.get_mut(name) {
-                                postings.remove_posting(index_key, &key);
-                            }
-                        }
-                        segment.rows.remove(&key);
-                        return Err(err);
+                    let row_key = key.clone();
+                    segment.rows.insert(row_key, row);
+                    for (name, index_key) in prepared_index_inserts {
+                        let postings = segment
+                            .indexes
+                            .get_mut(name.as_ref())
+                            .expect("validated materialized index exists");
+                        let _ = postings.insert_posting(index_key, key.clone());
                     }
                     if track_key {
                         InPlaceChangedKey::One(key)
@@ -5097,21 +5099,23 @@ impl RelationalState {
                 };
                 if index_ops.is_empty() {
                     for entry in updates.into_entries() {
+                        let replaced = segment.rows.replace_existing(&entry.new_key, entry.row);
+                        debug_assert!(replaced.is_some());
                         if track_key && matched_count == 1 {
-                            changed_key = InPlaceChangedKey::One(entry.new_key.clone());
+                            changed_key = InPlaceChangedKey::One(entry.new_key);
                         }
-                        segment.rows.insert(entry.new_key, entry.row);
                     }
                 } else {
                     let mut old_rows: Vec<(RelationalKey, RelationalRow)> =
                         Vec::with_capacity(matched_count);
                     for entry in updates.into_entries() {
-                        let k = entry.new_key.clone();
+                        let prev = segment.rows.replace_existing(&entry.new_key, entry.row);
+                        debug_assert!(prev.is_some());
                         if track_key && matched_count == 1 {
-                            changed_key = InPlaceChangedKey::One(k.clone());
+                            changed_key = InPlaceChangedKey::One(entry.new_key.clone());
                         }
-                        if let Some(prev) = segment.rows.insert(entry.new_key, entry.row) {
-                            old_rows.push((k, prev));
+                        if let Some(prev) = prev {
+                            old_rows.push((entry.new_key, prev));
                         }
                     }
                     let mut applied_count = 0usize;
@@ -15806,6 +15810,156 @@ pub enum InPlaceChangedKey {
     None,
     One(RelationalKey),
     Multiple,
+}
+
+#[doc(hidden)]
+pub fn capture_primary_key_changes_from_owned_keys(
+    previous: &RelationalState,
+    next: &RelationalState,
+    mut entries: Vec<(Arc<str>, RelationalKey)>,
+    limits: RelationalPrimaryKeyChangeCaptureLimits,
+) -> RelationalPrimaryKeyChangeCapture {
+    if entries.is_empty() {
+        return RelationalPrimaryKeyChangeCapture::Captured {
+            tables: Vec::new(),
+            encoded_bytes: 0,
+        };
+    }
+    entries.sort_unstable_by(|left, right| {
+        left.0
+            .as_ref()
+            .cmp(right.0.as_ref())
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    const TABLE_FIXED_BYTES: usize = 4;
+    const KEY_FIXED_BYTES: usize = 4;
+    let mut tables = Vec::new();
+    let mut encoded_bytes = 0usize;
+    let mut entry_count = 0usize;
+    let mut cursor = 0usize;
+    while cursor < entries.len() {
+        let start = cursor;
+        let table = Arc::clone(&entries[start].0);
+        let table_name = table.as_ref();
+        let Some(table_bytes) = TABLE_FIXED_BYTES.checked_add(table_name.len()) else {
+            return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+            };
+        };
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].0.as_ref() == table_name {
+            end += 1;
+        }
+        cursor = end;
+        let mut primary_keys: Vec<RelationalKey> = Vec::new();
+        let mut prev_key: Option<(usize, bool)> = None;
+        for idx in start..end {
+            let is_duplicate = match prev_key {
+                Some((_, true)) => primary_keys.last() == Some(&entries[idx].1),
+                Some((prev_idx, false)) => entries[prev_idx].1 == entries[idx].1,
+                None => false,
+            };
+            if is_duplicate {
+                continue;
+            }
+            if previous.row(table_name, &entries[idx].1) == next.row(table_name, &entries[idx].1) {
+                prev_key = Some((idx, false));
+                continue;
+            }
+            let Ok(key_bytes) = ordered_key::encoded_ordered_relational_key_len(&entries[idx].1)
+            else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::UnsupportedKeyEncoding,
+                };
+            };
+            let Some(next_entry_count) = entry_count.checked_add(1) else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            };
+            let add_table_bytes = if primary_keys.is_empty() {
+                table_bytes
+            } else {
+                0
+            };
+            let Some(next_encoded_bytes) = encoded_bytes
+                .checked_add(add_table_bytes)
+                .and_then(|bytes| bytes.checked_add(KEY_FIXED_BYTES))
+                .and_then(|bytes| bytes.checked_add(key_bytes))
+            else {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            };
+            if next_entry_count > limits.max_entries.get()
+                || next_encoded_bytes > limits.max_bytes.get()
+            {
+                return RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                    reason: RelationalPrimaryKeyChangeRebuildReason::CaptureLimitExceeded,
+                };
+            }
+            if primary_keys.is_empty() {
+                // Count remaining distinct positions in this run, clamped by limits so
+                // large or tight-budget commits never over-allocate past the capture cap.
+                let max_cap = 1usize.saturating_add(
+                    limits
+                        .max_entries
+                        .get()
+                        .saturating_sub(next_entry_count)
+                        .min(
+                            limits.max_bytes.get().saturating_sub(next_encoded_bytes)
+                                / KEY_FIXED_BYTES,
+                        ),
+                );
+                let mut cap = 1usize;
+                let mut scan_prev = idx;
+                for probe in (idx + 1)..end {
+                    if cap >= max_cap {
+                        break;
+                    }
+                    if entries[probe].1 != entries[scan_prev].1 {
+                        cap += 1;
+                        scan_prev = probe;
+                    }
+                }
+                primary_keys.reserve_exact(cap);
+            }
+            primary_keys.push(RelationalKey(std::mem::take(&mut entries[idx].1 .0)));
+            prev_key = Some((idx, true));
+            entry_count = next_entry_count;
+            encoded_bytes = next_encoded_bytes;
+        }
+        if !primary_keys.is_empty() {
+            if tables.is_empty() {
+                let max_cap = 1usize.saturating_add(
+                    limits.max_entries.get().saturating_sub(entry_count).min(
+                        limits.max_bytes.get().saturating_sub(encoded_bytes)
+                            / (TABLE_FIXED_BYTES + KEY_FIXED_BYTES),
+                    ),
+                );
+                let mut cap = 1usize;
+                let mut scan_prev = start;
+                for probe in end..entries.len() {
+                    if cap >= max_cap {
+                        break;
+                    }
+                    if entries[probe].0.as_ref() != entries[scan_prev].0.as_ref() {
+                        cap += 1;
+                        scan_prev = probe;
+                    }
+                }
+                tables.reserve_exact(cap);
+            }
+            tables.push(RelationalTablePrimaryKeyChanges {
+                table: table_name.to_owned(),
+                primary_keys,
+            });
+        }
+    }
+    RelationalPrimaryKeyChangeCapture::Captured {
+        tables,
+        encoded_bytes,
+    }
 }
 
 #[doc(hidden)]

@@ -8,7 +8,7 @@ use hawdb_plan_cypher::{
     PhysicalPlan, Predicate, Projection, ProjectionExpression, RelationshipCountFilter, SortItem,
     SortKey,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -392,25 +392,34 @@ pub fn parameterize_logical_plan(
         let mut candidate_parameters = parameters.clone();
         candidate_parameters.insert(name.clone(), marker.clone());
         let candidate = plan_parameter_bindings(statement, &candidate_parameters).ok();
-        if candidate.as_ref().is_some_and(|candidate| {
-            marker_use_in_logical_plan(candidate, name) == MarkerUse::None && candidate == &actual
-        }) {
+        let candidate_use = candidate
+            .as_ref()
+            .map(|candidate| collect_marker_uses(candidate, 1).get(name.as_str()));
+        if candidate
+            .as_ref()
+            .zip(candidate_use)
+            .is_some_and(|(candidate, marker_use)| {
+                marker_use == MarkerUse::None && candidate == &actual
+            })
+        {
             // Prove all omissions together below. Absence from one marked plan
             // alone does not establish that removing the binding is harmless.
             template_parameters.remove(name);
             continue;
         }
-        let marker_use = candidate.map_or(MarkerUse::Unsafe, |mut candidate| {
-            let marker_use = marker_use_in_logical_plan(&candidate, name);
-            if marker_use.is_safe()
-                && bind_logical_plan(&mut candidate, BindingAction::Execute(parameters)).is_ok()
-                && candidate == actual
-            {
-                marker_use
-            } else {
-                MarkerUse::Unsafe
-            }
-        });
+        let marker_use = candidate.zip(candidate_use).map_or(
+            MarkerUse::Unsafe,
+            |(mut candidate, marker_use)| {
+                if marker_use.is_safe()
+                    && bind_logical_plan(&mut candidate, BindingAction::Execute(parameters)).is_ok()
+                    && candidate == actual
+                {
+                    marker_use
+                } else {
+                    MarkerUse::Unsafe
+                }
+            },
+        );
         if marker_use.is_safe() {
             template_parameters.insert(name.clone(), marker);
             cache_values.insert(name.clone(), marker_use.cache_value(value));
@@ -426,13 +435,22 @@ pub fn parameterize_logical_plan(
         let candidate = plan_parameter_bindings(statement, &template_parameters)
             .ok()
             .filter(|candidate| {
+                let candidate_uses = collect_marker_uses(candidate, slot_count);
                 let all_slots_are_safe = cache_values.iter_mut().all(|(name, cached)| {
                     matches!(cached, ParameterCacheValue::Exact(_))
-                        || cached.validate_slot_use(marker_use_in_logical_plan(candidate, name))
+                        || cached.validate_slot_use(candidate_uses.get(name.as_str()))
                 });
+                drop(candidate_uses);
+                if !all_slots_are_safe {
+                    return false;
+                }
+                if slot_count == 0 {
+                    // No markers remain and regexes are already validated at
+                    // planning time, so comparing directly avoids cloning.
+                    return candidate == &actual;
+                }
                 let mut rebound = candidate.clone();
-                all_slots_are_safe
-                    && bind_logical_plan(&mut rebound, BindingAction::Execute(parameters)).is_ok()
+                bind_logical_plan(&mut rebound, BindingAction::Execute(parameters)).is_ok()
                     && rebound == actual
             });
         if let Some(candidate) = candidate {
@@ -479,50 +497,69 @@ fn parameterize_together(
         })
         .collect::<BTreeMap<_, _>>();
     let marked = plan_parameter_bindings(statement, &template_parameters).ok()?;
+    let expected_slots = parameters.len().saturating_sub(folded_parameters.len());
     let mut values = BTreeMap::new();
     let mut slot_count = 0;
     let mut changed = false;
-    for (name, value) in parameters {
-        match marker_use_in_logical_plan(&marked, name) {
-            marker_use @ (MarkerUse::Safe | MarkerUse::SafeCase) => {
-                values.insert(name.clone(), marker_use.cache_value(value));
-                slot_count += 1;
-            }
-            MarkerUse::None if folded_parameters.contains(name) => {
-                // Predicate binding erased these markers. Preserve the exact
-                // inputs even when other occurrences could remain slots.
-                template_parameters.insert(name.clone(), value.clone());
-                values.insert(name.clone(), ParameterCacheValue::Exact(value.clone()));
-                changed = true;
-            }
-            MarkerUse::None => {
-                template_parameters.remove(name);
-                changed = true;
-            }
-            MarkerUse::Unsafe => {
-                template_parameters.insert(name.clone(), value.clone());
-                values.insert(name.clone(), ParameterCacheValue::Exact(value.clone()));
-                changed = true;
+    {
+        let marked_uses = collect_marker_uses(&marked, expected_slots);
+        // Iterate `parameters` (BTreeMap) in deterministic order so cache keys,
+        // slot counts, and re-planning inputs stay bit-identical.
+        for (name, value) in parameters {
+            let marker_use = marked_uses.get(name.as_str());
+            match marker_use {
+                marker_use @ (MarkerUse::Safe | MarkerUse::SafeCase) => {
+                    values.insert(name.clone(), marker_use.cache_value(value));
+                    slot_count += 1;
+                }
+                MarkerUse::None if folded_parameters.contains(name) => {
+                    // Predicate binding erased these markers. Preserve the exact
+                    // inputs even when other occurrences could remain slots.
+                    template_parameters.insert(name.clone(), value.clone());
+                    values.insert(name.clone(), ParameterCacheValue::Exact(value.clone()));
+                    changed = true;
+                }
+                MarkerUse::None => {
+                    template_parameters.remove(name);
+                    changed = true;
+                }
+                MarkerUse::Unsafe => {
+                    template_parameters.insert(name.clone(), value.clone());
+                    values.insert(name.clone(), ParameterCacheValue::Exact(value.clone()));
+                    changed = true;
+                }
             }
         }
     }
     let logical = if changed {
-        plan_parameter_bindings(statement, &template_parameters).ok()?
+        let logical = plan_parameter_bindings(statement, &template_parameters).ok()?;
+        let logical_uses = collect_marker_uses(&logical, slot_count);
+        // Restoring exact inputs must not turn a previously safe marker into a
+        // value-dependent specialized expression.
+        if !values.iter_mut().all(|(name, value)| {
+            matches!(value, ParameterCacheValue::Exact(_))
+                || value.validate_slot_use(logical_uses.get(name.as_str()))
+        }) {
+            return None;
+        }
+        logical
     } else {
+        // Every non-exact entry in `values` was already classified from
+        // `marked_uses` on this exact plan tree.
         marked
     };
-    // Restoring exact inputs must not turn a previously safe marker into a
-    // value-dependent specialized expression.
-    if !values.iter_mut().all(|(name, value)| {
-        matches!(value, ParameterCacheValue::Exact(_))
-            || value.validate_slot_use(marker_use_in_logical_plan(&logical, name))
-    }) {
-        return None;
-    }
-    let mut rebound = logical.clone();
-    bind_logical_plan(&mut rebound, BindingAction::Execute(parameters)).ok()?;
-    if &rebound != actual {
-        return None;
+    if slot_count == 0 {
+        // No markers remain and regexes are already validated at planning time,
+        // so comparing directly avoids cloning the whole logical plan.
+        if &logical != actual {
+            return None;
+        }
+    } else {
+        let mut rebound = logical.clone();
+        bind_logical_plan(&mut rebound, BindingAction::Execute(parameters)).ok()?;
+        if &rebound != actual {
+            return None;
+        }
     }
     Some(ParameterizedLogicalPlan {
         logical: Arc::new(logical),
@@ -884,15 +921,21 @@ fn parameter_value_shape(value: &Value) -> ParameterValueShape {
 }
 
 fn parameter_marker(name: &str, value: &Value, path: &[usize]) -> Value {
+    let mut scratch = path.to_vec();
+    parameter_marker_inner(name, value, &mut scratch)
+}
+
+fn parameter_marker_inner(name: &str, value: &Value, path: &mut Vec<usize>) -> Value {
     match value {
         Value::List(values) => Value::List(
             values
                 .iter()
                 .enumerate()
                 .map(|(index, value)| {
-                    let mut nested_path = path.to_vec();
-                    nested_path.push(index);
-                    parameter_marker(name, value, &nested_path)
+                    path.push(index);
+                    let marker = parameter_marker_inner(name, value, path);
+                    path.pop();
+                    marker
                 })
                 .collect(),
         ),
@@ -931,21 +974,6 @@ fn marker_name_and_path(value: &Value) -> Option<(&str, &[Value])> {
     Some((name, path.as_slice()))
 }
 
-fn value_contains_marker(value: &Value, name: &str) -> bool {
-    if marker_name_and_path(value).is_some_and(|(marker_name, _)| marker_name == name) {
-        return true;
-    }
-    match value {
-        Value::List(values) => values
-            .iter()
-            .any(|value| value_contains_marker(value, name)),
-        Value::Map(values) => values
-            .values()
-            .any(|value| value_contains_marker(value, name)),
-        _ => false,
-    }
-}
-
 fn value_contains_any_marker(value: &Value) -> bool {
     if marker_name_and_path(value).is_some() {
         return true;
@@ -957,19 +985,111 @@ fn value_contains_any_marker(value: &Value) -> bool {
     }
 }
 
-fn values_marker_use<'a>(values: impl IntoIterator<Item = &'a Value>, name: &str) -> MarkerUse {
-    if values
-        .into_iter()
-        .any(|value| value_contains_marker(value, name))
-    {
-        MarkerUse::Safe
-    } else {
-        MarkerUse::None
+const INLINE_MARKER_USES: usize = 8;
+
+/// Small-buffer map for single-pass marker classification. Queries with up to
+/// [`INLINE_MARKER_USES`] distinct parameter markers stay allocation-free;
+/// larger cohorts spill to a `HashMap` to preserve `O(P + |Plan|)` scaling.
+enum MarkerUses<'a> {
+    Inline {
+        entries: [(&'a str, MarkerUse); INLINE_MARKER_USES],
+        len: usize,
+    },
+    Map(HashMap<&'a str, MarkerUse>),
+}
+
+impl<'a> MarkerUses<'a> {
+    fn new(capacity_hint: usize) -> Self {
+        if capacity_hint > INLINE_MARKER_USES {
+            Self::Map(HashMap::with_capacity(capacity_hint))
+        } else {
+            Self::Inline {
+                entries: [("", MarkerUse::None); INLINE_MARKER_USES],
+                len: 0,
+            }
+        }
+    }
+
+    fn record(&mut self, name: &'a str, marker_use: MarkerUse) {
+        match self {
+            Self::Inline { entries, len } => {
+                for (existing_name, existing_use) in &mut entries[..*len] {
+                    if *existing_name == name {
+                        *existing_use = existing_use.combine(marker_use);
+                        return;
+                    }
+                }
+                if *len < INLINE_MARKER_USES {
+                    entries[*len] = (name, marker_use);
+                    *len += 1;
+                    return;
+                }
+                let mut map = HashMap::with_capacity(INLINE_MARKER_USES * 2);
+                for (existing_name, existing_use) in &entries[..*len] {
+                    map.insert(*existing_name, *existing_use);
+                }
+                map.insert(name, marker_use);
+                *self = Self::Map(map);
+            }
+            Self::Map(map) => {
+                map.entry(name)
+                    .and_modify(|existing| *existing = existing.combine(marker_use))
+                    .or_insert(marker_use);
+            }
+        }
+    }
+
+    fn get(&self, name: &str) -> MarkerUse {
+        match self {
+            Self::Inline { entries, len } => entries[..*len]
+                .iter()
+                .find(|(existing_name, _)| *existing_name == name)
+                .map_or(MarkerUse::None, |(_, marker_use)| *marker_use),
+            Self::Map(map) => map.get(name).copied().unwrap_or(MarkerUse::None),
+        }
     }
 }
 
-fn marker_use_in_program(program: &hawdb_plan_cypher::GraphMatchProgram, name: &str) -> MarkerUse {
-    let mut marker_use = MarkerUse::None;
+fn collect_value_markers<'a>(value: &'a Value, marker_use: MarkerUse, uses: &mut MarkerUses<'a>) {
+    if let Some((name, _)) = marker_name_and_path(value) {
+        uses.record(name, marker_use);
+        return;
+    }
+    match value {
+        Value::List(values) => {
+            for value in values {
+                collect_value_markers(value, marker_use, uses);
+            }
+        }
+        Value::Map(values) => {
+            for value in values.values() {
+                collect_value_markers(value, marker_use, uses);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_values_markers<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+    marker_use: MarkerUse,
+    uses: &mut MarkerUses<'a>,
+) {
+    for value in values {
+        collect_value_markers(value, marker_use, uses);
+    }
+}
+
+fn collect_program_markers<'a>(
+    program: &'a hawdb_plan_cypher::GraphMatchProgram,
+    force_unsafe: bool,
+    uses: &mut MarkerUses<'a>,
+) {
+    let value_use = if force_unsafe {
+        MarkerUse::Unsafe
+    } else {
+        MarkerUse::Safe
+    };
     for step in &program.steps {
         let node = match step {
             GraphMatchStep::Node(node) => node,
@@ -979,107 +1099,125 @@ fn marker_use_in_program(program: &hawdb_plan_cypher::GraphMatchProgram, name: &
                 hop_predicate,
                 ..
             } => {
-                marker_use = marker_use.combine(values_marker_use(properties.values(), name));
+                collect_values_markers(properties.values(), value_use, uses);
                 if let Some(hop_predicate) = hop_predicate {
-                    marker_use = marker_use.combine(marker_use_in_predicate(hop_predicate, name));
+                    collect_predicate_markers(hop_predicate, force_unsafe, uses);
                 }
                 target
             }
             // Hop bounds and types are literals; endpoints are Node steps.
             GraphMatchStep::ShortestPath(_) => continue,
         };
-        marker_use = marker_use.combine(values_marker_use(node.properties.values(), name));
+        collect_values_markers(node.properties.values(), value_use, uses);
     }
     if let Some(predicate) = &program.predicate {
-        marker_use = marker_use.combine(marker_use_in_predicate(predicate, name));
+        collect_predicate_markers(predicate, force_unsafe, uses);
     }
     for branch in &program.seeded_union {
-        marker_use = marker_use.combine(marker_use_in_program(branch, name));
+        collect_program_markers(branch, force_unsafe, uses);
     }
-    marker_use
 }
 
-fn marker_use_in_logical_plan(plan: &LogicalPlan, name: &str) -> MarkerUse {
+/// Single-pass marker classifier over a logical plan. Equivalent to calling
+/// per-name classification for every parameter name and combining uses under
+/// the commutative join-semilattice `None < Safe < SafeCase < Unsafe`.
+fn collect_marker_uses(plan: &LogicalPlan, capacity_hint: usize) -> MarkerUses<'_> {
+    let mut uses = MarkerUses::new(capacity_hint);
+    collect_logical_plan_markers(plan, &mut uses);
+    uses
+}
+
+fn collect_logical_plan_markers<'a>(plan: &'a LogicalPlan, uses: &mut MarkerUses<'a>) {
     match plan {
-        LogicalPlan::Unwind { rows, .. } => values_marker_use(rows, name),
+        LogicalPlan::Unwind { rows, .. } => {
+            collect_values_markers(rows, MarkerUse::Safe, uses);
+        }
         LogicalPlan::UnwindRows {
             expression, input, ..
-        } => marker_use_in_projection_expression(expression, name, true)
-            .combine(marker_use_in_logical_plan(input, name)),
-        LogicalPlan::NodeScan { .. } | LogicalPlan::ThreadRepairStats { .. } => MarkerUse::None,
+        } => {
+            collect_projection_expression_markers(expression, true, true, uses);
+            collect_logical_plan_markers(input, uses);
+        }
+        LogicalPlan::NodeScan { .. } | LogicalPlan::ThreadRepairStats { .. } => {}
         LogicalPlan::UnionAll { left, right }
         | LogicalPlan::NodeCartesianProduct { left, right } => {
-            marker_use_in_logical_plan(left, name).combine(marker_use_in_logical_plan(right, name))
+            collect_logical_plan_markers(left, uses);
+            collect_logical_plan_markers(right, uses);
         }
-        LogicalPlan::GraphMatch { program, input } => input
-            .as_ref()
-            .map_or(MarkerUse::None, |input| {
-                marker_use_in_logical_plan(input, name)
-            })
-            .combine(marker_use_in_program(program, name)),
+        LogicalPlan::GraphMatch { program, input } => {
+            if let Some(input) = input {
+                collect_logical_plan_markers(input, uses);
+            }
+            collect_program_markers(program, false, uses);
+        }
         LogicalPlan::NodeColumnLookup {
             input,
             node_visibility_predicate,
             ..
         } => {
-            let policy = node_visibility_predicate
-                .as_ref()
-                .map_or(MarkerUse::None, |p| marker_use_in_predicate(p, name));
-            policy.combine(marker_use_in_logical_plan(input, name))
+            if let Some(predicate) = node_visibility_predicate {
+                collect_predicate_markers(predicate, false, uses);
+            }
+            collect_logical_plan_markers(input, uses);
         }
         LogicalPlan::Distinct { input } | LogicalPlan::Limit { input, .. } => {
-            marker_use_in_logical_plan(input, name)
+            collect_logical_plan_markers(input, uses);
         }
         LogicalPlan::Expand {
             rel_properties,
             input,
             ..
-        } => values_marker_use(rel_properties.values(), name)
-            .combine(marker_use_in_logical_plan(input, name)),
+        } => {
+            collect_values_markers(rel_properties.values(), MarkerUse::Safe, uses);
+            collect_logical_plan_markers(input, uses);
+        }
         LogicalPlan::OptionalDegree {
             rel_properties,
             target_properties,
             input,
             ..
-        } => values_marker_use(rel_properties.values(), name)
-            .combine(values_marker_use(target_properties.values(), name))
-            .combine(marker_use_in_logical_plan(input, name)),
+        } => {
+            collect_values_markers(rel_properties.values(), MarkerUse::Safe, uses);
+            collect_values_markers(target_properties.values(), MarkerUse::Safe, uses);
+            collect_logical_plan_markers(input, uses);
+        }
         LogicalPlan::OptionalRelationshipCountSum {
             properties, legs, ..
         } => {
-            let mut marker_use = values_marker_use(properties.values(), name);
+            collect_values_markers(properties.values(), MarkerUse::Safe, uses);
             for leg in legs {
                 if let Some(RelationshipCountFilter::PropertyNotEqOrEmpty { value, .. }) =
                     &leg.filter
                 {
-                    marker_use = marker_use.combine(if value_contains_marker(value, name) {
-                        MarkerUse::Safe
-                    } else {
-                        MarkerUse::None
-                    });
+                    collect_value_markers(value, MarkerUse::Safe, uses);
                 }
             }
-            marker_use
         }
         LogicalPlan::Filter {
             predicate, input, ..
-        } => marker_use_in_predicate(predicate, name)
-            .combine(marker_use_in_logical_plan(input, name)),
-        LogicalPlan::Project { items, input } => marker_use_in_projections(items, name, false)
-            .combine(marker_use_in_logical_plan(input, name)),
+        } => {
+            collect_predicate_markers(predicate, false, uses);
+            collect_logical_plan_markers(input, uses);
+        }
+        LogicalPlan::Project { items, input } => {
+            collect_projections_markers(items, false, uses);
+            collect_logical_plan_markers(input, uses);
+        }
         LogicalPlan::Aggregate {
             group_keys,
             items,
             input,
             ..
-        } => marker_use_in_projections(group_keys, name, false)
-            .combine(marker_use_in_aggregations(items, name))
-            .combine(marker_use_in_logical_plan(input, name)),
+        } => {
+            collect_projections_markers(group_keys, false, uses);
+            collect_aggregations_markers(items, uses);
+            collect_logical_plan_markers(input, uses);
+        }
         LogicalPlan::Sort { items, input } => {
-            let marker_use = items.iter().fold(MarkerUse::None, |marker_use, item| {
-                marker_use.combine(marker_use_in_sort_item(item, name))
-            });
-            marker_use.combine(marker_use_in_logical_plan(input, name))
+            for item in items {
+                collect_sort_item_markers(item, uses);
+            }
+            collect_logical_plan_markers(input, uses);
         }
         LogicalPlan::ShortestPath {
             source_id,
@@ -1088,34 +1226,27 @@ fn marker_use_in_logical_plan(plan: &LogicalPlan, name: &str) -> MarkerUse {
             target_visibility_predicate,
             ..
         } => {
-            let mut marker_use = values_marker_use([source_id, target_id], name);
-            if marker_use.is_safe() {
-                marker_use = MarkerUse::Unsafe;
-            }
+            collect_values_markers([source_id, target_id], MarkerUse::Unsafe, uses);
             for predicate in [source_visibility_predicate, target_visibility_predicate]
                 .into_iter()
                 .flatten()
             {
-                marker_use = marker_use.combine(marker_use_in_predicate(predicate, name));
+                collect_predicate_markers(predicate, false, uses);
             }
-            marker_use
         }
         LogicalPlan::VectorIndexSearch(scan) => {
-            let visibility = scan
-                .node_visibility_predicate
-                .as_ref()
-                .map_or(MarkerUse::None, |predicate| {
-                    marker_use_in_predicate(predicate, name)
-                });
-            visibility.combine(scan.input.as_deref().map_or(MarkerUse::None, |input| {
-                marker_use_in_logical_plan(input, name)
-            }))
+            if let Some(predicate) = &scan.node_visibility_predicate {
+                collect_predicate_markers(predicate, false, uses);
+            }
+            if let Some(input) = &scan.input {
+                collect_logical_plan_markers(input, uses);
+            }
         }
-        LogicalPlan::GraphAlgorithmOutput(output) => output
-            .node_visibility_predicate
-            .as_ref()
-            .map(|predicate| marker_use_in_predicate(predicate, name))
-            .unwrap_or(MarkerUse::None),
+        LogicalPlan::GraphAlgorithmOutput(output) => {
+            if let Some(predicate) = &output.node_visibility_predicate {
+                collect_predicate_markers(predicate, false, uses);
+            }
+        }
         LogicalPlan::GraphAlgorithm {
             node_visibility_predicate,
             ..
@@ -1123,105 +1254,106 @@ fn marker_use_in_logical_plan(plan: &LogicalPlan, name: &str) -> MarkerUse {
         | LogicalPlan::GraphSeed {
             node_visibility_predicate,
             ..
-        } => node_visibility_predicate
-            .as_ref()
-            .map(|predicate| marker_use_in_predicate(predicate, name))
-            .unwrap_or(MarkerUse::None),
-        _ => MarkerUse::None,
+        } => {
+            if let Some(predicate) = node_visibility_predicate {
+                collect_predicate_markers(predicate, false, uses);
+            }
+        }
+        _ => {}
     }
 }
 
-fn marker_use_in_predicate(predicate: &Predicate, name: &str) -> MarkerUse {
+fn collect_predicate_markers<'a>(
+    predicate: &'a Predicate,
+    force_unsafe: bool,
+    uses: &mut MarkerUses<'a>,
+) {
+    let safe_value_use = if force_unsafe {
+        MarkerUse::Unsafe
+    } else {
+        MarkerUse::Safe
+    };
     match predicate {
-        Predicate::And(predicates) | Predicate::Or(predicates) => predicates
-            .iter()
-            .fold(MarkerUse::None, |marker_use, predicate| {
-                marker_use.combine(marker_use_in_predicate(predicate, name))
-            }),
-        Predicate::Not(predicate) => marker_use_in_predicate(predicate, name),
-        Predicate::PropertyEq { value, .. } | Predicate::PropertyNotEq { value, .. } => {
-            values_marker_use([value], name)
+        Predicate::And(predicates) | Predicate::Or(predicates) => {
+            for predicate in predicates {
+                collect_predicate_markers(predicate, force_unsafe, uses);
+            }
         }
-        Predicate::PropertyIn { values, .. } => values_marker_use(values, name),
+        Predicate::Not(predicate) => collect_predicate_markers(predicate, force_unsafe, uses),
+        Predicate::PropertyEq { value, .. } | Predicate::PropertyNotEq { value, .. } => {
+            collect_value_markers(value, safe_value_use, uses);
+        }
+        Predicate::PropertyIn { values, .. } => {
+            collect_values_markers(values, safe_value_use, uses);
+        }
         Predicate::IdEq { value, .. }
         | Predicate::IdNotEq { value, .. }
         | Predicate::IdCompare { value, .. }
         | Predicate::PropertyCompare { value, .. }
         | Predicate::PropertyListContains { value, .. } => {
-            if value_contains_marker(value, name) {
-                MarkerUse::Unsafe
-            } else {
-                MarkerUse::None
-            }
+            collect_value_markers(value, MarkerUse::Unsafe, uses);
         }
         Predicate::IdIn { values, .. } => {
-            if values
-                .iter()
-                .any(|value| value_contains_marker(value, name))
-            {
-                MarkerUse::Unsafe
-            } else {
-                MarkerUse::None
-            }
+            collect_values_markers(values, MarkerUse::Unsafe, uses);
         }
         Predicate::ExpressionEq { expression, value }
         | Predicate::ExpressionNotEq { expression, value }
         | Predicate::ExpressionContains { expression, value } => {
-            marker_use_in_projection_expression(expression, name, false)
-                .combine(marker_use_in_projection_expression(value, name, false))
+            collect_projection_expression_markers(expression, false, !force_unsafe, uses);
+            collect_projection_expression_markers(value, false, !force_unsafe, uses);
         }
         Predicate::ExpressionRegexMatch { expression, .. } => {
-            marker_use_in_projection_expression(expression, name, false)
+            collect_projection_expression_markers(expression, false, !force_unsafe, uses);
         }
         Predicate::ExpressionIn { expression, values } => {
-            marker_use_in_projection_expression(expression, name, false)
-                .combine(values_marker_use(values, name))
+            collect_projection_expression_markers(expression, false, !force_unsafe, uses);
+            collect_values_markers(values, safe_value_use, uses);
         }
         Predicate::ExpressionCompare {
             expression, value, ..
-        } => marker_use_in_projection_expression(expression, name, false)
-            .combine(marker_use_in_projection_expression(value, name, false)),
-        _ => MarkerUse::None,
-    }
-}
-
-fn marker_use_in_projections(projections: &[Projection], name: &str, safe: bool) -> MarkerUse {
-    projections
-        .iter()
-        .fold(MarkerUse::None, |marker_use, projection| {
-            marker_use.combine(marker_use_in_projection_expression(
-                &projection.expression,
-                name,
-                safe,
-            ))
-        })
-}
-
-fn marker_use_in_aggregations(items: &[Aggregation], name: &str) -> MarkerUse {
-    items.iter().fold(MarkerUse::None, |marker_use, item| {
-        marker_use.combine(match &item.target {
-            AggregateTarget::Expression(expression) => {
-                marker_use_in_projection_expression(expression, name, false)
-            }
-            _ => MarkerUse::None,
-        })
-    })
-}
-
-fn marker_use_in_sort_item(item: &SortItem, name: &str) -> MarkerUse {
-    match &item.key {
-        SortKey::Expression(expression) => {
-            marker_use_in_projection_expression(expression, name, false)
+        } => {
+            collect_projection_expression_markers(expression, false, !force_unsafe, uses);
+            collect_projection_expression_markers(value, false, !force_unsafe, uses);
         }
-        _ => MarkerUse::None,
+        _ => {}
     }
 }
 
-fn marker_use_in_projection_expression(
-    expression: &ProjectionExpression,
-    name: &str,
+fn collect_projections_markers<'a>(
+    projections: &'a [Projection],
     safe: bool,
-) -> MarkerUse {
+    uses: &mut MarkerUses<'a>,
+) {
+    for projection in projections {
+        collect_projection_expression_markers(&projection.expression, safe, true, uses);
+    }
+}
+
+fn collect_aggregations_markers<'a>(items: &'a [Aggregation], uses: &mut MarkerUses<'a>) {
+    for item in items {
+        if let AggregateTarget::Expression(expression) = &item.target {
+            collect_projection_expression_markers(expression, false, true, uses);
+        }
+    }
+}
+
+fn collect_sort_item_markers<'a>(item: &'a SortItem, uses: &mut MarkerUses<'a>) {
+    if let SortKey::Expression(expression) = &item.key {
+        collect_projection_expression_markers(expression, false, true, uses);
+    }
+}
+
+fn collect_projection_expression_markers<'a>(
+    expression: &'a ProjectionExpression,
+    safe: bool,
+    allow_safe_case: bool,
+    uses: &mut MarkerUses<'a>,
+) {
+    let leaf_use = if safe {
+        MarkerUse::Safe
+    } else {
+        MarkerUse::Unsafe
+    };
     if let ProjectionExpression::Case {
         operand: Some(operand),
         branches,
@@ -1241,7 +1373,13 @@ fn marker_use_in_projection_expression(
     {
         // Simple CASE with literal branches has no value-driven planner
         // specialization. Binding changes values, never its branch structure.
-        let marker_use = values_marker_use(
+        // Preserve parent `!safe` demotion when nested inside an unsafe parent.
+        let case_use = if allow_safe_case {
+            MarkerUse::SafeCase
+        } else {
+            MarkerUse::Unsafe
+        };
+        collect_values_markers(
             branches
                 .iter()
                 .flat_map(|(condition, result)| [condition, result])
@@ -1250,89 +1388,127 @@ fn marker_use_in_projection_expression(
                     ProjectionExpression::Literal(value) => Some(value),
                     _ => None,
                 }),
-            name,
+            case_use,
+            uses,
         );
-        return if marker_use == MarkerUse::Safe {
-            MarkerUse::SafeCase
-        } else {
-            marker_use
-        };
+        return;
     }
-    let marker_use = match expression {
-        ProjectionExpression::Case { .. }
-        | ProjectionExpression::VectorDistance { .. }
-        | ProjectionExpression::Binary { .. }
-        | ProjectionExpression::Not(_)
-        | ProjectionExpression::IsNull { .. }
-        | ProjectionExpression::ListFunction { .. }
-        | ProjectionExpression::StringFunction { .. }
-        | ProjectionExpression::ListComprehension(_)
-        | ProjectionExpression::ListQuantifier(_)
-        | ProjectionExpression::List(_)
-        | ProjectionExpression::ListIndex { .. }
-        | ProjectionExpression::Conversion { .. }
-        | ProjectionExpression::NumericFunction { .. }
-        | ProjectionExpression::Reduce(_)
-        | ProjectionExpression::ListSlice { .. }
-        | ProjectionExpression::TemporalFunction { .. }
-        | ProjectionExpression::PropertyAccess { .. }
-        | ProjectionExpression::MapLiteral(_) => {
-            let mut result = MarkerUse::None;
-            expression.all_children(|child| {
-                result = result.combine(marker_use_in_projection_expression(child, name, safe));
-                true
-            });
-            result
+    match expression {
+        ProjectionExpression::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            if let Some(operand) = operand {
+                collect_projection_expression_markers(operand, safe, safe, uses);
+            }
+            for (condition, result) in branches {
+                collect_projection_expression_markers(condition, safe, safe, uses);
+                collect_projection_expression_markers(result, safe, safe, uses);
+            }
+            if let Some(otherwise) = otherwise {
+                collect_projection_expression_markers(otherwise, safe, safe, uses);
+            }
+        }
+        ProjectionExpression::VectorDistance { left, right, .. }
+        | ProjectionExpression::Binary { left, right, .. } => {
+            collect_projection_expression_markers(left, safe, safe, uses);
+            collect_projection_expression_markers(right, safe, safe, uses);
+        }
+        ProjectionExpression::Not(expression)
+        | ProjectionExpression::IsNull { expression, .. }
+        | ProjectionExpression::PropertyAccess { expression, .. }
+        | ProjectionExpression::Conversion {
+            argument: expression,
+            ..
+        }
+        | ProjectionExpression::NumericFunction {
+            argument: expression,
+            ..
+        } => collect_projection_expression_markers(expression, safe, safe, uses),
+        ProjectionExpression::ListFunction { arguments, .. }
+        | ProjectionExpression::StringFunction { arguments, .. }
+        | ProjectionExpression::TemporalFunction { arguments, .. }
+        | ProjectionExpression::List(arguments) => {
+            for argument in arguments {
+                collect_projection_expression_markers(argument, safe, safe, uses);
+            }
+        }
+        ProjectionExpression::ListComprehension(comprehension) => {
+            collect_projection_expression_markers(&comprehension.list, safe, safe, uses);
+            if let Some(predicate) = &comprehension.predicate {
+                collect_projection_expression_markers(predicate, safe, safe, uses);
+            }
+            if let Some(projection) = &comprehension.projection {
+                collect_projection_expression_markers(projection, safe, safe, uses);
+            }
+        }
+        ProjectionExpression::ListQuantifier(quantifier) => {
+            collect_projection_expression_markers(&quantifier.list, safe, safe, uses);
+            collect_projection_expression_markers(&quantifier.predicate, safe, safe, uses);
+        }
+        ProjectionExpression::ListIndex { list, index } => {
+            collect_projection_expression_markers(list, safe, safe, uses);
+            collect_projection_expression_markers(index, safe, safe, uses);
+        }
+        ProjectionExpression::Reduce(reduce) => {
+            collect_projection_expression_markers(&reduce.initial, safe, safe, uses);
+            collect_projection_expression_markers(&reduce.list, safe, safe, uses);
+            collect_projection_expression_markers(&reduce.expression, safe, safe, uses);
+        }
+        ProjectionExpression::ListSlice { list, start, end } => {
+            collect_projection_expression_markers(list, safe, safe, uses);
+            if let Some(start) = start {
+                collect_projection_expression_markers(start, safe, safe, uses);
+            }
+            if let Some(end) = end {
+                collect_projection_expression_markers(end, safe, safe, uses);
+            }
+        }
+        ProjectionExpression::MapLiteral(entries) => {
+            for (_, value) in entries {
+                collect_projection_expression_markers(value, safe, safe, uses);
+            }
         }
         ProjectionExpression::RelationshipValueEndpoint {
             relationship,
             visibility,
             ..
-        } => visibility
-            .as_deref()
-            .map_or(MarkerUse::None, |visibility| {
-                marker_use_in_predicate(visibility, name)
-            })
-            .combine(marker_use_in_projection_expression(
-                relationship,
-                name,
-                safe,
-            )),
+        } => {
+            if let Some(visibility) = visibility {
+                collect_predicate_markers(visibility, !safe, uses);
+            }
+            collect_projection_expression_markers(relationship, safe, safe, uses);
+        }
         ProjectionExpression::Pattern(pattern) => {
-            let mut result = pattern
-                .programs()
-                .map(|program| marker_use_in_program(program, name))
-                .reduce(|left, right| left.combine(right))
-                .expect("a pattern has a program");
-            expression.all_children(|child| {
-                result = result.combine(marker_use_in_projection_expression(child, name, safe));
-                true
-            });
-            result
+            for program in pattern.programs() {
+                collect_program_markers(program, !safe, uses);
+            }
+            for child in pattern.expressions() {
+                collect_projection_expression_markers(child, safe, safe, uses);
+            }
         }
 
-        ProjectionExpression::Literal(value) => values_marker_use([value], name),
+        ProjectionExpression::Literal(value) => collect_value_markers(value, leaf_use, uses),
         ProjectionExpression::Coalesce(expressions) => {
-            expressions
-                .iter()
-                .fold(MarkerUse::None, |marker_use, expression| {
-                    marker_use.combine(marker_use_in_projection_expression(expression, name, safe))
-                })
+            for expression in expressions {
+                collect_projection_expression_markers(expression, safe, safe, uses);
+            }
         }
         ProjectionExpression::Left { expression, .. }
         | ProjectionExpression::Lower(expression)
         | ProjectionExpression::JsonValue { expression, .. }
         | ProjectionExpression::JsonString { expression, .. } => {
-            marker_use_in_projection_expression(expression, name, safe)
+            collect_projection_expression_markers(expression, safe, safe, uses);
         }
         ProjectionExpression::DefaultIfNullOrEq { empty, default, .. }
         | ProjectionExpression::ColumnDefaultIfNullOrEq { empty, default, .. } => {
-            values_marker_use([empty, default], name)
+            collect_values_markers([empty, default], leaf_use, uses);
         }
         ProjectionExpression::DefaultIfNull { default, .. }
         | ProjectionExpression::CaseLowerPropertyDefault { default, .. }
         | ProjectionExpression::ColumnValueDefaultIfNull { default, .. } => {
-            values_marker_use([default], name)
+            collect_value_markers(default, leaf_use, uses);
         }
         ProjectionExpression::CasePropertyNotNullOrEq {
             empty,
@@ -1345,47 +1521,58 @@ fn marker_use_in_projection_expression(
             non_empty,
             null_or_empty,
             ..
-        } => values_marker_use([empty, non_empty, null_or_empty], name),
+        } => {
+            collect_values_markers([empty, non_empty, null_or_empty], leaf_use, uses);
+        }
         ProjectionExpression::CasePropertyEqualsRank {
             branches, default, ..
-        } => values_marker_use(
-            branches
-                .iter()
-                .flat_map(|(left, right)| [left, right])
-                .chain([default]),
-            name,
-        ),
-        ProjectionExpression::CaseCoalesceDifferenceFloorZero { terms, .. } => {
-            values_marker_use(terms.iter().map(|term| &term.default), name)
+        } => {
+            collect_values_markers(
+                branches
+                    .iter()
+                    .flat_map(|(left, right)| [left, right])
+                    .chain([default]),
+                leaf_use,
+                uses,
+            );
         }
-        ProjectionExpression::CaseEntitySearchRank(expression) => values_marker_use(
-            [
-                &expression.raw_query,
-                &expression.normalized_query,
-                &expression.raw_input,
-                &expression.exact_rank,
-                &expression.alias_rank,
-                &expression.fallback_rank,
-            ],
-            name,
-        ),
-        ProjectionExpression::CaseColumnSearchRank(expression) => values_marker_use(
-            [
-                &expression.raw_query,
-                &expression.normalized_query,
-                &expression.exact_rank,
-                &expression.contains_rank,
-                &expression.fallback_rank,
-            ],
-            name,
-        ),
-        _ => MarkerUse::None,
-    };
-    if !safe && marker_use.is_safe() {
-        MarkerUse::Unsafe
-    } else {
-        marker_use
+        ProjectionExpression::CaseCoalesceDifferenceFloorZero { terms, .. } => {
+            collect_values_markers(terms.iter().map(|term| &term.default), leaf_use, uses);
+        }
+        ProjectionExpression::CaseEntitySearchRank(expression) => {
+            collect_values_markers(
+                [
+                    &expression.raw_query,
+                    &expression.normalized_query,
+                    &expression.raw_input,
+                    &expression.exact_rank,
+                    &expression.alias_rank,
+                    &expression.fallback_rank,
+                ],
+                leaf_use,
+                uses,
+            );
+        }
+        ProjectionExpression::CaseColumnSearchRank(expression) => {
+            collect_values_markers(
+                [
+                    &expression.raw_query,
+                    &expression.normalized_query,
+                    &expression.exact_rank,
+                    &expression.contains_rank,
+                    &expression.fallback_rank,
+                ],
+                leaf_use,
+                uses,
+            );
+        }
+        _ => {}
     }
+}
+
+#[cfg(test)]
+fn marker_use_in_logical_plan(plan: &LogicalPlan, name: &str) -> MarkerUse {
+    collect_marker_uses(plan, 0).get(name)
 }
 
 #[derive(Clone, Copy)]
@@ -3253,6 +3440,236 @@ mod tests {
         assert_eq!(
             parameterized.cache_key.values.get("metadata"),
             Some(&ParameterCacheValue::Exact(marker_shaped))
+        );
+    }
+
+    #[test]
+    fn single_pass_marker_collection_preserves_conflicts_variants_and_nested_paths() {
+        use hawdb_plan_cypher::{LogicalPlan, Predicate, Projection, ProjectionExpression};
+        let marker = |name: &str| parameter_marker(name, &Value::Int(0), &[]);
+
+        // Multi-level nested list marker paths must match the recursive format.
+        let nested = Value::List(vec![
+            Value::Int(1),
+            Value::List(vec![Value::String("x".into()), Value::Bool(true)]),
+        ]);
+        let nested_markers = parameter_marker("nested", &nested, &[]);
+        let Value::List(outer) = &nested_markers else {
+            panic!("expected outer list")
+        };
+        let Value::List(inner) = &outer[1] else {
+            panic!("expected inner list")
+        };
+        assert_eq!(
+            super::marker_name_and_path(&inner[1]),
+            Some(("nested", [Value::Int(1), Value::Int(1)].as_slice()))
+        );
+
+        // Build a plan exercising conflicting uses across the lattice
+        // (`None < Safe < SafeCase < Unsafe`) and expression/predicate variants.
+        let scan = LogicalPlan::NodeScan {
+            variable: "n".into(),
+            label: "Item".into(),
+        };
+        let simple_case = ProjectionExpression::Case {
+            operand: Some(Box::new(ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "id".into(),
+            })),
+            branches: vec![(
+                ProjectionExpression::Literal(marker("safe_and_case")),
+                ProjectionExpression::Literal(marker("only_case")),
+            )],
+            otherwise: Some(Box::new(ProjectionExpression::Literal(marker(
+                "case_and_unsafe",
+            )))),
+        };
+        let unwind_rows = LogicalPlan::UnwindRows {
+            expression: simple_case,
+            variable: "score".into(),
+            input: Box::new(scan),
+        };
+        let filtered = LogicalPlan::Filter {
+            predicate: Predicate::And(vec![
+                Predicate::PropertyEq {
+                    variable: "n".into(),
+                    property: "a".into(),
+                    value: marker("safe_and_case"),
+                },
+                Predicate::PropertyEq {
+                    variable: "n".into(),
+                    property: "b".into(),
+                    value: marker("safe_and_unsafe"),
+                },
+                Predicate::ExpressionIn {
+                    expression: ProjectionExpression::Literal(marker("expr_in_unsafe")),
+                    values: vec![marker("expr_in_safe")],
+                },
+                Predicate::IdEq {
+                    variable: "n".into(),
+                    value: marker("safe_and_unsafe"),
+                },
+            ]),
+            input: Box::new(unwind_rows),
+        };
+        let rel_vis = LogicalPlan::Project {
+            items: vec![Projection {
+                name: "ep".into(),
+                expression: ProjectionExpression::RelationshipValueEndpoint {
+                    relationship: Box::new(ProjectionExpression::Literal(marker(
+                        "case_and_unsafe",
+                    ))),
+                    endpoint: hawdb_core::RelationshipEndpoint::Start,
+                    visibility: Some(Box::new(Predicate::PropertyEq {
+                        variable: "n".into(),
+                        property: "vis".into(),
+                        value: marker("vis_demoted_unsafe"),
+                    })),
+                },
+            }],
+            input: Box::new(filtered),
+        };
+        let uses = super::collect_marker_uses(&rel_vis, 0);
+        for (name, expected) in [
+            ("only_case", MarkerUse::SafeCase),
+            ("safe_and_case", MarkerUse::SafeCase),
+            ("case_and_unsafe", MarkerUse::Unsafe),
+            ("safe_and_unsafe", MarkerUse::Unsafe),
+            ("expr_in_unsafe", MarkerUse::Unsafe),
+            ("expr_in_safe", MarkerUse::Safe),
+            ("vis_demoted_unsafe", MarkerUse::Unsafe),
+            ("absent", MarkerUse::None),
+        ] {
+            assert_eq!(uses.get(name), expected, "{name}");
+            assert_eq!(
+                marker_use_in_logical_plan(&rel_vis, name),
+                expected,
+                "{name}"
+            );
+        }
+
+        // ShortestPath: endpoints are Unsafe even when visibility predicate is Safe.
+        let sp = LogicalPlan::ShortestPath {
+            source_variable: "a".into(),
+            source_label: "Item".into(),
+            source_id: marker("sp_endpoint"),
+            source_visibility_predicate: Some(Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "visible".into(),
+                value: marker("sp_vis"),
+            }),
+            rel_type: "LINK".into(),
+            direction: hawdb_core::RelationshipDirection::Outgoing,
+            target_variable: "b".into(),
+            target_label: "Item".into(),
+            target_id: marker("sp_vis"),
+            target_visibility_predicate: Some(Predicate::PropertyEq {
+                variable: "b".into(),
+                property: "visible".into(),
+                value: marker("sp_target_vis"),
+            }),
+            min_hops: 1,
+            max_hops: 3,
+            returns: Vec::new(),
+        };
+        let sp_uses = super::collect_marker_uses(&sp, 0);
+        assert_eq!(sp_uses.get("sp_endpoint"), MarkerUse::Unsafe);
+        assert_eq!(sp_uses.get("sp_vis"), MarkerUse::Unsafe);
+        assert_eq!(sp_uses.get("sp_target_vis"), MarkerUse::Safe);
+
+        // Explicit child-arm traversal (Binary / ListComprehension / MapLiteral)
+        // must match the prior all_children walk identically.
+        let nested_expr = LogicalPlan::UnwindRows {
+            expression: ProjectionExpression::MapLiteral(vec![(
+                "k".into(),
+                ProjectionExpression::ListComprehension(Box::new(
+                    hawdb_plan_cypher::ListComprehensionProjection {
+                        variable: "x".into(),
+                        list: ProjectionExpression::Binary {
+                            left: Box::new(ProjectionExpression::Literal(marker("bin_l"))),
+                            op: hawdb_plan_cypher::ScalarBinaryOp::Add,
+                            right: Box::new(ProjectionExpression::Literal(marker("bin_r"))),
+                        },
+                        predicate: Some(ProjectionExpression::Literal(marker("comp_pred"))),
+                        projection: Some(ProjectionExpression::Literal(marker("comp_proj"))),
+                    },
+                )),
+            )]),
+            variable: "row".into(),
+            input: Box::new(LogicalPlan::NodeScan {
+                variable: "n".into(),
+                label: "Item".into(),
+            }),
+        };
+        let nested_uses = super::collect_marker_uses(&nested_expr, 0);
+        for name in ["bin_l", "bin_r", "comp_pred", "comp_proj"] {
+            assert_eq!(nested_uses.get(name), MarkerUse::Safe, "{name}");
+        }
+
+        // Inline-to-HashMap spill must preserve conflicts past INLINE_MARKER_USES.
+        let mut spill = super::MarkerUses::new(0);
+        let names: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+        for name in &names {
+            spill.record(name, MarkerUse::Safe);
+        }
+        spill.record(&names[0], MarkerUse::SafeCase);
+        spill.record(&names[10], MarkerUse::Unsafe);
+        assert_eq!(spill.get(&names[0]), MarkerUse::SafeCase);
+        assert_eq!(spill.get(&names[5]), MarkerUse::Safe);
+        assert_eq!(spill.get(&names[10]), MarkerUse::Unsafe);
+        assert_eq!(spill.get("missing"), MarkerUse::None);
+
+        // Nested simple CASE inside an unsafe Project parent must demote to Unsafe,
+        // while a top-level simple CASE in Project stays SafeCase.
+        let make_simple_case = |param: &str| ProjectionExpression::Case {
+            operand: Some(Box::new(ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "id".into(),
+            })),
+            branches: vec![(
+                ProjectionExpression::Literal(marker(param)),
+                ProjectionExpression::Literal(Value::Int(1)),
+            )],
+            otherwise: None,
+        };
+        let nested_case_project = LogicalPlan::Project {
+            items: vec![
+                Projection {
+                    name: "top_case".into(),
+                    expression: make_simple_case("top_case_param"),
+                },
+                Projection {
+                    name: "nested_case".into(),
+                    expression: ProjectionExpression::Binary {
+                        left: Box::new(make_simple_case("nested_case_param")),
+                        op: hawdb_plan_cypher::ScalarBinaryOp::Add,
+                        right: Box::new(ProjectionExpression::Literal(Value::Int(1))),
+                    },
+                },
+            ],
+            input: Box::new(LogicalPlan::NodeScan {
+                variable: "n".into(),
+                label: "Item".into(),
+            }),
+        };
+        let nested_case_uses = super::collect_marker_uses(&nested_case_project, 0);
+        assert_eq!(nested_case_uses.get("top_case_param"), MarkerUse::SafeCase);
+        assert_eq!(nested_case_uses.get("nested_case_param"), MarkerUse::Unsafe);
+
+        // slot_count == 0 with an omitted unused parameter must match direct planning.
+        let statement =
+            cypher::parse("MATCH (n:Item) RETURN CASE WHEN n.id = $x THEN 1 ELSE 0 END AS r")
+                .unwrap();
+        let params = BTreeMap::from([
+            ("x".into(), Value::Int(7)),
+            ("unused".into(), Value::String("ignored".into())),
+        ]);
+        let plan = parameterize_logical_plan(&statement, &params).unwrap();
+        assert_eq!(plan.slot_count(), 0);
+        assert!(!plan.cache_key().values.contains_key("unused"));
+        assert_eq!(
+            plan.logical(),
+            &hawdb_plan_cypher::plan_with_params(&statement, &params).unwrap()
         );
     }
 }
