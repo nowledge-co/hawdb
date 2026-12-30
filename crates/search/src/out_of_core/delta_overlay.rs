@@ -37,7 +37,14 @@ use hawdb_core::{RuntimeTaskContext, VectorDistance};
 use hawdb_executor::QueryMemoryLease;
 use hawdb_optimizer_predicate::SearchPredicateSet;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_OVERLAY_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_overlay_state_id() -> u64 {
+    NEXT_OVERLAY_STATE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayDocument {
@@ -78,7 +85,7 @@ struct DiskLexicalRetraction {
 /// Bounded immutable snapshot (clone-on-flush / copy-on-publish) of uncommitted
 /// incremental deltas sitting ahead of the on-disk [`SearchOutOfCoreReader`].
 #[doc(hidden)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SearchOutOfCoreDeltaOverlay {
     entries: BTreeMap<String, Option<Arc<OverlayDocument>>>,
     disk_retractions: BTreeMap<String, Arc<DiskLexicalRetraction>>,
@@ -88,6 +95,23 @@ pub struct SearchOutOfCoreDeltaOverlay {
     embedding_dimension: Option<usize>,
     source_graph_commit_epoch: Option<u64>,
     revision: u64,
+    state_id: u64,
+}
+
+impl Default for SearchOutOfCoreDeltaOverlay {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            disk_retractions: BTreeMap::new(),
+            live_count: 0,
+            total_document_len: 0,
+            resident_bytes: 0,
+            embedding_dimension: None,
+            source_graph_commit_epoch: None,
+            revision: 0,
+            state_id: next_overlay_state_id(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -125,6 +149,13 @@ impl SearchOutOfCoreDeltaOverlay {
         self.revision
     }
 
+    /// Unique per-state identity allocated on creation and updated on every
+    /// mutation so independent overlays with identical revision, count, and
+    /// source epoch never collide in snapshot consistency fences.
+    pub fn state_id(&self) -> u64 {
+        self.state_id
+    }
+
     pub fn embedding_dimension(&self) -> Option<usize> {
         self.embedding_dimension
     }
@@ -137,6 +168,7 @@ impl SearchOutOfCoreDeltaOverlay {
         if let Some(epoch) = epoch {
             self.source_graph_commit_epoch = Some(epoch);
             self.revision = self.revision.saturating_add(1);
+            self.state_id = next_overlay_state_id();
         }
     }
 
@@ -393,6 +425,7 @@ impl SearchOutOfCoreDeltaOverlay {
             self.source_graph_commit_epoch = delta.source_graph_commit_epoch;
         }
         self.revision = self.revision.saturating_add(1);
+        self.state_id = next_overlay_state_id();
 
         Ok(OverlayApplyReport {
             upserted_documents,

@@ -162,19 +162,21 @@ fn cursor_snapshot_fingerprint(
     let overlay = overlay.filter(|o| !o.is_empty());
     let overlay_rev = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::revision);
     let overlay_entries = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::entry_count);
+    let overlay_state = overlay.map_or(0, SearchOutOfCoreDeltaOverlay::state_id);
     let source_epoch = overlay
         .and_then(SearchOutOfCoreDeltaOverlay::source_graph_commit_epoch)
         .or(reader.manifest.source_graph_commit_epoch)
         .map_or_else(|| "none".to_string(), |e| e.to_string());
     let policy = policy_epoch.map_or_else(|| "none".to_string(), |p| p.to_string());
     format!(
-        "cursor:gen={}:layers={}:docs={}:src={}:ov_rev={}:ov_cnt={}:pol={}",
+        "cursor:gen={}:layers={}:docs={}:src={}:ov_rev={}:ov_cnt={}:ov_state={}:pol={}",
         reader.manifest.generation,
         reader.segments.len(),
         reader.manifest.document_count,
         source_epoch,
         overlay_rev,
         overlay_entries,
+        overlay_state,
         policy
     )
 }
@@ -1079,5 +1081,128 @@ mod tests {
             full.hits.iter().map(|c| c.distance).collect::<Vec<_>>(),
             vec![0.25, 1.0, 4.0, 6.25, 9.0]
         );
+    }
+
+    #[test]
+    fn divergent_overlays_with_same_revision_count_and_epoch_fail_closed_in_exact_and_diskann_modes(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-cursor-ov-fence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let dim = 16usize;
+        let mut docs = Vec::with_capacity(48);
+        for i in 0..48usize {
+            let mut emb = vec![0.0_f32; dim];
+            emb[0] = 1.0 - (i as f32) * 0.01;
+            emb[1 + (i % (dim - 1))] = 0.2;
+            docs.push(SearchDocument {
+                id: format!("memory:doc_{i:02}"),
+                title: String::new(),
+                content: format!("doc {i}"),
+                embedding: Some(emb),
+                metadata: BTreeMap::new(),
+            });
+        }
+        docs.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let build_opts = SearchOutOfCoreGenerationBuildOptions::default();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&dir, build_opts.clone())
+            .unwrap()
+            .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in docs {
+            writer.push(doc).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let reader = SearchOutOfCoreReader::open(&dir).unwrap();
+        let mut q = vec![0.0_f32; dim];
+        q[0] = 1.0;
+
+        let make_overlay = |target_ext: &str, body: &str| {
+            let mut emb = vec![0.0_f32; dim];
+            emb[0] = 1.0;
+            let mut ov = SearchOutOfCoreDeltaOverlay::default();
+            ov.validate_and_apply(
+                SearchProjectionDelta {
+                    upserts: vec![SearchProjectionRow {
+                        kind: SearchProjectionKind::Memory,
+                        external_id: target_ext.to_string(),
+                        title: String::new(),
+                        body: body.to_string(),
+                        embedding: Some(emb),
+                        source_id: None,
+                        metadata: BTreeMap::new(),
+                    }],
+                    source_graph_commit_epoch: Some(2),
+                    ..Default::default()
+                },
+                &reader,
+                &build_opts,
+                &RuntimeTaskContext::default(),
+            )
+            .unwrap();
+            ov
+        };
+
+        let ov_a = make_overlay("doc_00", "replacement_a");
+        let ov_b = make_overlay("doc_01", "replacement_b");
+        // Identical revision, entry count, and source commit epoch — different content!
+        assert_eq!(ov_a.revision(), 1);
+        assert_eq!(ov_b.revision(), 1);
+        assert_eq!(ov_a.entry_count(), 1);
+        assert_eq!(ov_b.entry_count(), 1);
+        assert_eq!(ov_a.source_graph_commit_epoch(), Some(2));
+        assert_eq!(ov_b.source_graph_commit_epoch(), Some(2));
+        assert_ne!(ov_a.state_id(), ov_b.state_id());
+
+        for exact in [true, false] {
+            let mut cursor = reader
+                .open_resumable_vector_cursor(
+                    Some(&ov_a),
+                    &q,
+                    ResumableVectorCursorOptions {
+                        batch_size: 4,
+                        exact,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            if exact {
+                assert_eq!(cursor.stats().mode, ResumableVectorScanMode::ExactOrdered);
+            } else {
+                assert_eq!(
+                    cursor.stats().mode,
+                    ResumableVectorScanMode::ApproximateBestFirst
+                );
+            }
+            // Same immutable overlay (or exact immutable clone) succeeds.
+            let ov_a_clone = ov_a.clone();
+            let first = cursor.next_batch(Some(&ov_a_clone), 4, None).unwrap();
+            assert!(!first.candidates.is_empty());
+
+            // Divergent overlay with same revision/count/epoch MUST fail closed!
+            let err = cursor
+                .next_batch(Some(&ov_b), 4, None)
+                .expect_err("divergent overlay must fail snapshot fence");
+            assert!(
+                err.to_string().contains("snapshot mismatch"),
+                "unexpected error for exact={exact}: {err}"
+            );
+        }
     }
 }
