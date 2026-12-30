@@ -767,14 +767,17 @@ impl ProjectedGraph {
             algorithm_checkpoint(task_context)?;
             return Ok(Vec::new());
         }
-        streaming::page_rank(
-            &ResidentAdjacency {
-                graph: self,
-                materialized: None,
-                undirected: false,
-            },
+        streaming::page_rank_with_neighbors(
+            &self.nodes,
             streaming::PageRankConfig::legacy(options),
             task_context,
+            |index| self.offsets[index + 1] - self.offsets[index],
+            |index, visit| {
+                for &target in &self.targets[self.offsets[index]..self.offsets[index + 1]] {
+                    visit(target)?;
+                }
+                Ok(())
+            },
         )
     }
 
@@ -785,14 +788,17 @@ impl ProjectedGraph {
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<Vec<PageRankScore>> {
         options.validate()?;
-        streaming::page_rank(
-            &ResidentAdjacency {
-                graph: self,
-                materialized: None,
-                undirected: false,
-            },
+        streaming::page_rank_with_neighbors(
+            &self.nodes,
             streaming::PageRankConfig::procedure(options),
             task_context,
+            |index| self.offsets[index + 1] - self.offsets[index],
+            |index, visit| {
+                for &target in &self.targets[self.offsets[index]..self.offsets[index + 1]] {
+                    visit(target)?;
+                }
+                Ok(())
+            },
         )
     }
 
@@ -2571,6 +2577,160 @@ mod tests {
         assert!(
             matches!(cancelled, hawdb_core::HawDBError::RuntimeTaskStopped(_)),
             "expected RuntimeTaskStopped, got {cancelled:?}"
+        );
+    }
+
+    #[test]
+    fn resident_page_rank_matches_streaming_graph_bit_exact() {
+        struct OutgoingGraphEdges<'a> {
+            graph: &'a ProjectedGraph,
+        }
+        impl super::AnalyticsEdgeSource for OutgoingGraphEdges<'_> {
+            fn visit_neighbors(
+                &self,
+                node: NodeId,
+                _undirected: bool,
+                visitor: &mut dyn FnMut(NodeId) -> Result<(), hawdb_core::HawDBError>,
+            ) -> Result<(), hawdb_core::HawDBError> {
+                let idx = self.graph.nodes.binary_search(&node).unwrap();
+                for &target in
+                    &self.graph.targets[self.graph.offsets[idx]..self.graph.offsets[idx + 1]]
+                {
+                    visitor(self.graph.nodes[target])?;
+                }
+                Ok(())
+            }
+        }
+        let assert_bit_exact = |got: &[PageRankScore], expected: &[PageRankScore], ctx: &str| {
+            assert_eq!(got.len(), expected.len(), "len mismatch for {ctx}");
+            for (g, e) in got.iter().zip(expected) {
+                assert_eq!(g.node, e.node, "node mismatch for {ctx}");
+                assert_eq!(
+                    g.score.to_bits(),
+                    e.score.to_bits(),
+                    "bit mismatch for {ctx} node={:?}: got={} expected={}",
+                    g.node,
+                    g.score,
+                    e.score
+                );
+            }
+        };
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let mut ids = Vec::new();
+        // Includes cycles, bridges, self-loops, dangling sinks, and isolated nodes.
+        for i in 0..14_i64 {
+            ids.push(
+                store
+                    .create_node(&mut catalog, "N", properties(&[("id", i)]))
+                    .unwrap(),
+            );
+        }
+        let edges = [
+            (0, 1),
+            (1, 2),
+            (2, 0),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 3),
+            (5, 6), // 6 is dangling
+            (0, 0), // self-loop
+            (7, 8),
+            (8, 9),
+            (9, 10), // 10 is dangling; 11, 12, 13 are isolated
+        ];
+        for (a, b) in edges {
+            store
+                .create_relationship(&mut catalog, ids[a], ids[b], "R", BTreeMap::new())
+                .unwrap();
+        }
+        for layout in [
+            ProjectionLayout::Undirected,
+            ProjectionLayout::Outgoing,
+            ProjectionLayout::Bidirectional,
+            ProjectionLayout::Incoming,
+        ] {
+            let graph = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &store,
+                None,
+                |_| true,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap();
+            let oracle_source = OutgoingGraphEdges { graph: &graph };
+            let streaming =
+                super::StreamingGraph::new(&oracle_source, graph.nodes.clone(), false).unwrap();
+
+            for iterations in [0, 1, 20] {
+                let legacy_options = PageRankOptions {
+                    iterations,
+                    damping: 0.85,
+                };
+                let got_legacy = graph.page_rank(legacy_options);
+                if layout.stores_outgoing() {
+                    let expected_legacy = streaming.page_rank(legacy_options, None).unwrap();
+                    assert_bit_exact(
+                        &got_legacy,
+                        &expected_legacy,
+                        &format!("legacy layout={layout:?} iterations={iterations}"),
+                    );
+                } else {
+                    assert!(got_legacy.is_empty());
+                }
+
+                for normalize_initial in [true, false] {
+                    for tolerance in [0.0, 1e-4] {
+                        let proc_options = PageRankProcedureOptions {
+                            iterations,
+                            damping: 0.85,
+                            tolerance,
+                            normalize_initial,
+                        };
+                        let got_proc = graph
+                            .page_rank_procedure_with_context(proc_options, None)
+                            .unwrap();
+                        let expected_proc =
+                            streaming.page_rank_procedure(proc_options, None).unwrap();
+                        assert_bit_exact(
+                            &got_proc,
+                            &expected_proc,
+                            &format!(
+                                "proc layout={layout:?} iters={iterations} norm={normalize_initial} tol={tolerance}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Runtime cancellation checkpoint must still fire on the resident path.
+        let cancellation = hawdb_core::RuntimeCancellationToken::new();
+        cancellation.cancel();
+        let context = hawdb_core::RuntimeTaskContext::new(cancellation, None);
+        let graph = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+            &store,
+            None,
+            |_| true,
+            ProjectionLayout::Outgoing,
+            ProjectionMemoryBudget::unlimited(),
+        )
+        .unwrap();
+        let err = graph
+            .page_rank_procedure_with_context(PageRankProcedureOptions::default(), Some(&context))
+            .unwrap_err();
+        assert!(
+            matches!(err, hawdb_core::HawDBError::RuntimeTaskStopped(_)),
+            "expected RuntimeTaskStopped, got {err:?}"
+        );
+        let err_legacy = graph
+            .page_rank_with_context_internal(PageRankOptions::default(), Some(&context))
+            .unwrap_err();
+        assert!(
+            matches!(err_legacy, hawdb_core::HawDBError::RuntimeTaskStopped(_)),
+            "expected RuntimeTaskStopped, got {err_legacy:?}"
         );
     }
 
