@@ -1,8 +1,8 @@
 # Zero-alloc checkpoint line splitting in metadata scan and parser (#2161)
 
-Owner: `checkpoint::tests::metadata_scan_and_parse_avoid_per_line_field_vec_allocations` (hawdb-storage)
+Owner: `checkpoint::shared_change_tests::metadata_scan_and_parse_avoid_per_line_field_vec_allocations` (hawdb-storage)
 Lane: `//crates/storage:hawdb_storage_tests`
-Replay: `cargo test --locked -p hawdb-storage --lib -- checkpoint::tests::metadata_scan_and_parse_avoid_per_line_field_vec_allocations`
+Replay: `cargo test --locked -p hawdb-storage --lib -- checkpoint::shared_change_tests::metadata_scan_and_parse_avoid_per_line_field_vec_allocations`
 
 Protects `checkpoint::relational_checkpoint_metadata` and
 `checkpoint::parse_checkpoint`, which avoid per-line `Vec<&str>` allocations
