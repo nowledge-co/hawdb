@@ -523,11 +523,22 @@ pub(super) fn project_bound_row(
     projection: &[SelectProjection],
     parameters: &[Value],
 ) -> Result<Row> {
+    project_bound_row_with_sources(row, projection, parameters, row.bindings.len())
+}
+
+/// Window expressions need the appended binding, but wildcard expansion must
+/// match the FROM and JOIN bindings used to derive the output schema.
+pub(super) fn project_bound_row_with_sources(
+    row: &BoundRow<'_>,
+    projection: &[SelectProjection],
+    parameters: &[Value],
+    source_count: usize,
+) -> Result<Row> {
     let mut output = Row::new();
     for item in projection {
         match item {
             SelectProjection::Wildcard => {
-                for binding in &row.bindings {
+                for binding in row.bindings.iter().take(source_count) {
                     for (position, column) in binding.schema().columns.iter().enumerate() {
                         let value = projected_value(position, binding)?;
                         insert_output(&mut output, column.name.clone(), value)?;

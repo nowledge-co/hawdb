@@ -635,3 +635,38 @@ fn window_wide_lag_and_lead_results_respect_tight_memory_budget_and_release_ledg
 
     db.config.execution_memory = saved;
 }
+
+#[test]
+fn window_wildcard_projects_only_source_bindings() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE t (id BIGINT PRIMARY KEY)")
+        .unwrap();
+    let sql = "SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t";
+    let empty = db.query_sql(sql).unwrap();
+    assert_eq!(empty.rows.schema().columns(), ["id", "rn"]);
+    assert!(empty.rows.is_empty());
+    db.query_sql("INSERT INTO t VALUES (42)").unwrap();
+    let out = db.query_sql(sql).unwrap();
+    assert_eq!(out.rows.schema().columns(), ["id", "rn"]);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].len(), 2);
+    assert_eq!(out.rows[0]["id"], Value::Int(42));
+    assert_eq!(out.rows[0]["rn"], Value::Int(1));
+}
+
+#[test]
+fn window_distinct_wildcard_keeps_source_column_with_internal_name() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, __hawdb_win_0 BIGINT)")
+        .unwrap();
+    db.query_sql("INSERT INTO items VALUES (42, 99)").unwrap();
+    let out = db
+        .query_sql("SELECT DISTINCT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items")
+        .unwrap();
+    assert_eq!(out.rows.schema().columns(), ["id", "__hawdb_win_0", "rn"]);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].len(), 3);
+    assert_eq!(out.rows[0]["id"], Value::Int(42));
+    assert_eq!(out.rows[0]["__hawdb_win_0"], Value::Int(99));
+    assert_eq!(out.rows[0]["rn"], Value::Int(1));
+}

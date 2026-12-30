@@ -1248,7 +1248,12 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
             .collect();
         let win_row = make_read_row(win_values);
         let bound = build_bound_row(&layouts, row_bindings, Some((&window_meta, win_row)));
-        let mut projected = project_bound_row(&bound, &outer_select.projection, parameters)?;
+        let mut projected = expression::project_bound_row_with_sources(
+            &bound,
+            &outer_select.projection,
+            parameters,
+            layouts.len(),
+        )?;
         add_relational_order_keys(&outer_select, &bound, &mut projected)?;
         projected_memory.grow(row_memory_bytes(&projected))?;
         projected_rows.push(projected);
