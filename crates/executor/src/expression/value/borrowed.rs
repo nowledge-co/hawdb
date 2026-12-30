@@ -1618,22 +1618,35 @@ fn entity_label<'a>(
                 }
             }
             LabelFunction::Labels => {
+                if node.labels.is_empty() {
+                    return allocated(std::mem::size_of::<Value>(), account, || {
+                        Value::List(Vec::new())
+                    });
+                }
+                if node.labels.len() == 1 {
+                    let first = node.labels.iter().next().expect("checked non-empty");
+                    let name = name_of(first)?;
+                    let bytes = std::mem::size_of::<Value>().saturating_add(string_bytes(name));
+                    return allocated(bytes, account, || {
+                        Value::List(vec![Value::String(name.into())])
+                    });
+                }
                 let bytes =
                     node.labels
                         .iter()
                         .try_fold(std::mem::size_of::<Value>(), |total, label| {
                             Ok::<_, HawDBError>(total.saturating_add(string_bytes(name_of(label)?)))
                         })?;
-                // Every name was validated above; the list is built only after
-                // its bytes were charged.
+                // Every name was validated above; pre-size to the exact label
+                // count so the list avoids 0->4->8 growth after bytes are charged.
                 allocated(bytes, account, || {
-                    Value::List(
-                        node.labels
-                            .iter()
-                            .filter_map(|label| catalog.label_name(*label))
-                            .map(|name| Value::String(name.into()))
-                            .collect(),
-                    )
+                    let mut values = Vec::with_capacity(node.labels.len());
+                    for label in &node.labels {
+                        if let Some(name) = catalog.label_name(*label) {
+                            values.push(Value::String(name.into()));
+                        }
+                    }
+                    Value::List(values)
                 })
             }
         };
@@ -1877,4 +1890,72 @@ fn binary<'a>(
             },
         ),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn entity_label_labels_uses_exact_vec_capacity_and_validates_missing_ids() {
+        let mut catalog = Catalog::default();
+        let label_ids: Vec<_> = (0..9)
+            .map(|i| catalog.get_or_create_label(&format!("L{i}")))
+            .collect();
+        let budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(crate::QueryMemoryClass::BlockingState, "labels", budget);
+
+        for count in [0usize, 1, 2, 5, 9] {
+            let labels = label_ids[..count].iter().copied().collect();
+            let node = NodeRecord {
+                id: hawdb_storage_contracts::NodeId(count as u64),
+                labels,
+                properties: BTreeMap::new(),
+            };
+            let mut binding = Binding::values(BTreeMap::new());
+            binding.nodes.insert("n".to_string(), node);
+            let projected = entity_label(
+                hawdb_core::LabelFunction::Labels,
+                "n",
+                &binding,
+                &catalog,
+                Some(&account),
+            )
+            .unwrap();
+            match projected.value.as_ref() {
+                Value::List(values) => {
+                    assert_eq!(values.len(), count);
+                    assert_eq!(values.capacity(), count, "count={count}");
+                    let expected: Vec<Value> =
+                        (0..count).map(|i| Value::String(format!("L{i}"))).collect();
+                    assert_eq!(values, &expected);
+                }
+                other => panic!("expected Value::List, got {other:?}"),
+            }
+            drop(projected);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+
+        // Missing catalog label id still fails with StorageIntegrity.
+        let mut bad_binding = Binding::values(BTreeMap::new());
+        bad_binding.nodes.insert(
+            "n".to_string(),
+            NodeRecord {
+                id: hawdb_storage_contracts::NodeId(99),
+                labels: [hawdb_core::LabelId(9999)].into_iter().collect(),
+                properties: BTreeMap::new(),
+            },
+        );
+        let err = entity_label(
+            hawdb_core::LabelFunction::Labels,
+            "n",
+            &bad_binding,
+            &catalog,
+            Some(&account),
+        );
+        assert!(matches!(err, Err(HawDBError::StorageIntegrity(_))));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
 }

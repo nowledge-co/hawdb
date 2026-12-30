@@ -342,17 +342,31 @@ pub(crate) struct SmallBorrowedProjection<'plan> {
 
 impl<'plan> SmallBorrowedProjection<'plan> {
     pub(crate) fn new(items: &'plan [Projection]) -> Option<Self> {
+        Self::new_inner(items, true)
+    }
+
+    /// Accepts any unique `1..=SMALL_PROJECTION_CAPACITY` projection list,
+    /// including computed expressions, so callers can evaluate into the
+    /// stack-backed `SmallProjectionValues` struct without heap-allocating a
+    /// `Vec<(&str, ProjectedValue)>` or enlarging `PreparedProjectionValues`.
+    pub(crate) fn new_unique(items: &'plan [Projection]) -> Option<Self> {
+        Self::new_inner(items, false)
+    }
+
+    fn new_inner(items: &'plan [Projection], require_simple: bool) -> Option<Self> {
         if items.is_empty() || items.len() > SMALL_PROJECTION_CAPACITY {
             return None;
         }
-        if items.iter().any(|item| {
-            !matches!(
-                item.expression,
-                ProjectionExpression::Property { .. }
-                    | ProjectionExpression::Id { .. }
-                    | ProjectionExpression::Literal(_)
-            )
-        }) {
+        if require_simple
+            && items.iter().any(|item| {
+                !matches!(
+                    item.expression,
+                    ProjectionExpression::Property { .. }
+                        | ProjectionExpression::Id { .. }
+                        | ProjectionExpression::Literal(_)
+                )
+            })
+        {
             return None;
         }
         if items.iter().enumerate().any(|(index, item)| {

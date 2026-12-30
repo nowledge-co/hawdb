@@ -2353,11 +2353,13 @@ impl RelationalKeySetPages {
         Some(index.min(self.pages.len() - 1))
     }
 
+    #[cfg(test)]
     fn insert(&mut self, key: RelationalKey) -> bool {
         self.insert_with_allocations(key, None)
             .expect("ordinary posting insertion has no allocation refusal")
     }
 
+    #[cfg(test)]
     fn insert_with_allocations(
         &mut self,
         key: RelationalKey,
@@ -2365,7 +2367,7 @@ impl RelationalKeySetPages {
     ) -> Result<bool, RelationalError> {
         match allocations {
             Some(context) => self.change_with_work_context(&key, true, &context.work),
-            None => Ok(self.insert_ordinary(key)),
+            None => Ok(self.insert_ordinary(Arc::new(key))),
         }
     }
 
@@ -2507,9 +2509,9 @@ impl RelationalKeySetPages {
         Ok(true)
     }
 
-    fn insert_ordinary(&mut self, key: RelationalKey) -> bool {
+    fn insert_ordinary(&mut self, key: Arc<RelationalKey>) -> bool {
         if self.pages.is_empty() {
-            self.pages = vec![BTreeSet::from([Arc::new(key)]).into()].into();
+            self.pages = vec![BTreeSet::from([key]).into()].into();
             self.len = 1;
             return true;
         }
@@ -2520,7 +2522,7 @@ impl RelationalKeySetPages {
             return false;
         }
         let pages = &mut *self.pages;
-        let inserted = pages[index].insert(Arc::new(key));
+        let inserted = pages[index].insert(key);
         if inserted {
             self.len = self.len.saturating_add(1);
         }
@@ -2598,6 +2600,9 @@ type LiveIndexDirectory = crate::cow::CowSegment<Vec<LiveIndexBucket>>;
 
 #[derive(Debug, Clone, Default)]
 struct RelationalIndexPages {
+    // Cloning a segment must give it its own initialization cell. Sharing an
+    // empty cell would let a newer snapshot publish postings into an older one.
+    deferred: Option<DeferredSecondaryIndex>,
     pages: RelationalIndexDirectory,
     /// Two-level compact sorted CoW directory used on ordinary (non-checkpoint)
     /// mutations (#2163):
@@ -2609,6 +2614,28 @@ struct RelationalIndexPages {
     /// directory, bucket, and sub-page is non-empty and strictly sorted with
     /// disjoint key ranges.
     live_pages: Option<LiveIndexDirectory>,
+}
+
+#[derive(Debug, Clone)]
+struct DeferredSecondaryIndex {
+    positions: Arc<[usize]>,
+    built: std::sync::OnceLock<Arc<RelationalIndexPages>>,
+}
+
+impl RelationalTableSegment {
+    fn read_index(&self, name: &str) -> Option<&RelationalIndexPages> {
+        let index = self.indexes.get(name)?;
+        let Some(deferred) = &index.deferred else {
+            return Some(index);
+        };
+        Some(deferred.built.get_or_init(|| {
+            let mut pages = RelationalIndexPages::default();
+            for (primary, row) in self.rows.iter() {
+                pages.insert_posting(row_key(row, &deferred.positions), primary.clone());
+            }
+            Arc::new(pages)
+        }))
+    }
 }
 
 fn live_bucket_first(bucket: &[LiveIndexSubPage]) -> Option<&RelationalKey> {
@@ -2649,6 +2676,18 @@ fn live_subpage_slot(
 }
 
 impl RelationalIndexPages {
+    // Before first use the rows alone define this index, including WAL
+    // changes. Afterwards promote the snapshot's pages and apply normal deltas.
+    fn needs_posting_changes(&mut self) -> bool {
+        if let Some(deferred) = &mut self.deferred {
+            let Some(built) = deferred.built.take() else {
+                return false;
+            };
+            *self = Arc::unwrap_or_clone(built);
+        }
+        true
+    }
+
     fn checkpoint_empty(
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<Self, RelationalError> {
@@ -2666,6 +2705,7 @@ impl RelationalIndexPages {
                 context.memory.into_inner(),
             ),
             live_pages: None,
+            deferred: None,
         };
         unit.finish();
         Ok(output)
@@ -2802,7 +2842,7 @@ impl RelationalIndexPages {
             Some(context) => {
                 self.change_posting_with_work_context(&index_key, &primary_key, true, &context.work)
             }
-            None => Ok(self.insert_posting_ordinary(index_key, primary_key)),
+            None => Ok(self.insert_posting_ordinary(index_key, Arc::new(primary_key))),
         }
     }
 
@@ -3115,11 +3155,11 @@ impl RelationalIndexPages {
     fn insert_posting_ordinary(
         &mut self,
         index_key: RelationalKey,
-        primary_key: RelationalKey,
+        primary_key: Arc<RelationalKey>,
     ) -> bool {
         if self.live_pages.is_none() && self.pages.is_empty() {
             let mut postings = RelationalKeySetPages::default();
-            postings.insert(primary_key);
+            postings.insert_ordinary(primary_key);
             let subpage = LiveIndexSubPage::from(vec![(Arc::new(index_key), postings)]);
             let bucket = LiveIndexBucket::from(vec![subpage]);
             self.live_pages = Some(LiveIndexDirectory::from(vec![bucket]));
@@ -3143,10 +3183,10 @@ impl RelationalIndexPages {
             let bucket = &mut *live[b_idx];
             let subpage = &mut *bucket[s_idx];
             let inserted = match slot {
-                Ok(existing) => subpage[existing].1.insert(primary_key),
+                Ok(existing) => subpage[existing].1.insert_ordinary(primary_key),
                 Err(pos) => {
                     let mut postings = RelationalKeySetPages::default();
-                    let inserted = postings.insert(primary_key);
+                    let inserted = postings.insert_ordinary(primary_key);
                     subpage.insert(pos, (Arc::new(index_key), postings));
                     inserted
                 }
@@ -3176,10 +3216,10 @@ impl RelationalIndexPages {
         let pages = &mut *self.pages;
         let page = &mut *pages[index];
         let inserted = if let Some(postings) = page.get_mut(&index_key) {
-            postings.insert(primary_key)
+            postings.insert_ordinary(primary_key)
         } else {
             let mut postings = RelationalKeySetPages::default();
-            let inserted = postings.insert(primary_key);
+            let inserted = postings.insert_ordinary(primary_key);
             page.insert(Arc::new(index_key), postings);
             inserted
         };
@@ -4829,7 +4869,9 @@ impl RelationalState {
                         } else {
                             key_slot.as_ref().expect("key retained").clone()
                         };
-                        let _ = postings.insert_posting(index_key, pk);
+                        if postings.needs_posting_changes() {
+                            postings.insert_posting(index_key, pk);
+                        }
                     }
                     if track_key {
                         InPlaceChangedKey::One(key_slot.expect("key retained for changed_key"))
@@ -5176,6 +5218,9 @@ impl RelationalState {
                             .indexes
                             .get_mut(name.as_ref())
                             .expect("validated materialized index exists");
+                        if !postings.needs_posting_changes() {
+                            continue;
+                        }
                         if let Some(old_key) = old_idx_key {
                             postings.remove_posting(&old_key, &pk);
                         }
@@ -7849,7 +7894,7 @@ impl RelationalState {
         index: &str,
         key: &RelationalKey,
     ) -> Option<RelationalIndexPosting<'_>> {
-        let postings = self.segments.get(table)?.indexes.get(index)?;
+        let postings = self.segments.get(table)?.read_index(index)?;
         if self.table_schema(table)?.indexes.iter().any(|definition| {
             definition.name == index
                 && !definition.included_columns.is_empty()
@@ -7871,8 +7916,7 @@ impl RelationalState {
         Some(
             self.segments
                 .get(table)?
-                .indexes
-                .get(index)?
+                .read_index(index)?
                 .prefix_cardinality(prefix),
         )
     }
@@ -7887,8 +7931,7 @@ impl RelationalState {
         Some(
             self.segments
                 .get(table)?
-                .indexes
-                .get(index)?
+                .read_index(index)?
                 .prefix_cardinality_at_most(prefix, max_count),
         )
     }
@@ -7903,8 +7946,7 @@ impl RelationalState {
         Some(
             self.segments
                 .get(table)?
-                .indexes
-                .get(index)?
+                .read_index(index)?
                 .prefix_primary_keys(prefix, max_keys),
         )
     }
@@ -7922,7 +7964,7 @@ impl RelationalState {
         mut visit: impl FnMut(&'a RelationalKey, &'a RelationalRow) -> bool,
     ) -> Option<()> {
         let segment = self.segments.get(table)?;
-        let index = segment.indexes.get(index)?;
+        let index = segment.read_index(index)?;
         index.visit_prefix(prefix, |postings| {
             for primary_key in postings.iter() {
                 let row = segment
@@ -7951,7 +7993,7 @@ impl RelationalState {
         mut visit: impl FnMut(&'a RelationalKey, &'a RelationalKey) -> bool,
     ) -> Option<()> {
         let segment = self.segments.get(table)?;
-        let index = segment.indexes.get(index)?;
+        let index = segment.read_index(index)?;
         index.visit_prefix_entries(prefix, |index_key, primary_key| {
             visit(index_key, primary_key)
         });
@@ -7966,7 +8008,7 @@ impl RelationalState {
         scan: &RelationalIndexRangeScan,
         max_count: usize,
     ) -> Option<usize> {
-        let index = self.segments.get(table)?.indexes.get(index)?;
+        let index = self.segments.get(table)?.read_index(index)?;
         let mut count = 0usize;
         if max_count != 0 {
             index.visit_range_entries(scan, |_, _| {
@@ -7985,7 +8027,7 @@ impl RelationalState {
         visit: impl FnMut(&'a RelationalKey, &'a RelationalKey) -> bool,
     ) -> Option<()> {
         let segment = self.segments.get(table)?;
-        let index = segment.indexes.get(index)?;
+        let index = segment.read_index(index)?;
         index.visit_range_entries(scan, visit);
         Some(())
     }
@@ -14760,6 +14802,14 @@ fn clone_arc_str_with_allocations(
 }
 
 fn rebuild_indexes(state: &mut RelationalState, table: &str) -> Result<(), RelationalError> {
+    prepare_indexes(state, table, false)
+}
+
+fn prepare_indexes(
+    state: &mut RelationalState,
+    table: &str,
+    defer_plain_secondary: bool,
+) -> Result<(), RelationalError> {
     let schema = state
         .schemas
         .get(table)
@@ -14777,20 +14827,40 @@ fn rebuild_indexes(state: &mut RelationalState, table: &str) -> Result<(), Relat
     {
         let positions = column_positions(schema, &index.columns)?;
         let included_positions = column_positions(schema, &index.included_columns)?;
+        // Only a plain non-unique index is an infallible projection of
+        // validated rows. Keep all constraint, predicate and INCLUDE checks eager.
+        if defer_plain_secondary
+            && index.role == RelationalIndexRole::Secondary
+            && index.predicate.is_none()
+            && included_positions.is_empty()
+        {
+            segment.indexes.insert(
+                index.name,
+                RelationalIndexPages {
+                    deferred: Some(DeferredSecondaryIndex {
+                        positions: positions.into(),
+                        built: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
         let mut postings = RelationalIndexPages::default();
-        for (primary_key, row) in segment.rows.iter() {
+        for (primary_key, row) in segment.rows.iter_shared_keys() {
             if !index_entry_includes_row(schema, &index, row, &positions)? {
                 continue;
             }
-            let logical_key = row_key(row, &positions);
-            if index.role.is_unique() && postings.prefix_cardinality_at_most(&logical_key, 1) != 0 {
+            if index.role.is_unique()
+                && postings.prefix_cardinality_at_most(&row_key(row, &positions), 1) != 0
+            {
                 return Err(RelationalError::Constraint(format!(
                     "unique index {} on table {table} has a duplicate key",
                     index.name
                 )));
             }
             let key = index_storage_key(row, &positions, &included_positions)?;
-            postings.insert_posting(key, primary_key.clone());
+            postings.insert_posting_ordinary(key, Arc::clone(primary_key));
         }
         segment.indexes.insert(index.name, postings);
     }
@@ -14978,6 +15048,9 @@ fn refresh_secondary_index_with_allocations(
             "table {table} is missing materialized index {index_name}"
         ))
     })?;
+    if !postings.needs_posting_changes() {
+        return Ok(());
+    }
     let target = SecondaryIndexTarget {
         table,
         index_name,
@@ -17036,6 +17109,15 @@ mod segments_arc_key_tests {
 
     #[test]
     fn in_place_stage_single_and_multi_index_updates_preserve_keys_and_postings() {
+        check_in_place_updates(false);
+    }
+
+    #[test]
+    fn row_root_secondary_index_in_place_updates() {
+        check_in_place_updates(true);
+    }
+
+    fn check_in_place_updates(deferred: bool) {
         let mut state = RelationalState::default();
         let schema = RelationalTableSchema {
             name: "items".into(),
@@ -17122,6 +17204,9 @@ mod segments_arc_key_tests {
             .unwrap();
         let limits = RelationalMutationLimits::default();
         let overflow = RelationalOverflowConfig::default();
+        if deferred {
+            prepare_indexes(&mut state, "items", true).unwrap();
+        }
         let ins_plan = Arc::new(BoundWritePlan::Insert {
             table: Arc::from("items"),
             mode: RelationalInsertMode::Error,
@@ -17155,6 +17240,13 @@ mod segments_arc_key_tests {
             }
         }
 
+        if deferred {
+            // Warm one index and leave the rest untouched through the update.
+            assert_eq!(
+                state.index_prefix_cardinality("items", "idx_cat", &RelationalKey(vec![])),
+                Some(2)
+            );
+        }
         // Single-row UPDATE modifying 2 indexes + wide index (5 > SMALL_COLUMN_POSITIONS_INLINE).
         let upd_plan = Arc::new(BoundWritePlan::UpdateWhere {
             table: Arc::from("items"),
@@ -17207,10 +17299,14 @@ mod segments_arc_key_tests {
             vec![&RelationalKey(vec![RelationalValue::BigInt(2)])]
         );
         assert_eq!(
-            seg.indexes["idx_qty"].prefix_primary_keys(&qty_99, 4),
+            seg.read_index("idx_qty")
+                .unwrap()
+                .prefix_primary_keys(&qty_99, 4),
             vec![&RelationalKey(vec![RelationalValue::BigInt(1)])]
         );
-        assert!(seg.indexes["idx_qty"]
+        assert!(seg
+            .read_index("idx_qty")
+            .unwrap()
             .prefix_primary_keys(&qty_10, 4)
             .is_empty());
 

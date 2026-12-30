@@ -646,3 +646,63 @@ fn row_root_rebuild_and_overflow_rebind_keep_descriptor_exhaustion_typed() {
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn row_root_secondary_index_includes_replay_and_subsequent_deletes() {
+    let path = unique_test_dir("row-root-secondary-replay");
+    let (mut store, mut catalog) = open_with(&path, WalReplayConfig::default());
+    let mut schema = upsert_schema();
+    schema
+        .indexes
+        .push(hawdb_storage::relational::RelationalIndexSchema {
+            name: "by_handle_id".into(),
+            columns: vec!["handle".into(), "id".into()],
+            included_columns: vec![],
+            unique: false,
+            predicate: None,
+        });
+    store
+        .commit_relational_transaction(
+            &mut catalog,
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema)],
+            },
+        )
+        .unwrap();
+    insert(&mut store, &mut catalog, 0..4);
+    store.checkpoint(&catalog).unwrap();
+    insert(&mut store, &mut catalog, 4..6);
+    drop(store);
+
+    let (mut store, mut catalog) = open_with(&path, WalReplayConfig::default());
+    let check = |store: &GraphStore, id: i64, present: bool| {
+        let prefix = RelationalKey(vec![RelationalValue::Text(format!("handle-{id}"))]);
+        let found = store
+            .relational_state()
+            .index_prefix_lookup(TABLE, "by_handle_id", &prefix, 2)
+            .unwrap();
+        if present {
+            assert_eq!(found, vec![&key(id)]);
+        } else {
+            assert!(found.is_empty());
+        }
+    };
+    check(&store, 1, true);
+    check(&store, 5, true);
+    store
+        .commit_relational_transaction(
+            &mut catalog,
+            RelationalTransaction {
+                writes: vec![RelationalWrite::DeleteByPrimaryKey {
+                    table: TABLE.into(),
+                    keys: vec![key(1), key(5)],
+                }],
+            },
+        )
+        .unwrap();
+    check(&store, 1, false);
+    check(&store, 5, false);
+    check(&store, 4, true);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}

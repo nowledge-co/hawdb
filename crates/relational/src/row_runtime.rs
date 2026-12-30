@@ -987,6 +987,41 @@ impl<'a> RelationalRowRuntime<'a> {
     ) -> Result<Option<RelationalRowSource<'a>>> {
         let fields = self.fields.scan_fields(table)?;
         let hydration_fields = self.fields.scan_hydration_fields(table)?;
+        self.read_point_source_with_fields(
+            table,
+            key,
+            fields,
+            hydration_fields,
+            MemoryFieldPlanKind::Scan,
+        )
+    }
+
+    /// Output-field counterpart to [`Self::read_point_source`] for ordered
+    /// index projections that consume each row immediately (#2341).
+    pub(crate) fn read_output_point_source_for_projection(
+        &self,
+        table: &str,
+        key: &RelationalKey,
+    ) -> Result<Option<RelationalRowSource<'a>>> {
+        let fields = self.fields.output_fields(table)?;
+        let hydration_fields = self.fields.output_hydration_fields(table)?;
+        self.read_point_source_with_fields(
+            table,
+            key,
+            fields,
+            hydration_fields,
+            MemoryFieldPlanKind::Output,
+        )
+    }
+
+    fn read_point_source_with_fields(
+        &self,
+        table: &str,
+        key: &RelationalKey,
+        fields: &[usize],
+        hydration_fields: &[usize],
+        kind: MemoryFieldPlanKind,
+    ) -> Result<Option<RelationalRowSource<'a>>> {
         if self
             .projection
             .as_ref()
@@ -1006,7 +1041,7 @@ impl<'a> RelationalRowRuntime<'a> {
                 };
                 self.admit_memory_row()?;
                 if Self::validate_memory_row_for_zero_copy(table, row, fields)? {
-                    let field_set = self.memory_field_set(table, MemoryFieldPlanKind::Scan, fields);
+                    let field_set = self.memory_field_set(table, kind, fields);
                     Ok(Some(RelationalRowSource::BorrowedMemory {
                         primary_key: entry_key,
                         row,
@@ -2761,5 +2796,83 @@ mod memory_field_set_tests {
         );
         assert!(limited.read_point_source("rf_test", &k1).unwrap().is_some());
         assert!(limited.read_point_source("rf_test", &k2).is_err());
+    }
+
+    #[test]
+    fn read_output_point_source_for_projection_borrows_and_falls_back_on_overflow() {
+        use hawdb_storage::relational::{RelationalMutationLimits, RelationalOverflowConfig};
+
+        let big = "payload-".repeat(2048);
+        let mut state = RelationalState::default();
+        for sql in [
+            "CREATE TABLE op_test (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, body TEXT)",
+            "INSERT INTO op_test (id, a, b, body) VALUES (1, 10, 20, 'tiny')",
+            &format!("INSERT INTO op_test (id, a, b, body) VALUES (2, 30, 40, '{big}')"),
+        ] {
+            let tx = crate::compile_relational_statement_sql(sql, &[], &state)
+                .unwrap_or_else(|e| panic!("compile '{sql}': {e}"));
+            state = state
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .unwrap_or_else(|e| panic!("apply '{sql}': {e}"));
+        }
+        let hawdb_sql::SqlStatement::Select(select) =
+            hawdb_sql::prepare_postgres_sql("SELECT id, body FROM op_test WHERE a > 0")
+                .unwrap()
+                .statement
+        else {
+            panic!("expected SELECT");
+        };
+        let field_plan = crate::field_plan::plan_relational_field_plan(&select, &state).unwrap();
+        let task = RuntimeTaskContext::default();
+        let runtime = RelationalRowRuntime::new(
+            &state,
+            None,
+            None,
+            field_plan,
+            RelationalRowPageSnapshotReadLimits::default(),
+            RelationalHydrationBudget::default(),
+            &task,
+        );
+
+        let k1 = RelationalKey(vec![RelationalValue::BigInt(1)]);
+        let k2 = RelationalKey(vec![RelationalValue::BigInt(2)]);
+        let k_missing = RelationalKey(vec![RelationalValue::BigInt(99)]);
+
+        let output_fields = runtime
+            .fields
+            .output_fields("op_test")
+            .expect("output fields");
+        // Output fields match `field_plan.output_fields` with inline Bitmask and BorrowedMemory.
+        let s1 = runtime
+            .read_output_point_source_for_projection("op_test", &k1)
+            .expect("read k1 output source")
+            .expect("k1 present");
+        assert!(s1.is_borrowed_memory());
+        match &s1 {
+            RelationalRowSource::BorrowedMemory { fields, .. } => {
+                assert!(matches!(fields, MemoryFieldSet::Bitmask(_)));
+                assert_eq!(fields.len(), output_fields.len());
+            }
+            RelationalRowSource::Owned(_) => panic!("expected borrowed memory source"),
+        }
+        assert_eq!(s1.value(0).unwrap(), &RelationalValue::BigInt(1));
+        assert!(s1.value(2).is_err());
+        assert_eq!(s1.value(3).unwrap(), &RelationalValue::Text("tiny".into()));
+
+        // Overflow row falls back to Owned with hydrated payload.
+        let s2 = runtime
+            .read_output_point_source_for_projection("op_test", &k2)
+            .expect("read k2 output source")
+            .expect("k2 present");
+        assert!(!s2.is_borrowed_memory());
+        assert_eq!(s2.value(3).unwrap(), &RelationalValue::Text(big));
+        assert!(runtime
+            .read_output_point_source_for_projection("op_test", &k_missing)
+            .expect("missing")
+            .is_none());
     }
 }

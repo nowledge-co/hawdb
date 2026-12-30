@@ -459,3 +459,61 @@ fn checkpoint_units_metadata_body_preserves_validation_order_and_errors() {
         probe.assert_released(&local);
     }
 }
+
+#[test]
+fn streaming_search_projection_changes_avoids_per_change_allocations() {
+    let catalog = Catalog::default();
+    let statistics = GraphStatistics::default();
+    let projected = BTreeMap::new();
+    let changes: Vec<SearchProjectionGraphChange> = (0..1024u64)
+        .map(|i| SearchProjectionGraphChange {
+            commit_epoch: i + 1,
+            upsert_node_ids: vec![i + 1],
+            delete_document_ids: vec![format!("doc-{i}")],
+            relational_primary_key_changes: RelationalPrimaryKeyChangeCapture::Captured {
+                tables: Vec::new(),
+                encoded_bytes: 0,
+            },
+        })
+        .collect();
+    let image = CheckpointImage {
+        catalog: &catalog,
+        commit_epoch: 1024,
+        next_node_id: 1025,
+        next_rel_id: 1,
+        search_projection_change_log_start_epoch: 0,
+        search_projection_graph_changes: &changes,
+        capture_relationship_search_changes: false,
+        search_projection_relationship_change_log_start_epoch: 0,
+        search_projection_relationship_changes: &[],
+        statistics: &statistics,
+        projected_graphs: &projected,
+        initial_import_source_fingerprint: None,
+        search_projection_database_identity: None,
+        relational_checkpoint: None,
+    };
+    let expected = encode_checkpoint_body_with_changes(&image, 1, changes.iter()).unwrap();
+    let plain_ctx = CheckpointWorkContext::new(hawdb_core::RuntimeTaskContext::without_deadline(
+        hawdb_core::RuntimeCancellationToken::new(),
+    ));
+    let obs = crate::test_allocator::AllocationObservation::start_all();
+    let actual =
+        encode_checkpoint_body_with_work_context(&image, 1, changes.iter(), &plain_ctx).unwrap();
+    let stats = obs.finish_stats();
+    assert_eq!(actual, expected);
+    assert!(
+        stats.allocations < 32,
+        "expected O(log N) allocations for 1024 changes, got {stats:?}"
+    );
+    let local = scheduler();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let probed = encode_checkpoint_body_with_work_context(
+        &image,
+        1,
+        changes.iter(),
+        &probe.context(local.clone()),
+    )
+    .unwrap();
+    assert_eq!(probed, expected);
+    probe.assert_released(&local);
+}
