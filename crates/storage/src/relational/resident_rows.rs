@@ -75,6 +75,72 @@ pub(super) struct RelationalRowPages {
     last_page_bytes: Option<usize>,
 }
 
+/// Packs ordered rows directly into resident pages. Only the current page
+/// needs to be mutable, even when a table spans many on-disk pages.
+#[derive(Default)]
+pub(super) struct SortedRowPageBuilder {
+    pages: Vec<RelationalRowPage>,
+    per_page_bytes: Vec<usize>,
+    current: Vec<(Arc<RelationalKey>, RelationalRow)>,
+    current_bytes: usize,
+    len: usize,
+    entry_bytes: u128,
+}
+
+impl SortedRowPageBuilder {
+    pub(super) fn push(
+        &mut self,
+        key: RelationalKey,
+        row: RelationalRow,
+    ) -> Result<(), RelationalError> {
+        // Check before splitting so duplicates across page boundaries fail too.
+        if self
+            .current
+            .last()
+            .is_some_and(|(last, _)| last.as_ref() >= &key)
+        {
+            return Err(RelationalError::Corruption(
+                "resident rows have duplicate or unordered primary keys".into(),
+            ));
+        }
+        let bytes = relational_row_entry_bytes(&key, &row);
+        if !self.current.is_empty()
+            && (self.current.len() >= RELATIONAL_ROW_PAGE_MAX_ENTRIES
+                || self.current_bytes.saturating_add(bytes) > RELATIONAL_ROW_PAGE_TARGET_BYTES)
+        {
+            self.flush();
+        }
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.entry_bytes += bytes as u128;
+        self.len += 1;
+        self.current.push((Arc::new(key), row));
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        // Bulk-build one sorted BTreeMap instead of searching for the
+        // insertion point of every successive key. Reuse the bounded buffer.
+        let page: BTreeMap<_, _> = self.current.drain(..).collect();
+        self.pages.push(page.into());
+        self.per_page_bytes
+            .push(std::mem::take(&mut self.current_bytes));
+    }
+
+    pub(super) fn finish(mut self) -> RelationalRowPages {
+        if !self.current.is_empty() {
+            self.flush();
+        }
+        RelationalRowPages {
+            pages: self.pages.into(),
+            live_pages: None,
+            len: self.len,
+            entry_bytes: self.entry_bytes,
+            last_page_bytes: self.per_page_bytes.last().copied(),
+            page_bytes: Some(Arc::new(self.per_page_bytes)),
+        }
+    }
+}
+
 impl RelationalRowPages {
     /// Records one row-entry change. `removed` is the entry the map held for
     /// the affected key before the change and `added` the entry it holds after
@@ -528,39 +594,13 @@ impl RelationalRowPages {
     }
 
     pub(super) fn from_map(rows: BTreeMap<RelationalKey, RelationalRow>) -> Self {
-        let len = rows.len();
-        let mut pages = Vec::new();
-        let mut per_page_bytes = Vec::new();
-        let mut page = BTreeMap::new();
-        let mut page_bytes = 0usize;
-        let mut total_entry_bytes = 0u128;
+        let mut builder = SortedRowPageBuilder::default();
         for (key, row) in rows {
-            let entry_bytes = relational_row_entry_bytes(&key, &row);
-            total_entry_bytes += entry_bytes as u128;
-            if !page.is_empty()
-                && (page.len() >= RELATIONAL_ROW_PAGE_MAX_ENTRIES
-                    || page_bytes.saturating_add(entry_bytes) > RELATIONAL_ROW_PAGE_TARGET_BYTES)
-            {
-                pages.push(crate::cow::CowSegment::from(std::mem::take(&mut page)));
-                per_page_bytes.push(page_bytes);
-                page_bytes = 0;
-            }
-            page_bytes = page_bytes.saturating_add(entry_bytes);
-            page.insert(Arc::new(key), row);
+            builder
+                .push(key, row)
+                .expect("BTreeMap keys are strictly ordered");
         }
-        if !page.is_empty() {
-            pages.push(crate::cow::CowSegment::from(page));
-            per_page_bytes.push(page_bytes);
-        }
-        let last_page_bytes = per_page_bytes.last().copied();
-        Self {
-            pages: pages.into(),
-            live_pages: None,
-            len,
-            entry_bytes: total_entry_bytes,
-            page_bytes: Some(Arc::new(per_page_bytes)),
-            last_page_bytes,
-        }
+        builder.finish()
     }
 
     pub(super) fn len(&self) -> usize {
