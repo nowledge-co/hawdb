@@ -229,7 +229,10 @@ impl SearchIndex {
         let external_ids_stale = external_ids_deduped.saturating_sub(external_ids_mapped);
         Ok(SharedSearchEligibility {
             fence,
-            backing: SharedEligibilityBacking::Resident { ids },
+            backing: SharedEligibilityBacking::Resident {
+                ids,
+                external_ids_applied: external_ids.is_some(),
+            },
             construction_micros: u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
             resident_bytes,
             external_ids_input,
@@ -246,14 +249,20 @@ impl SearchIndex {
         &self,
         request: &SearchCandidateRequest,
         shared: &SharedSearchEligibility,
+        policy_epoch: Option<u64>,
         execution: VectorSearchExecutionOptions<'_>,
     ) -> Result<SearchCandidateOutput> {
-        let actual_fp = self.resident_snapshot_fingerprint(None);
+        let actual_fp = self.resident_snapshot_fingerprint(policy_epoch);
         if shared.fence.snapshot_fingerprint != actual_fp {
             return Err(HawDBError::Execution(format!(
                 "shared search eligibility snapshot consistency fence mismatch: prepared on {}, current snapshot is {}",
                 shared.fence.snapshot_fingerprint, actual_fp
             )));
+        }
+        if shared.fence.policy_epoch != policy_epoch {
+            return Err(HawDBError::Execution(
+                "shared search eligibility policy epoch mismatch".into(),
+            ));
         }
         if shared.fence.metadata_filters != request.metadata_filters {
             return Err(HawDBError::Execution(
@@ -266,18 +275,51 @@ impl SearchIndex {
             .with_typed_predicates(shared.fence.typed_predicates.clone());
         match &shared.backing {
             SharedEligibilityBacking::All(_) => {
-                self.try_search_typed_candidates_with_report_context(&typed_req, execution)
+                let mut out =
+                    self.try_search_typed_candidates_with_report_context(&typed_req, execution)?;
+                if out.result.candidate_set.policy_epoch != policy_epoch {
+                    out.result.candidate_set.policy_epoch = policy_epoch;
+                    let compression = effective_search_candidate_mode(request);
+                    let report = out.typed_predicate_report.clone();
+                    return SearchCandidateOutput::from_search_result_with_typed_report(
+                        request,
+                        compression,
+                        out.result,
+                        None,
+                        report,
+                    );
+                }
+                Ok(out)
             }
-            SharedEligibilityBacking::Resident { ids } => {
-                if shared.external_ids_input == 0 {
-                    self.try_search_typed_candidates_with_report_context(&typed_req, execution)
+            SharedEligibilityBacking::Resident {
+                ids,
+                external_ids_applied,
+            } => {
+                if !external_ids_applied {
+                    let mut out = self
+                        .try_search_typed_candidates_with_report_context(&typed_req, execution)?;
+                    if out.result.candidate_set.policy_epoch != policy_epoch {
+                        out.result.candidate_set.policy_epoch = policy_epoch;
+                        let compression = effective_search_candidate_mode(request);
+                        let report = out.typed_predicate_report.clone();
+                        return SearchCandidateOutput::from_search_result_with_typed_report(
+                            request,
+                            compression,
+                            out.result,
+                            None,
+                            report,
+                        );
+                    }
+                    Ok(out)
                 } else {
-                    // External IDs further narrow eligibility: retrieve over the full
+                    // External IDs further narrow eligibility (including an
+                    // explicitly empty semi-join set): retrieve over the full
                     // filtered set then retain only IDs admitted by `shared`.
                     let mut wide = request.clone();
                     wide.offset = 0;
                     wide.limit = self.documents.len().max(1);
-                    let wide_typed = wide.with_typed_predicates(shared.fence.typed_predicates.clone());
+                    let wide_typed =
+                        wide.with_typed_predicates(shared.fence.typed_predicates.clone());
                     let mut out = self
                         .try_search_typed_candidates_with_report_context(&wide_typed, execution)?;
                     out.result
@@ -285,11 +327,7 @@ impl SearchIndex {
                         .retain(|hit| ids.binary_search(&hit.id).is_ok());
                     let total_hits = out.result.hits.len();
                     let end = request.offset.saturating_add(request.limit);
-                    out.result.total_hits = total_hits;
-                    out.result.filtered_document_count = ids.len();
-                    out.result.truncated = total_hits > end;
-                    out.result.limit = request.limit;
-                    out.result.offset = request.offset;
+                    let truncated = total_hits > end;
                     let sliced: Vec<_> = out
                         .result
                         .hits
@@ -297,7 +335,56 @@ impl SearchIndex {
                         .skip(request.offset)
                         .take(request.limit)
                         .collect();
+                    let truncation_reason_codes = if truncated {
+                        vec![crate::SearchTruncationReasonCode::LimitExceeded]
+                    } else {
+                        Vec::new()
+                    };
+                    let truncation_reasons = if truncated {
+                        vec![format!(
+                            "search results truncated by offset {} and limit {} ({total_hits} total hits)",
+                            request.offset, request.limit
+                        )]
+                    } else {
+                        Vec::new()
+                    };
+                    let filtered_document_count = ids.len();
+                    let total_document_count = out.result.document_count;
+                    let empty_reason_codes = crate::search_empty_reason_codes(
+                        sliced.is_empty(),
+                        total_document_count,
+                        filtered_document_count,
+                        total_hits,
+                    );
+                    let empty_reasons = crate::search_empty_reasons(
+                        sliced.is_empty(),
+                        total_document_count,
+                        filtered_document_count,
+                        total_hits,
+                        crate::SearchPageWindow {
+                            offset: request.offset,
+                            limit: request.limit,
+                        },
+                        &truncation_reasons,
+                        &out.result.fallback_reasons,
+                    );
+                    out.result.total_hits = total_hits;
+                    out.result.filtered_document_count = filtered_document_count;
+                    out.result.truncated = truncated;
+                    out.result.truncation_reason_codes = truncation_reason_codes;
+                    out.result.truncation_reasons = truncation_reasons;
+                    out.result.empty_reason_codes = empty_reason_codes;
+                    out.result.empty_reasons = empty_reasons;
+                    out.result.limit = request.limit;
+                    out.result.offset = request.offset;
                     out.result.hits = sliced;
+                    out.result.candidate_set.representation =
+                        "shared_sorted_document_ids".to_string();
+                    out.result.candidate_set.cardinality = filtered_document_count;
+                    out.result.candidate_set.exact = true;
+                    out.result.candidate_set.policy_epoch = policy_epoch;
+                    out.result.candidate_set.filtered_out_count =
+                        total_document_count.saturating_sub(filtered_document_count);
                     let compression = effective_search_candidate_mode(request);
                     let report = out.typed_predicate_report.clone();
                     SearchCandidateOutput::from_search_result_with_typed_report(
@@ -501,14 +588,17 @@ impl SearchOutOfCoreReader {
         overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
         request: &SearchCandidateRequest,
         shared: &SharedSearchEligibility,
+        policy_epoch: Option<u64>,
         execution: VectorSearchExecutionOptions<'_>,
     ) -> Result<SearchCandidateOutput> {
         let compression = effective_search_candidate_mode(request);
         let execution = request.vector_execution_options(execution)?;
+        let mut options = query_options(request);
+        options.policy_epoch = policy_epoch;
         let typed = self.search_with_shared_eligibility_execution_options(
             overlay,
             request,
-            query_options(request),
+            options,
             shared,
             SearchOutOfCoreExecutionContext {
                 access_control: None,
@@ -533,15 +623,18 @@ impl SearchOutOfCoreReader {
         overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
         request: &SearchCandidateRequest,
         shared: &SharedSearchEligibility,
+        policy_epoch: Option<u64>,
         execution: VectorSearchExecutionOptions<'_>,
         permit: &hawdb_qos::RuntimePermit,
     ) -> Result<SearchCandidateOutput> {
         let compression = effective_search_candidate_mode(request);
         let execution = request.vector_execution_options(execution)?;
+        let mut options = query_options(request);
+        options.policy_epoch = policy_epoch;
         let typed = self.search_with_shared_eligibility_admitted(
             overlay,
             request,
-            query_options(request),
+            options,
             shared,
             SearchOutOfCoreExecutionContext {
                 access_control: None,
@@ -559,5 +652,153 @@ impl SearchOutOfCoreReader {
             Some(output.metrics),
             Some(report),
         )
+    }
+}
+
+#[cfg(all(test, feature = "full-text-search", feature = "vector-search"))]
+mod tests {
+    use super::*;
+    use crate::{SearchDocument, SearchEmptyReasonCode, TypedSearchPredicateSet};
+
+    fn test_resident_index() -> SearchIndex {
+        let mut index = SearchIndex::in_memory();
+        index.source_graph_commit_epoch = Some(5);
+        for (id, text, vec) in [
+            ("memory:doc_a", "alpha rust query", vec![1.0, 0.0, 0.0, 0.0]),
+            ("memory:doc_b", "alpha beta query", vec![0.8, 0.6, 0.0, 0.0]),
+        ] {
+            let mut metadata = BTreeMap::new();
+            metadata.insert("space_id".to_string(), "s1".to_string());
+            index
+                .upsert(SearchDocument {
+                    id: id.to_string(),
+                    title: id.to_string(),
+                    content: text.to_string(),
+                    embedding: Some(vec),
+                    metadata,
+                })
+                .expect("upsert resident doc");
+        }
+        index
+    }
+
+    #[test]
+    fn resident_shared_eligibility_distinguishes_none_from_explicitly_empty_external_ids() {
+        let index = test_resident_index();
+        let mut filters = BTreeMap::new();
+        filters.insert("space_id".to_string(), "s1".to_string());
+        let typed = TypedSearchPredicateSet::empty();
+
+        let unrestricted = index
+            .prepare_shared_eligibility(&filters, &typed, None, None, None)
+            .expect("prepare without external ids");
+        let empty_ext = ExternalEligibleIds::from_projection_ids(Vec::new());
+        let empty_semijoin = index
+            .prepare_shared_eligibility(&filters, &typed, Some(&empty_ext), None, None)
+            .expect("prepare with explicitly empty external ids");
+        assert_eq!(unrestricted.cardinality(), 2);
+        assert_eq!(empty_semijoin.cardinality(), 0);
+
+        let vec_req = SearchCandidateRequest::vector(vec![1.0, 0.0, 0.0, 0.0], 10)
+            .with_metadata_filters(filters.clone());
+        let bm25_req =
+            SearchCandidateRequest::text("alpha", 10).with_metadata_filters(filters.clone());
+
+        for req in [&vec_req, &bm25_req] {
+            let unrestricted_out = index
+                .try_search_with_shared_eligibility_context(
+                    req,
+                    &unrestricted,
+                    None,
+                    VectorSearchExecutionOptions::default(),
+                )
+                .expect("unrestricted resident search");
+            let unrestricted_res = unrestricted_out.accept_bounded();
+            assert_eq!(unrestricted_res.hits.len(), 2);
+            assert_eq!(unrestricted_res.total_hits, 2);
+            assert_eq!(unrestricted_res.filtered_document_count, 2);
+            assert_eq!(unrestricted_res.candidate_set.cardinality, 2);
+            assert_eq!(unrestricted_out.report().candidate_set.cardinality, 2);
+            assert_eq!(unrestricted_out.report().returned_hit_count, 2);
+
+            let empty_out = index
+                .try_search_with_shared_eligibility_context(
+                    req,
+                    &empty_semijoin,
+                    None,
+                    VectorSearchExecutionOptions::default(),
+                )
+                .expect("empty semi-join resident search");
+            let empty_res = empty_out.accept_bounded();
+            assert!(
+                empty_res.hits.is_empty(),
+                "empty semi-join must return 0 hits"
+            );
+            assert_eq!(empty_res.total_hits, 0);
+            assert_eq!(empty_res.filtered_document_count, 0);
+            assert!(!empty_res.truncated);
+            assert_eq!(
+                empty_res.empty_reason_codes,
+                vec![SearchEmptyReasonCode::MetadataFilterEmpty]
+            );
+            assert_eq!(empty_res.candidate_set.cardinality, 0);
+            assert_eq!(empty_res.candidate_set.filtered_out_count, 2);
+            assert_eq!(
+                empty_res.candidate_set.representation,
+                "shared_sorted_document_ids"
+            );
+            assert_eq!(empty_out.report().candidate_set.cardinality, 0);
+            assert_eq!(empty_out.report().candidate_set.filtered_out_count, 2);
+            assert_eq!(empty_out.report().returned_hit_count, 0);
+        }
+    }
+
+    #[test]
+    fn resident_shared_eligibility_reuses_matching_policy_epoch_and_rejects_mismatch() {
+        let index = test_resident_index();
+        let filters = BTreeMap::new();
+        let typed = TypedSearchPredicateSet::empty();
+
+        let shared = index
+            .prepare_shared_eligibility(&filters, &typed, None, Some(42), None)
+            .expect("prepare with policy epoch");
+        assert_eq!(shared.policy_epoch(), Some(42));
+
+        let vec_req = SearchCandidateRequest::vector(vec![1.0, 0.0, 0.0, 0.0], 10);
+        let bm25_req = SearchCandidateRequest::text("alpha", 10);
+
+        for req in [&vec_req, &bm25_req] {
+            let ok = index
+                .try_search_with_shared_eligibility_context(
+                    req,
+                    &shared,
+                    Some(42),
+                    VectorSearchExecutionOptions::default(),
+                )
+                .expect("matching policy epoch must succeed on same snapshot");
+            assert_eq!(ok.accept_bounded().hits.len(), 2);
+            assert_eq!(ok.accept_bounded().candidate_set.policy_epoch, Some(42));
+            assert_eq!(ok.report().candidate_set.policy_epoch, Some(42));
+
+            let err_none = index
+                .try_search_with_shared_eligibility_context(
+                    req,
+                    &shared,
+                    None,
+                    VectorSearchExecutionOptions::default(),
+                )
+                .expect_err("None policy epoch must fail closed against Some(42)");
+            assert!(err_none.to_string().contains("fence mismatch"));
+
+            let err_other = index
+                .try_search_with_shared_eligibility_context(
+                    req,
+                    &shared,
+                    Some(43),
+                    VectorSearchExecutionOptions::default(),
+                )
+                .expect_err("different policy epoch must fail closed");
+            assert!(err_other.to_string().contains("fence mismatch"));
+        }
     }
 }

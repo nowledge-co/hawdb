@@ -590,11 +590,12 @@ impl SearchIndexReadSnapshot {
         &self,
         request: &crate::candidate_evidence::SearchCandidateRequest,
         shared: &crate::candidate_evidence::SharedSearchEligibility,
+        policy_epoch: Option<u64>,
         execution: VectorSearchExecutionOptions<'_>,
     ) -> Result<crate::candidate_evidence::SearchCandidateOutput> {
         self.generation
             .index
-            .try_search_with_shared_eligibility_context(request, shared, execution)
+            .try_search_with_shared_eligibility_context(request, shared, policy_epoch, execution)
     }
 }
 

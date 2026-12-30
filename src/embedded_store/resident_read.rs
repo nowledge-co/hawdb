@@ -129,11 +129,12 @@ impl ResidentProjectionRef<'_> {
         &self,
         request: &SearchCandidateRequest,
         shared: &SharedSearchEligibility,
+        policy_epoch: Option<u64>,
         execution: VectorSearchExecutionOptions<'_>,
     ) -> Result<SearchCandidateOutput> {
         read_projection!(
             self,
-            try_search_with_shared_eligibility_context(request, shared, execution)
+            try_search_with_shared_eligibility_context(request, shared, policy_epoch, execution)
         )
     }
 }

@@ -114,7 +114,10 @@ pub(crate) enum SharedEligibilityBacking {
         total_cardinality: usize,
     },
     /// Resident in-memory pre-resolved sorted document IDs.
-    Resident { ids: Vec<String> },
+    Resident {
+        ids: Vec<String>,
+        external_ids_applied: bool,
+    },
 }
 
 /// Bounded sorted-ID eligibility set pinned to a single snapshot, policy epoch,
@@ -144,7 +147,7 @@ impl SharedSearchEligibility {
             SharedEligibilityBacking::OutOfCore {
                 total_cardinality, ..
             } => *total_cardinality,
-            SharedEligibilityBacking::Resident { ids } => ids.len(),
+            SharedEligibilityBacking::Resident { ids, .. } => ids.len(),
         }
     }
 

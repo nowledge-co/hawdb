@@ -7055,7 +7055,7 @@ fn bounded_positive_vector_top(
     Some(top)
 }
 
-fn search_empty_reason_codes(
+pub(crate) fn search_empty_reason_codes(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,
@@ -7077,12 +7077,12 @@ fn search_empty_reason_codes(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SearchPageWindow {
-    offset: usize,
-    limit: usize,
+pub(crate) struct SearchPageWindow {
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
 }
 
-fn search_empty_reasons(
+pub(crate) fn search_empty_reasons(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,

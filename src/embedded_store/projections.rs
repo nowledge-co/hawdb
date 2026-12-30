@@ -251,6 +251,7 @@ impl OutOfCoreSearchProjection {
         &self,
         request: &SearchCandidateRequest,
         shared: &SharedSearchEligibility,
+        policy_epoch: Option<u64>,
         vector_execution_options: VectorSearchExecutionOptions<'_>,
         permit: &RuntimePermit,
     ) -> Result<OutOfCoreSearchCandidateOutput> {
@@ -259,6 +260,7 @@ impl OutOfCoreSearchProjection {
                 self.pending_overlay.as_deref(),
                 request,
                 shared,
+                policy_epoch,
                 vector_execution_options,
                 permit,
             )
@@ -526,11 +528,13 @@ impl SearchProjection {
         &self,
         request: &SearchCandidateRequest,
         shared: &SharedSearchEligibility,
+        policy_epoch: Option<u64>,
         vector_execution_options: VectorSearchExecutionOptions<'_>,
     ) -> Result<SearchCandidateOutput> {
         self.index.try_search_with_shared_eligibility_context(
             request,
             shared,
+            policy_epoch,
             vector_execution_options,
         )
     }

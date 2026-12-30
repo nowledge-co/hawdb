@@ -745,13 +745,13 @@ impl<'a> EmbeddedReadSnapshot<'a> {
                     self.transaction.config().release_mapped_pages_after_search,
                 );
         let output = match self.external.projection {
-            Some(SearchProjectionRef::Resident(projection)) => {
-                projection.try_search_with_shared_eligibility_context(request, shared, execution)?
-            }
+            Some(SearchProjectionRef::Resident(projection)) => projection
+                .try_search_with_shared_eligibility_context(request, shared, None, execution)?,
             Some(SearchProjectionRef::OutOfCore(projection)) => projection
                 .search_candidates_with_shared_eligibility_admitted(
                     request,
                     shared,
+                    None,
                     execution,
                     self.permit,
                 )?,
