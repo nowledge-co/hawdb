@@ -6,7 +6,7 @@
 
 use super::corpus::{generate_hybrid_corpus, HybridCorpus, HybridDoc, HybridQuerySpec};
 use super::oracle::{
-    exact_agreement, exact_bm25_oracle, exact_vector_oracle, ndcg_at_k, recall_at_k,
+    exact_agreement, exact_bm25_oracle_over_corpus, exact_vector_oracle, ndcg_at_k, recall_at_k,
     true_underfill_deficit, weighted_rrf_oracle, OracleHit, RRF_K,
 };
 use super::sqlite_fixture::SqliteIdFixture;
@@ -129,7 +129,10 @@ pub struct PlanBenchmarkSummary {
     pub p95_ms: f64,
     pub p99_ms: f64,
     pub mean_ms: f64,
+    pub engine_p50_ms: f64,
+    pub engine_mean_ms: f64,
     pub host_or_sqlite_mean_ms: f64,
+    pub id_conversion_mean_ms: f64,
     pub recall_at_k: f64,
     pub ndcg_at_k: f64,
     pub exact_agreement_rate: f64,
@@ -255,8 +258,14 @@ fn projection_doc_id(kind: SearchProjectionKind, ext_id: &str) -> String {
 #[derive(Default)]
 struct RunSample {
     ids: Vec<String>,
+    /// End-to-end wall latency (including external SQLite query + ID-set
+    /// conversion + HawDB execution for the SQLite semi-join path).
     wall_ms: f64,
+    /// Pure HawDB engine latency excluding external SQLite query and ID-set
+    /// construction.
+    engine_ms: f64,
     host_or_sqlite_ms: f64,
+    id_conversion_ms: f64,
     diags: Vec<HybridExecutionDiagnostics>,
     extra_lookup_batches: u64,
     extra_hydration_docs: usize,
@@ -347,10 +356,13 @@ fn run_single_vector_plan(
         .into_iter()
         .filter_map(|h| h.external_id)
         .collect();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     RunSample {
         ids,
-        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        wall_ms: elapsed_ms,
+        engine_ms: elapsed_ms,
         host_or_sqlite_ms: 0.0,
+        id_conversion_ms: 0.0,
         diags: vec![diag],
         extra_lookup_batches: 0,
         extra_hydration_docs: 0,
@@ -460,10 +472,13 @@ fn run_mem_two_leg_4x_baseline(
     fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     fused.truncate(k);
 
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     RunSample {
         ids: fused.into_iter().map(|(id, _)| id).collect(),
-        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        wall_ms: elapsed_ms,
+        engine_ms: elapsed_ms,
         host_or_sqlite_ms: 0.0,
+        id_conversion_ms: 0.0,
         diags,
         extra_lookup_batches: extra_batches,
         extra_hydration_docs: extra_docs,
@@ -520,10 +535,13 @@ fn run_hawdb_single_hybrid(
     } else {
         (raw.into_iter().take(k).map(|(id, _)| id).collect(), 0, 0, 0)
     };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     RunSample {
         ids,
-        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        wall_ms: elapsed_ms,
+        engine_ms: elapsed_ms,
         host_or_sqlite_ms: 0.0,
+        id_conversion_ms: 0.0,
         diags: vec![diag],
         extra_lookup_batches: batches,
         extra_hydration_docs: docs,
@@ -541,20 +559,27 @@ fn run_external_sqlite_hybrid(
     k: usize,
     exact: bool,
 ) -> RunSample {
+    let t_total = Instant::now();
     let space = q.space_id.as_deref().unwrap_or("space_broad");
     let min_imp = q.residual_min_importance.unwrap_or(0);
     let min_ts = q.min_created_at.unwrap_or(0);
     let (eligible_ids, sqlite_ms) = sqlite
         .query_memory_eligible_ids(space, min_imp, min_ts, q.residual_require_semantic)
         .expect("sqlite eligible query");
+    let t_conv = Instant::now();
     let eligible_set: HashSet<String> = eligible_ids.into_iter().collect();
+    let id_conversion_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
 
-    let t0 = Instant::now();
+    let t_engine = Instant::now();
     if eligible_set.is_empty() {
+        let engine_ms = t_engine.elapsed().as_secs_f64() * 1000.0;
+        let wall_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         return RunSample {
             ids: Vec::new(),
-            wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            host_or_sqlite_ms: sqlite_ms,
+            wall_ms,
+            engine_ms,
+            host_or_sqlite_ms: sqlite_ms + id_conversion_ms,
+            id_conversion_ms,
             diags: Vec::new(),
             extra_lookup_batches: 0,
             extra_hydration_docs: 0,
@@ -589,10 +614,14 @@ fn run_external_sqlite_hybrid(
         .filter(|id| eligible_set.contains(id))
         .take(k)
         .collect();
+    let engine_ms = t_engine.elapsed().as_secs_f64() * 1000.0;
+    let wall_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     RunSample {
         ids,
-        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        host_or_sqlite_ms: sqlite_ms,
+        wall_ms,
+        engine_ms,
+        host_or_sqlite_ms: sqlite_ms + id_conversion_ms,
+        id_conversion_ms,
         diags: vec![diag],
         extra_lookup_batches: 0,
         extra_hydration_docs: 0,
@@ -611,11 +640,13 @@ fn compute_oracle(corpus: &HybridCorpus, q: &HybridQuerySpec, is_hybrid: bool) -
     if !is_hybrid {
         return vec_oracle;
     }
-    let text_pairs: Vec<(&str, &str)> = eligible
+    let full_text_corpus: Vec<(&str, &str)> = corpus
+        .docs
         .iter()
         .map(|d| (d.doc_id.as_str(), d.text.as_str()))
         .collect();
-    let txt_oracle = exact_bm25_oracle(&q.query_text, &text_pairs);
+    let eligible_ids: HashSet<&str> = eligible.iter().map(|d| d.doc_id.as_str()).collect();
+    let txt_oracle = exact_bm25_oracle_over_corpus(&q.query_text, &full_text_corpus, &eligible_ids);
     weighted_rrf_oracle(&vec_oracle, &txt_oracle, 0.6, 0.4)
 }
 
@@ -632,7 +663,11 @@ fn summarize_plan(
     let mut lats: Vec<f64> = samples.iter().map(|s| s.wall_ms).collect();
     lats.sort_by(|a, b| a.total_cmp(b));
     let mean_ms = lats.iter().sum::<f64>() / n;
+    let mut engine_lats: Vec<f64> = samples.iter().map(|s| s.engine_ms).collect();
+    engine_lats.sort_by(|a, b| a.total_cmp(b));
+    let engine_mean_ms = engine_lats.iter().sum::<f64>() / n;
     let host_mean_ms = samples.iter().map(|s| s.host_or_sqlite_ms).sum::<f64>() / n;
+    let id_conversion_mean_ms = samples.iter().map(|s| s.id_conversion_ms).sum::<f64>() / n;
 
     let mut recalls = 0.0;
     let mut ndcgs = 0.0;
@@ -712,7 +747,10 @@ fn summarize_plan(
         p95_ms: r3(pct(&lats, 0.95)),
         p99_ms: r3(pct(&lats, 0.99)),
         mean_ms: r3(mean_ms),
+        engine_p50_ms: r3(pct(&engine_lats, 0.50)),
+        engine_mean_ms: r3(engine_mean_ms),
         host_or_sqlite_mean_ms: r3(host_mean_ms),
+        id_conversion_mean_ms: r3(id_conversion_mean_ms),
         recall_at_k: r4(recalls / n),
         ndcg_at_k: r4(ndcgs / n),
         exact_agreement_rate: r4(exact_agrees as f64 / n),
@@ -1217,5 +1255,118 @@ mod tests {
             assert_eq!(summary.true_underfill_rate, 0.0, "{summary:?}");
             assert!(summary.diagnostics.avg_distance_evaluations > 0.0);
         }
+        // SQLite semi-join end-to-end wall timing must include external query + ID conversion
+        // while keeping pure HawDB engine timing separate.
+        for summary in out
+            .plans
+            .iter()
+            .filter(|p| p.plan.starts_with("sqlite_semijoin_"))
+        {
+            assert!(
+                summary.mean_ms >= summary.engine_mean_ms,
+                "end-to-end mean_ms must cover engine_mean_ms: {summary:?}"
+            );
+            assert!(
+                summary.host_or_sqlite_mean_ms >= summary.id_conversion_mean_ms,
+                "host_or_sqlite_mean_ms must cover id_conversion_mean_ms: {summary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ooc_hybrid_exact_matches_full_corpus_bm25_oracle_when_ineligible_docs_shift_idf() {
+        hawdb_binding_zstd::install();
+        let dir = ExclusiveRunDir::create_under(&std::env::temp_dir()).expect("temp dir");
+        let search_dir = dir.path().join("search");
+        std::fs::create_dir(&search_dir).expect("create search dir");
+        let vec_shared = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let mut raw_docs: Vec<(String, String, bool)> = vec![
+            ("doc_a".to_string(), "alpha".to_string(), true),
+            ("doc_b".to_string(), "beta".to_string(), true),
+        ];
+        for i in 0..24 {
+            raw_docs.push((format!("ineligible_{i:02}"), "alpha".to_string(), false));
+        }
+
+        let mut docs: Vec<SearchDocument> = raw_docs
+            .iter()
+            .map(|(id, text, eligible)| {
+                let mut metadata = BTreeMap::new();
+                metadata.insert(
+                    "space_id".to_string(),
+                    if *eligible {
+                        "target".to_string()
+                    } else {
+                        "other".to_string()
+                    },
+                );
+                hawdb::SearchProjectionRow {
+                    kind: SearchProjectionKind::Memory,
+                    external_id: id.clone(),
+                    title: String::new(),
+                    body: text.clone(),
+                    embedding: Some(vec_shared.clone()),
+                    source_id: None,
+                    metadata,
+                }
+                .into_document()
+            })
+            .collect();
+        docs.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &search_dir,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .expect("writer")
+        .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in docs {
+            writer.push(doc).expect("push doc");
+        }
+        writer.finish().expect("finish");
+
+        let handle = open_handle(dir.path(), &search_dir);
+        let mut filters = BTreeMap::new();
+        filters.insert("kind".to_string(), "memory".to_string());
+        filters.insert("space_id".to_string(), "target".to_string());
+        // Use text_weight > vector_weight with identical vectors so BM25 IDF decides order.
+        let req = SearchCandidateRequest::hybrid("alpha beta", vec_shared.clone(), 2)
+            .with_metadata_filters(filters)
+            .with_fusion_weights(SearchFusionWeights {
+                vector_weight: 0.4,
+                text_weight: 0.6,
+            })
+            .with_exact_vector_search();
+        let actual_ids: Vec<String> = handle
+            .with_bounded_read_snapshot(default_snapshot_budget(), |snapshot| {
+                let out = snapshot.search_candidates_with_report(&req)?;
+                Ok(out
+                    .into_bounded()
+                    .result
+                    .hits
+                    .into_iter()
+                    .filter_map(|h| h.external_id)
+                    .collect())
+            })
+            .expect("hybrid query");
+
+        let full_text: Vec<(&str, &str)> = raw_docs
+            .iter()
+            .map(|(id, text, _)| (id.as_str(), text.as_str()))
+            .collect();
+        let eligible_ids: HashSet<&str> = ["doc_a", "doc_b"].into_iter().collect();
+        let vec_oracle = exact_vector_oracle(
+            &vec_shared,
+            [
+                ("doc_a", vec_shared.as_slice()),
+                ("doc_b", vec_shared.as_slice()),
+            ],
+        );
+        let txt_oracle = exact_bm25_oracle_over_corpus("alpha beta", &full_text, &eligible_ids);
+        let fused_oracle = weighted_rrf_oracle(&vec_oracle, &txt_oracle, 0.4, 0.6);
+
+        assert_eq!(actual_ids, vec!["doc_b".to_string(), "doc_a".to_string()]);
+        assert_eq!(recall_at_k(&actual_ids, &fused_oracle, 2), 1.0);
+        assert!(exact_agreement(&actual_ids, &fused_oracle, 2));
     }
 }

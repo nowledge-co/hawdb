@@ -82,10 +82,15 @@ fn tokenize_oracle(text: &str) -> Vec<String> {
     out
 }
 
-/// Exhaustive Okapi BM25 (`k1 = 1.2`, `b = 0.75`) over an eligible
-/// `(doc_id, text)` set. Uses corpus-wide DF/avgdl when `corpus_stats` is
-/// supplied, or eligible-set stats otherwise.
-pub fn exact_bm25_oracle<'a>(query_text: &str, eligible: &[(&'a str, &'a str)]) -> Vec<OracleHit> {
+/// Exhaustive Okapi BM25 (`k1 = 1.2`, `b = 0.75`) where corpus statistics
+/// (`N`, `DF`, `avgdl`) are computed over the entire indexed `full_corpus`
+/// (matching HawDB out-of-core lexical scoring over the pinned live corpus)
+/// while candidate emission is restricted to `eligible_ids`.
+pub fn exact_bm25_oracle_over_corpus<'a>(
+    query_text: &str,
+    full_corpus: &[(&'a str, &'a str)],
+    eligible_ids: &HashSet<&str>,
+) -> Vec<OracleHit> {
     let query_terms: Vec<String> = {
         let mut seen = HashSet::new();
         tokenize_oracle(query_text)
@@ -93,17 +98,17 @@ pub fn exact_bm25_oracle<'a>(query_text: &str, eligible: &[(&'a str, &'a str)]) 
             .filter(|t| seen.insert(t.clone()))
             .collect()
     };
-    if query_terms.is_empty() || eligible.is_empty() {
+    if query_terms.is_empty() || full_corpus.is_empty() || eligible_ids.is_empty() {
         return Vec::new();
     }
     let query_set: HashSet<&str> = query_terms.iter().map(String::as_str).collect();
-    let n = eligible.len() as f64;
+    let n = full_corpus.len() as f64;
     let mut df: HashMap<String, usize> = HashMap::new();
-    let mut doc_tfs: Vec<(&str, usize, HashMap<String, usize>)> =
-        Vec::with_capacity(eligible.len());
+    let mut eligible_tfs: Vec<(&str, usize, HashMap<String, usize>)> =
+        Vec::with_capacity(eligible_ids.len().min(full_corpus.len()));
     let mut total_len = 0usize;
 
-    for &(id, text) in eligible {
+    for &(id, text) in full_corpus {
         let toks = tokenize_oracle(text);
         let len = toks.len();
         total_len += len;
@@ -116,17 +121,16 @@ pub fn exact_bm25_oracle<'a>(query_text: &str, eligible: &[(&'a str, &'a str)]) 
         for term in tf.keys() {
             *df.entry(term.clone()).or_insert(0) += 1;
         }
-        doc_tfs.push((id, len, tf));
+        if eligible_ids.contains(id) && !tf.is_empty() {
+            eligible_tfs.push((id, len, tf));
+        }
     }
 
     let avgdl = (total_len as f64 / n).max(1.0);
     let k1 = 1.2_f64;
     let b = 0.75_f64;
-    let mut hits = Vec::new();
-    for (id, len, tf) in doc_tfs {
-        if tf.is_empty() {
-            continue;
-        }
+    let mut hits = Vec::with_capacity(eligible_tfs.len());
+    for (id, len, tf) in eligible_tfs {
         let mut score = 0.0_f64;
         for (term, freq) in tf {
             let doc_freq = *df.get(&term).unwrap_or(&0) as f64;
@@ -144,6 +148,13 @@ pub fn exact_bm25_oracle<'a>(query_text: &str, eligible: &[(&'a str, &'a str)]) 
     }
     hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     hits
+}
+
+/// Exhaustive Okapi BM25 (`k1 = 1.2`, `b = 0.75`) when every document in
+/// `docs` is both indexed and eligible.
+pub fn exact_bm25_oracle<'a>(query_text: &str, docs: &[(&'a str, &'a str)]) -> Vec<OracleHit> {
+    let eligible_ids: HashSet<&str> = docs.iter().map(|&(id, _)| id).collect();
+    exact_bm25_oracle_over_corpus(query_text, docs, &eligible_ids)
 }
 
 /// Complete weighted Reciprocal Rank Fusion over two exhaustively ranked lists.
@@ -330,5 +341,47 @@ mod tests {
         let actual = vec!["both".to_string(), "v_only".to_string()];
         assert_eq!(recall_at_k(&actual, &fused, 2), 1.0);
         assert!((ndcg_at_k(&actual, &fused, 2) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bm25_oracle_uses_full_indexed_corpus_idf_with_equal_vector_contributions() {
+        let mut full_docs: Vec<(String, String)> = vec![
+            ("doc_a".to_string(), "alpha".to_string()),
+            ("doc_b".to_string(), "beta".to_string()),
+        ];
+        for i in 0..40 {
+            full_docs.push((format!("ineligible_{i:02}"), "alpha".to_string()));
+        }
+        let full_refs: Vec<(&str, &str)> = full_docs
+            .iter()
+            .map(|(id, text)| (id.as_str(), text.as_str()))
+            .collect();
+        let eligible_ids: HashSet<&str> = ["doc_a", "doc_b"].into_iter().collect();
+
+        // Subset-only BM25 ties doc_a and doc_b (breaking ties by ID -> doc_a first).
+        let subset_bm25 = exact_bm25_oracle("alpha beta", &[("doc_a", "alpha"), ("doc_b", "beta")]);
+        assert_eq!(subset_bm25[0].id, "doc_a");
+        assert!((subset_bm25[0].score - subset_bm25[1].score).abs() < 1e-12);
+
+        // Full-corpus BM25 gives strictly higher global IDF to "beta" -> doc_b wins.
+        let corpus_bm25 = exact_bm25_oracle_over_corpus("alpha beta", &full_refs, &eligible_ids);
+        assert_eq!(
+            corpus_bm25
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["doc_b", "doc_a"]
+        );
+        assert!(corpus_bm25[0].score > corpus_bm25[1].score);
+
+        // With equal vector contributions, weighted RRF must also rank doc_b before doc_a
+        // once vector ties are broken consistently or weighted strictly by text rank.
+        let q = [1.0_f32, 0.0, 0.0, 0.0];
+        let v = [1.0_f32, 0.0, 0.0, 0.0];
+        let vec_ranked = exact_vector_oracle(&q, [("doc_a", &v[..]), ("doc_b", &v[..])]);
+        // Equal vector score means vec_ranked has [doc_a, doc_b]; with 0.4 vector / 0.6 text
+        // or equal 0.5/0.5 weights, doc_b's higher BM25 rank lifts it strictly above subset tie.
+        let fused_text_heavy = weighted_rrf_oracle(&vec_ranked, &corpus_bm25, 0.4, 0.6);
+        assert_eq!(fused_text_heavy[0].id, "doc_b");
     }
 }
