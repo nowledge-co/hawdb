@@ -175,6 +175,23 @@ where
         }
     }
 
+    /// Look up an entry without mutating LFU frequency, access recency, or
+    /// hit/miss statistics (for auxiliary metadata such as observability
+    /// identity slots).
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if self.max_entries == Some(0)
+            || self.max_bytes == Some(0)
+            || self.max_entry_bytes == Some(0)
+        {
+            return None;
+        }
+        self.entries.get(key).map(|entry| &entry.value)
+    }
+
     pub fn get<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -720,6 +737,30 @@ mod tests {
         assert!(stats.hits > 0);
         assert!(stats.evictions > 0);
         assert!(stats.memory_pressure_events > 0);
+    }
+
+    #[test]
+    fn lfu_cache_peek_preserves_frequency_recency_eviction_order_and_stats() {
+        let mut cache: LfuCache<String, usize> = LfuCache::new(Some(2));
+        cache.insert("older".to_owned(), 1);
+        cache.insert("newer".to_owned(), 2);
+        let stats_before = cache.stats();
+
+        // Peeking "older" must not bump its frequency, recency, or stats, so
+        // inserting a third entry still evicts "older" rather than "newer".
+        assert_eq!(cache.peek("older"), Some(&1));
+        assert_eq!(cache.peek("missing"), None);
+        assert_eq!(cache.stats(), stats_before);
+
+        cache.insert("third".to_owned(), 3);
+        assert_eq!(cache.peek("older"), None);
+        assert_eq!(cache.peek("newer"), Some(&2));
+        assert_eq!(cache.peek("third"), Some(&3));
+
+        // Disabled cache returns None from peek.
+        let mut disabled: LfuCache<String, usize> = LfuCache::new(Some(0));
+        disabled.insert("ignored".to_owned(), 1);
+        assert_eq!(disabled.peek("ignored"), None);
     }
 
     #[test]
