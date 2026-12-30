@@ -23,7 +23,8 @@ use crate::binding::{
     map_memory_bytes, Binding,
 };
 use crate::expression::{
-    prepare_borrowed_projection, PreparedProjectionExpressions, ProjectedValue,
+    prepare_borrowed_projection, PreparedProjectionExpressions, PreparedProjectionValues,
+    ProjectedValue,
 };
 use crate::pipeline::{
     runtime_checkpoint, BatchControl, BatchExecutionContext, BindingBatch, BindingBatchSource,
@@ -878,9 +879,7 @@ pub(crate) fn stream_projection_batches_with_slot_policy(
                 let mut bytes = projected_graph_binding_memory_bytes(
                     &binding,
                     live_slots,
-                    values
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_ref())),
+                    values.iter().map(|(name, value)| (name, value.as_ref())),
                 );
                 if bytes <= context.memory.batch_payload_bytes.get()
                     && projected.would_exceed_payload(bytes)
@@ -899,9 +898,7 @@ pub(crate) fn stream_projection_batches_with_slot_policy(
                     bytes = projected_graph_binding_memory_bytes(
                         &binding,
                         live_slots,
-                        values
-                            .iter()
-                            .map(|(name, value)| (name.as_str(), value.as_ref())),
+                        values.iter().map(|(name, value)| (name, value.as_ref())),
                     );
                 }
                 if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
@@ -1282,7 +1279,7 @@ enum ProjectedSource {
 /// with it (#1615). The output values, and so the admitted row bytes, are
 /// identical to copying every value.
 fn claim_projection_values(
-    values: BTreeMap<String, ProjectedValue<'_>>,
+    values: PreparedProjectionValues<'_>,
     input: &BTreeMap<String, Value>,
 ) -> Vec<(String, ProjectedSource)> {
     // Inline scalars cost the same to copy as to move.
@@ -1303,7 +1300,7 @@ fn claim_projection_values(
     };
     let mut claimed = Vec::new();
     values
-        .into_iter()
+        .into_pairs()
         .map(|(name, value)| {
             // A value is an input column itself only when it borrows that
             // column's own slot; a value nested inside a column, or a computed
@@ -1324,7 +1321,7 @@ fn claim_projection_values(
                 }
                 None => ProjectedSource::Owned(value.into_owned()),
             };
-            (name, source)
+            (name.into_owned(), source)
         })
         .collect()
 }
@@ -1409,7 +1406,7 @@ fn prepare_projection_values<'a>(
     context: BatchExecutionContext<'a>,
     working: &QueryMemoryAccount,
     prepared: &'a PreparedProjectionExpressions<'a>,
-) -> Result<(BTreeMap<String, ProjectedValue<'a>>, QueryMemoryLease)> {
+) -> Result<(PreparedProjectionValues<'a>, QueryMemoryLease)> {
     let graph = context.expression_graph();
     prepare_borrowed_projection(
         items,
