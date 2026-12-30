@@ -5788,6 +5788,17 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
         ..hawdb_executor::ExecutionMemoryConfig::default()
     };
 
+    // Compact 24 B `RelationalSortRecord` entries (#2341) allow 256 single-table
+    // scalar rows to fit inside the shared 16 KiB budget; use a tighter
+    // dedicated sort budget so this integration test continues to exercise real
+    // external spilling through `TopNExec` while leaving `memory` unchanged for
+    // the join, distinct, aggregate, and cancellation checks below.
+    let sort_memory = hawdb_executor::ExecutionMemoryConfig {
+        blocking_operator_bytes: std::num::NonZeroUsize::new(4 * 1_024)
+            .expect("non-zero blocking sort memory"),
+        ..memory.clone()
+    };
+
     let sorted = execute_relational_query_sql_with_runtime(
         "SELECT id FROM spill_rows ORDER BY value ASC, id ASC",
         &[],
@@ -5797,7 +5808,7 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
             RelationalRowReadMode::CanonicalMemory,
         ),
         limits,
-        &memory,
+        &sort_memory,
         None,
     )
     .expect("spill-backed relational sort");
@@ -5921,8 +5932,9 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
         .iter()
         .any(|report| report.operator == "RelationalAggregateExec" && report.spill_run_count == 0));
 
-    // High-cardinality GROUP BY (256 distinct keys under a 16 KiB budget)
-    // overflows the in-memory hash table and falls back cleanly to spill-backed SortExec.
+    // High-cardinality GROUP BY (256 distinct keys under the tighter sort
+    // budget) overflows the in-memory hash table and falls back cleanly to
+    // spill-backed SortExec even with compact 24 B `RelationalSortRecord`s.
     let spilled_grouped = execute_relational_query_sql_with_runtime(
         "SELECT id, COUNT(*) AS item_count FROM spill_rows GROUP BY id",
         &[],
@@ -5932,7 +5944,7 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
             RelationalRowReadMode::CanonicalMemory,
         ),
         limits,
-        &memory,
+        &sort_memory,
         None,
     )
     .expect("spill-backed grouped relational aggregate");
@@ -5989,7 +6001,7 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
             RelationalRowReadMode::CanonicalMemory,
         ),
         limits,
-        &memory,
+        &sort_memory,
         None,
     )
     .expect("EXPLAIN ANALYZE must expose measured spill evidence");
