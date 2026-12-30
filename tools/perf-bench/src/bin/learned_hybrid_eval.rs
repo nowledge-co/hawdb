@@ -2,20 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Offline evaluation of a learned hybrid vector plan selector against an
-//! analytical cost baseline over **real measured HawDB out-of-core forced-plan
-//! traces** under time, unseen-dataset, unseen-query-family, missing-feature,
-//! and out-of-distribution scale drift (#2968).
+//! analytical cost baseline over **real measured HawDB out-of-core request
+//! strategy traces** under time, unseen-dataset, unseen-query-family,
+//! missing-feature, and out-of-distribution scale drift (#2968).
 //!
-//! Each trace executes three real legal plans directly on HawDB's out-of-core
-//! search projection (`SearchOutOfCoreReader` with DiskANN + raw Float32
-//! vectors):
-//!   1. `ExactPrefilter`: `SearchCandidateRequest::vector(...).with_exact_vector_search()`
+//! Each trace executes three real legal **request strategies** directly on
+//! HawDB's out-of-core search projection (`SearchOutOfCoreReader` with DiskANN
+//! and raw Float32 vectors), rotating their execution order across queries
+//! (`exact -> filtered -> postfilter`, `filtered -> postfilter -> exact`,
+//! `postfilter -> exact -> filtered`) to detect cache-order bias:
+//!   1. `exact_prefilter_request`: `SearchCandidateRequest::vector(...).with_exact_vector_search()`
 //!      (also serves as the independent exhaustive reference oracle for recall
 //!      and underfill).
-//!   2. `FilteredDiskAnn`: `SearchCandidateRequest::vector(...)` with metadata
-//!      filter pushdown through DiskANN.
-//!   3. `VectorFirstPostfilter`: unfiltered DiskANN top-window retrieval
-//!      followed by host-side eligible-ID membership filtering.
+//!   2. `filtered_diskann_request`: ordinary `SearchCandidateRequest::vector(...)`
+//!      with metadata filter pushdown through DiskANN. Because DiskANN can
+//!      switch to adaptive exact completion on small eligible domains or fall
+//!      back under resource/runtime guards, every sample records the executed
+//!      backend, fallback reason codes, and
+//!      `candidate_scan_adaptive_exact_scan_count` from
+//!      `HybridExecutionDiagnostics`, and the report explicitly separates pure
+//!      graph traversal from adaptive-exact/mixed samples.
+//!   3. `vector_first_postfilter_request`: ordinary unfiltered DiskANN
+//!      top-window retrieval followed by host-side eligible-ID membership
+//!      filtering (also recording backend, fallback reasons, and adaptive exact
+//!      completion count per sample).
 //!
 //! Legality uses only planning-time engine capabilities (`exact_requested`,
 //! `raw_vectors_available`, `diskann_available`) and NEVER leaks ground-truth
@@ -63,15 +73,109 @@ impl PlanKind {
             Self::VectorFirstPostfilter => 2,
         }
     }
+
+    fn strategy_label(self) -> &'static str {
+        match self {
+            Self::ExactPrefilter => "exact_prefilter_request",
+            Self::FilteredDiskAnn => "filtered_diskann_request",
+            Self::VectorFirstPostfilter => "vector_first_postfilter_request",
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ExecutionOrder {
+    Exact,
+    Filtered,
+    Postfilter,
+}
+
+impl ExecutionOrder {
+    const ALL: [Self; 3] = [Self::Exact, Self::Filtered, Self::Postfilter];
+
+    fn for_index(query_idx: usize) -> Self {
+        Self::ALL[query_idx % Self::ALL.len()]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "exact_first",
+            Self::Filtered => "filtered_first",
+            Self::Postfilter => "postfilter_first",
+        }
+    }
+
+    fn sequence(self) -> [PlanKind; 3] {
+        match self {
+            Self::Exact => [
+                PlanKind::ExactPrefilter,
+                PlanKind::FilteredDiskAnn,
+                PlanKind::VectorFirstPostfilter,
+            ],
+            Self::Filtered => [
+                PlanKind::FilteredDiskAnn,
+                PlanKind::VectorFirstPostfilter,
+                PlanKind::ExactPrefilter,
+            ],
+            Self::Postfilter => [
+                PlanKind::VectorFirstPostfilter,
+                PlanKind::ExactPrefilter,
+                PlanKind::FilteredDiskAnn,
+            ],
+        }
+    }
+}
+
+/// Actual runtime execution path evidence captured per sample from
+/// `SearchCandidateOutput::execution_diagnostics()` and `report()`.
+#[derive(Debug, Clone, Default, Serialize)]
+struct ExecutedPathEvidence {
+    executed_backend: String,
+    classified_path: String,
+    fallback_reasons: Vec<String>,
+    candidate_scan_adaptive_exact_scan_count: usize,
+}
+
+impl ExecutedPathEvidence {
+    fn from_output(out: &hawdb::SearchCandidateOutput) -> Self {
+        let diag = out.execution_diagnostics();
+        let executed_backend = out
+            .report()
+            .retriever_backends
+            .get("vector")
+            .cloned()
+            .unwrap_or_else(|| "none".to_string());
+        let classified_path = diag
+            .chosen_vector_path
+            .unwrap_or_else(|| "none".to_string());
+        Self {
+            executed_backend,
+            classified_path,
+            fallback_reasons: diag.fallback_reason_codes,
+            candidate_scan_adaptive_exact_scan_count: diag.vector_adaptive_exact_scan_count,
+        }
+    }
+
+    fn is_pure_diskann_graph(&self) -> bool {
+        self.classified_path == "filtered_diskann"
+            && self.candidate_scan_adaptive_exact_scan_count == 0
+            && self.fallback_reasons.is_empty()
+    }
+
+    fn used_adaptive_exact_completion(&self) -> bool {
+        self.candidate_scan_adaptive_exact_scan_count > 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct PlanOutcome {
     plan: PlanKind,
     legal: bool,
     latency_ms: f64,
     recall: f64,
     underfill: bool,
+    execution: ExecutedPathEvidence,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +183,7 @@ struct TraceSample {
     time_epoch: u32,
     dataset: &'static str,
     query_family: &'static str,
+    execution_order: ExecutionOrder,
     total_docs: usize,
     eligible_docs: usize,
     dimension: usize,
@@ -514,19 +619,28 @@ impl MeasuredCorpus {
             let mut metadata = BTreeMap::new();
 
             // Independent predicates across clusters:
+            // `f_small_adaptive` (10% of docs, ~320-360 eligible) sits strictly
+            // inside DiskANN's small-domain adaptive-exact regime
+            // (`beam / 16 < eligible <= beam * max_degree / 3`), serving as the
+            // deterministic adaptive-completion control.
+            // `f_broad` (90% of docs, >=2,880 eligible) sits strictly above the
+            // small-domain cap (`~2,730` for default beam=256, max_degree=32),
+            // exercising pure DiskANN graph traversal.
+            let small_adapt_val = if i.is_multiple_of(10) { "yes" } else { "no" };
             let sel_val = if i.is_multiple_of(20) { "yes" } else { "no" };
             let med_val = if (i % 10) < 3 { "yes" } else { "no" };
-            let broad_val = if (i % 5) != 0 { "yes" } else { "no" };
-            // Correlated predicate: matches cluster 0 heavily (~100% locally) + small noise.
+            let broad_val = if !i.is_multiple_of(10) { "yes" } else { "no" };
+            // Correlated predicate: matches cluster 0 heavily (~100% locally).
             let corr_val = if cluster == 0 { "yes" } else { "no" };
             // Anti-correlated predicate: NEVER matches cluster 0 (0% locally!),
-            // matches distant clusters 1..3 (~25-30% globally).
+            // matches distant clusters 1..2 (~25% globally).
             let anti_val = if cluster == 1 || cluster == 2 {
                 "yes"
             } else {
                 "no"
             };
 
+            metadata.insert("f_small_adaptive".to_string(), small_adapt_val.to_string());
             metadata.insert("f_sel".to_string(), sel_val.to_string());
             metadata.insert("f_med".to_string(), med_val.to_string());
             metadata.insert("f_broad".to_string(), broad_val.to_string());
@@ -534,6 +648,7 @@ impl MeasuredCorpus {
             metadata.insert("f_anti".to_string(), anti_val.to_string());
 
             for (k, v) in [
+                ("f_small_adaptive", small_adapt_val),
                 ("f_sel", sel_val),
                 ("f_med", med_val),
                 ("f_broad", broad_val),
@@ -605,10 +720,11 @@ struct QuerySpec {
     allow_local_feature: bool,
 }
 
-fn measure_forced_plans_on_snapshot(
+fn measure_request_strategies_on_snapshot(
     snapshot: &mut EmbeddedReadSnapshot<'_>,
     corpus: &MeasuredCorpus,
     spec: &QuerySpec,
+    execution_order: ExecutionOrder,
     prior_local_pass_rate: Option<f64>,
 ) -> (TraceSample, f64) {
     let eligible_set = corpus
@@ -620,66 +736,89 @@ fn measure_forced_plans_on_snapshot(
     filters.insert("kind".to_string(), "memory".to_string());
     filters.insert(spec.filter_key.to_string(), "yes".to_string());
 
-    // 1. Real forced ExactPrefilter (also serves as independent exhaustive oracle).
     let exact_req = SearchCandidateRequest::vector(spec.query_vec.clone(), spec.top_k)
         .with_metadata_filters(filters.clone())
         .with_exact_vector_search();
-    let t0 = Instant::now();
-    let exact_out = snapshot
-        .search_candidates_with_report(&exact_req)
-        .expect("exact prefilter search");
-    let exact_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let exact_ids: Vec<String> = exact_out
-        .into_bounded()
-        .result
-        .hits
-        .into_iter()
-        .filter_map(|h| h.external_id)
-        .collect();
-    let oracle_set: HashSet<&str> = exact_ids.iter().map(String::as_str).collect();
-    let target_hits = exact_ids.len().min(spec.top_k);
-
-    // 2. Real forced FilteredDiskAnn.
     let diskann_req = SearchCandidateRequest::vector(spec.query_vec.clone(), spec.top_k)
         .with_metadata_filters(filters);
-    let t1 = Instant::now();
-    let diskann_out = snapshot
-        .search_candidates_with_report(&diskann_req)
-        .expect("filtered diskann search");
-    let diskann_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let diskann_ids: Vec<String> = diskann_out
-        .into_bounded()
-        .result
-        .hits
-        .into_iter()
-        .filter_map(|h| h.external_id)
-        .collect();
-    let diskann_recall = compute_recall(&diskann_ids, &oracle_set, target_hits);
-    let diskann_underfill = diskann_ids.len() < target_hits;
-
-    // 3. Real forced VectorFirstPostfilter (unfiltered DiskANN bounded window +
-    //    host-side membership filtering against the eligible ID set).
     let vf_window = spec.top_k.saturating_mul(4).max(32);
     let vf_req = SearchCandidateRequest::vector(spec.query_vec.clone(), vf_window);
-    let t2 = Instant::now();
-    let vf_out = snapshot
-        .search_candidates_with_report(&vf_req)
-        .expect("vector-first unfiltered diskann search");
-    let vf_raw_ids: Vec<String> = vf_out
-        .into_bounded()
-        .result
-        .hits
-        .into_iter()
-        .filter_map(|h| h.external_id)
-        .collect();
-    let vf_probed = vf_raw_ids.len().max(1);
-    let vf_surviving: Vec<String> = vf_raw_ids
-        .into_iter()
-        .filter(|id| eligible_set.contains(id))
-        .collect();
-    let vf_ms = t2.elapsed().as_secs_f64() * 1000.0;
-    let observed_window_survival = (vf_surviving.len() as f64 / vf_probed as f64).clamp(0.0, 1.0);
-    let vf_ids: Vec<String> = vf_surviving.into_iter().take(spec.top_k).collect();
+
+    let mut exact_result: Option<(f64, Vec<String>, ExecutedPathEvidence)> = None;
+    let mut diskann_result: Option<(f64, Vec<String>, ExecutedPathEvidence)> = None;
+    let mut vf_result: Option<(f64, Vec<String>, f64, ExecutedPathEvidence)> = None;
+
+    // Rotate request execution order across queries so cache warmth is balanced
+    // across all three request strategies and bias can be audited directly.
+    for strategy in execution_order.sequence() {
+        match strategy {
+            PlanKind::ExactPrefilter => {
+                let t0 = Instant::now();
+                let out = snapshot
+                    .search_candidates_with_report(&exact_req)
+                    .expect("exact prefilter search");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let evidence = ExecutedPathEvidence::from_output(&out);
+                let ids: Vec<String> = out
+                    .into_bounded()
+                    .result
+                    .hits
+                    .into_iter()
+                    .filter_map(|h| h.external_id)
+                    .collect();
+                exact_result = Some((ms, ids, evidence));
+            }
+            PlanKind::FilteredDiskAnn => {
+                let t1 = Instant::now();
+                let out = snapshot
+                    .search_candidates_with_report(&diskann_req)
+                    .expect("filtered diskann search");
+                let ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let evidence = ExecutedPathEvidence::from_output(&out);
+                let ids: Vec<String> = out
+                    .into_bounded()
+                    .result
+                    .hits
+                    .into_iter()
+                    .filter_map(|h| h.external_id)
+                    .collect();
+                diskann_result = Some((ms, ids, evidence));
+            }
+            PlanKind::VectorFirstPostfilter => {
+                let t2 = Instant::now();
+                let out = snapshot
+                    .search_candidates_with_report(&vf_req)
+                    .expect("vector-first unfiltered diskann search");
+                let evidence = ExecutedPathEvidence::from_output(&out);
+                let raw_ids: Vec<String> = out
+                    .into_bounded()
+                    .result
+                    .hits
+                    .into_iter()
+                    .filter_map(|h| h.external_id)
+                    .collect();
+                let probed = raw_ids.len().max(1);
+                let surviving: Vec<String> = raw_ids
+                    .into_iter()
+                    .filter(|id| eligible_set.contains(id))
+                    .collect();
+                let ms = t2.elapsed().as_secs_f64() * 1000.0;
+                let survival = (surviving.len() as f64 / probed as f64).clamp(0.0, 1.0);
+                let ids: Vec<String> = surviving.into_iter().take(spec.top_k).collect();
+                vf_result = Some((ms, ids, survival, evidence));
+            }
+        }
+    }
+
+    let (exact_ms, exact_ids, exact_evidence) = exact_result.expect("exact executed");
+    let (diskann_ms, diskann_ids, diskann_evidence) = diskann_result.expect("filtered executed");
+    let (vf_ms, vf_ids, observed_window_survival, vf_evidence) =
+        vf_result.expect("postfilter executed");
+
+    let oracle_set: HashSet<&str> = exact_ids.iter().map(String::as_str).collect();
+    let target_hits = exact_ids.len().min(spec.top_k);
+    let diskann_recall = compute_recall(&diskann_ids, &oracle_set, target_hits);
+    let diskann_underfill = diskann_ids.len() < target_hits;
     let vf_recall = compute_recall(&vf_ids, &oracle_set, target_hits);
     let vf_underfill = vf_ids.len() < target_hits;
 
@@ -687,6 +826,7 @@ fn measure_forced_plans_on_snapshot(
         time_epoch: spec.time_epoch,
         dataset: corpus.name,
         query_family: spec.query_family,
+        execution_order,
         total_docs: corpus.doc_count,
         eligible_docs,
         dimension: corpus.dim,
@@ -707,6 +847,7 @@ fn measure_forced_plans_on_snapshot(
                 latency_ms: exact_ms,
                 recall: 1.0,
                 underfill: false,
+                execution: exact_evidence,
             },
             PlanOutcome {
                 plan: PlanKind::FilteredDiskAnn,
@@ -714,6 +855,7 @@ fn measure_forced_plans_on_snapshot(
                 latency_ms: diskann_ms,
                 recall: diskann_recall,
                 underfill: diskann_underfill,
+                execution: diskann_evidence,
             },
             PlanOutcome {
                 plan: PlanKind::VectorFirstPostfilter,
@@ -721,6 +863,7 @@ fn measure_forced_plans_on_snapshot(
                 latency_ms: vf_ms,
                 recall: vf_recall,
                 underfill: vf_underfill,
+                execution: vf_evidence,
             },
         ],
     };
@@ -787,9 +930,15 @@ fn collect_traces(
         .with_bounded_read_snapshot(budget, |snapshot| {
             // Warm OS page cache once before collecting measured timings.
             if let Some(first) = specs.first() {
-                let _ = measure_forced_plans_on_snapshot(snapshot, corpus, first, None);
+                let _ = measure_request_strategies_on_snapshot(
+                    snapshot,
+                    corpus,
+                    first,
+                    ExecutionOrder::Exact,
+                    None,
+                );
             }
-            for spec in specs {
+            for (query_idx, spec) in specs.iter().enumerate() {
                 let bucket = simhash_bucket(&spec.query_vec, 6);
                 let global_prior = corpus
                     .eligible_by_filter
@@ -803,8 +952,9 @@ fn collect_traces(
                         .map(|&(sum, cnt)| sum / (cnt.max(1) as f64))
                         .or_else(|| fallback_to_global_prior.then_some(global_prior))
                 };
+                let order = ExecutionOrder::for_index(query_idx);
                 let (sample, obs_survival) =
-                    measure_forced_plans_on_snapshot(snapshot, corpus, spec, prior);
+                    measure_request_strategies_on_snapshot(snapshot, corpus, spec, order, prior);
                 if update_bucket_stats {
                     let entry = train_bucket_stats
                         .entry((spec.filter_key, bucket))
@@ -818,6 +968,89 @@ fn collect_traces(
         })
         .expect("snapshot trace collection");
     traces
+}
+
+#[derive(Debug, Default, Serialize)]
+struct StrategyPathSummary {
+    total_samples: usize,
+    pure_graph_samples: usize,
+    adaptive_exact_completion_samples: usize,
+    exact_scalar_samples: usize,
+    fallback_samples: usize,
+    total_adaptive_exact_scans: usize,
+    executed_backends: BTreeMap<String, usize>,
+    classified_paths: BTreeMap<String, usize>,
+    fallback_reason_counts: BTreeMap<String, usize>,
+}
+
+impl StrategyPathSummary {
+    fn record(&mut self, evidence: &ExecutedPathEvidence) {
+        self.total_samples += 1;
+        if evidence.is_pure_diskann_graph() {
+            self.pure_graph_samples += 1;
+        }
+        if evidence.used_adaptive_exact_completion() {
+            self.adaptive_exact_completion_samples += 1;
+            self.total_adaptive_exact_scans = self
+                .total_adaptive_exact_scans
+                .saturating_add(evidence.candidate_scan_adaptive_exact_scan_count);
+        }
+        if evidence.classified_path == "exact_scalar_flat" {
+            self.exact_scalar_samples += 1;
+        }
+        if !evidence.fallback_reasons.is_empty() {
+            self.fallback_samples += 1;
+            for reason in &evidence.fallback_reasons {
+                *self
+                    .fallback_reason_counts
+                    .entry(reason.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+        *self
+            .executed_backends
+            .entry(evidence.executed_backend.clone())
+            .or_insert(0) += 1;
+        *self
+            .classified_paths
+            .entry(evidence.classified_path.clone())
+            .or_insert(0) += 1;
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SubsetRegretMetrics {
+    sample_count: usize,
+    analytical_mean_regret_ms: f64,
+    learned_mean_regret_ms: f64,
+    analytical_mean_recall: f64,
+    learned_mean_recall: f64,
+    analytical_underfill_rate: f64,
+    learned_underfill_rate: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct OrderLatencySummary {
+    order: &'static str,
+    sample_count: usize,
+    exact_prefilter_p50_ms: f64,
+    exact_prefilter_mean_ms: f64,
+    filtered_diskann_p50_ms: f64,
+    filtered_diskann_mean_ms: f64,
+    vector_first_postfilter_p50_ms: f64,
+    vector_first_postfilter_mean_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct AdaptiveCompletionControlReport {
+    corpus: &'static str,
+    total_docs: usize,
+    small_domain_filter: &'static str,
+    small_domain_eligible_docs: usize,
+    small_domain_summary: StrategyPathSummary,
+    large_domain_filter: &'static str,
+    large_domain_eligible_docs: usize,
+    large_domain_summary: StrategyPathSummary,
 }
 
 #[derive(Debug, Serialize)]
@@ -843,6 +1076,9 @@ struct SplitMetrics {
     fallback_ood_count: usize,
     mean_feature_ns: f64,
     mean_inference_ns: f64,
+    strategy_paths: BTreeMap<&'static str, StrategyPathSummary>,
+    pure_graph_subset: Option<SubsetRegretMetrics>,
+    mixed_or_adaptive_subset: Option<SubsetRegretMetrics>,
 }
 
 #[derive(Debug, Serialize)]
@@ -860,9 +1096,13 @@ struct AdoptionGate {
 struct EvaluationReport {
     seed: u64,
     trace_source: &'static str,
+    request_strategies: [&'static str; 3],
+    execution_order_rotation: [&'static str; 3],
     train_samples: usize,
     model_footprint_bytes: usize,
     gate: AdoptionGate,
+    adaptive_completion_control: AdaptiveCompletionControlReport,
+    order_bias_check: Vec<OrderLatencySummary>,
     splits: Vec<SplitMetrics>,
     verdict: &'static str,
     verdict_reasons: Vec<String>,
@@ -878,6 +1118,134 @@ fn pct(sorted: &[f64], q: f64) -> f64 {
 
 fn r4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+fn summarize_subset(
+    samples: &[(&TraceSample, f64, f64, f64, f64, bool, bool)],
+) -> Option<SubsetRegretMetrics> {
+    if samples.is_empty() {
+        return None;
+    }
+    let n = samples.len() as f64;
+    let a_reg = samples.iter().map(|s| s.1).sum::<f64>() / n;
+    let l_reg = samples.iter().map(|s| s.2).sum::<f64>() / n;
+    let a_rec = samples.iter().map(|s| s.3).sum::<f64>() / n;
+    let l_rec = samples.iter().map(|s| s.4).sum::<f64>() / n;
+    let a_uf = samples.iter().filter(|s| s.5).count() as f64 / n;
+    let l_uf = samples.iter().filter(|s| s.6).count() as f64 / n;
+    Some(SubsetRegretMetrics {
+        sample_count: samples.len(),
+        analytical_mean_regret_ms: r4(a_reg),
+        learned_mean_regret_ms: r4(l_reg),
+        analytical_mean_recall: r4(a_rec),
+        learned_mean_recall: r4(l_rec),
+        analytical_underfill_rate: r4(a_uf),
+        learned_underfill_rate: r4(l_uf),
+    })
+}
+
+fn summarize_order_bias(all_eval_traces: &[&TraceSample]) -> Vec<OrderLatencySummary> {
+    ExecutionOrder::ALL
+        .into_iter()
+        .map(|order| {
+            let mut exact = Vec::new();
+            let mut filtered = Vec::new();
+            let mut postfilter = Vec::new();
+            for sample in all_eval_traces
+                .iter()
+                .copied()
+                .filter(|s| s.execution_order == order)
+            {
+                exact.push(sample.outcome(PlanKind::ExactPrefilter).latency_ms);
+                filtered.push(sample.outcome(PlanKind::FilteredDiskAnn).latency_ms);
+                postfilter.push(sample.outcome(PlanKind::VectorFirstPostfilter).latency_ms);
+            }
+            let n = exact.len().max(1) as f64;
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / n;
+            exact.sort_by(f64::total_cmp);
+            filtered.sort_by(f64::total_cmp);
+            postfilter.sort_by(f64::total_cmp);
+            OrderLatencySummary {
+                order: order.label(),
+                sample_count: exact.len(),
+                exact_prefilter_p50_ms: r4(pct(&exact, 0.50)),
+                exact_prefilter_mean_ms: r4(mean(&exact)),
+                filtered_diskann_p50_ms: r4(pct(&filtered, 0.50)),
+                filtered_diskann_mean_ms: r4(mean(&filtered)),
+                vector_first_postfilter_p50_ms: r4(pct(&postfilter, 0.50)),
+                vector_first_postfilter_mean_ms: r4(mean(&postfilter)),
+            }
+        })
+        .collect()
+}
+
+fn run_adaptive_completion_control(
+    corpus: &MeasuredCorpus,
+    state: &mut u64,
+) -> AdaptiveCompletionControlReport {
+    let small_specs = build_query_specs(
+        corpus,
+        &[("control_small_domain_adaptive", "f_small_adaptive", 0)],
+        0..1,
+        6,
+        10,
+        true,
+        state,
+    );
+    let large_specs = build_query_specs(
+        corpus,
+        &[("control_large_domain_pure_graph", "f_broad", 2)],
+        0..1,
+        6,
+        10,
+        true,
+        state,
+    );
+    let mut dummy_buckets = HashMap::new();
+    let small_traces = collect_traces(
+        corpus,
+        &small_specs,
+        &mut dummy_buckets,
+        false,
+        true,
+        0.0,
+        state,
+    );
+    let large_traces = collect_traces(
+        corpus,
+        &large_specs,
+        &mut dummy_buckets,
+        false,
+        true,
+        0.0,
+        state,
+    );
+
+    let mut small_summary = StrategyPathSummary::default();
+    for sample in &small_traces {
+        small_summary.record(&sample.outcome(PlanKind::FilteredDiskAnn).execution);
+    }
+    let mut large_summary = StrategyPathSummary::default();
+    for sample in &large_traces {
+        large_summary.record(&sample.outcome(PlanKind::FilteredDiskAnn).execution);
+    }
+
+    AdaptiveCompletionControlReport {
+        corpus: corpus.name,
+        total_docs: corpus.doc_count,
+        small_domain_filter: "f_small_adaptive",
+        small_domain_eligible_docs: corpus
+            .eligible_by_filter
+            .get(&("f_small_adaptive", "yes"))
+            .map_or(0, HashSet::len),
+        small_domain_summary: small_summary,
+        large_domain_filter: "f_broad",
+        large_domain_eligible_docs: corpus
+            .eligible_by_filter
+            .get(&("f_broad", "yes"))
+            .map_or(0, HashSet::len),
+        large_domain_summary: large_summary,
+    }
 }
 
 fn evaluate_split(
@@ -899,16 +1267,30 @@ fn evaluate_split(
     let mut fb_ood = 0usize;
     let mut feat_ns_sum = 0u64;
     let mut inf_ns_sum = 0u64;
+    let mut strategy_paths: BTreeMap<&'static str, StrategyPathSummary> = PlanKind::ALL
+        .into_iter()
+        .map(|p| (p.strategy_label(), StrategyPathSummary::default()))
+        .collect();
+    let mut pure_graph_rows = Vec::new();
+    let mut mixed_rows = Vec::new();
 
     for sample in traces {
+        for plan in PlanKind::ALL {
+            strategy_paths
+                .get_mut(plan.strategy_label())
+                .expect("strategy entry exists")
+                .record(&sample.outcome(plan).execution);
+        }
+
         let oracle = sample.quality_qualified_oracle();
         o_lats.push(oracle.latency_ms);
 
         let a_plan = analytical_select(sample);
         assert!(sample.legal_plans().contains(&a_plan));
         let a_out = sample.outcome(a_plan);
+        let a_reg = (a_out.latency_ms - oracle.latency_ms).max(0.0);
         a_lats.push(a_out.latency_ms);
-        a_regret += (a_out.latency_ms - oracle.latency_ms).max(0.0);
+        a_regret += a_reg;
         a_recall += a_out.recall;
         if a_out.underfill {
             a_underfill += 1;
@@ -917,8 +1299,9 @@ fn evaluate_split(
         let (l_plan, reason, f_ns, i_ns) = selector.select(sample);
         assert!(sample.legal_plans().contains(&l_plan));
         let l_out = sample.outcome(l_plan);
+        let l_reg = (l_out.latency_ms - oracle.latency_ms).max(0.0);
         l_lats.push(l_out.latency_ms);
-        l_regret += (l_out.latency_ms - oracle.latency_ms).max(0.0);
+        l_regret += l_reg;
         l_recall += l_out.recall;
         if l_out.underfill {
             l_underfill += 1;
@@ -930,6 +1313,29 @@ fn evaluate_split(
         }
         feat_ns_sum = feat_ns_sum.saturating_add(f_ns);
         inf_ns_sum = inf_ns_sum.saturating_add(i_ns);
+
+        let both_pure_graph = sample
+            .outcome(PlanKind::FilteredDiskAnn)
+            .execution
+            .is_pure_diskann_graph()
+            && sample
+                .outcome(PlanKind::VectorFirstPostfilter)
+                .execution
+                .is_pure_diskann_graph();
+        let row = (
+            sample,
+            a_reg,
+            l_reg,
+            a_out.recall,
+            l_out.recall,
+            a_out.underfill,
+            l_out.underfill,
+        );
+        if both_pure_graph {
+            pure_graph_rows.push(row);
+        } else {
+            mixed_rows.push(row);
+        }
     }
 
     o_lats.sort_by(f64::total_cmp);
@@ -958,6 +1364,9 @@ fn evaluate_split(
         fallback_ood_count: fb_ood,
         mean_feature_ns: r4(feat_ns_sum as f64 / n),
         mean_inference_ns: r4(inf_ns_sum as f64 / n),
+        strategy_paths,
+        pure_graph_subset: summarize_subset(&pure_graph_rows),
+        mixed_or_adaptive_subset: summarize_subset(&mixed_rows),
     }
 }
 
@@ -965,15 +1374,24 @@ fn run_evaluation(seed: u64, compact: bool) -> EvaluationReport {
     hawdb_binding_zstd::install();
     let mut state = seed;
 
-    let (docs_a, docs_b, docs_ood, q_train, q_eval) = if compact {
-        (240usize, 320usize, 400usize, 3usize, 2usize)
+    // Corpus sizes are chosen above DiskANN's small-domain adaptive-exact
+    // threshold (`beam * max_degree / 3 ≈ 2,730` for default beam=256,
+    // max_degree=32) so broad/unfiltered queries genuinely execute pure
+    // DiskANN graph traversal while smaller eligible domains exercise adaptive
+    // exact completion and are explicitly separated in the report.
+    let (docs_a, docs_b, docs_ood, dim_base, dim_ood, q_train, q_eval) = if compact {
+        (
+            3_200usize, 3_400usize, 3_600usize, 16usize, 32usize, 3usize, 2usize,
+        )
     } else {
-        (800usize, 1_200usize, 1_600usize, 6usize, 5usize)
+        (
+            3_600usize, 4_200usize, 4_800usize, 64usize, 128usize, 6usize, 5usize,
+        )
     };
 
-    let corpus_a = MeasuredCorpus::build("mem_corpus_a", docs_a, 64, 8, &mut state);
-    let corpus_b = MeasuredCorpus::build("mem_corpus_b_unseen", docs_b, 64, 10, &mut state);
-    let corpus_ood = MeasuredCorpus::build("mem_corpus_c_ood", docs_ood, 128, 12, &mut state);
+    let corpus_a = MeasuredCorpus::build("mem_corpus_a", docs_a, dim_base, 8, &mut state);
+    let corpus_b = MeasuredCorpus::build("mem_corpus_b_unseen", docs_b, dim_base, 10, &mut state);
+    let corpus_ood = MeasuredCorpus::build("mem_corpus_c_ood", docs_ood, dim_ood, 12, &mut state);
 
     let in_dist_families: &[(&'static str, &'static str, usize)] = &[
         ("vec_selective", "f_sel", 0),
@@ -1116,6 +1534,17 @@ fn run_evaluation(seed: u64, compact: bool) -> EvaluationReport {
         .iter()
         .all(|s| !train_families.contains(s.query_family)));
 
+    let adaptive_completion_control = run_adaptive_completion_control(&corpus_a, &mut state);
+
+    let all_eval_traces: Vec<&TraceSample> = time_split
+        .iter()
+        .chain(&dataset_drift)
+        .chain(&query_family_drift)
+        .chain(&missing_features)
+        .chain(&ood_scale)
+        .collect();
+    let order_bias_check = summarize_order_bias(&all_eval_traces);
+
     let selector = LearnedSelector::fit(&train_traces, 2.0);
     let splits = vec![
         evaluate_split("time_split_in_dist", &time_split, &selector),
@@ -1210,10 +1639,22 @@ fn run_evaluation(seed: u64, compact: bool) -> EvaluationReport {
     EvaluationReport {
         seed,
         trace_source:
-            "real_hawdb_ooc_forced_plans_exact_vs_filtered_diskann_vs_vector_first_postfilter",
+            "real_hawdb_ooc_request_strategies_with_execution_diagnostics_and_order_rotation",
+        request_strategies: [
+            PlanKind::ExactPrefilter.strategy_label(),
+            PlanKind::FilteredDiskAnn.strategy_label(),
+            PlanKind::VectorFirstPostfilter.strategy_label(),
+        ],
+        execution_order_rotation: [
+            ExecutionOrder::Exact.label(),
+            ExecutionOrder::Filtered.label(),
+            ExecutionOrder::Postfilter.label(),
+        ],
         train_samples: train_traces.len(),
         model_footprint_bytes: selector.footprint_bytes(),
         gate,
+        adaptive_completion_control,
+        order_bias_check,
         splits,
         verdict,
         verdict_reasons: reasons,
@@ -1264,12 +1705,55 @@ mod tests {
             "OOD 128d split must trigger deterministic OOD fallback: {ood:?}"
         );
 
+        // Verify small-eligible-domain adaptive-completion control exercises
+        // adaptive exact completion and distinguishes it cleanly from pure
+        // DiskANN graph traversal on the large eligible domain.
+        let ctrl = &report.adaptive_completion_control;
+        assert!(
+            ctrl.small_domain_summary.adaptive_exact_completion_samples > 0
+                && ctrl.small_domain_summary.total_adaptive_exact_scans > 0,
+            "small-eligible-domain control must exercise adaptive exact completion: {ctrl:?}"
+        );
+        assert_eq!(
+            ctrl.large_domain_summary.pure_graph_samples, ctrl.large_domain_summary.total_samples,
+            "large-eligible-domain control must execute pure DiskANN graph traversal: {ctrl:?}"
+        );
+        assert_eq!(
+            ctrl.large_domain_summary.adaptive_exact_completion_samples, 0,
+            "large-eligible-domain control must not trigger adaptive exact completion: {ctrl:?}"
+        );
+
+        // Verify every split captures non-empty backend telemetry and exercises
+        // all three rotated execution orders to audit cache bias.
+        for sp in &report.splits {
+            for strategy in PlanKind::ALL {
+                let summary = sp
+                    .strategy_paths
+                    .get(strategy.strategy_label())
+                    .expect("strategy path summary present");
+                assert_eq!(summary.total_samples, sp.sample_count);
+                assert!(
+                    !summary.executed_backends.is_empty(),
+                    "split '{}' strategy '{}' missing executed backend telemetry",
+                    sp.split,
+                    strategy.strategy_label()
+                );
+            }
+        }
+        assert_eq!(report.order_bias_check.len(), 3);
+        assert!(
+            report.order_bias_check.iter().all(|o| o.sample_count > 0),
+            "all three rotated execution orders must be populated: {:?}",
+            report.order_bias_check
+        );
+
         // Verify legality guard never allows approximate plans when exact is requested
         // regardless of feature values.
         let exact_only = TraceSample {
             time_epoch: 9,
             dataset: "legality_check",
             query_family: "exact_forced",
+            execution_order: ExecutionOrder::Exact,
             total_docs: 800,
             eligible_docs: 600,
             dimension: 64,
@@ -1286,6 +1770,7 @@ mod tests {
                     latency_ms: 1.0,
                     recall: 1.0,
                     underfill: false,
+                    execution: ExecutedPathEvidence::default(),
                 },
                 PlanOutcome {
                     plan: PlanKind::FilteredDiskAnn,
@@ -1293,6 +1778,7 @@ mod tests {
                     latency_ms: 0.4,
                     recall: 0.99,
                     underfill: false,
+                    execution: ExecutedPathEvidence::default(),
                 },
                 PlanOutcome {
                     plan: PlanKind::VectorFirstPostfilter,
@@ -1300,6 +1786,7 @@ mod tests {
                     latency_ms: 0.2,
                     recall: 0.99,
                     underfill: false,
+                    execution: ExecutedPathEvidence::default(),
                 },
             ],
         };
