@@ -1592,7 +1592,7 @@ impl GraphStore {
         for relationship in relationship_changes.values().flatten() {
             validate_relationship_record_constraints(catalog, relationship)?;
         }
-        if wal_ops_touched_records(ops).is_none() {
+        if !wal_ops_are_pure_data(ops) {
             self.validate_out_of_core_ddl_constraints(
                 catalog,
                 &node_changes,

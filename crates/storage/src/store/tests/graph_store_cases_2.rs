@@ -3116,7 +3116,7 @@ fn delta_unique_validation_scaling_probe() {
 
 #[test]
 fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
-    use super::wal_ops_touched_records;
+    use super::{wal_ops_are_pure_data, wal_ops_touched_records};
 
     let data = [
         WalOp::CreateNode {
@@ -3130,6 +3130,7 @@ fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
             value: Value::Int(1),
         },
     ];
+    assert!(wal_ops_are_pure_data(&data));
     let touched = wal_ops_touched_records(&data).unwrap();
     assert!(touched.nodes.contains(&NodeId(1)));
     assert!(touched.nodes.contains(&NodeId(2)));
@@ -3146,7 +3147,12 @@ fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
             property: "k".to_string(),
         },
     ];
+    assert!(!wal_ops_are_pure_data(&ddl));
     assert!(wal_ops_touched_records(&ddl).is_none());
+
+    let nested_ddl = [WalOp::Batch(ddl.to_vec())];
+    assert!(!wal_ops_are_pure_data(&nested_ddl));
+    assert!(wal_ops_touched_records(&nested_ddl).is_none());
 }
 
 /// A non-branch store whose checkpoint fails once the manifest write has

@@ -34,33 +34,49 @@ pub struct TouchedRecords {
     pub relationships: BTreeSet<RelId>,
 }
 
+/// Returns `true` when every op is pure graph data (requiring no full DDL
+/// re-validation of pre-existing records), without allocating `BTreeSet`s.
+pub fn wal_ops_are_pure_data(ops: &[WalOp]) -> bool {
+    let mut touched = None;
+    ops.iter()
+        .all(|op| collect_touched_records_inner(op, &mut touched).is_some())
+}
+
 /// Collects touched records for delta validation. Returns `None` when any op
 /// is not pure graph data — schema/DDL changes (new constraints, property
 /// types) apply to pre-existing records and therefore require full
 /// validation.
 pub fn wal_ops_touched_records(ops: &[WalOp]) -> Option<TouchedRecords> {
     let mut touched = TouchedRecords::default();
+    let mut target = Some(&mut touched);
     for op in ops {
-        collect_touched_records(op, &mut touched)?;
+        collect_touched_records_inner(op, &mut target)?;
     }
     Some(touched)
 }
 
-fn collect_touched_records(op: &WalOp, touched: &mut TouchedRecords) -> Option<()> {
+fn collect_touched_records_inner(
+    op: &WalOp,
+    touched: &mut Option<&mut TouchedRecords>,
+) -> Option<()> {
     match op {
         WalOp::CreateNode { id, .. }
         | WalOp::SetNodeProperty { id, .. }
         | WalOp::DeleteNode { id } => {
-            touched.nodes.insert(*id);
+            if let Some(touched) = touched.as_deref_mut() {
+                touched.nodes.insert(*id);
+            }
         }
         WalOp::CreateRelationship { id, .. }
         | WalOp::SetRelationshipProperty { id, .. }
         | WalOp::DeleteRelationship { id } => {
-            touched.relationships.insert(*id);
+            if let Some(touched) = touched.as_deref_mut() {
+                touched.relationships.insert(*id);
+            }
         }
         WalOp::Batch(ops) => {
             for op in ops {
-                collect_touched_records(op, touched)?;
+                collect_touched_records_inner(op, touched)?;
             }
         }
         WalOp::ProjectGraph { .. }
