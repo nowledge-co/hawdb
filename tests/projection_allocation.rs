@@ -3159,6 +3159,7 @@ enum BlockingSource {
     ThreadState,
     ShortestOutput,
     GraphRelationship,
+    GraphRelationshipRequested,
 }
 
 fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
@@ -3219,11 +3220,17 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
                 ("body".into(), Value::String(String::new())),
                 (
                     property.into(),
-                    Value::String(if matches!(source, BlockingSource::GraphRelationship) {
-                        String::new()
-                    } else {
-                        "X".repeat(size)
-                    }),
+                    Value::String(
+                        if matches!(
+                            source,
+                            BlockingSource::GraphRelationship
+                                | BlockingSource::GraphRelationshipRequested
+                        ) {
+                            String::new()
+                        } else {
+                            "X".repeat(size)
+                        },
+                    ),
                 ),
             ]),
         )
@@ -3258,7 +3265,9 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
     }
     if matches!(
         source,
-        BlockingSource::ShortestOutput | BlockingSource::GraphRelationship
+        BlockingSource::ShortestOutput
+            | BlockingSource::GraphRelationship
+            | BlockingSource::GraphRelationshipRequested
     ) {
         store
             .create_property_descriptor(
@@ -3293,7 +3302,10 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
         store
             .create_relationship_table(&mut catalog, "LINK")
             .unwrap();
-        if matches!(source, BlockingSource::GraphRelationship) {
+        if matches!(
+            source,
+            BlockingSource::GraphRelationship | BlockingSource::GraphRelationshipRequested
+        ) {
             store
                 .create_property_descriptor(
                     &mut catalog,
@@ -3409,14 +3421,26 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
         }
         BlockingSource::GraphAlgorithm
         | BlockingSource::GraphAlgorithmRequested
-        | BlockingSource::GraphRelationship => {
+        | BlockingSource::GraphRelationship
+        | BlockingSource::GraphRelationshipRequested => {
+            let relationship_predicates =
+                if matches!(source, BlockingSource::GraphRelationshipRequested) {
+                    BTreeMap::from([(
+                        "LINK".into(),
+                        hawdb_storage::projection::ProjectedRelationshipPredicate::IsNotNull {
+                            property: "body".into(),
+                        },
+                    )])
+                } else {
+                    BTreeMap::new()
+                };
             store
                 .register_projected_graph(
                     "graph",
                     hawdb_storage::projection::ProjectedGraphDefinition {
                         node_labels: vec!["Memory".into()],
                         rel_types: vec![],
-                        relationship_predicates: BTreeMap::new(),
+                        relationship_predicates,
                     },
                 )
                 .unwrap();
@@ -3524,6 +3548,7 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
             | BlockingSource::ThreadCountTarget
             | BlockingSource::ShortestPath
             | BlockingSource::GraphAlgorithm
+            | BlockingSource::GraphRelationship
     ) {
         assert!(
             result.is_ok(),
@@ -3638,13 +3663,23 @@ fn shortest_output_property_admits_cold_payload_before_copy() {
 }
 
 #[test]
-fn graph_relationship_scan_admits_native_payload_before_copy() {
+fn graph_relationship_scan_ignores_native_unused_payload_before_copy() {
     run_blocking_source_admission(false, BlockingSource::GraphRelationship);
 }
 
 #[test]
-fn graph_relationship_scan_admits_cold_payload_before_copy() {
+fn graph_relationship_scan_ignores_cold_unused_payload_before_copy() {
     run_blocking_source_admission(true, BlockingSource::GraphRelationship);
+}
+
+#[test]
+fn graph_relationship_scan_admits_native_payload_before_copy() {
+    run_blocking_source_admission(false, BlockingSource::GraphRelationshipRequested);
+}
+
+#[test]
+fn graph_relationship_scan_admits_cold_payload_before_copy() {
+    run_blocking_source_admission(true, BlockingSource::GraphRelationshipRequested);
 }
 
 #[derive(Clone, Copy, Debug)]
