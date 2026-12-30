@@ -120,9 +120,20 @@ pub(super) fn relational_physical_relation_locator_layout<'a>(
     )])
 }
 
-fn relational_hash_join_hash(key: &RelationalKey) -> u64 {
+trait RelationalJoinKeyHash {
+    fn hash_as_relational_key(&self, state: &mut impl Hasher);
+}
+
+impl RelationalJoinKeyHash for RelationalKey {
+    #[inline]
+    fn hash_as_relational_key(&self, state: &mut impl Hasher) {
+        self.hash(state);
+    }
+}
+
+fn relational_hash_join_hash(key: &impl RelationalJoinKeyHash) -> u64 {
     let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
+    key.hash_as_relational_key(&mut hasher);
     hasher.finish()
 }
 
@@ -185,6 +196,183 @@ fn resolve_build_join_positions(
         .collect()
 }
 
+/// Compact owned build-side bucket key bounded to `<= size_of::<RelationalKey>()`
+/// (`24 B` on 64-bit targets) so `KeyedBuildBucket` never grows `HashMap` slots.
+///
+/// Single-column scalars are stored inline with zero heap allocation;
+/// single-column `Text`/`Bytea` drop the `56 B` `Vec<RelationalValue>` wrapper.
+/// `Timestamp*` payloads are stored as little-endian `[u8; 16]` bytes so `i128`
+/// alignment does not widen the enum to `32 B`.
+#[derive(Debug, Clone)]
+enum BuildBucketKey {
+    Null,
+    Boolean(bool),
+    BigInt(i64),
+    DoublePrecision(u64),
+    Decimal(hawdb_core::Decimal),
+    Uuid(hawdb_core::Uuid),
+    Timestamp([u8; 16]),
+    TimestampTz([u8; 16]),
+    Text(Box<str>),
+    Bytea(Box<[u8]>),
+    Full(Box<[hawdb_storage::relational::RelationalValue]>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () =
+    assert!(std::mem::size_of::<BuildBucketKey>() <= std::mem::size_of::<RelationalKey>());
+
+impl BuildBucketKey {
+    #[inline]
+    fn from_single_value(value: &hawdb_storage::relational::RelationalValue) -> Self {
+        use hawdb_storage::relational::RelationalValue as V;
+        match value {
+            V::Null => Self::Null,
+            V::Boolean(v) => Self::Boolean(*v),
+            V::BigInt(v) => Self::BigInt(*v),
+            // Preserve bit-exact equality (-0.0/+0.0 and distinct NaN payloads)
+            // matching `RelationalValue::eq` and `f64::total_cmp`.
+            V::DoublePrecision(v) => Self::DoublePrecision(v.to_bits()),
+            V::Decimal(v) => Self::Decimal(*v),
+            V::Uuid(v) => Self::Uuid(*v),
+            V::Timestamp(v) => Self::Timestamp(v.get().to_le_bytes()),
+            V::TimestampTz(v) => Self::TimestampTz(v.get().to_le_bytes()),
+            V::Text(v) => Self::Text(v.as_str().into()),
+            V::Bytea(v) => Self::Bytea(v.as_slice().into()),
+            V::Vector(_) | V::Overflow(_) => Self::Full(Box::new([value.clone()])),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn from_relational_key(key: RelationalKey) -> Self {
+        if key.0.len() == 1 {
+            let single = Self::from_single_value(&key.0[0]);
+            if !matches!(single, Self::Full(_)) {
+                return single;
+            }
+        }
+        Self::Full(key.0.into_boxed_slice())
+    }
+
+    #[inline]
+    fn matches_single_value(&self, value: &hawdb_storage::relational::RelationalValue) -> bool {
+        use hawdb_storage::relational::RelationalValue as V;
+        match (self, value) {
+            (Self::Null, V::Null) => true,
+            (Self::Boolean(l), V::Boolean(r)) => l == r,
+            (Self::BigInt(l), V::BigInt(r)) => l == r,
+            (Self::DoublePrecision(l), V::DoublePrecision(r)) => *l == r.to_bits(),
+            (Self::Decimal(l), V::Decimal(r)) => l == r,
+            (Self::Uuid(l), V::Uuid(r)) => l == r,
+            (Self::Timestamp(l), V::Timestamp(r)) => *l == r.get().to_le_bytes(),
+            (Self::TimestampTz(l), V::TimestampTz(r)) => *l == r.get().to_le_bytes(),
+            (Self::Text(l), V::Text(r)) => l.as_ref() == r.as_str(),
+            (Self::Bytea(l), V::Bytea(r)) => l.as_ref() == r.as_slice(),
+            (Self::Full(k), r) => k.len() == 1 && k[0] == *r,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn matches_probe_value(&self, probe: &super::access::ProbeValue<'_>) -> bool {
+        use hawdb_storage::relational::RelationalValueRef as V;
+        match (self, probe) {
+            (Self::BigInt(l), super::access::ProbeValue::BigInt(r)) => l == r,
+            (Self::Decimal(l), super::access::ProbeValue::Decimal(r)) => l == r,
+            (Self::Null, super::access::ProbeValue::Ref(V::Null)) => true,
+            (Self::Boolean(l), super::access::ProbeValue::Ref(V::Boolean(r))) => l == r,
+            (Self::BigInt(l), super::access::ProbeValue::Ref(V::BigInt(r))) => l == r,
+            (Self::DoublePrecision(l), super::access::ProbeValue::Ref(V::DoublePrecision(r))) => {
+                *l == r.to_bits()
+            }
+            (Self::Decimal(l), super::access::ProbeValue::Ref(V::Decimal(r))) => l == r,
+            (Self::Uuid(l), super::access::ProbeValue::Ref(V::Uuid(r))) => l == r,
+            (Self::Timestamp(l), super::access::ProbeValue::Ref(V::Timestamp(r))) => {
+                *l == r.get().to_le_bytes()
+            }
+            (Self::TimestampTz(l), super::access::ProbeValue::Ref(V::TimestampTz(r))) => {
+                *l == r.get().to_le_bytes()
+            }
+            (Self::Text(l), super::access::ProbeValue::Ref(V::Text(r))) => l.as_ref() == *r,
+            (Self::Bytea(l), super::access::ProbeValue::Ref(V::Bytea(r))) => l.as_ref() == *r,
+            (Self::Full(k), super::access::ProbeValue::Ref(r)) => {
+                k.len() == 1 && k[0].as_ref() == *r
+            }
+            (Self::Full(k), super::access::ProbeValue::Decimal(r)) => {
+                k.len() == 1 && k[0].as_ref() == V::Decimal(*r)
+            }
+            (Self::Full(k), super::access::ProbeValue::BigInt(r)) => {
+                k.len() == 1 && k[0].as_ref() == V::BigInt(*r)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn matches_probe(&self, key: &ProbeJoinKey<'_>) -> bool {
+        let slice = key.as_slice();
+        match (self, slice) {
+            (Self::Full(k), _) => {
+                use hawdb_storage::relational::RelationalValueRef as V;
+                k.len() == slice.len()
+                    && k.iter().zip(slice).all(|(owned, probe)| match probe {
+                        super::access::ProbeValue::Ref(r) => owned.as_ref() == *r,
+                        super::access::ProbeValue::Decimal(r) => owned.as_ref() == V::Decimal(*r),
+                        super::access::ProbeValue::BigInt(r) => owned.as_ref() == V::BigInt(*r),
+                    })
+            }
+            (single, [value]) => single.matches_probe_value(value),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn matches_relational_key(&self, key: &RelationalKey) -> bool {
+        match (self, key.0.as_slice()) {
+            (Self::Full(k), _) => k.as_ref() == key.0.as_slice(),
+            (single, [value]) => single.matches_single_value(value),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<RelationalKey> for BuildBucketKey {
+    fn eq(&self, other: &RelationalKey) -> bool {
+        self.matches_relational_key(other)
+    }
+}
+
+impl RelationalJoinKeyHash for BuildBucketKey {
+    fn hash_as_relational_key(&self, state: &mut impl Hasher) {
+        use hawdb_storage::relational::RelationalValue as V;
+        match self {
+            Self::Null => std::slice::from_ref(&V::Null).hash(state),
+            Self::Boolean(v) => std::slice::from_ref(&V::Boolean(*v)).hash(state),
+            Self::BigInt(v) => std::slice::from_ref(&V::BigInt(*v)).hash(state),
+            Self::DoublePrecision(bits) => {
+                std::slice::from_ref(&V::DoublePrecision(f64::from_bits(*bits))).hash(state)
+            }
+            Self::Decimal(v) => std::slice::from_ref(&V::Decimal(*v)).hash(state),
+            Self::Uuid(v) => std::slice::from_ref(&V::Uuid(*v)).hash(state),
+            Self::Timestamp(bytes) => {
+                std::slice::from_ref(&V::Timestamp(i128::from_le_bytes(*bytes).into())).hash(state)
+            }
+            Self::TimestampTz(bytes) => {
+                std::slice::from_ref(&V::TimestampTz(i128::from_le_bytes(*bytes).into()))
+                    .hash(state)
+            }
+            // Spill-only path: delegate directly to `RelationalKey`'s slice `Hash`
+            // so recorded hashes always match `validate_spill_record` bit-for-bit.
+            Self::Text(v) => std::slice::from_ref(&V::Text(v.as_ref().to_owned())).hash(state),
+            Self::Bytea(v) => std::slice::from_ref(&V::Bytea(v.as_ref().to_vec())).hash(state),
+            Self::Full(values) => values.as_ref().hash(state),
+        }
+    }
+}
+
 /// Compact borrowed build-side equi-join key referencing `&RelationalValue`
 /// directly from the build `BoundRow` with no cross-domain coercion overhead.
 enum BuildJoinKey<'a> {
@@ -215,6 +403,25 @@ impl<'a> BuildJoinKey<'a> {
         }
     }
 
+    #[inline]
+    fn matches_bucket(&self, key: &BuildBucketKey) -> bool {
+        match (self, key) {
+            (Self::One(value), bucket) => bucket.matches_single_value(value),
+            (Self::Two([left, right]), BuildBucketKey::Full(k)) => {
+                k.len() == 2 && k[0] == **left && k[1] == **right
+            }
+            (Self::Many(values), BuildBucketKey::Full(k)) => {
+                values.len() == k.len()
+                    && values
+                        .iter()
+                        .zip(k.iter())
+                        .all(|(left, right)| **left == *right)
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     fn matches_owned(&self, key: &RelationalKey) -> bool {
         match self {
@@ -262,6 +469,19 @@ impl<'a> BuildJoinKey<'a> {
             Self::Two([left, right]) => RelationalKey(vec![(*left).clone(), (*right).clone()]),
             Self::Many(values) => {
                 RelationalKey(values.iter().map(|value| (*value).clone()).collect())
+            }
+        }
+    }
+
+    #[inline]
+    fn to_bucket_key(&self) -> BuildBucketKey {
+        match self {
+            Self::One(value) => BuildBucketKey::from_single_value(value),
+            Self::Two([left, right]) => {
+                BuildBucketKey::Full(Box::new([(*left).clone(), (*right).clone()]))
+            }
+            Self::Many(values) => {
+                BuildBucketKey::Full(values.iter().map(|value| (*value).clone()).collect())
             }
         }
     }
@@ -432,7 +652,7 @@ impl EntryCharges {
 /// (`vec_capacity_charge`) are tracked separately so container capacity remains
 /// charged until `drop(bucket.rows)` actually frees the buffer.
 struct KeyedBuildBucket<'a> {
-    key: RelationalKey,
+    key: BuildBucketKey,
     key_charge: usize,
     vec_capacity_charge: usize,
     rows: Vec<(BoundRow<'a>, usize)>,
@@ -450,18 +670,18 @@ impl<'a> HashJoinSlot<'a> {
     #[inline]
     fn find_build_index(&self, key: &BuildJoinKey<'_>) -> Option<usize> {
         match self {
-            Self::Single(bucket) => key.matches_owned(&bucket.key).then_some(0),
+            Self::Single(bucket) => key.matches_bucket(&bucket.key).then_some(0),
             Self::Collided { buckets, .. } => buckets
                 .iter()
-                .position(|bucket| key.matches_owned(&bucket.key)),
+                .position(|bucket| key.matches_bucket(&bucket.key)),
         }
     }
 
     fn find_probe(&self, key: &ProbeJoinKey<'_>) -> Option<&KeyedBuildBucket<'a>> {
         match self {
-            Self::Single(bucket) => key.matches_owned(&bucket.key).then_some(bucket),
+            Self::Single(bucket) => bucket.key.matches_probe(key).then_some(bucket),
             Self::Collided { buckets, .. } => {
-                buckets.iter().find(|bucket| key.matches_owned(&bucket.key))
+                buckets.iter().find(|bucket| bucket.key.matches_probe(key))
             }
         }
     }
@@ -491,7 +711,7 @@ fn prepare_bucket_row_vec<'b, 'a>(
 
 fn insert_colliding_bucket<'b, 'a>(
     slot: &'b mut HashJoinSlot<'a>,
-    key: RelationalKey,
+    key: BuildBucketKey,
     key_charge: usize,
     collision_growth: usize,
 ) -> &'b mut KeyedBuildBucket<'a> {
@@ -667,7 +887,7 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                         return Ok(BuildSlot::Spill(key.to_owned_key()));
                     }
                     self.tracker.try_charge(total)?;
-                    let owned_key = key.to_owned_key();
+                    let owned_key = key.to_bucket_key();
                     let bucket = insert_colliding_bucket(
                         entry.into_mut(),
                         owned_key,
@@ -699,7 +919,7 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                 self.tracker.try_charge(total)?;
                 self.table_capacity_charge =
                     self.table_capacity_charge.saturating_add(table_growth);
-                let owned_key = key.to_owned_key();
+                let owned_key = key.to_bucket_key();
                 let slot = entry.insert(HashJoinSlot::Single(KeyedBuildBucket {
                     key: owned_key,
                     key_charge,
@@ -828,7 +1048,9 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                 }
             }
             (None, std::collections::hash_map::Entry::Vacant(entry)) => {
-                let key = new_key.expect("new hash join bucket requires an owned key");
+                let key = BuildBucketKey::from_relational_key(
+                    new_key.expect("new hash join bucket requires an owned key"),
+                );
                 let slot = entry.insert(HashJoinSlot::Single(KeyedBuildBucket {
                     key,
                     key_charge: charges.key,
@@ -841,7 +1063,9 @@ impl<'a> InMemoryHashJoinBuild<'a> {
                 bucket
             }
             (None, std::collections::hash_map::Entry::Occupied(entry)) => {
-                let key = new_key.expect("colliding hash join bucket requires an owned key");
+                let key = BuildBucketKey::from_relational_key(
+                    new_key.expect("colliding hash join bucket requires an owned key"),
+                );
                 insert_colliding_bucket(
                     entry.into_mut(),
                     key,
@@ -893,10 +1117,10 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         charges: EntryCharges,
     ) -> Result<()> {
         let existing_index = self.table.get(&key_hash).and_then(|slot| match slot {
-            HashJoinSlot::Single(bucket) => (bucket.key == key).then_some(0),
-            HashJoinSlot::Collided { buckets, .. } => {
-                buckets.iter().position(|bucket| bucket.key == key)
-            }
+            HashJoinSlot::Single(bucket) => bucket.key.matches_relational_key(&key).then_some(0),
+            HashJoinSlot::Collided { buckets, .. } => buckets
+                .iter()
+                .position(|bucket| bucket.key.matches_relational_key(&key)),
         });
         let new_key = existing_index.is_none().then_some(key);
         self.insert_prechecked(key_hash, existing_index, new_key, row, charges)
@@ -1480,3 +1704,103 @@ pub(super) fn visit_hash_join<'a>(
 
 #[cfg(test)]
 mod in_memory_tests;
+
+#[cfg(test)]
+mod build_bucket_key_tests {
+    use super::*;
+    use hawdb_storage::relational::RelationalValue as V;
+
+    #[test]
+    fn build_bucket_key_matches_relational_key_eq_hash_size_and_spill() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(std::mem::size_of::<BuildBucketKey>() <= std::mem::size_of::<RelationalKey>());
+            assert_eq!(std::mem::size_of::<BuildBucketKey>(), 24);
+        }
+
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+        let decimal = hawdb_core::Decimal::new(12345, 2).unwrap();
+        let uuid = hawdb_core::Uuid::from_bytes([0xab; 16]);
+        let ts_min = hawdb_core::sql_timestamp::min_micros().into();
+        let ts_max = hawdb_core::sql_timestamp::max_micros().into();
+        let vector = hawdb_core::Vector::new(&[1.0, 2.5]).unwrap();
+        let big_text = "x".repeat(512);
+
+        let keys = vec![
+            RelationalKey(vec![V::Null]),
+            RelationalKey(vec![V::Boolean(false)]),
+            RelationalKey(vec![V::Boolean(true)]),
+            RelationalKey(vec![V::BigInt(-42)]),
+            RelationalKey(vec![V::BigInt(42)]),
+            RelationalKey(vec![V::DoublePrecision(-0.0)]),
+            RelationalKey(vec![V::DoublePrecision(0.0)]),
+            RelationalKey(vec![V::DoublePrecision(nan_a)]),
+            RelationalKey(vec![V::DoublePrecision(nan_b)]),
+            RelationalKey(vec![V::Decimal(decimal)]),
+            RelationalKey(vec![V::Uuid(uuid)]),
+            RelationalKey(vec![V::Timestamp(ts_min)]),
+            RelationalKey(vec![V::TimestampTz(ts_max)]),
+            RelationalKey(vec![V::Text("region-7".to_string())]),
+            RelationalKey(vec![V::Text(big_text)]),
+            RelationalKey(vec![V::Bytea(vec![0, 1, 127, 255])]),
+            RelationalKey(vec![V::Vector(vector)]),
+            RelationalKey(vec![V::BigInt(7), V::Text("multi".to_string())]),
+            RelationalKey(Vec::new()),
+        ];
+
+        let buckets: Vec<BuildBucketKey> = keys
+            .iter()
+            .cloned()
+            .map(BuildBucketKey::from_relational_key)
+            .collect();
+
+        for (i, (key, bucket)) in keys.iter().zip(&buckets).enumerate() {
+            // Spill hash parity must be bit-identical for every variant.
+            assert_eq!(
+                relational_hash_join_hash(bucket),
+                relational_hash_join_hash(key),
+                "spill hash mismatch for key {i}: {key:?}"
+            );
+            // BuildJoinKey::to_bucket_key parity for single & multi-col keys.
+            let from_build = match key.0.as_slice() {
+                [one] => BuildJoinKey::One(one).to_bucket_key(),
+                [a, b] => BuildJoinKey::Two([a, b]).to_bucket_key(),
+                many => BuildJoinKey::Many(many.iter().collect()).to_bucket_key(),
+            };
+            assert_eq!(
+                relational_hash_join_hash(&from_build),
+                relational_hash_join_hash(key)
+            );
+            assert!(from_build.matches_relational_key(key));
+
+            // Full pairwise equality check (including -0.0 vs +0.0 and distinct NaNs).
+            for (j, other) in keys.iter().enumerate() {
+                assert_eq!(
+                    bucket.matches_relational_key(other),
+                    i == j,
+                    "eq mismatch for ({i}, {j}): {key:?} vs {other:?}"
+                );
+            }
+
+            // ProbeJoinKey parity for <= 4 columns.
+            if key.0.len() <= 4 {
+                let mut inline = [crate::query::access::ProbeValue::Ref(
+                    hawdb_storage::relational::RelationalValueRef::Null,
+                ); 4];
+                for (slot, val) in inline.iter_mut().zip(&key.0) {
+                    *slot = crate::query::access::ProbeValue::Ref(val.as_ref());
+                }
+                let probe = ProbeJoinKey::from_inline(inline, key.0.len());
+                assert!(bucket.matches_probe(&probe), "probe mismatch for {key:?}");
+                for (j, other_bucket) in buckets.iter().enumerate() {
+                    assert_eq!(
+                        other_bucket.matches_probe(&probe),
+                        i == j,
+                        "probe pairwise mismatch for ({i}, {j})"
+                    );
+                }
+            }
+        }
+    }
+}
