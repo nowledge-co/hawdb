@@ -1431,6 +1431,8 @@ impl GraphStore {
                     }
                     if relational_only_v9_recovery {
                         DatabaseDirectoryLease::from_captured_read_only(directory)
+                    } else if read_only && !derived_repair {
+                        DatabaseDirectoryLease::from_captured_read_only_requiring_lock(directory)
                     } else {
                         DatabaseDirectoryLease::from_captured(directory)
                     }
@@ -1438,6 +1440,8 @@ impl GraphStore {
                 None => {
                     if relational_only_v9_recovery {
                         DatabaseDirectoryLease::acquire_read_only(branch_directory)
+                    } else if read_only && !derived_repair {
+                        DatabaseDirectoryLease::acquire_read_only_requiring_lock(branch_directory)
                     } else {
                         DatabaseDirectoryLease::acquire(branch_directory)
                     }

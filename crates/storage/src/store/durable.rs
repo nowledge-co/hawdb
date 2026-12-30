@@ -757,6 +757,8 @@ impl DurableStore {
             None => {
                 let lease = if relational_only_v9_recovery {
                     DatabaseDirectoryLease::acquire_read_only(path)
+                } else if read_only {
+                    DatabaseDirectoryLease::acquire_read_only_requiring_lock(path)
                 } else {
                     DatabaseDirectoryLease::acquire(path)
                 }
