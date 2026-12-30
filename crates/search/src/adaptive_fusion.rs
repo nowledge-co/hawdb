@@ -396,8 +396,8 @@ pub fn fuse_adaptive(
                     semantics,
                     weights,
                     rrf_k,
-                    v_window: vector_rank_window.min(options.max_vector_depth),
-                    t_window: text_rank_window.min(options.max_text_depth),
+                    v_window: vector_rank_window,
+                    t_window: text_rank_window,
                     options,
                 },
                 task_context,
@@ -426,7 +426,7 @@ pub fn fuse_adaptive(
                 text_source,
                 VectorRerankArgs {
                     semantics,
-                    vector_cutoff: vector_cutoff.min(options.max_vector_depth),
+                    vector_cutoff,
                     weights,
                     rrf_k,
                     options,
@@ -720,28 +720,38 @@ fn fuse_truncated_window(
         options,
     } = args;
     let mut entries: BTreeMap<String, PartialCandidate> = BTreeMap::new();
-    let (v_pulled, v_status) = drain_up_to(
-        vector_source,
-        v_window,
-        options.batch_size,
-        task_context,
-        |rank, item| {
-            let entry = entries.entry(item.id).or_default();
-            entry.vector_score = item.raw_score;
-            entry.vector_rank = Some(rank);
-        },
-    )?;
-    let (t_pulled, t_status) = drain_up_to(
-        text_source,
-        t_window,
-        options.batch_size,
-        task_context,
-        |rank, item| {
-            let entry = entries.entry(item.id).or_default();
-            entry.text_score = item.raw_score;
-            entry.text_rank = Some(rank);
-        },
-    )?;
+    let v_needed = weights.vector_weight > 0.0 && v_window > 0;
+    let t_needed = weights.text_weight > 0.0 && t_window > 0;
+    let (v_pulled, v_status) = if v_needed {
+        drain_up_to(
+            vector_source,
+            v_window.min(options.max_vector_depth),
+            options.batch_size,
+            task_context,
+            |rank, item| {
+                let entry = entries.entry(item.id).or_default();
+                entry.vector_score = item.raw_score;
+                entry.vector_rank = Some(rank);
+            },
+        )?
+    } else {
+        (0, RankedSourceStatus::Exhausted)
+    };
+    let (t_pulled, t_status) = if t_needed {
+        drain_up_to(
+            text_source,
+            t_window.min(options.max_text_depth),
+            options.batch_size,
+            task_context,
+            |rank, item| {
+                let entry = entries.entry(item.id).or_default();
+                entry.text_score = item.raw_score;
+                entry.text_rank = Some(rank);
+            },
+        )?
+    } else {
+        (0, RankedSourceStatus::Exhausted)
+    };
     let mut hits: Vec<SearchScoredCandidate> = entries
         .into_iter()
         .map(|(id, cand)| materialize_scored_candidate(id, &cand, weights, rrf_k))
@@ -753,9 +763,15 @@ fn fuse_truncated_window(
         .skip(options.offset)
         .take(options.limit)
         .collect();
-    let budget_limited = v_status == RankedSourceStatus::BudgetStopped
-        || t_status == RankedSourceStatus::BudgetStopped;
-    let exact = vector_source.is_exact_ordered() && text_source.is_exact_ordered();
+    let v_incomplete = v_needed
+        && (v_status == RankedSourceStatus::BudgetStopped
+            || (v_pulled < v_window && v_status == RankedSourceStatus::MoreAvailable));
+    let t_incomplete = t_needed
+        && (t_status == RankedSourceStatus::BudgetStopped
+            || (t_pulled < t_window && t_status == RankedSourceStatus::MoreAvailable));
+    let budget_limited = v_incomplete || t_incomplete;
+    let exact = (!v_needed || vector_source.is_exact_ordered())
+        && (!t_needed || text_source.is_exact_ordered());
     let status = if budget_limited {
         AdaptiveFusionStatus::BudgetLimited
     } else if exact {
@@ -880,17 +896,21 @@ fn fuse_vector_rerank(
         options,
     } = args;
     let mut entries: BTreeMap<String, PartialCandidate> = BTreeMap::new();
-    let (v_pulled, v_status) = drain_up_to(
-        vector_source,
-        vector_cutoff,
-        options.batch_size,
-        task_context,
-        |rank, item| {
-            let entry = entries.entry(item.id).or_default();
-            entry.vector_score = item.raw_score;
-            entry.vector_rank = Some(rank);
-        },
-    )?;
+    let (v_pulled, v_status) = if vector_cutoff > 0 {
+        drain_up_to(
+            vector_source,
+            vector_cutoff.min(options.max_vector_depth),
+            options.batch_size,
+            task_context,
+            |rank, item| {
+                let entry = entries.entry(item.id).or_default();
+                entry.vector_score = item.raw_score;
+                entry.vector_rank = Some(rank);
+            },
+        )?
+    } else {
+        (0, RankedSourceStatus::Exhausted)
+    };
     let (t_pulled, t_status) = if entries.is_empty() || weights.text_weight <= 0.0 {
         (0, RankedSourceStatus::Exhausted)
     } else {
@@ -918,9 +938,12 @@ fn fuse_vector_rerank(
         .skip(options.offset)
         .take(options.limit)
         .collect();
-    let budget_limited = v_status == RankedSourceStatus::BudgetStopped
-        || (weights.text_weight > 0.0 && t_status != RankedSourceStatus::Exhausted);
-    let exact = vector_source.is_exact_ordered()
+    let v_incomplete = vector_cutoff > 0
+        && (v_status == RankedSourceStatus::BudgetStopped
+            || (v_pulled < vector_cutoff && v_status == RankedSourceStatus::MoreAvailable));
+    let budget_limited =
+        v_incomplete || (weights.text_weight > 0.0 && t_status != RankedSourceStatus::Exhausted);
+    let exact = (vector_cutoff == 0 || vector_source.is_exact_ordered())
         && (weights.text_weight <= 0.0 || text_source.is_exact_ordered());
     let status = if budget_limited {
         AdaptiveFusionStatus::BudgetLimited
@@ -954,6 +977,9 @@ fn drain_up_to(
     task_context: Option<&RuntimeTaskContext>,
     mut on_item: impl FnMut(usize, RankedFusionItem),
 ) -> Result<(usize, RankedSourceStatus)> {
+    if max_items == 0 {
+        return Ok((0, RankedSourceStatus::MoreAvailable));
+    }
     let mut seen = BTreeSet::new();
     let mut pulled = 0usize;
     let mut status = RankedSourceStatus::Exhausted;
@@ -1212,6 +1238,116 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, HawDBError::RuntimeTaskStopped(_)));
+    }
+
+    #[test]
+    fn truncated_rrf_and_rerank_report_budget_limited_when_runtime_depth_caps_declared_window_or_is_zero(
+    ) {
+        let eq_weights = SearchFusionWeights {
+            vector_weight: 0.5,
+            text_weight: 0.5,
+        };
+        let vec_items = vec![
+            RankedFusionItem::new("a", 0.9),
+            RankedFusionItem::new("b", 0.8),
+        ];
+        let txt_items = vec![RankedFusionItem::new("b", 5.0)];
+
+        // 1. Declared windows (2, 1) with sufficient runtime depths (2, 1): "b" wins and certifies.
+        let mut vs = VecRankedFusionSource::exact(vec_items.clone());
+        let mut ts = VecRankedFusionSource::exact(txt_items.clone());
+        let declared = fuse_adaptive(
+            &mut vs,
+            &mut ts,
+            HybridFusionSemantics::truncated_rrf(eq_weights, 2, 1),
+            AdaptiveFusionOptions::new(1).with_max_depths(2, 1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(declared.hits[0].id, "b");
+        assert_eq!(declared.status, AdaptiveFusionStatus::ExhaustedComplete);
+        assert!(declared.stats.certified_complete);
+
+        // 2. Same declared windows (2, 1), but runtime depths (1, 1) cap vector rank 2:
+        //    MUST report BudgetLimited and NEVER certify completeness!
+        let mut vs = VecRankedFusionSource::exact(vec_items.clone());
+        let mut ts = VecRankedFusionSource::exact(txt_items.clone());
+        let capped = fuse_adaptive(
+            &mut vs,
+            &mut ts,
+            HybridFusionSemantics::truncated_rrf(eq_weights, 2, 1),
+            AdaptiveFusionOptions::new(1).with_max_depths(1, 1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(capped.status, AdaptiveFusionStatus::BudgetLimited);
+        assert!(!capped.stats.certified_complete);
+        assert_eq!(capped.stats.vector_depth_pulled, 1);
+
+        // 3. Zero runtime depth on a non-zero declared window MUST report BudgetLimited
+        //    (never ExhaustedComplete via drain_up_to default status).
+        let mut vs = VecRankedFusionSource::exact(vec_items.clone());
+        let mut ts = VecRankedFusionSource::exact(txt_items.clone());
+        let zero_depth = fuse_adaptive(
+            &mut vs,
+            &mut ts,
+            HybridFusionSemantics::truncated_rrf(eq_weights, 2, 1),
+            AdaptiveFusionOptions::new(1).with_max_depths(0, 1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(zero_depth.status, AdaptiveFusionStatus::BudgetLimited);
+        assert!(!zero_depth.stats.certified_complete);
+        assert_eq!(zero_depth.stats.vector_depth_pulled, 0);
+
+        // 4. Zero runtime depth on HardLexicalMatch and VectorRerankByText also reports BudgetLimited.
+        let mut vs = VecRankedFusionSource::exact(vec_items.clone());
+        let mut ts = VecRankedFusionSource::exact(txt_items.clone());
+        let zero_hard = fuse_adaptive(
+            &mut vs,
+            &mut ts,
+            HybridFusionSemantics::HardLexicalMatch {
+                weights: eq_weights,
+                rrf_k: 60.0,
+            },
+            AdaptiveFusionOptions::new(1).with_max_depths(1, 0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(zero_hard.status, AdaptiveFusionStatus::BudgetLimited);
+        assert!(!zero_hard.stats.certified_complete);
+
+        let mut vs = VecRankedFusionSource::exact(vec_items.clone());
+        let mut ts = VecRankedFusionSource::exact(txt_items.clone());
+        let capped_rerank = fuse_adaptive(
+            &mut vs,
+            &mut ts,
+            HybridFusionSemantics::VectorRerankByText {
+                vector_cutoff: 2,
+                weights: eq_weights,
+                rrf_k: 60.0,
+            },
+            AdaptiveFusionOptions::new(1).with_max_depths(1, 1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(capped_rerank.status, AdaptiveFusionStatus::BudgetLimited);
+        assert!(!capped_rerank.stats.certified_complete);
+
+        // 5. Source genuinely exhausted before declared window (1 item < window 2) with
+        //    runtime depth 1 IS complete because no 2nd item exists.
+        let mut vs = VecRankedFusionSource::exact(vec![RankedFusionItem::new("a", 0.9)]);
+        let mut ts = VecRankedFusionSource::exact(txt_items);
+        let short_source = fuse_adaptive(
+            &mut vs,
+            &mut ts,
+            HybridFusionSemantics::truncated_rrf(eq_weights, 2, 1),
+            AdaptiveFusionOptions::new(1).with_max_depths(1, 1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(short_source.status, AdaptiveFusionStatus::ExhaustedComplete);
+        assert!(short_source.stats.certified_complete);
     }
 
     #[test]
