@@ -373,10 +373,27 @@ impl BindingBatchSource for HashJoinFilteredSource<'_> {
         execution_limit: ExecutionLimit,
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
-        if std::ptr::eq(input, self.left)
-            && let Some(filter) = self.left_filter
+        let pushed_filter = if std::ptr::eq(input, self.left) {
+            self.left_filter
+        } else if std::ptr::eq(input, self.right) {
+            self.right_filter
+        } else {
+            None
+        };
+        if let Some(filter) = pushed_filter
             && let PhysicalPlan::SeqNodeScan { variable, label } = input
         {
+            runtime_checkpoint(self.context.task_context)?;
+            if execution_limit.output_rows == Some(0) {
+                return Ok(BatchControl::Continue);
+            }
+            self.context.observer.record_operator_start(input);
+            let mut observed_emit = |batch: BindingBatch| {
+                self.context
+                    .observer
+                    .record_operator_output(input, batch.len());
+                emit(batch)
+            };
             return stream_node_scan_batches(
                 Some(input),
                 variable,
@@ -384,21 +401,7 @@ impl BindingBatchSource for HashJoinFilteredSource<'_> {
                 Some(filter),
                 self.context,
                 execution_limit,
-                emit,
-            );
-        }
-        if std::ptr::eq(input, self.right)
-            && let Some(filter) = self.right_filter
-            && let PhysicalPlan::SeqNodeScan { variable, label } = input
-        {
-            return stream_node_scan_batches(
-                Some(input),
-                variable,
-                label,
-                Some(filter),
-                self.context,
-                execution_limit,
-                emit,
+                &mut observed_emit,
             );
         }
         execute_binding_batches(input, self.context, execution_limit, emit)
@@ -526,13 +529,20 @@ fn stream_filtered_hash_join_batches(
                 context.task_context,
             )
     };
+    context.observer.record_operator_start(spec.plan);
+    let mut observed_emit = |batch: BindingBatch| {
+        context
+            .observer
+            .record_operator_output(spec.plan, batch.len());
+        emit(batch)
+    };
     crate::blocking::stream_hash_join_batches_filtered(
         spec.plan,
         &mut source,
         context.kernel_context(),
         execution_limit,
         (!residual_conjuncts.is_empty()).then_some(&mut eval_pair),
-        emit,
+        &mut observed_emit,
     )
 }
 
