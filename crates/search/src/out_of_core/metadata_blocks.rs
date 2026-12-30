@@ -1354,12 +1354,9 @@ impl KeyFilter<'_> {
 /// ascending (deduplicated) so matching advances in one monotonic pass.
 #[derive(Clone, Copy)]
 enum WantedIds<'a> {
-    #[cfg(test)]
     Set(&'a BTreeSet<&'a str>),
     #[cfg(test)]
     Sorted(&'a [&'a str]),
-    #[cfg(not(test))]
-    _Unused(std::marker::PhantomData<&'a ()>),
 }
 
 enum RecordMemory<'a> {
@@ -1428,7 +1425,6 @@ fn parse_block_records(
                 }
                 matched
             }
-            #[cfg(test)]
             (None, Some(WantedIds::Set(wanted))) => wanted.contains(id),
             #[cfg(test)]
             (None, Some(WantedIds::Sorted(wanted))) => {
@@ -1442,8 +1438,6 @@ fn parse_block_records(
                     false
                 }
             }
-            #[cfg(not(test))]
-            (None, Some(WantedIds::_Unused(_))) => unreachable!(),
             (None, None) => true,
         };
 
@@ -1799,10 +1793,51 @@ pub(super) fn read_documents_by_ids(
 /// Reads only the specific documents in `ids` from an `HDMBLK01` segment,
 /// yielding owned `SearchMetadataDocument` values so callers can move IDs and
 /// metadata maps without cloning while reusing `scratch` across blocks.
-#[cfg(test)]
 pub(super) fn read_owned_documents_by_ids(
     target: SegmentRef<'_>,
     ids: &BTreeSet<&str>,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    context: Option<QueryContext<'_>>,
+    scratch: &mut MetadataBlockScratch,
+    visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
+) -> Result<()> {
+    read_owned_documents_by_ids_inner(
+        target,
+        (ids, true),
+        metrics,
+        memory,
+        context,
+        scratch,
+        visit,
+    )
+}
+
+/// Reads whichever documents from `ids` exist in an `HDMBLK01` segment without
+/// requiring a prior lexical document-block existence probe (#2964).
+pub(super) fn read_existing_owned_documents_by_ids(
+    target: SegmentRef<'_>,
+    ids: &BTreeSet<&str>,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    context: Option<QueryContext<'_>>,
+    scratch: &mut MetadataBlockScratch,
+    visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
+) -> Result<()> {
+    read_owned_documents_by_ids_inner(
+        target,
+        (ids, false),
+        metrics,
+        memory,
+        context,
+        scratch,
+        visit,
+    )
+}
+
+fn read_owned_documents_by_ids_inner(
+    target: SegmentRef<'_>,
+    (ids, require_all_present): (&BTreeSet<&str>, bool),
     metrics: &mut SearchOutOfCoreMetrics,
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
@@ -1825,10 +1860,13 @@ pub(super) fn read_owned_documents_by_ids(
         let entry = &entries[0];
         let first_id = index.first_id(entry);
         let last_id = index.last_id(entry);
-        if ids.iter().any(|&id| id < first_id || id > last_id) {
+        if require_all_present && ids.iter().any(|&id| id < first_id || id > last_id) {
             return Err(invalid(
                 "requested document id is missing from metadata index",
             ));
+        }
+        if !require_all_present && !ids.iter().any(|&id| id >= first_id && id <= last_id) {
+            return Ok(());
         }
         if let Some(context) = context {
             context.checkpoint()?;
@@ -1859,7 +1897,7 @@ pub(super) fn read_owned_documents_by_ids(
                 Ok(())
             },
         )?;
-        if matched != ids.len() {
+        if require_all_present && matched != ids.len() {
             return Err(invalid(
                 "requested document id is missing from metadata block",
             ));
@@ -1868,9 +1906,14 @@ pub(super) fn read_owned_documents_by_ids(
     }
     if ids.len() == 1 {
         let &only_id = ids.iter().next().expect("len checked to be 1");
-        let block_idx = index
-            .find_block_by_id(only_id)
-            .ok_or_else(|| invalid("requested document id is missing from metadata index"))?;
+        let Some(block_idx) = index.find_block_by_id(only_id) else {
+            if require_all_present {
+                return Err(invalid(
+                    "requested document id is missing from metadata index",
+                ));
+            }
+            return Ok(());
+        };
         let entry = &entries[block_idx];
         if let Some(context) = context {
             context.checkpoint()?;
@@ -1901,7 +1944,7 @@ pub(super) fn read_owned_documents_by_ids(
                 Ok(())
             },
         )?;
-        if matched != 1 {
+        if require_all_present && matched != 1 {
             return Err(invalid(
                 "requested document id is missing from metadata block",
             ));
@@ -1910,9 +1953,14 @@ pub(super) fn read_owned_documents_by_ids(
     }
     let mut by_block: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
     for &id in ids {
-        let block_idx = index
-            .find_block_by_id(id)
-            .ok_or_else(|| invalid("requested document id is missing from metadata index"))?;
+        let Some(block_idx) = index.find_block_by_id(id) else {
+            if require_all_present {
+                return Err(invalid(
+                    "requested document id is missing from metadata index",
+                ));
+            }
+            continue;
+        };
         by_block.entry(block_idx).or_default().insert(id);
     }
     for (block_idx, wanted) in by_block {
@@ -1946,7 +1994,7 @@ pub(super) fn read_owned_documents_by_ids(
                 Ok(())
             },
         )?;
-        if matched != wanted.len() {
+        if require_all_present && matched != wanted.len() {
             return Err(invalid(
                 "requested document id is missing from metadata block",
             ));

@@ -237,6 +237,7 @@ mod search_projection_rebuild_facade;
 mod search_projection_schema_states;
 mod set_expressions;
 mod set_mutations;
+mod shared_eligibility;
 mod shortest_paths;
 mod simple_case_dispatch;
 mod skill_lifecycle;

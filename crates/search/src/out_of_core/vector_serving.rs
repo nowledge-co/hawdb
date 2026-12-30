@@ -647,6 +647,7 @@ pub(super) struct RerankPolicy<'a> {
     pub(super) score: RerankScore,
     pub(super) query: Option<QueryContext<'a>>,
     pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
+    pub(super) allowed_overlay_ids: Option<&'a [String]>,
     pub(super) predicates: Option<&'a SearchPredicateSet>,
     pub(super) typed_predicates: Option<&'a hawdb_optimizer_predicate::TypedSearchPredicateSet>,
 }
@@ -724,6 +725,7 @@ pub(super) struct ScanOptions<'a> {
     pub(super) candidate_window: Option<usize>,
     pub(super) query: Option<QueryContext<'a>>,
     pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
+    pub(super) allowed_overlay_ids: Option<&'a [String]>,
     pub(super) predicates: &'a SearchPredicateSet,
     pub(super) typed_predicates: &'a hawdb_optimizer_predicate::TypedSearchPredicateSet,
 }
@@ -827,6 +829,7 @@ impl SearchOutOfCoreReader {
                 score: RerankScore::NegatedDistance,
                 query: Some(query),
                 overlay: None,
+                allowed_overlay_ids: None,
                 predicates: None,
                 typed_predicates: None,
             },
@@ -893,6 +896,7 @@ impl SearchOutOfCoreReader {
                     metrics,
                     options.query,
                     options.overlay,
+                    options.allowed_overlay_ids,
                     options.predicates,
                     options.typed_predicates,
                 );
@@ -945,6 +949,7 @@ impl SearchOutOfCoreReader {
                         score: RerankScore::Relevance,
                         query: options.query,
                         overlay: options.overlay,
+                        allowed_overlay_ids: options.allowed_overlay_ids,
                         predicates: Some(options.predicates),
                         typed_predicates: Some(options.typed_predicates),
                     },
@@ -962,6 +967,7 @@ impl SearchOutOfCoreReader {
                     metrics,
                     options.query,
                     options.overlay,
+                    options.allowed_overlay_ids,
                     options.predicates,
                     options.typed_predicates,
                 )?;
@@ -999,6 +1005,7 @@ impl SearchOutOfCoreReader {
                             score: RerankScore::Relevance,
                             query: options.query,
                             overlay: options.overlay,
+                            allowed_overlay_ids: options.allowed_overlay_ids,
                             predicates: Some(options.predicates),
                             typed_predicates: Some(options.typed_predicates),
                         },
@@ -1014,6 +1021,7 @@ impl SearchOutOfCoreReader {
                                 metrics,
                                 options.query,
                                 options.overlay,
+                                options.allowed_overlay_ids,
                                 options.predicates,
                                 options.typed_predicates,
                             )?;
@@ -1040,6 +1048,7 @@ impl SearchOutOfCoreReader {
                     metrics,
                     options.query,
                     options.overlay,
+                    options.allowed_overlay_ids,
                     options.predicates,
                     options.typed_predicates,
                 )?;
@@ -1073,6 +1082,7 @@ impl SearchOutOfCoreReader {
                                 score: RerankScore::Relevance,
                                 query: options.query,
                                 overlay: options.overlay,
+                                allowed_overlay_ids: options.allowed_overlay_ids,
                                 predicates: Some(options.predicates),
                                 typed_predicates: Some(options.typed_predicates),
                             },
@@ -1097,6 +1107,7 @@ impl SearchOutOfCoreReader {
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
         overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        allowed_overlay_ids: Option<&[String]>,
         predicates: &SearchPredicateSet,
         typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
     ) -> Result<VectorScoreScan> {
@@ -1225,6 +1236,7 @@ impl SearchOutOfCoreReader {
                 self.vector_scoring(),
                 predicates,
                 typed_predicates,
+                allowed_overlay_ids,
                 &mut collector,
                 &mut vector_document_count,
                 task_context,
@@ -2067,6 +2079,7 @@ impl SearchOutOfCoreReader {
                 self.vector_scoring(),
                 predicates,
                 typed_predicates,
+                policy.allowed_overlay_ids,
                 &mut collector,
                 &mut vector_document_count,
                 task_context,
