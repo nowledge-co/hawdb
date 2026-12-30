@@ -220,6 +220,7 @@ use hawdb_storage::artifact_files::{
     parse_relational_index_manifest_generation_file,
     parse_relational_overflow_extent_generation_file, parse_relational_overflow_generation_file,
     parse_relational_row_generation_file, parse_relational_row_page_artifact_generation_file,
+    parse_relational_row_page_dir_blocks_generation_file,
     property_projection_artifact_generation_file, property_projection_manifest_generation_file,
     property_spill_artifact_generation_file, property_spill_manifest_generation_file,
     relational_checkpoint_generation_file, storage_generation_for_file, store_id_for_path,

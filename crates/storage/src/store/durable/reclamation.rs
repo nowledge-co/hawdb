@@ -31,7 +31,8 @@ use crate::error::{HawDBError, Result};
 use crate::file_io as fs;
 use crate::store::{
     parse_append_segment_generation_file, parse_relational_overflow_extent_generation_file,
-    parse_relational_row_page_artifact_generation_file, read_branch_head_for_wal_sweep,
+    parse_relational_row_page_artifact_generation_file,
+    parse_relational_row_page_dir_blocks_generation_file, read_branch_head_for_wal_sweep,
     remove_generation_reclamation_candidate, storage_generation_for_file,
     sync_branch_directory_for_wal_sweep, sync_parent_dir,
 };
@@ -494,14 +495,17 @@ impl DurableStore {
                 retained_generations.insert(previous_checkpoint_generation);
             }
         }
-        let (retained_row_page_generations, retained_overflow_extent_generations) =
-            match self.retained_relational_physical_generations(&retained_generations) {
-                Ok(generations) => generations,
-                Err(_) => {
-                    debt.retry_required = true;
-                    return (debt, reclaimed_bytes);
-                }
-            };
+        let (
+            retained_row_page_generations,
+            retained_dir_block_generations,
+            retained_overflow_extent_generations,
+        ) = match self.retained_relational_physical_generations(&retained_generations) {
+            Ok(generations) => generations,
+            Err(_) => {
+                debt.retry_required = true;
+                return (debt, reclaimed_bytes);
+            }
+        };
         let retained_append_segment_generations =
             match self.retained_append_physical_generations(&retained_generations) {
                 Ok(generations) => generations,
@@ -557,6 +561,9 @@ impl DurableStore {
             }) {
                 if parse_relational_row_page_artifact_generation_file(name)
                     .is_some_and(|generation| retained_row_page_generations.contains(&generation))
+                    || parse_relational_row_page_dir_blocks_generation_file(name).is_some_and(
+                        |generation| retained_dir_block_generations.contains(&generation),
+                    )
                     || parse_relational_overflow_extent_generation_file(name).is_some_and(
                         |generation| retained_overflow_extent_generations.contains(&generation),
                     )
@@ -701,8 +708,9 @@ impl DurableStore {
     fn retained_relational_physical_generations(
         &self,
         retained_generations: &BTreeSet<u64>,
-    ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
+    ) -> Result<(BTreeSet<u64>, BTreeSet<u64>, BTreeSet<u64>)> {
         let mut row_page_generations = BTreeSet::new();
+        let mut dir_block_generations = BTreeSet::new();
         let mut overflow_extent_generations = BTreeSet::new();
 
         for &generation in retained_generations {
@@ -735,6 +743,7 @@ impl DurableStore {
                     hawdb_storage::relational::RelationalRowPagePublicationConfig::default(),
                 )
                 .map_err(HawDBError::from_storage_error)?;
+                dir_block_generations.extend(rows.dir_block_generations());
                 let tables = rows
                     .manifest()
                     .tables
@@ -751,7 +760,11 @@ impl DurableStore {
             }
         }
 
-        Ok((row_page_generations, overflow_extent_generations))
+        Ok((
+            row_page_generations,
+            dir_block_generations,
+            overflow_extent_generations,
+        ))
     }
 
     fn retained_append_physical_generations(

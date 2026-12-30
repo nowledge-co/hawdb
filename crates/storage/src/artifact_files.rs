@@ -251,6 +251,7 @@ pub fn parse_relational_row_generation_file(name: &str) -> Option<u64> {
             parse_hyphenated_generation_file(name, "relational-row-root-", ".descriptors.hawdb")
         })
         .or_else(|| parse_hyphenated_generation_file(name, "relational-row-root-", ".keys.hawdb"))
+        .or_else(|| parse_hyphenated_generation_file(name, "relational-row-dir-", ".blocks.hawdb"))
         .or_else(|| {
             parse_hyphenated_generation_file(name, "relational-row-pages-", ".manifest.hawdb")
         })
@@ -258,6 +259,10 @@ pub fn parse_relational_row_generation_file(name: &str) -> Option<u64> {
 
 pub fn parse_relational_row_page_artifact_generation_file(name: &str) -> Option<u64> {
     parse_hyphenated_generation_file(name, "relational-row-pages-", ".pages.hawdb")
+}
+
+pub fn parse_relational_row_page_dir_blocks_generation_file(name: &str) -> Option<u64> {
+    parse_hyphenated_generation_file(name, "relational-row-dir-", ".blocks.hawdb")
 }
 
 pub fn parse_relational_overflow_generation_file(name: &str) -> Option<u64> {

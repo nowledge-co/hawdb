@@ -34,10 +34,14 @@ use crate::relational::codec::IndexSchemaLayout;
 /// an unsupported format rather than reported as corruption (#1901).
 const MANIFEST_MAGIC_PREFIX: &[u8; 6] = b"SKRPGM";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKRPGM05";
-const ROW_PAGE_FORMAT_VERSION: u16 = 5;
+const CHUNKED_MANIFEST_MAGIC: &[u8; 8] = b"SKRPGM06";
+const ROW_PAGE_FORMAT_VERSION: u16 = 6;
+const FLAT_MAX_FORMAT_VERSION: u16 = 5;
 const MANIFEST_VERSION: u16 = 1;
 /// generation, allocated pages, allocated bytes, live pages, live bytes.
 pub(super) const PHYSICAL_GENERATION_BYTES: usize = 40;
+/// generation, allocated bytes.
+pub(super) const DIR_GENERATION_BYTES: usize = 16;
 pub(super) const OCCUPANCY_TRAILER_BYTES: usize = 12;
 pub(super) const MANIFEST_HEADER_BYTES: usize = 316;
 const MANIFEST_INTEGRITY_OFFSET: usize = 280;
@@ -73,17 +77,37 @@ fn manifest_magic(layout: IndexSchemaLayout) -> &'static [u8; 8] {
     }
 }
 
+pub(super) fn flat_format_version_for_tables(tables: &[RelationalRowPageTableRoot]) -> u16 {
+    manifest_format_version_for_layout(layout_for_tables(tables))
+}
+
+fn manifest_format_version_for_layout(layout: IndexSchemaLayout) -> u16 {
+    match layout {
+        IndexSchemaLayout::Full => 2,
+        IndexSchemaLayout::Predicate => 3,
+        IndexSchemaLayout::Include => 4,
+        IndexSchemaLayout::Combined => FLAT_MAX_FORMAT_VERSION,
+    }
+}
+
 pub(super) fn root_set_digest(
     tables: &[RelationalRowPageTableRoot],
 ) -> Result<Sha256Digest, RelationalRowPagePublicationError> {
-    root_set_digest_inner(tables, layout_for_tables(tables))
+    root_set_digest_inner(tables, layout_for_tables(tables), false)
+}
+
+pub(super) fn chunked_root_set_digest(
+    tables: &[RelationalRowPageTableRoot],
+) -> Result<Sha256Digest, RelationalRowPagePublicationError> {
+    root_set_digest_inner(tables, IndexSchemaLayout::Combined, true)
 }
 
 fn root_set_digest_inner(
     tables: &[RelationalRowPageTableRoot],
     layout: IndexSchemaLayout,
+    chunked: bool,
 ) -> Result<Sha256Digest, RelationalRowPagePublicationError> {
-    let payload = encode_tables(tables, None, layout)?;
+    let payload = encode_tables(tables, None, layout, chunked)?;
     let mut hasher = IntegrityHasher::new();
     hasher.update(&payload);
     Ok(hasher.finish().sha256)
@@ -101,15 +125,35 @@ fn encode_manifest_inner(
     config: RelationalRowPagePublicationConfig,
     work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<Vec<u8>, RelationalRowPagePublicationError> {
-    let layout = layout_for_tables(&manifest.tables);
+    let chunked = manifest.format_version == ROW_PAGE_FORMAT_VERSION;
+    let layout = if chunked {
+        IndexSchemaLayout::Combined
+    } else {
+        layout_for_tables(&manifest.tables)
+    };
     validate_manifest_inner(manifest, config, ErrorClass::Admission, work, layout)?;
-    let mut payload = encode_tables(&manifest.tables, work, layout)?;
+    let mut payload = encode_tables(&manifest.tables, work, layout, chunked)?;
     let unit = start_unit(work)?;
+    let dir_gen_bytes = if chunked {
+        manifest
+            .dir_generations
+            .len()
+            .checked_mul(DIR_GENERATION_BYTES)
+            .and_then(|bytes| bytes.checked_add(4))
+            .ok_or_else(|| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page dir-generation metadata length overflow".to_string(),
+                )
+            })?
+    } else {
+        0
+    };
     let occupancy_bytes = manifest
         .physical_generations
         .len()
         .checked_mul(PHYSICAL_GENERATION_BYTES)
         .and_then(|bytes| bytes.checked_add(OCCUPANCY_TRAILER_BYTES))
+        .and_then(|bytes| bytes.checked_add(dir_gen_bytes))
         .and_then(|bytes| bytes.checked_add(payload.len()))
         .and_then(|bytes| bytes.checked_add(MANIFEST_HEADER_BYTES))
         .ok_or_else(|| {
@@ -123,6 +167,23 @@ fn encode_manifest_inner(
         ));
     }
     finish_unit(unit);
+    if chunked {
+        let unit = start_unit(work)?;
+        for entry in &manifest.dir_generations {
+            payload.extend_from_slice(&entry.generation.to_le_bytes());
+            payload.extend_from_slice(&entry.allocated_bytes.to_le_bytes());
+        }
+        payload.extend_from_slice(
+            &u32::try_from(manifest.dir_generations.len())
+                .map_err(|_| {
+                    RelationalRowPagePublicationError::Admission(
+                        "row-page dir-generation count exceeds u32".to_string(),
+                    )
+                })?
+                .to_le_bytes(),
+        );
+        finish_unit(unit);
+    }
     for entry in &manifest.physical_generations {
         let unit = start_unit(work)?;
         payload.extend_from_slice(&entry.generation.to_le_bytes());
@@ -155,7 +216,11 @@ fn encode_manifest_inner(
     }
 
     let mut encoded = Vec::with_capacity(encoded_len);
-    encoded.extend_from_slice(manifest_magic(layout));
+    encoded.extend_from_slice(if chunked {
+        CHUNKED_MANIFEST_MAGIC
+    } else {
+        manifest_magic(layout)
+    });
     encoded.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
     encoded.extend_from_slice(&0u16.to_le_bytes());
     encoded.extend_from_slice(&manifest.generation.to_le_bytes());
@@ -369,11 +434,12 @@ fn decode_manifest_inner(
     work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<RelationalRowPageRootManifest, RelationalRowPagePublicationError> {
     let unit = start_unit(work)?;
-    let layout = match manifest_format_version(encoded) {
-        Some(ROW_PAGE_FORMAT_VERSION) => IndexSchemaLayout::Combined,
-        Some(4) => IndexSchemaLayout::Include,
-        Some(3) => IndexSchemaLayout::Predicate,
-        Some(2) => IndexSchemaLayout::Full,
+    let (format_version, layout) = match manifest_format_version(encoded) {
+        Some(ROW_PAGE_FORMAT_VERSION) => (ROW_PAGE_FORMAT_VERSION, IndexSchemaLayout::Combined),
+        Some(5) => (5, IndexSchemaLayout::Combined),
+        Some(4) => (4, IndexSchemaLayout::Include),
+        Some(3) => (3, IndexSchemaLayout::Predicate),
+        Some(2) => (2, IndexSchemaLayout::Full),
         // Fixed-slot v1 databases must be recreated; a newer release's
         // manifest needs a newer reader. Neither is corruption.
         Some(found) if found == 1 || found > ROW_PAGE_FORMAT_VERSION => {
@@ -391,6 +457,7 @@ fn decode_manifest_inner(
             ))
         }
     };
+    let chunked = format_version == ROW_PAGE_FORMAT_VERSION;
     if encoded.len() < MANIFEST_HEADER_BYTES {
         return Err(RelationalRowPagePublicationError::Corrupt(
             "invalid row-page manifest header".into(),
@@ -504,13 +571,44 @@ fn decode_manifest_inner(
                 "row-page physical-generation count exceeds its manifest payload".to_string(),
             )
         })?;
+    let (tables_end, dir_generations) = if chunked {
+        let dir_count_offset = generations_offset.checked_sub(4).ok_or_else(|| {
+            RelationalRowPagePublicationError::Corrupt(
+                "row-page manifest lacks its dir-generation count".to_string(),
+            )
+        })?;
+        let dir_count = read_u32(&payload[dir_count_offset..generations_offset]) as usize;
+        let dir_start = dir_count
+            .checked_mul(DIR_GENERATION_BYTES)
+            .and_then(|bytes| dir_count_offset.checked_sub(bytes))
+            .ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(
+                    "row-page dir-generation count exceeds its manifest payload".to_string(),
+                )
+            })?;
+        let mut dir_gens = Vec::with_capacity(dir_count);
+        for entry in payload[dir_start..dir_count_offset]
+            .as_chunks::<DIR_GENERATION_BYTES>()
+            .0
+            .iter()
+        {
+            dir_gens.push(super::RelationalRowPageDirGeneration {
+                generation: read_u64(&entry[..8]),
+                allocated_bytes: read_u64(&entry[8..16]),
+            });
+        }
+        (dir_start, dir_gens)
+    } else {
+        (generations_offset, Vec::new())
+    };
     finish_unit(unit);
     let tables = decode_tables(
-        &payload[..generations_offset],
+        &payload[..tables_end],
         table_count,
         config,
         work,
         layout,
+        chunked,
     )?;
     let mut physical_generations = Vec::with_capacity(generation_count);
     for entry in payload[generations_offset..trailer_offset]
@@ -529,6 +627,7 @@ fn decode_manifest_inner(
         finish_unit(unit);
     }
     let manifest = RelationalRowPageRootManifest {
+        format_version,
         generation,
         source_commit_epoch,
         previous_generation: (previous != 0).then_some(previous),
@@ -544,6 +643,7 @@ fn decode_manifest_inner(
         overflow_root,
         tables,
         physical_generations,
+        dir_generations,
     };
     validate_manifest_inner(&manifest, config, ErrorClass::Corrupt, work, layout)?;
     if let Some(work) = work {
@@ -660,21 +760,52 @@ fn validate_manifest_inner(
     finish_unit(unit);
     validate_occupancy(manifest, config, class, work)?;
     let unit = start_unit(work)?;
-    let expected_descriptor_bytes = manifest
-        .root_page_count
-        .checked_mul(super::root::ROOT_DESCRIPTOR_BYTES as u64)
-        .ok_or_else(|| fail("row-page descriptor length overflow".to_string()))?;
-    if manifest.root_descriptor_artifact.encoded_len != expected_descriptor_bytes {
-        return Err(fail(format!(
-            "row-page descriptor artifact declares {} bytes, expected {expected_descriptor_bytes}",
-            manifest.root_descriptor_artifact.encoded_len
-        )));
-    }
-    if manifest.root_key_artifact.encoded_len > config.max_root_key_bytes.get() {
-        return Err(fail(format!(
-            "row-page root keys contain {} bytes, exceeding limit {}",
-            manifest.root_key_artifact.encoded_len, config.max_root_key_bytes
-        )));
+    let chunked = manifest.format_version == ROW_PAGE_FORMAT_VERSION;
+    if !chunked {
+        let expected_descriptor_bytes = manifest
+            .root_page_count
+            .checked_mul(super::root::ROOT_DESCRIPTOR_BYTES as u64)
+            .ok_or_else(|| fail("row-page descriptor length overflow".to_string()))?;
+        if manifest.root_descriptor_artifact.encoded_len != expected_descriptor_bytes {
+            return Err(fail(format!(
+                "row-page descriptor artifact declares {} bytes, expected {expected_descriptor_bytes}",
+                manifest.root_descriptor_artifact.encoded_len
+            )));
+        }
+        if manifest.root_key_artifact.encoded_len > config.max_root_key_bytes.get() {
+            return Err(fail(format!(
+                "row-page root keys contain {} bytes, exceeding limit {}",
+                manifest.root_key_artifact.encoded_len, config.max_root_key_bytes
+            )));
+        }
+    } else {
+        if manifest.root_key_artifact.encoded_len != 0 {
+            return Err(fail(
+                "chunked row-page manifest must not carry a flat root key artifact".to_string(),
+            ));
+        }
+        let mut prev_dir_gen = 0_u64;
+        let mut current_dir_bytes = 0_u64;
+        for entry in &manifest.dir_generations {
+            if entry.generation <= prev_dir_gen
+                || entry.generation > manifest.generation
+                || entry.allocated_bytes == 0
+            {
+                return Err(fail(
+                    "chunked row-page dir generations are unordered or invalid".to_string(),
+                ));
+            }
+            if entry.generation == manifest.generation {
+                current_dir_bytes = entry.allocated_bytes;
+            }
+            prev_dir_gen = entry.generation;
+        }
+        if current_dir_bytes != manifest.root_descriptor_artifact.encoded_len {
+            return Err(fail(
+                "chunked row-page dir artifact length does not match its dir-generation entry"
+                    .to_string(),
+            ));
+        }
     }
     if manifest.tables.len() > config.max_tables.get() {
         return Err(fail(format!(
@@ -755,10 +886,28 @@ fn validate_manifest_inner(
                 table.table
             )));
         }
-        if table.first_descriptor != expected_descriptor {
+        if !chunked && table.first_descriptor != expected_descriptor {
             return Err(fail(format!(
                 "table {} starts at descriptor {}, expected {expected_descriptor}",
                 table.table, table.first_descriptor
+            )));
+        }
+        if chunked && table.first_descriptor != 0 {
+            return Err(fail(format!(
+                "chunked table {} must have zero first_descriptor",
+                table.table
+            )));
+        }
+        if chunked && (table.page_count > 0) != table.dir_root.is_some() {
+            return Err(fail(format!(
+                "chunked table {} dir_root presence does not match page_count",
+                table.table
+            )));
+        }
+        if !chunked && table.dir_root.is_some() {
+            return Err(fail(format!(
+                "flat table {} must not carry a dir_root",
+                table.table
             )));
         }
         expected_descriptor = expected_descriptor
@@ -815,8 +964,10 @@ fn validate_manifest_inner(
         )));
     }
     let digest = match work {
-        Some(work) => checkpoint::root_set_digest_for_layout(&manifest.tables, work, layout)?,
-        None => root_set_digest_inner(&manifest.tables, layout)?,
+        Some(work) => {
+            checkpoint::root_set_digest_for_layout(&manifest.tables, work, layout, chunked)?
+        }
+        None => root_set_digest_inner(&manifest.tables, layout, chunked)?,
     };
     if digest != manifest.root_set_digest {
         return Err(fail("row-page root-set digest mismatch".to_string()));
@@ -900,6 +1051,7 @@ fn encode_tables(
     tables: &[RelationalRowPageTableRoot],
     work: Option<&crate::background::CheckpointWorkContext>,
     layout: IndexSchemaLayout,
+    chunked: bool,
 ) -> Result<Vec<u8>, RelationalRowPagePublicationError> {
     let mut encoded = Vec::new();
     for table in tables {
@@ -930,6 +1082,18 @@ fn encode_tables(
         finish_unit(unit);
         encode_raw_bytes(&table.lower_bound, &mut encoded, work)?;
         encode_raw_bytes(&table.upper_bound, &mut encoded, work)?;
+        if chunked {
+            let unit = start_unit(work)?;
+            match table.dir_root {
+                Some(dir_root) => {
+                    encoded.push(1);
+                    dir_root.root.encode_into(&mut encoded);
+                    encoded.push(dir_root.height);
+                }
+                None => encoded.push(0),
+            }
+            finish_unit(unit);
+        }
     }
     finish_work(work)?;
     Ok(encoded)
@@ -941,6 +1105,7 @@ fn decode_tables(
     config: RelationalRowPagePublicationConfig,
     work: Option<&crate::background::CheckpointWorkContext>,
     layout: IndexSchemaLayout,
+    chunked: bool,
 ) -> Result<Vec<RelationalRowPageTableRoot>, RelationalRowPagePublicationError> {
     let unit = start_unit(work)?;
     let mut tables = Vec::with_capacity(table_count);
@@ -1030,6 +1195,39 @@ fn decode_tables(
             "table upper bound",
             work,
         )?;
+        let dir_root = if chunked {
+            let tag = take(payload, &mut offset, 1, "table dir root flag")?[0];
+            match tag {
+                0 => None,
+                1 => {
+                    let ref_bytes = take(
+                        payload,
+                        &mut offset,
+                        hawdb_storage_codec::row_page_dir::ROW_PAGE_DIR_BLOCK_REF_BYTES,
+                        "table dir root ref",
+                    )?;
+                    let root = super::RowPageDirBlockRef::decode(ref_bytes).map_err(|error| {
+                        RelationalRowPagePublicationError::Corrupt(error.to_string())
+                    })?;
+                    let height = take(payload, &mut offset, 1, "table dir root height")?[0];
+                    if height == 0
+                        || height > hawdb_storage_codec::row_page_dir::MAX_ROW_PAGE_DIR_TREE_HEIGHT
+                    {
+                        return Err(RelationalRowPagePublicationError::Corrupt(
+                            "row-page dir root height is invalid".to_string(),
+                        ));
+                    }
+                    Some(super::RowPageDirTableRoot { root, height })
+                }
+                _ => {
+                    return Err(RelationalRowPagePublicationError::Corrupt(
+                        "invalid row-page dir root flag".to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let unit = start_unit(work)?;
         tables.push(RelationalRowPageTableRoot {
             last_row_id,
@@ -1043,6 +1241,7 @@ fn decode_tables(
             page_count,
             lower_bound,
             upper_bound,
+            dir_root,
         });
         finish_unit(unit);
     }

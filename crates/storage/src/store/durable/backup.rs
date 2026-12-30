@@ -291,18 +291,25 @@ impl DurableStore {
                 })
                 .map_err(HawDBError::from_storage_error)?;
             }
-            let mut inputs = vec![
-                input(self.root_path.join(
+            let mut inputs = Vec::new();
+            if rows.manifest().format_version == 6 {
+                for dir_gen in rows.dir_block_generations() {
+                    inputs.push(input(self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ))?);
+                }
+            } else {
+                inputs.push(input(self.root_path.join(
                     hawdb_storage::relational::relational_row_page_root_descriptor_file(
                         binding.generation,
                     ),
-                ))?,
-                input(self.root_path.join(
+                ))?);
+                inputs.push(input(self.root_path.join(
                     hawdb_storage::relational::relational_row_page_root_key_file(
                         binding.generation,
                     ),
-                ))?,
-            ];
+                ))?);
+            }
             inputs.extend(
                 generations
                     .into_iter()
@@ -404,18 +411,38 @@ impl DurableStore {
                 sources.insert(manifest_name.clone(), self.root_path.join(manifest_name));
             }
             if let Some(binding) = self.relational_row_generation_artifacts {
-                for name in [
-                    hawdb_storage::relational::relational_row_page_root_descriptor_file(
-                        binding.generation,
-                    ),
-                    hawdb_storage::relational::relational_row_page_root_key_file(
-                        binding.generation,
-                    ),
+                let manifest_name =
                     hawdb_storage::relational::relational_row_page_manifest_generation_file(
                         binding.generation,
-                    ),
-                ] {
-                    sources.insert(name.clone(), self.root_path.join(name));
+                    );
+                let manifest_path = self.root_path.join(&manifest_name);
+                let row_reader =
+                    hawdb_storage::relational::RelationalRowPageRootReader::open_generation(
+                        &self.root_path,
+                        binding.generation,
+                        hawdb_storage::relational::RelationalRowPagePublicationConfig::default(),
+                    )
+                    .ok();
+                sources.insert(manifest_name, manifest_path);
+                if let Some(row_reader) = row_reader
+                    && row_reader.manifest().format_version == 6
+                {
+                    for dir_gen in row_reader.dir_block_generations() {
+                        let name =
+                            hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen);
+                        sources.insert(name.clone(), self.root_path.join(name));
+                    }
+                } else {
+                    for name in [
+                        hawdb_storage::relational::relational_row_page_root_descriptor_file(
+                            binding.generation,
+                        ),
+                        hawdb_storage::relational::relational_row_page_root_key_file(
+                            binding.generation,
+                        ),
+                    ] {
+                        sources.insert(name.clone(), self.root_path.join(name));
+                    }
                 }
             }
             if let Some(binding) = self.relational_overflow_generation_artifacts {
