@@ -185,6 +185,16 @@ impl ParallelCoordinator {
         self.available.notify_all();
     }
 
+    fn record_panic(&self) {
+        self.failed.store(true, Ordering::Release);
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.in_flight = queue.in_flight.saturating_sub(1);
+        self.available.notify_all();
+    }
+
     fn into_completed(self) -> Result<Vec<BuiltPartition>> {
         let queue = self
             .queue
@@ -422,29 +432,111 @@ struct PartitionWorkerContext<'a> {
     workspace: Option<&'a crate::analyzer_workspace::Workspace>,
 }
 
+struct InFlightGuard<'a> {
+    coordinator: &'a ParallelCoordinator,
+    settled: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(coordinator: &'a ParallelCoordinator) -> Self {
+        Self {
+            coordinator,
+            settled: false,
+        }
+    }
+
+    fn record_built(mut self, built: BuiltPartition) {
+        self.settled = true;
+        self.coordinator.record_built(built);
+    }
+
+    fn enqueue_split(mut self, left: PartitionTask, right: PartitionTask) {
+        self.settled = true;
+        self.coordinator.enqueue_split(left, right);
+    }
+
+    fn record_error(mut self, error: HawDBError) {
+        self.settled = true;
+        self.coordinator.record_error(error);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.coordinator.record_panic();
+        }
+    }
+}
+
+#[cfg(test)]
+static PANIC_ON_PARTITION: Mutex<Option<(std::path::PathBuf, u64)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) struct PartitionPanicGuard;
+
+#[cfg(test)]
+impl Drop for PartitionPanicGuard {
+    fn drop(&mut self) {
+        *PANIC_ON_PARTITION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(super) fn inject_partition_panic_at(
+    root: std::path::PathBuf,
+    doc_start: u64,
+) -> PartitionPanicGuard {
+    *PANIC_ON_PARTITION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((root, doc_start));
+    PartitionPanicGuard
+}
+
 fn drain_work_queue(
     ctx: &PartitionWorkerContext<'_>,
     coordinator: &ParallelCoordinator,
 ) -> Result<()> {
     while let Some(task) = coordinator.pop_next() {
+        let guard = InFlightGuard::new(coordinator);
         if coordinator.failed.load(Ordering::Acquire) {
+            drop(guard);
             break;
+        }
+        #[cfg(test)]
+        {
+            let should_panic = PANIC_ON_PARTITION
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|(target_root, doc_start)| {
+                    target_root.as_path() == ctx.parent.root.as_ref()
+                        && *doc_start == task.range.doc_start
+                });
+            if should_panic {
+                panic!(
+                    "injected partition worker panic at doc_start={}",
+                    task.range.doc_start
+                );
+            }
         }
         match build_partition(ctx, task, &coordinator.running_content_bytes) {
             Ok(PartitionOutcome::Built(built)) => {
-                coordinator.record_built(*built);
+                guard.record_built(*built);
             }
             Ok(PartitionOutcome::NeedsSplit) => {
                 match split_partition(ctx, task.range, coordinator) {
-                    Ok((left, right)) => coordinator.enqueue_split(left, right),
+                    Ok((left, right)) => guard.enqueue_split(left, right),
                     Err(error) => {
-                        coordinator.record_error(error);
+                        guard.record_error(error);
                         break;
                     }
                 }
             }
             Err(error) => {
-                coordinator.record_error(error);
+                guard.record_error(error);
                 break;
             }
         }

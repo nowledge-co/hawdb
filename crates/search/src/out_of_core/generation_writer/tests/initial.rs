@@ -898,6 +898,67 @@ fn parallel_initial_handles_dynamic_bisect_cancellation_and_tight_memory() {
 }
 
 #[test]
+fn parallel_initial_partition_panic_terminates_cleanly_and_preserves_old_selector() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = test_dir("parallel_panic_unwind_p2");
+    let previous = document(99);
+    let mut seed = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    seed.push(previous.clone()).unwrap();
+    seed.finish().unwrap();
+    let before = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker_root = root.clone();
+    let handle = std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _panic_guard =
+                super::super::initial::inject_partition_panic_at(worker_root.clone(), 0);
+            let task = RuntimeTaskContext::default()
+                .with_admitted_parallelism(NonZeroUsize::new(2).unwrap());
+            let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
+                &worker_root,
+                SearchOutOfCoreGenerationBuildOptions {
+                    max_content_documents: NonZeroUsize::new(2).unwrap(),
+                    ..Default::default()
+                },
+                task,
+            )
+            .unwrap();
+            for number in 0..4 {
+                writer.push(document(number)).unwrap();
+            }
+            let _ = writer.finish();
+        }));
+        let _ = done_tx.send(outcome.is_err());
+    });
+
+    let panicked = done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("two-worker parallel build must terminate cleanly instead of hanging on panic");
+    handle.join().unwrap();
+    assert!(panicked, "injected partition panic must propagate");
+    assert_eq!(
+        fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before,
+        "old active selector must remain untouched after worker panic"
+    );
+    assert_eq!(stage_directories(&root), 0);
+    let reader = super::super::super::SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.document_count(), 1);
+    assert_eq!(
+        reader
+            .hydrate_documents(std::slice::from_ref(&previous.id))
+            .unwrap()
+            .documents,
+        vec![previous]
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[ignore = "manual release benchmark comparing admitted_parallelism=1, 4, 8 for #3079"]
 fn parallel_initial_release_benchmark() {
     use std::time::Instant;

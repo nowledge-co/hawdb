@@ -202,6 +202,7 @@ where
         }
         let mut results = Vec::with_capacity(worker_count);
         let mut first_error = None;
+        let mut first_panic = None;
         for handle in handles {
             match handle.join() {
                 Ok(Ok(value)) => results.push(value),
@@ -210,8 +211,15 @@ where
                         first_error = Some(error);
                     }
                 }
-                Err(payload) => std::panic::resume_unwind(payload),
+                Err(payload) => {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
             }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
         if let Some(error) = first_error {
             return Err(error);
