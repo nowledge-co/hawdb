@@ -2187,8 +2187,16 @@ type RelationalRowPage = crate::cow::CowSegment<BTreeMap<Arc<RelationalKey>, Rel
 type RelationalRowDirectory = crate::cow::CowSegment<Vec<RelationalRowPage>>;
 
 fn relational_row_entry_bytes(key: &RelationalKey, row: &RelationalRow) -> usize {
-    relational_row_entry_bytes_with_visit(key, row, &mut || Ok::<_, std::convert::Infallible>(()))
-        .unwrap_or_else(|never| match never {})
+    #[cfg(test)]
+    row_entry_byte_probe::record();
+    let mut payload = 0usize;
+    for value in key.0.iter().chain(row.values.iter()) {
+        payload = payload.saturating_add(value.estimated_payload_bytes());
+    }
+    std::mem::size_of::<RelationalKey>()
+        .saturating_add(std::mem::size_of::<RelationalRow>())
+        .saturating_add(std::mem::size_of::<Vec<RelationalValue>>())
+        .saturating_add(payload)
 }
 
 /// Test-only count of row entries sized on the current thread. Regression
@@ -2232,25 +2240,6 @@ fn without_row_entry_byte_probe<T>(f: impl FnOnce() -> T) -> T {
     {
         f()
     }
-}
-
-fn relational_row_entry_bytes_with_visit<E>(
-    key: &RelationalKey,
-    row: &RelationalRow,
-    visit: &mut impl FnMut() -> std::result::Result<(), E>,
-) -> std::result::Result<usize, E> {
-    #[cfg(test)]
-    row_entry_byte_probe::record();
-    visit()?;
-    let mut payload = 0usize;
-    for value in key.0.iter().chain(row.values.iter()) {
-        visit()?;
-        payload = payload.saturating_add(value.estimated_payload_bytes());
-    }
-    Ok(std::mem::size_of::<RelationalKey>()
-        .saturating_add(std::mem::size_of::<RelationalRow>())
-        .saturating_add(std::mem::size_of::<Vec<RelationalValue>>())
-        .saturating_add(payload))
 }
 
 fn relational_key_payload_bytes(key: &RelationalKey) -> Option<usize> {
@@ -4073,7 +4062,7 @@ impl RelationalState {
         #[cfg(debug_assertions)]
         debug_assert_eq!(
             bytes,
-            self.recomputed_materialized_row_bytes(),
+            without_row_entry_byte_probe(|| self.recomputed_materialized_row_bytes()),
             "maintained relational row byte total diverged from its rows"
         );
         bytes
@@ -4085,11 +4074,9 @@ impl RelationalState {
         if !self.materialized_rows_resident {
             return 0;
         }
-        without_row_entry_byte_probe(|| {
-            self.segments.values().fold(0u64, |bytes, segment| {
-                segment.rows.iter().fold(bytes, |bytes, (key, row)| {
-                    bytes.saturating_add(relational_row_entry_bytes(key, row) as u64)
-                })
+        self.segments.values().fold(0u64, |bytes, segment| {
+            segment.rows.iter().fold(bytes, |bytes, (key, row)| {
+                bytes.saturating_add(relational_row_entry_bytes(key, row) as u64)
             })
         })
     }
@@ -7868,8 +7855,8 @@ impl RelationalState {
         row_bytes.saturating_add(overflow_bytes)
     }
 
-    /// Computes both existing checkpoint admission terms in one borrowed,
-    /// cooperatively checked traversal. No row/value copies are created.
+    /// The resident maps maintain exact totals, so cancellation points are
+    /// needed only per table and overflow segment, never per resident cell.
     #[doc(hidden)]
     pub fn estimated_checkpoint_admission_bytes_with_visit<E>(
         &self,
@@ -7879,11 +7866,8 @@ impl RelationalState {
         if self.materialized_rows_resident {
             for segment in self.segments.values() {
                 visit()?;
-                for (key, row) in segment.rows.iter() {
-                    resident_rows = resident_rows.saturating_add(
-                        relational_row_entry_bytes_with_visit(key, row, visit)? as u64,
-                    );
-                }
+                let bytes = u64::try_from(segment.rows.entry_bytes()).unwrap_or(u64::MAX);
+                resident_rows = resident_rows.saturating_add(bytes);
             }
         }
         let mut checkpoint = if self.materialized_rows_resident {
@@ -9921,14 +9905,9 @@ fn apply_delete_cascades(
                 let segment = mutable_segment_with_allocations(state.segments.get_mut(child_table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for child table {child_table} during delete cascade"))
                 })?, checkpoint_allocations)?;
-                if let Some(context) = checkpoint_allocations {
-                    segment
-                        .rows
-                        .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                }
                 let row = segment
                     .rows
-                    .remove(&key)
+                    .remove_with_allocations(&key, checkpoint_allocations)?
                     .expect("cascade target was selected from the current child segment");
                 push_cascade_delete_with_allocations(
                     deleted_rows,
@@ -10887,7 +10866,10 @@ fn apply_transaction_inner_source(
                                 &key,
                                 checkpoint_allocations,
                             )?;
-                            if let Some(row) = segment.rows.remove(&key) {
+                            if let Some(row) = segment
+                                .rows
+                                .remove_with_allocations(&key, checkpoint_allocations)?
+                            {
                                 push_cascade_delete_with_allocations(
                                     &mut deleted_rows,
                                     table,
@@ -11037,12 +11019,10 @@ fn apply_transaction_inner_source(
                         key,
                         checkpoint_allocations,
                     )?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(key) {
+                    if let Some(row) = segment
+                        .rows
+                        .remove_with_allocations(key, checkpoint_allocations)?
+                    {
                         push_cascade_delete_with_allocations(
                             &mut deleted_rows,
                             table,
@@ -11178,12 +11158,10 @@ fn apply_transaction_inner_source(
                         &key,
                         checkpoint_allocations,
                     )?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(&key) {
+                    if let Some(row) = segment
+                        .rows
+                        .remove_with_allocations(&key, checkpoint_allocations)?
+                    {
                         push_cascade_delete_with_allocations(
                             &mut deleted_rows,
                             table,
@@ -12672,12 +12650,9 @@ fn apply_upsert(
                     .get_mut(table)
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-                if let Some(context) = checkpoint_allocations {
-                    segment
-                        .rows
-                        .prepare_checkpoint_copy_for_key(&existing_primary_key, &context.work)?;
-                }
-                segment.rows.remove(&existing_primary_key);
+                segment
+                    .rows
+                    .remove_with_allocations(&existing_primary_key, checkpoint_allocations)?;
                 segment.rows.insert_with_allocations(
                     clone_key_with_allocations(&updated_primary_key, conflict_context.as_ref())?,
                     updated,
@@ -13594,12 +13569,9 @@ fn apply_update_small_source(
                 old_key,
                 checkpoint_allocations,
             )?;
-            if let Some(context) = checkpoint_allocations {
-                segment
-                    .rows
-                    .prepare_checkpoint_copy_for_key(old_key, &context.work)?;
-            }
-            segment.rows.remove(old_key);
+            segment
+                .rows
+                .remove_with_allocations(old_key, checkpoint_allocations)?;
         }
         for entry in updates.into_entries() {
             insert_changed_key_small_with_allocations(
