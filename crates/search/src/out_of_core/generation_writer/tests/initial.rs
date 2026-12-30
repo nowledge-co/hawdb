@@ -959,6 +959,137 @@ fn parallel_initial_partition_panic_terminates_cleanly_and_preserves_old_selecto
 }
 
 #[test]
+fn initial_partition_bookkeeping_enforces_build_memory_before_growth() {
+    // Tight-budget many-small-partition regression test: partition task queue
+    // (`collect_tasks`) and completed-partition bookkeeping (`ParallelCoordinator`
+    // + owned `SearchOutOfCoreSegmentManifest` filename strings + assembly
+    // `segments` vector) must be admitted against `BuildMemory` BEFORE growth,
+    // keeping peak memory within the reservation and preserving the prior
+    // active selector on admission refusal across both p=1 and p=4.
+    let previous = document(99);
+    for parallelism in [1usize, 4usize] {
+        let root = test_dir(&format!(
+            "initial_partition_bookkeeping_refusal_p{parallelism}"
+        ));
+        let mut seed = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+        seed.push(previous.clone()).unwrap();
+        seed.finish().unwrap();
+        let before = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+        // 3 MiB is enough to open the writer and stream 8,192 tiny documents
+        // through the spool, while staying strictly below the 8,192-partition
+        // bookkeeping vectors (`PartitionTask` + `BuiltPartition` slots > 3 MiB)
+        // so `finish()` must refuse memory admission BEFORE growth.
+        let tight_budget: u64 = 3 * 1024 * 1024;
+        let task = RuntimeTaskContext::default()
+            .with_admitted_parallelism(NonZeroUsize::new(parallelism).unwrap())
+            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(tight_budget, 0));
+        let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
+            &root,
+            SearchOutOfCoreGenerationBuildOptions {
+                max_content_documents: NonZeroUsize::MIN,
+                ..Default::default()
+            },
+            task,
+        )
+        .unwrap();
+        let memory = writer.memory.clone();
+        for number in 0..8192 {
+            let mut doc = document(number);
+            doc.title = format!("t{number}");
+            doc.content = format!("c{number}");
+            doc.embedding = None;
+            doc.metadata.clear();
+            writer.push(doc).unwrap();
+        }
+        let error = writer.finish().unwrap_err();
+        assert!(
+            matches!(error, HawDBError::ResourceBudgetExceeded(_)),
+            "p={parallelism}: expected ResourceBudgetExceeded, got: {error}"
+        );
+        let snapshot = memory.ledger.snapshot();
+        assert!(
+            snapshot.peak_bytes <= tight_budget as usize,
+            "p={parallelism}: peak {} exceeded tight budget {}",
+            snapshot.peak_bytes,
+            tight_budget
+        );
+        assert_eq!(snapshot.used_bytes, 0, "p={parallelism}");
+        assert_eq!(stage_directories(&root), 0, "p={parallelism}");
+        assert_eq!(
+            fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+            before,
+            "p={parallelism}: old active selector must remain untouched"
+        );
+        let reader = super::super::super::SearchOutOfCoreReader::open(&root).unwrap();
+        assert_eq!(reader.document_count(), 1, "p={parallelism}");
+        assert_eq!(
+            reader
+                .hydrate_documents(std::slice::from_ref(&previous.id))
+                .unwrap()
+                .documents,
+            vec![previous.clone()],
+            "p={parallelism}"
+        );
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Passing finite-budget many-small-partition runs across both throttled
+    // (16 MiB) and multi-worker (64 MiB) budgets verify that bookkeeping
+    // headroom prevents parent-ledger exhaustion while workers hold slices,
+    // keeps peak memory <= budget, and drains used_bytes to zero.
+    let small_docs: Vec<SearchDocument> = (0..32)
+        .map(|number| {
+            let mut doc = document(number);
+            doc.title = format!("small-{number:03}");
+            doc.content = format!("partition bookkeeping doc {number:03}");
+            doc.embedding = None;
+            doc
+        })
+        .collect();
+    let expected_ids: Vec<_> = small_docs.iter().map(|doc| doc.id.clone()).collect();
+    for budget in [16 * 1024 * 1024u64, 64 * 1024 * 1024u64] {
+        let root = test_dir(&format!("initial_partition_bookkeeping_ok_{budget}"));
+        let task = RuntimeTaskContext::default()
+            .with_admitted_parallelism(NonZeroUsize::new(4).unwrap())
+            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(budget, 0));
+        let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
+            &root,
+            SearchOutOfCoreGenerationBuildOptions {
+                max_content_documents: NonZeroUsize::MIN,
+                ..Default::default()
+            },
+            task,
+        )
+        .unwrap();
+        let memory = writer.memory.clone();
+        for doc in &small_docs {
+            writer.push(doc.clone()).unwrap();
+        }
+        let report = writer.finish().unwrap();
+        assert_eq!(report.published_content_segments, small_docs.len());
+        assert_eq!(report.document_count, small_docs.len());
+        let snapshot = memory.ledger.snapshot();
+        assert!(
+            snapshot.peak_bytes <= budget as usize,
+            "budget={budget}: peak {} exceeded budget",
+            snapshot.peak_bytes
+        );
+        assert_eq!(snapshot.used_bytes, 0, "budget={budget}");
+        assert_eq!(stage_directories(&root), 0, "budget={budget}");
+        let reader = super::super::super::SearchOutOfCoreReader::open(&root).unwrap();
+        assert_eq!(reader.document_count(), small_docs.len());
+        assert_eq!(
+            reader.hydrate_documents(&expected_ids).unwrap().documents,
+            small_docs
+        );
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "manual release benchmark comparing admitted_parallelism=1, 4, 8 for #3079"]
 fn parallel_initial_release_benchmark() {
     use std::time::Instant;

@@ -20,7 +20,6 @@ use crate::out_of_core::{
     SearchOutOfCoreManifestBody, SearchOutOfCoreManifestEnvelope, SearchOutOfCoreSegmentManifest,
     MAX_OUT_OF_CORE_MANIFEST_BYTES, OUT_OF_CORE_FORMAT, OUT_OF_CORE_MANIFEST_FILE,
 };
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
@@ -35,6 +34,11 @@ const PRESIZE_MIN_ARTIFACT_BYTES: u64 = 1024 * 1024;
 /// segment/vector staging buffers) used only to cap concurrent workers when
 /// `BuildMemory` has a finite host reservation.
 const WORKER_BUFFER_OVERHEAD_BYTES: usize = 2 * 1024 * 1024;
+/// Per-partition headroom left un-sliced in the parent `BuildMemory` ledger
+/// while worker sub-ledgers are active, covering retained owned filename
+/// strings in `SearchOutOfCoreSegmentManifest` (~400 B) plus dynamic split
+/// bookkeeping cushion.
+const PARTITION_BOOKKEEPING_HEADROOM_BYTES: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Range {
@@ -76,11 +80,46 @@ enum PartitionOutcome {
     NeedsSplit,
 }
 
+fn segment_manifest_heap_bytes(segment: &SearchOutOfCoreSegmentManifest) -> Result<usize> {
+    let mut bytes = 0usize;
+    for name in [
+        &segment.descriptor_file,
+        &segment.payload_file,
+        &segment.metadata_payload_file,
+        &segment.vector_payload_file,
+        &segment.layout_file,
+        &segment.lexical_manifest_file,
+    ] {
+        bytes = checked_add(bytes, name.capacity())?;
+    }
+    if let Some(rabitq) = &segment.rabitq_artifact_file {
+        bytes = checked_add(bytes, rabitq.capacity())?;
+    }
+    Ok(bytes)
+}
+
+struct PendingTasks {
+    // Drop owned tasks BEFORE releasing their parent-ledger lease.
+    tasks: Vec<PartitionTask>,
+    lease: QueryMemoryLease,
+}
+
+struct CompletedPartitions {
+    // Drop owned partition records and strings BEFORE releasing their leases.
+    partitions: Vec<BuiltPartition>,
+    slots_lease: QueryMemoryLease,
+    strings_lease: QueryMemoryLease,
+}
+
 struct WorkQueue {
-    pending: VecDeque<PartitionTask>,
-    in_flight: usize,
+    // Drop owned vectors BEFORE releasing their parent-ledger leases.
+    pending: Vec<PartitionTask>,
     completed: Vec<BuiltPartition>,
     error: Option<HawDBError>,
+    in_flight: usize,
+    pending_lease: QueryMemoryLease,
+    completed_slots_lease: QueryMemoryLease,
+    completed_strings_lease: QueryMemoryLease,
 }
 
 struct ParallelCoordinator {
@@ -92,22 +131,32 @@ struct ParallelCoordinator {
 }
 
 impl ParallelCoordinator {
-    fn new(initial_ranges: Vec<Range>, base_generation: u64) -> Result<Self> {
-        let mut pending = VecDeque::with_capacity(initial_ranges.len());
-        let mut next_gen = base_generation;
-        for range in initial_ranges {
-            let generation = next_gen;
-            next_gen = next_gen
-                .checked_add(1)
-                .ok_or_else(|| HawDBError::Storage("initial generation overflow".into()))?;
-            pending.push_back(PartitionTask { range, generation });
-        }
+    fn new(mut pending: PendingTasks, next_gen: u64, parent_memory: &BuildMemory) -> Result<Self> {
+        let initial_count = pending.tasks.len();
+        // Reverse in place (zero allocation) so `Vec::pop` drains partitions
+        // in deterministic source order while using `build_memory::grow_slots`.
+        pending.tasks.reverse();
+        let mut completed_slots_lease = parent_memory.retained.reserve(0)?;
+        let mut completed = Vec::new();
+        crate::build_memory::reserve_capacity(
+            &mut completed,
+            initial_count,
+            &mut completed_slots_lease,
+        )?;
+        let completed_strings_lease = parent_memory.retained.reserve(0)?;
+        let PendingTasks {
+            tasks: pending_tasks,
+            lease: pending_lease,
+        } = pending;
         Ok(Self {
             queue: Mutex::new(WorkQueue {
-                in_flight: pending.len(),
-                pending,
-                completed: Vec::new(),
+                in_flight: initial_count,
+                pending: pending_tasks,
+                completed,
                 error: None,
+                pending_lease,
+                completed_slots_lease,
+                completed_strings_lease,
             }),
             available: Condvar::new(),
             failed: AtomicBool::new(false),
@@ -135,7 +184,7 @@ impl ParallelCoordinator {
             if self.failed.load(Ordering::Acquire) {
                 return None;
             }
-            if let Some(task) = queue.pending.pop_front() {
+            if let Some(task) = queue.pending.pop() {
                 return Some(task);
             }
             if queue.in_flight == 0 {
@@ -148,28 +197,82 @@ impl ParallelCoordinator {
         }
     }
 
-    fn record_built(&self, built: BuiltPartition) {
+    fn record_built(&self, built: BuiltPartition) -> bool {
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.completed.push(built);
-        queue.in_flight = queue.in_flight.saturating_sub(1);
-        if queue.in_flight == 0 {
+        let WorkQueue {
+            completed,
+            completed_slots_lease,
+            completed_strings_lease,
+            in_flight,
+            error: queue_error,
+            ..
+        } = &mut *queue;
+        let admission = (|| {
+            let string_bytes = segment_manifest_heap_bytes(&built.segment)?;
+            completed_strings_lease.grow(string_bytes)?;
+            if let Err(err) = crate::build_memory::grow_slots(completed, completed_slots_lease) {
+                completed_strings_lease.shrink(string_bytes);
+                return Err(err);
+            }
+            Ok(())
+        })();
+        if let Err(err) = admission {
+            drop(built);
+            self.failed.store(true, Ordering::Release);
+            if queue_error.is_none() {
+                *queue_error = Some(err);
+            }
+            *in_flight = in_flight.saturating_sub(1);
+            self.available.notify_all();
+            return false;
+        }
+        completed.push(built);
+        *in_flight = in_flight.saturating_sub(1);
+        if *in_flight == 0 {
             self.available.notify_all();
         }
+        true
     }
 
-    fn enqueue_split(&self, left: PartitionTask, right: PartitionTask) {
+    fn enqueue_split(&self, left: PartitionTask, right: PartitionTask) -> bool {
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let WorkQueue {
+            pending,
+            pending_lease,
+            in_flight,
+            error: queue_error,
+            ..
+        } = &mut *queue;
+        let admission = (|| {
+            let needed = checked_add(pending.len(), 2)?;
+            if needed > pending.capacity() {
+                let next_capacity = checked_mul(pending.capacity().max(2), 2)?.max(needed);
+                crate::build_memory::reserve_capacity(pending, next_capacity, pending_lease)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = admission {
+            self.failed.store(true, Ordering::Release);
+            if queue_error.is_none() {
+                *queue_error = Some(err);
+            }
+            *in_flight = in_flight.saturating_sub(1);
+            self.available.notify_all();
+            return false;
+        }
         // Replace one in-flight task with two pending child tasks (net +1).
-        queue.pending.push_front(right);
-        queue.pending.push_front(left);
-        queue.in_flight = queue.in_flight.saturating_add(1);
+        // Push `right` first so `Vec::pop` visits `left` before `right`.
+        pending.push(right);
+        pending.push(left);
+        *in_flight = in_flight.saturating_add(1);
         self.available.notify_all();
+        true
     }
 
     fn record_error(&self, error: HawDBError) {
@@ -195,15 +298,34 @@ impl ParallelCoordinator {
         self.available.notify_all();
     }
 
-    fn into_completed(self) -> Result<Vec<BuiltPartition>> {
-        let queue = self
+    fn into_completed(self) -> Result<CompletedPartitions> {
+        let WorkQueue {
+            pending,
+            completed,
+            error,
+            in_flight: _,
+            pending_lease,
+            completed_slots_lease,
+            completed_strings_lease,
+        } = self
             .queue
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(error) = queue.error {
+        // Release the pending queue allocation before releasing its lease and
+        // before manifest assembly reserves `segments`.
+        drop(pending);
+        drop(pending_lease);
+        if let Some(error) = error {
+            drop(completed);
+            drop(completed_slots_lease);
+            drop(completed_strings_lease);
             return Err(error);
         }
-        Ok(queue.completed)
+        Ok(CompletedPartitions {
+            partitions: completed,
+            slots_lease: completed_slots_lease,
+            strings_lease: completed_strings_lease,
+        })
     }
 }
 
@@ -230,20 +352,35 @@ fn estimated_record_artifact_bytes(
     vector_estimate.saturating_add(record.body_bytes / 2)
 }
 
-fn collect_ranges(
+fn collect_tasks(
     writer: &SearchOutOfCoreGenerationWriter,
     source: &SpoolSource,
-) -> Result<Vec<Range>> {
+    base_generation: u64,
+) -> Result<(PendingTasks, u64)> {
     let mut cursor = source.cursor(&writer.task_context)?;
     let max_docs = writer.options.max_content_documents.get();
     let max_artifact_bytes = writer.options.max_content_artifact_bytes.get();
     let presize = max_artifact_bytes >= PRESIZE_MIN_ARTIFACT_BYTES;
     let quantization = writer.options.vector_quantization;
-    let mut ranges = Vec::new();
+    let mut pending = PendingTasks {
+        tasks: Vec::new(),
+        lease: writer.memory.retained.reserve(0)?,
+    };
+    let mut next_gen = base_generation;
     let mut range_start = cursor.position();
     let mut doc_start = 0u64;
     let mut documents = 0usize;
     let mut estimated_bytes = 0u64;
+
+    let mut push_range = |range: Range| -> Result<()> {
+        let generation = next_gen;
+        next_gen = next_gen
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("initial generation overflow".into()))?;
+        crate::build_memory::grow_slots(&mut pending.tasks, &mut pending.lease)?;
+        pending.tasks.push(PartitionTask { range, generation });
+        Ok(())
+    };
 
     loop {
         let record_start = cursor.position();
@@ -260,12 +397,12 @@ fn collect_ranges(
             && documents > 0
             && estimated_bytes.saturating_add(doc_estimate) > max_artifact_bytes
         {
-            ranges.push(Range {
+            push_range(Range {
                 start: range_start,
                 end: record_start,
                 documents,
                 doc_start,
-            });
+            })?;
             doc_start = doc_start.saturating_add(documents as u64);
             range_start = record_start;
             documents = 1;
@@ -276,12 +413,12 @@ fn collect_ranges(
         }
         if documents == max_docs {
             let end = cursor.position();
-            ranges.push(Range {
+            push_range(Range {
                 start: range_start,
                 end,
                 documents,
                 doc_start,
-            });
+            })?;
             doc_start = doc_start.saturating_add(documents as u64);
             range_start = end;
             documents = 0;
@@ -289,26 +426,30 @@ fn collect_ranges(
         }
     }
     if documents > 0 {
-        ranges.push(Range {
+        push_range(Range {
             start: range_start,
             end: cursor.position(),
             documents,
             doc_start,
-        });
+        })?;
     }
-    Ok(ranges)
+    Ok((pending, next_gen))
 }
 
 fn effective_worker_count(
     writer: &SearchOutOfCoreGenerationWriter,
     partition_count: usize,
+    bookkeeping_headroom: usize,
 ) -> usize {
     let admitted = writer.task_context.admitted_parallelism().get();
     if admitted <= 1 || partition_count <= 1 {
         return 1;
     }
     let snapshot = writer.memory.ledger.snapshot();
-    let available = snapshot.budget_bytes.saturating_sub(snapshot.used_bytes);
+    let available = snapshot
+        .budget_bytes
+        .saturating_sub(snapshot.used_bytes)
+        .saturating_sub(bookkeeping_headroom);
     let lexical_bytes =
         usize::try_from(writer.options.lexical_build_memory_bytes.get()).unwrap_or(usize::MAX);
     let per_worker = lexical_bytes
@@ -331,12 +472,15 @@ pub(super) fn prepare(
     let private =
         context_memory::OwnedPath::copy(&writer.stage.path, &writer.memory, &writer.task_context)?;
     let source = writer.input_source()?;
-    let initial_ranges = collect_ranges(writer, &source)?;
-    if initial_ranges.is_empty() {
+    let (pending, next_gen) = collect_tasks(writer, &source, generation)?;
+    if pending.tasks.is_empty() {
+        drop(pending);
         return Err(HawDBError::Storage("initial import has no content".into()));
     }
-    let workers = effective_worker_count(writer, initial_ranges.len());
-    let coordinator = ParallelCoordinator::new(initial_ranges, generation)?;
+    let initial_count = pending.tasks.len();
+    let coordinator = ParallelCoordinator::new(pending, next_gen, &writer.memory)?;
+    let bookkeeping_headroom = initial_count.saturating_mul(PARTITION_BOOKKEEPING_HEADROOM_BYTES);
+    let workers = effective_worker_count(writer, initial_count, bookkeeping_headroom);
     let worker_task = if workers > 1 {
         // Partition-level parallelism consumes the admitted CPU budget; keep
         // per-partition DiskANN builds single-threaded to avoid W * M
@@ -376,9 +520,9 @@ pub(super) fn prepare(
         }
     } else {
         // Give each worker thread its own BuildMemory sub-ledger (backed by an
-        // equal slice of the parent's remaining budget when finite) so parallel
-        // partition builds avoid contending on one global QueryMemoryLedger
-        // mutex across millions of per-token/per-record reservations (#3079).
+        // equal slice of the parent's remaining budget after reserving
+        // bookkeeping headroom) so parallel partition builds avoid contending
+        // on one global QueryMemoryLedger mutex (#3079).
         let snapshot = writer.memory.ledger.snapshot();
         let thread_pool_reserve = crate::analyzer_workspace::WORKER_STACK_BYTES
             .saturating_add(64 * 1024)
@@ -386,15 +530,28 @@ pub(super) fn prepare(
         let available_for_workers = snapshot
             .budget_bytes
             .saturating_sub(snapshot.used_bytes)
-            .saturating_sub(thread_pool_reserve);
+            .saturating_sub(thread_pool_reserve)
+            .saturating_sub(bookkeeping_headroom);
         let per_worker_budget = available_for_workers / workers;
-        let mut worker_memories = Vec::with_capacity(workers);
-        let mut _worker_slice_leases = Vec::with_capacity(workers);
+        let mut worker_slice_leases_lease = writer.memory.retained.reserve(0)?;
+        let mut worker_slice_leases = Vec::new();
+        crate::build_memory::reserve_capacity(
+            &mut worker_slice_leases,
+            workers,
+            &mut worker_slice_leases_lease,
+        )?;
+        let mut worker_memories_lease = writer.memory.retained.reserve(0)?;
+        let mut worker_memories = Vec::new();
+        crate::build_memory::reserve_capacity(
+            &mut worker_memories,
+            workers,
+            &mut worker_memories_lease,
+        )?;
         for _ in 0..workers {
             let (worker_memory, slice_lease) = writer.memory.fork_worker(per_worker_budget)?;
             worker_memories.push(worker_memory);
             if let Some(lease) = slice_lease {
-                _worker_slice_leases.push(lease);
+                worker_slice_leases.push(lease);
             }
         }
         let _ = crate::analyzer_workspace::run_pool(
@@ -415,7 +572,9 @@ pub(super) fn prepare(
             },
         )?;
         drop(worker_memories);
-        drop(_worker_slice_leases);
+        drop(worker_memories_lease);
+        drop(worker_slice_leases);
+        drop(worker_slice_leases_lease);
     }
 
     drop(source);
@@ -445,14 +604,14 @@ impl<'a> InFlightGuard<'a> {
         }
     }
 
-    fn record_built(mut self, built: BuiltPartition) {
+    fn record_built(mut self, built: BuiltPartition) -> bool {
         self.settled = true;
-        self.coordinator.record_built(built);
+        self.coordinator.record_built(built)
     }
 
-    fn enqueue_split(mut self, left: PartitionTask, right: PartitionTask) {
+    fn enqueue_split(mut self, left: PartitionTask, right: PartitionTask) -> bool {
         self.settled = true;
-        self.coordinator.enqueue_split(left, right);
+        self.coordinator.enqueue_split(left, right)
     }
 
     fn record_error(mut self, error: HawDBError) {
@@ -524,11 +683,17 @@ fn drain_work_queue(
         }
         match build_partition(ctx, task, &coordinator.running_content_bytes) {
             Ok(PartitionOutcome::Built(built)) => {
-                guard.record_built(*built);
+                if !guard.record_built(*built) {
+                    break;
+                }
             }
             Ok(PartitionOutcome::NeedsSplit) => {
                 match split_partition(ctx, task.range, coordinator) {
-                    Ok((left, right)) => guard.enqueue_split(left, right),
+                    Ok((left, right)) => {
+                        if !guard.enqueue_split(left, right) {
+                            break;
+                        }
+                    }
                     Err(error) => {
                         guard.record_error(error);
                         break;
@@ -768,16 +933,29 @@ fn build_partition(
 fn assemble_private_manifest(
     writer: &SearchOutOfCoreGenerationWriter,
     private_root: &Path,
-    mut completed: Vec<BuiltPartition>,
+    completed: CompletedPartitions,
 ) -> Result<SearchOutOfCoreGenerationBuildReport> {
-    if completed.is_empty() {
+    // Bind leases BEFORE owned buffers so any early `?` return drops owned
+    // buffers before releasing their parent-ledger leases.
+    let strings_lease = completed.strings_lease;
+    let slots_lease = completed.slots_lease;
+    let mut partitions = completed.partitions;
+    if partitions.is_empty() {
+        drop(partitions);
+        drop(slots_lease);
+        drop(strings_lease);
         return Err(HawDBError::Storage("initial import has no content".into()));
     }
-    // Assemble strictly in source document order so segment IDs, combined
-    // digest, and search ordering are deterministic across worker counts.
-    completed.sort_by_key(|partition| partition.doc_start);
+    // In-place unstable sort (O(1) stack, zero heap allocation) orders
+    // partitions strictly by `doc_start` so segment IDs and combined digest are
+    // deterministic across worker counts.
+    partitions.sort_unstable_by_key(|partition| partition.doc_start);
 
-    let mut segments = Vec::with_capacity(completed.len());
+    // Admit the `segments` Vec capacity while `partitions` is still live so the
+    // assembly overlap is accounted in the parent ledger before allocation.
+    let mut segments_lease = writer.memory.retained.reserve(0)?;
+    let mut segments = Vec::new();
+    crate::build_memory::reserve_capacity(&mut segments, partitions.len(), &mut segments_lease)?;
     let mut expected_doc_start = 0u64;
     let mut total_documents = 0usize;
     let mut combined_digest = 0u64;
@@ -816,7 +994,7 @@ fn assemble_private_manifest(
         };
     }
 
-    for (offset, mut part) in completed.into_iter().enumerate() {
+    for (offset, mut part) in partitions.into_iter().enumerate() {
         checkpoint(&writer.task_context)?;
         if part.doc_start != expected_doc_start {
             return Err(HawDBError::Storage(
@@ -865,6 +1043,9 @@ fn assemble_private_manifest(
         }
         segments.push(part.segment);
     }
+    // `partitions` was consumed by `into_iter()`; release its slot lease before
+    // preparing and encoding the JSON manifest.
+    drop(slots_lease);
 
     let published_content_segments = segments.len();
     let _vector_binding_memory = writer
@@ -942,6 +1123,12 @@ fn assemble_private_manifest(
     }
 
     let manifest_bytes = prepared_manifest.encode(&writer.memory, &writer.task_context)?;
+    // Drop `manifest` (owning `segments` and all filename strings) BEFORE
+    // releasing `segments_lease` and `strings_lease`, now that encoding no
+    // longer borrows `manifest`.
+    drop(manifest);
+    drop(segments_lease);
+    drop(strings_lease);
     let io = io::GenerationIo::new(&writer.memory, &writer.task_context);
     io.sync_directory(private_root)?;
     io.write(
