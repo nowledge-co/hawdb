@@ -5159,6 +5159,10 @@ and no legacy `relational.N.hawdb` file; persistent format 6.
   generation's bytes, and that doubling the table grows that cost by less than
   a tenth of the full state, then reopens in Auto, Materialized and
   OutOfCore/Shadow with every row and file-backed overflow segment;
+  `cargo test --locked -p hawdb-storage --lib row_root_secondary_index` checks
+  independent initialization on pinned snapshots, eager uniqueness and incremental
+  writes before and after first access, in-place updates, WAL replay and subsequent
+  deletes in the storage unit lane.
   `reopened_row_root_state_rebuilds_indexes_and_accepts_writes` checks unique
   index postings rebuilt from the row root, an update, a delete and a further
   checkpoint; `interrupted_incremental_relational_checkpoint_recovers_every_committed_row`

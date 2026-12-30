@@ -21,8 +21,8 @@
 //! requested, materialized index postings.
 
 use super::{
-    rebuild_indexes, validate_checkpoint_overflow_reachability, validate_foreign_keys,
-    validate_row, validate_table_schema, RelationalCheckpoint, RelationalCheckpointIndexLoad,
+    validate_checkpoint_overflow_reachability, validate_foreign_keys, validate_row,
+    validate_table_schema, RelationalCheckpoint, RelationalCheckpointIndexLoad,
     RelationalDecodeLimits, RelationalError, RelationalOverflowSegment, RelationalState,
     RelationalTableSegment, RelationalValue,
 };
@@ -561,7 +561,7 @@ pub fn decode_relational_checkpoint_from_row_root(
     if index_load == RelationalCheckpointIndexLoad::MaterializedPostings {
         let table_names = state.schemas.keys().cloned().collect::<Vec<_>>();
         for table in table_names {
-            rebuild_indexes(&mut state, &table)?;
+            super::super::prepare_indexes(&mut state, &table, true)?;
         }
     } else {
         state.materialized_index_postings_resident = false;
