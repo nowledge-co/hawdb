@@ -309,11 +309,13 @@ impl RelationalPlanTemplateCache {
         sql: &str,
         init: impl FnOnce() -> T,
     ) -> Option<Arc<T>> {
+        // Use `peek` so observability identity lookups never inflate one-shot
+        // DML frequency from 1 to 2 and trigger self-eviction of new templates.
         let slot = {
-            let mut entries = self.entries();
+            let entries = self.entries();
             entries
                 .mutations
-                .get(sql)
+                .peek(sql)
                 .map(|cached| Arc::clone(&cached.query_identity))
         }?;
         // Compute identity outside the cache mutex so hashing/normalization
@@ -561,6 +563,62 @@ mod tests {
         assert!(cache
             .get_or_init_mutation_query_identity("DELETE FROM uncached", || String::from("x"))
             .is_none());
+    }
+
+    #[test]
+    fn one_shot_literal_dml_with_query_identity_does_not_starve_new_parameterized_templates() {
+        let max_entries = 128;
+        let cache = RelationalPlanTemplateCache::new(Some(max_entries));
+        for i in 0..max_entries {
+            let sql = format!("INSERT INTO items (id, body) VALUES ({i}, 'seed_{i}')");
+            let _ = cache.prepare(&sql).unwrap();
+            assert!(cache
+                .get_or_init_mutation_query_identity(&sql, || format!("seed-{i}"))
+                .is_some());
+        }
+        let stats_before = cache.entries().mutations.stats();
+        assert_eq!(stats_before.entries, max_entries);
+        assert_eq!(stats_before.hits, 0);
+
+        for param_sql in [
+            "UPDATE items SET body = $1 WHERE id = $2",
+            "INSERT INTO items (id, body) VALUES ($1, $2)",
+            "DELETE FROM items WHERE id = $1",
+        ] {
+            let first = cache.prepare(param_sql).unwrap();
+            let id1 = cache
+                .get_or_init_mutation_query_identity(param_sql, || param_sql.to_owned())
+                .expect("new template must stay resident for query_identity");
+            let second = cache.prepare(param_sql).unwrap();
+            assert!(
+                Arc::ptr_eq(&first.template, &second.template),
+                "new parameterized DML must not self-evict: {param_sql}"
+            );
+            assert_eq!(second.parse_nanos, 0);
+            let id2 = cache
+                .get_or_init_mutation_query_identity(param_sql, || String::from("unused"))
+                .unwrap();
+            assert!(Arc::ptr_eq(&id1, &id2));
+        }
+
+        // Subsequent one-shot literal DML churn must not evict hot (freq >= 2)
+        // parameterized templates either.
+        for i in max_entries..max_entries + 256 {
+            let sql = format!("DELETE FROM items WHERE id = {i}");
+            let _ = cache.prepare(&sql).unwrap();
+            let _ = cache.get_or_init_mutation_query_identity(&sql, || format!("del-{i}"));
+        }
+        for param_sql in [
+            "UPDATE items SET body = $1 WHERE id = $2",
+            "INSERT INTO items (id, body) VALUES ($1, $2)",
+            "DELETE FROM items WHERE id = $1",
+        ] {
+            let reused = cache.prepare(param_sql).unwrap();
+            assert_eq!(
+                reused.parse_nanos, 0,
+                "hot template should survive literal DML churn: {param_sql}"
+            );
+        }
     }
 
     #[test]
