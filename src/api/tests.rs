@@ -44,6 +44,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Write};
 use std::num::NonZeroUsize;
 
+#[cfg(feature = "vector-search")]
+mod adaptive_fusion;
 mod aggregates;
 mod alter_ddl;
 #[cfg(feature = "test-support")]

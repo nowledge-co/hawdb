@@ -14,6 +14,12 @@
 
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
+mod adaptive_fusion;
+pub use adaptive_fusion::{
+    fuse_adaptive, AdaptiveFusionOptions, AdaptiveFusionOutput, AdaptiveFusionStats,
+    AdaptiveFusionStatus, HybridFusionSemantics, RankedFusionItem, RankedFusionSource,
+    RankedSourceBatch, RankedSourceStatus, VecRankedFusionSource, DEFAULT_ADAPTIVE_RRF_K,
+};
 mod projection_scan;
 pub use projection_scan::{SearchProjectionScanBudget, SearchProjectionScanReport};
 mod projection_id_page;

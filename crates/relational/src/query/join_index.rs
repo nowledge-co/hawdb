@@ -42,6 +42,49 @@ enum BorrowedProbeValue<'a> {
     BigInt(i64),
 }
 
+const MAX_POOLED_VARLEN_KEY_CAPACITY: usize = 64;
+
+fn recycle_unique_keys(
+    unique_keys: &mut [RelationalKey],
+    active_len: &mut usize,
+    has_varlen_keys: bool,
+) {
+    if has_varlen_keys {
+        for key in &mut unique_keys[..*active_len] {
+            for value in &mut key.0 {
+                match value {
+                    RelationalValue::Text(text) => {
+                        if text.capacity() > MAX_POOLED_VARLEN_KEY_CAPACITY {
+                            *value = RelationalValue::Null;
+                        } else {
+                            text.clear();
+                        }
+                    }
+                    RelationalValue::Bytea(bytes) => {
+                        if bytes.capacity() > MAX_POOLED_VARLEN_KEY_CAPACITY {
+                            *value = RelationalValue::Null;
+                        } else {
+                            bytes.clear();
+                        }
+                    }
+                    RelationalValue::Vector(_) | RelationalValue::Overflow(_) => {
+                        *value = RelationalValue::Null;
+                    }
+                    RelationalValue::Null
+                    | RelationalValue::Boolean(_)
+                    | RelationalValue::BigInt(_)
+                    | RelationalValue::DoublePrecision(_)
+                    | RelationalValue::Decimal(_)
+                    | RelationalValue::Uuid(_)
+                    | RelationalValue::Timestamp(_)
+                    | RelationalValue::TimestampTz(_) => {}
+                }
+            }
+        }
+    }
+    *active_len = 0;
+}
+
 impl<'a> BorrowedProbeValue<'a> {
     #[inline]
     fn as_ref(self) -> RelationalValueRef<'a> {
@@ -58,6 +101,23 @@ impl<'a> BorrowedProbeValue<'a> {
             Self::Ref(value) => value.clone(),
             Self::Decimal(value) => RelationalValue::Decimal(value),
             Self::BigInt(value) => RelationalValue::BigInt(value),
+        }
+    }
+
+    #[inline]
+    fn write_into_value(self, slot: &mut RelationalValue) {
+        match (self, slot) {
+            (Self::Ref(RelationalValue::Text(src)), RelationalValue::Text(dst)) => {
+                dst.clear();
+                dst.push_str(src);
+            }
+            (Self::Ref(RelationalValue::Bytea(src)), RelationalValue::Bytea(dst)) => {
+                dst.clear();
+                dst.extend_from_slice(src);
+            }
+            (src, dst) => {
+                *dst = src.to_owned_value();
+            }
         }
     }
 
@@ -141,6 +201,44 @@ impl<'a> BorrowedProbeKey<'a> {
     }
 
     #[inline]
+    fn write_into_key(&self, slot: &mut RelationalKey) {
+        match self {
+            Self::One(value) => {
+                if slot.0.len() == 1 {
+                    value.write_into_value(&mut slot.0[0]);
+                } else {
+                    slot.0.clear();
+                    slot.0.push(value.to_owned_value());
+                }
+            }
+            Self::Two([left, right]) => {
+                if slot.0.len() == 2 {
+                    left.write_into_value(&mut slot.0[0]);
+                    right.write_into_value(&mut slot.0[1]);
+                } else {
+                    slot.0.clear();
+                    slot.0.reserve(2);
+                    slot.0.push(left.to_owned_value());
+                    slot.0.push(right.to_owned_value());
+                }
+            }
+            Self::Many(values) => {
+                if slot.0.len() == values.len() {
+                    for (src, dst) in values.iter().copied().zip(slot.0.iter_mut()) {
+                        src.write_into_value(dst);
+                    }
+                } else {
+                    slot.0.clear();
+                    slot.0.reserve(values.len());
+                    for value in values.iter().copied() {
+                        slot.0.push(value.to_owned_value());
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn estimated_memory_bytes(&self) -> usize {
         let (len, payload) = match self {
             Self::One(value) => (1usize, value.estimated_varlen_bytes()),
@@ -197,6 +295,19 @@ impl<'a> PreparedProbeColumns<'a> {
             schema,
             columns,
             positions,
+        })
+    }
+
+    fn has_varlen_columns(&self) -> bool {
+        self.positions.iter().any(|pos| {
+            pos.is_some_and(|idx| {
+                matches!(
+                    self.schema.columns[idx].scalar_type,
+                    RelationalScalarType::Text
+                        | RelationalScalarType::Bytea
+                        | RelationalScalarType::Vector(_)
+                )
+            })
         })
     }
 
@@ -701,6 +812,8 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
     };
     let mut batch: Vec<(BoundRow<'a>, Option<usize>)> = Vec::new();
     let mut unique_keys: Vec<RelationalKey> = Vec::new();
+    let mut active_unique_keys: usize = 0;
+    let has_varlen_keys = probe_columns.has_varlen_columns();
     let mut sorted_key_ids: Vec<usize> = Vec::new();
     let mut batch_tracker = OperatorMemoryTracker::with_account(
         execution.memory.batch_payload_bytes,
@@ -739,7 +852,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                 }
                 fully_consumed = flush_batched_index_join_rows(
                     &batch,
-                    &unique_keys,
+                    &unique_keys[..active_unique_keys],
                     &sorted_key_ids,
                     &mut batch_tracker,
                     flush_spec,
@@ -747,13 +860,13 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                     visit,
                 )?;
                 batch.clear();
-                unique_keys.clear();
+                recycle_unique_keys(&mut unique_keys, &mut active_unique_keys, has_varlen_keys);
                 sorted_key_ids.clear();
                 batch_tracker.reset();
                 if !fully_consumed {
                     return Ok(false);
                 }
-                // After flush cleared `unique_keys`, any non-null key must be
+                // After flush recycled `unique_keys`, any non-null key must be
                 // re-inserted as key_id 0 with its key memory accounted for.
                 if let Some(key) = probe_key.as_ref() {
                     let key_bytes = key
@@ -781,8 +894,13 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                     let key = probe_key
                         .as_ref()
                         .expect("non-null probe key already resolved");
-                    let new_id = unique_keys.len();
-                    unique_keys.push(key.to_owned_key());
+                    let new_id = active_unique_keys;
+                    if let Some(slot) = unique_keys.get_mut(new_id) {
+                        key.write_into_key(slot);
+                    } else {
+                        unique_keys.push(key.to_owned_key());
+                    }
+                    active_unique_keys += 1;
                     sorted_key_ids.insert(pos, new_id);
                     Some(new_id)
                 }
@@ -793,7 +911,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
             if batch.len() == execution.memory.batch_rows.get() {
                 fully_consumed = flush_batched_index_join_rows(
                     &batch,
-                    &unique_keys,
+                    &unique_keys[..active_unique_keys],
                     &sorted_key_ids,
                     &mut batch_tracker,
                     flush_spec,
@@ -801,7 +919,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                     visit,
                 )?;
                 batch.clear();
-                unique_keys.clear();
+                recycle_unique_keys(&mut unique_keys, &mut active_unique_keys, has_varlen_keys);
                 sorted_key_ids.clear();
                 batch_tracker.reset();
             }
@@ -813,7 +931,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
     if !batch.is_empty() {
         fully_consumed = flush_batched_index_join_rows(
             &batch,
-            &unique_keys,
+            &unique_keys[..active_unique_keys],
             &sorted_key_ids,
             &mut batch_tracker,
             flush_spec,
@@ -1458,5 +1576,229 @@ mod tests {
         assert_eq!(ovf.rows[0]["body"], Value::String("tiny".into()));
         assert_eq!(ovf.rows[1]["body"], Value::String(big));
         assert_eq!(ovf.rows[2]["body"], Value::Null);
+    }
+
+    #[test]
+    fn batched_index_join_reuses_unique_key_slots_and_scrubs_large_varlen_keys() {
+        // Direct unit check for slot recycling: scalar and small varlen buffers
+        // keep capacity, while oversized Text/Bytea and Vector values are dropped.
+        let mut pooled = vec![
+            RelationalKey(vec![
+                RelationalValue::BigInt(42),
+                RelationalValue::Text("short-key".to_string()),
+                RelationalValue::Bytea(vec![1, 2, 3, 4]),
+            ]),
+            RelationalKey(vec![
+                RelationalValue::BigInt(99),
+                RelationalValue::Text("x".repeat(MAX_POOLED_VARLEN_KEY_CAPACITY + 16)),
+                RelationalValue::Bytea(vec![7; MAX_POOLED_VARLEN_KEY_CAPACITY + 16]),
+            ]),
+            RelationalKey(vec![RelationalValue::Vector(
+                hawdb_core::Vector::new(&[1.0, 2.0]).expect("vector"),
+            )]),
+        ];
+        let short_text_ptr = match &pooled[0].0[1] {
+            RelationalValue::Text(s) => s.as_ptr(),
+            other => panic!("expected Text, got {other:?}"),
+        };
+        let short_bytea_ptr = match &pooled[0].0[2] {
+            RelationalValue::Bytea(b) => b.as_ptr(),
+            other => panic!("expected Bytea, got {other:?}"),
+        };
+        let mut active = pooled.len();
+        recycle_unique_keys(&mut pooled, &mut active, true);
+        assert_eq!(active, 0);
+        // Scalar remains intact; small Text/Bytea keep allocation with len 0.
+        assert_eq!(pooled[0].0[0], RelationalValue::BigInt(42));
+        match &pooled[0].0[1] {
+            RelationalValue::Text(s) => {
+                assert!(s.is_empty());
+                assert_eq!(s.as_ptr(), short_text_ptr);
+            }
+            other => panic!("expected cleared Text, got {other:?}"),
+        }
+        match &pooled[0].0[2] {
+            RelationalValue::Bytea(b) => {
+                assert!(b.is_empty());
+                assert_eq!(b.as_ptr(), short_bytea_ptr);
+            }
+            other => panic!("expected cleared Bytea, got {other:?}"),
+        }
+        // Oversized Text/Bytea and Vector are released to Null.
+        assert_eq!(pooled[1].0[1], RelationalValue::Null);
+        assert_eq!(pooled[1].0[2], RelationalValue::Null);
+        assert_eq!(pooled[2].0[0], RelationalValue::Null);
+
+        // Overwriting the recycled slot reuses the exact same small Text/Bytea buffer
+        // and replaces scrubbed Null with the next batch's value.
+        let v_int = RelationalValue::BigInt(7);
+        let v_txt = RelationalValue::Text("next".to_string());
+        let v_bytes = RelationalValue::Bytea(vec![9, 8]);
+        let key_small = BorrowedProbeKey::Many(vec![
+            BorrowedProbeValue::Ref(&v_int),
+            BorrowedProbeValue::Ref(&v_txt),
+            BorrowedProbeValue::Ref(&v_bytes),
+        ]);
+        key_small.write_into_key(&mut pooled[0]);
+        assert_eq!(pooled[0].0[0], RelationalValue::BigInt(7));
+        match &pooled[0].0[1] {
+            RelationalValue::Text(s) => {
+                assert_eq!(s, "next");
+                assert_eq!(s.as_ptr(), short_text_ptr);
+            }
+            other => panic!("expected reused Text, got {other:?}"),
+        }
+        match &pooled[0].0[2] {
+            RelationalValue::Bytea(b) => {
+                assert_eq!(b, &[9, 8]);
+                assert_eq!(b.as_ptr(), short_bytea_ptr);
+            }
+            other => panic!("expected reused Bytea, got {other:?}"),
+        }
+        key_small.write_into_key(&mut pooled[1]);
+        assert_eq!(pooled[1].0[1], RelationalValue::Text("next".to_string()));
+        assert_eq!(pooled[1].0[2], RelationalValue::Bytea(vec![9, 8]));
+
+        // Scalar-only fast recycle skips varlen scrubbing entirely.
+        let mut scalar_only = vec![RelationalKey(vec![RelationalValue::BigInt(5)])];
+        let mut scalar_active = 1;
+        recycle_unique_keys(&mut scalar_only, &mut scalar_active, false);
+        assert_eq!(scalar_active, 0);
+        assert_eq!(scalar_only[0].0[0], RelationalValue::BigInt(5));
+
+        // Multi-batch SQL regression: Text, Bytea, and wide 4-column composite keys
+        // with repeated flush-and-reuse, NULLs, and oversized Text keys (> 64 B).
+        let big_a = "bigkey-a-".repeat(12);
+        let big_b = "bigkey-b-".repeat(12);
+        let mut state = exec_ddl(
+            RelationalState::default(),
+            &[
+                "CREATE TABLE txt_dim (k TEXT PRIMARY KEY, v BIGINT NOT NULL)",
+                "CREATE TABLE txt_fact (id BIGINT PRIMARY KEY, k TEXT, tag BIGINT NOT NULL)",
+                "CREATE TABLE bin_dim (k BYTEA PRIMARY KEY, v BIGINT NOT NULL)",
+                "CREATE TABLE bin_fact (id BIGINT PRIMARY KEY, k BYTEA, tag BIGINT NOT NULL)",
+                "CREATE TABLE wide_dim (k1 BIGINT, k2 BIGINT, k3 BIGINT, k4 TEXT, v TEXT NOT NULL, PRIMARY KEY (k1, k2, k3, k4))",
+                "CREATE TABLE wide_fact (id BIGINT PRIMARY KEY, k1 BIGINT, k2 BIGINT, k3 BIGINT, k4 TEXT, tag BIGINT NOT NULL)",
+                &format!("INSERT INTO txt_dim (k, v) VALUES ('alpha', 1), ('beta', 2), ('gamma', 3), ('{big_a}', 4), ('{big_b}', 5)"),
+                &format!("INSERT INTO txt_fact (id, k, tag) VALUES \
+                    (1, '{big_a}', 1), (2, 'alpha', 2), (3, 'beta', 3), (4, '{big_b}', 4), \
+                    (5, 'gamma', 5), (6, NULL, 6), (7, 'alpha', 7), (8, '{big_a}', 8), \
+                    (9, 'missing', 9), (10, 'beta', 10)"),
+                "INSERT INTO wide_dim (k1, k2, k3, k4, v) VALUES \
+                    (1, 2, 3, 'w1', 'one'), (4, 5, 6, 'w2', 'two'), (7, 8, 9, 'w3', 'three')",
+                "INSERT INTO wide_fact (id, k1, k2, k3, k4, tag) VALUES \
+                    (1, 1, 2, 3, 'w1', 1), (2, 4, 5, 6, 'w2', 2), (3, 7, 8, 9, 'w3', 3), \
+                    (4, 1, 2, NULL, 'w1', 4), (5, 4, 5, 6, 'w2', 5), (6, 1, 2, 3, 'w1', 6), \
+                    (7, 7, 8, 9, 'w3', 7), (8, 9, 9, 9, 'miss', 8)",
+            ],
+        );
+        let exec_params = |st: RelationalState, sql: &str, params: &[Value]| {
+            let tx = compile_relational_statement_sql(sql, params, &st).expect("compile param sql");
+            st.stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("stage param sql")
+        };
+        let big_bin = vec![0xabu8; MAX_POOLED_VARLEN_KEY_CAPACITY + 16];
+        for (bytes, val) in [
+            (vec![1u8, 2], 11i64),
+            (vec![3u8, 4], 22),
+            (vec![5u8, 6], 33),
+            (big_bin.clone(), 44),
+        ] {
+            state = exec_params(
+                state,
+                "INSERT INTO bin_dim (k, v) VALUES ($1, $2)",
+                &[Value::Binary(bytes), Value::Int(val)],
+            );
+        }
+        for (id, bytes) in [
+            (1i64, Some(big_bin)),
+            (2, Some(vec![1u8, 2])),
+            (3, Some(vec![3u8, 4])),
+            (4, None),
+            (5, Some(vec![5u8, 6])),
+            (6, Some(vec![1u8, 2])),
+            (7, Some(vec![9u8, 9])),
+            (8, Some(vec![5u8, 6])),
+        ] {
+            let k_param = bytes.map_or(Value::Null, Value::Binary);
+            state = exec_params(
+                state,
+                "INSERT INTO bin_fact (id, k, tag) VALUES ($1, $2, $3)",
+                &[Value::Int(id), k_param, Value::Int(id)],
+            );
+        }
+        let single_batch = ExecutionMemoryConfig::default();
+        let multi_batch = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(2).expect("non-zero"),
+            ..ExecutionMemoryConfig::default()
+        };
+        for (name, sql) in [
+            (
+                "txt_left",
+                "SELECT f.id, d.v FROM txt_fact f LEFT JOIN txt_dim d ON d.k = f.k AND f.tag <> 999 ORDER BY f.id",
+            ),
+            (
+                "bin_left",
+                "SELECT f.id, d.v FROM bin_fact f LEFT JOIN bin_dim d ON d.k = f.k AND f.tag <> 999 ORDER BY f.id",
+            ),
+            (
+                "wide_left",
+                "SELECT f.id, d.v FROM wide_fact f LEFT JOIN wide_dim d ON d.k1 = f.k1 AND d.k2 = f.k2 AND d.k3 = f.k3 AND d.k4 = f.k4 AND f.tag <> 999 ORDER BY f.id",
+            ),
+        ] {
+            let expected = run_sql(&state, sql, &single_batch).expect(name);
+            let actual = run_sql(&state, sql, &multi_batch).expect(name);
+            assert!(
+                actual.operator_cardinality_profiles.iter().any(|p| matches!(
+                    p.operator,
+                    RelationalOperatorKind::BatchedIndexNestedLoopJoin
+                        | RelationalOperatorKind::BatchedIndexNestedLoopLeftJoin
+                )),
+                "expected BatchedIndex join plan for {name}, got {:?}",
+                actual.operator_cardinality_profiles
+            );
+            assert_eq!(actual.rows, expected.rows, "mismatch for {name}");
+        }
+
+        // Tight batch_payload_bytes across multiple flushes rejects oversized
+        // batch cache cleanly while preserving valid multi-batch execution.
+        let tight_err = run_sql(
+            &state,
+            "SELECT f.id, d.v FROM txt_fact f LEFT JOIN txt_dim d ON d.k = f.k AND f.tag <> 999 ORDER BY f.id",
+            &ExecutionMemoryConfig {
+                batch_rows: NonZeroUsize::new(2).expect("non-zero"),
+                batch_payload_bytes: NonZeroUsize::new(512).expect("non-zero"),
+                ..ExecutionMemoryConfig::default()
+            },
+        )
+        .expect_err("tight payload budget must fail closed on oversized Text batch");
+        assert!(
+            tight_err.to_string().contains("RelationalBatchedIndexJoin"),
+            "{tight_err}"
+        );
+
+        // Payload-driven flush on a large Text key followed by smaller keys still
+        // succeeds when batch_payload_bytes fits one row/key at a time.
+        let tight_ok = run_sql(
+            &state,
+            "SELECT f.id, d.v FROM txt_fact f LEFT JOIN txt_dim d ON d.k = f.k AND f.tag <> 999 ORDER BY f.id",
+            &ExecutionMemoryConfig {
+                batch_rows: NonZeroUsize::new(2).expect("non-zero"),
+                batch_payload_bytes: NonZeroUsize::new(4096).expect("non-zero"),
+                ..ExecutionMemoryConfig::default()
+            },
+        )
+        .expect("payload-bounded multi-batch text join");
+        let full_txt = run_sql(
+            &state,
+            "SELECT f.id, d.v FROM txt_fact f LEFT JOIN txt_dim d ON d.k = f.k AND f.tag <> 999 ORDER BY f.id",
+            &single_batch,
+        )
+        .expect("single-batch text join");
+        assert_eq!(tight_ok.rows, full_txt.rows);
     }
 }

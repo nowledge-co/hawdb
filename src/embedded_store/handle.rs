@@ -779,6 +779,94 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             })
     }
 
+    /// Executes hybrid retrieval under explicit [`hawdb_search::HybridFusionSemantics`]
+    /// using adaptive depth control over this pinned snapshot (#2966).
+    ///
+    /// Preserves existing `search_candidates` defaults; exact early-termination
+    /// certification is granted only when both active weighted legs execute
+    /// with exact ordering (`request.exact_vector_search == true`).
+    pub fn search_hybrid_adaptive_fusion(
+        &mut self,
+        request: &SearchCandidateRequest,
+        semantics: hawdb_search::HybridFusionSemantics,
+        options: hawdb_search::AdaptiveFusionOptions,
+    ) -> Result<hawdb_search::AdaptiveFusionOutput> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        let _ = self.statement_row_budget(options.limit.max(1))?;
+        let _ = self.remaining_payload_bytes()?;
+
+        let vec_limit = options.max_vector_depth.clamp(1, 1_024);
+        let txt_limit = options.max_text_depth.clamp(1, 1_024);
+
+        let vec_items = if let Some(emb) = request.query_embedding.as_ref() {
+            let mut vec_req = SearchCandidateRequest::vector(emb.clone(), vec_limit)
+                .with_metadata_filters(request.metadata_filters.clone());
+            if request.exact_vector_search {
+                vec_req = vec_req.with_exact_vector_search();
+            }
+            let out = self.search_candidates_with_report(&vec_req)?;
+            let is_exact = out.report().exact_vector_search;
+            let truncated = out.accept_bounded().truncated;
+            let hits = out.into_bounded().result.hits;
+            let items: Vec<hawdb_search::RankedFusionItem> = hits
+                .into_iter()
+                .map(|h| hawdb_search::RankedFusionItem::new(h.id, h.vector_score))
+                .collect();
+            let src = if is_exact {
+                hawdb_search::VecRankedFusionSource::exact(items)
+            } else {
+                hawdb_search::VecRankedFusionSource::approximate(items)
+            };
+            if truncated {
+                src.with_truncated_end()
+            } else {
+                src
+            }
+        } else {
+            hawdb_search::VecRankedFusionSource::exact(Vec::new())
+        };
+
+        let txt_items = if !request.query_text.trim().is_empty() {
+            let txt_req = SearchCandidateRequest::text(request.query_text.clone(), txt_limit)
+                .with_metadata_filters(request.metadata_filters.clone());
+            let out = self.search_candidates_with_report(&txt_req)?;
+            let truncated = out.accept_bounded().truncated;
+            let hits = out.into_bounded().result.hits;
+            let items: Vec<hawdb_search::RankedFusionItem> = hits
+                .into_iter()
+                .map(|h| hawdb_search::RankedFusionItem::new(h.id, h.text_score))
+                .collect();
+            let src = hawdb_search::VecRankedFusionSource::exact(items);
+            if truncated {
+                src.with_truncated_end()
+            } else {
+                src
+            }
+        } else {
+            hawdb_search::VecRankedFusionSource::exact(Vec::new())
+        };
+
+        let mut vec_src = vec_items;
+        let mut txt_src = txt_items;
+        let output = hawdb_search::fuse_adaptive(
+            &mut vec_src,
+            &mut txt_src,
+            semantics,
+            options,
+            Some(&self.task_context),
+        )?;
+        let rows = output.hits.len();
+        let payload_bytes = output
+            .hits
+            .iter()
+            .map(|h| h.id.len() + std::mem::size_of::<hawdb_search::SearchScoredCandidate>())
+            .fold(0usize, usize::saturating_add);
+        self.consume(rows, payload_bytes)?;
+        Ok(output)
+    }
+
     /// Equivalent to [`Self::search_candidates`] and preserves candidate,
     /// truncation, backend, and projection-freshness evidence.
     pub fn search_candidates_with_report(
