@@ -1416,6 +1416,173 @@ fn fused_resident_node_scan_label(
     items_ok.then_some(label_id)
 }
 
+fn try_borrowed_binding_aggregate_input<'a>(
+    item: &'a Aggregation,
+    binding: &'a Binding,
+) -> Option<BorrowedAggregateInput<'a>> {
+    match &item.target {
+        AggregateTarget::Ranked { .. } => None,
+        AggregateTarget::Column(column) => Some(
+            binding
+                .values
+                .get(column)
+                .filter(|value| *value != &Value::Null)
+                .map_or(
+                    BorrowedAggregateInput::Missing,
+                    BorrowedAggregateInput::Borrowed,
+                ),
+        ),
+        AggregateTarget::ColumnProperty { column, property } => Some(
+            binding
+                .values
+                .get(column)
+                .and_then(|value| match value {
+                    Value::Map(values) => values.get(property),
+                    _ => None,
+                })
+                .filter(|value| *value != &Value::Null)
+                .map_or(
+                    BorrowedAggregateInput::Missing,
+                    BorrowedAggregateInput::Borrowed,
+                ),
+        ),
+        AggregateTarget::All => Some(BorrowedAggregateInput::Present),
+        AggregateTarget::Variable(variable) => match item.function {
+            AggregateFunction::Count if item.distinct => Some(
+                binding_identity_key(binding, variable)
+                    .map_or(BorrowedAggregateInput::Missing, |(kind, id)| {
+                        BorrowedAggregateInput::Identity(kind, id)
+                    }),
+            ),
+            AggregateFunction::Count => Some(if binding_has_variable(binding, variable) {
+                BorrowedAggregateInput::Present
+            } else {
+                BorrowedAggregateInput::Missing
+            }),
+            _ => None,
+        },
+        AggregateTarget::Property { variable, property } => Some(
+            binding_property(binding, variable, property)
+                .filter(|value| *value != &Value::Null)
+                .map_or(
+                    BorrowedAggregateInput::Missing,
+                    BorrowedAggregateInput::Borrowed,
+                ),
+        ),
+        AggregateTarget::Expression(expr) => match expr {
+            ProjectionExpression::Property { variable, property } => {
+                // Match `evaluate_projection_in_graph`'s `require_variable`: fall back
+                // to `aggregate_input` when `variable` is undeclared so the exact
+                // "missing variable" error is preserved.
+                if !binding_has_variable(binding, variable)
+                    && binding.values.get(variable) != Some(&Value::Null)
+                {
+                    return None;
+                }
+                Some(
+                    binding_property(binding, variable, property)
+                        .filter(|value| *value != &Value::Null)
+                        .map_or(
+                            BorrowedAggregateInput::Missing,
+                            BorrowedAggregateInput::Borrowed,
+                        ),
+                )
+            }
+            ProjectionExpression::Column(column) => {
+                // Match `evaluate_projection_in_graph`'s `column()`: fall back when
+                // the column is absent so the exact "missing column" error is preserved.
+                let value = binding.values.get(column)?;
+                Some(if *value == Value::Null {
+                    BorrowedAggregateInput::Missing
+                } else {
+                    BorrowedAggregateInput::Borrowed(value)
+                })
+            }
+            ProjectionExpression::Literal(value) => Some(if matches!(value, Value::Null) {
+                BorrowedAggregateInput::Missing
+            } else {
+                BorrowedAggregateInput::Borrowed(value)
+            }),
+            _ => None,
+        },
+    }
+}
+
+struct DistinctProbeContext<'a> {
+    items: &'a [Aggregation],
+    dedup_distinct_mask: &'a [bool],
+    all_dedup_distinct: bool,
+    all_dedup_count_distinct: bool,
+    catalog: &'a Catalog,
+    graph: Option<&'a ExpressionGraph<'a>>,
+}
+
+/// Probes `sets` with borrowed binding inputs before cloning owned `Value`s.
+/// Returns `Ok(None)` when every item in an `all_dedup_distinct` aggregate is
+/// already present (or `Missing` for `COUNT(DISTINCT)`), skipping materialization
+/// and row buffering entirely (#2341).
+fn probe_or_materialize_binding_inputs(
+    probe: &DistinctProbeContext<'_>,
+    active_sets: Option<&[DistinctValueSet]>,
+    binding: &Binding,
+) -> Result<Option<GroupInputs>> {
+    if probe.all_dedup_distinct
+        && let Some(sets) = active_sets
+    {
+        let all_seen = if probe.items.len() == 1 {
+            try_borrowed_binding_aggregate_input(&probe.items[0], binding).is_some_and(|borrowed| {
+                sets[0].contains_borrowed(&borrowed)
+                    || (probe.all_dedup_count_distinct
+                        && matches!(borrowed, BorrowedAggregateInput::Missing))
+            })
+        } else {
+            probe.items.iter().enumerate().all(|(idx, item)| {
+                try_borrowed_binding_aggregate_input(item, binding).is_some_and(|borrowed| {
+                    sets[idx].contains_borrowed(&borrowed)
+                        || (probe.all_dedup_count_distinct
+                            && matches!(borrowed, BorrowedAggregateInput::Missing))
+                })
+            })
+        };
+        if all_seen {
+            return Ok(None);
+        }
+    }
+    if probe.items.len() == 1 {
+        let single = if let Some(sets) = active_sets
+            && probe.dedup_distinct_mask[0]
+            && let Some(borrowed) = try_borrowed_binding_aggregate_input(&probe.items[0], binding)
+        {
+            if sets[0].contains_borrowed(&borrowed) {
+                AggregateInput::Missing
+            } else {
+                borrowed.into_owned_input()
+            }
+        } else {
+            aggregate_input(&probe.items[0], probe.catalog, binding, probe.graph)?
+        };
+        return Ok(Some(GroupInputs::One(single)));
+    }
+    let values = probe
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            if let Some(sets) = active_sets
+                && probe.dedup_distinct_mask[idx]
+                && let Some(borrowed) = try_borrowed_binding_aggregate_input(item, binding)
+            {
+                if sets[idx].contains_borrowed(&borrowed) {
+                    return Ok(AggregateInput::Missing);
+                }
+                return Ok(borrowed.into_owned_input());
+            }
+            aggregate_input(item, probe.catalog, binding, probe.graph)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(GroupInputs::Many(values)))
+}
+
 fn borrowed_node_aggregate_input<'a>(
     item: &'a Aggregation,
     node: &'a hawdb_storage_contracts::NodeRecord,
@@ -2057,17 +2224,39 @@ pub fn stream_grouped_aggregate_batches(
                 continue;
             }
             let existing_idx = groups.find_with_hash(hash, |owned| borrowed_key.matches(owned));
-            let inputs = if all_dedup_count_distinct && items.len() == 1 {
+            let inputs = if all_dedup_distinct && items.len() == 1 {
                 let borrowed = borrowed_node_aggregate_input(&items[0], node);
                 if let Some(group_idx) = existing_idx
                     && let GroupDistinctCache::Active { sets, .. } =
                         &groups.value(group_idx).distinct_seen
-                    && sets[0].contains_borrowed(&borrowed)
+                    && (sets[0].contains_borrowed(&borrowed)
+                        || (all_dedup_count_distinct
+                            && matches!(borrowed, BorrowedAggregateInput::Missing)))
                 {
                     ordinal = ordinal.saturating_add(1);
                     continue;
                 }
                 GroupInputs::One(borrowed.into_owned_input())
+            } else if all_dedup_distinct && items.len() > 1 {
+                if let Some(group_idx) = existing_idx
+                    && let GroupDistinctCache::Active { sets, .. } =
+                        &groups.value(group_idx).distinct_seen
+                    && items.iter().enumerate().all(|(idx, item)| {
+                        let borrowed = borrowed_node_aggregate_input(item, node);
+                        sets[idx].contains_borrowed(&borrowed)
+                            || (all_dedup_count_distinct
+                                && matches!(borrowed, BorrowedAggregateInput::Missing))
+                    })
+                {
+                    ordinal = ordinal.saturating_add(1);
+                    continue;
+                }
+                GroupInputs::Many(
+                    items
+                        .iter()
+                        .map(|item| borrowed_node_aggregate_input(item, node).into_owned_input())
+                        .collect(),
+                )
             } else if items.len() == 1 {
                 GroupInputs::One(borrowed_node_aggregate_input(&items[0], node).into_owned_input())
             } else {
@@ -2168,26 +2357,31 @@ pub fn stream_grouped_aggregate_batches(
                         )?;
                         continue;
                     }
-                    let inputs = if items.len() == 1 {
-                        GroupInputs::One(aggregate_input(
-                            &items[0],
-                            catalog,
-                            &binding,
-                            graph.as_ref(),
-                        )?)
-                    } else {
-                        GroupInputs::Many(
-                            items
-                                .iter()
-                                .map(|item| {
-                                    aggregate_input(item, catalog, &binding, graph.as_ref())
-                                })
-                                .collect::<Result<Vec<_>>>()?,
-                        )
+                    let existing_idx =
+                        groups.find_with_hash(hash, |owned| borrowed_key.matches(owned));
+                    let active_sets = existing_idx.and_then(|group_idx| {
+                        match &groups.value(group_idx).distinct_seen {
+                            GroupDistinctCache::Active { sets, .. } if distinct_seen_budget > 0 => {
+                                Some(sets.as_slice())
+                            }
+                            _ => None,
+                        }
+                    });
+                    let probe_ctx = DistinctProbeContext {
+                        items,
+                        dedup_distinct_mask: &dedup_distinct_mask,
+                        all_dedup_distinct,
+                        all_dedup_count_distinct,
+                        catalog,
+                        graph: graph.as_ref(),
                     };
-                    let pending_inputs = if let Some(group_idx) =
-                        groups.find_with_hash(hash, |owned| borrowed_key.matches(owned))
-                    {
+                    let Some(inputs) =
+                        probe_or_materialize_binding_inputs(&probe_ctx, active_sets, &binding)?
+                    else {
+                        ordinal = ordinal.saturating_add(1);
+                        continue;
+                    };
+                    let pending_inputs = if let Some(group_idx) = existing_idx {
                         match process_borrowed_hit(
                             &mut groups,
                             &mut ordinal,
@@ -2259,25 +2453,35 @@ pub fn stream_grouped_aggregate_batches(
                     )?;
                     continue;
                 }
-                let inputs = if items.len() == 1 {
-                    GroupInputs::One(aggregate_input(
-                        &items[0],
-                        catalog,
-                        &binding,
-                        graph.as_ref(),
-                    )?)
+                let hashed_key = HashedKey::new(key, &key_hasher);
+                let active_sets = if can_dedup_distinct && distinct_seen_budget > 0 {
+                    groups.find_index(&hashed_key).and_then(|group_idx| {
+                        match &groups.value(group_idx).distinct_seen {
+                            GroupDistinctCache::Active { sets, .. } => Some(sets.as_slice()),
+                            _ => None,
+                        }
+                    })
                 } else {
-                    GroupInputs::Many(
-                        items
-                            .iter()
-                            .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
-                            .collect::<Result<Vec<_>>>()?,
-                    )
+                    None
+                };
+                let probe_ctx = DistinctProbeContext {
+                    items,
+                    dedup_distinct_mask: &dedup_distinct_mask,
+                    all_dedup_distinct,
+                    all_dedup_count_distinct,
+                    catalog,
+                    graph: graph.as_ref(),
+                };
+                let Some(inputs) =
+                    probe_or_materialize_binding_inputs(&probe_ctx, active_sets, &binding)?
+                else {
+                    ordinal = ordinal.saturating_add(1);
+                    continue;
                 };
                 process_row(
                     &mut groups,
                     &mut ordinal,
-                    HashedKey::new(key, &key_hasher),
+                    hashed_key,
                     allocation,
                     inputs,
                     &mut distinct_seen_bytes,
@@ -4057,6 +4261,219 @@ mod tests {
             spill_directory: spill_dir.clone(),
             ..ExecutionMemoryConfig::default()
         });
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn borrowed_distinct_probe_covers_all_agg_functions_edge_values_and_spill() {
+        struct LocalVecSource(Option<Vec<Binding>>);
+        impl BindingBatchSource for LocalVecSource {
+            fn execute(
+                &mut self,
+                _plan: &PhysicalPlan,
+                _limit: ExecutionLimit,
+                emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                if let Some(rows) = self.0.take() {
+                    emit(rows)
+                } else {
+                    Ok(BatchControl::Continue)
+                }
+            }
+        }
+        let catalog = Catalog::default();
+        let group_keys = vec![Projection {
+            name: "g".into(),
+            expression: ProjectionExpression::Column("g".into()),
+        }];
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+        let nested_list_1 = Value::List(vec![Value::Int(1), Value::String("k".into())]);
+        let nested_map_1 = Value::Map(BTreeMap::from([("a".into(), Value::Int(1))]));
+
+        let vals = vec![
+            Value::String("alpha".into()),
+            Value::String("alpha".into()),
+            Value::String("beta".into()),
+            Value::Null,
+            Value::String("alpha".into()),
+            Value::Int(5),
+            Value::Int(5),
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(nan_a),
+            Value::Float(nan_a),
+            Value::Float(nan_b),
+            nested_list_1.clone(),
+            nested_list_1.clone(),
+            nested_map_1.clone(),
+            nested_map_1.clone(),
+        ];
+        let mut rows = Vec::new();
+        for (i, v) in vals.into_iter().enumerate() {
+            rows.push(Binding::values(BTreeMap::from([
+                ("g".into(), Value::String(format!("g{}", i % 2))),
+                ("v".into(), v),
+                ("n".into(), Value::Int((i % 3 + 1) as i64)),
+                ("t".into(), Value::String(format!("tag_{}", i % 2))),
+            ])));
+            rows.push(rows.last().unwrap().clone());
+        }
+
+        let spill_dir = std::env::temp_dir().join(format!(
+            "hawdb-agg-distinct-borrowed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&spill_dir).unwrap();
+
+        let run_case = |items: Vec<Aggregation>, budget: usize| -> BTreeMap<String, Binding> {
+            let memory = ExecutionMemoryConfig {
+                blocking_operator_bytes: NonZeroUsize::new(budget).unwrap(),
+                spill_directory: spill_dir.clone(),
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let observer = crate::observer::QueryExecutionObserver::default();
+            let mut out = Vec::new();
+            let mut src = LocalVecSource(Some(rows.clone()));
+            stream_grouped_aggregate_batches(
+                &PhysicalPlan::EmptyExec,
+                &group_keys,
+                &items,
+                GraphGroupKeys::Values,
+                &mut src,
+                BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                    task_context: None,
+                    observer: &observer,
+                    graph: None,
+                },
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    out.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .expect("distinct aggregate succeeds");
+            assert_eq!(
+                ledger.snapshot().used_bytes,
+                0,
+                "ledger must return to zero on completion (budget={budget})"
+            );
+            out.into_iter()
+                .map(|b| {
+                    let Value::String(g) = b.values["g"].clone() else {
+                        panic!("expected string group key");
+                    };
+                    (g, b)
+                })
+                .collect()
+        };
+
+        let cases = vec![
+            vec![Aggregation {
+                name: "cd".into(),
+                function: AggregateFunction::Count,
+                target: AggregateTarget::Column("v".into()),
+                distinct: true,
+            }],
+            vec![Aggregation {
+                name: "ld".into(),
+                function: AggregateFunction::Collect,
+                target: AggregateTarget::Column("v".into()),
+                distinct: true,
+            }],
+            vec![
+                Aggregation {
+                    name: "sd".into(),
+                    function: AggregateFunction::Sum,
+                    target: AggregateTarget::Column("n".into()),
+                    distinct: true,
+                },
+                Aggregation {
+                    name: "ad".into(),
+                    function: AggregateFunction::Avg,
+                    target: AggregateTarget::Column("n".into()),
+                    distinct: true,
+                },
+            ],
+            vec![
+                Aggregation {
+                    name: "cd".into(),
+                    function: AggregateFunction::Count,
+                    target: AggregateTarget::Column("v".into()),
+                    distinct: true,
+                },
+                Aggregation {
+                    name: "lt".into(),
+                    function: AggregateFunction::Collect,
+                    target: AggregateTarget::Column("t".into()),
+                    distinct: true,
+                },
+            ],
+            vec![
+                Aggregation {
+                    name: "ct".into(),
+                    function: AggregateFunction::Count,
+                    target: AggregateTarget::Column("t".into()),
+                    distinct: true,
+                },
+                Aggregation {
+                    name: "sn".into(),
+                    function: AggregateFunction::Sum,
+                    target: AggregateTarget::Column("n".into()),
+                    distinct: false,
+                },
+            ],
+        ];
+
+        for items in cases {
+            let mem = run_case(items.clone(), 8 * 1024 * 1024);
+            let spill = run_case(items.clone(), 2048);
+            assert_eq!(mem.len(), spill.len());
+            for (g, mb) in &mem {
+                let sb = &spill[g];
+                assert_eq!(mb.values, sb.values, "in-memory vs spill mismatch for {g}");
+            }
+            if items.len() == 1 && items[0].function == AggregateFunction::Count {
+                for g in ["g0", "g1"] {
+                    let expected: std::collections::BTreeSet<&Value> = rows
+                        .iter()
+                        .filter(|r| r.values["g"] == Value::String(g.into()))
+                        .map(|r| &r.values["v"])
+                        .filter(|v| !matches!(v, Value::Null))
+                        .collect();
+                    assert_eq!(mem[g].values["cd"], Value::Int(expected.len() as i64));
+                }
+            }
+        }
+        // Expression targets with undeclared variables or missing columns must
+        // fall back to `aggregate_input` and preserve their exact projection errors.
+        let sample_row = &rows[0];
+        let missing_var_item = Aggregation {
+            name: "mv".into(),
+            function: AggregateFunction::Count,
+            target: AggregateTarget::Expression(ProjectionExpression::Property {
+                variable: "undeclared".into(),
+                property: "tag".into(),
+            }),
+            distinct: true,
+        };
+        assert!(try_borrowed_binding_aggregate_input(&missing_var_item, sample_row).is_none());
+        let missing_col_item = Aggregation {
+            name: "mc".into(),
+            function: AggregateFunction::Count,
+            target: AggregateTarget::Expression(ProjectionExpression::Column("missing_col".into())),
+            distinct: true,
+        };
+        assert!(try_borrowed_binding_aggregate_input(&missing_col_item, sample_row).is_none());
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }
