@@ -117,6 +117,10 @@ impl std::ops::Deref for CheckpointBytes {
 }
 
 impl CheckpointBytes {
+    pub(crate) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     pub(crate) fn truncate(&mut self, length: usize) {
         self.bytes.truncate(length);
     }
