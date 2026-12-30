@@ -243,7 +243,9 @@ pub(crate) trait ExpandedBindingConsumer {
     fn push(
         &mut self,
         preview: ExpandedBindingPreview<'_>,
-        create: impl FnOnce() -> ExpandedBinding,
+        create: impl FnOnce(
+            Option<&mut crate::binding::GraphSlotPairPool<NodeRecord>>,
+        ) -> ExpandedBinding,
     ) -> Result<ScanControl>;
 }
 
@@ -257,13 +259,15 @@ impl ExpandedBindingConsumer for StandaloneExpandConsumer<'_> {
     fn push(
         &mut self,
         preview: ExpandedBindingPreview<'_>,
-        create: impl FnOnce() -> ExpandedBinding,
+        create: impl FnOnce(
+            Option<&mut crate::binding::GraphSlotPairPool<NodeRecord>>,
+        ) -> ExpandedBinding,
     ) -> Result<ScanControl> {
         ensure_expanded_binding_fits(preview.memory_bytes, self.memory.budget_bytes)?;
         let _output = self
             .memory
             .admit_node(preview.memory_bytes, 0, self.task_context)?;
-        (self.consumer)(create())
+        (self.consumer)(create(None))
     }
 }
 
@@ -406,13 +410,14 @@ pub(crate) fn stream_expand_binding_admitted_cached(
                     1,
                 );
                 matched = true;
-                consumer.push(preview, || ExpandedBinding {
-                    binding: owned_expanded_binding(
+                consumer.push(preview, |node_slot_pool| ExpandedBinding {
+                    binding: owned_expanded_binding_pooled(
                         binding,
                         Some((spec.target_variable, target)),
                         spec.rel_variable.map(|name| (name, relationship)),
                         Some(&mut *target_key),
                         Some(&mut *rel_key),
+                        node_slot_pool,
                     ),
                     target_id: Some(target_id),
                     hop: 1,
@@ -511,6 +516,7 @@ fn expanded_binding_preview<'a>(
     }
 }
 
+#[cfg(test)]
 fn owned_expanded_binding(
     binding: &Binding,
     target: Option<(&str, NodeRecord)>,
@@ -518,9 +524,23 @@ fn owned_expanded_binding(
     target_key: Option<&mut Option<std::sync::Arc<str>>>,
     rel_key: Option<&mut Option<std::sync::Arc<str>>>,
 ) -> Binding {
-    let nodes = match target {
-        Some((name, node)) => binding.nodes.with_replaced_shared(name, target_key, node),
-        None => binding.nodes.clone(),
+    owned_expanded_binding_pooled(binding, target, relationship, target_key, rel_key, None)
+}
+
+fn owned_expanded_binding_pooled(
+    binding: &Binding,
+    target: Option<(&str, NodeRecord)>,
+    relationship: Option<(&str, RelRecord)>,
+    target_key: Option<&mut Option<std::sync::Arc<str>>>,
+    rel_key: Option<&mut Option<std::sync::Arc<str>>>,
+    node_slot_pool: Option<&mut crate::binding::GraphSlotPairPool<NodeRecord>>,
+) -> Binding {
+    let nodes = match (target, node_slot_pool) {
+        (Some((name, node)), Some(pool)) => binding
+            .nodes
+            .with_replaced_shared_pooled(name, target_key, node, pool),
+        (Some((name, node)), None) => binding.nodes.with_replaced_shared(name, target_key, node),
+        (None, _) => binding.nodes.clone(),
     };
     let relationships = match relationship {
         Some((name, row)) => binding
@@ -541,12 +561,16 @@ fn owned_expanded_binding_arc(
     relationship: Option<(&str, RelRecord)>,
     target_key: Option<&mut Option<std::sync::Arc<str>>>,
     rel_key: Option<&mut Option<std::sync::Arc<str>>>,
+    node_slot_pool: Option<&mut crate::binding::GraphSlotPairPool<NodeRecord>>,
 ) -> Binding {
-    let nodes = match target {
-        Some((name, node)) => binding
+    let nodes = match (target, node_slot_pool) {
+        (Some((name, node)), Some(pool)) => binding
+            .nodes
+            .with_replaced_shared_arc_pooled(name, target_key, node, pool),
+        (Some((name, node)), None) => binding
             .nodes
             .with_replaced_shared_arc(name, target_key, node),
-        None => binding.nodes.clone(),
+        (None, _) => binding.nodes.clone(),
     };
     let relationships = match relationship {
         Some((name, row)) => binding
@@ -590,13 +614,14 @@ fn stream_expanded_node_arc_binding(
         hop,
     );
     consumer
-        .push(preview, || ExpandedBinding {
+        .push(preview, |node_slot_pool| ExpandedBinding {
             binding: owned_expanded_binding_arc(
                 binding,
                 Some((spec.target_variable, target)),
                 None,
                 Some(target_key),
                 None,
+                node_slot_pool,
             ),
             target_id: Some(target_id),
             hop,
@@ -633,13 +658,14 @@ fn stream_expanded_node_binding(
         hop,
     );
     consumer
-        .push(preview, || ExpandedBinding {
-            binding: owned_expanded_binding(
+        .push(preview, |node_slot_pool| ExpandedBinding {
+            binding: owned_expanded_binding_pooled(
                 binding,
                 Some((spec.target_variable, target)),
                 None,
                 Some(target_key),
                 None,
+                node_slot_pool,
             ),
             target_id: Some(target_id),
             hop,
@@ -721,7 +747,7 @@ pub(crate) fn stream_unmatched_expand_binding(
             .filter(|name| *name != spec.target_variable && is_new(name)),
     ];
     let preview = expanded_binding_preview(binding, None, None, null_variables, None, 0);
-    consumer.push(preview, || {
+    consumer.push(preview, |_| {
         let mut next = binding.clone();
         for name in null_variables.into_iter().flatten() {
             set_null_node_binding(&mut next, name);

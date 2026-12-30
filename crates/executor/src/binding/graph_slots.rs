@@ -868,6 +868,60 @@ impl<T> GraphSlotPairPool<T> {
         ]))
     }
 
+    #[inline]
+    fn acquire_one_inline_plus1(
+        &mut self,
+        base: Arc<SlotStorage<T>>,
+        other: Slot<T>,
+    ) -> Arc<SlotStorage<T>> {
+        let inline_index = u8::from(inline_parts(&base).0.as_ref() > other.0.as_ref());
+        if !self.disabled {
+            self.may_have_pairs = true;
+            while let Some(mut recycled) = self.slots.pop() {
+                if let Some(storage) = Arc::get_mut(&mut recycled) {
+                    *storage = SlotStorage::OneInlinePlus1 {
+                        inline_index,
+                        base,
+                        extra: [other],
+                    };
+                    return recycled;
+                }
+            }
+        }
+        Arc::new(SlotStorage::OneInlinePlus1 {
+            inline_index,
+            base,
+            extra: [other],
+        })
+    }
+
+    #[inline]
+    fn acquire_one_resident_plus1(
+        &mut self,
+        resident: (Arc<str>, SharedResident<T>),
+        other: Slot<T>,
+    ) -> Arc<SlotStorage<T>> {
+        let resident_index = u8::from(resident.0.as_ref() > other.0.as_ref());
+        if !self.disabled {
+            self.may_have_pairs = true;
+            while let Some(mut recycled) = self.slots.pop() {
+                if let Some(storage) = Arc::get_mut(&mut recycled) {
+                    *storage = SlotStorage::OneResidentPlus1 {
+                        resident_index,
+                        resident,
+                        extra: [other],
+                    };
+                    return recycled;
+                }
+            }
+        }
+        Arc::new(SlotStorage::OneResidentPlus1 {
+            resident_index,
+            resident,
+            extra: [other],
+        })
+    }
+
     pub(crate) fn track_batch<'a>(
         &mut self,
         slots: impl Iterator<Item = &'a GraphSlots<T>>,
@@ -885,7 +939,10 @@ impl<T> GraphSlotPairPool<T> {
             if let Some(arc) = slot.slots.as_ref()
                 && matches!(
                     arc.as_ref(),
-                    SlotStorage::PairResident(_) | SlotStorage::PairInline(_)
+                    SlotStorage::PairResident(_)
+                        | SlotStorage::PairInline(_)
+                        | SlotStorage::OneInlinePlus1 { .. }
+                        | SlotStorage::OneResidentPlus1 { .. }
                 )
             {
                 self.slots.push(Arc::clone(arc));
@@ -901,9 +958,14 @@ impl<T> GraphSlotPairPool<T> {
         while idx > pending_start {
             idx -= 1;
             if let Some(storage) = Arc::get_mut(&mut self.slots[idx]) {
-                // Immediately drop owned OneInline payloads so the idle pool
-                // holds only the 96 B Arc shell with zero retained heap data.
-                if matches!(storage, SlotStorage::PairInline(_)) {
+                // Immediately drop owned slot payloads so the idle pool holds
+                // only the 96 B Arc shell with zero retained heap data.
+                if matches!(
+                    storage,
+                    SlotStorage::PairInline(_)
+                        | SlotStorage::OneInlinePlus1 { .. }
+                        | SlotStorage::OneResidentPlus1 { .. }
+                ) {
                     *storage = SlotStorage::Heap(Box::new([]));
                 }
                 reclaimed += 1;
@@ -1328,6 +1390,16 @@ impl<T: Clone> GraphSlots<T> {
         key_cache: Option<&mut Option<Arc<str>>>,
         value: Arc<T>,
     ) -> Arc<SlotStorage<T>> {
+        Self::update_with_slot_pooled(current, name, key_cache, value, None)
+    }
+
+    fn update_with_slot_pooled(
+        current: Option<&Arc<SlotStorage<T>>>,
+        name: &str,
+        key_cache: Option<&mut Option<Arc<str>>>,
+        value: Arc<T>,
+        pool: Option<&mut GraphSlotPairPool<T>>,
+    ) -> Arc<SlotStorage<T>> {
         let Some(storage) = current else {
             let key = match key_cache {
                 Some(cache) => Arc::clone(cache.get_or_insert_with(|| Arc::from(name))),
@@ -1344,25 +1416,41 @@ impl<T: Clone> GraphSlots<T> {
             SlotStorage::OneInline(existing_key, _) => match position {
                 Ok(_) => Arc::new(SlotStorage::One([(Arc::clone(existing_key), value)])),
                 Err(_) => {
-                    make_one_inline_plus1(Arc::clone(storage), (key_for_insert(key_cache), value))
+                    let other = (key_for_insert(key_cache), value);
+                    match pool {
+                        Some(pool) => pool.acquire_one_inline_plus1(Arc::clone(storage), other),
+                        None => make_one_inline_plus1(Arc::clone(storage), other),
+                    }
                 }
             },
             SlotStorage::OneResident(existing_key, existing_handle) => match position {
                 Ok(_) => Arc::new(SlotStorage::One([(Arc::clone(existing_key), value)])),
-                Err(_) => make_one_resident_plus1(
-                    (Arc::clone(existing_key), existing_handle.clone()),
-                    (key_for_insert(key_cache), value),
-                ),
+                Err(_) => {
+                    let resident = (Arc::clone(existing_key), existing_handle.clone());
+                    let other = (key_for_insert(key_cache), value);
+                    match pool {
+                        Some(pool) => pool.acquire_one_resident_plus1(resident, other),
+                        None => make_one_resident_plus1(resident, other),
+                    }
+                }
             },
             SlotStorage::PairResident([left, right]) => match position {
-                Ok(0) => make_one_resident_plus1(
-                    (Arc::clone(&right.0), right.1.clone()),
-                    (Arc::clone(&left.0), value),
-                ),
-                Ok(1) => make_one_resident_plus1(
-                    (Arc::clone(&left.0), left.1.clone()),
-                    (Arc::clone(&right.0), value),
-                ),
+                Ok(0) => {
+                    let resident = (Arc::clone(&right.0), right.1.clone());
+                    let other = (Arc::clone(&left.0), value);
+                    match pool {
+                        Some(pool) => pool.acquire_one_resident_plus1(resident, other),
+                        None => make_one_resident_plus1(resident, other),
+                    }
+                }
+                Ok(1) => {
+                    let resident = (Arc::clone(&left.0), left.1.clone());
+                    let other = (Arc::clone(&right.0), value);
+                    match pool {
+                        Some(pool) => pool.acquire_one_resident_plus1(resident, other),
+                        None => make_one_resident_plus1(resident, other),
+                    }
+                }
                 Err(idx) => {
                     let promoted = storage.promote_to_slots();
                     build_slot_slice(&promoted, Err(idx), (key_for_insert(key_cache), value))
@@ -1640,6 +1728,34 @@ impl<T: Clone> GraphSlots<T> {
         value: T,
     ) -> Self {
         self.with_replaced_shared_arc(name, key_cache, Arc::new(value))
+    }
+
+    pub(crate) fn with_replaced_shared_pooled(
+        &self,
+        name: &str,
+        key_cache: Option<&mut Option<Arc<str>>>,
+        value: T,
+        pool: &mut GraphSlotPairPool<T>,
+    ) -> Self {
+        self.with_replaced_shared_arc_pooled(name, key_cache, Arc::new(value), pool)
+    }
+
+    pub(crate) fn with_replaced_shared_arc_pooled(
+        &self,
+        name: &str,
+        key_cache: Option<&mut Option<Arc<str>>>,
+        value: Arc<T>,
+        pool: &mut GraphSlotPairPool<T>,
+    ) -> Self {
+        Self {
+            slots: Some(Self::update_with_slot_pooled(
+                self.slots.as_ref(),
+                name,
+                key_cache,
+                value,
+                Some(pool),
+            )),
+        }
     }
 
     /// Like [`Self::with_replaced_shared`], reusing an already-allocated `Arc<T>`
@@ -4008,6 +4124,116 @@ mod tests {
         assert_eq!(weak_pool.pooled_len(), 0);
         assert!(weak_pool.is_disabled());
         assert!(weak.upgrade().is_none());
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<SlotStorage<hawdb_storage_contracts::NodeRecord>>(),
+            80
+        );
+    }
+
+    #[test]
+    fn graph_slot_pair_pool_reuses_expand_plus1_drops_payload_and_respects_retainers() {
+        let key_a: Arc<str> = Arc::from("u");
+        let mut target_key: Option<Arc<str>> = None;
+
+        // 1. OneInlinePlus1: reuse exact Arc shell, drop payload on reclaim, protect retainers.
+        let base_inline = GraphSlots::singleton_shared(Arc::clone(&key_a), String::from("source"));
+        let mut pool = GraphSlotPairPool::<String>::new();
+        let target1 = Arc::new(String::from("target1"));
+        let weak_t1 = Arc::downgrade(&target1);
+        let exp1 = base_inline.with_replaced_shared_arc_pooled(
+            "v",
+            Some(&mut target_key),
+            target1,
+            &mut pool,
+        );
+        let ptr1 = Arc::as_ptr(exp1.slots.as_ref().expect("exp1"));
+        assert!(matches!(
+            exp1.slots.as_ref().expect("exp1").as_ref(),
+            SlotStorage::OneInlinePlus1 { .. }
+        ));
+        let pending = pool.track_batch(std::iter::once(&exp1)).expect("tracked");
+        drop(exp1);
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 1);
+        assert!(!pool.is_disabled());
+        assert!(
+            weak_t1.upgrade().is_none(),
+            "reclaimed OneInlinePlus1 shell must release extra payload immediately"
+        );
+
+        let exp2 = base_inline.with_replaced_shared_arc_pooled(
+            "a",
+            None,
+            Arc::new(String::from("target2")),
+            &mut pool,
+        );
+        assert_eq!(Arc::as_ptr(exp2.slots.as_ref().expect("exp2")), ptr1);
+        assert_eq!(exp2.get("a").map(String::as_str), Some("target2"));
+        assert_eq!(exp2.get("u").map(String::as_str), Some("source"));
+
+        let retained = exp2.clone();
+        let pending = pool.track_batch(std::iter::once(&exp2)).expect("tracked");
+        drop(exp2);
+        pool.reclaim_batch(pending);
+        assert_eq!(pool.pooled_len(), 0);
+        assert!(pool.is_disabled());
+        let exp3 = base_inline.with_replaced_shared_arc_pooled(
+            "v",
+            Some(&mut target_key),
+            Arc::new(String::from("target3")),
+            &mut pool,
+        );
+        assert_ne!(Arc::as_ptr(exp3.slots.as_ref().expect("exp3")), ptr1);
+        assert_eq!(retained.get("a").map(String::as_str), Some("target2"));
+        assert_eq!(retained.get("u").map(String::as_str), Some("source"));
+        assert_eq!(exp3.get("v").map(String::as_str), Some("target3"));
+
+        // 2. OneResidentPlus1: reuse exact Arc shell, drop extra payload, respect Weak & strong refs.
+        #[derive(Debug)]
+        struct TestResident(u64);
+        impl AsRef<u64> for TestResident {
+            fn as_ref(&self) -> &u64 {
+                &self.0
+            }
+        }
+        let mk_res = |v: u64| Arc::new(TestResident(v)) as Arc<dyn SharedRecordBacking<u64>>;
+        let res_base = GraphSlots::singleton_resident(Arc::clone(&key_a), mk_res(7));
+        let mut rpool = GraphSlotPairPool::<u64>::new();
+        let rv1 = Arc::new(99u64);
+        let weak_rv1 = Arc::downgrade(&rv1);
+        let rexp1 = res_base.with_replaced_shared_arc_pooled("v", None, rv1, &mut rpool);
+        let rptr1 = Arc::as_ptr(rexp1.slots.as_ref().expect("rexp1"));
+        assert!(matches!(
+            rexp1.slots.as_ref().expect("rexp1").as_ref(),
+            SlotStorage::OneResidentPlus1 { .. }
+        ));
+        let rpending = rpool.track_batch(std::iter::once(&rexp1)).expect("tracked");
+        drop(rexp1);
+        rpool.reclaim_batch(rpending);
+        assert_eq!(rpool.pooled_len(), 1);
+        assert!(!rpool.is_disabled());
+        assert!(
+            weak_rv1.upgrade().is_none(),
+            "reclaimed OneResidentPlus1 shell must release extra payload immediately"
+        );
+
+        let rexp2 =
+            res_base.with_replaced_shared_arc_pooled("a", None, Arc::new(100u64), &mut rpool);
+        assert_eq!(Arc::as_ptr(rexp2.slots.as_ref().expect("rexp2")), rptr1);
+        assert_eq!(rexp2.get("a"), Some(&100));
+        assert_eq!(rexp2.get("u"), Some(&7));
+        let rweak = Arc::downgrade(rexp2.slots.as_ref().expect("rexp2"));
+        let rpending = rpool.track_batch(std::iter::once(&rexp2)).expect("tracked");
+        drop(rexp2);
+        rpool.reclaim_batch(rpending);
+        assert_eq!(rpool.pooled_len(), 0);
+        assert!(rpool.is_disabled());
+        assert!(rweak.upgrade().is_none());
+
+        rpool.clear();
+        assert_eq!(rpool.pooled_len(), 0);
 
         #[cfg(target_pointer_width = "64")]
         assert_eq!(
