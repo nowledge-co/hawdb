@@ -13,7 +13,7 @@ The C ABI is the native integration boundary for C/C++, Go (`purego`), Swift, an
 > **Auto-generated reference** from `bindings/ffi/include/hawdb_ffi.h`. Run `python3 scripts/generate-docs.py --update` after changing the source definitions.
 
 - Exported types: **11**
-- Exported functions: **41**
+- Exported functions: **42**
 
 ## Types
 
@@ -74,6 +74,7 @@ bool hawdb_rollback_transaction(struct HawdbDatabase *db, struct HawdbBuffer *er
 | `hawdb_dump_format_version` | The newest logical dump format version this library writes and reads. `hawdb_import` accepts every dump version up to this one. |
 | `hawdb_export` | Export the handle's current snapshot as a logical dump directory at `dest_path` (`dest_len` UTF-8 bytes), which must not exist; its parent must. The dump is written beside the destination and moved onto it only when complete, with a move that never replaces an existing or concurrently created `dest_path`. The call holds the handle for its duration, so it reflects one consistent snapshot. |
 | `hawdb_import` | Build a new database at `dest_path` from the logical dump at `src_path`. `dest_path` must not exist; its parent must. The database is built in an unpublished directory beside the destination, every file is verified against the dump's SHA-256 and record counts, and the result is renamed onto `dest_path` only on complete success, never replacing an existing or concurrently created `dest_path`: a failed or interrupted import never leaves a database at `dest_path`. Needs no open handle; open the result with `crate::hawdb_open`. |
+| `hawdb_import_with_options` | Like `hawdb_import` with optional UTF-8 JSON options. Only `relational_index_mode` is accepted (same values as `hawdb_open`). Persistent modes build and verify index roots before publication. Select the serving mode again when opening the destination. |
 | `hawdb_verify_dump` | Verify the logical dump at `path` (`path_len` UTF-8 bytes) without writing anything: every file must match its manifest length, SHA-256 and record count. On success returns true and `report_out` receives `{"dump_format_version", "source_hawdb_version", "source_persistent_format_version", "branch", "commit_epoch", "table_count", "table_row_count", "node_count", "relationship_count", "file_count", "total_bytes", "manifest_sha256"}`; `manifest_sha256` equals the export report's for the dump that export wrote. A damaged or incomplete dump fails with `storage_integrity`, a newer one with `unsupported_storage_format`. |
 | `hawdb_confirm_dump_publication` | Reconcile an export or import that failed with `publish_outcome_unknown`: check that `dest_path` is a directory and synchronize it and its parent, so the published name survives a crash once this returns true. Idempotent; it never changes or removes content. It does not judge the content: verify an export with `hawdb_verify_dump`, open an import. If `dest_path` is missing, the publication did not survive and the call can be run again. On failure returns false and fills `err_out`. |
 | `hawdb_backup` | Write a consistent, self-verifying backup of an open database to `dest_path`, a directory that must not exist yet (its parent must). |
@@ -86,6 +87,7 @@ bool hawdb_rollback_transaction(struct HawdbDatabase *db, struct HawdbBuffer *er
 uint32_t hawdb_dump_format_version(void);
 bool hawdb_export(struct HawdbDatabase *db, const char *dest_path, uintptr_t dest_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 bool hawdb_import(const char *src_path, uintptr_t src_len, const char *dest_path, uintptr_t dest_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
+bool hawdb_import_with_options(const char *src_path, uintptr_t src_len, const char *dest_path, uintptr_t dest_len, const char *options_json, uintptr_t options_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 bool hawdb_verify_dump(const char *path, uintptr_t path_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 bool hawdb_confirm_dump_publication(const char *dest_path, uintptr_t dest_len, struct HawdbBuffer *err_out);
 bool hawdb_backup(struct HawdbDatabase *db, const char *dest_path, uintptr_t dest_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
