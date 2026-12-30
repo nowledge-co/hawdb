@@ -94,6 +94,7 @@ pub(crate) struct MappedMemoryFields {
 #[derive(Debug, Clone)]
 pub(crate) enum MemoryFieldSet {
     Prefix(usize),
+    Bitmask(u64),
     Mapped(Arc<MappedMemoryFields>),
 }
 
@@ -105,14 +106,27 @@ const _: () = {
 };
 
 impl MemoryFieldSet {
-    fn from_slice(fields: &[usize]) -> Self {
+    fn inline_from_slice(fields: &[usize]) -> Option<Self> {
         if fields
             .iter()
             .enumerate()
             .all(|(position, &ordinal)| ordinal == position)
         {
-            return Self::Prefix(fields.len());
+            return Some(Self::Prefix(fields.len()));
         }
+        if fields.windows(2).all(|window| window[0] < window[1])
+            && fields.last().is_some_and(|&last| last < u64::BITS as usize)
+        {
+            let mut mask = 0u64;
+            for &ordinal in fields {
+                mask |= 1u64 << ordinal;
+            }
+            return Some(Self::Bitmask(mask));
+        }
+        None
+    }
+
+    fn mapped_from_slice(fields: &[usize]) -> Self {
         let sorted = fields.windows(2).all(|window| window[0] < window[1]);
         Self::Mapped(Arc::new(MappedMemoryFields {
             sorted,
@@ -120,10 +134,16 @@ impl MemoryFieldSet {
         }))
     }
 
+    #[cfg(test)]
+    fn from_slice(fields: &[usize]) -> Self {
+        Self::inline_from_slice(fields).unwrap_or_else(|| Self::mapped_from_slice(fields))
+    }
+
     #[inline]
     fn as_ref(&self) -> MemoryFieldRef<'_> {
         match self {
             Self::Prefix(len) => MemoryFieldRef::Prefix(*len),
+            Self::Bitmask(mask) => MemoryFieldRef::Bitmask(*mask),
             Self::Mapped(mapped) => {
                 if mapped.sorted {
                     MemoryFieldRef::Sorted(&mapped.fields)
@@ -137,6 +157,7 @@ impl MemoryFieldSet {
     fn len(&self) -> usize {
         match self {
             Self::Prefix(len) => *len,
+            Self::Bitmask(mask) => mask.count_ones() as usize,
             Self::Mapped(mapped) => mapped.fields.len(),
         }
     }
@@ -144,6 +165,14 @@ impl MemoryFieldSet {
     fn is_exact_prefix(&self, expected: usize) -> bool {
         match self {
             Self::Prefix(len) => *len == expected,
+            Self::Bitmask(mask) => {
+                expected <= u64::BITS as usize
+                    && if expected == u64::BITS as usize {
+                        *mask == u64::MAX
+                    } else {
+                        *mask == (1u64 << expected) - 1
+                    }
+            }
             Self::Mapped(mapped) => {
                 mapped.sorted
                     && mapped.fields.len() == expected
@@ -168,6 +197,7 @@ impl MemoryFieldSet {
 #[derive(Debug, Clone, Copy)]
 enum MemoryFieldRef<'a> {
     Prefix(usize),
+    Bitmask(u64),
     Sorted(&'a [usize]),
     Unsorted(&'a [usize]),
 }
@@ -182,7 +212,15 @@ impl<'a> MemoryFieldRef<'a> {
             return Self::Prefix(fields.len());
         }
         if fields.windows(2).all(|window| window[0] < window[1]) {
-            Self::Sorted(fields)
+            if fields.last().is_some_and(|&last| last < u64::BITS as usize) {
+                let mut mask = 0u64;
+                for &ordinal in fields {
+                    mask |= 1u64 << ordinal;
+                }
+                Self::Bitmask(mask)
+            } else {
+                Self::Sorted(fields)
+            }
         } else {
             Self::Unsorted(fields)
         }
@@ -192,17 +230,32 @@ impl<'a> MemoryFieldRef<'a> {
     fn contains(self, ordinal: usize) -> bool {
         match self {
             Self::Prefix(len) => ordinal < len,
+            Self::Bitmask(mask) => ordinal < u64::BITS as usize && (mask & (1u64 << ordinal)) != 0,
             Self::Sorted(fields) => fields.binary_search(&ordinal).is_ok(),
             Self::Unsorted(fields) => fields.contains(&ordinal),
         }
     }
 
     fn iter_ordinals(self) -> impl Iterator<Item = usize> + 'a {
+        let mut remaining = match self {
+            Self::Bitmask(mask) => mask,
+            Self::Prefix(_) | Self::Sorted(_) | Self::Unsorted(_) => 0,
+        };
         let (range_end, slice) = match self {
             Self::Prefix(len) => (len, [].as_slice()),
+            Self::Bitmask(_) => (0, [].as_slice()),
             Self::Sorted(fields) | Self::Unsorted(fields) => (0, fields),
         };
-        (0..range_end).chain(slice.iter().copied())
+        (0..range_end)
+            .chain(std::iter::from_fn(move || {
+                if remaining == 0 {
+                    return None;
+                }
+                let ordinal = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                Some(ordinal)
+            }))
+            .chain(slice.iter().copied())
     }
 }
 
@@ -722,6 +775,12 @@ impl<'a, R: RelationalRowStoreReader> RelationalRowReadMode<'a, R> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryFieldPlanKind {
+    Scan,
+    Output,
+}
+
 pub struct RelationalRowRuntime<'a> {
     state: &'a RelationalState,
     backend: Option<RelationalRowPageSnapshotReader>,
@@ -734,6 +793,7 @@ pub struct RelationalRowRuntime<'a> {
     task: &'a RuntimeTaskContext,
     projection: Option<ProjectionRelationalRuntime<'a>>,
     memory_tables: BTreeSet<String>,
+    memory_field_sets: RefCell<Vec<(String, MemoryFieldPlanKind, MemoryFieldSet)>>,
 }
 
 struct ProjectionRelationalRuntime<'a> {
@@ -828,7 +888,29 @@ impl<'a> RelationalRowRuntime<'a> {
             task,
             projection,
             memory_tables: sources.memory_tables,
+            memory_field_sets: RefCell::new(Vec::new()),
         }
+    }
+
+    fn memory_field_set(
+        &self,
+        table: &str,
+        kind: MemoryFieldPlanKind,
+        fields: &[usize],
+    ) -> MemoryFieldSet {
+        if let Some(inline) = MemoryFieldSet::inline_from_slice(fields) {
+            return inline;
+        }
+        let mut cache = self.memory_field_sets.borrow_mut();
+        if let Some((_, _, cached)) = cache
+            .iter()
+            .find(|(cached_table, cached_kind, _)| cached_table == table && *cached_kind == kind)
+        {
+            return cached.clone();
+        }
+        let built = MemoryFieldSet::mapped_from_slice(fields);
+        cache.push((table.to_owned(), kind, built.clone()));
+        built
     }
 
     fn uses_memory_table(&self, table: &str) -> bool {
@@ -885,7 +967,67 @@ impl<'a> RelationalRowRuntime<'a> {
     ) -> Result<Option<RelationalReadRow>> {
         let fields = self.fields.scan_fields(table)?;
         let hydration_fields = self.fields.scan_hydration_fields(table)?;
-        self.read_point_with_fields(table, key, fields, hydration_fields)
+        self.read_point_with_fields_for_kind(
+            table,
+            key,
+            fields,
+            hydration_fields,
+            Some(MemoryFieldPlanKind::Scan),
+        )
+    }
+
+    /// Reads one row as a borrowed source when backed by a canonical memory
+    /// table without overflow fields; otherwise returns an owned row using the
+    /// same admission, checkpoint, and snapshot semantics as `read_point`
+    /// (#2341).
+    pub(crate) fn read_point_source(
+        &self,
+        table: &str,
+        key: &RelationalKey,
+    ) -> Result<Option<RelationalRowSource<'a>>> {
+        let fields = self.fields.scan_fields(table)?;
+        let hydration_fields = self.fields.scan_hydration_fields(table)?;
+        if self
+            .projection
+            .as_ref()
+            .is_some_and(|projection| projection.tables.contains(table))
+        {
+            return self
+                .read_projection_point(table, key, fields, hydration_fields)
+                .map(|row| row.map(RelationalRowSource::Owned));
+        }
+        match &self.backend {
+            _ if self.uses_memory_table(table) => {
+                self.task
+                    .checkpoint()
+                    .map_err(HawDBError::RuntimeTaskStopped)?;
+                let Some((entry_key, row)) = self.state.row_entry(table, key) else {
+                    return Ok(None);
+                };
+                self.admit_memory_row()?;
+                if Self::validate_memory_row_for_zero_copy(table, row, fields)? {
+                    let field_set = self.memory_field_set(table, MemoryFieldPlanKind::Scan, fields);
+                    Ok(Some(RelationalRowSource::BorrowedMemory {
+                        primary_key: entry_key,
+                        row,
+                        fields: field_set,
+                    }))
+                } else {
+                    self.project_memory_row_projected(
+                        table,
+                        entry_key,
+                        row,
+                        fields,
+                        hydration_fields,
+                    )
+                    .map(|row| Some(RelationalRowSource::Owned(row)))
+                }
+            }
+            Some(reader) => self
+                .read_snapshot_point_with_fields(reader, table, key, fields, hydration_fields)
+                .map(|row| row.map(RelationalRowSource::Owned)),
+            None => unreachable!("memory row mode handled before snapshot dispatch"),
+        }
     }
 
     /// Retains admission for canonical point decoding through row consumption.
@@ -931,7 +1073,13 @@ impl<'a> RelationalRowRuntime<'a> {
         key: &RelationalKey,
     ) -> Result<Option<RelationalReadRow>> {
         let fields = self.fields.output_fields(table)?;
-        self.read_point_with_fields(table, key, fields, fields)
+        self.read_point_with_fields_for_kind(
+            table,
+            key,
+            fields,
+            fields,
+            Some(MemoryFieldPlanKind::Output),
+        )
     }
 
     /// SQL projection may need only a field's NULL marker or byte length.
@@ -943,7 +1091,13 @@ impl<'a> RelationalRowRuntime<'a> {
     ) -> Result<Option<RelationalReadRow>> {
         let fields = self.fields.output_fields(table)?;
         let hydration_fields = self.fields.output_hydration_fields(table)?;
-        self.read_point_with_fields(table, key, fields, hydration_fields)
+        self.read_point_with_fields_for_kind(
+            table,
+            key,
+            fields,
+            hydration_fields,
+            Some(MemoryFieldPlanKind::Output),
+        )
     }
 
     /// Reads each distinct key once while retaining the caller-owned mapping
@@ -1002,7 +1156,7 @@ impl<'a> RelationalRowRuntime<'a> {
         }
         match &self.backend {
             _ if self.uses_memory_table(table) => {
-                let field_set = MemoryFieldSet::from_slice(fields);
+                let field_set = self.memory_field_set(table, MemoryFieldPlanKind::Scan, fields);
                 let mut last: Option<(&RelationalKey, usize)> = None;
                 for &id in sorted_key_ids {
                     let key = &keys[id];
@@ -1251,12 +1405,66 @@ impl<'a> RelationalRowRuntime<'a> {
         Ok(Some(RelationalReadRow::from_projected(projected)))
     }
 
+    fn read_snapshot_point_with_fields(
+        &self,
+        reader: &RelationalRowPageSnapshotReader,
+        table: &str,
+        key: &RelationalKey,
+        fields: &[usize],
+        hydration_fields: &[usize],
+    ) -> Result<Option<RelationalReadRow>> {
+        let remaining = self.remaining_limits()?;
+        let mut hydration = self.hydration.borrow_mut();
+        let (mut row, report) = reader
+            .point_projected_fields(
+                table,
+                key,
+                RelationalRowPageProjectedFields {
+                    requested_fields: fields,
+                    hydration_fields,
+                },
+                remaining,
+                &mut hydration,
+                self.task,
+            )
+            .map_err(map_snapshot_error)?;
+        let requires_state_resolution = report.source == RelationalRowPageSnapshotRowSource::Live
+            || (report.source == RelationalRowPageSnapshotRowSource::Recovery
+                && !reader.has_overlay_overflow_root());
+        if requires_state_resolution && let Some(row) = &mut row {
+            self.state
+                .hydrate_projected_row_fields_with_context(
+                    table,
+                    row,
+                    hydration_fields,
+                    &mut hydration,
+                    Some(self.task),
+                )
+                .map_err(map_state_error)?;
+        }
+        drop(hydration);
+        self.record_point(&report)?;
+        Ok(row.map(RelationalReadRow::from_projected))
+    }
+
+    #[cfg(test)]
     fn read_point_with_fields(
         &self,
         table: &str,
         key: &RelationalKey,
         fields: &[usize],
         hydration_fields: &[usize],
+    ) -> Result<Option<RelationalReadRow>> {
+        self.read_point_with_fields_for_kind(table, key, fields, hydration_fields, None)
+    }
+
+    fn read_point_with_fields_for_kind(
+        &self,
+        table: &str,
+        key: &RelationalKey,
+        fields: &[usize],
+        hydration_fields: &[usize],
+        kind: Option<MemoryFieldPlanKind>,
     ) -> Result<Option<RelationalReadRow>> {
         if self
             .projection
@@ -1271,51 +1479,25 @@ impl<'a> RelationalRowRuntime<'a> {
                     return Ok(None);
                 };
                 self.admit_memory_row()?;
-                let field_set = MemoryFieldSet::from_slice(fields);
-                self.project_memory_row_shared(
-                    table,
-                    key,
-                    row,
-                    fields,
-                    &field_set,
-                    hydration_fields,
-                )
-                .map(Some)
+                if Self::validate_memory_row_for_zero_copy(table, row, fields)? {
+                    let field_set = match kind {
+                        Some(kind) => self.memory_field_set(table, kind, fields),
+                        None => MemoryFieldSet::inline_from_slice(fields)
+                            .unwrap_or_else(|| MemoryFieldSet::mapped_from_slice(fields)),
+                    };
+                    return Ok(Some(RelationalReadRow {
+                        inner: Arc::new(RelationalReadRowInner::Memory {
+                            primary_key: key.clone(),
+                            row: row.clone(),
+                            fields: field_set,
+                        }),
+                    }));
+                }
+                self.project_memory_row_projected(table, key, row, fields, hydration_fields)
+                    .map(Some)
             }
             Some(reader) => {
-                let remaining = self.remaining_limits()?;
-                let mut hydration = self.hydration.borrow_mut();
-                let (mut row, report) = reader
-                    .point_projected_fields(
-                        table,
-                        key,
-                        RelationalRowPageProjectedFields {
-                            requested_fields: fields,
-                            hydration_fields,
-                        },
-                        remaining,
-                        &mut hydration,
-                        self.task,
-                    )
-                    .map_err(map_snapshot_error)?;
-                let requires_state_resolution = report.source
-                    == RelationalRowPageSnapshotRowSource::Live
-                    || (report.source == RelationalRowPageSnapshotRowSource::Recovery
-                        && !reader.has_overlay_overflow_root());
-                if requires_state_resolution && let Some(row) = &mut row {
-                    self.state
-                        .hydrate_projected_row_fields_with_context(
-                            table,
-                            row,
-                            hydration_fields,
-                            &mut hydration,
-                            Some(self.task),
-                        )
-                        .map_err(map_state_error)?;
-                }
-                drop(hydration);
-                self.record_point(&report)?;
-                Ok(row.map(RelationalReadRow::from_projected))
+                self.read_snapshot_point_with_fields(reader, table, key, fields, hydration_fields)
             }
             None => unreachable!("memory row mode handled before snapshot dispatch"),
         }
@@ -1346,7 +1528,7 @@ impl<'a> RelationalRowRuntime<'a> {
         }
         match &self.backend {
             _ if self.uses_memory_table(table) => {
-                let field_set = MemoryFieldSet::from_slice(fields);
+                let field_set = self.memory_field_set(table, MemoryFieldPlanKind::Scan, fields);
                 let mut rows = BTreeMap::new();
                 for key in keys {
                     self.task
@@ -1496,7 +1678,7 @@ impl<'a> RelationalRowRuntime<'a> {
         }
         match &self.backend {
             _ if self.uses_memory_table(table) => {
-                let field_set = MemoryFieldSet::from_slice(fields);
+                let field_set = self.memory_field_set(table, MemoryFieldPlanKind::Scan, fields);
                 let mut visit_pair = |key: &'a RelationalKey,
                                       row: &'a RelationalRow|
                  -> Result<bool> {
@@ -2380,11 +2562,15 @@ mod memory_field_set_tests {
             (&[], "prefix"),
             (&[0], "prefix"),
             (&[0, 1, 2], "prefix"),
-            (&[1, 3, 5], "mapped_sorted"),
+            (&[1, 3, 5], "bitmask"),
+            (&[0, 1, 3], "bitmask"),
+            (&[1, 2, 3, 4, 5, 6, 7], "bitmask"),
+            (&[0, 63], "bitmask"),
+            (&[63], "bitmask"),
+            (&[64], "mapped_sorted"),
             (&[0, 2, 4, 6, 8, u16::MAX as usize], "mapped_sorted"),
             (&[3, 1, 2], "mapped_unsorted"),
             (&[5, 0, 5], "mapped_unsorted"),
-            (&[1, 2, 3, 4, 5, 6, 7], "mapped_sorted"),
             (&[7, 1, 4, 2, 8, 3, 5], "mapped_unsorted"),
             (&[usize::from(u16::MAX) + 1], "mapped_sorted"),
         ];
@@ -2393,6 +2579,7 @@ mod memory_field_set_tests {
             let set = MemoryFieldSet::from_slice(expected);
             match kind {
                 "prefix" => assert!(matches!(set, MemoryFieldSet::Prefix(_))),
+                "bitmask" => assert!(matches!(set, MemoryFieldSet::Bitmask(_))),
                 "mapped_sorted" => assert!(matches!(
                     set,
                     MemoryFieldSet::Mapped(ref mapped) if mapped.sorted
@@ -2403,6 +2590,12 @@ mod memory_field_set_tests {
                 )),
                 other => panic!("unexpected case kind {other}"),
             }
+            let borrowed = MemoryFieldRef::from_slice(expected);
+            assert_eq!(
+                borrowed.iter_ordinals().collect::<Vec<_>>(),
+                expected.to_vec(),
+                "borrowed ordinal order mismatch for {expected:?}"
+            );
             assert_eq!(set.len(), expected.len());
             assert_eq!(
                 set.iter_ordinals().collect::<Vec<_>>(),
@@ -2427,6 +2620,8 @@ mod memory_field_set_tests {
                 7,
                 8,
                 9,
+                63,
+                64,
                 u16::MAX as usize,
                 usize::from(u16::MAX) + 1,
                 usize::from(u16::MAX) + 2,
@@ -2436,7 +2631,135 @@ mod memory_field_set_tests {
                     expected.contains(&probe),
                     "contains({probe}) mismatch for {expected:?}"
                 );
+                assert_eq!(
+                    borrowed.contains(probe),
+                    expected.contains(&probe),
+                    "borrowed contains({probe}) mismatch for {expected:?}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn read_point_source_borrows_caches_mapped_fields_and_falls_back_on_overflow() {
+        use hawdb_storage::relational::{RelationalMutationLimits, RelationalOverflowConfig};
+
+        let big = "payload-".repeat(2048);
+        let mut state = RelationalState::default();
+        for sql in [
+            "CREATE TABLE rf_test (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, body TEXT)",
+            "INSERT INTO rf_test (id, a, b, body) VALUES (1, 10, 20, 'tiny')",
+            &format!("INSERT INTO rf_test (id, a, b, body) VALUES (2, 30, 40, '{big}')"),
+        ] {
+            let tx = crate::compile_relational_statement_sql(sql, &[], &state)
+                .unwrap_or_else(|e| panic!("compile '{sql}': {e}"));
+            state = state
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .unwrap_or_else(|e| panic!("apply '{sql}': {e}"));
+        }
+        let hawdb_sql::SqlStatement::Select(select) =
+            hawdb_sql::prepare_postgres_sql("SELECT id, a, body FROM rf_test")
+                .unwrap()
+                .statement
+        else {
+            panic!("expected SELECT");
+        };
+        let field_plan = crate::field_plan::plan_relational_field_plan(&select, &state).unwrap();
+        let task = RuntimeTaskContext::default();
+        let runtime = RelationalRowRuntime::new(
+            &state,
+            None,
+            None,
+            field_plan,
+            RelationalRowPageSnapshotReadLimits::default(),
+            RelationalHydrationBudget::default(),
+            &task,
+        );
+
+        let k1 = RelationalKey(vec![RelationalValue::BigInt(1)]);
+        let k2 = RelationalKey(vec![RelationalValue::BigInt(2)]);
+        let k_missing = RelationalKey(vec![RelationalValue::BigInt(99)]);
+
+        // Ascending non-prefix [0, 1, 3] uses inline Bitmask and BorrowedMemory.
+        let s1 = runtime
+            .read_point_source("rf_test", &k1)
+            .expect("read k1 source")
+            .expect("k1 present");
+        assert!(s1.is_borrowed_memory());
+        match &s1 {
+            RelationalRowSource::BorrowedMemory { fields, .. } => {
+                assert!(matches!(fields, MemoryFieldSet::Bitmask(_)));
+            }
+            RelationalRowSource::Owned(_) => panic!("expected borrowed memory source"),
+        }
+        assert_eq!(s1.value(0).unwrap(), &RelationalValue::BigInt(1));
+        assert_eq!(s1.value(1).unwrap(), &RelationalValue::BigInt(10));
+        assert!(s1.value(2).is_err());
+        assert_eq!(s1.value(3).unwrap(), &RelationalValue::Text("tiny".into()));
+        let owned1 = runtime
+            .read_point("rf_test", &k1)
+            .expect("read k1 owned")
+            .expect("k1 present");
+        assert_eq!(
+            s1.resident_bytes(),
+            s1.clone().into_owned().resident_bytes()
+        );
+        assert_eq!(s1.value(3).unwrap(), owned1.value(3).unwrap());
+
+        // Overflow row falls back to Owned with full hydrated value.
+        let s2 = runtime
+            .read_point_source("rf_test", &k2)
+            .expect("read k2 source")
+            .expect("k2 present");
+        assert!(!s2.is_borrowed_memory());
+        assert_eq!(s2.value(3).unwrap(), &RelationalValue::Text(big));
+
+        // Missing key returns None without advancing rows_visited.
+        let visited_before_missing = runtime.evidence().rows_visited;
+        assert!(runtime
+            .read_point_source("rf_test", &k_missing)
+            .expect("read missing key")
+            .is_none());
+        assert_eq!(runtime.evidence().rows_visited, visited_before_missing);
+
+        // Unsorted fields allocate one Arc<MappedMemoryFields> per (table, kind).
+        let unsorted = [3usize, 1, 0];
+        let a = runtime.memory_field_set("rf_test", MemoryFieldPlanKind::Scan, &unsorted);
+        let b = runtime.memory_field_set("rf_test", MemoryFieldPlanKind::Scan, &unsorted);
+        let c = runtime.memory_field_set("rf_test", MemoryFieldPlanKind::Output, &unsorted);
+        match (&a, &b, &c) {
+            (
+                MemoryFieldSet::Mapped(arc_a),
+                MemoryFieldSet::Mapped(arc_b),
+                MemoryFieldSet::Mapped(arc_c),
+            ) => {
+                assert!(Arc::ptr_eq(arc_a, arc_b));
+                assert!(!Arc::ptr_eq(arc_a, arc_c));
+            }
+            _ => panic!("expected mapped field sets for unsorted projection"),
+        }
+
+        // Row admission limit rejects the second visited row.
+        let limited = RelationalRowRuntime::new(
+            &state,
+            None,
+            None,
+            crate::field_plan::plan_relational_field_plan(&select, &state).unwrap(),
+            RelationalRowPageSnapshotReadLimits {
+                demand: hawdb_storage::relational::RelationalRowPageDemandReadLimits {
+                    max_rows: NonZeroUsize::new(1).unwrap(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            RelationalHydrationBudget::default(),
+            &task,
+        );
+        assert!(limited.read_point_source("rf_test", &k1).unwrap().is_some());
+        assert!(limited.read_point_source("rf_test", &k2).is_err());
     }
 }
