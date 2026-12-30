@@ -887,6 +887,45 @@ impl From<OrderedRelationalKeyError> for RelationalIndexShadowError {
 
 pub struct RelationalIndexShadowWriter {
     config: RelationalIndexShadowConfig,
+    work: Option<crate::background::CheckpointWorkContext>,
+}
+
+const INDEX_WORK_PROGRESS_STRIDE: usize = 64;
+
+pub(super) fn tick_index_work_now(
+    work: Option<&crate::background::CheckpointWorkContext>,
+) -> Result<(), RelationalIndexShadowError> {
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let unit = work.start_unit().map_err(map_index_work_error)?;
+    unit.finish();
+    Ok(())
+}
+
+pub(super) fn tick_index_work(
+    work: Option<&crate::background::CheckpointWorkContext>,
+    counter: &mut usize,
+) -> Result<(), RelationalIndexShadowError> {
+    *counter = counter.wrapping_add(1);
+    if (*counter & (INDEX_WORK_PROGRESS_STRIDE - 1)) == 0 {
+        tick_index_work_now(work)?;
+    }
+    Ok(())
+}
+
+fn map_index_work_error(
+    error: crate::background::CheckpointWorkError,
+) -> RelationalIndexShadowError {
+    match error {
+        crate::background::CheckpointWorkError::Stopped(reason) => {
+            RelationalIndexShadowError::Stopped(reason)
+        }
+        crate::background::CheckpointWorkError::FileDescriptors(error) => {
+            RelationalIndexShadowError::FileDescriptors(error)
+        }
+        other => RelationalIndexShadowError::Admission(other.to_string()),
+    }
 }
 
 /// Repeatable row traversal used by the bounded relational index builder.
@@ -928,7 +967,13 @@ impl RelationalIndexRowSource for RelationalState {
 
 impl RelationalIndexShadowWriter {
     pub const fn new(config: RelationalIndexShadowConfig) -> Self {
-        Self { config }
+        Self { config, work: None }
+    }
+
+    #[doc(hidden)]
+    pub fn with_work_context(mut self, work: &crate::background::CheckpointWorkContext) -> Self {
+        self.work = Some(work.clone());
+        self
     }
 
     pub fn publish(
@@ -1093,7 +1138,10 @@ impl RelationalIndexShadowWriter {
                     self.config.max_build_metadata_bytes.get(),
                 );
                 if definition.role == RelationalIndexRole::Primary {
+                    let mut work_counter = 0usize;
+                    tick_index_work_now(self.work.as_ref())?;
                     source.visit_rows(table, &mut |primary_key, _| {
+                        tick_index_work(self.work.as_ref(), &mut work_counter)?;
                         let encoded = encode_ordered_relational_key(primary_key)?;
                         tree.push(IndexLeafEntry {
                             key: encoded.clone(),
@@ -1124,6 +1172,7 @@ impl RelationalIndexShadowWriter {
                             root_ordinal: roots.len(),
                             config: self.config,
                             max_spill_bytes: remaining_spill_bytes,
+                            work: self.work.as_ref(),
                         },
                     )?;
                     sort_spill_run_count = sort_spill_run_count
@@ -3625,5 +3674,92 @@ mod lock_tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn index_shadow_writer_advances_checkpoint_work_progress() {
+        use crate::relational::{
+            RelationalColumnSchema, RelationalIndexSchema, RelationalInsertMode,
+            RelationalMutationLimits, RelationalOverflowConfig, RelationalRow,
+            RelationalTransaction, RelationalWrite,
+        };
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-index-shadow-work-progress-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let schema = RelationalTableSchema {
+            materialized_view: None,
+            name: "events".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "seq".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: vec![RelationalIndexSchema {
+                name: "events_seq_idx".to_string(),
+                columns: vec!["seq".to_string()],
+                included_columns: Vec::new(),
+                unique: false,
+                predicate: None,
+            }],
+        };
+        let rows = (0..160_i64)
+            .map(|i| {
+                RelationalRow::new(vec![
+                    RelationalValue::BigInt(i),
+                    RelationalValue::BigInt(i * 3),
+                ])
+            })
+            .collect();
+        let state = RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![
+                        RelationalWrite::CreateTable(schema),
+                        RelationalWrite::Insert {
+                            table: "events".to_string(),
+                            rows,
+                            mode: RelationalInsertMode::Error,
+                        },
+                    ],
+                },
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let work = crate::background::CheckpointWorkContext::default()
+            .with_progress_counter(Arc::clone(&progress));
+        let writer = RelationalIndexShadowWriter::new(RelationalIndexShadowConfig::default())
+            .with_work_context(&work);
+        writer.publish_generation(&dir, &state, 1, 1).unwrap();
+        assert!(
+            progress.load(Ordering::Acquire) >= 4,
+            "expected index shadow writer to tick progress across primary and secondary builds, got {}",
+            progress.load(Ordering::Acquire)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1914,7 +1914,7 @@ impl GraphStore {
                 .transpose()?;
             charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             let relational_index_candidate =
-                self.prepare_relational_index_candidate(generation, commit_epoch);
+                self.prepare_relational_index_candidate(generation, commit_epoch, Some(work));
             self.require_authoritative_relational_index_candidate(&relational_index_candidate)?;
             let relational_index = relational_index_candidate
                 .as_ref()

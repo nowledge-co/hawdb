@@ -270,6 +270,7 @@ impl GraphStore {
         &self,
         generation: u64,
         source_commit_epoch: u64,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) -> Option<PreparedRelationalIndexCandidate> {
         if !self
             .relational_index_shadow
@@ -285,8 +286,11 @@ impl GraphStore {
                 ))
             },
             |durable| {
-                let writer =
+                let mut writer =
                     RelationalIndexShadowWriter::new(RelationalIndexShadowConfig::default());
+                if let Some(work) = work {
+                    writer = writer.with_work_context(work);
+                }
                 if self.relational_state.canonical_row_metadata_only() {
                     let overflow = Arc::new(
                         RelationalOverflowRootReader::open_generation(
