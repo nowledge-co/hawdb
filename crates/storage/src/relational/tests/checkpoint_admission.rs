@@ -4733,3 +4733,55 @@ fn controlled_live_pages_conversion_handles_split_empty_cancel_and_wide_refusal(
         assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     }
 }
+
+#[test]
+fn reopened_secondary_postings_share_resident_primary_keys() {
+    let mut create = create_upsert_table();
+    let RelationalWrite::CreateTable(schema) = &mut create.writes[0] else {
+        panic!("fixture schema");
+    };
+    schema.indexes.push(RelationalIndexSchema {
+        name: "by_payload".into(),
+        columns: vec!["payload".into()],
+        included_columns: Vec::new(),
+        unique: false,
+        predicate: None,
+    });
+    // Exercise both singleton unique entries and a multi-page posting list.
+    let count = RELATIONAL_POSTING_PAGE_MAX_KEYS + 1;
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+    let state = RelationalState::default()
+        .stage_transaction(create, limits, overflow)
+        .unwrap()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "documents".into(),
+                    rows: (0..count)
+                        .map(|id| upsert_row(&format!("doc-{id}"), &format!("owner-{id}"), "same"))
+                        .collect(),
+                    mode: RelationalInsertMode::Error,
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .unwrap();
+    let bytes = encode_relational_checkpoint(1, &state).unwrap();
+    let recovered =
+        decode_relational_checkpoint(&bytes, RelationalDecodeLimits::checkpoint()).unwrap();
+    let segment = &recovered.state.segments["documents"];
+    assert_eq!(segment.indexes.len(), 2);
+    for index in segment.indexes.values() {
+        let mut seen = 0;
+        for (_, postings) in index.iter_entries() {
+            for key in postings.iter() {
+                let (resident, _) = segment.rows.get_key_value(key).unwrap();
+                assert!(std::ptr::eq(resident, key));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, count);
+    }
+}
