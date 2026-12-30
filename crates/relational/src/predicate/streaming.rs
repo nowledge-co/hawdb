@@ -293,11 +293,243 @@ enum StreamingPredicate {
         case_insensitive: bool,
         negated: bool,
         escape: SqlLikeEscape,
+        plan: AsciiLikePlan,
     },
     IsNull {
         column: Scalar,
         negated: bool,
     },
+}
+
+/// Pre-classified ASCII execution plan for a constant `LIKE`/`ILIKE` pattern.
+///
+/// Only references offsets into the already-owned `pattern` string so binding
+/// performs zero heap allocations and needs no query-memory-account charge.
+/// Any non-ASCII pattern, non-ASCII escape character, invalid trailing escape,
+/// non-`Text` pattern, or non-ASCII candidate row falls back to
+/// `hawdb_sql::sql_like_matches` so Unicode scalar `_` counting, Unicode case
+/// folding, and trailing-escape error precedence stay identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsciiLikePlan {
+    Exact,
+    Prefix {
+        literal_len: u32,
+    },
+    Suffix {
+        literal_start: u32,
+    },
+    Contains {
+        literal_start: u32,
+        literal_end: u32,
+    },
+    GeneralAscii,
+    Fallback,
+}
+
+impl AsciiLikePlan {
+    fn compile(pattern: &RelationalValue, escape: SqlLikeEscape) -> Self {
+        let RelationalValue::Text(pattern) = pattern else {
+            return Self::Fallback;
+        };
+        let escape_byte = match escape {
+            SqlLikeEscape::Disabled => None,
+            SqlLikeEscape::Character(ch) if ch.is_ascii() => Some(ch as u8),
+            SqlLikeEscape::Character(_) => return Self::Fallback,
+        };
+        if !pattern.is_ascii() {
+            return Self::Fallback;
+        }
+        let bytes = pattern.as_bytes();
+        let mut has_escape = false;
+        let mut has_underscore = false;
+        let mut has_pct = false;
+        let mut first_lit: Option<usize> = None;
+        let mut last_lit = 0usize;
+        let mut saw_pct_after_lit = false;
+        let mut split_lit = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if Some(b) == escape_byte {
+                if i + 1 >= bytes.len() {
+                    // Defer trailing-escape Semantic error to truth() so NULL
+                    // and Overflow precedence stays unchanged.
+                    return Self::Fallback;
+                }
+                has_escape = true;
+                i += 2;
+                continue;
+            }
+            match b {
+                b'%' => {
+                    has_pct = true;
+                    if first_lit.is_some() {
+                        saw_pct_after_lit = true;
+                    }
+                }
+                b'_' => has_underscore = true,
+                _ => {
+                    if saw_pct_after_lit {
+                        split_lit = true;
+                    } else if first_lit.is_none() {
+                        first_lit = Some(i);
+                    }
+                    last_lit = i + 1;
+                }
+            }
+            i += 1;
+        }
+        if has_escape || has_underscore || split_lit {
+            return Self::GeneralAscii;
+        }
+        let Some(start) = first_lit else {
+            // Empty pattern is Exact; one or more '%' matches any ASCII text.
+            return if has_pct {
+                Self::Prefix { literal_len: 0 }
+            } else {
+                Self::Exact
+            };
+        };
+        if !has_pct {
+            return Self::Exact;
+        }
+        let (Ok(start_u32), Ok(end_u32)) = (u32::try_from(start), u32::try_from(last_lit)) else {
+            return Self::GeneralAscii;
+        };
+        let has_leading = start > 0;
+        let has_trailing = last_lit < bytes.len();
+        match (has_leading, has_trailing) {
+            (false, true) => Self::Prefix {
+                literal_len: end_u32,
+            },
+            (true, false) => Self::Suffix {
+                literal_start: start_u32,
+            },
+            (true, true) => Self::Contains {
+                literal_start: start_u32,
+                literal_end: end_u32,
+            },
+            (false, false) => Self::Exact,
+        }
+    }
+
+    fn matches(
+        self,
+        value: &str,
+        pattern: &str,
+        escape: SqlLikeEscape,
+        case_insensitive: bool,
+    ) -> Option<bool> {
+        if matches!(self, Self::Fallback) || !value.is_ascii() {
+            return None;
+        }
+        let vb = value.as_bytes();
+        let pb = pattern.as_bytes();
+        let matched = match self {
+            Self::Exact => {
+                if case_insensitive {
+                    vb.eq_ignore_ascii_case(pb)
+                } else {
+                    vb == pb
+                }
+            }
+            Self::Prefix { literal_len } => {
+                let prefix = &pb[..literal_len as usize];
+                vb.len() >= prefix.len()
+                    && if case_insensitive {
+                        vb[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    } else {
+                        vb.starts_with(prefix)
+                    }
+            }
+            Self::Suffix { literal_start } => {
+                let suffix = &pb[literal_start as usize..];
+                vb.len() >= suffix.len()
+                    && if case_insensitive {
+                        vb[vb.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                    } else {
+                        vb.ends_with(suffix)
+                    }
+            }
+            Self::Contains {
+                literal_start,
+                literal_end,
+            } => {
+                let needle = &pb[literal_start as usize..literal_end as usize];
+                if needle.is_empty() {
+                    true
+                } else if case_insensitive {
+                    vb.windows(needle.len())
+                        .any(|window| window.eq_ignore_ascii_case(needle))
+                } else {
+                    vb.windows(needle.len()).any(|window| window == needle)
+                }
+            }
+            Self::GeneralAscii => {
+                let escape_byte = match escape {
+                    SqlLikeEscape::Disabled => None,
+                    SqlLikeEscape::Character(ch) => Some(ch as u8),
+                };
+                general_ascii_like_matches(vb, pb, escape_byte, case_insensitive)
+            }
+            Self::Fallback => return None,
+        };
+        Some(matched)
+    }
+}
+
+#[inline]
+fn ascii_byte_eq(left: u8, right: u8, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
+fn general_ascii_like_matches(
+    value: &[u8],
+    pattern: &[u8],
+    escape: Option<u8>,
+    case_insensitive: bool,
+) -> bool {
+    let mut vi = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_vi = 0usize;
+    while vi < value.len() {
+        if pi < pattern.len() {
+            let pb = pattern[pi];
+            if Some(pb) == escape {
+                // Guaranteed pi + 1 < pattern.len() because trailing escape returned Fallback.
+                if ascii_byte_eq(value[vi], pattern[pi + 1], case_insensitive) {
+                    vi += 1;
+                    pi += 2;
+                    continue;
+                }
+            } else if pb == b'%' {
+                star_pi = Some(pi);
+                star_vi = vi;
+                pi += 1;
+                continue;
+            } else if pb == b'_' || ascii_byte_eq(value[vi], pb, case_insensitive) {
+                vi += 1;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_vi += 1;
+            vi = star_vi;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'%' && Some(pattern[pi]) != escape {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 impl StreamingPredicate {
@@ -445,12 +677,14 @@ impl StreamingPredicate {
                         }
                     }
                 }
+                let plan = AsciiLikePlan::compile(&pattern, *escape);
                 Ok(Self::Like {
                     left,
                     pattern,
                     case_insensitive: *case_insensitive,
                     negated: *negated,
                     escape: *escape,
+                    plan,
                 })
             }
             ExprKind::IsNull {
@@ -587,17 +821,22 @@ impl StreamingPredicate {
                 case_insensitive,
                 negated,
                 escape,
+                plan,
             } => {
                 let left = left.evaluate(resolve)?;
                 match (left.as_ref(), pattern.as_ref()) {
                     (RelationalValueRef::Null, _) | (_, RelationalValueRef::Null) => Ok(None),
                     (RelationalValueRef::Text(value), RelationalValueRef::Text(pattern)) => {
-                        let matched = hawdb_sql::sql_like_matches(
-                            value,
-                            pattern,
-                            *escape,
-                            *case_insensitive,
-                        )?;
+                        let matched = match plan.matches(value, pattern, *escape, *case_insensitive)
+                        {
+                            Some(matched) => matched,
+                            None => hawdb_sql::sql_like_matches(
+                                value,
+                                pattern,
+                                *escape,
+                                *case_insensitive,
+                            )?,
+                        };
                         Ok(Some(matched != *negated))
                     }
                     (RelationalValueRef::Overflow(_), _) => Err(HawDBError::Execution(
@@ -1277,5 +1516,158 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn ascii_like_plan_matches_sql_like_matches_across_edge_cases() {
+        let patterns = [
+            ("", AsciiLikePlan::Exact),
+            ("abc", AsciiLikePlan::Exact),
+            ("%", AsciiLikePlan::Prefix { literal_len: 0 }),
+            ("%%%", AsciiLikePlan::Prefix { literal_len: 0 }),
+            ("pre%", AsciiLikePlan::Prefix { literal_len: 3 }),
+            ("pre%%", AsciiLikePlan::Prefix { literal_len: 3 }),
+            ("%suf", AsciiLikePlan::Suffix { literal_start: 1 }),
+            ("%%suf", AsciiLikePlan::Suffix { literal_start: 2 }),
+            (
+                "%mid%",
+                AsciiLikePlan::Contains {
+                    literal_start: 1,
+                    literal_end: 4,
+                },
+            ),
+            ("a%b%c", AsciiLikePlan::GeneralAscii),
+            ("item_02%", AsciiLikePlan::GeneralAscii),
+            ("a\\%b", AsciiLikePlan::GeneralAscii),
+            ("a\\_b", AsciiLikePlan::GeneralAscii),
+            ("a\\\\b", AsciiLikePlan::GeneralAscii),
+            ("value\\", AsciiLikePlan::Fallback),
+            ("%ß%", AsciiLikePlan::Fallback),
+        ];
+        let values = [
+            "",
+            "abc",
+            "ABC",
+            "pre",
+            "prefix",
+            "PRE_FIX",
+            "suf",
+            "xxsuf",
+            "XXSUF",
+            "mid",
+            "xmidy",
+            "XMIDY",
+            "abc",
+            "a1b2c",
+            "a1B2C",
+            "a_b_c",
+            "item_02",
+            "itemX02_tail",
+            "ITEMX02_TAIL",
+            "a%b",
+            "a_b",
+            "a\\b",
+            "value\\",
+            "Straße",
+            "STRASSE",
+            "ß",
+            "KelvinK",
+            "ſ",
+            "İ",
+            "é",
+            "aé",
+            "aéb",
+        ];
+        let escapes = [
+            SqlLikeEscape::Character('\\'),
+            SqlLikeEscape::Disabled,
+            SqlLikeEscape::Character('!'),
+            SqlLikeEscape::Character('%'),
+            SqlLikeEscape::Character('_'),
+            SqlLikeEscape::Character('§'),
+        ];
+
+        for (pattern, expected_default_plan) in patterns {
+            let rel_pat = RelationalValue::Text(pattern.to_string());
+            let default_plan = AsciiLikePlan::compile(&rel_pat, SqlLikeEscape::Character('\\'));
+            assert_eq!(default_plan, expected_default_plan, "pattern={pattern:?}");
+            for escape in escapes {
+                let plan = AsciiLikePlan::compile(&rel_pat, escape);
+                for case_insensitive in [false, true] {
+                    for value in values {
+                        let expected =
+                            hawdb_sql::sql_like_matches(value, pattern, escape, case_insensitive);
+                        let actual = match plan.matches(value, pattern, escape, case_insensitive) {
+                            Some(matched) => Ok(matched),
+                            None => hawdb_sql::sql_like_matches(
+                                value,
+                                pattern,
+                                escape,
+                                case_insensitive,
+                            ),
+                        };
+                        match (&expected, &actual) {
+                            (Ok(exp), Ok(act)) => assert_eq!(
+                                exp, act,
+                                "pattern={pattern:?} value={value:?} escape={escape:?} ci={case_insensitive}"
+                            ),
+                            (Err(e1), Err(e2)) => assert_eq!(e1.to_string(), e2.to_string()),
+                            _ => panic!(
+                                "mismatch pattern={pattern:?} value={value:?} escape={escape:?} ci={case_insensitive}: {expected:?} vs {actual:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Trailing escape must preserve NULL and Overflow precedence in truth().
+        let schema = test_schema();
+        let pred = parse_predicate("tag LIKE 'bad\\'");
+        let bound = BoundStreamingPredicate::bind(&pred, &[], &schema, "items", "items").unwrap();
+        assert_eq!(
+            bound.truth_with(&|_| Ok(RelationalValueRef::Null)).unwrap(),
+            None
+        );
+        assert!(std::mem::size_of::<AsciiLikePlan>() <= 16);
+        let overflow_err = bound
+            .truth_with(&|_| {
+                Ok(RelationalValueRef::Overflow(
+                    hawdb_storage::relational::RelationalOverflowRef {
+                        digest: hawdb_integrity::Sha256Digest::from_bytes([0xab; 32]),
+                        scalar_type: RelationalScalarType::Text,
+                        compressed_bytes: 16,
+                        uncompressed_bytes: 100,
+                    },
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(overflow_err, HawDBError::Execution(_)));
+        let text_err = bound
+            .truth_with(&|_| Ok(RelationalValueRef::Text("abc")))
+            .unwrap_err();
+        assert!(matches!(text_err, HawDBError::Semantic(_)));
+
+        // Non-ASCII escape char, NOT LIKE, and multi-byte '_' counting.
+        for (sql, value, expected) in [
+            ("tag LIKE 'a§%b' ESCAPE '§'", "a%b", Some(true)),
+            ("tag LIKE 'a§%b' ESCAPE '§'", "axb", Some(false)),
+            ("tag NOT LIKE 'pre%'", "prefix", Some(false)),
+            ("tag NOT LIKE 'pre%'", "other", Some(true)),
+            ("tag LIKE '_'", "ß", Some(true)),
+            ("tag LIKE '__'", "ß", Some(false)),
+            ("tag ILIKE 'kelvin_'", "KelvinK", Some(true)),
+            ("tag ILIKE 's'", "ſ", Some(true)),
+            ("tag ILIKE '%STRASSE%'", "Straße", Some(true)),
+        ] {
+            let p = parse_predicate(sql);
+            let b = BoundStreamingPredicate::bind(&p, &[], &schema, "items", "items").unwrap();
+            assert_eq!(
+                b.truth_with(&|_| Ok(RelationalValueRef::Text(value)))
+                    .unwrap(),
+                expected,
+                "sql={sql:?} value={value:?}"
+            );
+        }
     }
 }
