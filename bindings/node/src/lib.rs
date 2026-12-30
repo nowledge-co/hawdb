@@ -822,6 +822,12 @@ impl NativeDatabase {
     }
 
     #[napi]
+    pub fn checkpoint(&self) -> Result<()> {
+        let handle = self.handle()?;
+        call_unit(|_, error| unsafe { ffi::hawdb_checkpoint(handle, error) })
+    }
+
+    #[napi]
     pub fn backup<'env>(&self, env: &'env Env, path: String) -> Result<JsString<'env>> {
         self.path_report(env, &path, ffi::hawdb_backup)
     }

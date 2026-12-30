@@ -587,6 +587,18 @@ bool hawdb_confirm_dump_publication(const char *dest_path,
                                     struct HawdbBuffer *err_out);
 
 /**
+ * Publish the committed state of an open persistent database and fold the
+ * WAL into a new checkpoint generation. No-op returning `true` for an
+ * in-memory handle. Read-only handles fail with `read_only`; an open
+ * transaction fails with `transaction_open`.
+ *
+ * # Safety
+ * `db` must be a live [`super::hawdb_open`] handle; `err_out` must be NULL
+ * or writable [`HawdbBuffer`] storage.
+ */
+bool hawdb_checkpoint(struct HawdbDatabase *db, struct HawdbBuffer *err_out);
+
+/**
  * Write a consistent, self-verifying backup of an open database to
  * `dest_path`, a directory that must not exist yet (its parent must).
  *

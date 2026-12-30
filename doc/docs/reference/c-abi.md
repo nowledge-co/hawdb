@@ -13,7 +13,7 @@ The C ABI is the native integration boundary for C/C++, Go (`purego`), Swift, an
 > **Auto-generated reference** from `bindings/ffi/include/hawdb_ffi.h`. Run `python3 scripts/generate-docs.py --update` after changing the source definitions.
 
 - Exported types: **11**
-- Exported functions: **42**
+- Exported functions: **43**
 
 ## Types
 
@@ -145,6 +145,7 @@ uint32_t hawdb_retained_node_retain(uint64_t owner_namespace, uint64_t owner_id,
 | `hawdb_buffer_free` | Free a buffer returned by this library and zero the caller's `HawdbBuffer` so a second call is a safe no-op. Passing NULL for `buffer`, or a buffer whose `ptr` is NULL, is a no-op. |
 | `hawdb_version` | Copy the HawDB version string into `out`. The buffer is caller-owned like every other `HawdbBuffer`: release it with `hawdb_buffer_free`. |
 | `hawdb_format_version` | The engine-wide persistent format version of this library. Two library builds with the same value open each other's databases. Before replacing the library with one whose value differs, export each database with `hawdb_export` using the old library and import it with `hawdb_import` using the new one. |
+| `hawdb_checkpoint` | Publish the committed state of an open persistent database and fold the WAL into a new checkpoint generation. No-op returning `true` for an in-memory handle. Read-only handles fail with `read_only`; an open transaction fails with `transaction_open`. |
 | `hawdb_upgrade_status` | Pure read-only pre-upgrade inspection built on `hawdb_probe_storage` (#2008). |
 
 ```c
@@ -152,5 +153,6 @@ void hawdb_boundary_profile_snapshot(struct BoundaryProfileSnapshot *out);
 void hawdb_buffer_free(struct HawdbBuffer *buffer);
 void hawdb_version(struct HawdbBuffer *out);
 uint32_t hawdb_format_version(void);
+bool hawdb_checkpoint(struct HawdbDatabase *db, struct HawdbBuffer *err_out);
 bool hawdb_upgrade_status(const char *path, uintptr_t path_len, const char *backup_dir, uintptr_t backup_dir_len, struct HawdbBuffer *report_out, struct HawdbBuffer *err_out);
 ```

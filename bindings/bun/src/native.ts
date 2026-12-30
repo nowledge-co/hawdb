@@ -109,22 +109,62 @@ const symbols = {
   hawdb_version: { args: ["buffer"], returns: "void" },
 } as const;
 
+const optionalImportWithOptions = {
+  hawdb_import_with_options: {
+    args: [
+      "buffer", "buffer_length", "buffer", "buffer_length",
+      "buffer", "buffer_length", "buffer", "buffer",
+    ],
+    returns: "bool",
+  },
+} as const;
+
+const optionalCheckpoint = {
+  hawdb_checkpoint: {
+    args: ["ptr", "buffer"],
+    returns: "bool",
+  },
+} as const;
+
 export function openNativeLibrary(path: string) {
-  // Older libraries can still serve all original operations. Only imports
-  // that explicitly request an index mode require the additional symbol.
+  // Older libraries can still serve all original operations. Optional symbols
+  // are probed independently so newer builds never break older runtimes.
   try {
     const library = dlopen(path, {
       ...symbols,
-      hawdb_import_with_options: {
-        args: [
-          "buffer", "buffer_length", "buffer", "buffer_length",
-          "buffer", "buffer_length", "buffer", "buffer",
-        ],
-        returns: "bool",
-      },
+      ...optionalImportWithOptions,
+      ...optionalCheckpoint,
     } as const);
-    return Object.assign(library, { importWithOptions: library.symbols.hawdb_import_with_options });
+    return Object.assign(library, {
+      importWithOptions: library.symbols.hawdb_import_with_options,
+      checkpoint: library.symbols.hawdb_checkpoint,
+    });
   } catch {
-    return Object.assign(dlopen(path, symbols), { importWithOptions: undefined });
+    try {
+      const library = dlopen(path, {
+        ...symbols,
+        ...optionalImportWithOptions,
+      } as const);
+      return Object.assign(library, {
+        importWithOptions: library.symbols.hawdb_import_with_options,
+        checkpoint: undefined,
+      });
+    } catch {
+      try {
+        const library = dlopen(path, {
+          ...symbols,
+          ...optionalCheckpoint,
+        } as const);
+        return Object.assign(library, {
+          importWithOptions: undefined,
+          checkpoint: library.symbols.hawdb_checkpoint,
+        });
+      } catch {
+        return Object.assign(dlopen(path, symbols), {
+          importWithOptions: undefined,
+          checkpoint: undefined,
+        });
+      }
+    }
   }
 }
