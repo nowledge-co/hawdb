@@ -135,6 +135,14 @@ pub struct Run {
     pub store_files: Vec<(String, u64)>,
 }
 #[derive(Debug, Serialize)]
+pub struct FailedRun {
+    pub backend: String,
+    pub round: usize,
+    pub expected_requests: usize,
+    pub completed_requests: Option<usize>,
+    pub reason: String,
+}
+#[derive(Debug, Serialize)]
 pub struct Report {
     pub protocol: String,
     pub manifest_digest: String,
@@ -146,6 +154,7 @@ pub struct Report {
     pub hawdb_features: String,
     pub sql_profile: String,
     pub verified: bool,
+    pub failed_runs: Vec<FailedRun>,
     pub runs: Vec<Run>,
 }
 fn ns(start: Instant) -> u64 {
@@ -402,6 +411,7 @@ fn store_files(path: &Path, backend: &str) -> Result<Vec<(String, u64)>> {
 pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Result<Report> {
     m.validate()?;
     let mut runs = vec![];
+    let mut failed_runs = vec![];
     for round in 0..rounds {
         let backends = if backend == "compare" {
             if round % 2 == 0 {
@@ -414,9 +424,26 @@ pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Resul
         };
         let mut pair = vec![];
         for backend in backends {
-            let result = run(m, root, backend, round)?;
-            crate::write_new(&root.join(format!("{backend}-{round}.json")), &result)?;
-            pair.push(result);
+            match run(m, root, backend, round) {
+                Ok(result) => {
+                    crate::write_new(&root.join(format!("{backend}-{round}.json")), &result)?;
+                    pair.push(result);
+                }
+                Err(error) => {
+                    let failed = FailedRun {
+                        backend: backend.into(),
+                        round,
+                        expected_requests: m.clients * m.transactions,
+                        completed_requests: None,
+                        reason: error.to_string(),
+                    };
+                    crate::write_new(
+                        &root.join(format!("{backend}-{round}.failure.json")),
+                        &failed,
+                    )?;
+                    failed_runs.push(failed);
+                }
+            }
         }
         if m.clients == 1 && pair.len() == 2 {
             let a = &pair[0];
@@ -431,7 +458,7 @@ pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Resul
                         .map(|s| (&s.kind, s.expected_rollback, &s.output))
                         .collect::<Vec<_>>()
             {
-                return Err(Error::fatal("sequential database results differ; retained run receipts are not performance-qualified"));
+                failed_runs.push(FailedRun{backend:"comparison".into(),round,expected_requests:m.transactions,completed_requests:Some(m.transactions),reason:"sequential database results differ; retained run receipts are not performance-qualified".into()});
             }
         }
         runs.extend(pair);
@@ -446,7 +473,8 @@ pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Resul
         sqlite_version: rusqlite::version().into(),
         hawdb_features: "no-default-features,test-zstd".into(),
         sql_profile: "portable bounded-row aggregates inside serializable transactions".into(),
-        verified: true,
+        verified: failed_runs.is_empty(),
+        failed_runs,
         runs,
     })
 }

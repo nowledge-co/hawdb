@@ -24,8 +24,11 @@ Keep the resulting directory for diagnosis; it contains the exact manifest,
 per-backend/round receipts, databases and final `report.json` or `failure.json`.
 `run` replays the frozen per-client request vectors, without generating new input.
 Repeat into another new directory to reproduce a failure. For independent runs,
-choose `--backend hawdb` or `--backend sqlite`. Reports never contain a speedup
-verdict on a failed or incomplete workload. Error messages identify the client,
+choose `--backend hawdb` or `--backend sqlite`. Failed backend runs retain a separate failure receipt and the comparison continues
+with other backends. The final report has `verified: false`, `failed_runs`, and
+the CLI exits nonzero if any backend or sequential comparison failed. Partial
+completed-request counts remain unknown (`null`), never invented as zero. Reports
+never contain a speedup verdict on a failed or incomplete workload. Error messages identify the client,
 request index and transaction type when execution fails; the manifest retains
 all its parameters. Build/setup/validation failures are separate from measured
 transaction failures. Partial stores and existing receipts remain available.
@@ -95,6 +98,10 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   outcomes allow whole-transaction retry (maximum 20 retries). Unknown commit
   outcomes and other engine errors stop the run. Rollback failure also stops it.
   No rejected or unexecuted request is counted as a committed transaction.
+  A four-client reduced hot fixture has exhausted HawDB's 20-retry budget with
+  `ReadRelationalTableDomain("tpcc_district")` conflicts. This is a retained failed
+  benchmark outcome, not a successful throughput measurement or a proved root
+  cause. The tool reports it and continues other backends.
 - Statistics include committed count, expected rollback count, retry count and
   p50/p95/p99 terminal-request latency per transaction type. Raw samples preserve
   every measured request's output and status; percentile populations include

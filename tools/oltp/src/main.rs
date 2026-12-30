@@ -109,6 +109,15 @@ fn cli() -> Result<()> {
                         "{}",
                         serde_json::to_string_pretty(&report).map_err(Error::fatal)?
                     );
+                    if !report.verified {
+                        write_new(
+                            &Path::new(root).join("failure.json"),
+                            &serde_json::json!({"status":"failed","performance_qualified":false,"failed_runs":report.failed_runs}),
+                        )?;
+                        return Err(Error::fatal(
+                            "benchmark qualification failed; report and database evidence retained",
+                        ));
+                    }
                 }
                 Err(e) => {
                     write_new(

@@ -9,7 +9,10 @@ agreement across all five TPC-C-derived transaction types, persistent reopen,
 multi-client atomicity/ledger invariants, and both-adapter checks for expected
 New-Order rollback, remote stock effects, quantity/amount parameter positions,
 remote bad-credit Payment and Delivery, SQLite numbered/literal binding,
-commit-inclusive latency and safe-conflict versus unknown-commit retry boundaries. Both database adapters use synchronous
+commit-inclusive latency and safe-conflict versus unknown-commit retry boundaries.
+An owned pathname collision verifies that a failed HawDB run retains its failure
+receipt and original bytes while SQLite still completes; overall qualification
+remains false. Both database adapters use synchronous
 commits. The smoke fixture uses one district/10 customers/15 items; the remote
 stock regression uses two warehouses. Tests retain their uniquely named temporary
 directories for diagnosis. No process-kill or power-loss safety claim is made.

@@ -36,6 +36,38 @@ fn frozen_inputs_are_bounded_and_tampering_is_refused() {
 }
 
 #[test]
+fn failed_backend_is_retained_and_the_other_backend_still_runs() {
+    let root = directory();
+    std::fs::write(root.join("hawdb-0"), b"owned refusal fixture").unwrap();
+    let mut m = Manifest {
+        scale: Scale {
+            warehouses: 1,
+            districts: 1,
+            customers: 10,
+            items: 15,
+        },
+        transactions: 5,
+        warmup: 0,
+        ..Manifest::default()
+    };
+    m.freeze().unwrap();
+    let report = runner::compare(&m, &root, "compare", 1).unwrap();
+    assert!(!report.verified);
+    assert_eq!(report.failed_runs.len(), 1);
+    assert_eq!(report.failed_runs[0].backend, "hawdb");
+    assert_eq!(report.failed_runs[0].expected_requests, 5);
+    assert_eq!(report.failed_runs[0].completed_requests, None);
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].backend, "sqlite");
+    assert_eq!(report.runs[0].samples.len(), 5);
+    assert!(root.join("hawdb-0.failure.json").is_file());
+    assert_eq!(
+        std::fs::read(root.join("hawdb-0")).unwrap(),
+        b"owned refusal fixture"
+    );
+}
+
+#[test]
 fn sqlite_parameter_positions_do_not_depend_on_sql_order_or_literals() {
     let root = directory();
     let f = Factory::open("sqlite", &root.join("db")).unwrap();
