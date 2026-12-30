@@ -420,6 +420,7 @@ struct DurableStoreOpenOptions {
     /// a sibling directory instead.
     immutable_object_root: Option<PathBuf>,
     relational_only_v9_recovery: bool,
+    derived_repair: bool,
 }
 
 pub(super) use hawdb_storage::artifact_binding::{
@@ -552,6 +553,7 @@ impl DurableStore {
                     .then_some(replay_config),
                 immutable_object_root: None,
                 relational_only_v9_recovery: false,
+                derived_repair: false,
             },
         )
     }
@@ -579,6 +581,7 @@ impl DurableStore {
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
                 immutable_object_root: None,
                 relational_only_v9_recovery: replay_config.relational_only_v9_recovery,
+                derived_repair: false,
             },
         )
     }
@@ -631,6 +634,7 @@ impl DurableStore {
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
                 immutable_object_root: None,
                 relational_only_v9_recovery: false,
+                derived_repair: true,
             },
         )
     }
@@ -714,6 +718,7 @@ impl DurableStore {
             automatic_tail_repair: None,
             immutable_object_root: None,
             relational_only_v9_recovery: replay_config.relational_only_v9_recovery,
+            derived_repair: false,
         }
     }
 
@@ -738,6 +743,7 @@ impl DurableStore {
             disk_capacity_policy,
             immutable_object_root,
             relational_only_v9_recovery,
+            derived_repair,
         } = options;
         if relational_only_v9_recovery && !read_only {
             return Err(HawDBError::Semantic(
@@ -757,7 +763,7 @@ impl DurableStore {
             None => {
                 let lease = if relational_only_v9_recovery {
                     DatabaseDirectoryLease::acquire_read_only(path)
-                } else if read_only {
+                } else if read_only && !derived_repair {
                     DatabaseDirectoryLease::acquire_read_only_requiring_lock(path)
                 } else {
                     DatabaseDirectoryLease::acquire(path)
@@ -1213,4 +1219,74 @@ thread_local! {
     pub(in crate::store) static AFTER_CAPTURED_WAL_APPEND_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
         std::cell::RefCell::new(None)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RecoveryMode;
+    use crate::schema::Catalog;
+    use crate::store::GraphStore;
+    use hawdb_core::Value;
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn derived_repair_keeps_exclusive_lease_and_excludes_read_only_open() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-derived-repair-lock-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+            store
+                .create_node(
+                    &mut catalog,
+                    "Record",
+                    BTreeMap::from([("id".into(), Value::Int(7))]),
+                )
+                .unwrap();
+            store.checkpoint(&catalog).unwrap();
+        }
+
+        let replay = WalReplayConfig {
+            recovery_mode: RecoveryMode::Strict,
+            ..WalReplayConfig::default()
+        };
+        let _project_files = doctor::repair_file_descriptors(&path).unwrap();
+        let repair_store = DurableStore::open_for_derived_repair(
+            &path,
+            DurabilityPolicy::default(),
+            replay.segment_cache_capacity_bytes,
+            replay.max_graph_manifest_open_bytes,
+            replay.max_bytes,
+            replay.max_record_bytes,
+            replay.max_batch_operations,
+        )
+        .unwrap();
+        assert!(
+            repair_store._directory_lease.is_writable(),
+            "derived repair must hold a writable exclusive directory lease"
+        );
+        let mut reader_catalog = Catalog::default();
+        let err = GraphStore::open_read_only_with_durability_and_replay_config(
+            &path,
+            &mut reader_catalog,
+            DurabilityPolicy::default(),
+            replay,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("already open"),
+            "ordinary read-only open must be rejected during derived repair, got: {err}"
+        );
+        drop(repair_store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
