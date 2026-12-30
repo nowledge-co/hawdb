@@ -358,6 +358,7 @@ impl DurableStore {
             hawdb_storage::relational::relational_row_page_artifact_file(generation),
             hawdb_storage::relational::relational_row_page_root_descriptor_file(generation),
             hawdb_storage::relational::relational_row_page_root_key_file(generation),
+            hawdb_storage::relational::relational_row_page_dir_blocks_file(generation),
             hawdb_storage::relational::relational_row_page_manifest_generation_file(generation),
             hawdb_storage::relational::relational_overflow_extent_file(generation),
             hawdb_storage::relational::relational_overflow_descriptor_file(generation),

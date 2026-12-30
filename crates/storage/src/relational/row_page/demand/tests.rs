@@ -664,6 +664,7 @@ fn table_root_column_count_must_match_every_demand_loaded_page() {
         page_count: 1,
         lower_bound: vec![1],
         upper_bound: vec![2],
+        dir_root: None,
     };
     assert!(matches!(
         validate_table_column_count(&table, &page),

@@ -14,13 +14,14 @@
 
 use super::compaction::RowPageRewriteControls;
 use super::{
-    durability, manifest, relational_row_page_artifact_file,
+    durability, manifest, relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
     relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
     relational_row_page_root_key_file, root, RelationalRowPageGenerationRequest,
     RelationalRowPagePublicationConfig, RelationalRowPagePublicationError,
     RelationalRowPagePublicationPhase, RelationalRowPagePublicationReport,
     RelationalRowPageRootDescriptor, RelationalRowPageRootManifest, RelationalRowPageRootReader,
     RelationalRowPageTableDelta, CANDIDATE_PUBLICATION_TRACE, COMPLETE_PUBLICATION_TRACE,
+    DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT, DEFAULT_ROW_PAGE_DIR_LEAF_FANOUT,
     RELATIONAL_ROW_PAGE_MANIFEST_FILE, RELATIONAL_ROW_PAGE_PUBLICATION_LOCK_FILE,
 };
 use crate::durability::{durable_replace_file, sync_directory};
@@ -39,11 +40,40 @@ pub(super) mod checkpoint;
 pub struct RelationalRowPagePublisher {
     config: RelationalRowPagePublicationConfig,
     work: Option<crate::background::CheckpointWorkContext>,
+    chunked_directory: bool,
+    dir_leaf_fanout: usize,
+    dir_interior_fanout: usize,
+    force_compact_dirs: bool,
 }
 
 impl RelationalRowPagePublisher {
     pub const fn new(config: RelationalRowPagePublicationConfig) -> Self {
-        Self { config, work: None }
+        Self {
+            config,
+            work: None,
+            chunked_directory: false,
+            dir_leaf_fanout: DEFAULT_ROW_PAGE_DIR_LEAF_FANOUT,
+            dir_interior_fanout: DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
+            force_compact_dirs: false,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_chunked_directory(mut self, enabled: bool) -> Self {
+        self.chunked_directory = enabled;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_dir_leaf_fanout(mut self, fanout: usize) -> Self {
+        self.dir_leaf_fanout = fanout.max(2);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_force_compact_dirs(mut self, compact: bool) -> Self {
+        self.force_compact_dirs = compact;
+        self
     }
 
     #[doc(hidden)]
@@ -298,63 +328,146 @@ impl RelationalRowPagePublisher {
                 dirty_page_count += 1;
             }
         }
-        let root = root::write_root_artifacts(
-            root::RootBuildRequest {
-                descriptor_file: checkpoint::create(
-                    build.temporary,
-                    &build.paths.descriptor_tmp,
-                    "create row-page root descriptors",
-                    self.work.as_ref(),
-                )?,
-                key_file: checkpoint::create(
-                    build.temporary,
-                    &build.paths.key_tmp,
-                    "create row-page root keys",
-                    self.work.as_ref(),
-                )?,
-                base: build.base,
-                deltas: build.deltas,
+        let use_chunked = self.chunked_directory
+            || build.base.is_some_and(|b| {
+                b.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION
+            });
+        let (manifest, written_dir_blocks, relocated_pages_written, reused_pages) = if use_chunked {
+            let dir_file = checkpoint::create(
+                build.temporary,
+                &build.paths.dir_blocks_tmp,
+                "create row-page directory blocks",
+                self.work.as_ref(),
+            )?;
+            let chunked_root = root::dir_tree::build_chunked_root(
+                root::dir_tree::ChunkedRootBuildRequest {
+                    dir_file,
+                    base: build.base,
+                    deltas: build.deltas,
+                    generation: build.generation,
+                    source_commit_epoch: build.source_commit_epoch,
+                    config: self.config,
+                    leaf_fanout: self.dir_leaf_fanout,
+                    interior_fanout: self.dir_interior_fanout,
+                    force_compact_dirs: self.force_compact_dirs,
+                    work: self.work.clone(),
+                },
+                &mut pages,
+                build.rewrite,
+            )?;
+            let (page_artifact, written_pages) = pages.finish()?;
+            if written_pages != dirty_page_count + chunked_root.relocated_page_count {
+                return Err(RelationalRowPagePublicationError::Corrupt(
+                    "row-page rewrite lost its allocation accounting".to_string(),
+                ));
+            }
+            if let Some(rewrite) = build.rewrite {
+                rewrite.checkpoint()?;
+            }
+            let has_dir_file = chunked_root.dir_artifact.encoded_len > 0;
+            let root_set_digest = match self.work.as_ref() {
+                Some(work) => {
+                    manifest::chunked_root_set_digest_with_work_context(&chunked_root.tables, work)?
+                }
+                None => manifest::chunked_root_set_digest(&chunked_root.tables)?,
+            };
+            let manifest = RelationalRowPageRootManifest {
+                format_version: root::dir_tree::CHUNKED_DIR_FORMAT_VERSION,
                 generation: build.generation,
                 source_commit_epoch: build.source_commit_epoch,
-                config: self.config,
-            },
-            &mut pages,
-            build.rewrite,
-        )?;
-        let (page_artifact, written_pages) = pages.finish()?;
-        if written_pages != dirty_page_count + root.relocated_page_count {
-            return Err(RelationalRowPagePublicationError::Corrupt(
-                "row-page rewrite lost its allocation accounting".to_string(),
-            ));
-        }
-        if let Some(rewrite) = build.rewrite {
-            rewrite.checkpoint()?;
-        }
-        let manifest = RelationalRowPageRootManifest {
-            generation: build.generation,
-            source_commit_epoch: build.source_commit_epoch,
-            previous_generation: build.expected_previous_generation,
-            // The page limit caps the target; a page never exceeds it.
-            target_page_bytes: self
-                .config
-                .target_page_bytes
-                .get()
-                .min(self.config.page_limits.max_page_bytes.get())
-                as u64,
-            max_page_bytes: self.config.page_limits.max_page_bytes.get() as u64,
-            dirty_page_count,
-            relocated_page_count: root.relocated_page_count,
-            root_page_count: root.root_page_count,
-            page_artifact,
-            root_descriptor_artifact: root.descriptor_artifact,
-            root_key_artifact: root.key_artifact,
-            root_set_digest: match &self.work {
-                Some(work) => manifest::root_set_digest_with_work_context(&root.tables, work)?,
-                None => manifest::root_set_digest(&root.tables)?,
-            },
-            overflow_root: build.overflow_root,
-            tables: root.tables,
-            physical_generations: root.physical_generations,
+                previous_generation: build.expected_previous_generation,
+                target_page_bytes: self
+                    .config
+                    .target_page_bytes
+                    .get()
+                    .min(self.config.page_limits.max_page_bytes.get())
+                    as u64,
+                max_page_bytes: self.config.page_limits.max_page_bytes.get() as u64,
+                dirty_page_count,
+                relocated_page_count: chunked_root.relocated_page_count,
+                root_page_count: chunked_root.root_page_count,
+                page_artifact,
+                root_descriptor_artifact: chunked_root.dir_artifact,
+                root_key_artifact: root::dir_tree::empty_artifact_metadata(),
+                root_set_digest,
+                overflow_root: build.overflow_root,
+                tables: chunked_root.tables,
+                physical_generations: chunked_root.physical_generations,
+                dir_generations: chunked_root.dir_generations,
+            };
+            (
+                manifest,
+                Some(has_dir_file),
+                chunked_root.relocated_page_count,
+                chunked_root.reused_page_count,
+            )
+        } else {
+            let root = root::write_root_artifacts(
+                root::RootBuildRequest {
+                    descriptor_file: checkpoint::create(
+                        build.temporary,
+                        &build.paths.descriptor_tmp,
+                        "create row-page root descriptors",
+                        self.work.as_ref(),
+                    )?,
+                    key_file: checkpoint::create(
+                        build.temporary,
+                        &build.paths.key_tmp,
+                        "create row-page root keys",
+                        self.work.as_ref(),
+                    )?,
+                    base: build.base,
+                    deltas: build.deltas,
+                    generation: build.generation,
+                    source_commit_epoch: build.source_commit_epoch,
+                    config: self.config,
+                },
+                &mut pages,
+                build.rewrite,
+            )?;
+            let (page_artifact, written_pages) = pages.finish()?;
+            if written_pages != dirty_page_count + root.relocated_page_count {
+                return Err(RelationalRowPagePublicationError::Corrupt(
+                    "row-page rewrite lost its allocation accounting".to_string(),
+                ));
+            }
+            if let Some(rewrite) = build.rewrite {
+                rewrite.checkpoint()?;
+            }
+            let manifest = RelationalRowPageRootManifest {
+                format_version: manifest::flat_format_version_for_tables(&root.tables),
+                generation: build.generation,
+                source_commit_epoch: build.source_commit_epoch,
+                previous_generation: build.expected_previous_generation,
+                // The page limit caps the target; a page never exceeds it.
+                target_page_bytes: self
+                    .config
+                    .target_page_bytes
+                    .get()
+                    .min(self.config.page_limits.max_page_bytes.get())
+                    as u64,
+                max_page_bytes: self.config.page_limits.max_page_bytes.get() as u64,
+                dirty_page_count,
+                relocated_page_count: root.relocated_page_count,
+                root_page_count: root.root_page_count,
+                page_artifact,
+                root_descriptor_artifact: root.descriptor_artifact,
+                root_key_artifact: root.key_artifact,
+                root_set_digest: match &self.work {
+                    Some(work) => manifest::root_set_digest_with_work_context(&root.tables, work)?,
+                    None => manifest::root_set_digest(&root.tables)?,
+                },
+                overflow_root: build.overflow_root,
+                tables: root.tables,
+                physical_generations: root.physical_generations,
+                dir_generations: Vec::new(),
+            };
+            (
+                manifest,
+                None,
+                root.relocated_page_count,
+                root.reused_page_count,
+            )
         };
         let encoded_manifest = match &self.work {
             Some(work) => {
@@ -381,12 +494,30 @@ impl RelationalRowPagePublisher {
                 build.stop_after,
                 RelationalRowPagePublicationPhase::CandidatePagesDurable,
             )?;
-            checkpoint::publish(
-                &build.paths.descriptor_tmp,
-                &build.paths.descriptor,
-                self.work.as_ref(),
-            )?;
-            checkpoint::publish(&build.paths.key_tmp, &build.paths.key, self.work.as_ref())?;
+            match written_dir_blocks {
+                Some(true) => {
+                    checkpoint::publish(
+                        &build.paths.dir_blocks_tmp,
+                        &build.paths.dir_blocks,
+                        self.work.as_ref(),
+                    )?;
+                }
+                Some(false) => {
+                    let _ = fs::remove_file(&build.paths.dir_blocks_tmp);
+                }
+                None => {
+                    checkpoint::publish(
+                        &build.paths.descriptor_tmp,
+                        &build.paths.descriptor,
+                        self.work.as_ref(),
+                    )?;
+                    checkpoint::publish(
+                        &build.paths.key_tmp,
+                        &build.paths.key,
+                        self.work.as_ref(),
+                    )?;
+                }
+            }
             maybe_stop(
                 build.stop_after,
                 RelationalRowPagePublicationPhase::CandidateRootDurable,
@@ -437,9 +568,9 @@ impl RelationalRowPagePublisher {
                 generation: build.generation,
                 source_commit_epoch: build.source_commit_epoch,
                 dirty_pages_written: dirty_page_count,
-                relocated_pages_written: root.relocated_page_count,
+                relocated_pages_written,
                 root_pages: manifest.root_page_count,
-                reused_pages: root.reused_page_count,
+                reused_pages,
                 page_artifact_bytes: manifest.page_artifact.encoded_len,
                 root_descriptor_bytes: manifest.root_descriptor_artifact.encoded_len,
                 root_key_bytes: manifest.root_key_artifact.encoded_len,
@@ -1172,6 +1303,8 @@ struct PublicationPaths {
     descriptor_tmp: PathBuf,
     key: PathBuf,
     key_tmp: PathBuf,
+    dir_blocks: PathBuf,
+    dir_blocks_tmp: PathBuf,
     generation_manifest: PathBuf,
     generation_manifest_tmp: PathBuf,
     latest_manifest: PathBuf,
@@ -1183,6 +1316,7 @@ impl PublicationPaths {
         let page = directory.join(relational_row_page_artifact_file(generation));
         let descriptor = directory.join(relational_row_page_root_descriptor_file(generation));
         let key = directory.join(relational_row_page_root_key_file(generation));
+        let dir_blocks = directory.join(relational_row_page_dir_blocks_file(generation));
         let generation_manifest =
             directory.join(relational_row_page_manifest_generation_file(generation));
         let latest_manifest = directory.join(RELATIONAL_ROW_PAGE_MANIFEST_FILE);
@@ -1190,11 +1324,13 @@ impl PublicationPaths {
             page_tmp: page.with_extension("hawdb.tmp"),
             descriptor_tmp: descriptor.with_extension("hawdb.tmp"),
             key_tmp: key.with_extension("hawdb.tmp"),
+            dir_blocks_tmp: dir_blocks.with_extension("hawdb.tmp"),
             generation_manifest_tmp: generation_manifest.with_extension("hawdb.tmp"),
             latest_manifest_tmp: latest_manifest.with_extension("hawdb.tmp"),
             page,
             descriptor,
             key,
+            dir_blocks,
             generation_manifest,
             latest_manifest,
         }
@@ -1208,6 +1344,7 @@ impl PublicationPaths {
             &self.page,
             &self.descriptor,
             &self.key,
+            &self.dir_blocks,
             &self.generation_manifest,
         ] {
             checkpoint::io(work, || {
