@@ -1033,37 +1033,65 @@ fn encode_op_body_into(
     Ok(op_code)
 }
 
+const OP_INLINE_STRINGS: usize = 4;
+const OP_INLINE_VARINTS: usize = 4;
+const OP_INLINE_MESSAGES: usize = 8;
+
 struct OpFields<'a> {
-    strings: Vec<(u32, String)>,
-    varints: Vec<(u32, u64)>,
-    messages: Vec<(u32, &'a [u8])>,
+    inline_strings: [Option<(u32, String)>; OP_INLINE_STRINGS],
+    inline_strings_len: usize,
+    overflow_strings: Vec<(u32, String)>,
+    inline_varints: [(u32, u64); OP_INLINE_VARINTS],
+    inline_varints_len: usize,
+    overflow_varints: Vec<(u32, u64)>,
+    inline_messages: [(u32, &'a [u8]); OP_INLINE_MESSAGES],
+    inline_messages_len: usize,
+    overflow_messages: Vec<(u32, &'a [u8])>,
 }
 
 impl<'a> OpFields<'a> {
     fn parse(bytes: &'a [u8], string_fields: &[u32], message_fields: &[u32]) -> Result<Self> {
         let mut fields = Self {
-            strings: Vec::new(),
-            varints: Vec::new(),
-            messages: Vec::new(),
+            inline_strings: [const { None }; OP_INLINE_STRINGS],
+            inline_strings_len: 0,
+            overflow_strings: Vec::new(),
+            inline_varints: [(0, 0); OP_INLINE_VARINTS],
+            inline_varints_len: 0,
+            overflow_varints: Vec::new(),
+            inline_messages: [(0, &[]); OP_INLINE_MESSAGES],
+            inline_messages_len: 0,
+            overflow_messages: Vec::new(),
         };
         let mut pos = 0usize;
         while pos < bytes.len() {
             let (field_id, wire_type) = decode_tag(bytes, &mut pos)?;
             match wire_type {
                 WIRE_TYPE_VARINT => {
-                    fields
-                        .varints
-                        .push((field_id, decode_varint_u64(bytes, &mut pos)?));
+                    let value = decode_varint_u64(bytes, &mut pos)?;
+                    if fields.inline_varints_len < OP_INLINE_VARINTS {
+                        fields.inline_varints[fields.inline_varints_len] = (field_id, value);
+                        fields.inline_varints_len += 1;
+                    } else {
+                        fields.overflow_varints.push((field_id, value));
+                    }
                 }
                 WIRE_TYPE_LEN if string_fields.contains(&field_id) => {
-                    fields
-                        .strings
-                        .push((field_id, decode_string_body(bytes, &mut pos)?));
+                    let value = decode_string_body(bytes, &mut pos)?;
+                    if fields.inline_strings_len < OP_INLINE_STRINGS {
+                        fields.inline_strings[fields.inline_strings_len] = Some((field_id, value));
+                        fields.inline_strings_len += 1;
+                    } else {
+                        fields.overflow_strings.push((field_id, value));
+                    }
                 }
                 WIRE_TYPE_LEN if message_fields.contains(&field_id) => {
-                    fields
-                        .messages
-                        .push((field_id, decode_len_body(bytes, &mut pos)?));
+                    let body = decode_len_body(bytes, &mut pos)?;
+                    if fields.inline_messages_len < OP_INLINE_MESSAGES {
+                        fields.inline_messages[fields.inline_messages_len] = (field_id, body);
+                        fields.inline_messages_len += 1;
+                    } else {
+                        fields.overflow_messages.push((field_id, body));
+                    }
                 }
                 wire_type => skip_field(bytes, &mut pos, wire_type)?,
             }
@@ -1072,17 +1100,29 @@ impl<'a> OpFields<'a> {
     }
 
     fn required_string(&mut self, field_id: u32, name: &str) -> Result<String> {
-        let index = self
-            .strings
+        for slot in &mut self.inline_strings[..self.inline_strings_len] {
+            if matches!(slot, Some((id, _)) if *id == field_id) {
+                return Ok(slot.take().expect("checked matching slot").1);
+            }
+        }
+        if let Some(index) = self
+            .overflow_strings
             .iter()
             .position(|(id, _)| *id == field_id)
-            .ok_or_else(|| HawDBError::Storage(format!("WAL op is missing {name}")))?;
-        Ok(self.strings.remove(index).1)
+        {
+            return Ok(self.overflow_strings.remove(index).1);
+        }
+        Err(HawDBError::Storage(format!("WAL op is missing {name}")))
     }
 
-    fn strings_for(&mut self, field_id: u32) -> Vec<String> {
+    fn strings_for(&mut self, field_id: u32) -> Result<Vec<String>> {
         let mut values = Vec::new();
-        self.strings.retain_mut(|(id, value)| {
+        for slot in &mut self.inline_strings[..self.inline_strings_len] {
+            if matches!(slot, Some((id, _)) if *id == field_id) {
+                values.push(slot.take().expect("checked matching slot").1);
+            }
+        }
+        self.overflow_strings.retain_mut(|(id, value)| {
             if *id == field_id {
                 values.push(std::mem::take(value));
                 false
@@ -1090,20 +1130,22 @@ impl<'a> OpFields<'a> {
                 true
             }
         });
-        values
+        Ok(values)
     }
 
     fn required_varint(&self, field_id: u32, name: &str) -> Result<u64> {
-        self.varints
+        self.inline_varints[..self.inline_varints_len]
             .iter()
+            .chain(self.overflow_varints.iter())
             .find(|(id, _)| *id == field_id)
             .map(|(_, value)| *value)
             .ok_or_else(|| HawDBError::Storage(format!("WAL op is missing {name}")))
     }
 
     fn required_message(&self, field_id: u32, name: &str) -> Result<&'a [u8]> {
-        self.messages
+        self.inline_messages[..self.inline_messages_len]
             .iter()
+            .chain(self.overflow_messages.iter())
             .find(|(id, _)| *id == field_id)
             .map(|(_, body)| *body)
             .ok_or_else(|| HawDBError::Storage(format!("WAL op is missing {name}")))
@@ -1111,7 +1153,10 @@ impl<'a> OpFields<'a> {
 
     fn properties_for(&self, field_id: u32) -> Result<BTreeMap<String, Value>> {
         let mut properties = BTreeMap::new();
-        for (id, body) in &self.messages {
+        for (id, body) in self.inline_messages[..self.inline_messages_len]
+            .iter()
+            .chain(self.overflow_messages.iter())
+        {
             if *id == field_id {
                 let (key, value) = decode_map_entry(body, 1)?;
                 properties.insert(key, value);
@@ -1189,7 +1234,7 @@ impl op_decode::OpFieldsDecode for OpFields<'_> {
         OpFields::required_string(self, id, name)
     }
     fn strings_for(&mut self, id: u32) -> Result<Vec<String>> {
-        Ok(OpFields::strings_for(self, id))
+        OpFields::strings_for(self, id)
     }
     fn required_varint(&self, id: u32, name: &str) -> Result<u64> {
         OpFields::required_varint(self, id, name)
@@ -1206,7 +1251,7 @@ impl op_decode::OpFieldsDecode for OpFields<'_> {
     fn predicates(
         &mut self,
     ) -> Result<BTreeMap<String, crate::projection::ProjectedRelationshipPredicate>> {
-        let encoded = OpFields::strings_for(self, 4);
+        let encoded = OpFields::strings_for(self, 4)?;
         match encoded.as_slice() {
             [] => Ok(BTreeMap::new()),
             [encoded] => crate::projection::decode_projected_relationship_predicates(encoded),
@@ -2542,5 +2587,64 @@ mod tests {
         assert_eq!(scratch, expected_batch);
         assert_eq!(scratch.as_ptr(), ptr_before);
         assert_eq!(scratch.capacity(), cap_before);
+    }
+
+    #[test]
+    fn op_fields_inline_and_overflow_preserve_order_and_duplicate_semantics() {
+        let mut body = Vec::new();
+        // 6 varints (4 inline + 2 overflow); field 1 duplicated across inline/overflow.
+        encode_varint_field(1, 11, &mut body);
+        encode_varint_field(2, 22, &mut body);
+        encode_varint_field(3, 33, &mut body);
+        encode_varint_field(4, 44, &mut body);
+        encode_varint_field(1, 99, &mut body);
+        encode_varint_field(5, 55, &mut body);
+
+        // 6 strings (4 inline + 2 overflow); field 10 duplicated, field 11 repeated.
+        encode_string_field(10, "first", &mut body);
+        encode_string_field(11, "s1", &mut body);
+        encode_string_field(11, "s2", &mut body);
+        encode_string_field(11, "s3", &mut body);
+        encode_string_field(10, "second", &mut body);
+        encode_string_field(11, "s4", &mut body);
+
+        // Unknown LEN field carrying invalid UTF-8 bytes must be skipped safely.
+        encode_len_field(99, &[0xff, 0xfe], &mut body);
+
+        // 10 property messages (8 inline + 2 overflow); key "k0" overwritten in overflow.
+        let mut entry_buf = Vec::new();
+        for idx in 0..10u64 {
+            entry_buf.clear();
+            let key = if idx == 9 {
+                "k0".to_string()
+            } else {
+                format!("k{idx}")
+            };
+            encode_string_field(ENTRY_FIELD_KEY, &key, &mut entry_buf);
+            let mut val_buf = Vec::new();
+            encode_value_message(&Value::Int(idx as i64), &mut val_buf);
+            encode_len_field(ENTRY_FIELD_VALUE, &val_buf, &mut entry_buf);
+            encode_len_field(20, &entry_buf, &mut body);
+        }
+
+        let mut fields = OpFields::parse(&body, &[10, 11], &[20]).unwrap();
+        assert_eq!(fields.required_varint(1, "f1").unwrap(), 11);
+        assert_eq!(fields.required_varint(5, "f5").unwrap(), 55);
+        assert_eq!(fields.required_string(10, "f10").unwrap(), "first");
+        assert_eq!(fields.required_string(10, "f10-dup").unwrap(), "second");
+        assert_eq!(
+            fields.strings_for(11).unwrap(),
+            vec!["s1", "s2", "s3", "s4"]
+        );
+        let props = fields.properties_for(20).unwrap();
+        assert_eq!(props.len(), 9);
+        assert_eq!(props.get("k0"), Some(&Value::Int(9)));
+        assert_eq!(props.get("k8"), Some(&Value::Int(8)));
+
+        // Declared string field with invalid UTF-8 still fails closed.
+        let mut bad = Vec::new();
+        encode_len_field(10, &[0xff], &mut bad);
+        let err = OpFields::parse(&bad, &[10], &[]).err().unwrap();
+        assert!(err.to_string().contains("wire string is not valid UTF-8"));
     }
 }
