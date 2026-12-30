@@ -3738,12 +3738,37 @@ fn validate_record_property_payload(
     property_spill_count: Option<u64>,
 ) -> Result<(), CanonicalSegmentError> {
     let property_count = cursor.read_varint_u32()?;
+    let props_start = cursor.offset;
     match property_keys {
         Some(keys) => {
-            let mut seen = BTreeSet::new();
-            for _ in 0..property_count {
+            let mut prev_key_id: Option<u32> = None;
+            let mut seen_fallback: Option<BTreeSet<u32>> = None;
+            for prop_idx in 0..property_count {
                 let key_id = cursor.read_varint_u32()?;
-                if keys.get(key_id as usize).is_none() || !seen.insert(key_id) {
+                let duplicate = if let Some(seen) = seen_fallback.as_mut() {
+                    !seen.insert(key_id)
+                } else if let Some(prev) = prev_key_id {
+                    if key_id == prev {
+                        true
+                    } else if key_id < prev {
+                        let mut seen = BTreeSet::new();
+                        let mut backfill = SliceCursor::new(&cursor.bytes[props_start..]);
+                        for _ in 0..prop_idx {
+                            seen.insert(backfill.read_varint_u32()?);
+                            validate_encoded_value(&mut backfill, 1, property_spill_count)?;
+                        }
+                        let dup = !seen.insert(key_id);
+                        seen_fallback = Some(seen);
+                        dup
+                    } else {
+                        prev_key_id = Some(key_id);
+                        false
+                    }
+                } else {
+                    prev_key_id = Some(key_id);
+                    false
+                };
+                if keys.get(key_id as usize).is_none() || duplicate {
                     return Err(CanonicalSegmentError::Corrupt(format!(
                         "canonical record has an unknown or duplicate property key id {key_id}"
                     )));
@@ -3752,15 +3777,47 @@ fn validate_record_property_payload(
             }
         }
         None => {
-            let mut seen = BTreeSet::new();
-            for _ in 0..property_count {
+            let mut prev_key: Option<&str> = None;
+            let mut seen_fallback: Option<BTreeSet<&str>> = None;
+            for prop_idx in 0..property_count {
                 let length = cursor.read_varint_u32()? as usize;
                 let key = std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
                     CanonicalSegmentError::Corrupt(
                         "invalid UTF-8 property key in canonical record".to_string(),
                     )
                 })?;
-                if !seen.insert(key.to_string()) {
+                let duplicate = if let Some(seen) = seen_fallback.as_mut() {
+                    !seen.insert(key)
+                } else if let Some(prev) = prev_key {
+                    if key == prev {
+                        true
+                    } else if key < prev {
+                        let mut seen = BTreeSet::new();
+                        let mut backfill = SliceCursor::new(&cursor.bytes[props_start..]);
+                        for _ in 0..prop_idx {
+                            let prior_len = backfill.read_varint_u32()? as usize;
+                            let prior_key = std::str::from_utf8(backfill.read_exact(prior_len)?)
+                                .map_err(|_| {
+                                    CanonicalSegmentError::Corrupt(
+                                        "invalid UTF-8 property key in canonical record"
+                                            .to_string(),
+                                    )
+                                })?;
+                            seen.insert(prior_key);
+                            validate_encoded_value(&mut backfill, 1, property_spill_count)?;
+                        }
+                        let dup = !seen.insert(key);
+                        seen_fallback = Some(seen);
+                        dup
+                    } else {
+                        prev_key = Some(key);
+                        false
+                    }
+                } else {
+                    prev_key = Some(key);
+                    false
+                };
+                if duplicate {
                     return Err(CanonicalSegmentError::Corrupt(
                         "canonical record has a duplicate property key".to_string(),
                     ));
@@ -3804,15 +3861,45 @@ fn validate_encoded_value(
         }
         6 => {
             let count = cursor.read_varint_u32()?;
-            let mut seen = BTreeSet::new();
-            for _ in 0..count {
-                let key = read_encoded_string(cursor)?;
-                if !seen.insert(key) {
+            let entries_start = cursor.offset;
+            let value_depth = depth.saturating_add(2);
+            let mut prev_key: Option<&str> = None;
+            let mut seen_fallback: Option<BTreeSet<&str>> = None;
+            for entry_idx in 0..count {
+                let key = read_encoded_str(cursor)?;
+                let duplicate = if let Some(seen) = seen_fallback.as_mut() {
+                    !seen.insert(key)
+                } else if let Some(prev) = prev_key {
+                    if key == prev {
+                        true
+                    } else if key < prev {
+                        let mut seen = BTreeSet::new();
+                        let mut backfill = SliceCursor::new(&cursor.bytes[entries_start..]);
+                        for _ in 0..entry_idx {
+                            seen.insert(read_encoded_str(&mut backfill)?);
+                            validate_encoded_value(
+                                &mut backfill,
+                                value_depth,
+                                property_spill_count,
+                            )?;
+                        }
+                        let dup = !seen.insert(key);
+                        seen_fallback = Some(seen);
+                        dup
+                    } else {
+                        prev_key = Some(key);
+                        false
+                    }
+                } else {
+                    prev_key = Some(key);
+                    false
+                };
+                if duplicate {
                     return Err(CanonicalSegmentError::Corrupt(
                         "canonical nested property map has duplicate keys".to_string(),
                     ));
                 }
-                validate_encoded_value(cursor, depth.saturating_add(2), property_spill_count)?;
+                validate_encoded_value(cursor, value_depth, property_spill_count)?;
             }
             Ok(())
         }
@@ -3931,11 +4018,10 @@ fn validate_encoded_string(cursor: &mut SliceCursor<'_>) -> Result<(), Canonical
     Ok(())
 }
 
-fn read_encoded_string(cursor: &mut SliceCursor<'_>) -> Result<String, CanonicalSegmentError> {
+fn read_encoded_str<'a>(cursor: &mut SliceCursor<'a>) -> Result<&'a str, CanonicalSegmentError> {
     let length = cursor.read_varint_u32()? as usize;
     let encoded = cursor.read_exact(length)?;
     std::str::from_utf8(encoded)
-        .map(str::to_owned)
         .map_err(|_| CanonicalSegmentError::Corrupt("canonical string is not UTF-8".to_string()))
 }
 
@@ -5296,22 +5382,49 @@ fn decode_projected_record_properties_inner(
         return Ok((BTreeMap::new(), true));
     }
     let count = cursor.read_varint_u32()? as usize;
+    let props_start = cursor.offset;
     let spill_count = property_spills.map(|reader| reader.manifest().value_count);
     let mut properties = BTreeMap::new();
     let mut stopped_early = false;
     if let Some(keys) = property_keys {
-        let mut seen = BTreeSet::new();
-        for _ in 0..count {
+        let mut prev_key_id: Option<u32> = None;
+        let mut seen_fallback: Option<BTreeSet<u32>> = None;
+        for prop_idx in 0..count {
             let key_id = cursor.read_varint_u32()?;
             let key = keys.get(key_id as usize).ok_or_else(|| {
                 CanonicalSegmentError::Corrupt(format!(
                     "canonical record references unknown property key id {key_id}"
                 ))
             })?;
-            if !values_validated && !seen.insert(key_id) {
-                return Err(CanonicalSegmentError::Corrupt(format!(
-                    "canonical property map has duplicate key id {key_id}"
-                )));
+            if !values_validated {
+                let duplicate = if let Some(seen) = seen_fallback.as_mut() {
+                    !seen.insert(key_id)
+                } else if let Some(prev) = prev_key_id {
+                    if key_id == prev {
+                        true
+                    } else if key_id < prev {
+                        let mut seen = BTreeSet::new();
+                        let mut backfill = SliceCursor::new(&cursor.bytes[props_start..]);
+                        for _ in 0..prop_idx {
+                            seen.insert(backfill.read_varint_u32()?);
+                            validate_encoded_value(&mut backfill, 1, spill_count)?;
+                        }
+                        let dup = !seen.insert(key_id);
+                        seen_fallback = Some(seen);
+                        dup
+                    } else {
+                        prev_key_id = Some(key_id);
+                        false
+                    }
+                } else {
+                    prev_key_id = Some(key_id);
+                    false
+                };
+                if duplicate {
+                    return Err(CanonicalSegmentError::Corrupt(format!(
+                        "canonical property map has duplicate key id {key_id}"
+                    )));
+                }
             }
             if required_properties.contains(key) {
                 // A validated record holds each key once, so this never replaces.
@@ -5351,17 +5464,51 @@ fn decode_projected_record_properties_inner(
             }
         }
     } else {
-        let mut seen = BTreeSet::new();
-        for _ in 0..count {
-            let key = cursor.read_string()?;
-            if !seen.insert(key.clone()) {
+        let mut prev_key: Option<&str> = None;
+        let mut seen_fallback: Option<BTreeSet<&str>> = None;
+        for prop_idx in 0..count {
+            let length = cursor.read_varint_u32()? as usize;
+            let key = std::str::from_utf8(cursor.read_exact(length)?).map_err(|error| {
+                CanonicalSegmentError::Corrupt(format!("canonical string is not UTF-8: {error}"))
+            })?;
+            let duplicate = if let Some(seen) = seen_fallback.as_mut() {
+                !seen.insert(key)
+            } else if let Some(prev) = prev_key {
+                if key == prev {
+                    true
+                } else if key < prev {
+                    let mut seen = BTreeSet::new();
+                    let mut backfill = SliceCursor::new(&cursor.bytes[props_start..]);
+                    for _ in 0..prop_idx {
+                        let prior_len = backfill.read_varint_u32()? as usize;
+                        let prior_key = std::str::from_utf8(backfill.read_exact(prior_len)?)
+                            .map_err(|error| {
+                                CanonicalSegmentError::Corrupt(format!(
+                                    "canonical string is not UTF-8: {error}"
+                                ))
+                            })?;
+                        seen.insert(prior_key);
+                        validate_encoded_value(&mut backfill, 1, spill_count)?;
+                    }
+                    let dup = !seen.insert(key);
+                    seen_fallback = Some(seen);
+                    dup
+                } else {
+                    prev_key = Some(key);
+                    false
+                }
+            } else {
+                prev_key = Some(key);
+                false
+            };
+            if duplicate {
                 return Err(CanonicalSegmentError::Corrupt(
                     "canonical property map has duplicate keys".to_string(),
                 ));
             }
-            if required_properties.contains(&key) {
+            if required_properties.contains(key) {
                 properties.insert(
-                    key,
+                    key.to_owned(),
                     decode_value_with_property_spills(cursor, 1, property_spills)?,
                 );
             } else {
@@ -6386,13 +6533,6 @@ impl<'a> SliceCursor<'a> {
     fn skip_varint_u64(&mut self) -> Result<(), CanonicalSegmentError> {
         let _ = self.read_varint_u64()?;
         Ok(())
-    }
-
-    fn read_string(&mut self) -> Result<String, CanonicalSegmentError> {
-        let length = self.read_varint_u32()? as usize;
-        String::from_utf8(self.read_exact(length)?.to_vec()).map_err(|error| {
-            CanonicalSegmentError::Corrupt(format!("canonical string is not UTF-8: {error}"))
-        })
     }
 }
 
@@ -8860,6 +9000,111 @@ mod tests {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => panic!("failed to remove canonical fixture: {error}"),
             }
+        }
+    }
+
+    #[test]
+    fn monotonic_property_key_checks_handle_sorted_out_of_order_and_duplicate_keys() {
+        let dict = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        let encode_dict_props = |ids: &[u32]| {
+            let mut out = Vec::new();
+            encode_varint_u32(ids.len() as u32, &mut out);
+            for &id in ids {
+                encode_varint_u32(id, &mut out);
+                out.push(0); // Value::Null
+            }
+            out
+        };
+        let encode_raw_props = |keys: &[&str]| {
+            let mut out = Vec::new();
+            encode_varint_u32(keys.len() as u32, &mut out);
+            for &key in keys {
+                encode_varint_u32(key.len() as u32, &mut out);
+                out.extend_from_slice(key.as_bytes());
+                out.push(0); // Value::Null
+            }
+            out
+        };
+        let encode_nested_map = |keys: &[&str]| {
+            let mut out = vec![6]; // tag 6 = Map
+            encode_varint_u32(keys.len() as u32, &mut out);
+            for &key in keys {
+                encode_varint_u32(key.len() as u32, &mut out);
+                out.extend_from_slice(key.as_bytes());
+                out.push(0); // Value::Null
+            }
+            out
+        };
+
+        // Dict-encoded validation & projected decode.
+        for ids in [&[0, 1, 2][..], &[2, 0, 1][..]] {
+            let buf = encode_dict_props(ids);
+            validate_record_property_payload(&mut SliceCursor::new(&buf), Some(&dict), None)
+                .unwrap();
+            let req = BTreeSet::from(["b".to_string()]);
+            let (props, _) = decode_projected_record_properties_inner(
+                &mut SliceCursor::new(&buf),
+                None,
+                Some(&dict),
+                &req,
+                false,
+            )
+            .unwrap();
+            assert_eq!(props.get("b"), Some(&Value::Null));
+        }
+        for bad_ids in [&[1, 1][..], &[2, 0, 2][..]] {
+            let buf = encode_dict_props(bad_ids);
+            assert!(validate_record_property_payload(
+                &mut SliceCursor::new(&buf),
+                Some(&dict),
+                None
+            )
+            .is_err());
+            let req = BTreeSet::new();
+            assert!(decode_projected_record_properties_inner(
+                &mut SliceCursor::new(&buf),
+                None,
+                Some(&dict),
+                &req,
+                false,
+            )
+            .is_err());
+        }
+
+        // Raw-keyed validation, projected decode, and nested map validation.
+        for keys in [&["a", "b", "c"][..], &["c", "a", "b"][..]] {
+            let buf = encode_raw_props(keys);
+            validate_record_property_payload(&mut SliceCursor::new(&buf), None, None).unwrap();
+            let req = BTreeSet::from(["b".to_string()]);
+            let (props, _) = decode_projected_record_properties_inner(
+                &mut SliceCursor::new(&buf),
+                None,
+                None,
+                &req,
+                false,
+            )
+            .unwrap();
+            assert_eq!(props.get("b"), Some(&Value::Null));
+            let map_buf = encode_nested_map(keys);
+            validate_encoded_value(&mut SliceCursor::new(&map_buf), 1, None).unwrap();
+        }
+        for bad_keys in [&["b", "b"][..], &["c", "a", "c"][..]] {
+            let buf = encode_raw_props(bad_keys);
+            assert!(
+                validate_record_property_payload(&mut SliceCursor::new(&buf), None, None).is_err()
+            );
+            let req = BTreeSet::new();
+            assert!(decode_projected_record_properties_inner(
+                &mut SliceCursor::new(&buf),
+                None,
+                None,
+                &req,
+                false,
+            )
+            .is_err());
+            let map_buf = encode_nested_map(bad_keys);
+            assert!(validate_encoded_value(&mut SliceCursor::new(&map_buf), 1, None).is_err());
         }
     }
 }
