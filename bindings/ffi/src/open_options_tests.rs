@@ -719,3 +719,38 @@ fn storage_upgrade_policy_option_validates_and_maps() {
         assert_eq!(error["kind"], "invalid_argument", "{bad}: {error}");
     }
 }
+
+#[test]
+fn index_and_residency_modes_are_explicit_and_independent() {
+    use hawdb::{RelationalIndexMode, StorageResidencyMode};
+    for (name, expected) in [
+        ("materialized", RelationalIndexMode::Materialized),
+        ("shadow", RelationalIndexMode::Shadow),
+        ("demand_paged", RelationalIndexMode::DemandPaged),
+        ("authoritative", RelationalIndexMode::Authoritative),
+    ] {
+        let open = applied(json!({"relational_index_mode": name})).unwrap();
+        assert_eq!(open.config.relational_index_mode, expected);
+        assert_eq!(
+            open.config.storage_residency_mode,
+            StorageResidencyMode::Auto
+        );
+    }
+    for (name, expected) in [
+        ("auto", StorageResidencyMode::Auto),
+        ("materialized", StorageResidencyMode::Materialized),
+        ("out_of_core", StorageResidencyMode::OutOfCore),
+    ] {
+        let open = applied(json!({"storage_residency_mode": name})).unwrap();
+        assert_eq!(open.config.storage_residency_mode, expected);
+        assert_eq!(
+            open.config.relational_index_mode,
+            RelationalIndexMode::Materialized
+        );
+    }
+    for key in ["relational_index_mode", "storage_residency_mode"] {
+        for invalid in [json!(true), json!(null), json!("typo")] {
+            assert!(applied(json!({(key): invalid})).is_err());
+        }
+    }
+}
