@@ -72,7 +72,7 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 )];
 ```
 
-See [PostgreSQL-Dialect SQL](/develop/sql/) and [Data Types](/reference/data-types/).
+Strict-append tables (`storage_mode = 'strict_append'`) do not support `PRIMARY KEY`, `UNIQUE`, or `FOREIGN KEY` constraints. See [PostgreSQL-Dialect SQL](/develop/sql/) and [Data Types](/reference/data-types/).
 
 ## `DELETE`
 

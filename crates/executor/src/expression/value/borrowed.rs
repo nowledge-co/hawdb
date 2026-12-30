@@ -361,6 +361,17 @@ fn evaluate_scoped<'a>(
                 }
                 _ => {}
             }
+            if *op == ScalarBinaryOp::Add
+                && matches!(
+                    left.as_ref(),
+                    ProjectionExpression::Binary {
+                        op: ScalarBinaryOp::Add,
+                        ..
+                    }
+                )
+            {
+                return add_chain(left, right, evaluate, account, work);
+            }
             binary(left, *op, right, evaluate, account, work)
         }
         ProjectionExpression::List(elements) => {
@@ -1801,6 +1812,246 @@ fn conversion<'a>(
     })
 }
 
+const INLINE_CONCAT_TERMS: usize = 16;
+
+enum AddTerms<'a> {
+    Inline {
+        items: [Option<&'a ProjectionExpression>; INLINE_CONCAT_TERMS],
+        len: usize,
+    },
+    Heap(Vec<&'a ProjectionExpression>),
+}
+
+impl<'a> AddTerms<'a> {
+    fn new() -> Self {
+        Self::Inline {
+            items: [None; INLINE_CONCAT_TERMS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, value: &'a ProjectionExpression) {
+        match self {
+            Self::Inline { items, len } if *len < INLINE_CONCAT_TERMS => {
+                items[*len] = Some(value);
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut heap = Vec::with_capacity(*len + 1);
+                for slot in items.iter_mut().take(*len) {
+                    if let Some(item) = slot.take() {
+                        heap.push(item);
+                    }
+                }
+                heap.push(value);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push(value),
+        }
+    }
+
+    fn pop(&mut self) -> Option<&'a ProjectionExpression> {
+        match self {
+            Self::Inline { items, len } => {
+                if *len == 0 {
+                    return None;
+                }
+                *len -= 1;
+                items[*len].take()
+            }
+            Self::Heap(heap) => heap.pop(),
+        }
+    }
+}
+
+/// Fixed stack buffer for deferred string concatenation parts. Flushing when
+/// full avoids heap-allocating a `Vec<ProjectedValue>`, whose per-element size
+/// exceeds typical intermediate string bytes on long chains.
+struct InlineParts<T> {
+    items: [Option<T>; INLINE_CONCAT_TERMS],
+    len: usize,
+}
+
+impl<T> InlineParts<T> {
+    fn new() -> Self {
+        Self {
+            items: [const { None }; INLINE_CONCAT_TERMS],
+            len: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == INLINE_CONCAT_TERMS
+    }
+
+    fn push(&mut self, value: T) {
+        debug_assert!(self.len < INLINE_CONCAT_TERMS);
+        self.items[self.len] = Some(value);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        self.items[self.len].take()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn for_each_ref(&self, mut f: impl FnMut(&T)) {
+        for slot in self.items.iter().take(self.len) {
+            if let Some(item) = slot.as_ref() {
+                f(item);
+            }
+        }
+    }
+}
+
+fn materialize_string_parts<'a>(
+    mut parts: InlineParts<ProjectedValue<'a>>,
+    total_bytes: usize,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
+) -> Result<ProjectedValue<'a>> {
+    match parts.len() {
+        0 => Ok(ProjectedValue::scalar(Value::String(String::new()))),
+        1 => Ok(parts.pop().expect("single string part")),
+        _ => {
+            work.charge(total_bytes)?;
+            allocated(
+                std::mem::size_of::<Value>().saturating_add(total_bytes),
+                account,
+                || {
+                    let mut output = String::with_capacity(total_bytes);
+                    parts.for_each_ref(|part| {
+                        if let Value::String(text) = part.as_ref() {
+                            output.push_str(text);
+                        }
+                    });
+                    Value::String(output)
+                },
+            )
+        }
+    }
+}
+
+/// Evaluates a left-associated `Add` chain of 3+ terms in left-to-right order,
+/// deferring string concatenation until the buffer fills, a non-string/non-`NULL`
+/// term requires a materialized left operand, or the chain finishes.
+fn add_chain<'a>(
+    left: &'a ProjectionExpression,
+    right: &'a ProjectionExpression,
+    evaluate: impl Fn(&'a ProjectionExpression) -> Result<ProjectedValue<'a>>,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
+) -> Result<ProjectedValue<'a>> {
+    let mut terms = AddTerms::new();
+    terms.push(right);
+    let mut cursor = left;
+    while let ProjectionExpression::Binary {
+        left: inner_left,
+        op: ScalarBinaryOp::Add,
+        right: inner_right,
+    } = cursor
+    {
+        terms.push(inner_right);
+        cursor = inner_left;
+    }
+    terms.push(cursor);
+
+    enum Fold<'a> {
+        Empty,
+        AllNull,
+        Strings { total_bytes: usize },
+        Scalar(ProjectedValue<'a>),
+    }
+
+    let mut parts: InlineParts<ProjectedValue<'a>> = InlineParts::new();
+    let mut state = Fold::Empty;
+    while let Some(term) = terms.pop() {
+        let value = evaluate(term)?;
+        state = match state {
+            Fold::Empty | Fold::AllNull => match value.as_ref() {
+                Value::Null => Fold::AllNull,
+                Value::String(text) => {
+                    let total_bytes = text.len();
+                    if total_bytes > 0 {
+                        parts.push(value);
+                    }
+                    Fold::Strings { total_bytes }
+                }
+                _ if matches!(state, Fold::Empty) => Fold::Scalar(value),
+                _ => {
+                    let next =
+                        evaluate_arithmetic(&Value::Null, ScalarBinaryOp::Add, value.as_ref())?;
+                    if matches!(next, Value::Null) {
+                        Fold::AllNull
+                    } else {
+                        Fold::Scalar(ProjectedValue::scalar(next))
+                    }
+                }
+            },
+            Fold::Strings { mut total_bytes } => match value.as_ref() {
+                Value::Null => Fold::Strings { total_bytes },
+                Value::String(text) => {
+                    if !text.is_empty() {
+                        if parts.is_full() {
+                            let taken = std::mem::replace(&mut parts, InlineParts::new());
+                            let flushed =
+                                materialize_string_parts(taken, total_bytes, account, work)?;
+                            total_bytes = match flushed.as_ref() {
+                                Value::String(flushed_text) => flushed_text.len(),
+                                _ => {
+                                    unreachable!("materialized string parts produce a string")
+                                }
+                            };
+                            parts.push(flushed);
+                        }
+                        total_bytes = total_bytes.saturating_add(text.len());
+                        parts.push(value);
+                    }
+                    Fold::Strings { total_bytes }
+                }
+                _ => {
+                    let taken = std::mem::replace(&mut parts, InlineParts::new());
+                    let left_acc = materialize_string_parts(taken, total_bytes, account, work)?;
+                    let next = evaluate_arithmetic(
+                        left_acc.as_ref(),
+                        ScalarBinaryOp::Add,
+                        value.as_ref(),
+                    )?;
+                    if matches!(next, Value::Null) {
+                        Fold::AllNull
+                    } else {
+                        Fold::Scalar(ProjectedValue::scalar(next))
+                    }
+                }
+            },
+            Fold::Scalar(acc) => {
+                let next = evaluate_arithmetic(acc.as_ref(), ScalarBinaryOp::Add, value.as_ref())?;
+                if matches!(next, Value::Null) {
+                    Fold::AllNull
+                } else {
+                    Fold::Scalar(ProjectedValue::scalar(next))
+                }
+            }
+        };
+    }
+
+    match state {
+        Fold::Empty => unreachable!("add_chain always has at least three terms"),
+        Fold::AllNull => Ok(ProjectedValue::scalar(Value::Null)),
+        Fold::Strings { total_bytes } => {
+            materialize_string_parts(parts, total_bytes, account, work)
+        }
+        Fold::Scalar(value) => Ok(value),
+    }
+}
+
 fn binary<'a>(
     left: &'a ProjectionExpression,
     op: ScalarBinaryOp,
@@ -1956,6 +2207,133 @@ mod tests {
             Some(&account),
         );
         assert!(matches!(err, Err(HawDBError::StorageIntegrity(_))));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn add_chain_folds_strings_and_preserves_null_numeric_and_error_precedence() {
+        let lit = |value: Value| ProjectionExpression::Literal(value);
+        let prop = |name: &str| ProjectionExpression::Property {
+            variable: "u".to_string(),
+            property: name.to_string(),
+        };
+        let chain = |mut terms: Vec<ProjectionExpression>| {
+            let mut iter = terms.drain(..);
+            let mut acc = iter.next().expect("non-empty chain");
+            for term in iter {
+                acc = ProjectionExpression::Binary {
+                    left: Box::new(acc),
+                    op: ScalarBinaryOp::Add,
+                    right: Box::new(term),
+                };
+            }
+            acc
+        };
+
+        let catalog = Catalog::default();
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.nodes.insert(
+            "u".to_string(),
+            NodeRecord {
+                id: hawdb_storage_contracts::NodeId(1),
+                labels: std::collections::BTreeSet::new(),
+                properties: BTreeMap::from([
+                    ("name".to_string(), Value::String("alice".to_string())),
+                    ("city".to_string(), Value::String("paris".to_string())),
+                ]),
+            },
+        );
+        let budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(crate::QueryMemoryClass::BlockingState, "concat", budget);
+
+        let eval = |expr: &ProjectionExpression| {
+            let work = ListWork::default();
+            let projected =
+                evaluate_scoped(expr, &catalog, &binding, None, Some(&account), &work, None)?;
+            let lent = projected.lent().is_some();
+            let value = projected.into_owned();
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            Ok::<(Value, bool), HawDBError>((value, lent))
+        };
+
+        // 5-term stack-inline chain.
+        let five = chain(vec![
+            prop("name"),
+            lit(Value::String(":".to_string())),
+            prop("city"),
+            lit(Value::String(":".to_string())),
+            prop("name"),
+        ]);
+        assert_eq!(
+            eval(&five).unwrap().0,
+            Value::String("alice:paris:alice".to_string())
+        );
+
+        // 12-term chain fits inside the 16-slot stack buffer without spilling.
+        let twelve = chain((0..12).map(|i| lit(Value::String(i.to_string()))).collect());
+        assert_eq!(
+            eval(&twelve).unwrap().0,
+            Value::String("01234567891011".to_string())
+        );
+
+        // 20-term chain exercises both AddTerms heap fallback and InlineParts flush-on-full.
+        let twenty = chain((0..20).map(|i| lit(Value::String(i.to_string()))).collect());
+        assert_eq!(
+            eval(&twenty).unwrap().0,
+            Value::String((0..20).map(|i| i.to_string()).collect())
+        );
+
+        // NULL vs empty-string distinctions and single-string zero-copy passthrough.
+        let all_null = chain(vec![lit(Value::Null), lit(Value::Null), lit(Value::Null)]);
+        assert_eq!(eval(&all_null).unwrap().0, Value::Null);
+
+        let all_empty = chain(vec![
+            lit(Value::String(String::new())),
+            lit(Value::String(String::new())),
+            lit(Value::String(String::new())),
+        ]);
+        assert_eq!(eval(&all_empty).unwrap().0, Value::String(String::new()));
+
+        let empty_null = chain(vec![
+            lit(Value::String(String::new())),
+            lit(Value::Null),
+            lit(Value::Null),
+        ]);
+        assert_eq!(eval(&empty_null).unwrap().0, Value::String(String::new()));
+
+        let single_passthrough = chain(vec![prop("name"), lit(Value::Null), lit(Value::Null)]);
+        let (value, lent) = eval(&single_passthrough).unwrap();
+        assert_eq!(value, Value::String("alice".to_string()));
+        assert!(lent, "single string surviving NULLs should stay borrowed");
+
+        let null_int_str = chain(vec![lit(Value::Null), lit(Value::Int(1)), prop("city")]);
+        let (value, lent) = eval(&null_int_str).unwrap();
+        assert_eq!(value, Value::String("paris".to_string()));
+        assert!(lent, "single string after NULL + 1 should stay borrowed");
+
+        // Pure numeric chain.
+        let numeric = chain(vec![
+            lit(Value::Int(1)),
+            lit(Value::Int(2)),
+            lit(Value::Int(1)),
+        ]);
+        assert_eq!(eval(&numeric).unwrap().0, Value::Int(4));
+
+        // Left-to-right error precedence: ("alice" + 1) fails before term 3 is evaluated.
+        let error_precedence = chain(vec![
+            prop("name"),
+            lit(Value::Int(1)),
+            ProjectionExpression::Variable {
+                variable: "missing".to_string(),
+            },
+        ]);
+        let err = eval(&error_precedence).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            !message.contains("missing"),
+            "term 3 should not be evaluated after term 2 fails: {message}"
+        );
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

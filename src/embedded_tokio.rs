@@ -645,7 +645,7 @@ impl HawDBTokioEmbedded {
                         let view = engine.embedded.view()?;
                         let (prepared, _planning_memory) = prepared.into_statement_for(
                             &view.sql_planning.identity,
-                            view.snapshot.config(),
+                            &view.sql_planning.config,
                         )?;
                         engine.embedded.finish_read(view.query_sql(query, prepared))
                     } else {

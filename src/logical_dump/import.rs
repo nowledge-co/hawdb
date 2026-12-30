@@ -159,6 +159,7 @@ pub(super) fn import(
     destination: &Path,
     options: &LogicalDumpOptions,
     registries: Option<&[SchemaMigrationRegistry]>,
+    mode: crate::RelationalIndexMode,
 ) -> Result<LogicalDumpImportReport> {
     if let Some(registries) = registries {
         validate_system_schema_registries(registries)?;
@@ -174,9 +175,34 @@ pub(super) fn import(
     }
 
     let stage = Stage::create(destination, "import")?;
-    let mut target = Target::open(stage.path(), options)?;
+    let mut target = Target::open(stage.path(), options, mode)?;
     load_into_target(&mut target, source, manifest, schema, &plan, &ledger)?;
     target.close()?;
+    if mode.publishes_persistent_indexes() {
+        // Shadow publication can be skipped. Require the same validated roots
+        // a strict reader would need before making the destination visible.
+        let mut verify = HawDBEmbeddedOpenOptions::new(stage.path());
+        verify.config.read_only = true;
+        verify.config.recovery_mode = crate::RecoveryMode::Strict;
+        verify.config.storage_residency_mode = crate::StorageResidencyMode::OutOfCore;
+        verify.config.relational_index_mode = crate::RelationalIndexMode::Authoritative;
+        // Opening a handle defers recovery. Force the branch runtime to
+        // validate the bound manifest here, before Stage::publish.
+        let reader = HawDBEmbedded::open_with_options(verify)?;
+        let status = reader
+            .database()
+            .relational_index_shadow_recovery_status()?;
+        // A read-only open can fall back to resident indexes for an older
+        // database. Such a fallback cannot prove a new import is ready.
+        if !matches!(
+            status,
+            crate::store::RelationalIndexShadowRecoveryStatus::CheckpointReady { .. }
+        ) {
+            return Err(HawDBError::Storage(format!(
+                "logical dump: persistent relational index checkpoint is unavailable: {status:?}"
+            )));
+        }
+    }
     stage.publish()?;
 
     Ok(dump.import_report())
@@ -955,7 +981,11 @@ struct Target {
 }
 
 impl Target {
-    fn open(path: &Path, options: &LogicalDumpOptions) -> Result<Self> {
+    fn open(
+        path: &Path,
+        options: &LogicalDumpOptions,
+        mode: crate::RelationalIndexMode,
+    ) -> Result<Self> {
         // The target is private until publication, so per-write sync buys
         // nothing: the final checkpoint makes the complete import durable
         // before the rename publishes it. Anchor the staging open at the
@@ -964,6 +994,11 @@ impl Target {
         // /data/user/0.
         let mut open_options =
             HawDBEmbeddedOpenOptions::new(path).with_durability(DurabilityPolicy::SyncOnCheckpoint);
+        // Build schema and bulk-load using resident checks. Only the final
+        // checkpoint needs to supply an authoritative read view.
+        if mode.publishes_persistent_indexes() {
+            open_options.config.relational_index_mode = crate::RelationalIndexMode::Shadow;
+        }
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())

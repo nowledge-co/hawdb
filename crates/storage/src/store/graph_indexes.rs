@@ -1052,13 +1052,11 @@ impl GraphStore {
         if exists || self.nodes.is_empty() {
             return 0;
         }
-        // `backfill_property_index` / `rebuild_*_projection` first collect a
-        // cloned `Vec<NodeRecord>` of `self.nodes`.
-        let mut bytes =
-            (self.nodes.len() as u64).saturating_mul(std::mem::size_of::<NodeRecord>() as u64);
+        // `backfill_property_index` / `rebuild_*_projection` borrow
+        // `self.nodes` directly without cloning a `Vec<NodeRecord>`.
+        let mut bytes = 0u64;
         let property_name_bytes: u64 = properties.iter().map(|name| name.len() as u64).sum();
         for node in self.nodes.values() {
-            bytes = bytes.saturating_add(estimated_node_record_bytes(node));
             if !node.labels.contains(&label_id) {
                 continue;
             }
@@ -1121,10 +1119,9 @@ impl GraphStore {
         label_id: LabelId,
         property: &str,
     ) {
-        let nodes = self.nodes.values().cloned().collect::<Vec<_>>();
         let mut statistics_eligible = true;
         let mut property_key: Option<Arc<str>> = None;
-        for node in nodes {
+        for node in self.nodes.values() {
             if !node.labels.contains(&label_id) {
                 continue;
             }
@@ -1223,13 +1220,12 @@ impl GraphStore {
             });
         let schema = Arc::<[String]>::from(properties);
         let mut indexed_entries = 0usize;
-        let nodes = self.nodes.values().cloned().collect::<Vec<_>>();
-        for node in nodes {
+        for node in self.nodes.values() {
             if !node.labels.contains(&label_id) {
                 continue;
             }
             let Some(key) =
-                crate::statistics::composite_property_index_key_with_schema(&node, &schema)
+                crate::statistics::composite_property_index_key_with_schema(node, &schema)
             else {
                 continue;
             };
@@ -1288,8 +1284,7 @@ impl GraphStore {
             });
         let property_key = self.property_name_interner.intern(property);
         let mut indexed_entries = 0usize;
-        let nodes = self.nodes.values().cloned().collect::<Vec<_>>();
-        for node in nodes {
+        for node in self.nodes.values() {
             if !node.labels.contains(&label_id) {
                 continue;
             }
@@ -1923,5 +1918,176 @@ fn remove_node_text_entries(
                 index.remove(&map_key);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod node_borrow_index_tests {
+    use super::*;
+    use crate::test_allocator::AllocationObservation;
+
+    #[test]
+    fn property_index_backfill_and_rebuilds_borrow_nodes_without_full_table_clone() {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::default();
+        let large_blob = "b".repeat(64 * 1024);
+
+        for _ in 0..64 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Item",
+                    BTreeMap::from([("blob".to_string(), Value::String(large_blob.clone()))]),
+                )
+                .unwrap();
+            store
+                .create_node(
+                    &mut catalog,
+                    "Other",
+                    BTreeMap::from([
+                        ("blob".to_string(), Value::String(large_blob.clone())),
+                        ("tag".to_string(), Value::String("hit".to_string())),
+                        ("k1".to_string(), Value::String("x".to_string())),
+                        ("k2".to_string(), Value::String("y".to_string())),
+                        ("text".to_string(), Value::String("alpha beta".to_string())),
+                    ]),
+                )
+                .unwrap();
+        }
+        let hit_id = store
+            .create_node(
+                &mut catalog,
+                "Item",
+                BTreeMap::from([
+                    ("blob".to_string(), Value::String(large_blob)),
+                    ("tag".to_string(), Value::String("hit".to_string())),
+                    ("k1".to_string(), Value::String("x".to_string())),
+                    ("k2".to_string(), Value::String("y".to_string())),
+                    ("text".to_string(), Value::String("alpha beta".to_string())),
+                ]),
+            )
+            .unwrap();
+
+        let item_label = catalog.label_id("Item").unwrap();
+        let missing_est = store.estimate_property_index_build_bytes(
+            &catalog,
+            "Item",
+            &["missing".to_string()],
+            IndexKind::Equality,
+        );
+        assert_eq!(missing_est, 0);
+
+        let tag_est = store.estimate_property_index_build_bytes(
+            &catalog,
+            "Item",
+            &["tag".to_string()],
+            IndexKind::Equality,
+        );
+        assert!(tag_est > 0 && tag_est < 32 * 1024, "tag_est={tag_est}");
+
+        let scalar_id = catalog.get_or_create_property_index(item_label, "tag");
+        let obs = AllocationObservation::start_all();
+        store.backfill_property_index(&catalog, item_label, "tag");
+        let scalar_stats = obs.finish_stats();
+        assert!(
+            scalar_stats.allocated_bytes < 32 * 1024,
+            "scalar backfill allocated {} bytes",
+            scalar_stats.allocated_bytes
+        );
+        let tag_key = store.property_name_interner.get("tag").unwrap();
+        let scalar_posting = store
+            .property_index
+            .get(&(
+                item_label,
+                Arc::clone(&tag_key),
+                Value::String("hit".into()),
+            ))
+            .unwrap();
+        assert_eq!(scalar_posting.len(), 1);
+        assert!(scalar_posting.contains(&hit_id));
+        assert_eq!(
+            store
+                .checkpoint_statistics
+                .property_distinct_counts
+                .get(&(item_label, "tag".to_string())),
+            Some(&1)
+        );
+        assert_eq!(
+            store.checkpoint_statistics.index_samples.get(&scalar_id),
+            Some(&IndexStatisticsSample::exact(1, 1))
+        );
+
+        let composite_props = vec!["k1".to_string(), "k2".to_string()];
+        let composite_id =
+            catalog.get_or_create_composite_property_index(item_label, &composite_props);
+        let obs = AllocationObservation::start_all();
+        store.rebuild_composite_property_index_for_descriptor(
+            composite_id,
+            item_label,
+            &composite_props,
+        );
+        let composite_stats = obs.finish_stats();
+        assert!(
+            composite_stats.allocated_bytes < 32 * 1024,
+            "composite rebuild allocated {} bytes",
+            composite_stats.allocated_bytes
+        );
+        let schema = Arc::<[String]>::from(composite_props.as_slice());
+        let hit_node = store.nodes.get(&hit_id).unwrap();
+        let comp_key =
+            crate::statistics::composite_property_index_key_with_schema(hit_node, &schema).unwrap();
+        let comp_posting = store
+            .composite_property_index
+            .get(&(item_label, comp_key))
+            .unwrap();
+        assert_eq!(comp_posting.len(), 1);
+        assert!(comp_posting.contains(&hit_id));
+        assert_eq!(
+            store.checkpoint_statistics.index_samples.get(&composite_id),
+            Some(&IndexStatisticsSample::exact(1, 1))
+        );
+
+        let _ft_id =
+            catalog.get_or_create_property_index_with_kind(item_label, "text", IndexKind::FullText);
+        let obs = AllocationObservation::start_all();
+        store.rebuild_full_text_property_index_for_descriptor(item_label, "text");
+        let ft_stats = obs.finish_stats();
+        assert!(
+            ft_stats.allocated_bytes < 32 * 1024,
+            "full-text rebuild allocated {} bytes",
+            ft_stats.allocated_bytes
+        );
+        let text_key = store.property_name_interner.get("text").unwrap();
+        let expected_tokens = full_text_index_tokens("alpha beta");
+        assert!(!expected_tokens.is_empty());
+        for token in expected_tokens {
+            let ft_posting = store
+                .full_text_property_index
+                .get(&(item_label, Arc::clone(&text_key), token))
+                .unwrap();
+            assert_eq!(ft_posting.len(), 1);
+            assert!(ft_posting.contains(&hit_id));
+        }
+
+        // Verify out-of-core mode clears statistics samples without cloning nodes.
+        store.canonical_base_out_of_core = true;
+        store.backfill_property_index(&catalog, item_label, "tag");
+        assert!(!store
+            .checkpoint_statistics
+            .property_distinct_counts
+            .contains_key(&(item_label, "tag".to_string())));
+        assert!(!store
+            .checkpoint_statistics
+            .index_samples
+            .contains_key(&scalar_id));
+        store.rebuild_composite_property_index_for_descriptor(
+            composite_id,
+            item_label,
+            &composite_props,
+        );
+        assert!(!store
+            .checkpoint_statistics
+            .index_samples
+            .contains_key(&composite_id));
     }
 }
