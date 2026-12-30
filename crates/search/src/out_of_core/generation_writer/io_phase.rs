@@ -22,7 +22,8 @@ use std::time::Duration;
 #[derive(Debug)]
 struct State {
     active: bool,
-    borrowed: bool,
+    borrowed: usize,
+    max_borrows: usize,
     permit: Option<Box<dyn RuntimeIoWavePermit>>,
 }
 #[derive(Debug)]
@@ -47,8 +48,8 @@ impl Drop for Borrowed {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        state.borrowed = false;
-        if !state.active {
+        state.borrowed = state.borrowed.saturating_sub(1);
+        if !state.active && state.borrowed == 0 {
             state.permit.take();
         }
         self.0.changed.notify_all();
@@ -79,10 +80,10 @@ impl RuntimeIoWaveController for Controller {
                 reserved_slots: 1,
             });
         }
-        if state.borrowed {
+        if state.borrowed >= state.max_borrows {
             return Ok(None);
         }
-        state.borrowed = true;
+        state.borrowed += 1;
         Ok(Some(Box::new(Borrowed(self.shared.clone()))))
     }
     fn acquire(
@@ -144,10 +145,12 @@ impl Scope {
                 + std::mem::size_of::<Borrowed>()
                 + 256,
         )?;
+        let max_borrows = task.admitted_parallelism().get().max(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 active: true,
-                borrowed: false,
+                borrowed: 0,
+                max_borrows,
                 permit: Some(permit),
             }),
             changed: Condvar::new(),
@@ -194,7 +197,7 @@ impl Drop for Scope {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.active = false;
-            if !state.borrowed {
+            if state.borrowed == 0 {
                 state.permit.take();
             }
             shared.changed.notify_all();

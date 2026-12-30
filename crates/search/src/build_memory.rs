@@ -237,6 +237,63 @@ impl BuildMemory {
         self.host_admission.is_some()
     }
 
+    /// Creates a worker-local [`BuildMemory`] backed by either an unbounded
+    /// private ledger (when the parent is unbounded) or a single pre-reserved
+    /// slice lease from `self.retained` (when the parent has a finite budget).
+    ///
+    /// Eliminates cross-thread mutex contention on `QueryMemoryLedger` during
+    /// parallel partition builds while guaranteeing total active worker memory
+    /// stays strictly within the parent ledger's budget (#3079).
+    pub(crate) fn fork_worker(
+        &self,
+        worker_budget: usize,
+    ) -> Result<(Self, Option<QueryMemoryLease>)> {
+        let snapshot = self.ledger.snapshot();
+        if snapshot.budget_bytes == usize::MAX {
+            let limit = NonZeroUsize::MAX;
+            let ledger = QueryMemoryLedger::new(limit);
+            let input = ledger.account(
+                QueryMemoryClass::PipelineBatch,
+                "search build documents",
+                limit,
+            );
+            let spool = ledger.account(QueryMemoryClass::SpillStaging, "search build spool", limit);
+            let retained =
+                ledger.account(QueryMemoryClass::BlockingState, "search build state", limit);
+            return Ok((
+                Self {
+                    ledger,
+                    input,
+                    spool,
+                    retained,
+                    host_admission: self.host_admission.clone(),
+                },
+                None,
+            ));
+        }
+        let slice_bytes = worker_budget.max(1);
+        let lease = self.retained.reserve(slice_bytes)?;
+        let limit = NonZeroUsize::new(slice_bytes).expect("worker memory slice is non-zero");
+        let ledger = QueryMemoryLedger::new(limit);
+        let input = ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            "search build documents",
+            limit,
+        );
+        let spool = ledger.account(QueryMemoryClass::SpillStaging, "search build spool", limit);
+        let retained = ledger.account(QueryMemoryClass::BlockingState, "search build state", limit);
+        Ok((
+            Self {
+                ledger,
+                input,
+                spool,
+                retained,
+                host_admission: self.host_admission.clone(),
+            },
+            Some(lease),
+        ))
+    }
+
     pub(crate) fn current_host_admission(
         &self,
     ) -> Option<std::sync::Arc<hawdb_qos::RuntimePermit>> {

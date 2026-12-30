@@ -25,6 +25,7 @@ pub(crate) mod bounds;
 
 mod stack;
 use stack::STACK_BYTES;
+pub(crate) const WORKER_STACK_BYTES: usize = STACK_BYTES;
 // Fixed std thread/packet/parking bookkeeping, separate from the captured closure
 // and result sizes. This allowance does not model OS metadata or process RSS.
 const THREAD_BOOKKEEPING_BYTES: usize = 4096;
@@ -130,6 +131,93 @@ where
     F: FnOnce(&Workspace) -> Result<T> + Send,
 {
     run_owned(OwnedMemory::Build(memory.clone()), task, work)
+}
+
+/// Runs `worker_count` scoped worker threads that each initialize and reuse at
+/// most one [`Workspace`] across all tasks they execute (#3079).
+///
+/// Leases for every worker's stack and analyzer state remain held until all
+/// threads join, preserving the same TLS destruction lifetime as [`run`].
+pub(crate) fn run_pool<T, F>(
+    worker_memories: &[BuildMemory],
+    needs_workspace: bool,
+    parent_memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+    work: F,
+) -> Result<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize, Option<&Workspace>) -> Result<T> + Sync,
+{
+    crate::build_control::checkpoint(task)?;
+    let worker_count = worker_memories.len().max(1);
+    let per_thread_bytes = checked_add(
+        checked_add(STACK_BYTES, THREAD_BOOKKEEPING_BYTES)?,
+        size_of::<Result<T>>(),
+    )?;
+    let total_thread_bytes = per_thread_bytes
+        .checked_mul(worker_count)
+        .ok_or_else(|| HawDBError::Execution("search worker pool memory overflow".into()))?;
+    let _thread_memory = parent_memory.retained.reserve(total_thread_bytes)?;
+    let mut workspaces = if needs_workspace {
+        let mut created = Vec::with_capacity(worker_count);
+        for worker_memory in worker_memories {
+            created.push(Some(Workspace::new(
+                OwnedMemory::Build(worker_memory.clone()),
+                task.clone(),
+            )?));
+        }
+        created
+    } else {
+        (0..worker_count).map(|_| None).collect()
+    };
+    let work_ref = &work;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for (worker_idx, slot) in workspaces.iter_mut().enumerate() {
+            #[cfg(test)]
+            let worker_observation = observation::capture(&parent_memory.ledger);
+            #[cfg(test)]
+            let worker_read_evidence = crate::build_control::read_observation::capture();
+            let handle = std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    #[cfg(test)]
+                    observation::install(worker_observation);
+                    #[cfg(test)]
+                    let _read_evidence = worker_read_evidence.install();
+                    if let Some(workspace) = slot.as_ref() {
+                        workspace.warm_up()?;
+                    }
+                    work_ref(worker_idx, slot.as_ref())
+                })
+                .map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Execution(format!(
+                            "search partition worker creation failed: {error}"
+                        ))
+                    })
+                })?;
+            handles.push(handle);
+        }
+        let mut results = Vec::with_capacity(worker_count);
+        let mut first_error = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(value)) => results.push(value),
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(results)
+    })
 }
 
 pub(crate) fn run_query<T, F>(
