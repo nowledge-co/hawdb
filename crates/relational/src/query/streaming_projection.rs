@@ -20,8 +20,8 @@ use super::{
     QueryMemoryClass, QueryMemoryLedger, QueryRows, QueryRowsBuilder, QuerySchema,
     RelationalBaseAccess, RelationalOperatorId, RelationalPhysicalJoinExecution,
     RelationalPipelineState, RelationalQueryLimits, RelationalRowLocator, RelationalRowRuntime,
-    RelationalRowSource, RelationalState, RelationalTableSchema, Result, SelectStatement,
-    StreamingProjectionOutput, Value, RELATIONAL_ROW_LOCATOR_SLOT,
+    RelationalState, RelationalTableSchema, Result, SelectStatement, StreamingProjectionOutput,
+    Value, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
 use std::borrow::Cow;
@@ -140,8 +140,11 @@ pub(super) fn execute_ordered_index_projection<'a>(
                     "ordered locator batch row {row_index} is not a relational row locator"
                 ))
             })?;
-            let row = row_runtime
-                .read_output_point_for_projection(&select.from_table().name, locator.primary_key())?
+            let row_source = row_runtime
+                .read_output_point_source_for_projection(
+                    &select.from_table().name,
+                    locator.primary_key(),
+                )?
                 .ok_or_else(|| {
                     HawDBError::StorageIntegrity(format!(
                         "relational index {name} on table {} points to missing row {:?}",
@@ -152,10 +155,14 @@ pub(super) fn execute_ordered_index_projection<'a>(
             if let (Some(projection), Some(builder)) =
                 (bound_projection.as_ref(), fast_output.as_mut())
             {
-                let row_ref = row.as_ref();
-                let _copies = projection.admit_copy(row_ref, &copies)?;
-                projection.project_into(
-                    row_ref,
+                let resolve = |_: usize, ordinal: usize| {
+                    row_source
+                        .value(ordinal)
+                        .map(hawdb_storage::relational::RelationalValue::as_ref)
+                };
+                let _copies = projection.admit_copy_with(&resolve, &copies)?;
+                projection.project_into_with(
+                    &resolve,
                     builder,
                     &mut payload_bytes,
                     limits.max_output_payload_bytes,
@@ -168,8 +175,7 @@ pub(super) fn execute_ordered_index_projection<'a>(
                 qualifier: base_qualifier,
                 schema: base_schema,
             };
-            let bound =
-                BoundRow::single(Binding::new(&meta, Some(RelationalRowSource::Owned(row))));
+            let bound = BoundRow::single(Binding::new(&meta, Some(row_source)));
             let _copies = super::projection_memory::admit_ordinary(
                 select,
                 &bound,

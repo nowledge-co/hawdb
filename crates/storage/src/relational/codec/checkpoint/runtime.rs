@@ -281,6 +281,7 @@ fn index_pages(
         pages.push(page.into());
     }
     let result = RelationalIndexPages {
+        deferred: None,
         pages: pages.into(),
         live_pages: None,
     };

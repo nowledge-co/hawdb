@@ -121,13 +121,13 @@ impl GraphStore {
         rel_type: &str,
         mut properties: BTreeMap<String, Value>,
     ) -> Result<RelId> {
-        if self.node_owned(source)?.is_none() {
+        if !self.contains_node(source)? {
             return Err(HawDBError::Storage(format!(
                 "source node {} does not exist",
                 source.0
             )));
         }
-        if self.node_owned(target)?.is_none() {
+        if !self.contains_node(target)? {
             return Err(HawDBError::Storage(format!(
                 "target node {} does not exist",
                 target.0
@@ -141,14 +141,13 @@ impl GraphStore {
         );
         let rel_type_id = catalog.get_or_create_rel_type(rel_type);
         let id = RelId(self.next_rel_id);
-        let mut ops = [WalOp::CreateRelationship {
+        let ops = [WalOp::CreateRelationship {
             id,
             source,
             target,
             rel_type: rel_type.to_string(),
             properties,
         }];
-        fill_creation_defaults(catalog, &mut ops, &mut lazy_creation_clock(None));
         self.validate_constraints_for_ops(catalog, &ops)?;
         self.append_graph_wal_and_capture(catalog, &ops, true)?;
         let [WalOp::CreateRelationship { properties, .. }] = ops else {
@@ -1610,14 +1609,14 @@ impl GraphStore {
         relationship: RelId,
     ) -> Result<Vec<WalOp>> {
         let mut ops = Vec::new();
-        if self.node_owned(source)?.is_none() {
+        if !self.contains_node(source)? {
             ops.push(WalOp::CreateNode {
                 id: source,
                 label: request.source_label.clone(),
                 properties: request.source_properties.clone(),
             });
         }
-        if self.node_owned(target)?.is_none() {
+        if !self.contains_node(target)? {
             ops.push(WalOp::CreateNode {
                 id: target,
                 label: request.target_label.clone(),
@@ -2149,5 +2148,113 @@ pub(super) fn internal_id_candidates(
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod endpoint_existence_tests {
+    use super::*;
+
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn create_relationship_checks_endpoints_without_cloning_large_node_properties() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-graph-mutation-endpoints-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _fixture = Fixture(dir.clone());
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+
+        let big_payload = "x".repeat(64 * 1024);
+        let a = store
+            .create_node(
+                &mut catalog,
+                "Item",
+                BTreeMap::from([("payload".into(), Value::String(big_payload.clone()))]),
+            )
+            .unwrap();
+        let b = store
+            .create_node(
+                &mut catalog,
+                "Item",
+                BTreeMap::from([("payload".into(), Value::String(big_payload))]),
+            )
+            .unwrap();
+
+        // Missing source/target return exact error messages.
+        let missing = NodeId(999_999);
+        assert_eq!(
+            store
+                .create_relationship(&mut catalog, missing, b, "LINK", BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            "storage error: source node 999999 does not exist"
+        );
+        assert_eq!(
+            store
+                .create_relationship(&mut catalog, a, missing, "LINK", BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            "storage error: target node 999999 does not exist"
+        );
+
+        // Resident endpoint validation must not clone the 64 KiB node payloads.
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        store
+            .create_relationship(&mut catalog, a, b, "LINK", BTreeMap::new())
+            .unwrap();
+        let stats = obs.finish_stats();
+        assert!(
+            stats.allocated_bytes < 32 * 1024,
+            "create_relationship cloned endpoint node payloads: {stats:?}"
+        );
+
+        // Out-of-core canonical endpoints succeed, and tombstoned endpoints fail closed.
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.is_out_of_core());
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        store
+            .create_relationship(&mut catalog, a, b, "LINK", BTreeMap::new())
+            .unwrap();
+        let ooc_stats = obs.finish_stats();
+        assert!(
+            ooc_stats.allocated_bytes < 32 * 1024,
+            "out-of-core create_relationship decoded endpoint payloads: {ooc_stats:?}"
+        );
+
+        let deleted = store
+            .delete_nodes(
+                &mut catalog,
+                "Item",
+                Some(&PropertyFilter::IdEq {
+                    value: Value::Int(b.0 as i64),
+                }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(deleted, vec![b]);
+        assert_eq!(
+            store
+                .create_relationship(&mut catalog, a, b, "LINK", BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            format!("storage error: target node {} does not exist", b.0)
+        );
     }
 }
