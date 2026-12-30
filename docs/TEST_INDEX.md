@@ -5138,7 +5138,8 @@ Specification: [LOGICAL_DUMP.md](LOGICAL_DUMP.md).
   `bindings/bun/tests/dump.test.ts` covers the Bun adapter, including handle
   revalidation after path conversion closes the database, `verifyDump` and
   `confirmDumpPublication`. It also covers indexed import, authoritative reopen,
-  WAL writes, missing index generations and invalid options. Run
+  WAL writes, read-only fallback, writable upgrades and invalid options. The indexed
+  and unindexed targets use independent dumps exported from in-memory sources. Run
   `HAWDB_LIBRARY=/path/to/library bun test tests/dump.test.ts` in `bindings/bun`.
   The C ABI open-options tests cover independent index and residency selection
   with `cargo test --locked --manifest-path bindings/ffi/Cargo.toml open_options`.

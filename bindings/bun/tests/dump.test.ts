@@ -116,63 +116,72 @@ describe("logical dump", () => {
   });
 });
 
-test("imports a persistent composite index before publication and replays subsequent writes", () => {
-  const source = library.open(join(root, "indexed-source"));
-  const dump = join(root, "indexed-dump");
-  let exported;
-  try {
-    source.querySQL("CREATE TABLE events (seq BIGINT PRIMARY KEY, stream TEXT)");
-    source.querySQL("CREATE INDEX by_stream ON events (stream, seq)");
-    source.querySQL("INSERT INTO events VALUES (1, 'a'), (2, 'b'), (3, 'a')");
-    exported = source.export(dump);
-  } finally {
-    source.close();
-  }
-
-  const target = join(root, "indexed-import");
+describe("persistent relational indexes", () => {
   const options = { relationalIndexMode: "authoritative", storageResidencyMode: "out_of_core" } as const;
   const select = "SELECT seq FROM events WHERE stream = 'a' ORDER BY seq";
   const status = "SELECT relational_index_mode FROM system.runtime_status";
-  const report = library.import(dump, target, { relationalIndexMode: "authoritative" });
-  expect(report.table_row_count).toBe(exported.table_row_count);
-  const first = library.open(target, options);
-  try {
-    expect(first.querySQL(status).rows).toEqual([["authoritative"]]);
-    expect(first.querySQL(select).rows).toEqual([[1], [3]]);
-    first.querySQL("INSERT INTO events VALUES (4, 'a')");
-  } finally {
-    first.close();
-  }
-  const reopened = library.open(target, options);
-  try {
-    expect(reopened.querySQL(select).rows).toEqual([[1], [3], [4]]);
-  } finally {
-    reopened.close();
-  }
 
-  const plain = join(root, "plain-import");
-  library.import(dump, plain);
-  // A read-only handle can serve the old layout in memory. A subsequent
-  // writable open upgrades the unindexed checkpoint on branch recovery.
-  for (const [readOnly, expectedMode] of [
-    [true, "materialized"],
-    [false, "authoritative"],
-    [true, "authoritative"],
-  ] as const) {
-    const handle = library.open(plain, { ...options, readOnly });
+  function exportEvents(dump: string) {
+    const source = library.openInMemory();
     try {
-      expect(handle.querySQL(status).rows).toEqual([[expectedMode]]);
-      expect(handle.querySQL(select).rows).toEqual([[1], [3]]);
+      source.querySQL("CREATE TABLE events (seq BIGINT PRIMARY KEY, stream TEXT)");
+      source.querySQL("CREATE INDEX by_stream ON events (stream, seq)");
+      source.querySQL("INSERT INTO events VALUES (1, 'a'), (2, 'b'), (3, 'a')");
+      return source.export(dump);
     } finally {
-      handle.close();
+      source.close();
     }
   }
-  const ordinary = library.open(plain);
-  try {
-    expect(ordinary.querySQL(select).rows).toEqual([[1], [3]]);
-  } finally {
-    ordinary.close();
-  }
+
+  test("imports a composite index and replays subsequent writes", () => {
+    const dump = join(root, "indexed-dump");
+    const exported = exportEvents(dump);
+    const target = join(root, "indexed-import");
+    const report = library.import(dump, target, { relationalIndexMode: "authoritative" });
+    expect(report.table_row_count).toBe(exported.table_row_count);
+    const first = library.open(target, options);
+    try {
+      expect(first.querySQL(status).rows).toEqual([["authoritative"]]);
+      expect(first.querySQL(select).rows).toEqual([[1], [3]]);
+      first.querySQL("INSERT INTO events VALUES (4, 'a')");
+    } finally {
+      first.close();
+    }
+    const reopened = library.open(target, options);
+    try {
+      expect(reopened.querySQL(select).rows).toEqual([[1], [3], [4]]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  test("only writable recovery upgrades an unindexed checkpoint", () => {
+    const dump = join(root, "plain-dump");
+    exportEvents(dump);
+    const plain = join(root, "plain-import");
+    library.import(dump, plain);
+    // A read-only handle can serve the old layout in memory. A subsequent
+    // writable open upgrades the unindexed checkpoint on branch recovery.
+    for (const [readOnly, expectedMode] of [
+      [true, "materialized"],
+      [false, "authoritative"],
+      [true, "authoritative"],
+    ] as const) {
+      const handle = library.open(plain, { ...options, readOnly });
+      try {
+        expect(handle.querySQL(status).rows).toEqual([[expectedMode]]);
+        expect(handle.querySQL(select).rows).toEqual([[1], [3]]);
+      } finally {
+        handle.close();
+      }
+    }
+    const ordinary = library.open(plain);
+    try {
+      expect(ordinary.querySQL(select).rows).toEqual([[1], [3]]);
+    } finally {
+      ordinary.close();
+    }
+  });
 });
 
 test("rejects invalid index options without publishing a destination", () => {
