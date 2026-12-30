@@ -119,8 +119,8 @@ use expression::{
 
 mod join;
 use join::{
-    bound_relation_join_key, bound_row_resident_bytes, null_extended_tree_row,
-    relational_key_resident_bytes, visit_tree_relation_entries, RelationalPhysicalJoinExecution,
+    bound_row_resident_bytes, null_extended_tree_row, relational_key_resident_bytes,
+    visit_tree_relation_entries, RelationalPhysicalJoinExecution,
 };
 
 mod join_hash;
