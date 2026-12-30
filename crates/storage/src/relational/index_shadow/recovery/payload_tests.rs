@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::*;
-use crate::relational::index_shadow::demand_read::{IndexReadObserver, IndexReadPreflightError};
+use crate::relational::index_shadow::demand_read::{
+    IndexReadBudgetDimension, IndexReadBudgetExhausted, IndexReadBudgetScope, IndexReadObserver,
+    IndexReadPreflightError,
+};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -184,7 +187,13 @@ struct FileAdmission {
 impl IndexReadObserver for FileAdmission {
     fn check_charge(&self, _charge: IndexReadCharge) -> Result<(), IndexReadPreflightError> {
         if self.reject {
-            Err(IndexReadPreflightError::Budget)
+            Err(IndexReadPreflightError::Budget(IndexReadBudgetExhausted {
+                scope: IndexReadBudgetScope::Statement,
+                dimension: IndexReadBudgetDimension::FileBytes,
+                requested: 1,
+                used: 0,
+                limit: 0,
+            }))
         } else {
             Ok(())
         }

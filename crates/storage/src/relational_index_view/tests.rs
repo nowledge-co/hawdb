@@ -686,3 +686,129 @@ fn live_relational_index_overlay_selects_only_matching_partition_and_key() {
     assert_eq!(report.entries_visited, 1);
     assert!(report.bytes_visited < overlay.encoded_bytes);
 }
+
+#[test]
+fn authoritative_budget_errors_report_scope_dimension_and_counts() {
+    let (_fixture, view, _oracle, _state) = Fixture::open();
+
+    // 1. Transaction-scoped row budget exhaustion reports scope=transaction, dimension=rows.
+    let tx_row_cap = RelationalTransactionIndexView::new(
+        Arc::clone(&view),
+        Default::default(),
+        RelationalIndexReadLimits {
+            max_rows: NonZeroUsize::new(1).unwrap(),
+            ..RelationalIndexReadLimits::default()
+        },
+    );
+    let err = tx_row_cap
+        .visit_prefix_entries(
+            TABLE,
+            INDEX,
+            &key(&[0]),
+            RelationalIndexReadLimits::default(),
+            |_, _| true,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("transaction")
+            && err.contains("rows")
+            && err.contains("used=1")
+            && err.contains("limit=1"),
+        "expected transaction rows diagnostic, got: {err}"
+    );
+
+    // 2. Statement-scoped row budget exhaustion (tighter than transaction) reports scope=statement, dimension=rows.
+    let wide_tx = RelationalTransactionIndexView::new(
+        Arc::clone(&view),
+        Default::default(),
+        RelationalIndexReadLimits {
+            max_rows: NonZeroUsize::MAX,
+            max_pages: NonZeroUsize::MAX,
+            max_bytes: NonZeroUsize::MAX,
+            ..RelationalIndexReadLimits::default()
+        },
+    );
+    let stmt_ctx = RelationalIndexReadContext::new(RelationalIndexReadLimits {
+        max_rows: NonZeroUsize::new(1).unwrap(),
+        ..RelationalIndexReadLimits::default()
+    });
+    let err = stmt_ctx
+        .visit_prefix_entries(
+            RelationalIndexReadTarget::Transaction(&wide_tx),
+            TABLE,
+            INDEX,
+            &key(&[0]),
+            RelationalIndexReadLimits::default(),
+            |_, _| true,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("statement")
+            && err.contains("rows")
+            && err.contains("used=1")
+            && err.contains("limit=1"),
+        "expected statement rows diagnostic, got: {err}"
+    );
+
+    // 3. Transaction-scoped page budget exhaustion reports scope=transaction, dimension=pages.
+    let tx_page_cap = RelationalTransactionIndexView::new(
+        Arc::clone(&view),
+        Default::default(),
+        RelationalIndexReadLimits {
+            max_pages: NonZeroUsize::new(1).unwrap(),
+            ..RelationalIndexReadLimits::default()
+        },
+    );
+    let first_page_report = tx_page_cap.visit_prefix_entries(
+        TABLE,
+        INDEX,
+        &key(&[0]),
+        RelationalIndexReadLimits::default(),
+        |_, _| false,
+    );
+    let page_err = match first_page_report {
+        Err(err) => err.to_string(),
+        Ok(_) => tx_page_cap
+            .visit_prefix_entries(
+                TABLE,
+                INDEX,
+                &key(&[0]),
+                RelationalIndexReadLimits::default(),
+                |_, _| false,
+            )
+            .unwrap_err()
+            .to_string(),
+    };
+    assert!(
+        page_err.contains("transaction")
+            && page_err.contains("pages")
+            && page_err.contains("limit=1"),
+        "expected transaction pages diagnostic, got: {page_err}"
+    );
+
+    // 4. Transaction-scoped logical_bytes budget exhaustion reports scope=transaction, dimension=logical_bytes.
+    let tx_bytes_cap = RelationalTransactionIndexView::new(
+        Arc::clone(&view),
+        Default::default(),
+        RelationalIndexReadLimits {
+            max_bytes: NonZeroUsize::new(1).unwrap(),
+            ..RelationalIndexReadLimits::default()
+        },
+    );
+    let err = tx_bytes_cap
+        .visit_prefix_entries(
+            TABLE,
+            INDEX,
+            &key(&[0]),
+            RelationalIndexReadLimits::default(),
+            |_, _| true,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("transaction") && err.contains("logical_bytes") && err.contains("limit=1"),
+        "expected transaction logical_bytes diagnostic, got: {err}"
+    );
+}

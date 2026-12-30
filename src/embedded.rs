@@ -953,12 +953,23 @@ impl HawDBEmbedded {
     /// `rollback_transaction` discards it. Statements run through
     /// `transaction_query*` and see their own writes.
     pub fn begin_transaction(&mut self) -> Result<()> {
+        self.begin_transaction_with_options(crate::TransactionOptions::default())
+    }
+
+    /// Begins the engine's single user transaction on this handle with
+    /// explicit [`crate::TransactionOptions`] (#3074).
+    pub fn begin_transaction_with_options(
+        &mut self,
+        options: crate::TransactionOptions,
+    ) -> Result<()> {
         if self.transaction.is_some() {
             return Err(HawDBError::Execution(
                 "a user transaction is already open on this database".into(),
             ));
         }
-        let (runtime, state) = self.database.transaction_parts(None)?;
+        let (runtime, state) = self
+            .database
+            .transaction_parts_with_options(&options, None)?;
         self.transaction = Some(EmbeddedTransaction { runtime, state });
         Ok(())
     }

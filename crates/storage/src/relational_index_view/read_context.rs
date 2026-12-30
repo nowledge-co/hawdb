@@ -20,7 +20,9 @@ use super::{
     RelationalIndexReadViewReport, RelationalIndexShadowError, RelationalKey,
     RelationalTransactionIndexView,
 };
-use crate::relational::{IndexReadObserver, IndexReadPreflightError, RelationalIndexShadowReader};
+use crate::relational::{
+    IndexReadBudgetScope, IndexReadObserver, IndexReadPreflightError, RelationalIndexShadowReader,
+};
 use hawdb_core::RuntimeTaskContext;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -83,7 +85,7 @@ impl RelationalIndexReadContext {
 
     pub fn with_task(limits: RelationalIndexReadLimits, task: RuntimeTaskContext) -> Self {
         Self {
-            ledger: AuthoritativeReadLedger::new(limits),
+            ledger: AuthoritativeReadLedger::new_scoped(IndexReadBudgetScope::Statement, limits),
             task,
             limits,
             exact_counts: RefCell::new(ExactPostingCounts::default()),

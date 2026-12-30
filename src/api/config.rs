@@ -508,6 +508,59 @@ pub(super) fn relational_query_limits_with_payload(
     }
 }
 
+/// Typed per-transaction execution options (#3074).
+///
+/// Defaults derive transaction-wide authoritative relational index read bounds
+/// from [`DatabaseConfig`]: per-statement logical traversal limits (`max_rows`,
+/// `max_pages`, `max_bytes`, intermediate rows, output rows, hydration, and
+/// operator memory) remain enforced independently on each statement, while
+/// transaction-wide physical index file I/O stays bounded by
+/// `DatabaseConfig::max_relational_index_read_bytes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransactionOptions {
+    /// Optional explicit cumulative authoritative relational index read budget
+    /// spanning all statements and constraint checks in this transaction.
+    /// When `None`, derived from [`DatabaseConfig`].
+    pub relational_index_read_limits: Option<hawdb_storage::relational::RelationalIndexReadLimits>,
+}
+
+impl TransactionOptions {
+    /// Sets an explicit cumulative transaction-wide authoritative relational
+    /// index read budget (rows, logical pages, logical bytes, physical file
+    /// bytes, and tree height).
+    pub fn with_relational_index_read_limits(
+        mut self,
+        limits: hawdb_storage::relational::RelationalIndexReadLimits,
+    ) -> Self {
+        self.relational_index_read_limits = Some(limits);
+        self
+    }
+}
+
+/// Derives the default transaction-wide authoritative relational index read
+/// limits from [`DatabaseConfig`] (#3074).
+///
+/// Each statement inside an explicit transaction still enforces its own
+/// per-statement [`crate::relational_sql::RelationalQueryLimits`] (`max_rows`,
+/// `max_pages`, `max_bytes`, `max_file_bytes`, intermediate rows, output rows,
+/// payload bytes, hydration, and operator memory), and uncommitted writes stay
+/// bounded by `relational_index_live_limits`. The transaction-wide ledger
+/// therefore avoids capping multi-statement snapshot reads at the single-probe
+/// 4,096-row / 256-page default while preserving physical index I/O
+/// (`max_file_bytes`) and tree-height bounds across the transaction.
+pub(super) fn transaction_relational_index_read_limits_from_database_config(
+    config: &DatabaseConfig,
+) -> hawdb_storage::relational::RelationalIndexReadLimits {
+    hawdb_storage::relational::RelationalIndexReadLimits {
+        max_pages: NonZeroUsize::MAX,
+        max_rows: NonZeroUsize::MAX,
+        max_bytes: NonZeroUsize::MAX,
+        max_file_bytes: config.max_relational_index_read_bytes.get(),
+        ..hawdb_storage::relational::RelationalIndexReadLimits::default()
+    }
+}
+
 pub(super) fn relational_join_enumeration_config_from_database_config(
     config: &DatabaseConfig,
 ) -> hawdb_optimizer::RelationalJoinEnumerationConfig {

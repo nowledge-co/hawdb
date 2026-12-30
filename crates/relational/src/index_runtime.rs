@@ -576,15 +576,15 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                 )?;
                 Ok(keep_going)
             }
-            Some(Err(RelationalIndexShadowError::Admission(_))) => {
+            Some(Err(RelationalIndexShadowError::Admission(detail))) => {
                 if produced_provisional_rows {
                     return Err(HawDBError::Execution(format!(
-                        "relational batch index read for {table}.{index} exhausted admission after producing provisional row locators"
+                        "relational batch index read for {table}.{index} exhausted admission after producing provisional row locators: {detail}"
                     )));
                 }
                 if authoritative {
                     return Err(HawDBError::Execution(format!(
-                        "authoritative relational batch index read for {table}.{index} was rejected by admission"
+                        "authoritative relational batch index read for {table}.{index} was rejected by admission: {detail}"
                     )));
                 }
                 self.record_fallback(table, index, "admission_rejected")?;
@@ -778,15 +778,15 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                 )?;
                 Ok(keep_going)
             }
-            Some(Err(RelationalIndexShadowError::Admission(_))) => {
+            Some(Err(RelationalIndexShadowError::Admission(detail))) => {
                 if produced_provisional_rows {
                     return Err(HawDBError::Execution(format!(
-                        "relational index read for {table}.{index} exhausted admission after producing provisional row locators"
+                        "relational index read for {table}.{index} exhausted admission after producing provisional row locators: {detail}"
                     )));
                 }
                 if authoritative {
                     return Err(HawDBError::Execution(format!(
-                        "authoritative relational index read for {table}.{index} was rejected by admission"
+                        "authoritative relational index read for {table}.{index} was rejected by admission: {detail}"
                     )));
                 }
                 self.record_fallback(table, index, "admission_rejected")?;

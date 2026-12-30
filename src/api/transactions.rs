@@ -91,11 +91,24 @@ impl DatabaseTransactionRuntime {
 
 impl DatabaseTransactionState {
     pub(super) fn from_database(db: &Database) -> Result<Self> {
+        Self::from_database_with_options(db, &TransactionOptions::default())
+    }
+
+    pub(super) fn from_database_with_options(
+        db: &Database,
+        options: &TransactionOptions,
+    ) -> Result<Self> {
         let runtime = db.runtime.get()?;
         let (_, pin) = Database::pin_runtime_read_view(&runtime);
+        let transaction_index_read_limits =
+            options.relational_index_read_limits.unwrap_or_else(|| {
+                transaction_relational_index_read_limits_from_database_config(&db.config)
+            });
         let relational_index = runtime
             .store
-            .begin_authoritative_relational_transaction_index()
+            .begin_authoritative_relational_transaction_index_with_limits(
+                transaction_index_read_limits,
+            )
             .map_err(|error| error.to_string());
         let relational_rows = runtime
             .store
