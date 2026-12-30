@@ -1,8 +1,8 @@
 # Zero-allocation `Catalog` borrowed lookups and hoisted `statistics_refresh` schema checks
 
 Owner: `schema::tests::catalog_lookup_bucket_equality_pruning_and_cow_snapshots` (`hawdb-core`), `catalog_lookup_allocations::catalog_borrowed_lookups_and_idempotent_creates_are_zero_allocation` (`hawdb-core`), `statistics_refresh::retain_policy_tests::retain_supported_property_statistics_matches_per_value_policy` (`hawdb-storage`)
-Lane: `//crates/core:hawdb_core_tests` and `//crates/storage:hawdb_storage_tests` (existing unit lanes)
-Replay: `cargo test --locked -p hawdb-core --lib --test catalog_lookup_allocations && cargo test --locked -p hawdb-storage --lib -- statistics_refresh::retain_policy_tests`
+Lane: `//crates/core:hawdb_core_tests`, `//crates/core:hawdb_core_catalog_lookup_allocations_test` (via `//crates/core:presubmit_tests`), and `//crates/storage:hawdb_storage_tests`
+Replay: `bazel test //crates/core:hawdb_core_catalog_lookup_allocations_test //crates/core:hawdb_core_tests && cargo test --locked -p hawdb-storage --lib -- statistics_refresh::retain_policy_tests`
 
 Previously, `Catalog::table_id`, `Catalog::property_descriptor_id`,
 `Catalog::property_index_id_with_kind`, and `Catalog::constraint_id` (plus
@@ -33,4 +33,4 @@ allocations across repeated lookups and idempotent `get_or_create_*` hits, and
 `retain_supported_property_statistics` parity with both `Some(&catalog)` and
 `None`.
 
-No lane, profile, or persistent format changes.
+Added isolated `//crates/core:hawdb_core_catalog_lookup_allocations_test` (in `//crates/core:presubmit_tests`) so the `#[global_allocator]` counter stays isolated from `hawdb_core_tests`; no profile or persistent format changes.
