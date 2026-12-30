@@ -276,6 +276,7 @@ const BLOOM_HASHES: u8 = 7;
 const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKCNSDS2";
 const DESCRIPTOR_VALUE_VERSION: u16 = 3;
 const DESCRIPTOR_VALUE_FIXED_BYTES: usize = 84;
+const DESCRIPTOR_KEY_BYTES: usize = 17;
 const DESCRIPTOR_SCAN_BATCH: u64 = 256;
 pub const CANONICAL_SEGMENT_DESCRIPTOR_ARTIFACT_ID: u64 = 0x534b_4341_4e44_5331;
 
@@ -321,6 +322,15 @@ impl Default for CanonicalEndpointBloom {
 }
 
 impl CanonicalEndpointBloom {
+    /// Zero-allocation placeholder returned when a descriptor seek skips
+    /// loading blooms. Callers must not consult it for pruning or persist it.
+    fn placeholder() -> Self {
+        Self {
+            words: Box::default(),
+            hash_count: 0,
+        }
+    }
+
     fn from_keys(keys: &[u64]) -> Self {
         if keys.is_empty() {
             return Self::default();
@@ -478,10 +488,14 @@ pub struct CanonicalSegmentDescriptor {
 
 impl CanonicalSegmentDescriptor {
     pub fn descriptor_tree_key(&self) -> Vec<u8> {
-        let mut key = Vec::with_capacity(17);
-        key.push(self.kind.tag());
-        key.extend_from_slice(&self.max_record_id.to_be_bytes());
-        key.extend_from_slice(&self.segment_id.to_be_bytes());
+        self.descriptor_tree_key_bytes().to_vec()
+    }
+
+    pub(crate) fn descriptor_tree_key_bytes(&self) -> [u8; DESCRIPTOR_KEY_BYTES] {
+        let mut key = [0u8; DESCRIPTOR_KEY_BYTES];
+        key[0] = self.kind.tag();
+        key[1..9].copy_from_slice(&self.max_record_id.to_be_bytes());
+        key[9..17].copy_from_slice(&self.segment_id.to_be_bytes());
         key
     }
 
@@ -551,7 +565,7 @@ impl CanonicalSegmentDescriptor {
                 CanonicalEndpointBloom::decode_descriptor_bytes(encoded)
             } else {
                 CanonicalEndpointBloom::validate_descriptor_bytes(encoded)
-                    .map(|_| CanonicalEndpointBloom::default())
+                    .map(|_| CanonicalEndpointBloom::placeholder())
             }
         };
         if encoded.len() >= 8 && &encoded[..8] != DESCRIPTOR_VALUE_MAGIC {
@@ -565,7 +579,7 @@ impl CanonicalSegmentDescriptor {
                 "canonical descriptor tree entry has an invalid header".to_string(),
             ));
         }
-        if key.len() != 17 || encoded.len() < DESCRIPTOR_VALUE_FIXED_BYTES {
+        if key.len() != DESCRIPTOR_KEY_BYTES || encoded.len() < DESCRIPTOR_VALUE_FIXED_BYTES {
             return Err(CanonicalSegmentError::Corrupt(
                 "canonical descriptor tree entry has an invalid length".to_string(),
             ));
@@ -623,7 +637,7 @@ impl CanonicalSegmentDescriptor {
             node_label_bloom: bloom(&encoded[property_end..label_end])?,
         };
         descriptor.validate_identity()?;
-        if key != descriptor.descriptor_tree_key() {
+        if key != descriptor.descriptor_tree_key_bytes().as_slice() {
             return Err(CanonicalSegmentError::Corrupt(
                 "canonical descriptor tree key does not match its value".to_string(),
             ));
@@ -9235,5 +9249,90 @@ mod tests {
         ));
 
         remove_fixture(&path, ManifestGeneration(1));
+    }
+
+    #[test]
+    fn descriptor_tree_key_bytes_and_placeholder_bloom_decode_without_heap_allocations() {
+        let descriptor = CanonicalSegmentDescriptor {
+            segment_id: 42,
+            kind: CanonicalSegmentKind::Relationships,
+            offset: 24,
+            length: NonZeroU64::new(128).unwrap(),
+            content_digest: ContentDigest(0x1234_5678),
+            min_record_id: 10,
+            max_record_id: 99,
+            record_count: 17,
+            source_endpoint_bloom: CanonicalEndpointBloom::from_keys(&[1, 2, 3]),
+            target_endpoint_bloom: CanonicalEndpointBloom::from_keys(&[4, 5, 6]),
+            node_property_bloom: CanonicalEndpointBloom::default(),
+            node_label_bloom: CanonicalEndpointBloom::default(),
+        };
+        let key_bytes = descriptor.descriptor_tree_key_bytes();
+        assert_eq!(
+            key_bytes.as_slice(),
+            descriptor.descriptor_tree_key().as_slice()
+        );
+
+        let node_desc = CanonicalSegmentDescriptor {
+            kind: CanonicalSegmentKind::Nodes,
+            ..descriptor.clone()
+        };
+        assert_eq!(
+            node_desc.descriptor_tree_key_bytes().as_slice(),
+            node_desc.descriptor_tree_key().as_slice()
+        );
+
+        let encoded = descriptor.encode_descriptor_tree_value().unwrap();
+        let full = CanonicalSegmentDescriptor::decode_descriptor_tree_entry_selected(
+            &key_bytes, &encoded, true,
+        )
+        .unwrap();
+        assert_eq!(full, descriptor);
+
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        let shallow = CanonicalSegmentDescriptor::decode_descriptor_tree_entry_selected(
+            &key_bytes, &encoded, false,
+        )
+        .unwrap();
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 0,
+            "shallow descriptor decode allocated on heap: {stats:?}"
+        );
+        assert_eq!(shallow.segment_id, descriptor.segment_id);
+        assert_eq!(shallow.kind, descriptor.kind);
+        assert_eq!(shallow.offset, descriptor.offset);
+        assert_eq!(shallow.length, descriptor.length);
+        assert_eq!(shallow.content_digest, descriptor.content_digest);
+        assert_eq!(shallow.min_record_id, descriptor.min_record_id);
+        assert_eq!(shallow.max_record_id, descriptor.max_record_id);
+        assert_eq!(shallow.record_count, descriptor.record_count);
+        assert_eq!(shallow.source_endpoint_bloom.bit_len(), 0);
+        assert_eq!(
+            shallow
+                .source_endpoint_bloom
+                .estimated_false_positive_rate(),
+            0.0
+        );
+        assert!(shallow.source_endpoint_bloom.might_contain(123));
+
+        // Mismatched key and corrupt bloom header still fail closed.
+        let mut wrong_key = key_bytes;
+        wrong_key[16] ^= 1;
+        assert!(
+            CanonicalSegmentDescriptor::decode_descriptor_tree_entry_selected(
+                &wrong_key, &encoded, false
+            )
+            .is_err()
+        );
+
+        let mut bad_bloom = encoded;
+        bad_bloom[DESCRIPTOR_VALUE_FIXED_BYTES] = 0; // hash_count == 0
+        assert!(
+            CanonicalSegmentDescriptor::decode_descriptor_tree_entry_selected(
+                &key_bytes, &bad_bloom, false
+            )
+            .is_err()
+        );
     }
 }
