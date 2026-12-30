@@ -802,16 +802,27 @@ impl ProjectedGraph {
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<Vec<HierarchicalCommunityAssignment>> {
         options.validate()?;
-        let source = ResidentEdgeSource {
-            graph: self,
-            materialized: if self.layout == ProjectionLayout::Undirected {
-                None
-            } else {
-                Some(self.undirected_adjacency(task_context)?)
-            },
+        if !self.nodes_sorted {
+            return Err(HawDBError::Execution(
+                "streaming analytics requires strictly ordered unique node IDs".into(),
+            ));
+        }
+        let materialized = if self.layout == ProjectionLayout::Undirected {
+            None
+        } else {
+            Some(self.undirected_adjacency(task_context)?)
         };
-        StreamingGraph::new(&source, self.nodes.clone(), true)?
-            .louvain_procedure(options, task_context)
+        let (offsets, neighbors) = match &materialized {
+            Some(csr) => (csr.offsets.as_slice(), csr.neighbors.as_slice()),
+            None => (self.offsets.as_slice(), self.targets.as_slice()),
+        };
+        streaming::resident_louvain_procedure(
+            &self.nodes,
+            offsets,
+            neighbors,
+            options,
+            task_context,
+        )
     }
 
     pub fn louvain_procedure_memory_estimate(
@@ -1179,32 +1190,6 @@ impl ProjectedGraph {
         materialized
             .expect("directed projection requires an undirected view")
             .row(index)
-    }
-}
-
-struct ResidentEdgeSource<'a> {
-    graph: &'a ProjectedGraph,
-    materialized: Option<UndirectedCsr>,
-}
-
-impl AnalyticsEdgeSource for ResidentEdgeSource<'_> {
-    fn visit_neighbors(
-        &self,
-        node: NodeId,
-        _undirected: bool,
-        visitor: &mut dyn FnMut(NodeId) -> Result<()>,
-    ) -> Result<()> {
-        let index =
-            self.graph.nodes.binary_search(&node).map_err(|_| {
-                HawDBError::Execution("resident analytics lost node identity".into())
-            })?;
-        for &target in self
-            .graph
-            .undirected_neighbor_indexes(index, self.materialized.as_ref())
-        {
-            visitor(self.graph.nodes[target])?;
-        }
-        Ok(())
     }
 }
 
@@ -2451,6 +2436,142 @@ mod tests {
                 "loopless layout mismatch for {layout:?}"
             );
         }
+    }
+
+    #[test]
+    fn resident_louvain_procedure_matches_streaming_graph_bit_exact() {
+        struct GraphEdges<'a> {
+            graph: &'a ProjectedGraph,
+            undirected_csr: Option<super::UndirectedCsr>,
+        }
+        impl super::AnalyticsEdgeSource for GraphEdges<'_> {
+            fn visit_neighbors(
+                &self,
+                node: NodeId,
+                _undirected: bool,
+                visitor: &mut dyn FnMut(NodeId) -> Result<(), hawdb_core::HawDBError>,
+            ) -> Result<(), hawdb_core::HawDBError> {
+                let idx = self.graph.nodes.binary_search(&node).unwrap();
+                for &target in self
+                    .graph
+                    .undirected_neighbor_indexes(idx, self.undirected_csr.as_ref())
+                {
+                    visitor(self.graph.nodes[target])?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let mut ids = Vec::new();
+        // 15 nodes: two cliques connected by bridges, a self-loop, plus two isolated nodes.
+        for i in 0..15_i64 {
+            ids.push(
+                store
+                    .create_node(&mut catalog, "N", properties(&[("id", i)]))
+                    .unwrap(),
+            );
+        }
+        let edges = [
+            (0, 1),
+            (1, 2),
+            (2, 0),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 3),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 6),
+            (0, 0), // self-loop (weight 2.0 on Undirected layout)
+            (9, 10),
+            (10, 11),
+            (11, 9),
+            (11, 12), // disconnected component; 13 & 14 isolated
+        ];
+        for (a, b) in edges {
+            store
+                .create_relationship(&mut catalog, ids[a], ids[b], "R", BTreeMap::new())
+                .unwrap();
+        }
+        for layout in [
+            ProjectionLayout::Undirected,
+            ProjectionLayout::Outgoing,
+            ProjectionLayout::Bidirectional,
+            ProjectionLayout::Incoming,
+        ] {
+            let graph = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &store,
+                None,
+                |_| true,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap();
+            let oracle_source = GraphEdges {
+                graph: &graph,
+                undirected_csr: (layout != ProjectionLayout::Undirected)
+                    .then(|| graph.undirected_adjacency(None).unwrap()),
+            };
+            for hierarchy in [false, true] {
+                for resolution in [0.5, 0.8, 1.0, 1.5] {
+                    let options = LouvainProcedureOptions {
+                        max_iterations: 10,
+                        max_levels: 5,
+                        resolution,
+                        hierarchy,
+                    };
+                    let got = graph.louvain_procedure_with_context(options, None).unwrap();
+                    let expected =
+                        super::StreamingGraph::new(&oracle_source, graph.nodes.clone(), true)
+                            .unwrap()
+                            .louvain_procedure(options, None)
+                            .unwrap();
+                    assert_eq!(
+                        got, expected,
+                        "mismatch for layout={layout:?} hierarchy={hierarchy} resolution={resolution}"
+                    );
+                }
+            }
+        }
+        // Unsorted nodes must still return the exact same error as StreamingGraph::new.
+        let unsorted = ProjectedGraph::from_parts(
+            vec![NodeId(2), NodeId(1)],
+            vec![0, 1, 2],
+            vec![1, 0],
+            vec![0, 1, 2],
+            vec![1, 0],
+        )
+        .unwrap();
+        let err = unsorted
+            .louvain_procedure_with_context(LouvainProcedureOptions::default(), None)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("streaming analytics requires strictly ordered unique node IDs"),
+            "unexpected error: {err}"
+        );
+        // Runtime cancellation checkpoint must still fire on the resident path.
+        let cancellation = hawdb_core::RuntimeCancellationToken::new();
+        cancellation.cancel();
+        let context = hawdb_core::RuntimeTaskContext::new(cancellation, None);
+        let graph = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+            &store,
+            None,
+            |_| true,
+            ProjectionLayout::Undirected,
+            ProjectionMemoryBudget::unlimited(),
+        )
+        .unwrap();
+        let cancelled = graph
+            .louvain_procedure_with_context(LouvainProcedureOptions::default(), Some(&context))
+            .unwrap_err();
+        assert!(
+            matches!(cancelled, hawdb_core::HawDBError::RuntimeTaskStopped(_)),
+            "expected RuntimeTaskStopped, got {cancelled:?}"
+        );
     }
 
     fn properties(values: &[(&str, i64)]) -> BTreeMap<String, Value> {
