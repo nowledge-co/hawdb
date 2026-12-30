@@ -48,15 +48,19 @@ pub(super) fn encode(
         labels,
         properties,
     } = source;
+    let reused = plan.reused_output.take();
     let state = &mut plan.body;
     if state.finished {
+        drop(reused);
         return Err(CanonicalSegmentError::Corrupt(
             "record body already consumed".into(),
         ));
     }
     if state.output.is_none() {
-        state.output = Some(allocate(length, config, work)?);
+        state.output = Some(allocate_or_reuse(length, config, reused, work)?);
         work.checkpoint()?;
+    } else if let Some(bytes) = reused {
+        drop(bytes);
     }
     loop {
         work.checkpoint()?;

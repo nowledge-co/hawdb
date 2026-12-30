@@ -113,6 +113,8 @@ pub(in crate::canonical) fn relationship_with_preparation(
 pub(super) const MAX_REUSED_PROPERTY_KEY_BYTES: usize = 4 * 1024;
 /// Upper bound on reused property-id vector entries retained across records.
 pub(super) const MAX_REUSED_PROPERTY_IDS: usize = 256;
+/// Upper bound on reused record-body scratch bytes retained across records.
+pub(super) const MAX_REUSED_RECORD_BODY_BYTES: usize = 4 * 1024;
 
 pub(in crate::canonical) struct Planning {
     source: usize,
@@ -128,13 +130,31 @@ pub(in crate::canonical) struct Planning {
     /// A record larger than one segment had its memory admitted (#2081).
     oversized_admitted: bool,
     body: body::Progress,
+    /// Bounded admitted record-body buffer recycled across records (#2161).
+    reused_output: Option<CheckpointBytes>,
     allocation: crate::background::CheckpointDecodeContext,
 }
 
 impl Planning {
+    /// Recycles a completed record-body buffer when its capacity fits within
+    /// [`MAX_REUSED_RECORD_BODY_BYTES`]; oversized buffers release immediately.
+    pub(super) fn recycle_output(&mut self, mut bytes: CheckpointBytes) {
+        if bytes.capacity() <= MAX_REUSED_RECORD_BODY_BYTES {
+            bytes.clear();
+            self.reused_output = Some(bytes);
+        } else {
+            drop(bytes);
+        }
+    }
+
+    /// Drops any retained record-body buffer and its memory permit.
+    pub(super) fn release_reused_output(&mut self) {
+        self.reused_output = None;
+    }
+
     /// Clears per-record cursor state while keeping bounded admitted scratch
-    /// buffers (`previous_property`, `current_property`, `ids`) for the next
-    /// record. Oversized buffers release their backing before their permit.
+    /// buffers (`previous_property`, `current_property`, `ids`, `reused_output`)
+    /// for the next record. Oversized buffers release before their permit.
     pub(super) fn reset_for_next_record(&mut self) {
         self.source = 0;
         self.property_count = 0;
@@ -224,6 +244,7 @@ fn length(
         complete: false,
         oversized_admitted: false,
         body: body::Progress::default(),
+        reused_output: None,
         allocation: crate::background::CheckpointDecodeContext {
             work: work.clone(),
             memory: RefCell::default(),
@@ -354,24 +375,37 @@ fn source_error(error: hawdb_core::HawDBError) -> CanonicalSegmentError {
     CanonicalSegmentError::Corrupt(error.to_string())
 }
 
-fn allocate(
+fn allocate_or_reuse(
     length: u64,
     config: CanonicalSegmentConfig,
+    reused: Option<CheckpointBytes>,
     work: &CheckpointWorkContext,
 ) -> Result<CheckpointBytes, CanonicalSegmentError> {
     let record_bytes = length.saturating_add(12);
     if record_bytes > config.max_record_bytes.get() {
+        drop(reused);
         return Err(CanonicalSegmentError::RecordTooLarge {
             record_bytes,
             max_bytes: config.max_record_bytes.get(),
         });
     }
-    let capacity = usize::try_from(length).map_err(|_| {
-        CanonicalSegmentError::Work(work.record_failure(CheckpointWorkError::Allocation {
-            bytes: length,
-            reason: "canonical record capacity exceeds usize".into(),
-        }))
-    })?;
+    let Ok(capacity) = usize::try_from(length) else {
+        drop(reused);
+        return Err(CanonicalSegmentError::Work(work.record_failure(
+            CheckpointWorkError::Allocation {
+                bytes: length,
+                reason: "canonical record capacity exceeds usize".into(),
+            },
+        )));
+    };
+    if let Some(mut bytes) = reused {
+        if bytes.capacity() >= capacity {
+            bytes.clear();
+            return Ok(bytes);
+        }
+        // Release the smaller buffer and its permit before reserving the larger one.
+        drop(bytes);
+    }
     CheckpointBytes::new_retained(capacity, work).map_err(CanonicalSegmentError::Work)
 }
 
