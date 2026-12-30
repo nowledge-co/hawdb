@@ -15,9 +15,9 @@
 use super::expression::resolve_column;
 use super::{
     bound_row_resident_bytes, null_extended_tree_row, predicate_truth,
-    relational_key_resident_bytes, visit_prepared_physical_join_plan_node, BTreeSet, Binding,
-    BoundRow, HawDBError, OperatorMemoryTracker, QueryMemoryClass, RelationalJoinAccess,
-    RelationalKey, RelationalOperatorId, RelationalPhysicalAccess, RelationalPhysicalJoinNode,
+    relational_key_resident_bytes, visit_prepared_physical_join_plan_node, Binding, BoundRow,
+    HawDBError, OperatorMemoryTracker, QueryMemoryClass, RelationalJoinAccess, RelationalKey,
+    RelationalOperatorId, RelationalPhysicalAccess, RelationalPhysicalJoinNode,
     RelationalPhysicalOutputSchema, RelationalPhysicalRelation, RelationalRowSource,
     RelationalState, RelationalTableSchema, Result, SqlColumnRef, SqlJoinKind, SqlPredicate,
 };
@@ -284,6 +284,45 @@ struct BatchedIndexFlushSpec<'a, 'b> {
     right: &'a RelationalPhysicalJoinNode,
     null_right: Option<&'b BoundRow<'a>>,
     output_schema: &'b RelationalPhysicalOutputSchema,
+    right_meta: &'a super::BindingMeta<'a>,
+    bound_pushed: Option<&'b [crate::predicate::BoundStreamingPredicate]>,
+}
+
+fn filter_and_admit_right_row<'a>(
+    row_source: RelationalRowSource<'a>,
+    right_relation: &RelationalPhysicalRelation,
+    right_meta: &'a super::BindingMeta<'a>,
+    bound_pushed: Option<&[crate::predicate::BoundStreamingPredicate]>,
+    parameters: &[hawdb_core::Value],
+    batch_tracker: &mut OperatorMemoryTracker,
+    batch_payload_bytes: std::num::NonZeroUsize,
+) -> Result<Option<BoundRow<'a>>> {
+    if let Some(pushed) = bound_pushed {
+        for predicate in pushed {
+            if predicate
+                .truth_with(&|ordinal| row_source.value(ordinal).map(RelationalValue::as_ref))?
+                != Some(true)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let bound = BoundRow::single(Binding::new(right_meta, Some(row_source)));
+    if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
+        for predicate in &right_relation.pushed_predicates {
+            if predicate_truth(predicate, &bound, parameters)? != Some(true) {
+                return Ok(None);
+            }
+        }
+    }
+    let bytes = bound_row_resident_bytes(&bound);
+    if batch_tracker.would_exceed(bytes) {
+        return Err(HawDBError::Execution(format!(
+            "RelationalBatchedIndexJoin cache exceeds batch_payload_bytes {batch_payload_bytes}"
+        )));
+    }
+    batch_tracker.try_charge(bytes)?;
+    Ok(Some(bound))
 }
 
 fn flush_batched_index_join_rows<'a>(
@@ -307,12 +346,13 @@ fn flush_batched_index_join_rows<'a>(
         right,
         null_right,
         output_schema,
+        right_meta,
+        bound_pushed,
     } = spec;
     let super::PhysicalJoinTreeContext {
         parameters,
         state,
         execution,
-        binding_metas,
         pipeline,
         index_runtime,
         row_runtime,
@@ -392,131 +432,71 @@ fn flush_batched_index_join_rows<'a>(
         )?;
     }
 
-    let index_primary_keys;
-    let point_keys: &[RelationalKey] = if is_primary_key {
-        unique_keys
-    } else {
-        index_primary_keys = locators_by_key_id
-            .iter()
-            .flatten()
-            .map(|locator| locator.primary_key.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        index_primary_keys.as_slice()
-    };
-    let read_rows = (!access.descriptor.covering)
-        .then(|| row_runtime.read_points(&right_relation.table, point_keys))
-        .transpose()?;
-    let schema = state.table_schema(&right_relation.table).ok_or_else(|| {
-        HawDBError::Semantic(format!("unknown relational table {}", right_relation.table))
-    })?;
-    right_relation
-        .output_schema
-        .ensure_matches(std::iter::once(
-            crate::physical_plan::RelationalPhysicalOutputBindingRef {
-                binding: right_relation.binding,
-                table: right_relation.table.as_str(),
-                qualifier: right_relation.qualifier.as_str(),
-            },
-        ))?;
-    let predicate_account = execution.memory_ledger.account_static(
-        QueryMemoryClass::BlockingState,
-        "StreamingPredicate IN set",
-        execution.memory_ledger.query_budget_bytes(),
-    );
-    let bound_pushed = right_relation
-        .pushed_predicates
-        .iter()
-        .map(|predicate| {
-            crate::predicate::BoundStreamingPredicate::bind_with_memory_account(
-                predicate,
-                parameters,
-                schema,
-                &right_relation.table,
-                &right_relation.qualifier,
-                Some(&predicate_account),
-            )
-        })
-        .collect::<Result<Vec<_>>>()
-        .ok();
-    let right_meta = binding_metas.get(right_relation.binding).ok_or_else(|| {
-        HawDBError::Execution(format!(
-            "binding metadata missing for relation {}",
-            right_relation.qualifier
-        ))
-    })?;
-    let mut candidates: Vec<Vec<BoundRow<'a>>> =
-        (0..unique_keys.len()).map(|_| Vec::new()).collect();
-    let mut locators_iter = locators_by_key_id.into_iter();
-    for key_id in 0..unique_keys.len() {
-        let locators = locators_iter.next().unwrap_or_default();
-        let rows = if is_primary_key {
-            let row = match &read_rows {
-                Some(read_rows) => read_rows.get(&unique_keys[key_id]).cloned(),
-                None => {
-                    return Err(HawDBError::StorageIntegrity(format!(
-                        "relational primary-key probe on table {} cannot claim secondary-index coverage",
-                        right_relation.table
-                    )));
-                }
+    let mut pk_candidates: Vec<Option<BoundRow<'a>>> = Vec::new();
+    let mut secondary_rows: Vec<BoundRow<'a>> = Vec::new();
+    let mut secondary_offsets: Vec<usize> = Vec::new();
+    if is_primary_key {
+        if access.descriptor.covering {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "relational primary-key probe on table {} cannot claim secondary-index coverage",
+                right_relation.table
+            )));
+        }
+        let mut read_sources =
+            row_runtime.read_points_sources(&right_relation.table, unique_keys, sorted_key_ids)?;
+        pk_candidates = (0..unique_keys.len()).map(|_| None).collect();
+        for (slot, source) in pk_candidates.iter_mut().zip(read_sources.iter_mut()) {
+            let Some(row_source) = source.take() else {
+                continue;
             };
-            let mut single = Vec::with_capacity(usize::from(row.is_some()));
-            if let Some(row) = row {
-                if let Some(pushed) = bound_pushed.as_deref() {
-                    let row_ref = row.as_ref();
-                    let mut keep = true;
-                    for predicate in pushed {
-                        if predicate.truth_with(&|ordinal| row_ref.value(ordinal))? != Some(true) {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if !keep {
-                        candidates[key_id] = single;
-                        continue;
-                    }
-                }
-                let bound = BoundRow::single(Binding::new(
-                    right_meta,
-                    Some(RelationalRowSource::Owned(row)),
-                ));
-                if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
-                    let mut keep = true;
-                    for predicate in &right_relation.pushed_predicates {
-                        if predicate_truth(predicate, &bound, parameters)? != Some(true) {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if !keep {
-                        candidates[key_id] = single;
-                        continue;
-                    }
-                }
-                let bytes = bound_row_resident_bytes(&bound);
-                if batch_tracker.would_exceed(bytes) {
-                    return Err(HawDBError::Execution(format!(
-                        "RelationalBatchedIndexJoin cache exceeds batch_payload_bytes {}",
-                        execution.memory.batch_payload_bytes
-                    )));
-                }
-                batch_tracker.try_charge(bytes)?;
-                single.push(bound);
+            *slot = filter_and_admit_right_row(
+                row_source,
+                right_relation,
+                right_meta,
+                bound_pushed,
+                parameters,
+                batch_tracker,
+                execution.memory.batch_payload_bytes,
+            )?;
+        }
+    } else {
+        let mut index_primary_keys = Vec::new();
+        let mut read_sources = None;
+        if !access.descriptor.covering {
+            let total_locators = locators_by_key_id.iter().map(Vec::len).sum();
+            index_primary_keys.reserve(total_locators);
+            for locator in locators_by_key_id.iter().flatten() {
+                index_primary_keys.push(locator.primary_key.clone());
             }
-            single
-        } else {
-            let mut multi = Vec::with_capacity(locators.len());
+            index_primary_keys.sort_unstable();
+            index_primary_keys.dedup();
+            let index_sorted_ids: Vec<usize> = (0..index_primary_keys.len()).collect();
+            read_sources = Some(row_runtime.read_points_sources(
+                &right_relation.table,
+                &index_primary_keys,
+                &index_sorted_ids,
+            )?);
+        }
+        secondary_offsets = Vec::with_capacity(unique_keys.len() + 1);
+        secondary_offsets.push(0);
+        let total_locators = locators_by_key_id.iter().map(Vec::len).sum();
+        secondary_rows.reserve(total_locators);
+        for locators in locators_by_key_id {
             for locator in locators {
-                let row = match (&locator.index_key, &read_rows) {
-                    (Some(index_key), None) => row_runtime.read_index_covered(
-                        &right_relation.table,
-                        &access.descriptor.name,
-                        &access.descriptor.index_columns,
-                        index_key,
-                        &locator.primary_key,
-                    )?,
-                    (_, Some(read_rows)) => read_rows.get(&locator.primary_key).cloned(),
+                let row_source = match (&locator.index_key, &read_sources) {
+                    (Some(index_key), None) => row_runtime
+                        .read_index_covered(
+                            &right_relation.table,
+                            &access.descriptor.name,
+                            &access.descriptor.index_columns,
+                            index_key,
+                            &locator.primary_key,
+                        )?
+                        .map(RelationalRowSource::Owned),
+                    (_, Some(sources)) => index_primary_keys
+                        .binary_search(&locator.primary_key)
+                        .ok()
+                        .and_then(|idx| sources[idx].clone()),
                     (None, None) => {
                         return Err(HawDBError::StorageIntegrity(format!(
                             "relational primary-key probe on table {} cannot claim secondary-index coverage",
@@ -524,54 +504,26 @@ fn flush_batched_index_join_rows<'a>(
                         )));
                     }
                 };
-                let Some(row) = row else {
+                let Some(row_source) = row_source else {
                     return Err(HawDBError::StorageIntegrity(format!(
                         "relational index probe on table {} points to missing or non-coverable row {:?}",
                         right_relation.table, locator.primary_key
                     )));
                 };
-                if let Some(pushed) = bound_pushed.as_deref() {
-                    let row_ref = row.as_ref();
-                    let mut keep = true;
-                    for predicate in pushed {
-                        if predicate.truth_with(&|ordinal| row_ref.value(ordinal))? != Some(true) {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if !keep {
-                        continue;
-                    }
-                }
-                let bound = BoundRow::single(Binding::new(
+                if let Some(bound) = filter_and_admit_right_row(
+                    row_source,
+                    right_relation,
                     right_meta,
-                    Some(RelationalRowSource::Owned(row)),
-                ));
-                if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
-                    let mut keep = true;
-                    for predicate in &right_relation.pushed_predicates {
-                        if predicate_truth(predicate, &bound, parameters)? != Some(true) {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if !keep {
-                        continue;
-                    }
+                    bound_pushed,
+                    parameters,
+                    batch_tracker,
+                    execution.memory.batch_payload_bytes,
+                )? {
+                    secondary_rows.push(bound);
                 }
-                let bytes = bound_row_resident_bytes(&bound);
-                if batch_tracker.would_exceed(bytes) {
-                    return Err(HawDBError::Execution(format!(
-                        "RelationalBatchedIndexJoin cache exceeds batch_payload_bytes {}",
-                        execution.memory.batch_payload_bytes
-                    )));
-                }
-                batch_tracker.try_charge(bytes)?;
-                multi.push(bound);
             }
-            multi
-        };
-        candidates[key_id] = rows;
+            secondary_offsets.push(secondary_rows.len());
+        }
     }
 
     for (left_row, probe_key_id) in batch {
@@ -596,9 +548,29 @@ fn flush_batched_index_join_rows<'a>(
         };
 
         let mut matched = false;
-        let rows = candidates.get(probe_key_id).ok_or_else(|| {
-            HawDBError::Execution("batched index join lost a probe cache entry".to_string())
-        })?;
+        let rows: &[BoundRow<'a>] = if is_primary_key {
+            match pk_candidates.get(probe_key_id) {
+                Some(Some(row)) => std::slice::from_ref(row),
+                Some(None) => &[],
+                None => {
+                    return Err(HawDBError::Execution(
+                        "batched index join lost a probe cache entry".to_string(),
+                    ));
+                }
+            }
+        } else {
+            let Some(&start) = secondary_offsets.get(probe_key_id) else {
+                return Err(HawDBError::Execution(
+                    "batched index join lost a probe cache entry".to_string(),
+                ));
+            };
+            let Some(&end) = secondary_offsets.get(probe_key_id + 1) else {
+                return Err(HawDBError::Execution(
+                    "batched index join lost a probe cache entry".to_string(),
+                ));
+            };
+            &secondary_rows[start..end]
+        };
         for right_row in rows {
             pipeline.borrow_mut().account_candidate_work()?;
             let mut combined = left_row.clone();
@@ -658,6 +630,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
         output_schema,
     } = spec;
     let super::PhysicalJoinTreeContext {
+        parameters,
         state,
         execution,
         binding_metas,
@@ -669,6 +642,50 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
         ));
     };
     let probe_columns = PreparedProbeColumns::new(state, right_relation)?;
+    let schema = state.table_schema(&right_relation.table).ok_or_else(|| {
+        HawDBError::Semantic(format!("unknown relational table {}", right_relation.table))
+    })?;
+    right_relation
+        .output_schema
+        .ensure_matches(std::iter::once(
+            crate::physical_plan::RelationalPhysicalOutputBindingRef {
+                binding: right_relation.binding,
+                table: right_relation.table.as_str(),
+                qualifier: right_relation.qualifier.as_str(),
+            },
+        ))?;
+    let predicate_account = (!right_relation.pushed_predicates.is_empty()).then(|| {
+        execution.memory_ledger.account_static(
+            QueryMemoryClass::BlockingState,
+            "StreamingPredicate IN set",
+            execution.memory_ledger.query_budget_bytes(),
+        )
+    });
+    let bound_pushed = if right_relation.pushed_predicates.is_empty() {
+        Some(Vec::new())
+    } else {
+        right_relation
+            .pushed_predicates
+            .iter()
+            .map(|predicate| {
+                crate::predicate::BoundStreamingPredicate::bind_with_memory_account(
+                    predicate,
+                    parameters,
+                    schema,
+                    &right_relation.table,
+                    &right_relation.qualifier,
+                    predicate_account.as_ref(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()
+            .ok()
+    };
+    let right_meta = binding_metas.get(right_relation.binding).ok_or_else(|| {
+        HawDBError::Execution(format!(
+            "binding metadata missing for relation {}",
+            right_relation.qualifier
+        ))
+    })?;
     let null_right = (kind == SqlJoinKind::Left)
         .then(|| null_extended_tree_row(right, state, binding_metas))
         .transpose()?;
@@ -679,6 +696,8 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
         right,
         null_right: null_right.as_ref(),
         output_schema,
+        right_meta,
+        bound_pushed: bound_pushed.as_deref(),
     };
     let mut batch: Vec<(BoundRow<'a>, Option<usize>)> = Vec::new();
     let mut unique_keys: Vec<RelationalKey> = Vec::new();
@@ -696,24 +715,21 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
         visit_prepared_physical_join_plan_node(left, outer, context, &mut |left_row| {
             let base_bytes = bound_row_resident_bytes(&left_row)
                 .saturating_add(std::mem::size_of::<(BoundRow<'_>, Option<usize>)>());
-            let row_entry = {
-                let probe_key = probe_columns.resolve(&left_row)?;
-                match probe_key {
-                    None => (None, base_bytes, None),
-                    Some(key) => match sorted_key_ids
-                        .binary_search_by(|&id| key.cmp_owned(&unique_keys[id]).reverse())
-                    {
-                        Ok(pos) => (Some(sorted_key_ids[pos]), base_bytes, None),
-                        Err(insert_pos) => {
-                            let key_bytes = key
-                                .estimated_memory_bytes()
-                                .saturating_add(std::mem::size_of::<usize>());
-                            (None, base_bytes.saturating_add(key_bytes), Some(insert_pos))
-                        }
-                    },
-                }
+            let probe_key = probe_columns.resolve(&left_row)?;
+            let (mut probe_key_id, mut row_bytes, mut insert_pos) = match probe_key.as_ref() {
+                None => (None, base_bytes, None),
+                Some(key) => match sorted_key_ids
+                    .binary_search_by(|&id| key.cmp_owned(&unique_keys[id]).reverse())
+                {
+                    Ok(pos) => (Some(sorted_key_ids[pos]), base_bytes, None),
+                    Err(insert_pos) => {
+                        let key_bytes = key
+                            .estimated_memory_bytes()
+                            .saturating_add(std::mem::size_of::<usize>());
+                        (None, base_bytes.saturating_add(key_bytes), Some(insert_pos))
+                    }
+                },
             };
-            let (mut probe_key_id, mut row_bytes, mut insert_pos) = row_entry;
             if batch_tracker.would_exceed(row_bytes) {
                 if batch.is_empty() {
                     return Err(HawDBError::Execution(format!(
@@ -739,8 +755,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                 }
                 // After flush cleared `unique_keys`, any non-null key must be
                 // re-inserted as key_id 0 with its key memory accounted for.
-                let refreshed = probe_columns.resolve(&left_row)?;
-                if let Some(key) = refreshed {
+                if let Some(key) = probe_key.as_ref() {
                     let key_bytes = key
                         .estimated_memory_bytes()
                         .saturating_add(std::mem::size_of::<usize>());
@@ -763,8 +778,8 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
             let final_key_id = match (probe_key_id, insert_pos) {
                 (Some(id), _) => Some(id),
                 (None, Some(pos)) => {
-                    let key = probe_columns
-                        .resolve(&left_row)?
+                    let key = probe_key
+                        .as_ref()
                         .expect("non-null probe key already resolved");
                     let new_id = unique_keys.len();
                     unique_keys.push(key.to_owned_key());
@@ -773,6 +788,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                 }
                 (None, None) => None,
             };
+            drop(probe_key);
             batch.push((left_row, final_key_id));
             if batch.len() == execution.memory.batch_rows.get() {
                 fully_consumed = flush_batched_index_join_rows(
@@ -1327,5 +1343,120 @@ mod tests {
             coerced,
             RelationalKey(vec![RelationalValue::Decimal(7i64.into())])
         );
+    }
+
+    #[test]
+    fn read_points_sources_borrows_memory_dedups_and_falls_back_on_overflow() {
+        let big = "overflow-".repeat(2048);
+        let state = exec_ddl(
+            RelationalState::default(),
+            &[
+                "CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+                "INSERT INTO docs (id, body) VALUES (1, 'short-1'), (2, 'short-2')",
+                &format!("INSERT INTO docs (id, body) VALUES (3, '{big}')"),
+            ],
+        );
+        let fields = crate::field_plan::RelationalFieldPlan::all_columns("docs", 2);
+        let task = hawdb_core::RuntimeTaskContext::default();
+        let runtime = crate::row_runtime::RelationalRowRuntime::new(
+            &state,
+            None,
+            None,
+            fields,
+            Default::default(),
+            Default::default(),
+            &task,
+        );
+        let k1 = RelationalKey(vec![RelationalValue::BigInt(1)]);
+        let k2 = RelationalKey(vec![RelationalValue::BigInt(2)]);
+        let k3 = RelationalKey(vec![RelationalValue::BigInt(3)]);
+        let k_missing = RelationalKey(vec![RelationalValue::BigInt(99)]);
+        let keys = vec![k3.clone(), k1.clone(), k_missing, k1.clone(), k2];
+        let mut sorted_ids: Vec<usize> = (0..keys.len()).collect();
+        sorted_ids.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+
+        let sources = runtime
+            .read_points_sources("docs", &keys, &sorted_ids)
+            .expect("read_points_sources");
+        assert_eq!(sources.len(), 5);
+        // k3 (overflow) falls back to Owned with hydrated value.
+        let s3 = sources[0].as_ref().expect("k3 present");
+        assert!(!s3.is_borrowed_memory());
+        assert_eq!(s3.value(1).unwrap(), &RelationalValue::Text(big));
+        // k1 (appears twice) is BorrowedMemory at both input positions.
+        let s1a = sources[1].as_ref().expect("k1a present");
+        let s1b = sources[3].as_ref().expect("k1b present");
+        assert!(s1a.is_borrowed_memory());
+        assert!(s1b.is_borrowed_memory());
+        assert_eq!(
+            s1a.value(1).unwrap(),
+            &RelationalValue::Text("short-1".into())
+        );
+        assert_eq!(
+            s1b.value(1).unwrap(),
+            &RelationalValue::Text("short-1".into())
+        );
+        assert_eq!(
+            s1a.resident_bytes(),
+            s1a.clone().into_owned().resident_bytes()
+        );
+        // Missing key stays None.
+        assert!(sources[2].is_none());
+        // k2 is BorrowedMemory.
+        let s2 = sources[4].as_ref().expect("k2 present");
+        assert!(s2.is_borrowed_memory());
+        assert_eq!(
+            s2.value(1).unwrap(),
+            &RelationalValue::Text("short-2".into())
+        );
+        assert_eq!(runtime.evidence().rows_visited, 3);
+    }
+
+    #[test]
+    fn batched_index_join_secondary_covering_and_overflow_fallback() {
+        let big = "payload-".repeat(2048);
+        let state = exec_ddl(
+            RelationalState::default(),
+            &[
+                "CREATE TABLE p_left (id BIGINT PRIMARY KEY, sk TEXT, rk BIGINT)",
+                "CREATE TABLE p_cov (id BIGINT PRIMARY KEY, sk TEXT, val BIGINT)",
+                "CREATE INDEX idx_p_cov_sk ON p_cov (sk, val)",
+                "CREATE TABLE p_ovf (rk BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+                "INSERT INTO p_cov (id, sk, val) VALUES (10, 'a', 100), (11, 'a', 200), (12, 'b', 300)",
+                "INSERT INTO p_ovf (rk, body) VALUES (1, 'tiny')",
+                &format!("INSERT INTO p_ovf (rk, body) VALUES (2, '{big}')"),
+                "INSERT INTO p_left (id, sk, rk) VALUES (1, 'a', 1), (2, 'a', 2), (3, 'c', 9)",
+            ],
+        );
+        let mem = ExecutionMemoryConfig::default();
+        let cov = run_sql(
+            &state,
+            "SELECT l.id, c.val FROM p_left l LEFT JOIN p_cov c ON c.sk = l.sk AND l.id <> 999 ORDER BY l.id, c.val",
+            &mem,
+        )
+        .expect("covering secondary batched left join");
+        assert_eq!(
+            cov.rows
+                .iter()
+                .map(|r| (r["id"].clone(), r["val"].clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Value::Int(1), Value::Int(100)),
+                (Value::Int(1), Value::Int(200)),
+                (Value::Int(2), Value::Int(100)),
+                (Value::Int(2), Value::Int(200)),
+                (Value::Int(3), Value::Null),
+            ]
+        );
+        let ovf = run_sql(
+            &state,
+            "SELECT l.id, o.body FROM p_left l LEFT JOIN p_ovf o ON o.rk = l.rk AND l.id <> 999 ORDER BY l.id",
+            &mem,
+        )
+        .expect("overflow pk batched left join");
+        assert_eq!(ovf.rows.len(), 3);
+        assert_eq!(ovf.rows[0]["body"], Value::String("tiny".into()));
+        assert_eq!(ovf.rows[1]["body"], Value::String(big));
+        assert_eq!(ovf.rows[2]["body"], Value::Null);
     }
 }

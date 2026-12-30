@@ -958,6 +958,152 @@ impl<'a> RelationalRowRuntime<'a> {
         self.read_points_with_fields(table, keys, fields, hydration_fields)
     }
 
+    /// Reads `keys` aligned with their input indices while walking
+    /// `sorted_key_ids` (indices into `keys` sorted by key order) so
+    /// checkpoints, admission, and snapshot multi-point reads keep exact
+    /// sorted-dedup order. Memory tables without overflow fields return
+    /// `RelationalRowSource::BorrowedMemory` directly without cloning keys,
+    /// rows, or `BTreeMap` nodes (#2341).
+    pub(crate) fn read_points_sources(
+        &self,
+        table: &str,
+        keys: &[RelationalKey],
+        sorted_key_ids: &[usize],
+    ) -> Result<Vec<Option<RelationalRowSource<'a>>>> {
+        debug_assert_eq!(keys.len(), sorted_key_ids.len());
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fields = self.fields.scan_fields(table)?;
+        let hydration_fields = self.fields.scan_hydration_fields(table)?;
+        let mut out: Vec<Option<RelationalRowSource<'a>>> = (0..keys.len()).map(|_| None).collect();
+        if self
+            .projection
+            .as_ref()
+            .is_some_and(|projection| projection.tables.contains(table))
+        {
+            let mut last: Option<(&RelationalKey, usize)> = None;
+            for &id in sorted_key_ids {
+                let key = &keys[id];
+                if let Some((prev_key, prev_id)) = last
+                    && prev_key == key
+                {
+                    out[id] = out[prev_id].clone();
+                    continue;
+                }
+                if let Some(row) =
+                    self.read_projection_point(table, key, fields, hydration_fields)?
+                {
+                    out[id] = Some(RelationalRowSource::Owned(row));
+                }
+                last = Some((key, id));
+            }
+            return Ok(out);
+        }
+        match &self.backend {
+            _ if self.uses_memory_table(table) => {
+                let field_set = MemoryFieldSet::from_slice(fields);
+                let mut last: Option<(&RelationalKey, usize)> = None;
+                for &id in sorted_key_ids {
+                    let key = &keys[id];
+                    if let Some((prev_key, prev_id)) = last
+                        && prev_key == key
+                    {
+                        out[id] = out[prev_id].clone();
+                        continue;
+                    }
+                    self.task
+                        .checkpoint()
+                        .map_err(HawDBError::RuntimeTaskStopped)?;
+                    last = Some((key, id));
+                    let Some((entry_key, row)) = self.state.row_entry(table, key) else {
+                        continue;
+                    };
+                    self.admit_memory_row()?;
+                    let source = if Self::validate_memory_row_for_zero_copy(table, row, fields)? {
+                        RelationalRowSource::BorrowedMemory {
+                            primary_key: entry_key,
+                            row,
+                            fields: field_set.clone(),
+                        }
+                    } else {
+                        RelationalRowSource::Owned(self.project_memory_row_projected(
+                            table,
+                            entry_key,
+                            row,
+                            fields,
+                            hydration_fields,
+                        )?)
+                    };
+                    out[id] = Some(source);
+                }
+                Ok(out)
+            }
+            Some(reader) => {
+                let mut snapshot_keys = Vec::with_capacity(sorted_key_ids.len());
+                for &id in sorted_key_ids {
+                    let key = &keys[id];
+                    if snapshot_keys.last() != Some(key) {
+                        snapshot_keys.push(key.clone());
+                    }
+                }
+                let mut remaining = self.remaining_limits()?;
+                // The batch key window is a configured input bound, not
+                // remaining decoded rows. Actual selected rows still require
+                // admission by the attached shared owner before decoding.
+                remaining.demand.max_rows = self.limits.demand.max_rows;
+                let mut hydration = self.hydration.borrow_mut();
+                let (mut rows, report) = reader
+                    .points_projected_fields(
+                        table,
+                        &snapshot_keys,
+                        RelationalRowPageProjectedFields {
+                            requested_fields: fields,
+                            hydration_fields,
+                        },
+                        remaining,
+                        &mut hydration,
+                        self.task,
+                    )
+                    .map_err(map_snapshot_error)?;
+                for key in &report.unbound_overlay_keys {
+                    let row = rows.get_mut(key).ok_or_else(|| {
+                        HawDBError::StorageIntegrity(
+                            "snapshot multi-point resolver lost an overlay row".to_string(),
+                        )
+                    })?;
+                    self.state
+                        .hydrate_projected_row_fields_with_context(
+                            table,
+                            row,
+                            hydration_fields,
+                            &mut hydration,
+                            Some(self.task),
+                        )
+                        .map_err(map_state_error)?;
+                }
+                drop(hydration);
+                self.record_points(&report)?;
+                let mut last: Option<(&RelationalKey, usize)> = None;
+                for &id in sorted_key_ids {
+                    let key = &keys[id];
+                    if let Some((prev_key, prev_id)) = last
+                        && prev_key == key
+                    {
+                        out[id] = out[prev_id].clone();
+                        continue;
+                    }
+                    out[id] = rows.remove(key).map(|row| {
+                        RelationalRowSource::Owned(RelationalReadRow::from_projected(row))
+                    });
+                    last = Some((key, id));
+                }
+                Ok(out)
+            }
+            None => unreachable!("memory row mode handled before snapshot dispatch"),
+        }
+    }
+
     /// Builds a scan projection directly from a secondary-index key and its
     /// primary-key locator. It is valid only when the query field plan is
     /// completely covered by those two key tuples.
