@@ -1085,6 +1085,27 @@ fn chunked_dir_migrator_recovers_from_corrupt_state_and_handles_empty_tables() {
     fs::create_dir_all(&migrate_dir).unwrap();
     fs::write(migrate_dir.join("state.bin"), b"corrupt-state-bytes").unwrap();
 
+    // Unowned/corrupt pre-existing state must be refused and preserved.
+    let err = RowPageDirMigrator::open_or_create(&directory, &g1, config, 16, 4)
+        .err()
+        .expect("corrupt pre-existing staging dir must be refused");
+    assert!(err.to_string().contains("refusing"), "unexpected: {err}");
+    assert_eq!(
+        fs::read(migrate_dir.join("state.bin")).unwrap(),
+        b"corrupt-state-bytes"
+    );
+    let discard_err = RowPageDirMigrator::discard(&directory).unwrap_err();
+    assert!(
+        discard_err.to_string().contains("preserving"),
+        "unexpected: {discard_err}"
+    );
+    assert_eq!(
+        fs::read(migrate_dir.join("state.bin")).unwrap(),
+        b"corrupt-state-bytes"
+    );
+    fs::remove_dir_all(&migrate_dir).unwrap();
+
+    // Starting from a clean staging directory migrates empty tables cleanly.
     let mut migrator = RowPageDirMigrator::open_or_create(&directory, &g1, config, 16, 4)
         .unwrap()
         .unwrap();
@@ -1164,6 +1185,102 @@ fn chunked_dir_stage_ready_refuses_existing_tmp_without_truncating() {
     );
     fs::remove_file(&tmp_path).unwrap();
     RowPageDirMigrator::discard(&directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
+    use super::super::{RowPageDirMigrateStep, RowPageDirMigrator, ROW_DIR_MIGRATE_DIR};
+
+    let directory = unique_test_dir("migrator-ownership");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=20).collect();
+    RelationalRowPagePublisher::new(config)
+        .publish(
+            &directory,
+            1,
+            10,
+            None,
+            vec![multi_page_delta("alpha", 1, 10, &ids)],
+        )
+        .unwrap();
+    let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+    let migrate_dir = directory.join(ROW_DIR_MIGRATE_DIR);
+    let blocks_path = migrate_dir.join("blocks.dir");
+    let sibling_path = migrate_dir.join("keep-me.txt");
+
+    // 1. Pre-existing directory with sentinel blocks.dir and no state.bin.
+    fs::create_dir(&migrate_dir).unwrap();
+    fs::write(&blocks_path, b"preexisting-sentinel-blocks").unwrap();
+    assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+    assert!(RowPageDirMigrator::discard(&directory).is_err());
+    assert_eq!(
+        fs::read(&blocks_path).unwrap(),
+        b"preexisting-sentinel-blocks"
+    );
+    fs::remove_dir_all(&migrate_dir).unwrap();
+
+    // 2. Real owned staging directory with replaced blocks.dir and unrelated sibling.
+    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+        .unwrap()
+        .unwrap();
+    while migrator.step(&base, 2, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
+    drop(migrator);
+
+    let orig_len = fs::metadata(&blocks_path).unwrap().len();
+    let replacement = vec![0x5a_u8; orig_len as usize];
+    let replacement_tmp = directory.join("replacement-blocks.tmp");
+    fs::write(&replacement_tmp, &replacement).unwrap();
+    fs::rename(&replacement_tmp, &blocks_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+        assert!(!RowPageDirMigrator::is_ready_for_base(
+            &directory,
+            base.manifest()
+        ));
+        assert!(
+            RowPageDirMigrator::stage_ready_for_publish(&directory, base.manifest())
+                .unwrap()
+                .is_none()
+        );
+        assert!(RowPageDirMigrator::discard(&directory).is_err());
+        assert_eq!(fs::read(&blocks_path).unwrap(), replacement);
+    }
+
+    fs::write(&sibling_path, b"unrelated-sibling-sentinel").unwrap();
+    assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+    assert!(RowPageDirMigrator::discard(&directory).is_err());
+    assert_eq!(
+        fs::read(&sibling_path).unwrap(),
+        b"unrelated-sibling-sentinel"
+    );
+    assert_eq!(fs::read(&blocks_path).unwrap(), replacement);
+
+    // 3. Symlinked blocks.dir and symlinked staging directory must never redirect writes or deletes.
+    #[cfg(unix)]
+    {
+        let external = directory.join("external-sentinel.bin");
+        fs::write(&external, b"external-symlink-target").unwrap();
+        fs::remove_file(&sibling_path).unwrap();
+        fs::remove_file(&blocks_path).unwrap();
+        std::os::unix::fs::symlink(&external, &blocks_path).unwrap();
+        assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+        assert!(RowPageDirMigrator::discard(&directory).is_err());
+        assert_eq!(fs::read(&external).unwrap(), b"external-symlink-target");
+
+        fs::remove_dir_all(&migrate_dir).unwrap();
+        let external_dir = directory.join("external-dir");
+        fs::create_dir(&external_dir).unwrap();
+        let external_file = external_dir.join("blocks.dir");
+        fs::write(&external_file, b"external-dir-sentinel").unwrap();
+        std::os::unix::fs::symlink(&external_dir, &migrate_dir).unwrap();
+        assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+        assert!(RowPageDirMigrator::discard(&directory).is_err());
+        assert_eq!(fs::read(&external_file).unwrap(), b"external-dir-sentinel");
+    }
+
     fs::remove_dir_all(directory).unwrap();
 }
 

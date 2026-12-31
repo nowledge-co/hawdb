@@ -557,4 +557,150 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn legacy_open_preserves_preexisting_replaced_and_sibling_migrate_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-row-dir-migrate-ownership-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config = RelationalRowPagePublicationConfig::default();
+        let schema = RelationalTableSchema {
+            materialized_view: None,
+            name: "items".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "body".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        };
+        let seed_dir = dir.join("seed");
+        let digest = {
+            let mut db = Database::open(&seed_dir).unwrap();
+            db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, body TEXT)")
+                .unwrap();
+            db.query_sql("INSERT INTO items VALUES (1, 'legacy-row')")
+                .unwrap();
+            db.checkpoint().unwrap();
+            let runtime = db.runtime.get().unwrap();
+            let root = runtime.store.durable_root_path().unwrap().to_path_buf();
+            let gen_id = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_str()?
+                        .strip_prefix("relational-row-pages-")?
+                        .strip_suffix(".manifest.hawdb")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap();
+            RelationalRowPageRootReader::open_generation(&root, gen_id, config)
+                .unwrap()
+                .manifest()
+                .tables
+                .iter()
+                .find(|t| t.table == "items")
+                .unwrap()
+                .schema_digest
+        };
+        let delta = RelationalRowPageTableDelta {
+            last_row_id: 0,
+            table: "items".to_string(),
+            schema: Some(schema),
+            schema_digest: digest,
+            column_count: NonZeroU32::new(2).unwrap(),
+            next_page_id: NonZeroU64::new(2).unwrap(),
+            dirty_pages: vec![ImmutableRelationalRowPage {
+                generation: 1,
+                source_commit_epoch: 10,
+                page_id: RelationalRowPageId::new(NonZeroU64::new(1).unwrap()),
+                schema_digest: digest,
+                column_count: 2,
+                rows: vec![RelationalRowPageEntry {
+                    primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                    row: RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::Text("legacy-row".to_string()),
+                    ]),
+                }],
+            }],
+            deleted_page_ids: Vec::new(),
+            replaces_base: false,
+        };
+        RelationalRowPagePublisher::new(config)
+            .publish(&dir, 1, 10, None, vec![delta])
+            .unwrap();
+        let row_root = RelationalRowPageRootReader::open_generation(&dir, 1, config).unwrap();
+        assert!(RowPageDirMigrator::needs_migration(row_root.manifest()));
+
+        let migrate_dir = dir.join(hawdb_storage::relational::ROW_DIR_MIGRATE_DIR);
+        let blocks_path = migrate_dir.join("blocks.dir");
+        let sibling_path = migrate_dir.join("unrelated-sibling.dat");
+
+        // 1. Pre-existing directory with sentinel blocks.dir and no state.bin.
+        std::fs::create_dir(&migrate_dir).unwrap();
+        std::fs::write(&blocks_path, b"legacy-sentinel-blocks").unwrap();
+        let task = RuntimeTaskContext::default();
+        assert!(matches!(
+            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            WorkerOutcome::Failed(_)
+        ));
+        assert!(RowPageDirMigrator::discard(&dir).is_err());
+        assert_eq!(
+            std::fs::read(&blocks_path).unwrap(),
+            b"legacy-sentinel-blocks"
+        );
+        std::fs::remove_dir_all(&migrate_dir).unwrap();
+
+        // 2. Real staging run, then replace blocks.dir and add an unrelated sibling.
+        assert!(matches!(
+            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            WorkerOutcome::Step(RowPageDirMigrateStep::Ready)
+        ));
+        let replaced_bytes = b"replaced-blocks-sentinel-payload";
+        let replacement_tmp = dir.join("blocks-replacement.tmp");
+        std::fs::write(&replacement_tmp, replaced_bytes).unwrap();
+        std::fs::rename(&replacement_tmp, &blocks_path).unwrap();
+        std::fs::write(&sibling_path, b"sibling-sentinel-payload").unwrap();
+
+        assert!(matches!(
+            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            WorkerOutcome::Failed(_)
+        ));
+        assert!(RowPageDirMigrator::discard(&dir).is_err());
+        assert_eq!(std::fs::read(&blocks_path).unwrap(), replaced_bytes);
+        assert_eq!(
+            std::fs::read(&sibling_path).unwrap(),
+            b"sibling-sentinel-payload"
+        );
+
+        let reopened = RelationalRowPageRootReader::open_generation(&dir, 1, config).unwrap();
+        assert!(RowPageDirMigrator::needs_migration(reopened.manifest()));
+        assert_eq!(reopened.manifest().root_page_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -53,11 +53,12 @@ const STATE_FILE_NAME: &str = "state.bin";
 const STATE_TMP_NAME: &str = "state.tmp";
 const BLOCKS_FILE_NAME: &str = "blocks.dir";
 const STATE_HEADER_PREFIX: &[u8; 8] = b"SKRPDMG1";
-const STATE_SCHEMA_REV: u16 = 1;
+const STATE_SCHEMA_REV: u16 = 2;
 const STATE_TRAILER_BYTES: usize = 4 + SHA256_BYTES;
 const BLOCK_REF_BYTES: usize = 8 + 8 + 4 + 4 + SHA256_BYTES;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
+const OWNED_STAGING_NAMES: [&str; 3] = [STATE_FILE_NAME, STATE_TMP_NAME, BLOCKS_FILE_NAME];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowPageDirMigrateStep {
@@ -77,6 +78,8 @@ struct MigrateState {
     base_root_set_digest: Sha256Digest,
     dir_generation: u64,
     dir_valid_bytes: u64,
+    blocks_dev: u64,
+    blocks_ino: u64,
     leaf_fanout: u16,
     interior_fanout: u16,
     completed_tables: BTreeMap<String, Option<RowPageDirTableRoot>>,
@@ -90,6 +93,8 @@ impl MigrateState {
         base: &RelationalRowPageRootManifest,
         leaf_fanout: usize,
         interior_fanout: usize,
+        blocks_dev: u64,
+        blocks_ino: u64,
     ) -> Self {
         let leaf_fanout = leaf_fanout.clamp(2, u16::MAX as usize) as u16;
         let interior_fanout = interior_fanout.clamp(2, u16::MAX as usize) as u16;
@@ -99,6 +104,8 @@ impl MigrateState {
             base_root_set_digest: base.root_set_digest,
             dir_generation: base.generation,
             dir_valid_bytes: 0,
+            blocks_dev,
+            blocks_ino,
             leaf_fanout,
             interior_fanout,
             completed_tables: BTreeMap::new(),
@@ -136,24 +143,62 @@ impl RowPageDirMigrator {
         manifest.format_version < CHUNKED_DIR_FORMAT_VERSION && manifest.generation > 0
     }
 
-    /// Removes the `.row-dir-migrate/` staging directory if present.
+    /// Removes the `.row-dir-migrate/` staging directory only after verifying
+    /// it is a real non-symlink directory containing exclusively owned staging
+    /// files with matching identity. Preserves unknown, symlinked, or replaced
+    /// entries untouched.
     pub fn discard(data_dir: &Path) -> Result<(), RelationalRowPagePublicationError> {
         let dir = data_dir.join(ROW_DIR_MIGRATE_DIR);
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                sync_directory(data_dir).map_err(durability("sync data dir after migrate cleanup"))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(RelationalRowPagePublicationError::Durability(format!(
-                "remove row-dir migration directory: {error}"
-            ))),
+        if !ensure_real_directory(&dir)? {
+            return Ok(());
         }
+        if !dir_has_only_owned_names(&dir)? {
+            return Err(RelationalRowPagePublicationError::Admission(
+                "row-dir migration directory contains unexpected entries; preserving".to_string(),
+            ));
+        }
+        let Some(state) = load_state(&dir) else {
+            return Err(RelationalRowPagePublicationError::Admission(
+                "row-dir migration state missing or invalid; preserving directory".to_string(),
+            ));
+        };
+        let blocks_path = dir.join(BLOCKS_FILE_NAME);
+        let has_blocks = verify_blocks_path_identity(&blocks_path, &state)?;
+        let tmp_path = dir.join(STATE_TMP_NAME);
+        let has_tmp = match fs::symlink_metadata(&tmp_path) {
+            Ok(meta) => {
+                if !is_unaliased_regular_file(&meta) {
+                    return Err(RelationalRowPagePublicationError::Admission(
+                        "row-dir migration temp state is not an owned regular file; preserving"
+                            .to_string(),
+                    ));
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(durability("inspect row-dir migration temp state")(error));
+            }
+        };
+        let state_path = dir.join(STATE_FILE_NAME);
+        if has_blocks {
+            fs::remove_file(&blocks_path)
+                .map_err(durability("remove row-dir migration blocks file"))?;
+        }
+        if has_tmp {
+            fs::remove_file(&tmp_path)
+                .map_err(durability("remove row-dir migration temp state"))?;
+        }
+        fs::remove_file(&state_path).map_err(durability("remove row-dir migration state"))?;
+        fs::remove_dir(&dir).map_err(durability("remove row-dir migration directory"))?;
+        sync_directory(data_dir).map_err(durability("sync data dir after migrate cleanup"))
     }
 
-    /// Opens an existing resumable migrator or creates a fresh one against
-    /// `base`. If `base.generation` has advanced since the saved state,
-    /// unchanged tables are preserved and only added/modified tables are queued
-    /// for incremental staging.
+    /// Opens an existing verified resumable migrator or exclusively creates a
+    /// fresh staging directory against `base`. If an existing `.row-dir-migrate/`
+    /// lacks valid owned state, contains unknown entries, or has replaced or
+    /// symlinked staging files, this method refuses without modifying or
+    /// discarding any file.
     ///
     /// Must only be called on writable opens while `base` is pinned so its
     /// descriptor/key files cannot be reclaimed mid-migration.
@@ -178,49 +223,96 @@ impl RowPageDirMigrator {
             interior_fanout.max(2)
         };
         let migrate_dir = data_dir.join(ROW_DIR_MIGRATE_DIR);
-        fs::create_dir_all(&migrate_dir)
-            .map_err(durability("create row-dir migration directory"))?;
-
-        let existing = load_state(&migrate_dir).filter(|state| {
-            state.leaf_fanout as usize == leaf_fanout
-                && state.interior_fanout as usize == interior_fanout
-                && state.dir_generation > 0
-                && state.dir_generation <= base.manifest().generation
-        });
         let blocks_path = migrate_dir.join(BLOCKS_FILE_NAME);
-        let state = match existing {
-            Some(mut state)
-                if state.base_generation == base.manifest().generation
-                    && state.base_root_set_digest == base.manifest().root_set_digest
-                    && blocks_has_len(&blocks_path, state.dir_valid_bytes) =>
-            {
-                state.completed_tables.retain(|name, _| {
-                    base.manifest()
-                        .tables
-                        .binary_search_by(|t| t.table.as_str().cmp(name.as_str()))
-                        .is_ok()
-                });
-                state
+        if !ensure_real_directory(&migrate_dir)? {
+            fs::create_dir(&migrate_dir)
+                .map_err(durability("create row-dir migration directory"))?;
+            let blocks_file = create_new_regular_nofollow(&blocks_path)
+                .map_err(durability("create row-dir migration blocks file"))?;
+            let blocks_meta = blocks_file
+                .metadata()
+                .map_err(durability("inspect row-dir migration blocks file"))?;
+            if !is_unaliased_regular_file(&blocks_meta) {
+                return Err(RelationalRowPagePublicationError::Admission(
+                    "newly created row-dir migration blocks file is invalid".to_string(),
+                ));
             }
-            Some(state)
-                if state.base_generation < base.manifest().generation
-                    && blocks_has_len(&blocks_path, state.dir_valid_bytes) =>
-            {
-                match retarget_state(data_dir, state, base, config) {
-                    Ok(retargeted) => retargeted,
-                    Err(_) => MigrateState::new(base.manifest(), leaf_fanout, interior_fanout),
-                }
+            let (blocks_dev, blocks_ino) = file_identity(&blocks_meta);
+            let state = MigrateState::new(
+                base.manifest(),
+                leaf_fanout,
+                interior_fanout,
+                blocks_dev,
+                blocks_ino,
+            );
+            blocks_file
+                .sync_all()
+                .map_err(durability("sync row-dir migration blocks file"))?;
+            save_state(&migrate_dir, &state)?;
+            sync_directory(&migrate_dir).map_err(durability("sync row-dir migration directory"))?;
+            sync_directory(data_dir).map_err(durability("sync data dir after migrate create"))?;
+            return Ok(Some(Self {
+                migrate_dir,
+                state,
+                blocks_file,
+            }));
+        }
+
+        if !dir_has_only_owned_names(&migrate_dir)? {
+            return Err(RelationalRowPagePublicationError::Admission(
+                "row-dir migration directory contains unexpected entries; refusing to modify"
+                    .to_string(),
+            ));
+        }
+        let existing = load_state(&migrate_dir).ok_or_else(|| {
+            RelationalRowPagePublicationError::Admission(
+                "row-dir migration state missing or invalid; refusing to modify existing directory"
+                    .to_string(),
+            )
+        })?;
+        if existing.dir_generation == 0 || existing.dir_generation > base.manifest().generation {
+            return Err(RelationalRowPagePublicationError::Admission(
+                "row-dir migration state generation is out of range; refusing to modify"
+                    .to_string(),
+            ));
+        }
+        let mut blocks_file = open_and_verify_blocks_file(&blocks_path, &existing, true)?;
+        let (blocks_dev, blocks_ino) = (existing.blocks_dev, existing.blocks_ino);
+        let fanout_matches = existing.leaf_fanout as usize == leaf_fanout
+            && existing.interior_fanout as usize == interior_fanout;
+        let state = if fanout_matches
+            && existing.base_generation == base.manifest().generation
+            && existing.base_root_set_digest == base.manifest().root_set_digest
+        {
+            let mut resumed = existing;
+            resumed.completed_tables.retain(|name, _| {
+                base.manifest()
+                    .tables
+                    .binary_search_by(|t| t.table.as_str().cmp(name.as_str()))
+                    .is_ok()
+            });
+            resumed
+        } else if fanout_matches && existing.base_generation < base.manifest().generation {
+            match retarget_state(data_dir, existing, base, config) {
+                Ok(retargeted) => retargeted,
+                Err(_) => MigrateState::new(
+                    base.manifest(),
+                    leaf_fanout,
+                    interior_fanout,
+                    blocks_dev,
+                    blocks_ino,
+                ),
             }
-            _ => MigrateState::new(base.manifest(), leaf_fanout, interior_fanout),
+        } else {
+            MigrateState::new(
+                base.manifest(),
+                leaf_fanout,
+                interior_fanout,
+                blocks_dev,
+                blocks_ino,
+            )
         };
 
-        let mut blocks_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&blocks_path)
-            .map_err(durability("open row-dir migration blocks file"))?;
         blocks_file
             .set_len(state.dir_valid_bytes)
             .map_err(durability("truncate row-dir migration blocks tail"))?;
@@ -404,6 +496,12 @@ impl RowPageDirMigrator {
             return false;
         }
         let migrate_dir = data_dir.join(ROW_DIR_MIGRATE_DIR);
+        if !matches!(ensure_real_directory(&migrate_dir), Ok(true)) {
+            return false;
+        }
+        if !matches!(dir_has_only_owned_names(&migrate_dir), Ok(true)) {
+            return false;
+        }
         let Some(state) = load_state(&migrate_dir) else {
             return false;
         };
@@ -413,7 +511,8 @@ impl RowPageDirMigrator {
         {
             return false;
         }
-        if !blocks_has_len(&migrate_dir.join(BLOCKS_FILE_NAME), state.dir_valid_bytes) {
+        if open_and_verify_blocks_file(&migrate_dir.join(BLOCKS_FILE_NAME), &state, false).is_err()
+        {
             return false;
         }
         base.tables
@@ -433,6 +532,12 @@ impl RowPageDirMigrator {
             return Ok(None);
         }
         let migrate_dir = data_dir.join(ROW_DIR_MIGRATE_DIR);
+        if !ensure_real_directory(&migrate_dir)? {
+            return Ok(None);
+        }
+        if !dir_has_only_owned_names(&migrate_dir)? {
+            return Ok(None);
+        }
         let Some(state) = load_state(&migrate_dir) else {
             return Ok(None);
         };
@@ -443,9 +548,10 @@ impl RowPageDirMigrator {
             return Ok(None);
         }
         let blocks_path = migrate_dir.join(BLOCKS_FILE_NAME);
-        if !blocks_has_len(&blocks_path, state.dir_valid_bytes) {
-            return Ok(None);
-        }
+        let mut blocks_file = match open_and_verify_blocks_file(&blocks_path, &state, false) {
+            Ok(file) => file,
+            Err(_) => return Ok(None),
+        };
         // Verify every table in `base` has a staged entry.
         for table in &base.tables {
             if !state.completed_tables.contains_key(&table.table) {
@@ -456,7 +562,12 @@ impl RowPageDirMigrator {
             let dest_name = relational_row_page_dir_blocks_file(state.dir_generation);
             let destination = data_dir.join(&dest_name);
             let tmp_path = data_dir.join(format!("{dest_name}.tmp"));
-            copy_exact_durably(&blocks_path, state.dir_valid_bytes, &tmp_path, &destination)?;
+            copy_exact_durably(
+                &mut blocks_file,
+                state.dir_valid_bytes,
+                &tmp_path,
+                &destination,
+            )?;
         }
         Ok(Some(state.to_prebuilt()))
     }
@@ -473,18 +584,16 @@ impl Drop for MigrateTempFile {
 }
 
 fn copy_exact_durably(
-    source_path: &Path,
+    source: &mut File,
     expected_len: u64,
     tmp_path: &Path,
     destination: &Path,
 ) -> Result<(), RelationalRowPagePublicationError> {
-    let mut source =
-        File::open(source_path).map_err(durability("open staged row-dir blocks file"))?;
+    source
+        .seek(SeekFrom::Start(0))
+        .map_err(durability("seek staged row-dir blocks file"))?;
     let mut cleanup = MigrateTempFile(None);
-    let mut dest = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp_path)
+    let mut dest = create_new_regular_nofollow(tmp_path)
         .map_err(durability("create row-dir blocks publish temporary"))?;
     cleanup.0 = Some(tmp_path.to_path_buf());
     let mut remaining = expected_len;
@@ -727,11 +836,141 @@ fn finalize_levels(
     }
 }
 
-fn blocks_has_len(path: &Path, expected: u64) -> bool {
-    if expected == 0 {
-        return true;
+fn apply_nofollow(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
     }
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() >= expected)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = options;
+}
+
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
+fn is_unaliased_regular_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.file_type().is_file() && meta.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        meta.file_type().is_file()
+    }
+}
+
+fn create_new_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    apply_nofollow(&mut options);
+    options.open(path)
+}
+
+fn open_regular_nofollow(path: &Path, writable: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable);
+    apply_nofollow(&mut options);
+    options.open(path)
+}
+
+fn ensure_real_directory(dir: &Path) -> Result<bool, RelationalRowPagePublicationError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(RelationalRowPagePublicationError::Admission(
+                    "row-dir migration path is not a regular directory; refusing".to_string(),
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(durability("inspect row-dir migration directory")(error)),
+    }
+}
+
+fn dir_has_only_owned_names(dir: &Path) -> Result<bool, RelationalRowPagePublicationError> {
+    let entries = fs::read_dir(dir).map_err(durability("read row-dir migration directory"))?;
+    for entry in entries {
+        let entry = entry.map_err(durability("read row-dir migration directory entry"))?;
+        let name = entry.file_name();
+        let owned = name
+            .to_str()
+            .is_some_and(|s| OWNED_STAGING_NAMES.contains(&s));
+        if !owned {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn verify_blocks_path_identity(
+    path: &Path,
+    state: &MigrateState,
+) -> Result<bool, RelationalRowPagePublicationError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !is_unaliased_regular_file(&meta) {
+                return Err(RelationalRowPagePublicationError::Admission(
+                    "row-dir migration blocks file is not an owned regular file; preserving"
+                        .to_string(),
+                ));
+            }
+            if file_identity(&meta) != (state.blocks_dev, state.blocks_ino) {
+                return Err(RelationalRowPagePublicationError::Admission(
+                    "row-dir migration blocks file identity mismatch; preserving".to_string(),
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(durability("inspect row-dir migration blocks file")(error)),
+    }
+}
+
+fn open_and_verify_blocks_file(
+    path: &Path,
+    state: &MigrateState,
+    writable: bool,
+) -> Result<File, RelationalRowPagePublicationError> {
+    let file = open_regular_nofollow(path, writable)
+        .map_err(durability("open row-dir migration blocks file"))?;
+    let meta = file
+        .metadata()
+        .map_err(durability("inspect row-dir migration blocks file"))?;
+    if !is_unaliased_regular_file(&meta) {
+        return Err(RelationalRowPagePublicationError::Admission(
+            "row-dir migration blocks file is not an owned regular file; refusing".to_string(),
+        ));
+    }
+    if file_identity(&meta) != (state.blocks_dev, state.blocks_ino) {
+        return Err(RelationalRowPagePublicationError::Admission(
+            "row-dir migration blocks file identity mismatch; refusing".to_string(),
+        ));
+    }
+    if meta.len() < state.dir_valid_bytes {
+        return Err(RelationalRowPagePublicationError::Admission(
+            "row-dir migration blocks file is shorter than valid state; refusing".to_string(),
+        ));
+    }
+    Ok(file)
 }
 
 fn save_state(
@@ -741,28 +980,50 @@ fn save_state(
     let encoded = encode_state(state)?;
     let tmp_path = migrate_dir.join(STATE_TMP_NAME);
     let final_path = migrate_dir.join(STATE_FILE_NAME);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    apply_nofollow(&mut options);
+    let mut file = options
         .open(&tmp_path)
         .map_err(durability("create row-dir migration state temp"))?;
+    let tmp_meta = file
+        .metadata()
+        .map_err(durability("inspect row-dir migration state temp"))?;
+    if !is_unaliased_regular_file(&tmp_meta) {
+        return Err(RelationalRowPagePublicationError::Admission(
+            "row-dir migration state temp is not an owned regular file; refusing".to_string(),
+        ));
+    }
+    file.set_len(0)
+        .map_err(durability("truncate row-dir migration state temp"))?;
     file.write_all(&encoded)
         .map_err(durability("write row-dir migration state temp"))?;
     file.sync_all()
         .map_err(durability("sync row-dir migration state temp"))?;
     drop(file);
+    match fs::symlink_metadata(&final_path) {
+        Ok(meta) if !is_unaliased_regular_file(&meta) => {
+            return Err(RelationalRowPagePublicationError::Admission(
+                "row-dir migration state target is not an owned regular file; refusing".to_string(),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(durability("inspect row-dir migration state target")(error)),
+    }
     durable_replace_file(&tmp_path, &final_path)
         .map_err(durability("replace row-dir migration state"))
 }
 
 fn load_state(migrate_dir: &Path) -> Option<MigrateState> {
     let path = migrate_dir.join(STATE_FILE_NAME);
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_STATE_BYTES {
+    let mut file = open_regular_nofollow(&path, false).ok()?;
+    let meta = file.metadata().ok()?;
+    if !is_unaliased_regular_file(&meta) || meta.len() > MAX_STATE_BYTES {
         return None;
     }
-    let bytes = fs::read(&path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).ok()?;
     decode_state(&bytes)
 }
 
@@ -794,6 +1055,8 @@ fn encode_state(state: &MigrateState) -> Result<Vec<u8>, RelationalRowPagePublic
     out.extend_from_slice(state.base_root_set_digest.as_bytes());
     out.extend_from_slice(&state.dir_generation.to_le_bytes());
     out.extend_from_slice(&state.dir_valid_bytes.to_le_bytes());
+    out.extend_from_slice(&state.blocks_dev.to_le_bytes());
+    out.extend_from_slice(&state.blocks_ino.to_le_bytes());
     out.extend_from_slice(&state.leaf_fanout.to_le_bytes());
     out.extend_from_slice(&state.interior_fanout.to_le_bytes());
     out.extend_from_slice(&state.next_descriptor_ordinal.to_le_bytes());
@@ -932,6 +1195,8 @@ fn decode_state(bytes: &[u8]) -> Option<MigrateState> {
     let base_root_set_digest = c.sha256()?;
     let dir_generation = c.u64()?;
     let dir_valid_bytes = c.u64()?;
+    let blocks_dev = c.u64()?;
+    let blocks_ino = c.u64()?;
     let leaf_fanout = c.u16()?;
     let interior_fanout = c.u16()?;
     if leaf_fanout < 2 || interior_fanout < 2 {
@@ -1004,6 +1269,8 @@ fn decode_state(bytes: &[u8]) -> Option<MigrateState> {
         base_root_set_digest,
         dir_generation,
         dir_valid_bytes,
+        blocks_dev,
+        blocks_ino,
         leaf_fanout,
         interior_fanout,
         completed_tables,
