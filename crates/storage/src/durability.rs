@@ -1333,6 +1333,17 @@ pub fn sync_directory_ancestors(directory: &Path) -> io::Result<()> {
     sync_directory_tree_with_context(directory, &context, stop)
 }
 
+/// Establish a reusable host-managed namespace boundary. Unlike scratch
+/// directory synchronization this always reaches the filesystem boundary,
+/// even when a parent project is currently open.
+#[doc(hidden)]
+pub fn prepare_namespace_anchor(directory: &Path) -> io::Result<PathBuf> {
+    let context = crate::file_descriptors::context_for_path(directory)?;
+    let canonical = context.canonicalize(directory)?;
+    sync_directory_tree_with_context(&canonical, &context, None)?;
+    Ok(canonical)
+}
+
 /// Explicit context avoids reentering the project registry during bootstrap.
 /// Open one directory at a time, charging even ancestor IO to this project.
 /// With no enclosing project boundary, stop at the existing filesystem mount:

@@ -537,6 +537,56 @@ pub(super) fn encode(
     Ok(output)
 }
 
+// A bounded primitive row fits one cooperative CPU unit. Reuse the same
+// stack space for a whole block and the canonical row grammar for both paths.
+struct InlineRow {
+    bytes: [u8; 4096],
+    used: usize,
+}
+
+impl crate::relational::schema_encoding::Sink for InlineRow {
+    fn raw(&mut self, bytes: &[u8]) -> Result<(), crate::relational::RelationalError> {
+        let end = self.used.saturating_add(bytes.len());
+        if let Some(out) = self.bytes.get_mut(self.used..end) {
+            out.copy_from_slice(bytes);
+        }
+        self.used = end;
+        Ok(())
+    }
+}
+
+impl InlineRow {
+    fn encode<'a>(
+        &'a mut self,
+        row: &RelationalRow,
+        work: &CheckpointWorkContext,
+    ) -> Result<Option<&'a [u8]>, AppendTableError> {
+        if row.values().len() > 16 {
+            return Ok(None);
+        }
+        let unit = work.start_unit().map_err(work_error)?;
+        let simple = row.values().iter().all(|v| match v {
+            RelationalValue::Text(s) => s.len() <= self.bytes.len(),
+            RelationalValue::Bytea(b) => b.len() <= self.bytes.len(),
+            RelationalValue::BigInt(_) | RelationalValue::Boolean(_) | RelationalValue::Null => {
+                true
+            }
+            _ => false,
+        });
+        if simple {
+            self.used = 0;
+            crate::relational::schema_encoding::row(self, row).map_err(map_relational)?;
+        }
+        unit.finish();
+        work.checkpoint().map_err(work_error)?;
+        Ok(if simple {
+            self.bytes.get(..self.used)
+        } else {
+            None
+        })
+    }
+}
+
 fn encode_block(
     rows: &[AppendTableRow],
     start: usize,
@@ -548,13 +598,25 @@ fn encode_block(
     encoder.u32(0)?;
     let mut overflows = CheckpointOverflows::default();
     let mut end = start;
+    let mut inline = InlineRow {
+        bytes: [0; 4096],
+        used: 0,
+    };
     while end < partition_end {
         let row = &rows[end];
         let order_key = key(&row.order_key, config.max_key_bytes, work)?;
         let (externalized, row_overflows) = externalize(&row.row, config, work)?;
-        let row_payload =
-            crate::relational::encode_relational_row_payload_with_work_context(&externalized, work)
-                .map_err(map_relational)?;
+        let owned;
+        let row_payload = if let Some(bytes) = inline.encode(&externalized, work)? {
+            bytes
+        } else {
+            owned = crate::relational::encode_relational_row_payload_with_work_context(
+                &externalized,
+                work,
+            )
+            .map_err(map_relational)?;
+            &owned[..]
+        };
         if row_payload.len() > config.max_row_bytes {
             return Err(AppendTableError::Admission(format!(
                 "append row contains {} bytes, exceeding limit {}",
@@ -588,7 +650,7 @@ fn encode_block(
             break;
         }
         encode_bytes(&mut encoder, &order_key, "append order key", work)?;
-        encode_bytes(&mut encoder, &row_payload, "append row payload", work)?;
+        encode_bytes(&mut encoder, row_payload, "append row payload", work)?;
         for overflow in row_overflows.iter() {
             let existing = overflows.insert(overflow.clone(), work)?;
             if let Some(existing) = existing {

@@ -5,6 +5,32 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[test]
+fn sql_template_cache_obeys_startup_capacity_and_admits_new_queries() {
+    use crate::{Database, DatabaseConfig};
+    assert_eq!(DatabaseConfig::default().max_plan_cache_entries, Some(1024));
+    for capacity in [0, 2, 128] {
+        let mut db = Database::new_with_config(
+            DatabaseConfig::default().with_max_plan_cache_entries(capacity),
+        );
+        db.query_sql("CREATE TABLE probe (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        for i in 0..capacity {
+            let query = format!("SELECT id AS col{i} FROM probe");
+            db.query_sql(&query).unwrap();
+            db.query_sql(&query).unwrap();
+        }
+        let query = "SELECT id AS newcomer FROM probe";
+        db.query_sql(query).unwrap();
+        let before = db.relational_plan_template_cache_stats().unwrap();
+        db.query_sql(query).unwrap();
+        let after = db.relational_plan_template_cache_stats().unwrap();
+        assert_eq!(after.max_entries, Some(capacity));
+        assert_eq!(after.entries, capacity);
+        assert_eq!(after.hits - before.hits, u64::from(capacity != 0));
+    }
+}
+
+#[test]
 fn mcv_cache_classes_share_equal_frequency_points_and_preserve_generic_shapes() {
     let mut catalog = Catalog::default();
     let label = catalog.get_or_create_label("Memory");
@@ -1760,4 +1786,43 @@ fn arc_physical_plan_shares_slotless_hits_isolates_slots_explain_analyze_and_acc
     *runtime.plan_cache.borrow_mut() = PlanCache::with_byte_limit(Some(0), Some(0));
     assert_eq!(runtime.plan_cache.borrow().charged_bytes().unwrap(), 0);
     assert_eq!(runtime.plan_cache.borrow().stats().entries, 0);
+}
+
+#[test]
+fn planning_eviction_scopes_graph_statistics_and_explicit_clear() {
+    let mut db = crate::Database::new();
+    db.query_sql("CREATE TABLE probe (id BIGINT PRIMARY KEY)")
+        .unwrap();
+    let sql = "SELECT id FROM probe";
+    db.query_sql(sql).unwrap();
+    db.query("CREATE (:Item {id: 1})").unwrap();
+    let query = "MATCH (n:Item) WHERE n.id = $id RETURN n.id AS id";
+    let params = BTreeMap::from([("id".into(), Value::Int(1))]);
+    db.query_with_params(query, &params).unwrap();
+    db.refresh_optimizer_statistics_now().unwrap();
+    let hits = db.relational_plan_template_cache_stats().unwrap().hits;
+    db.query_sql(sql).unwrap();
+    assert_eq!(
+        db.relational_plan_template_cache_stats().unwrap().hits,
+        hits + 1
+    );
+    db.query_with_params(query, &params).unwrap();
+    assert!(db.plan_cache_stats().unwrap().entries > 0);
+    db.clear_query_caches().unwrap();
+    assert_eq!(db.plan_cache_stats().unwrap().entries, 0);
+    assert_eq!(
+        db.relational_plan_template_cache_stats().unwrap().entries,
+        0
+    );
+    {
+        let runtime = db.runtime.get().unwrap();
+        let planning = runtime.optimizer_planning_cache.borrow();
+        assert!(planning.cached_schema.is_none());
+        assert!(planning.statistics.is_none());
+    }
+    assert_eq!(
+        db.query_with_params(query, &params).unwrap().rows[0]["id"],
+        Value::Int(1)
+    );
+    db.query_sql(sql).unwrap();
 }

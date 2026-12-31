@@ -5,6 +5,11 @@
 
 use super::*;
 
+enum PlanningEviction {
+    GraphStatistics,
+    All,
+}
+
 /// How a caller-triggered checkpoint is admitted (#2070).
 pub(crate) enum CheckpointAdmission<'a> {
     /// A synchronous schema checkpoint inside commit, recovery or branch
@@ -1742,21 +1747,32 @@ impl Database {
             }
             report.checkpoint_persisted = true;
         }
-        self.invalidate_optimizer_plans_after_statistics_refresh()?;
+        self.evict_planning_caches(PlanningEviction::GraphStatistics)?;
         Ok(Some(report))
     }
 
-    fn invalidate_optimizer_plans_after_statistics_refresh(&self) -> Result<()> {
-        *self.runtime.get()?.plan_cache.borrow_mut() = PlanCache::with_byte_limits(
+    /// Release the selected runtime's shared physical plans, derived schema
+    /// and statistics snapshots, graph bindings and SQL templates. Resets
+    /// cache counters. Does not modify authoritative statistics, catalog,
+    /// prepared handles or private reader caches. Concurrent requests may
+    /// repopulate caches during or after the call.
+    pub fn clear_query_caches(&self) -> Result<()> {
+        self.evict_planning_caches(PlanningEviction::All)
+    }
+
+    fn evict_planning_caches(&self, scope: PlanningEviction) -> Result<()> {
+        let runtime = self.runtime.get()?;
+        runtime.optimizer_planning_cache.borrow_mut().invalidate();
+        *runtime.plan_cache.borrow_mut() = PlanCache::with_byte_limits(
             self.config.max_plan_cache_entries,
             Some(self.config.max_physical_plan_cache_bytes),
             Some(self.config.max_physical_plan_cache_entry_bytes),
         );
-        self.runtime
-            .get()?
-            .optimizer_planning_cache
-            .borrow_mut()
-            .invalidate();
+        // Graph statistics affect graph plan cost. SQL templates bind
+        // independently against a relational schema epoch and parameter shape.
+        if matches!(scope, PlanningEviction::All) {
+            runtime.relational_plan_template_cache.clear();
+        }
         Ok(())
     }
 
@@ -1780,7 +1796,7 @@ impl Database {
             .store
             .record_optimizer_statistics_refresh_write_guard_hold(started.elapsed());
         refreshed?;
-        self.invalidate_optimizer_plans_after_statistics_refresh()
+        self.evict_planning_caches(PlanningEviction::GraphStatistics)
     }
 
     /// Which optimizer-statistics path planning uses, the cached

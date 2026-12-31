@@ -472,3 +472,24 @@ mod externalized_memory;
 mod output_memory;
 mod overflow_map_memory;
 mod overflow_memory;
+
+#[test]
+fn checkpoint_units_inline_rows_match_reference_and_fall_back_on_overflow() {
+    let mut inline = InlineRow {
+        bytes: [0; 4096],
+        used: 0,
+    };
+    let work = CheckpointWorkContext::default();
+    for len in [0, 2300, 4096, 8192, 1] {
+        let row = RelationalRow::new(vec![
+            RelationalValue::BigInt(17),
+            RelationalValue::Text("x".repeat(len)),
+            RelationalValue::Bytea(vec![1, 2]),
+        ]);
+        let reference =
+            crate::relational::encode_relational_row_payload_with_work_context(&row, &work)
+                .unwrap();
+        let actual = inline.encode(&row, &work).unwrap();
+        assert_eq!(actual, (reference.len() <= 4096).then_some(&reference[..]));
+    }
+}

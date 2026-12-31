@@ -589,8 +589,12 @@ impl AppendSegmentReader {
             .map_err(|error| AppendTableError::from_io("read append segment header", error))?;
         let header = decode_segment_header(&header_bytes, encoded_len, config)?;
 
-        let (artifact_digest, body_digest) =
-            verification::stream(&mut file, &header_bytes, encoded_len - SEGMENT_HEADER_BYTES)?;
+        let ((artifact_digest, body_digest), directory) = verification::with_directory(
+            &mut file,
+            &header_bytes,
+            encoded_len - SEGMENT_HEADER_BYTES,
+            header.directory_len,
+        )?;
         if artifact_digest.crc32c.get() != expected.encoded_crc32c
             || artifact_digest.sha256 != expected.encoded_sha256
         {
@@ -607,11 +611,19 @@ impl AppendSegmentReader {
             ));
         }
 
-        file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES as u64))
-            .map_err(|error| AppendTableError::from_io("seek append segment directory", error))?;
-        let mut directory = vec![0; header.directory_len];
-        file.read_exact(&mut directory)
-            .map_err(|error| AppendTableError::from_io("read append segment directory", error))?;
+        let directory = if let Some(directory) = directory {
+            directory
+        } else {
+            file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES as u64))
+                .map_err(|error| {
+                    AppendTableError::from_io("seek append segment directory", error)
+                })?;
+            let mut directory = vec![0; header.directory_len];
+            file.read_exact(&mut directory).map_err(|error| {
+                AppendTableError::from_io("read append segment directory", error)
+            })?;
+            directory
+        };
         let descriptors = decode_directory(
             &directory,
             header.descriptor_count,

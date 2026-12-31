@@ -322,13 +322,44 @@ Final release reference, Space8192/body16384/foreground:
 Historical decision at `83d43b0f8e` (superseded for logical-template retention
 by the byte-budget follow-up below): retain the CPU/allocation optimization with the peak
 and retained-template costs explicitly qualified. It is not a memory-first
-recommendation or a claim that all resource metrics improve. A 128-entry default
+recommendation or a claim that all resource metrics improve. The historical 128-entry default
 is not a byte budget: 646 MB above is only 128 equally sized measured 512-row
 templates, excludes outer cache storage, and is not an absolute worst case.
 Hosts with tight memory budgets must evaluate a smaller typed
 `max_plan_cache_entries` setting (the measured host uses 16); `Some(0)` disables
 admission and loses reuse. No host production-memory acceptance or HawDB
 activation is established here. The broader replacement issue remains open.
+
+Set the per-cache entry limit at startup using the embedded Rust API:
+
+```rust
+let config = hawdb::DatabaseConfig::default().with_max_plan_cache_entries(512);
+let db = hawdb::Database::open_with_config("example.hawdb", config)?;
+```
+
+The current default is 1,024 entries. Use 128 for the earlier count limit,
+or zero to disable retention. The existing `max_plan_cache_entries` field
+also accepts `None` for no shared count ceiling. Separate byte budgets
+still apply and SQL mutations remain capped at 256 entries. The SQL query
+pool is count-limited, so larger settings can retain more SQL and plan data.
+When only the entry count overflows, LFU chooses an existing resident,
+allowing the next execution to reuse the new template. Byte pressure still
+allows eviction of the incoming template.
+
+Use `db.clear_query_caches()?` for explicit memory reclamation on the
+selected runtime. It drops the shared graph physical plans, graph bindings,
+query identities, derived optimizer schema and statistics snapshots, and SQL
+query and mutation templates. Cache counters reset. This operation does not
+erase the authoritative catalog or persisted statistics. Private readers,
+in-flight plans and prepared statements can still own their data. Concurrent
+queries may refill caches during eviction.
+
+The graph optimizer retains a current schema snapshot and a current statistics
+snapshot. Schema and lifecycle revisions determine plan validity. Statistics
+generations affect cost and plan selection. An explicit graph statistics
+refresh invalidates graph planning state while retaining SQL templates.
+Relational bound plans check their own schema epoch and parameter shape.
+Evicting an SQL template releases its cached bindings with it.
 
 ### Merged Mem reference-host qualification
 

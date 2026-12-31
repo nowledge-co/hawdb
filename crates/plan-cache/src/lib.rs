@@ -389,14 +389,20 @@ where
     }
 
     fn lfu_victim_key(&self) -> Option<K> {
+        // On count pressure choose among residents. Otherwise every new
+        // template can evict itself forever once all residents have hits.
+        // Byte pressure still considers the incoming entry, so a large
+        // candidate cannot displace many small hot plans just to fit.
+        let protect_new = self.over_entry_limit() && !self.over_byte_limit();
         self.entries
             .iter()
-            .min_by(|(left_key, left), (right_key, right)| {
-                (left.frequency, left.last_access_tick, *left_key).cmp(&(
-                    right.frequency,
-                    right.last_access_tick,
-                    *right_key,
-                ))
+            .min_by_key(|(key, entry)| {
+                (
+                    protect_new && entry.last_access_tick == self.access_tick,
+                    entry.frequency,
+                    entry.last_access_tick,
+                    *key,
+                )
             })
             .map(|(key, _)| key.clone())
     }
@@ -578,6 +584,23 @@ mod tests {
         assert_eq!(cache.stats().admissions, 3);
         assert_eq!(cache.stats().evictions, 1);
         assert_eq!(cache.stats().memory_pressure_events, 1);
+    }
+
+    #[test]
+    fn full_hot_cache_gives_new_keys_a_second_access() {
+        let mut cache = LfuCache::new(Some(2));
+        cache.insert("hot", 1);
+        cache.insert("warm", 2);
+        assert_eq!(cache.get(&"warm"), Some(2));
+        for _ in 0..3 {
+            assert_eq!(cache.get(&"hot"), Some(1));
+        }
+        cache.insert("new", 3);
+        assert_eq!(cache.get(&"new"), Some(3));
+        assert_eq!(cache.get(&"hot"), Some(1));
+        assert_eq!(cache.get(&"warm"), None);
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().evictions, 1);
     }
 
     #[test]
