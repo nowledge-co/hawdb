@@ -697,6 +697,24 @@ mod tests {
             b"sibling-sentinel-payload"
         );
 
+        // 3. Regular single-link state.tmp sentinel survives resume and discard.
+        std::fs::remove_dir_all(&migrate_dir).unwrap();
+        assert!(matches!(
+            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            WorkerOutcome::Step(RowPageDirMigrateStep::Ready)
+        ));
+        let state_tmp_path = migrate_dir.join("state.tmp");
+        std::fs::write(&state_tmp_path, b"legacy-state-tmp-sentinel").unwrap();
+        assert!(matches!(
+            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            WorkerOutcome::Failed(_)
+        ));
+        assert!(RowPageDirMigrator::discard(&dir).is_err());
+        assert_eq!(
+            std::fs::read(&state_tmp_path).unwrap(),
+            b"legacy-state-tmp-sentinel"
+        );
+
         let reopened = RelationalRowPageRootReader::open_generation(&dir, 1, config).unwrap();
         assert!(RowPageDirMigrator::needs_migration(reopened.manifest()));
         assert_eq!(reopened.manifest().root_page_count, 1);

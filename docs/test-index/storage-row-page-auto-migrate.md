@@ -39,10 +39,12 @@ Protects B1 Phase 3B (`hawdb#3081`):
   `chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files`
   and
   `api::automatic_checkpoint::row_dir_migration::tests::legacy_open_preserves_preexisting_replaced_and_sibling_migrate_files`
-  verify pre-existing sentinel `blocks.dir` (no state), replaced `blocks.dir`
-  (inode mismatch), symlinked `blocks.dir` / `.row-dir-migrate`, and unrelated
-  sibling files are refused and keep exact bytes through both migration and
-  `discard` cleanup.
+  verify pre-existing sentinel `blocks.dir` (no state), equal-length replaced
+  `blocks.dir` (`NativeIdentity`: Unix `dev`/`ino`, Windows `FILE_ID_INFO`;
+  non-Unix/non-Windows fails closed), regular single-link `state.tmp`
+  sentinels (`save_state` uses `create_new` + `O_NOFOLLOW`), symlinked
+  `blocks.dir` / `.row-dir-migrate`, and unrelated sibling files are refused
+  and keep exact bytes through both migration and `discard` cleanup.
 - **Transition benchmark** (`#[ignore]`):
   `chunked_dir::bench_row_page_dir_migration_transition` measures cold open,
   first read, first checkpoint (no sync rebuild), per-step latency (`p50`/`p99`/`max`),
