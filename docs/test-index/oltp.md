@@ -27,3 +27,9 @@ First builds compile the embedded HawDB dependency graph and bundled SQLite;
 keep compilation and fixture/validation cost distinct from measured transaction
 time. The full workload, deviations, concurrency/latency semantics, manual release
 commands and future adapter contract live in [tools/oltp/README.md](../../tools/oltp/README.md).
+
+The two-engine and concurrent fixtures also exercise saved-report comparison.
+Check commit throughput, latency, zero baselines, optional reopen timings,
+older reports and refusal of incomplete or mismatched samples, statistics,
+rounds, outputs and profiles. Reuse existing small stores to avoid a second
+load. See the [manual diff workflow](../../tools/oltp/README.md#compare-two-saved-runs).
