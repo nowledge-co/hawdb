@@ -430,8 +430,59 @@ fn filter_and_admit_right_row<'a>(
     Ok(Some(bound))
 }
 
+fn resolve_pair_column_with_type<'r, 'b>(
+    left: &'r BoundRow<'b>,
+    right: &'r BoundRow<'b>,
+    column: &SqlColumnRef,
+) -> Result<(&'r RelationalValue, RelationalScalarType)> {
+    let mut matched: Option<(&'r super::Binding<'b>, usize)> = None;
+    for binding in left.bindings.iter().chain(right.bindings.iter()) {
+        if column.qualifier.as_deref().is_some_and(|qualifier| {
+            qualifier != binding.qualifier() && qualifier != binding.table()
+        }) {
+            continue;
+        }
+        if let Some(position) = binding.schema().column_position(&column.name) {
+            if matched.is_some() {
+                return Err(HawDBError::Semantic(format!(
+                    "column {} is unknown or ambiguous",
+                    column.name
+                )));
+            }
+            matched = Some((binding, position));
+        }
+    }
+    let Some((binding, position)) = matched else {
+        return Err(HawDBError::Semantic(format!(
+            "column {} is unknown or ambiguous",
+            column.name
+        )));
+    };
+    Ok((
+        binding.value(position)?,
+        binding.schema().columns[position].scalar_type,
+    ))
+}
+
+fn pair_predicates_match(
+    predicates: &[SqlPredicate],
+    left: &BoundRow<'_>,
+    right: &BoundRow<'_>,
+    parameters: &[hawdb_core::Value],
+) -> Result<bool> {
+    for predicate in predicates {
+        if crate::predicate::predicate_truth_with(predicate, parameters, &|column| {
+            resolve_pair_column_with_type(left, right, column)
+        })? != Some(true)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn flush_batched_index_join_rows<'a>(
-    batch: &[(BoundRow<'a>, Option<usize>)],
+    batch: &mut Vec<(BoundRow<'a>, Option<usize>)>,
     unique_keys: &[RelationalKey],
     sorted_key_ids: &[usize],
     batch_tracker: &mut OperatorMemoryTracker,
@@ -649,9 +700,9 @@ fn flush_batched_index_join_rows<'a>(
         }
     }
 
-    for (left_row, probe_key_id) in batch {
+    'batch: for (mut left_row, probe_key_id) in batch.drain(..) {
         pipeline.borrow_mut().account_candidate_work()?;
-        let Some(probe_key_id) = *probe_key_id else {
+        let Some(probe_key_id) = probe_key_id else {
             if kind != SqlJoinKind::Left {
                 continue;
             }
@@ -660,11 +711,10 @@ fn flush_batched_index_join_rows<'a>(
                     "left batched index join has no null extension".to_string(),
                 ));
             };
-            let mut combined = left_row.clone();
-            combined.bindings.append_cloned(&null_right.bindings);
-            output_schema.ensure_matches(combined.schema_bindings())?;
+            left_row.bindings.append_cloned(&null_right.bindings);
+            output_schema.ensure_matches(left_row.schema_bindings())?;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
-            if !visit(combined)? {
+            if !visit(left_row)? {
                 return Ok(false);
             }
             continue;
@@ -694,20 +744,28 @@ fn flush_batched_index_join_rows<'a>(
             };
             &secondary_rows[start..end]
         };
-        for right_row in rows {
+        let last_idx = rows.len().saturating_sub(1);
+        for (idx, right_row) in rows.iter().enumerate() {
             pipeline.borrow_mut().account_candidate_work()?;
-            let mut combined = left_row.clone();
-            combined.bindings.append_cloned(&right_row.bindings);
-            let mut predicates_match = true;
-            for predicate in predicates {
-                if predicate_truth(predicate, &combined, parameters)? != Some(true) {
-                    predicates_match = false;
-                    break;
-                }
-            }
-            if !predicates_match {
+            if !predicates.is_empty()
+                && !pair_predicates_match(predicates, &left_row, right_row, parameters)?
+            {
                 continue;
             }
+            // On the final candidate row after predicates pass, `left_row` is
+            // never reused (and `matched` becomes true so LEFT JOIN's trailing
+            // unmatched path will not run), allowing a zero-clone move.
+            if idx == last_idx {
+                left_row.bindings.append_cloned(&right_row.bindings);
+                output_schema.ensure_matches(left_row.schema_bindings())?;
+                pipeline.borrow_mut().account_operator_row(operator_id)?;
+                if !visit(left_row)? {
+                    return Ok(false);
+                }
+                continue 'batch;
+            }
+            let mut combined = left_row.clone();
+            combined.bindings.append_cloned(&right_row.bindings);
             output_schema.ensure_matches(combined.schema_bindings())?;
             matched = true;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
@@ -721,11 +779,10 @@ fn flush_batched_index_join_rows<'a>(
                     "left batched index join has no null extension".to_string(),
                 ));
             };
-            let mut combined = left_row.clone();
-            combined.bindings.append_cloned(&null_right.bindings);
-            output_schema.ensure_matches(combined.schema_bindings())?;
+            left_row.bindings.append_cloned(&null_right.bindings);
+            output_schema.ensure_matches(left_row.schema_bindings())?;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
-            if !visit(combined)? {
+            if !visit(left_row)? {
                 return Ok(false);
             }
         }
@@ -863,7 +920,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                     )));
                 }
                 fully_consumed = flush_batched_index_join_rows(
-                    &batch,
+                    &mut batch,
                     &unique_keys[..active_unique_keys],
                     &sorted_key_ids,
                     &mut batch_tracker,
@@ -922,7 +979,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
             batch.push((left_row, final_key_id));
             if batch.len() == execution.memory.batch_rows.get() {
                 fully_consumed = flush_batched_index_join_rows(
-                    &batch,
+                    &mut batch,
                     &unique_keys[..active_unique_keys],
                     &sorted_key_ids,
                     &mut batch_tracker,
@@ -942,7 +999,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
     }
     if !batch.is_empty() {
         fully_consumed = flush_batched_index_join_rows(
-            &batch,
+            &mut batch,
             &unique_keys[..active_unique_keys],
             &sorted_key_ids,
             &mut batch_tracker,
@@ -1846,6 +1903,59 @@ mod tests {
             let a = run_sql(&state, query, &single).expect("single batch");
             let b = run_sql(&state, query, &multi).expect("multi batch");
             assert_eq!(a.rows, b.rows, "mismatch for {query}");
+        }
+    }
+
+    #[test]
+    fn batched_index_join_borrowed_predicates_and_left_row_move_cover_all_paths() {
+        let state = exec_ddl(
+            RelationalState::default(),
+            &[
+                "CREATE TABLE lf (id BIGINT PRIMARY KEY, k BIGINT, tag BIGINT)",
+                "CREATE TABLE rd (id BIGINT PRIMARY KEY, k BIGINT, bonus BIGINT, v TEXT)",
+                "CREATE INDEX idx_rd_k ON rd (k)",
+                // Covers NULL key (1), missing probe key (2), all-filtered (3, k=10 tag=0),
+                // partial match keeping last row (4, k=10 tag=5), keeping non-last row (5, k=20),
+                // and PK join match + miss.
+                "INSERT INTO lf (id, k, tag) VALUES (1, NULL, 5), (2, 999, 5), (3, 10, 0), (4, 10, 5), (5, 20, 5), (6, 100, 5), (7, 101, 5)",
+                "INSERT INTO rd (id, k, bonus, v) VALUES (100, 10, 1, 'drop'), (101, 10, 7, 'keep'), (102, 20, 8, 'first'), (103, 20, 0, 'last')",
+            ],
+        );
+        let single = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(16).expect("non-zero"),
+            ..ExecutionMemoryConfig::default()
+        };
+        let multi = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(2).expect("non-zero"),
+            ..ExecutionMemoryConfig::default()
+        };
+        for (query, expected_len) in [
+            // Cross-table residual predicate over secondary index with LEFT JOIN covering
+            // NULL key, absent index key, all-rejected candidates, last-row match, and non-last match.
+            (
+                "SELECT lf.id, rd.id AS rid, rd.v FROM lf LEFT JOIN rd ON rd.k = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id, rid",
+                7,
+            ),
+            // Same with INNER JOIN.
+            (
+                "SELECT lf.id, rd.id AS rid FROM lf JOIN rd ON rd.k = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id, rid",
+                2,
+            ),
+            // Primary-key batched index join (rows.len() == 1) with LEFT JOIN and residual predicate.
+            (
+                "SELECT lf.id, rd.id AS rid FROM lf LEFT JOIN rd ON rd.id = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id",
+                7,
+            ),
+            // Early stop via LIMIT across multiple flushes.
+            (
+                "SELECT lf.id, rd.id AS rid FROM lf LEFT JOIN rd ON rd.k = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id LIMIT 3",
+                3,
+            ),
+        ] {
+            let a = run_sql(&state, query, &single).expect("single batch");
+            let b = run_sql(&state, query, &multi).expect("multi batch");
+            assert_eq!(a.rows.len(), expected_len, "len mismatch for {query}");
+            assert_eq!(a.rows, b.rows, "batch mismatch for {query}");
         }
     }
 }
