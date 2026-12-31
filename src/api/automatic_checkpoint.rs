@@ -367,10 +367,6 @@ pub(super) struct State {
     /// staged `SKRPDB01` blocks are complete for the current legacy snapshot,
     /// waking the owner to publish `SKRPGM06` atomically without a rebuild.
     row_dir_cutover_due: bool,
-    /// Cause of the most recent background row-page directory migration error,
-    /// kept distinct from ordinary checkpoint operation failures so a stuck
-    /// `.row-dir-migrate` directory never trips `operation_retry_exhausted`.
-    last_row_dir_migration_error: Option<String>,
     debt: Option<CheckpointDebtSnapshot>,
     /// What the waiting frontend writer's next commit adds to a relational
     /// live overlay that cannot hold it beside the retained overlay (#1479).
@@ -2437,14 +2433,16 @@ fn run(
                     let retry_delay = match outcome {
                         row_dir_migration::MigrationOutcome::Continue => Some(RETRY_DELAY),
                         row_dir_migration::MigrationOutcome::Deferred => {
+                            row_dir_custody.record_error_on_report(&mut state.report);
                             Some(row_dir_custody.retry_delay())
                         }
+                        row_dir_migration::MigrationOutcome::Abandoned => {
+                            row_dir_custody.record_error_on_report(&mut state.report);
+                            None
+                        }
                         row_dir_migration::MigrationOutcome::NotNeeded
-                        | row_dir_migration::MigrationOutcome::Ready
-                        | row_dir_migration::MigrationOutcome::Abandoned => None,
+                        | row_dir_migration::MigrationOutcome::Ready => None,
                     };
-                    state.last_row_dir_migration_error =
-                        row_dir_custody.last_error().map(str::to_string);
                     if matches!(outcome, row_dir_migration::MigrationOutcome::Ready) {
                         state.row_dir_cutover_due = true;
                         drop(state);

@@ -51,7 +51,7 @@ pub(super) enum MigrationOutcome {
 
 enum WorkerOutcome {
     Step(RowPageDirMigrateStep),
-    Failed(String),
+    Failed(HawDBError),
 }
 
 #[derive(Default)]
@@ -63,7 +63,7 @@ pub(super) struct MigrationCustody {
     completed_checked: bool,
     consecutive_failures: u32,
     abandoned: bool,
-    last_error: Option<String>,
+    last_error: Option<HawDBError>,
 }
 
 impl MigrationCustody {
@@ -76,8 +76,19 @@ impl MigrationCustody {
         self.completed_checked || self.abandoned
     }
 
-    pub(super) fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
+    #[cfg(test)]
+    pub(super) fn last_error(&self) -> Option<&HawDBError> {
+        self.last_error.as_ref()
+    }
+
+    /// Surfaces the latest typed migration error on the public checkpoint
+    /// report without consuming the ordinary checkpoint failure budget or
+    /// tripping `operation_retry_exhausted`.
+    pub(super) fn record_error_on_report(&self, report: &mut AutomaticCheckpointReport) {
+        if let Some(error) = &self.last_error {
+            report.last_operation_error = Some(error.to_string());
+            report.last_operation_error_code = Some(error.code());
+        }
     }
 
     pub(super) fn retry_delay(&self) -> Duration {
@@ -95,7 +106,7 @@ impl MigrationCustody {
         self.last_error = None;
     }
 
-    fn record_failure(&mut self, cause: String) -> MigrationOutcome {
+    fn record_failure(&mut self, cause: HawDBError) -> MigrationOutcome {
         // Release the reader pin on any error so a failing migration never
         // retains old physical generations indefinitely.
         self.release_pin();
@@ -162,7 +173,10 @@ fn execute_migration_step(
             .map_err(HawDBError::from_storage_error)
     })() {
         Ok(step) => WorkerOutcome::Step(step),
-        Err(error) => WorkerOutcome::Failed(error.to_string()),
+        // Mid-batch cancellation from suspend() or foreground priority is
+        // cooperative, not a persistent failure; never consume retry budget.
+        Err(HawDBError::RuntimeTaskStopped(_)) => WorkerOutcome::Step(RowPageDirMigrateStep::Yield),
+        Err(error) => WorkerOutcome::Failed(error),
     }
 }
 
@@ -222,7 +236,7 @@ pub(super) fn scheduled_step(
             return MigrationOutcome::NotNeeded;
         }
         Err(error) => {
-            return custody.record_failure(error.to_string());
+            return custody.record_failure(error);
         }
     };
     scheduled_step_with_source(
@@ -299,9 +313,11 @@ fn scheduled_step_with_source(
     // Always wait for the worker to exit so `.row-dir-migrate/` is never
     // accessed after this step returns to `Phase::Idle`. Cancellation stops
     // the worker at the next leaf boundary.
-    let result = receiver
-        .recv()
-        .unwrap_or_else(|_| WorkerOutcome::Failed("row-dir migration worker exited".to_string()));
+    let result = receiver.recv().unwrap_or_else(|_| {
+        WorkerOutcome::Failed(HawDBError::Storage(
+            "row-dir migration worker exited".to_string(),
+        ))
+    });
     drop(permit);
     match result {
         WorkerOutcome::Failed(cause) => custody.record_failure(cause),
@@ -496,9 +512,29 @@ mod tests {
         assert!(pins.lock().unwrap().active_views.is_empty());
         let cause = custody.last_error().expect("typed error must be recorded");
         assert!(
-            !cause.is_empty(),
+            !cause.to_string().is_empty(),
             "failure cause must be surfaced, got empty string"
         );
+        let mut report = AutomaticCheckpointReport::default();
+        custody.record_error_on_report(&mut report);
+        assert_eq!(
+            report.last_operation_error.as_deref(),
+            Some(cause.to_string().as_str())
+        );
+        assert_eq!(report.last_operation_error_code, Some(cause.code()));
+        assert_eq!(report.operation_failures, 0);
+        assert!(!report.operation_retry_exhausted);
+
+        // Mid-batch cooperative cancellation must yield instead of failing or
+        // consuming the retry allowance.
+        let cancelled_task = RuntimeTaskContext::default();
+        cancelled_task.cancellation().cancel();
+        let cancel_outcome =
+            execute_migration_step(&dir, &row_root, config, &cancelled_task, &|| false, false);
+        assert!(matches!(
+            cancel_outcome,
+            WorkerOutcome::Step(RowPageDirMigrateStep::Yield)
+        ));
 
         // Subsequent calls stop immediately without incrementing failure count.
         let stopped = scheduled_step_with_source(
