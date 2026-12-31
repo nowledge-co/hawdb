@@ -67,6 +67,8 @@ mod elastic_query;
 
 pub mod analytics;
 pub mod api;
+pub mod typed_rows;
+pub use typed_rows::{FromColumn, FromRow};
 pub mod bulk_import;
 #[cfg(feature = "nowledge-integration")]
 pub mod compat;
@@ -195,21 +197,21 @@ pub use api::{
     NowledgeGraphTransactionOutput, OptimizerQualificationOutput, OwnedHostScoringRequest,
     OwnedQueryRequest, OwnedSqlQueryRequest, PlanCacheBypassReason, PlanCacheLookup,
     PlanCacheStats, PreparedGraphAnalytics, PreparedProjectionFeed, PreparedProjectionFullSource,
-    PreparedRead, PreparedReadDependencies, PreparedReadLimits, ProfiledRelationalSqlQueryOutput,
-    ProjectionBaselineComparisonConfig, ProjectionBaselineComparisonSession,
-    ProjectionBaselineComparisonStep, ProjectionBaselineMappingContext,
-    ProjectionBaselineMappingFunction, ProjectionBaselineMappingLimits,
-    ProjectionConsumerCatchUpConfig, ProjectionConsumerCatchUpError,
-    ProjectionConsumerCoverageSession, ProjectionConsumerPreparation,
-    ProjectionConsumerPublication, ProjectionConsumerStagingSession, ProjectionCoverageConfig,
-    ProjectionCoverageSession, ProjectionCoverageStep, ProjectionCoveredConsumerUpdate,
-    ProjectionCoveredUpdate, ProjectionDomainSpec, ProjectionFeedError, ProjectionFeedItem,
-    ProjectionFeedLimits, ProjectionFeedRead, ProjectionFeedResource, ProjectionFeedStep,
-    ProjectionFeedUsage, ProjectionFullRebuildConfig, ProjectionFullRebuildSession,
-    ProjectionFullRebuildStep, ProjectionFullSourceItem, ProjectionFullSourceLimits,
-    ProjectionMappingContext, ProjectionMappingFunction, ProjectionMappingInput,
-    ProjectionMappingLimits, ProjectionMappingStatus, ProjectionMappingUsage,
-    ProjectionMatchedBaseline, ProjectionOutputVerificationContext,
+    PreparedRead, PreparedReadDependencies, PreparedReadLimits, PreparedSql,
+    ProfiledRelationalSqlQueryOutput, ProjectionBaselineComparisonConfig,
+    ProjectionBaselineComparisonSession, ProjectionBaselineComparisonStep,
+    ProjectionBaselineMappingContext, ProjectionBaselineMappingFunction,
+    ProjectionBaselineMappingLimits, ProjectionConsumerCatchUpConfig,
+    ProjectionConsumerCatchUpError, ProjectionConsumerCoverageSession,
+    ProjectionConsumerPreparation, ProjectionConsumerPublication, ProjectionConsumerStagingSession,
+    ProjectionCoverageConfig, ProjectionCoverageSession, ProjectionCoverageStep,
+    ProjectionCoveredConsumerUpdate, ProjectionCoveredUpdate, ProjectionDomainSpec,
+    ProjectionFeedError, ProjectionFeedItem, ProjectionFeedLimits, ProjectionFeedRead,
+    ProjectionFeedResource, ProjectionFeedStep, ProjectionFeedUsage, ProjectionFullRebuildConfig,
+    ProjectionFullRebuildSession, ProjectionFullRebuildStep, ProjectionFullSourceItem,
+    ProjectionFullSourceLimits, ProjectionMappingContext, ProjectionMappingFunction,
+    ProjectionMappingInput, ProjectionMappingLimits, ProjectionMappingStatus,
+    ProjectionMappingUsage, ProjectionMatchedBaseline, ProjectionOutputVerificationContext,
     ProjectionOutputVerificationFunction, ProjectionOutputVerificationSession,
     ProjectionPreparedConsumerUpdate, ProjectionPreparedFullRebuild, ProjectionPublicationError,
     ProjectionRelationalReadBinding, ProjectionSourceDurability, ProjectionSourceScope,
