@@ -1213,16 +1213,15 @@ where
     }
 
     fn visit_base(&mut self, index_key: &RelationalKey, primary_key: &RelationalKey) -> bool {
-        let base_entry = (index_key.clone(), primary_key.clone());
         while match self.direction {
             RelationalIndexScanDirection::Forward => self
                 .pending
                 .first_key_value()
-                .is_some_and(|(entry, _)| entry < &base_entry),
+                .is_some_and(|(entry, _)| (&entry.0, &entry.1) < (index_key, primary_key)),
             RelationalIndexScanDirection::Backward => self
                 .pending
                 .last_key_value()
-                .is_some_and(|(entry, _)| entry > &base_entry),
+                .is_some_and(|(entry, _)| (&entry.0, &entry.1) > (index_key, primary_key)),
         } {
             let pending = match self.direction {
                 RelationalIndexScanDirection::Forward => self.pending.pop_first(),
@@ -1237,7 +1236,21 @@ where
                 return false;
             }
         }
-        match self.pending.remove(&base_entry) {
+        let matching = match self.direction {
+            RelationalIndexScanDirection::Forward => self
+                .pending
+                .first_key_value()
+                .is_some_and(|(entry, _)| (&entry.0, &entry.1) == (index_key, primary_key))
+                .then(|| self.pending.pop_first().map(|(_, kind)| kind))
+                .flatten(),
+            RelationalIndexScanDirection::Backward => self
+                .pending
+                .last_key_value()
+                .is_some_and(|(entry, _)| (&entry.0, &entry.1) == (index_key, primary_key))
+                .then(|| self.pending.pop_last().map(|(_, kind)| kind))
+                .flatten(),
+        };
+        match matching {
             Some(RelationalIndexChangeKind::Delete) => true,
             Some(RelationalIndexChangeKind::Insert) | None => self.emit(index_key, primary_key),
         }
@@ -2575,6 +2588,51 @@ const fn delta_kind_tag(kind: RelationalIndexChangeKind) -> u8 {
     }
 }
 
+struct PreviousDeltaKey {
+    table: String,
+    index: String,
+    index_key: Vec<u8>,
+    primary_key: Vec<u8>,
+    initialized: bool,
+}
+
+impl PreviousDeltaKey {
+    const fn new() -> Self {
+        Self {
+            table: String::new(),
+            index: String::new(),
+            index_key: Vec::new(),
+            primary_key: Vec::new(),
+            initialized: false,
+        }
+    }
+
+    fn is_at_least(&self, key: &DeltaKey) -> bool {
+        self.initialized
+            && (
+                self.table.as_str(),
+                self.index.as_str(),
+                self.index_key.as_slice(),
+                self.primary_key.as_slice(),
+            ) >= (
+                key.table.as_str(),
+                key.index.as_str(),
+                key.index_key.as_slice(),
+                key.primary_key.as_slice(),
+            )
+    }
+
+    fn record(&mut self, key: &DeltaKey) {
+        self.table.clone_from(&key.table);
+        self.index.clone_from(&key.index);
+        self.index_key.clear();
+        self.index_key.extend_from_slice(&key.index_key);
+        self.primary_key.clear();
+        self.primary_key.extend_from_slice(&key.primary_key);
+        self.initialized = true;
+    }
+}
+
 fn decode_delta_page(
     encoded: &[u8],
     expected_base_generation: u64,
@@ -2646,7 +2704,7 @@ fn decode_delta_page(
         return Err(corrupt("recovery delta page checksum mismatch"));
     }
     let mut offset = 0usize;
-    let mut previous_key = None;
+    let mut previous_key = PreviousDeltaKey::new();
     for _ in 0..entry_count {
         let kind = match *payload
             .get(offset)
@@ -2687,13 +2745,10 @@ fn decode_delta_page(
                 epoch: end_epoch,
             },
         };
-        if previous_key
-            .as_ref()
-            .is_some_and(|previous| previous >= &entry.key)
-        {
+        if previous_key.is_at_least(&entry.key) {
             return Err(corrupt("recovery delta entries are not strictly ordered"));
         }
-        previous_key = Some(entry.key.clone());
+        previous_key.record(&entry.key);
         visit(entry)?;
     }
     if offset != payload.len() {
@@ -2964,5 +3019,297 @@ mod tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn visit_base_merges_without_cloning_and_honors_direction_limits_and_early_stop() {
+        use crate::relational::RelationalValue;
+        let key = |i: i64| {
+            (
+                RelationalKey(vec![RelationalValue::BigInt(i)]),
+                RelationalKey(vec![RelationalValue::BigInt(i)]),
+            )
+        };
+        let base = vec![key(2), key(4), key(6), key(8)];
+
+        // 1) Empty pending: zero allocations in Forward and Backward scans.
+        for direction in [
+            RelationalIndexScanDirection::Forward,
+            RelationalIndexScanDirection::Backward,
+        ] {
+            let mut out = Vec::with_capacity(4);
+            let mut visit_fn = |ik: &RelationalKey, _pk: &RelationalKey| {
+                let RelationalValue::BigInt(v) = ik.0[0] else {
+                    panic!("expected BigInt");
+                };
+                out.push(v);
+                true
+            };
+            let mut merge = RecoveryOrderedMerge {
+                pending: BTreeMap::new(),
+                direction,
+                max_rows: 10,
+                rows_visited: 0,
+                stopped_early: false,
+                error: None,
+                visit: &mut visit_fn,
+            };
+            let obs = crate::test_allocator::AllocationObservation::start_all();
+            match direction {
+                RelationalIndexScanDirection::Forward => {
+                    for (ik, pk) in &base {
+                        assert!(merge.visit_base(ik, pk));
+                    }
+                }
+                RelationalIndexScanDirection::Backward => {
+                    for (ik, pk) in base.iter().rev() {
+                        assert!(merge.visit_base(ik, pk));
+                    }
+                }
+            }
+            merge.finish();
+            let stats = obs.finish_stats();
+            assert_eq!(stats.allocations, 0, "empty pending must not allocate");
+            assert!(merge.error.is_none());
+            let expected = match direction {
+                RelationalIndexScanDirection::Forward => vec![2, 4, 6, 8],
+                RelationalIndexScanDirection::Backward => vec![8, 6, 4, 2],
+            };
+            assert_eq!(out, expected);
+        }
+
+        // 2) Pending Insert/Delete overrides across Forward and Backward: zero allocations.
+        for direction in [
+            RelationalIndexScanDirection::Forward,
+            RelationalIndexScanDirection::Backward,
+        ] {
+            let mut pending = BTreeMap::new();
+            pending.insert(key(1), RelationalIndexChangeKind::Insert);
+            pending.insert(key(4), RelationalIndexChangeKind::Delete);
+            pending.insert(key(6), RelationalIndexChangeKind::Insert);
+            pending.insert(key(9), RelationalIndexChangeKind::Insert);
+            let mut out = Vec::with_capacity(8);
+            let mut visit_fn = |ik: &RelationalKey, _pk: &RelationalKey| {
+                let RelationalValue::BigInt(v) = ik.0[0] else {
+                    panic!("expected BigInt");
+                };
+                out.push(v);
+                true
+            };
+            let mut merge = RecoveryOrderedMerge {
+                pending,
+                direction,
+                max_rows: 10,
+                rows_visited: 0,
+                stopped_early: false,
+                error: None,
+                visit: &mut visit_fn,
+            };
+            let obs = crate::test_allocator::AllocationObservation::start_all();
+            match direction {
+                RelationalIndexScanDirection::Forward => {
+                    for (ik, pk) in &base {
+                        assert!(merge.visit_base(ik, pk));
+                    }
+                }
+                RelationalIndexScanDirection::Backward => {
+                    for (ik, pk) in base.iter().rev() {
+                        assert!(merge.visit_base(ik, pk));
+                    }
+                }
+            }
+            merge.finish();
+            let stats = obs.finish_stats();
+            assert_eq!(
+                stats.allocations, 0,
+                "active pending merge must not allocate"
+            );
+            assert!(merge.error.is_none());
+            let expected = match direction {
+                RelationalIndexScanDirection::Forward => vec![1, 2, 6, 8, 9],
+                RelationalIndexScanDirection::Backward => vec![9, 8, 6, 2, 1],
+            };
+            assert_eq!(out, expected);
+        }
+
+        // 3) Early stop and max_rows limit.
+        let mut seen = 0usize;
+        let mut stop_fn = |_ik: &RelationalKey, _pk: &RelationalKey| {
+            seen += 1;
+            seen < 2
+        };
+        let mut merge = RecoveryOrderedMerge {
+            pending: BTreeMap::new(),
+            direction: RelationalIndexScanDirection::Forward,
+            max_rows: 10,
+            rows_visited: 0,
+            stopped_early: false,
+            error: None,
+            visit: &mut stop_fn,
+        };
+        assert!(merge.visit_base(&base[0].0, &base[0].1));
+        assert!(!merge.visit_base(&base[1].0, &base[1].1));
+        assert!(merge.stopped_early);
+        assert!(merge.error.is_none());
+        assert_eq!(seen, 2);
+
+        let mut limit_fn = |_ik: &RelationalKey, _pk: &RelationalKey| true;
+        let mut merge = RecoveryOrderedMerge {
+            pending: BTreeMap::new(),
+            direction: RelationalIndexScanDirection::Forward,
+            max_rows: 1,
+            rows_visited: 0,
+            stopped_early: false,
+            error: None,
+            visit: &mut limit_fn,
+        };
+        assert!(merge.visit_base(&base[0].0, &base[0].1));
+        assert!(!merge.visit_base(&base[1].0, &base[1].1));
+        assert!(matches!(
+            merge.error,
+            Some(RelationalIndexShadowError::Admission(msg)) if msg.contains("row limit 1")
+        ));
+    }
+
+    #[test]
+    fn decode_delta_page_reuses_previous_key_and_preserves_order_and_utf8_precedence() {
+        let config = RelationalIndexRecoveryConfig::default();
+        let push_raw = |buf: &mut Vec<u8>, kind: u8, fields: &[&[u8]]| {
+            buf.push(kind);
+            for f in fields {
+                buf.extend_from_slice(&(f.len() as u32).to_le_bytes());
+                buf.extend_from_slice(f);
+            }
+        };
+
+        // 1) Empty string/empty key first entry succeeds; consecutive duplicate empty entry fails.
+        let mut raw = Vec::new();
+        push_raw(&mut raw, 1, &[b"", b"", b"", b""]);
+        push_raw(&mut raw, 1, &[b"", b"", b"", b""]);
+        let (encoded, desc) = build_encoded_delta_page(&BTreeMap::new(), Some(raw), 2);
+        let mut count = 0usize;
+        let err = decode_delta_page(&encoded, 1, 2, 1, &desc, config, |_| {
+            count += 1;
+            Ok(())
+        })
+        .expect_err("consecutive empty delta keys must be rejected");
+        assert_eq!(count, 1, "first empty key must be delivered");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(msg)
+                if msg == "recovery delta entries are not strictly ordered"
+        ));
+
+        // 2) Out-of-order rejection across primary_key, index_key, index, and table fields.
+        type RawDeltaFields<'a> = [&'a [u8]; 4];
+        let cases: [(RawDeltaFields<'_>, RawDeltaFields<'_>); 4] = [
+            ([b"t", b"i", b"k", b"2"], [b"t", b"i", b"k", b"1"]),
+            ([b"t", b"i", b"b", b"1"], [b"t", b"i", b"a", b"9"]),
+            ([b"t", b"b", b"a", b"1"], [b"t", b"a", b"z", b"9"]),
+            ([b"b", b"a", b"a", b"1"], [b"a", b"z", b"z", b"9"]),
+        ];
+        for (first, second) in &cases {
+            let mut raw = Vec::new();
+            push_raw(&mut raw, 1, first);
+            push_raw(&mut raw, 0, second);
+            let (encoded, desc) = build_encoded_delta_page(&BTreeMap::new(), Some(raw), 2);
+            let err = decode_delta_page(&encoded, 1, 2, 1, &desc, config, |_| Ok(()))
+                .expect_err("out-of-order delta entries must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(msg)
+                    if msg == "recovery delta entries are not strictly ordered"
+            ));
+        }
+
+        // 3) Invalid UTF-8 error fires BEFORE strict order comparison.
+        let mut raw = Vec::new();
+        push_raw(&mut raw, 1, &[b"z", b"idx", b"k", b"p"]);
+        push_raw(&mut raw, 1, &[&[0xff], b"idx", b"k", b"p"]);
+        let (encoded, desc) = build_encoded_delta_page(&BTreeMap::new(), Some(raw), 2);
+        let err = decode_delta_page(&encoded, 1, 2, 1, &desc, config, |_| Ok(()))
+            .expect_err("invalid UTF-8 must fail");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(msg) if msg.contains("delta table")
+        ));
+
+        // 4) PreviousDeltaKey buffer reuse: 500 distinct fixed-width keys allocate exactly 4 buffers.
+        let mut prev = PreviousDeltaKey::new();
+        let sample_keys: Vec<DeltaKey> = (0u64..500)
+            .map(|i| DeltaKey {
+                table: "items".to_string(),
+                index: "idx_1".to_string(),
+                index_key: i.to_be_bytes().to_vec(),
+                primary_key: i.to_be_bytes().to_vec(),
+            })
+            .collect();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &sample_keys {
+            assert!(!prev.is_at_least(key));
+            prev.record(key);
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 4,
+            "expected exactly 4 buffer allocations across 500 distinct keys"
+        );
+    }
+
+    fn build_encoded_delta_page(
+        entries: &BTreeMap<DeltaKey, DeltaValue>,
+        override_payload: Option<Vec<u8>>,
+        entry_count: u32,
+    ) -> (Vec<u8>, DeltaPageDescriptor) {
+        let mut payload = match override_payload {
+            Some(bytes) => bytes,
+            None => {
+                let mut bytes = Vec::new();
+                for (key, value) in entries {
+                    bytes.push(delta_kind_tag(value.kind));
+                    for field in [
+                        key.table.as_bytes(),
+                        key.index.as_bytes(),
+                        key.index_key.as_slice(),
+                        key.primary_key.as_slice(),
+                    ] {
+                        let len = u32::try_from(field.len()).unwrap();
+                        bytes.extend_from_slice(&len.to_le_bytes());
+                        bytes.extend_from_slice(field);
+                    }
+                }
+                bytes
+            }
+        };
+        let mut encoded = Vec::with_capacity(DELTA_PAGE_HEADER_BYTES + payload.len());
+        encoded.extend_from_slice(DELTA_PAGE_MAGIC);
+        encoded.extend_from_slice(&DELTA_PAGE_FORMAT_VERSION.to_le_bytes());
+        encoded.extend_from_slice(&0u16.to_le_bytes());
+        encoded.extend_from_slice(&1u64.to_le_bytes()); // base_generation
+        encoded.extend_from_slice(&2u64.to_le_bytes()); // delta_generation
+        encoded.extend_from_slice(&1u64.to_le_bytes()); // base_commit_epoch
+        encoded.extend_from_slice(&0u32.to_le_bytes()); // ordinal
+        encoded.extend_from_slice(&1u64.to_le_bytes()); // start_epoch
+        encoded.extend_from_slice(&2u64.to_le_bytes()); // end_epoch
+        encoded.extend_from_slice(&entry_count.to_le_bytes());
+        encoded.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        let mut hasher = IntegrityHasher::new();
+        hasher.update(&encoded[..68]);
+        hasher.update(&payload);
+        let digest = hasher.finish();
+        encoded.extend_from_slice(&digest.crc32c.get().to_le_bytes());
+        encoded.extend_from_slice(digest.sha256.as_bytes());
+        encoded.append(&mut payload);
+        let page_digest = digest_encoded_delta_page(&encoded).expect("digest delta page");
+        let desc = DeltaPageDescriptor {
+            ordinal: 0,
+            start_epoch: 1,
+            end_epoch: 2,
+            entry_count,
+            encoded_len: encoded.len() as u64,
+            digest: page_digest,
+            selectors: Vec::new(),
+        };
+        (encoded, desc)
     }
 }

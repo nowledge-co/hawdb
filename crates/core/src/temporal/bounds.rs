@@ -133,7 +133,7 @@ fn exclusive_date_end(
     }
 }
 
-fn next_day(date: Date, input: &str) -> TemporalResult<Date> {
+fn next_day(date: Date, input: impl std::fmt::Display) -> TemporalResult<Date> {
     date.next_day()
         .ok_or_else(|| TemporalError::new(format!("date bounds overflow: '{input}'")))
 }
@@ -182,7 +182,7 @@ fn add_step_checked(
     start: OffsetDateTime,
     offset: UtcOffset,
     step_nanos: i128,
-    input: &str,
+    input: impl std::fmt::Display,
 ) -> TemporalResult<OffsetDateTime> {
     let overflow = || TemporalError::new(format!("datetime bounds overflow: '{input}'"));
     let end_nanos = start
@@ -198,7 +198,7 @@ pub(super) fn evaluate_date_bounds(arg: &Value) -> TemporalResult<Value> {
         Value::String(text) => parse_date_bounds(text)?,
         Value::Date(date) => TemporalBounds {
             start: *date,
-            end: next_day(*date, &date.to_string())?,
+            end: next_day(*date, date)?,
             precision: TemporalPrecision::Day,
         },
         _ => {
@@ -229,7 +229,7 @@ pub(super) fn evaluate_datetime_bounds(arg: &Value, tz: Option<&Value>) -> Tempo
         Value::Date(date) => {
             let start = attach(date.with_time(Time::MIDNIGHT), default_offset)
                 .ok_or_else(|| TemporalError::new("datetime bounds overflow"))?;
-            let end_date = next_day(*date, &date.to_string())?;
+            let end_date = next_day(*date, date)?;
             let end = attach(end_date.with_time(Time::MIDNIGHT), default_offset)
                 .ok_or_else(|| TemporalError::new("datetime bounds overflow"))?;
             TemporalBounds {
@@ -241,7 +241,7 @@ pub(super) fn evaluate_datetime_bounds(arg: &Value, tz: Option<&Value>) -> Tempo
         Value::LocalDateTime(local) => {
             let start = attach(*local, default_offset)
                 .ok_or_else(|| TemporalError::new("datetime bounds overflow"))?;
-            let end = add_step_checked(start, default_offset, 1, &local.to_string())?;
+            let end = add_step_checked(start, default_offset, 1, local)?;
             TemporalBounds {
                 start,
                 end,
@@ -249,7 +249,7 @@ pub(super) fn evaluate_datetime_bounds(arg: &Value, tz: Option<&Value>) -> Tempo
             }
         }
         Value::DateTime(dt) => {
-            let end = add_step_checked(*dt, dt.offset(), 1, &dt.to_string())?;
+            let end = add_step_checked(*dt, dt.offset(), 1, dt)?;
             TemporalBounds {
                 start: *dt,
                 end,
@@ -278,4 +278,140 @@ fn bounds_map(start: Value, end: Value, precision: TemporalPrecision) -> Value {
         Value::String(precision.as_str().to_string()),
     );
     Value::Map(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_lazy_display_preserves_outputs_and_overflow_errors() {
+        let date = date_from_ymd(2026, 6, 15).unwrap();
+        let time_mid = Time::from_hms_nano(12, 30, 45, 123_456_789).unwrap();
+        let local = time::PrimitiveDateTime::new(date, time_mid);
+        let offset = offset_from_seconds(2 * 3600).unwrap();
+        let dt = attach(local, offset).unwrap();
+
+        // Happy paths: Date, LocalDateTime, DateTime, and String inputs.
+        let Value::Map(db) = evaluate_date_bounds(&Value::Date(date)).unwrap() else {
+            panic!("expected map");
+        };
+        assert_eq!(db.get("start"), Some(&Value::Date(date)));
+        assert_eq!(
+            db.get("end"),
+            Some(&Value::Date(date_from_ymd(2026, 6, 16).unwrap()))
+        );
+        assert_eq!(db.get("precision"), Some(&Value::String("day".into())));
+
+        let Value::Map(dt_from_date) = evaluate_datetime_bounds(&Value::Date(date), None).unwrap()
+        else {
+            panic!("expected map");
+        };
+        assert_eq!(
+            dt_from_date.get("start"),
+            Some(&Value::DateTime(
+                attach(date.with_time(Time::MIDNIGHT), UtcOffset::UTC).unwrap()
+            ))
+        );
+        assert_eq!(
+            dt_from_date.get("end"),
+            Some(&Value::DateTime(
+                attach(
+                    date_from_ymd(2026, 6, 16)
+                        .unwrap()
+                        .with_time(Time::MIDNIGHT),
+                    UtcOffset::UTC
+                )
+                .unwrap()
+            ))
+        );
+        assert_eq!(
+            dt_from_date.get("precision"),
+            Some(&Value::String("day".into()))
+        );
+
+        let Value::Map(dt_from_local) = evaluate_datetime_bounds(
+            &Value::LocalDateTime(local),
+            Some(&Value::String("+02:00".into())),
+        )
+        .unwrap() else {
+            panic!("expected map");
+        };
+        assert_eq!(dt_from_local.get("start"), Some(&Value::DateTime(dt)));
+        assert_eq!(
+            dt_from_local.get("end"),
+            Some(&Value::DateTime(dt + SignedDuration::nanoseconds(1)))
+        );
+        assert_eq!(
+            dt_from_local.get("precision"),
+            Some(&Value::String("nanosecond".into()))
+        );
+
+        let Value::Map(dt_from_dt) = evaluate_datetime_bounds(&Value::DateTime(dt), None).unwrap()
+        else {
+            panic!("expected map");
+        };
+        assert_eq!(dt_from_dt.get("start"), Some(&Value::DateTime(dt)));
+        assert_eq!(
+            dt_from_dt.get("end"),
+            Some(&Value::DateTime(dt + SignedDuration::nanoseconds(1)))
+        );
+
+        // String path regression check.
+        let Value::Map(str_date) = evaluate_date_bounds(&Value::String("2026-06".into())).unwrap()
+        else {
+            panic!("expected map");
+        };
+        assert_eq!(
+            str_date.get("start"),
+            Some(&Value::Date(date_from_ymd(2026, 6, 1).unwrap()))
+        );
+        assert_eq!(
+            str_date.get("end"),
+            Some(&Value::Date(date_from_ymd(2026, 7, 1).unwrap()))
+        );
+        assert_eq!(
+            str_date.get("precision"),
+            Some(&Value::String("month".into()))
+        );
+
+        let Value::Map(str_dt) =
+            evaluate_datetime_bounds(&Value::String("2026-06-15T12:30Z".into()), None).unwrap()
+        else {
+            panic!("expected map");
+        };
+        assert_eq!(
+            str_dt.get("precision"),
+            Some(&Value::String("minute".into()))
+        );
+
+        // Overflow errors keep exact `'...'` quoted formatting matching `.to_string()`.
+        let max_date = Date::MAX;
+        let err = evaluate_date_bounds(&Value::Date(max_date)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("date bounds overflow: '{max_date}'")
+        );
+        let err_dt_date = evaluate_datetime_bounds(&Value::Date(max_date), None).unwrap_err();
+        assert_eq!(
+            err_dt_date.to_string(),
+            format!("date bounds overflow: '{max_date}'")
+        );
+
+        let max_time = Time::from_hms_nano(23, 59, 59, 999_999_999).unwrap();
+        let max_local = time::PrimitiveDateTime::new(max_date, max_time);
+        let err_local =
+            evaluate_datetime_bounds(&Value::LocalDateTime(max_local), None).unwrap_err();
+        assert_eq!(
+            err_local.to_string(),
+            format!("datetime bounds overflow: '{max_local}'")
+        );
+
+        let max_dt = attach(max_local, UtcOffset::UTC).unwrap();
+        let err_dt = evaluate_datetime_bounds(&Value::DateTime(max_dt), None).unwrap_err();
+        assert_eq!(
+            err_dt.to_string(),
+            format!("datetime bounds overflow: '{max_dt}'")
+        );
+    }
 }

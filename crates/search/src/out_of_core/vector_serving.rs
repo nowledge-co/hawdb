@@ -672,6 +672,7 @@ pub(super) struct VectorScoreScan {
     pub(super) backend: String,
     pub(super) candidate_score_source: String,
     pub(super) generated_candidate_count: usize,
+    pub(super) candidate_scan_rounds: usize,
     pub(super) reranked_candidate_count: usize,
     pub(super) candidate_scan_kernel: Option<String>,
     pub(super) candidate_scan_worker_count: usize,
@@ -686,6 +687,7 @@ pub(super) struct VectorScoreScan {
     pub(super) candidate_scan_admitted_working_bytes: usize,
     pub(super) fallback_reason_codes: Vec<SearchFallbackReasonCode>,
     pub(super) fallback_reasons: Vec<String>,
+    pub(super) hybrid_plan_decision: Option<crate::HybridVectorPlanDecision>,
     pub(super) _memory: Option<QueryMemoryLease>,
 }
 
@@ -699,6 +701,7 @@ impl Default for VectorScoreScan {
             backend: "scalar_vector_segment_scan".to_string(),
             candidate_score_source: "raw_vector".to_string(),
             generated_candidate_count: 0,
+            candidate_scan_rounds: 0,
             reranked_candidate_count: 0,
             candidate_scan_kernel: None,
             candidate_scan_worker_count: 0,
@@ -713,6 +716,7 @@ impl Default for VectorScoreScan {
             candidate_scan_admitted_working_bytes: 0,
             fallback_reason_codes: Vec::new(),
             fallback_reasons: Vec::new(),
+            hybrid_plan_decision: None,
             _memory: None,
         }
     }
@@ -859,19 +863,34 @@ impl SearchOutOfCoreReader {
         }
         #[cfg(feature = "vector-search")]
         let drops_raw = self.manifest.vector_quantization.drops_raw_vectors();
+        #[cfg(not(feature = "vector-search"))]
+        let drops_raw = false;
         #[cfg(feature = "vector-search")]
         if vector_execution_options.exact && drops_raw {
             return Err(HawDBError::Semantic(
                 "exact vector search is unavailable on rabitq_4bit_only projections".into(),
             ));
         }
+
+        // Evaluate the analytical hybrid vector cost model (#2963) before
+        // choosing between exact prefilter, filtered DiskANN, and vector-first
+        // batched membership probes.
+        let total_vector_docs: usize = self
+            .segments
+            .iter()
+            .map(|artifact| {
+                artifact
+                    .layout
+                    .segments
+                    .iter()
+                    .map(|seg| seg.vectors.entry_count)
+                    .fold(0usize, usize::saturating_add)
+            })
+            .fold(0usize, usize::saturating_add);
+        let eligible_docs = (!candidate_set.is_unfiltered()).then(|| candidate_set.cardinality());
         #[cfg(feature = "vector-search")]
-        if (options.compressed == CompressedVectorSearchMode::Disabled || drops_raw)
-            && !vector_execution_options.exact
-            && (self.vector_layers_use_diskann() || drops_raw)
-        {
-            // Only cosine leaves a zero query undefined; L2 ranks it normally.
-            let mut nonzero = metric != hawdb_core::VectorDistance::Cosine;
+        let zero_query_vector = if metric == hawdb_core::VectorDistance::Cosine {
+            let mut nonzero = false;
             for chunk in query_embedding.chunks(4096) {
                 if nonzero {
                     break;
@@ -882,13 +901,146 @@ impl SearchOutOfCoreReader {
                     break;
                 }
             }
-            if !nonzero {
+            !nonzero
+        } else {
+            false
+        };
+        #[cfg(not(feature = "vector-search"))]
+        let zero_query_vector = false;
+        #[cfg(feature = "vector-search")]
+        let diskann_available = options.compressed == CompressedVectorSearchMode::Disabled
+            && self.vector_layers_use_diskann();
+        #[cfg(not(feature = "vector-search"))]
+        let diskann_available = false;
+        #[cfg(feature = "vector-search")]
+        let uses_external_direct_ordinals = self.segments.iter().all(|artifact| {
+            !Self::layer_has_vectors(artifact)
+                || artifact
+                    .rabitq_projection
+                    .as_ref()
+                    .is_some_and(|projection| projection.is_diskann())
+        });
+        #[cfg(not(feature = "vector-search"))]
+        let uses_external_direct_ordinals = false;
+        #[cfg(feature = "vector-search")]
+        let navigation_beam_for_cost =
+            vector_execution_options
+                .candidate_window()
+                .unwrap_or_else(|| {
+                    hawdb_vector_projection::diskann::DiskAnnSearchOptions::default()
+                        .beam_width
+                        .min(self.config.max_vector_candidates.get())
+                });
+        #[cfg(not(feature = "vector-search"))]
+        let navigation_beam_for_cost = retained_limit.unwrap_or(1).max(1);
+        let mut cost_input = crate::HybridVectorCostInput::new(
+            total_vector_docs,
+            query_embedding.len(),
+            retained_limit.unwrap_or(1).max(1),
+        );
+        cost_input.eligible_docs = eligible_docs;
+        cost_input.navigation_beam = navigation_beam_for_cost;
+        cost_input.max_vector_candidates = self.config.max_vector_candidates.get();
+        cost_input.max_working_bytes = self
+            .config
+            .max_vector_search_working_bytes
+            .get()
+            .min(vector_execution_options.max_working_bytes);
+        cost_input.exact_requested = vector_execution_options.exact;
+        cost_input.raw_vectors_available = !drops_raw;
+        cost_input.diskann_available = diskann_available;
+        cost_input.has_resumable_or_sufficient_source = diskann_available
+            && !drops_raw
+            && self.config.max_vector_candidates.get() >= retained_limit.unwrap_or(1).max(1);
+        cost_input.uses_external_direct_ordinals = uses_external_direct_ordinals;
+        cost_input.zero_query_vector = zero_query_vector;
+        cost_input.plan_override = vector_execution_options.hybrid_plan_override();
+        let plan_decision = match crate::plan_hybrid_vector_search(
+            &cost_input,
+            &crate::HybridVectorCostModel::default(),
+        ) {
+            Ok(decision) => Some(decision),
+            Err(_)
+                if vector_execution_options.hybrid_plan_override()
+                    == crate::HybridVectorPlanOverride::Default
+                    && drops_raw =>
+            {
+                // Pure quantized-only layers without raw vectors or a DiskANN
+                // graph continue using the existing RaBitQ serving and
+                // precision fail-closed guards in Default mode.
+                None
+            }
+            Err(error) => return Err(HawDBError::Semantic(error.to_string())),
+        };
+
+        // When the caller enabled cost-based automatic selection or forced a
+        // specific legal plan, execute the chosen physical strategy directly.
+        if vector_execution_options.hybrid_plan_override()
+            != crate::HybridVectorPlanOverride::Default
+            && let Some(decision) = plan_decision.as_ref()
+        {
+            match decision.selected_plan {
+                crate::HybridVectorPlanKind::ExactPrefilter => {
+                    let mut scan = self.scan_scalar_vector_scores(
+                        query_embedding,
+                        candidate_set,
+                        retained_limit,
+                        vector_execution_options,
+                        metrics,
+                        options.query,
+                        options.overlay,
+                        options.allowed_overlay_ids,
+                        options.predicates,
+                        options.typed_predicates,
+                    )?;
+                    scan.hybrid_plan_decision = plan_decision;
+                    return Ok(scan);
+                }
+                crate::HybridVectorPlanKind::VectorFirstBatchedMembership => {
+                    #[cfg(feature = "vector-search")]
+                    {
+                        let mut scan = self
+                            .scan_vector_first_batched_membership(
+                                query_embedding,
+                                candidate_set,
+                                retained_limit,
+                                decision,
+                                &options,
+                                metrics,
+                            )
+                            .map_err(RabitqScanError::into_error)?;
+                        scan.hybrid_plan_decision = plan_decision;
+                        return Ok(scan);
+                    }
+                    #[cfg(not(feature = "vector-search"))]
+                    {
+                        return Err(HawDBError::Semantic(
+                            "vector-first batched membership requires the vector-search feature"
+                                .into(),
+                        ));
+                    }
+                }
+                crate::HybridVectorPlanKind::FilteredDiskAnn | _ => {
+                    // Fall through to the DiskANN path below and attach `plan_decision`.
+                }
+            }
+        }
+
+        #[cfg(feature = "vector-search")]
+        if (options.compressed == CompressedVectorSearchMode::Disabled || drops_raw)
+            && !vector_execution_options.exact
+            && (self.vector_layers_use_diskann() || drops_raw)
+        {
+            if zero_query_vector {
                 if drops_raw {
-                    return Ok(VectorScoreScan::default());
+                    return Ok(VectorScoreScan {
+                        hybrid_plan_decision: plan_decision,
+                        ..VectorScoreScan::default()
+                    });
                 }
                 // Ordinary Search historically treats undefined cosine scores
                 // as absent. Schema-bound vector queries validate separately.
-                return self.scan_scalar_vector_scores(
+                let mut scan = self.scan_scalar_vector_scores(
                     query_embedding,
                     candidate_set,
                     retained_limit,
@@ -899,7 +1051,9 @@ impl SearchOutOfCoreReader {
                     options.allowed_overlay_ids,
                     options.predicates,
                     options.typed_predicates,
-                );
+                )?;
+                scan.hybrid_plan_decision = plan_decision;
+                return Ok(scan);
             }
             // A per-query window replaces the default navigation window; the
             // reader's candidate limit still applies below.
@@ -936,7 +1090,7 @@ impl SearchOutOfCoreReader {
                     .get()
                     .max(base_candidate_limit),
             );
-            return self
+            let mut scan = self
                 .scan_rabitq_vector_scores(
                     query_embedding,
                     candidate_set,
@@ -954,7 +1108,9 @@ impl SearchOutOfCoreReader {
                         typed_predicates: Some(options.typed_predicates),
                     },
                 )
-                .map_err(RabitqScanError::into_error);
+                .map_err(RabitqScanError::into_error)?;
+            scan.hybrid_plan_decision = plan_decision;
+            return Ok(scan);
         }
         match options.compressed {
             CompressedVectorSearchMode::Disabled => {
@@ -982,6 +1138,7 @@ impl SearchOutOfCoreReader {
                             .to_string(),
                     );
                 }
+                scan.hybrid_plan_decision = plan_decision;
                 Ok(scan)
             }
             CompressedVectorSearchMode::Preferred => {
@@ -1151,7 +1308,121 @@ impl SearchOutOfCoreReader {
             .map(|context| context.memory.reserve(ID_SET_ROOT_BYTES))
             .transpose()?;
         let mut scored_document_ids = BTreeSet::new();
+        #[cfg(feature = "vector-search")]
+        let mut direct_embedding = Vec::new();
         for (layer, artifact) in self.segments.iter().enumerate() {
+            if candidate_set.layer_cardinality(layer) == 0 {
+                continue;
+            }
+            // Fast path (#2963): when the query is filtered and the layer has a
+            // DiskANN raw-vector mmap backing, read raw embeddings directly by
+            // the eligible candidate block's stored `vector_ordinal` without
+            // scanning the full vector segment head or probing `contains()`
+            // across non-eligible rows.
+            #[cfg(feature = "vector-search")]
+            if !candidate_set.is_unfiltered()
+                && !artifact.vector_quantization.drops_raw_vectors()
+                && let Some(projection) = artifact
+                    .rabitq_projection
+                    .as_ref()
+                    .filter(|projection| projection.is_diskann())
+            {
+                let active_segments = artifact
+                    .descriptor
+                    .segments
+                    .iter()
+                    .filter(|seg| candidate_set.segment_cardinality(layer, seg.segment_id) > 0)
+                    .count();
+                if active_segments == 0 {
+                    continue;
+                }
+                segment_scan_count = segment_scan_count.saturating_add(active_segments);
+                let mut vector_bytes_read = 0u64;
+                let mut candidate_metrics = SearchOutOfCoreMetrics::default();
+                candidate_set.visit_layer_entries(
+                    layer,
+                    task_context,
+                    &mut candidate_metrics,
+                    |id, vector_ordinal| {
+                        let Some(ordinal) = vector_ordinal else {
+                            return Ok(());
+                        };
+                        if overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                            || !self.visibility.is_visible(artifact.content_segment_id, id)
+                        {
+                            return Ok(());
+                        }
+                        let found = projection
+                            .read_diskann_embedding(ordinal, &mut direct_embedding, task_context)
+                            .expect("checked DiskANN projection")
+                            .map_err(vector_projection_error)?;
+                        if !found {
+                            return Err(HawDBError::Storage(format!(
+                                "search direct exact vector ordinal {ordinal} was not found in graph artifact"
+                            )));
+                        }
+                        let embedding = direct_embedding.as_slice();
+                        if embedding.len() != query_embedding.len() || embedding.is_empty() {
+                            return Ok(());
+                        }
+                        if embedding.iter().any(|v| !v.is_finite()) {
+                            return Err(HawDBError::Storage(format!(
+                                "search direct exact vector ordinal {ordinal} contains non-finite value"
+                            )));
+                        }
+                        if scored_document_ids.contains(id) {
+                            return Err(HawDBError::Storage(format!(
+                                "search out-of-core segment set has duplicate document {id}"
+                            )));
+                        }
+                        if scored_document_ids.len() == max_scored_documents {
+                            return Err(ResourceBudgetError {
+                                resource: ResourceBudgetKind::MetadataEntries,
+                                scope: ResourceBudgetScope::Operator,
+                                owner: "search vector uniqueness check".into(),
+                                memory_class: None,
+                                requested: 1,
+                                used: max_scored_documents as u64,
+                                budget: max_scored_documents as u64,
+                                budget_option: entries_option,
+                                message: format!(
+                                    "search vector uniqueness check requires more than {max_scored_documents} document ids"
+                                ),
+                                retryable: false,
+                            }
+                            .into());
+                        }
+                        if let Some(memory) = &mut id_memory {
+                            memory.grow(add(ID_SET_ENTRY_BYTES, id.len())?)?;
+                        }
+                        scored_document_ids.insert(id.to_string());
+                        vector_document_count = vector_document_count.saturating_add(1);
+                        vector_bytes_read = vector_bytes_read.saturating_add(
+                            (embedding.len() as u64)
+                                .saturating_mul(std::mem::size_of::<f32>() as u64),
+                        );
+                        if let Some(score) = query_scorer.score(embedding)
+                            && score > 0.0
+                        {
+                            if context.is_some() {
+                                collector.push_borrowed(id, score)?;
+                            } else {
+                                collector.push(id.to_string(), score)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                metrics.vector_bytes_read =
+                    metrics.vector_bytes_read.saturating_add(vector_bytes_read);
+                metrics.candidate_block_reads = metrics
+                    .candidate_block_reads
+                    .saturating_add(candidate_metrics.candidate_block_reads);
+                metrics.candidate_bytes_read = metrics
+                    .candidate_bytes_read
+                    .saturating_add(candidate_metrics.candidate_bytes_read);
+                continue;
+            }
             for segment in &artifact.descriptor.segments {
                 checkpoint_vector_task(task_context)?;
                 if candidate_set.segment_cardinality(layer, segment.segment_id) == 0 {
@@ -2111,6 +2382,7 @@ impl SearchOutOfCoreReader {
             }
             .to_string(),
             generated_candidate_count,
+            candidate_scan_rounds: 1,
             reranked_candidate_count,
             candidate_scan_kernel,
             candidate_scan_worker_count,
@@ -2126,6 +2398,471 @@ impl SearchOutOfCoreReader {
                 .saturating_add(selected_candidate_bytes),
             fallback_reason_codes: Vec::new(),
             fallback_reasons: Vec::new(),
+            hybrid_plan_decision: None,
+        })
+    }
+
+    /// Executes the vector-first batched membership strategy (#2963): runs
+    /// unfiltered DiskANN in escalating candidate batches, resolves logical IDs
+    /// for new ordinals, tests batched membership against `candidate_set` in
+    /// sorted ID order, and raw-reranks surviving eligible hits.
+    #[cfg(feature = "vector-search")]
+    fn scan_vector_first_batched_membership(
+        &self,
+        query_embedding: &[f32],
+        candidate_set: &CandidateSet<'_>,
+        retained_limit: Option<usize>,
+        decision: &crate::HybridVectorPlanDecision,
+        options: &ScanOptions<'_>,
+        metrics: &mut SearchOutOfCoreMetrics,
+    ) -> RabitqResult<VectorScoreScan> {
+        let vector_execution_options = options.execution;
+        let task_context = vector_execution_options.task_context;
+        checkpoint_vector_task(task_context)?;
+        let metric = self.vector_metric()?;
+        let target_hits = retained_limit.unwrap_or(1).max(1);
+        let max_candidates = self.config.max_vector_candidates.get();
+        if target_hits > max_candidates {
+            return Err(RabitqScanError::Budget(
+                hawdb_core::ResourceBudgetError {
+                    resource: hawdb_core::ResourceBudgetKind::MetadataEntries,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "vector-first candidate window".into(),
+                    memory_class: None,
+                    requested: target_hits as u64,
+                    used: 0,
+                    budget: max_candidates as u64,
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorCandidates,
+                    message: "vector rank window exceeds the candidate limit".into(),
+                    retryable: false,
+                }
+                .into(),
+            ));
+        }
+        let scan_working_bytes = self
+            .config
+            .max_vector_search_working_bytes
+            .get()
+            .min(vector_execution_options.max_working_bytes);
+        let working_budget_option = vector_working_bytes_option(
+            self.config.max_vector_search_working_bytes.get(),
+            vector_execution_options.max_working_bytes,
+        );
+        let max_parallelism = if self.manifest.vector_quantization.is_default() {
+            self.config
+                .max_vector_search_parallelism
+                .get()
+                .min(vector_execution_options.max_parallelism.get())
+        } else {
+            1
+        };
+        let pass_rate = decision.estimated_pass_rate.clamp(0.05, 1.0);
+        let mut batch_window = ((target_hits as f64 / pass_rate).ceil() as usize)
+            .max(target_hits.saturating_mul(2))
+            .max(64)
+            .min(max_candidates);
+
+        const SEEN_ORDINAL_ENTRY_BYTES: usize = std::mem::size_of::<(usize, u64)>() + 32;
+        const ROUND_BATCH_ENTRY_BYTES: usize = std::mem::size_of::<(String, usize, u64)>();
+        const SURVIVING_ENTRY_BYTES: usize = std::mem::size_of::<(usize, u64, String)>();
+
+        struct VectorFirstBudget {
+            cap: usize,
+            used: usize,
+            peak: usize,
+            option: hawdb_core::ResourceBudgetOption,
+            lease: Option<QueryMemoryLease>,
+        }
+
+        impl VectorFirstBudget {
+            fn new(
+                cap: usize,
+                option: hawdb_core::ResourceBudgetOption,
+                query: Option<QueryContext<'_>>,
+            ) -> RabitqResult<Self> {
+                let lease = query.map(|query| query.memory.reserve(0)).transpose()?;
+                Ok(Self {
+                    cap,
+                    used: 0,
+                    peak: 0,
+                    option,
+                    lease,
+                })
+            }
+
+            fn remaining(&self) -> usize {
+                self.cap.saturating_sub(self.used)
+            }
+
+            fn try_grow(&mut self, bytes: usize, label: &str) -> RabitqResult<()> {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                let required = self.used.checked_add(bytes).ok_or_else(|| {
+                    HawDBError::Storage(format!("vector-first {label} byte count overflow"))
+                })?;
+                if required > self.cap {
+                    return Err(RabitqScanError::working_budget(
+                        required as u64,
+                        self.cap as u64,
+                        self.option,
+                        format!(
+                            "vector-first {label} requires {required} bytes, exceeding working budget {}",
+                            self.cap
+                        ),
+                    ));
+                }
+                if let Some(lease) = &mut self.lease {
+                    lease.grow(bytes)?;
+                }
+                self.used = required;
+                self.peak = self.peak.max(self.used);
+                Ok(())
+            }
+
+            fn shrink(&mut self, bytes: usize) {
+                let release = bytes.min(self.used);
+                if release == 0 {
+                    return;
+                }
+                self.used -= release;
+                if let Some(lease) = &mut self.lease {
+                    lease.shrink(release);
+                }
+            }
+        }
+
+        let mut working_budget =
+            VectorFirstBudget::new(scan_working_bytes, working_budget_option, options.query)?;
+        let mut seen_ordinals: BTreeSet<(usize, u64)> = BTreeSet::new();
+        let mut seen_ordinals_bytes = 0usize;
+        let mut surviving: Vec<(usize, u64, String)> = Vec::new();
+        let mut surviving_bytes = 0usize;
+        let mut diskann_scratch = hawdb_vector_projection::diskann::DiskAnnSearchScratch::default();
+        let mut rounds = 0usize;
+        let mut generated_candidate_count = 0usize;
+        let mut candidate_scan_worker_count = 0usize;
+        let mut candidate_scan_segment_count = 0usize;
+        let mut candidate_scan_scanned_segment_count = 0usize;
+        let mut candidate_scan_scored_document_count = 0usize;
+        let mut candidate_scan_filtered_document_count = 0usize;
+        let mut candidate_scan_scanned_block_count = 0usize;
+        let mut candidate_scan_skipped_block_count = 0usize;
+        let mut candidate_scan_adaptive_exact_scan_count = 0usize;
+        let mut candidate_scan_payload_bytes_read = 0u64;
+        let mut candidate_scan_admitted_working_bytes = 0usize;
+        let mut candidate_scan_kernel = None;
+
+        const MAX_VECTOR_FIRST_REFILL_ROUNDS: usize = 8;
+        while rounds < MAX_VECTOR_FIRST_REFILL_ROUNDS {
+            checkpoint_vector_task(task_context)?;
+            rounds = rounds.saturating_add(1);
+            let mut all_layers_exhausted = true;
+            let mut round_batch: Vec<(String, usize, u64)> = Vec::new();
+            let mut round_batch_bytes = 0usize;
+
+            for (layer, artifact) in self.segments.iter().enumerate() {
+                if !Self::layer_has_vectors(artifact) || candidate_set.layer_cardinality(layer) == 0
+                {
+                    continue;
+                }
+                let projection = artifact.rabitq_projection.as_ref().ok_or_else(|| {
+                    HawDBError::Storage(format!(
+                        "search out-of-core layer {layer} has no DiskANN projection"
+                    ))
+                })?;
+                let layer_docs = projection.manifest().document_count;
+                if layer_docs == 0 {
+                    continue;
+                }
+                let layer_window = batch_window.min(layer_docs);
+                if layer_window < layer_docs {
+                    all_layers_exhausted = false;
+                }
+                let remaining_operator = working_budget.remaining();
+                let projection_working_bytes = options.query.map_or(remaining_operator, |query| {
+                    remaining_operator.min(query.memory.available_bytes())
+                });
+                if projection_working_bytes == 0 {
+                    return Err(RabitqScanError::working_budget(
+                        working_budget.used.saturating_add(1) as u64,
+                        scan_working_bytes as u64,
+                        working_budget_option,
+                        "vector-first batched search has no remaining working budget".into(),
+                    ));
+                }
+                let mut search_options = hawdb_vector_projection::ProjectionSearchOptions::new()
+                    .with_max_parallelism(
+                        NonZeroUsize::new(max_parallelism)
+                            .expect("out-of-core vector parallelism is non-zero"),
+                    )
+                    .with_max_working_bytes(projection_working_bytes)
+                    .with_kernel(vector_execution_options.kernel.projection_preference());
+                if let Some(task_context) = task_context {
+                    search_options = search_options.with_task_context(task_context);
+                }
+                if diskann_scratch.allocated_bytes() > projection_working_bytes {
+                    diskann_scratch.release();
+                }
+                let projection_memory = options
+                    .query
+                    .map(|query| query.memory.reserve(projection_working_bytes))
+                    .transpose()?;
+                let output = projection
+                    .search(
+                        query_embedding,
+                        layer_window,
+                        search_options,
+                        vector_execution_options.navigation_beam(layer_window),
+                        None,
+                        &mut diskann_scratch,
+                    )
+                    .map_err(RabitqScanError::projection)?;
+                drop(projection_memory);
+                let report = output.report;
+                metrics.rabitq_payload_bytes_read = metrics
+                    .rabitq_payload_bytes_read
+                    .saturating_add(report.payload_bytes_read);
+                generated_candidate_count =
+                    generated_candidate_count.saturating_add(report.candidate_count);
+                candidate_scan_worker_count =
+                    candidate_scan_worker_count.saturating_add(report.worker_count);
+                candidate_scan_segment_count =
+                    candidate_scan_segment_count.saturating_add(report.segment_count);
+                candidate_scan_scanned_segment_count = candidate_scan_scanned_segment_count
+                    .saturating_add(report.scanned_segment_count);
+                candidate_scan_scored_document_count = candidate_scan_scored_document_count
+                    .saturating_add(report.scored_document_count);
+                candidate_scan_filtered_document_count = candidate_scan_filtered_document_count
+                    .saturating_add(report.filtered_document_count);
+                candidate_scan_scanned_block_count =
+                    candidate_scan_scanned_block_count.saturating_add(report.scanned_block_count);
+                candidate_scan_skipped_block_count =
+                    candidate_scan_skipped_block_count.saturating_add(report.skipped_block_count);
+                candidate_scan_adaptive_exact_scan_count = candidate_scan_adaptive_exact_scan_count
+                    .saturating_add(report.adaptive_exact_scan_count);
+                candidate_scan_payload_bytes_read =
+                    candidate_scan_payload_bytes_read.saturating_add(report.payload_bytes_read);
+                candidate_scan_admitted_working_bytes = candidate_scan_admitted_working_bytes.max(
+                    working_budget
+                        .used
+                        .saturating_add(report.admitted_working_bytes),
+                );
+                candidate_scan_kernel.get_or_insert_with(|| report.kernel.as_str().to_string());
+
+                let mut new_ordinals: Vec<u64> = Vec::new();
+                let mut new_ordinals_bytes = 0usize;
+                for hit in &output.hits {
+                    if seen_ordinals.contains(&(layer, hit.id)) {
+                        continue;
+                    }
+                    let step_bytes =
+                        SEEN_ORDINAL_ENTRY_BYTES.saturating_add(std::mem::size_of::<u64>());
+                    working_budget.try_grow(step_bytes, "seen-ordinal state")?;
+                    seen_ordinals.insert((layer, hit.id));
+                    seen_ordinals_bytes =
+                        seen_ordinals_bytes.saturating_add(SEEN_ORDINAL_ENTRY_BYTES);
+                    new_ordinals.push(hit.id);
+                    new_ordinals_bytes =
+                        new_ordinals_bytes.saturating_add(std::mem::size_of::<u64>());
+                }
+                if new_ordinals.is_empty() {
+                    continue;
+                }
+                new_ordinals.sort_unstable();
+                for (layout, segment) in artifact
+                    .layout
+                    .segments
+                    .iter()
+                    .zip(&artifact.descriptor.segments)
+                {
+                    let end = layout
+                        .vector_ordinal_base
+                        .saturating_add(layout.vectors.entry_count as u64);
+                    let start_idx =
+                        new_ordinals.partition_point(|&ord| ord < layout.vector_ordinal_base);
+                    let end_idx = new_ordinals.partition_point(|&ord| ord < end);
+                    if start_idx == end_idx {
+                        continue;
+                    }
+                    self.visit_vector_segment_selected_ids(
+                        artifact,
+                        segment,
+                        metrics,
+                        options.query,
+                        new_ordinals[start_idx..end_idx].iter().copied(),
+                        |ordinal, id| {
+                            let entry_bytes = ROUND_BATCH_ENTRY_BYTES.saturating_add(id.len());
+                            working_budget
+                                .try_grow(entry_bytes, "round ID batch")
+                                .map_err(RabitqScanError::into_error)?;
+                            round_batch_bytes = round_batch_bytes.saturating_add(entry_bytes);
+                            round_batch.push((id.to_string(), layer, ordinal));
+                            Ok(())
+                        },
+                    )?;
+                }
+                drop(new_ordinals);
+                working_budget.shrink(new_ordinals_bytes);
+            }
+
+            // Sort batch by logical ID so `SpilledCandidateSet::contains` hits
+            // candidate blocks sequentially.
+            round_batch.sort_by(|left, right| left.0.cmp(&right.0));
+            for (id, layer, ordinal) in round_batch {
+                let batch_entry_bytes = ROUND_BATCH_ENTRY_BYTES.saturating_add(id.len());
+                let artifact = &self.segments[layer];
+                let keep = !options
+                    .overlay
+                    .is_some_and(|overlay| overlay.is_superseded(&id))
+                    && self.visibility.is_visible(artifact.content_segment_id, &id)
+                    && candidate_set.contains(&id, metrics)?;
+                if keep {
+                    let surviving_entry_bytes = SURVIVING_ENTRY_BYTES.saturating_add(id.len());
+                    if surviving_entry_bytes > batch_entry_bytes {
+                        working_budget.try_grow(
+                            surviving_entry_bytes - batch_entry_bytes,
+                            "surviving candidate IDs",
+                        )?;
+                    } else {
+                        working_budget.shrink(batch_entry_bytes - surviving_entry_bytes);
+                    }
+                    round_batch_bytes = round_batch_bytes.saturating_sub(batch_entry_bytes);
+                    surviving_bytes = surviving_bytes.saturating_add(surviving_entry_bytes);
+                    surviving.push((layer, ordinal, id));
+                } else {
+                    drop(id);
+                    round_batch_bytes = round_batch_bytes.saturating_sub(batch_entry_bytes);
+                    working_budget.shrink(batch_entry_bytes);
+                }
+            }
+            if round_batch_bytes > 0 {
+                working_budget.shrink(round_batch_bytes);
+            }
+
+            if surviving.len() >= target_hits
+                || all_layers_exhausted
+                || batch_window >= max_candidates
+            {
+                break;
+            }
+            batch_window = batch_window.saturating_mul(2).min(max_candidates);
+        }
+        drop(diskann_scratch);
+        drop(seen_ordinals);
+        working_budget.shrink(seen_ordinals_bytes);
+        candidate_scan_admitted_working_bytes =
+            candidate_scan_admitted_working_bytes.max(working_budget.peak);
+
+        let mut collector = BoundedScoreCollector::with_context(
+            retained_limit,
+            admitted_score_entries(self.config.max_score_entries.get(), scan_working_bytes),
+            admitted_score_entries_option(self.config.max_score_entries.get(), scan_working_bytes),
+            options.query,
+        )?;
+        let query_scorer = if surviving.is_empty() {
+            VectorRelevanceQuery::unprepared(query_embedding, metric)
+        } else {
+            VectorRelevanceQuery::with_work(query_embedding, metric, || {
+                options.query.map_or_else(
+                    || checkpoint_vector_task(task_context),
+                    |query| query.checkpoint(),
+                )
+            })?
+        }
+        .with_scoring(self.vector_scoring());
+        let embedding_buffer_bytes = query_embedding
+            .len()
+            .saturating_mul(std::mem::size_of::<f32>());
+        working_budget.try_grow(embedding_buffer_bytes, "rerank embedding buffer")?;
+        let mut diskann_embedding = Vec::with_capacity(query_embedding.len());
+        let mut reranked_candidate_count = 0usize;
+        let mut vector_document_count = 0usize;
+        for (layer, ordinal, id) in surviving {
+            let entry_bytes = SURVIVING_ENTRY_BYTES.saturating_add(id.len());
+            checkpoint_vector_task(task_context)?;
+            let artifact = &self.segments[layer];
+            let projection = artifact
+                .rabitq_projection
+                .as_ref()
+                .expect("checked DiskANN projection");
+            let found = projection
+                .read_diskann_embedding(ordinal, &mut diskann_embedding, task_context)
+                .expect("checked DiskANN projection")
+                .map_err(RabitqScanError::projection)?;
+            if !found {
+                return Err(HawDBError::Storage(format!(
+                    "search vector-first candidate ordinal {ordinal} was not found in graph artifact"
+                ))
+                .into());
+            }
+            reranked_candidate_count = reranked_candidate_count.saturating_add(1);
+            vector_document_count = vector_document_count.saturating_add(1);
+            metrics.vector_bytes_read = metrics.vector_bytes_read.saturating_add(
+                (diskann_embedding.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64),
+            );
+            if let Some(score) = rerank_score(
+                &query_scorer,
+                &diskann_embedding,
+                RerankScore::Relevance,
+                || {
+                    options.query.map_or_else(
+                        || checkpoint_vector_task(task_context),
+                        |query| query.checkpoint(),
+                    )
+                },
+            )? {
+                collector.push(id, score)?;
+            }
+            surviving_bytes = surviving_bytes.saturating_sub(entry_bytes);
+            working_budget.shrink(entry_bytes);
+        }
+        drop(diskann_embedding);
+        working_budget.shrink(embedding_buffer_bytes.saturating_add(surviving_bytes));
+        candidate_scan_admitted_working_bytes =
+            candidate_scan_admitted_working_bytes.max(working_budget.peak);
+        drop(working_budget);
+        if let Some(overlay) = options.overlay {
+            overlay.score_vectors_into(
+                query_embedding,
+                metric,
+                self.vector_scoring(),
+                options.predicates,
+                options.typed_predicates,
+                options.allowed_overlay_ids,
+                &mut collector,
+                &mut vector_document_count,
+                task_context,
+            )?;
+        }
+        let matching_count = collector.matching_count;
+        let scores = collector.finish()?;
+        Ok(VectorScoreScan {
+            scores: scores.values,
+            _memory: scores.memory,
+            matching_count,
+            vector_document_count,
+            segment_scan_count: 0,
+            backend: "hawdb_diskann_vector_first_batched_membership".to_string(),
+            candidate_score_source: "graph_distance".to_string(),
+            generated_candidate_count,
+            candidate_scan_rounds: rounds,
+            reranked_candidate_count,
+            candidate_scan_kernel,
+            candidate_scan_worker_count,
+            candidate_scan_segment_count,
+            candidate_scan_scanned_segment_count,
+            candidate_scan_scored_document_count,
+            candidate_scan_filtered_document_count,
+            candidate_scan_scanned_block_count,
+            candidate_scan_skipped_block_count,
+            candidate_scan_adaptive_exact_scan_count,
+            candidate_scan_payload_bytes_read,
+            candidate_scan_admitted_working_bytes,
+            fallback_reason_codes: Vec::new(),
+            fallback_reasons: Vec::new(),
+            hybrid_plan_decision: None,
         })
     }
 
@@ -2641,6 +3378,276 @@ mod tests {
         assert_eq!(
             heap_hits.heap.peek().unwrap().0.logical_id.as_deref(),
             Some(long_b.as_str())
+        );
+    }
+
+    #[test]
+    fn vector_first_multi_layer_long_ids_enforces_tight_ledger_and_restores_on_refusal_and_cancellation(
+    ) {
+        use crate::out_of_core::query_memory::Predicates;
+        use crate::out_of_core::vector_serving::{QueryContext, ScanOptions};
+        use crate::out_of_core::{
+            SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
+            SearchOutOfCoreReader, SearchOutOfCoreStorageFormat,
+        };
+        use crate::{
+            CompressedVectorSearchMode, HybridVectorPlanKind, HybridVectorPlanOverride,
+            SearchOutOfCoreMetrics, SearchProjectionDelta, SearchProjectionKind,
+            SearchProjectionRow, TypedSearchPredicateSet, VectorSearchExecutionOptions,
+        };
+        use hawdb_core::{HawDBError, RuntimeCancellationToken, RuntimeTaskContext};
+        use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+        use std::collections::BTreeMap;
+        use std::num::NonZeroUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-vf-budget-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let make_row = |layer_tag: &str, idx: usize| {
+            let mut emb = vec![0.0_f32; 16];
+            emb[0] = 1.0 - (idx as f32) * 0.005;
+            emb[1 + (idx % 15)] = 0.25;
+            let mut metadata = BTreeMap::new();
+            metadata.insert(
+                "space_id".to_string(),
+                if !idx.is_multiple_of(4) { "s1" } else { "s2" }.to_string(),
+            );
+            let long_ext = format!("{layer_tag}_{}_{idx:04}", "x".repeat(480));
+            SearchProjectionRow {
+                kind: SearchProjectionKind::Memory,
+                external_id: long_ext,
+                title: String::new(),
+                body: format!("doc {layer_tag} {idx}"),
+                embedding: Some(emb),
+                source_id: None,
+                metadata,
+            }
+        };
+
+        // Layer 0 (80 docs with long IDs).
+        let mut layer0_docs: Vec<_> = (0..80).map(|i| make_row("L0", i).into_document()).collect();
+        layer0_docs.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &dir,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::default());
+        for doc in layer0_docs {
+            writer.push(doc).unwrap();
+        }
+        writer.finish().unwrap();
+
+        // Layer 1 (80 more docs with long IDs via incremental append).
+        let base_reader = SearchOutOfCoreReader::open(&dir).unwrap();
+        let update = SearchOutOfCoreGenerationWriter::prepare_delta(
+            &base_reader,
+            SearchProjectionDelta {
+                upserts: (0..80).map(|i| make_row("L1", i)).collect(),
+                source_graph_commit_epoch: Some(2),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        update.finish().unwrap();
+
+        let reader = SearchOutOfCoreReader::open(&dir).unwrap();
+        assert_eq!(
+            reader.segments.len(),
+            2,
+            "expected 2 physical vector layers"
+        );
+
+        let mut query_vec = vec![0.0_f32; 16];
+        query_vec[0] = 1.0;
+        let mut filters = BTreeMap::new();
+        filters.insert("space_id".to_string(), "s1".to_string());
+        let preds = Predicates::new(&filters, None).unwrap();
+        let typed = TypedSearchPredicateSet::empty();
+        let mut typed_report = crate::TypedSearchPredicateReport::default();
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let candidate_set = reader
+            .build_candidate_set_typed(
+                crate::out_of_core::candidate_set::CandidateFilter {
+                    predicates: &preds.predicates,
+                    typed_predicates: Some(&typed),
+                    eligible: None,
+                    overlay: None,
+                },
+                &mut preds.report.clone(),
+                &mut typed_report,
+                &mut metrics,
+                None,
+                None,
+                crate::out_of_core::query_output::Memory(None),
+            )
+            .unwrap();
+
+        let governor = crate::build_memory::read::tests::governor();
+        let wide_cap = 8 * 1024 * 1024;
+        let permit = governor
+            .try_admit(
+                hawdb_qos::RuntimeWorkRequest::background_maintenance(wide_cap as u64)
+                    .with_io_wave_slots(1),
+            )
+            .unwrap();
+
+        // 1. Tight ledger (48 KiB): 2 layers x 64 candidates x ~520B IDs exceeds the cap
+        //    once DiskANN projection + seen_ordinals + round_batch are charged.
+        let tight_cap = 48 * 1024;
+        let tight_ledger = QueryMemoryLedger::new(NonZeroUsize::new(tight_cap).unwrap());
+        let tight_account = tight_ledger.account(
+            QueryMemoryClass::ExternalRead,
+            "vector-first-tight",
+            NonZeroUsize::new(tight_cap).unwrap(),
+        );
+        let task = permit.bind_task_context(RuntimeTaskContext::default());
+        let query_ctx = QueryContext {
+            memory: &tight_account,
+            task: &task,
+            execution: Some(&permit),
+            io_scope: None,
+        };
+        let exec_tight = VectorSearchExecutionOptions::admitted(tight_cap, &task)
+            .with_hybrid_plan_override(HybridVectorPlanOverride::Force(
+                HybridVectorPlanKind::VectorFirstBatchedMembership,
+            ));
+        let tight_res = reader.scan_vector_scores(
+            &query_vec,
+            &candidate_set,
+            Some(10),
+            ScanOptions {
+                compressed: CompressedVectorSearchMode::Disabled,
+                execution: exec_tight,
+                candidate_window: None,
+                query: Some(query_ctx),
+                overlay: None,
+                allowed_overlay_ids: None,
+                predicates: &preds.predicates,
+                typed_predicates: &typed,
+            },
+            &mut metrics,
+        );
+        assert!(
+            matches!(tight_res, Err(HawDBError::ResourceBudgetExceeded(_))),
+            "expected typed ResourceBudgetExceeded refusal under tight multi-layer long-ID ledger, got {tight_res:?}"
+        );
+        assert!(
+            tight_ledger.snapshot().peak_bytes <= tight_cap,
+            "peak_bytes {} exceeded cap {tight_cap}",
+            tight_ledger.snapshot().peak_bytes
+        );
+        assert_eq!(
+            tight_ledger.snapshot().used_bytes,
+            0,
+            "ledger must return to 0 after refusal"
+        );
+
+        // 2. Cancellation restores ledger cleanly to 0.
+        let cancel_ledger = QueryMemoryLedger::new(NonZeroUsize::new(wide_cap).unwrap());
+        let cancel_account = cancel_ledger.account(
+            QueryMemoryClass::ExternalRead,
+            "vector-first-cancel",
+            NonZeroUsize::new(wide_cap).unwrap(),
+        );
+        let cancel_token = RuntimeCancellationToken::new();
+        cancel_token.cancel();
+        let cancelled_task =
+            permit.bind_task_context(RuntimeTaskContext::without_deadline(cancel_token));
+        let cancel_ctx = QueryContext {
+            memory: &cancel_account,
+            task: &cancelled_task,
+            execution: Some(&permit),
+            io_scope: None,
+        };
+        let exec_cancel = VectorSearchExecutionOptions::admitted(wide_cap, &cancelled_task)
+            .with_hybrid_plan_override(HybridVectorPlanOverride::Force(
+                HybridVectorPlanKind::VectorFirstBatchedMembership,
+            ));
+        let cancel_res = reader.scan_vector_scores(
+            &query_vec,
+            &candidate_set,
+            Some(10),
+            ScanOptions {
+                compressed: CompressedVectorSearchMode::Disabled,
+                execution: exec_cancel,
+                candidate_window: None,
+                query: Some(cancel_ctx),
+                overlay: None,
+                allowed_overlay_ids: None,
+                predicates: &preds.predicates,
+                typed_predicates: &typed,
+            },
+            &mut metrics,
+        );
+        assert!(
+            matches!(cancel_res, Err(HawDBError::RuntimeTaskStopped(_))),
+            "expected RuntimeTaskStopped on cancellation, got {cancel_res:?}"
+        );
+        assert_eq!(
+            cancel_ledger.snapshot().used_bytes,
+            0,
+            "ledger must return to 0 after cancellation"
+        );
+
+        // 3. Adequate ledger succeeds within cap and releases every byte on return.
+        let ok_ledger = QueryMemoryLedger::new(NonZeroUsize::new(wide_cap).unwrap());
+        let ok_account = ok_ledger.account(
+            QueryMemoryClass::ExternalRead,
+            "vector-first-ok",
+            NonZeroUsize::new(wide_cap).unwrap(),
+        );
+        let ok_ctx = QueryContext {
+            memory: &ok_account,
+            task: &task,
+            execution: Some(&permit),
+            io_scope: None,
+        };
+        let exec_ok = VectorSearchExecutionOptions::admitted(wide_cap, &task)
+            .with_hybrid_plan_override(HybridVectorPlanOverride::Force(
+                HybridVectorPlanKind::VectorFirstBatchedMembership,
+            ));
+        let ok_scan = reader
+            .scan_vector_scores(
+                &query_vec,
+                &candidate_set,
+                Some(10),
+                ScanOptions {
+                    compressed: CompressedVectorSearchMode::Disabled,
+                    execution: exec_ok,
+                    candidate_window: None,
+                    query: Some(ok_ctx),
+                    overlay: None,
+                    allowed_overlay_ids: None,
+                    predicates: &preds.predicates,
+                    typed_predicates: &typed,
+                },
+                &mut metrics,
+            )
+            .expect("forced vector-first with adequate budget must succeed");
+        assert_eq!(ok_scan.scores.len(), 10);
+        drop(ok_scan);
+        assert!(ok_ledger.snapshot().peak_bytes > 0);
+        assert!(ok_ledger.snapshot().peak_bytes <= wide_cap);
+        assert_eq!(
+            ok_ledger.snapshot().used_bytes,
+            0,
+            "ledger must return to 0 after normal completion"
         );
     }
 

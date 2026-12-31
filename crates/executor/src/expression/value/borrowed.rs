@@ -159,6 +159,14 @@ fn is_already_lowercase(value: &str) -> bool {
 }
 
 fn lowered<'a>(value: &str, account: Option<&QueryMemoryAccount>) -> Result<ProjectedValue<'a>> {
+    if value.is_ascii() {
+        let bytes = std::mem::size_of::<Value>().saturating_add(value.len());
+        return allocated(bytes, account, || {
+            let mut out = value.to_owned();
+            out.make_ascii_lowercase();
+            Value::String(out)
+        });
+    }
     // Unicode case conversion may expand UTF-8. Count the output before its
     // allocation; contextual final sigma has the same byte width as sigma.
     let bytes = value
@@ -2886,6 +2894,109 @@ mod tests {
             None,
         )
         .is_err());
+        assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn lowered_ascii_fast_path_matches_unicode_and_exact_memory_budgets() {
+        let all_ascii: String = (0u8..=127u8).map(char::from).collect();
+        let medium_ascii = "GraphDB_Query_Engine_".repeat(6);
+        let long_ascii = "ABCDEFGHIJKLMNOP_0123456789_abcd".repeat(32);
+        let mixed_unicode_ascii = format!("{}你好İΟΣ", "AbCdEfGh".repeat(16));
+        let catalog = Catalog::default();
+        let work = ListWork::default();
+        let make_binding = |value: &str| {
+            let mut binding = Binding::values(BTreeMap::new());
+            binding.nodes.insert(
+                "n".to_string(),
+                NodeRecord {
+                    id: hawdb_storage_contracts::NodeId(1),
+                    labels: std::collections::BTreeSet::new(),
+                    properties: BTreeMap::from([("s".to_string(), Value::String(value.into()))]),
+                },
+            );
+            binding
+        };
+        let lower_expr = ProjectionExpression::Lower(Box::new(ProjectionExpression::Property {
+            variable: "n".to_string(),
+            property: "s".to_string(),
+        }));
+
+        // Direct parity + exact budget checks on `lowered`.
+        for input in [
+            "",
+            "Alice",
+            "hello world",
+            "[@`{",
+            all_ascii.as_str(),
+            medium_ascii.as_str(),
+            long_ascii.as_str(),
+            "İ",
+            "İstanbul",
+            "ΟΣ",
+            "Σ",
+            "ΟΔΥΣΣΕΥΣ",
+            "ẞ",
+            "你好Alice",
+            mixed_unicode_ascii.as_str(),
+        ] {
+            let expected = input.to_lowercase();
+            let exact_bytes = std::mem::size_of::<Value>().saturating_add(expected.len());
+
+            // Exact-fit budget succeeds and charges the exact byte count.
+            let exact_budget = NonZeroUsize::new(exact_bytes).unwrap();
+            let exact_ledger = crate::QueryMemoryLedger::new(exact_budget);
+            let exact_account = exact_ledger.account(
+                crate::QueryMemoryClass::BlockingState,
+                "exact",
+                exact_budget,
+            );
+            let result = lowered(input, Some(&exact_account)).unwrap();
+            assert_eq!(result.as_ref(), &Value::String(expected.clone()));
+            assert_eq!(
+                exact_ledger.snapshot().used_bytes,
+                exact_bytes,
+                "exact used_bytes for input={input:?}"
+            );
+            drop(result);
+            assert_eq!(exact_ledger.snapshot().used_bytes, 0);
+
+            // One byte under budget rejects cleanly with zero leaked bytes.
+            let under_budget = NonZeroUsize::new(exact_bytes - 1).unwrap();
+            let under_ledger = crate::QueryMemoryLedger::new(under_budget);
+            let under_account = under_ledger.account(
+                crate::QueryMemoryClass::BlockingState,
+                "under",
+                under_budget,
+            );
+            assert!(
+                lowered(input, Some(&under_account)).is_err(),
+                "expected over-budget reject for input={input:?}"
+            );
+            assert_eq!(under_ledger.snapshot().used_bytes, 0);
+        }
+
+        // End-to-end LOWER keeps already-lowercase ASCII borrowed with zero charge.
+        let tiny_budget = NonZeroUsize::new(1).unwrap();
+        let tiny_ledger = crate::QueryMemoryLedger::new(tiny_budget);
+        let tiny_account =
+            tiny_ledger.account(crate::QueryMemoryClass::BlockingState, "tiny", tiny_budget);
+        let lowercase_binding = make_binding("already_lowercase_0123");
+        let borrowed = evaluate_scoped(
+            &lower_expr,
+            &catalog,
+            &lowercase_binding,
+            None,
+            Some(&tiny_account),
+            &work,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(borrowed.value, Cow::Borrowed(_)));
+        assert_eq!(
+            borrowed.as_ref(),
+            &Value::String("already_lowercase_0123".to_string())
+        );
         assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
     }
 }

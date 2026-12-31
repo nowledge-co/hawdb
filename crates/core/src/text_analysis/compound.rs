@@ -11,6 +11,7 @@
 //! emitted, keeping false-positive splits low on short or non-compound words.
 
 use super::{SearchLanguage, MAX_TOKEN_BYTES};
+use std::borrow::Cow;
 
 /// Minimum UTF-8 byte length before attempting compound decomposition.
 pub const MIN_COMPOUND_WORD_BYTES: usize = 8;
@@ -644,30 +645,14 @@ pub fn split_compound_word(
     if lowercased_word.len() < MIN_COMPOUND_WORD_BYTES || lowercased_word.len() > MAX_TOKEN_BYTES {
         return false;
     }
-    let mut best: Option<Vec<String>> = None;
-    let mut current = Vec::with_capacity(MAX_COMPOUND_PARTS);
-    let mut scratch = String::new();
-    let mut failed = [0u8; MAX_TOKEN_BYTES + 1];
-    let mut steps = 0usize;
-    search_partitions(
-        language,
-        lowercased_word,
-        0,
-        roots,
-        linkers,
-        0,
-        &mut steps,
-        &mut failed,
-        &mut scratch,
-        &mut current,
-        &mut best,
-    );
-    if let Some(parts) = best
-        && parts.len() >= 2
-    {
-        for part in parts {
-            if !out.contains(&part) {
-                out.push(part);
+    let mut search = CompoundSearch::new(language, roots, linkers);
+    search.search_partitions(lowercased_word, 0, 0);
+    if search.best_len >= 2 {
+        for slot in &mut search.best[..search.best_len] {
+            if let Some(part) = slot.take()
+                && !out.iter().any(|existing| existing == part.as_ref())
+            {
+                out.push(part.into_owned());
             }
         }
         return out.len() >= 2;
@@ -675,138 +660,161 @@ pub fn split_compound_word(
     false
 }
 
-fn canonical_root(
+struct CompoundSearch {
     language: SearchLanguage,
-    roots: &[&str],
-    candidate: &str,
-    scratch: &mut String,
-) -> Option<String> {
-    if candidate.chars().count() < MIN_COMPOUND_PART_CHARS {
-        return None;
-    }
-    if roots.binary_search(&candidate).is_ok() {
-        return Some(candidate.to_owned());
-    }
-    scratch.clear();
-    super::stem_lowercased_word_into(language, candidate, scratch);
-    if scratch.chars().count() < MIN_COMPOUND_PART_CHARS {
-        return None;
-    }
-    if roots.binary_search(&scratch.as_str()).is_ok() {
-        return Some(scratch.clone());
-    }
-    // Some Snowball rules (e.g. Dutch "rekening" -> "reken" -> "rek") reach
-    // their idempotent root on a second pass. Match that idempotent entry
-    // while emitting the single-pass stem produced for standalone queries.
-    if scratch.as_str() != candidate {
-        let mut second = String::new();
-        super::stem_lowercased_word_into(language, scratch.as_str(), &mut second);
-        if second.chars().count() >= MIN_COMPOUND_PART_CHARS
-            && roots.binary_search(&second.as_str()).is_ok()
-        {
-            return Some(scratch.clone());
-        }
-    }
-    None
+    roots: &'static [&'static str],
+    linkers: &'static [&'static str],
+    steps: usize,
+    failed: [u8; MAX_TOKEN_BYTES + 1],
+    scratch: String,
+    second: String,
+    current: [Option<Cow<'static, str>>; MAX_COMPOUND_PARTS],
+    current_len: usize,
+    best: [Option<Cow<'static, str>>; MAX_COMPOUND_PARTS],
+    best_len: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search_partitions(
-    language: SearchLanguage,
-    remaining: &str,
-    offset: usize,
-    roots: &[&'static str],
-    linkers: &[&'static str],
-    depth: usize,
-    steps: &mut usize,
-    failed: &mut [u8; MAX_TOKEN_BYTES + 1],
-    scratch: &mut String,
-    current: &mut Vec<String>,
-    best: &mut Option<Vec<String>>,
-) {
-    if current.len() >= MAX_COMPOUND_PARTS
-        || depth > MAX_COMPOUND_DEPTH
-        || *steps >= MAX_COMPOUND_STEPS
-    {
-        return;
-    }
-    let state_bit = 1u8 << current.len();
-    if failed[offset] & state_bit != 0 {
-        return;
-    }
-    *steps += 1;
-    let best_len_before = best.as_ref().map_or(usize::MAX, Vec::len);
-    // If we already have at least one prefix root and the entire remaining
-    // slice stems to a known root, record this complete partition.
-    if !current.is_empty()
-        && let Some(stem) = canonical_root(language, roots, remaining, scratch)
-    {
-        let total = current.len() + 1;
-        if total < best_len_before {
-            let mut candidate = current.clone();
-            candidate.push(stem);
-            *best = Some(candidate);
-        }
-        // Cannot beat a 2-part partition.
-        if total == 2 {
-            return;
+impl CompoundSearch {
+    fn new(
+        language: SearchLanguage,
+        roots: &'static [&'static str],
+        linkers: &'static [&'static str],
+    ) -> Self {
+        Self {
+            language,
+            roots,
+            linkers,
+            steps: 0,
+            failed: [0u8; MAX_TOKEN_BYTES + 1],
+            scratch: String::new(),
+            second: String::new(),
+            current: [const { None }; MAX_COMPOUND_PARTS],
+            current_len: 0,
+            best: [const { None }; MAX_COMPOUND_PARTS],
+            best_len: 0,
         }
     }
-    if current.len() + 1 >= MAX_COMPOUND_PARTS || depth == MAX_COMPOUND_DEPTH {
-        if best.as_ref().map_or(usize::MAX, Vec::len) >= best_len_before {
-            failed[offset] |= state_bit;
+
+    fn canonical_root(&mut self, candidate: &str) -> Option<Cow<'static, str>> {
+        if candidate.chars().count() < MIN_COMPOUND_PART_CHARS {
+            return None;
         }
-        return;
+        if let Ok(index) = self.roots.binary_search(&candidate) {
+            return Some(Cow::Borrowed(self.roots[index]));
+        }
+        self.scratch.clear();
+        super::stem_lowercased_word_into(self.language, candidate, &mut self.scratch);
+        if self.scratch.chars().count() < MIN_COMPOUND_PART_CHARS {
+            return None;
+        }
+        if let Ok(index) = self.roots.binary_search(&self.scratch.as_str()) {
+            return Some(Cow::Borrowed(self.roots[index]));
+        }
+        // Some Snowball rules (e.g. Dutch "rekening" -> "reken" -> "rek") reach
+        // their idempotent root on a second pass. Match that idempotent entry
+        // while emitting the single-pass stem produced for standalone queries.
+        if self.scratch.as_str() != candidate {
+            self.second.clear();
+            super::stem_lowercased_word_into(
+                self.language,
+                self.scratch.as_str(),
+                &mut self.second,
+            );
+            if self.second.chars().count() >= MIN_COMPOUND_PART_CHARS
+                && self.roots.binary_search(&self.second.as_str()).is_ok()
+            {
+                return Some(Cow::Owned(self.scratch.clone()));
+            }
+        }
+        None
     }
-    // Iterate longest prefix first with zero per-frame heap allocation.
-    for (split, _) in remaining.char_indices().rev() {
-        if *steps >= MAX_COMPOUND_STEPS {
-            return;
+
+    fn best_len_or_max(&self) -> usize {
+        if self.best_len == 0 {
+            usize::MAX
+        } else {
+            self.best_len
         }
-        let prefix = &remaining[..split];
-        if prefix.chars().count() < MIN_COMPOUND_PART_CHARS {
-            break;
-        }
-        // Prune branches that cannot improve on the best partition found so far.
-        if let Some(existing) = best
-            && current.len() + 2 > existing.len()
+    }
+
+    fn search_partitions(&mut self, remaining: &str, offset: usize, depth: usize) {
+        if self.current_len >= MAX_COMPOUND_PARTS
+            || depth > MAX_COMPOUND_DEPTH
+            || self.steps >= MAX_COMPOUND_STEPS
         {
-            break;
+            return;
         }
-        let Some(prefix_stem) = canonical_root(language, roots, prefix, scratch) else {
-            continue;
-        };
-        let after_prefix = &remaining[split..];
-        for linker in linkers {
-            if *steps >= MAX_COMPOUND_STEPS {
+        let state_bit = 1u8 << self.current_len;
+        if self.failed[offset] & state_bit != 0 {
+            return;
+        }
+        self.steps += 1;
+        let best_len_before = self.best_len_or_max();
+        // If we already have at least one prefix root and the entire remaining
+        // slice stems to a known root, record this complete partition.
+        if self.current_len != 0
+            && let Some(stem) = self.canonical_root(remaining)
+        {
+            let total = self.current_len + 1;
+            if total < best_len_before {
+                for index in 0..self.current_len {
+                    self.best[index] = self.current[index].clone();
+                }
+                self.best[self.current_len] = Some(stem);
+                for slot in &mut self.best[total..] {
+                    *slot = None;
+                }
+                self.best_len = total;
+            }
+            // Cannot beat a 2-part partition.
+            if total == 2 {
                 return;
             }
-            let Some(tail) = after_prefix.strip_prefix(linker) else {
+        }
+        if self.current_len + 1 >= MAX_COMPOUND_PARTS || depth == MAX_COMPOUND_DEPTH {
+            if self.best_len_or_max() >= best_len_before {
+                self.failed[offset] |= state_bit;
+            }
+            return;
+        }
+        // Iterate longest prefix first with zero per-frame heap allocation.
+        for (split, _) in remaining.char_indices().rev() {
+            if self.steps >= MAX_COMPOUND_STEPS {
+                return;
+            }
+            let prefix = &remaining[..split];
+            if prefix.chars().count() < MIN_COMPOUND_PART_CHARS {
+                break;
+            }
+            // Prune branches that cannot improve on the best partition found so far.
+            if self.best_len != 0 && self.current_len + 2 > self.best_len {
+                break;
+            }
+            let Some(prefix_stem) = self.canonical_root(prefix) else {
                 continue;
             };
-            if tail.chars().count() < MIN_COMPOUND_PART_CHARS {
-                continue;
+            let after_prefix = &remaining[split..];
+            for linker in self.linkers {
+                if self.steps >= MAX_COMPOUND_STEPS {
+                    return;
+                }
+                let Some(tail) = after_prefix.strip_prefix(linker) else {
+                    continue;
+                };
+                if tail.chars().count() < MIN_COMPOUND_PART_CHARS {
+                    continue;
+                }
+                let next_offset = offset + split + linker.len();
+                self.current[self.current_len] = Some(prefix_stem.clone());
+                self.current_len += 1;
+                self.search_partitions(tail, next_offset, depth + 1);
+                self.current_len -= 1;
+                self.current[self.current_len] = None;
             }
-            let next_offset = offset + split + linker.len();
-            current.push(prefix_stem.clone());
-            search_partitions(
-                language,
-                tail,
-                next_offset,
-                roots,
-                linkers,
-                depth + 1,
-                steps,
-                failed,
-                scratch,
-                current,
-                best,
-            );
-            current.pop();
         }
-    }
-    if best.as_ref().map_or(usize::MAX, Vec::len) >= best_len_before {
-        failed[offset] |= state_bit;
+        if self.best_len_or_max() >= best_len_before {
+            self.failed[offset] |= state_bit;
+        }
     }
 }
 
@@ -955,5 +963,68 @@ mod tests {
             &too_long,
             &mut parts
         ));
+    }
+
+    #[test]
+    fn compound_search_covers_dedup_four_parts_second_pass_and_language_guards() {
+        let mut parts = Vec::new();
+        // Duplicate root partition (`parts.len() == 2`, deduplicated `< 2`) returns false.
+        assert!(!split_compound_word(
+            SearchLanguage::German,
+            "haushaus",
+            &mut parts
+        ));
+        assert_eq!(parts, vec!["haus"]);
+
+        // Two-pass Dutch idempotent stem (`rekening -> reken -> rek`) emits single-pass stem.
+        assert!(split_compound_word(
+            SearchLanguage::Dutch,
+            "stroomrekening",
+            &mut parts
+        ));
+        assert_eq!(parts, vec!["strom", "reken"]);
+
+        // Direct canonical_root borrowing checks (zero allocation on direct & 1-pass stem hits).
+        let mut search = CompoundSearch::new(SearchLanguage::German, GERMAN_ROOTS, GERMAN_LINKERS);
+        assert!(matches!(
+            search.canonical_root("haus"),
+            Some(Cow::Borrowed("haus"))
+        ));
+        assert!(matches!(
+            search.canonical_root("rechnungen"),
+            Some(Cow::Borrowed("rechnung"))
+        ));
+        let mut dutch = CompoundSearch::new(SearchLanguage::Dutch, DUTCH_ROOTS, DUTCH_LINKERS);
+        assert!(matches!(
+            dutch.canonical_root("rekening"),
+            Some(Cow::Owned(ref s)) if s == "reken"
+        ));
+
+        // Exact 4-part German compound (`MAX_COMPOUND_PARTS == 4`).
+        assert!(split_compound_word(
+            SearchLanguage::German,
+            "hauptbahnhofzeit",
+            &mut parts
+        ));
+        assert_eq!(parts, vec!["haupt", "bahn", "hof", "zeit"]);
+
+        // Short, overlong, and non-compound languages exit early without splitting.
+        for (lang, word) in [
+            (SearchLanguage::German, "haus"),
+            (SearchLanguage::English, "homework"),
+            (SearchLanguage::French, "bibliotheque"),
+            (SearchLanguage::Chinese, "搜索引擎搜索引擎"),
+        ] {
+            assert!(!split_compound_word(lang, word, &mut parts));
+            assert!(parts.is_empty());
+        }
+
+        // Verify `best` matches legacy on a 3-part compound with linker.
+        assert!(split_compound_word(
+            SearchLanguage::German,
+            "hauptbahnhof",
+            &mut parts
+        ));
+        assert_eq!(parts, vec!["haupt", "bahn", "hof"]);
     }
 }

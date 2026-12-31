@@ -481,6 +481,7 @@ pub struct SearchCandidateOutput {
     pub(super) report: SearchCandidateReport,
     pub(super) out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
     pub(super) typed_predicate_report: Option<crate::TypedSearchPredicateReport>,
+    pub(super) hybrid_vector_plan_decision: Option<crate::HybridVectorPlanDecision>,
 }
 
 /// Opt-in candidate request carrying typed predicates without altering
@@ -743,6 +744,20 @@ impl SearchCandidateOutput {
     /// typed predicates.
     pub fn typed_predicate_report(&self) -> Option<&crate::TypedSearchPredicateReport> {
         self.typed_predicate_report.as_ref()
+    }
+
+    /// Returns the analytical hybrid vector plan decision when vector
+    /// retrieval executed (#2963).
+    pub fn hybrid_vector_plan_decision(&self) -> Option<&crate::HybridVectorPlanDecision> {
+        self.hybrid_vector_plan_decision.as_ref()
+    }
+
+    pub(super) fn with_hybrid_vector_plan_decision(
+        mut self,
+        decision: Option<crate::HybridVectorPlanDecision>,
+    ) -> Self {
+        self.hybrid_vector_plan_decision = decision;
+        self
     }
 
     /// Renders `report().json()` and appends `"typed_predicate_pushdown"` only
