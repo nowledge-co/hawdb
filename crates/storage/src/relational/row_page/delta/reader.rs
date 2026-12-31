@@ -38,7 +38,7 @@ use hawdb_integrity::{IntegrityDigest, IntegrityHasher};
 use std::collections::VecDeque;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
@@ -47,6 +47,10 @@ pub struct RelationalRowDeltaReader {
     manifest: Arc<RelationalRowDeltaManifest>,
     config: RelationalRowDeltaConfig,
     poisoned: AtomicBool,
+    // Reader-local hints for immutable published runs. Zero means unverified.
+    // A nonzero value is the next ordinal after the previous hit, plus one.
+    // No keys, decoded values or file handles survive a lookup.
+    seeks: [AtomicU32; 16],
     // Drop decoded backing and the directory before their admitted leases.
     _memory: crate::background::CheckpointAllocationOwner,
 }
@@ -256,6 +260,7 @@ impl RelationalRowDeltaReader {
             manifest: Arc::new(manifest),
             config,
             poisoned: AtomicBool::new(false),
+            seeks: Default::default(),
             _memory: crate::background::CheckpointAllocationOwner::default(),
         })
     }
@@ -626,6 +631,7 @@ impl RelationalRowDeltaReader {
                 config: self.config,
             },
             &self.manifest.runs,
+            Some(&self.seeks),
             table,
             primary_key,
             allocations,
@@ -636,6 +642,7 @@ impl RelationalRowDeltaReader {
 pub(super) fn lookup_runs_with_allocations(
     context: RowDeltaRunContext<'_>,
     runs: &[RowDeltaRunDescriptor],
+    seeks: Option<&[AtomicU32]>,
     table: &str,
     primary_key: &RelationalKey,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
@@ -708,6 +715,19 @@ pub(super) fn lookup_runs_with_allocations(
             continue;
         }
 
+        // Keep staged reads and governed checkpoint allocations on their
+        // streaming path. Tiny runs are cheaper to visit directly.
+        if allocations.is_none()
+            && run.entry_count >= 32
+            && let Some(hint) = seeks.and_then(|slots| slots.get(run.ordinal as usize))
+        {
+            let result = seek_published_run(context, run, hint, target, &mut report)?;
+            if result.is_some() {
+                return Ok((result, report));
+            }
+            continue;
+        }
+
         let mut found = None;
         let completed = visit_run_with_work_context(
             context,
@@ -759,6 +779,57 @@ pub(super) fn lookup_runs_with_allocations(
         }
     }
     Ok((None, report))
+}
+
+/// Establish ordering and both digests before using an ordinal to skip
+/// entries. A racing reader may do the same validation independently.
+fn seek_published_run(
+    context: RowDeltaRunContext<'_>,
+    run: &RowDeltaRunDescriptor,
+    hint: &AtomicU32,
+    target: (u32, &[u8]),
+    report: &mut RelationalRowDeltaReadReport,
+) -> Result<Option<RelationalRowPageRecoveredValue>, RelationalRowDeltaError> {
+    let next = hint.load(Ordering::Acquire);
+    let mut cursor = RowDeltaRunCursor::open_for_lookup(context, run, next != 0)?;
+    report.runs_read += 1;
+    if next == 0 {
+        while cursor.next_encoded_entry()?.is_some() {
+            report.entries_visited += 1;
+        }
+        report.bytes_read += run.encoded_len;
+        hint.store(1, Ordering::Release);
+    } else {
+        report.bytes_read += codec::RUN_HEADER_BYTES as u64;
+    }
+    // An adjacent key from the same page often follows the previous hit.
+    // A stale hint is only a pivot, never evidence that a key is absent.
+    let mut pivot = next.checked_sub(1).filter(|&n| n < run.entry_count);
+    let (mut lo, mut hi) = (0, run.entry_count);
+    while lo < hi {
+        let ordinal = pivot.take().unwrap_or_else(|| lo + (hi - lo) / 2);
+        let entry = cursor.read_bound_entry(ordinal, None, false, cursor.file.open()?.as_ref())?;
+        report.entries_visited += 1;
+        report.bytes_read += (codec::ENTRY_DESCRIPTOR_BYTES
+            + entry.encoded_primary_key.len()
+            + entry.encoded_row.len()) as u64;
+        report.stopped_early = true;
+        match (entry.table_ordinal, entry.encoded_primary_key.as_slice()).cmp(&target) {
+            std::cmp::Ordering::Less => lo = ordinal + 1,
+            std::cmp::Ordering::Greater => hi = ordinal,
+            std::cmp::Ordering::Equal => {
+                let value = decode_value(
+                    entry.kind,
+                    &entry.encoded_row,
+                    &context.tables[entry.table_ordinal as usize],
+                    context.config,
+                )?;
+                hint.store(ordinal.saturating_add(2), Ordering::Release);
+                return Ok(Some(value));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn encode_range_bound(
@@ -1053,6 +1124,14 @@ impl<'a> RowDeltaRunCursor<'a> {
         context: RowDeltaRunContext<'a>,
         run: &'a RowDeltaRunDescriptor,
     ) -> Result<Self, RelationalRowDeltaError> {
+        Self::open_for_lookup(context, run, false)
+    }
+
+    fn open_for_lookup(
+        context: RowDeltaRunContext<'a>,
+        run: &'a RowDeltaRunDescriptor,
+        verified: bool,
+    ) -> Result<Self, RelationalRowDeltaError> {
         let path = context.directory.join(relational_row_delta_run_file(
             context.base.generation,
             context.delta_generation,
@@ -1062,7 +1141,12 @@ impl<'a> RowDeltaRunCursor<'a> {
         let file = RowDeltaRunFileSource::Dedicated(Arc::new(
             File::open(&path).map_err(durability("open row delta run"))?,
         ));
-        Self::open_with_source(context, run, file)
+        if !verified {
+            return Self::open_with_source(context, run, file);
+        }
+        let mut cursor = Self::uninitialized(context, run, file);
+        cursor.read_header(cursor.file.open()?.as_ref())?;
+        Ok(cursor)
     }
 
     fn open_pooled(
@@ -1116,10 +1200,10 @@ impl<'a> RowDeltaRunCursor<'a> {
         }
     }
 
-    fn initialize(&mut self, opened: &File) -> Result<(), RelationalRowDeltaError> {
-        if self.initialized {
-            return Ok(());
-        }
+    fn read_header(
+        &mut self,
+        opened: &File,
+    ) -> Result<[u8; codec::RUN_HEADER_BYTES], RelationalRowDeltaError> {
         let mut header = [0u8; codec::RUN_HEADER_BYTES];
         read_exact_at(opened, &mut header, 0).map_err(durability("read row delta run header"))?;
         let decoded_header = codec::decode_run_header(
@@ -1129,19 +1213,6 @@ impl<'a> RowDeltaRunCursor<'a> {
             self.context.schema_set_digest,
             self.run,
         )?;
-        let mut content_hasher = IntegrityHasher::new();
-        content_hasher.update(codec::run_integrity_prefix(&header));
-        let mut artifact_hasher = IntegrityHasher::new();
-        artifact_hasher.update(&header);
-        let mut descriptor = [0u8; codec::ENTRY_DESCRIPTOR_BYTES];
-        for entry_ordinal in 0..self.run.entry_count {
-            let offset = descriptor_offset(entry_ordinal)?;
-            read_exact_at(opened, &mut descriptor, offset)
-                .map_err(durability("read row delta entry descriptor"))?;
-            codec::decode_entry_descriptor(&descriptor)?;
-            content_hasher.update(&descriptor);
-            artifact_hasher.update(&descriptor);
-        }
         let payload_start = (codec::RUN_HEADER_BYTES as u64)
             .checked_add(self.run.descriptor_bytes)
             .ok_or_else(|| {
@@ -1149,6 +1220,31 @@ impl<'a> RowDeltaRunCursor<'a> {
             })?;
         self.payload_start = payload_start;
         self.expected_content_digest = Some(decoded_header.content_digest);
+        Ok(header)
+    }
+
+    fn initialize(&mut self, opened: &File) -> Result<(), RelationalRowDeltaError> {
+        if self.initialized {
+            return Ok(());
+        }
+        let header = self.read_header(opened)?;
+        let mut content_hasher = IntegrityHasher::new();
+        content_hasher.update(codec::run_integrity_prefix(&header));
+        let mut artifact_hasher = IntegrityHasher::new();
+        artifact_hasher.update(&header);
+        // Batch contiguous descriptors without retaining a run-sized index.
+        let mut block = [0u8; codec::ENTRY_DESCRIPTOR_BYTES * 64];
+        for first in (0..self.run.entry_count).step_by(64) {
+            let count = (self.run.entry_count - first).min(64) as usize;
+            let bytes = &mut block[..count * codec::ENTRY_DESCRIPTOR_BYTES];
+            read_exact_at(opened, bytes, descriptor_offset(first)?)
+                .map_err(durability("read row delta entry descriptors"))?;
+            for descriptor in bytes.as_chunks::<{ codec::ENTRY_DESCRIPTOR_BYTES }>().0 {
+                codec::decode_entry_descriptor(descriptor)?;
+            }
+            content_hasher.update(bytes);
+            artifact_hasher.update(bytes);
+        }
         self.content_hasher = Some(content_hasher);
         self.artifact_hasher = Some(artifact_hasher);
         self.initialized = true;
@@ -1226,20 +1322,34 @@ impl<'a> RowDeltaRunCursor<'a> {
             self.finish()?;
             return Ok(None);
         }
-        let entry_ordinal = self.entry_ordinal;
         let file = match initialized_file {
             Some(file) => file,
             None => self.file.open()?,
         };
+        self.read_bound_entry(self.entry_ordinal, work, true, &file)
+            .map(Some)
+    }
+
+    fn read_bound_entry(
+        &mut self,
+        entry_ordinal: u32,
+        work: Option<&crate::background::CheckpointWorkContext>,
+        sequential: bool,
+        file: &File,
+    ) -> Result<EncodedRowDeltaRunEntry, RelationalRowDeltaError> {
         let mut descriptor = [0u8; codec::ENTRY_DESCRIPTOR_BYTES];
-        read_exact_at(&file, &mut descriptor, descriptor_offset(entry_ordinal)?)
+        read_exact_at(file, &mut descriptor, descriptor_offset(entry_ordinal)?)
             .map_err(durability("read row delta entry descriptor"))?;
         let decoded = codec::decode_entry_descriptor(&descriptor)?;
         if decoded.table_ordinal as usize >= self.context.tables.len()
             || decoded.last_modified_epoch <= self.context.base.source_commit_epoch
             || decoded.last_modified_epoch < self.run.start_epoch
             || decoded.last_modified_epoch > self.run.end_epoch
-            || decoded.key_offset != self.expected_payload_offset
+            || (sequential && decoded.key_offset != self.expected_payload_offset)
+            || decoded
+                .row_offset
+                .checked_add(u64::from(decoded.row_len))
+                .is_none_or(|end| end > self.run.payload_bytes)
             || decoded.row_offset
                 != decoded
                     .key_offset
@@ -1291,32 +1401,34 @@ impl<'a> RowDeltaRunCursor<'a> {
             .ok_or_else(|| {
                 RelationalRowDeltaError::Corrupt("row delta row offset overflow".to_string())
             })?;
-        read_exact_at(&file, &mut encoded_key, key_offset)
+        read_exact_at(file, &mut encoded_key, key_offset)
             .map_err(durability("read row delta primary key"))?;
-        read_exact_at(&file, &mut encoded_row, row_offset)
+        read_exact_at(file, &mut encoded_row, row_offset)
             .map_err(durability("read row delta row"))?;
-        self.expected_payload_offset = decoded
-            .row_offset
-            .checked_add(decoded.row_len as u64)
-            .ok_or_else(|| {
+        if sequential {
+            self.expected_payload_offset = decoded
+                .row_offset
+                .checked_add(decoded.row_len as u64)
+                .ok_or_else(|| {
                 RelationalRowDeltaError::Corrupt("row delta payload range overflow".to_string())
             })?;
-        self.content_hasher
-            .as_mut()
-            .expect("active run has a content hasher")
-            .update(&encoded_key);
-        self.content_hasher
-            .as_mut()
-            .expect("active run has a content hasher")
-            .update(&encoded_row);
-        self.artifact_hasher
-            .as_mut()
-            .expect("active run has an artifact hasher")
-            .update(&encoded_key);
-        self.artifact_hasher
-            .as_mut()
-            .expect("active run has an artifact hasher")
-            .update(&encoded_row);
+            self.content_hasher
+                .as_mut()
+                .expect("active run has a content hasher")
+                .update(&encoded_key);
+            self.content_hasher
+                .as_mut()
+                .expect("active run has a content hasher")
+                .update(&encoded_row);
+            self.artifact_hasher
+                .as_mut()
+                .expect("active run has an artifact hasher")
+                .update(&encoded_key);
+            self.artifact_hasher
+                .as_mut()
+                .expect("active run has an artifact hasher")
+                .update(&encoded_row);
+        }
         let mut entry_hasher = IntegrityHasher::new();
         entry_hasher.update(&encoded_key);
         entry_hasher.update(&encoded_row);
@@ -1335,10 +1447,12 @@ impl<'a> RowDeltaRunCursor<'a> {
                 "row delta entry {entry_ordinal} checksum or binding mismatch"
             )));
         }
-        if self.previous_key.as_ref().is_some_and(|(table, key)| {
-            *table > decoded.table_ordinal
-                || (*table == decoded.table_ordinal && key >= &encoded_key)
-        }) {
+        if sequential
+            && self.previous_key.as_ref().is_some_and(|(table, key)| {
+                *table > decoded.table_ordinal
+                    || (*table == decoded.table_ordinal && key >= &encoded_key)
+            })
+        {
             return Err(RelationalRowDeltaError::Corrupt(
                 "row delta entries are not strictly ordered".to_string(),
             ));
@@ -1359,25 +1473,28 @@ impl<'a> RowDeltaRunCursor<'a> {
                 "row delta upper key bound mismatch".to_string(),
             ));
         }
-        let previous_allocations = work.map(|work| crate::background::CheckpointDecodeContext {
-            work: work.clone(),
-            memory: Default::default(),
-        });
-        let previous_key = match &previous_allocations {
-            Some(context) => {
-                let mut copied = context
-                    .vector_capacity(encoded_key.len())
-                    .map_err(RelationalRowDeltaError::from_admission)?;
-                copied.extend_from_slice(&encoded_key);
-                copied
-            }
-            None => encoded_key.clone(),
-        };
-        self.previous_key = Some((decoded.table_ordinal, previous_key));
-        self._previous_key_memory = previous_allocations
-            .map_or_else(Default::default, |context| context.memory.into_inner());
-        self.entry_ordinal += 1;
-        Ok(Some(EncodedRowDeltaRunEntry {
+        if sequential {
+            let previous_allocations =
+                work.map(|work| crate::background::CheckpointDecodeContext {
+                    work: work.clone(),
+                    memory: Default::default(),
+                });
+            let previous_key = match &previous_allocations {
+                Some(context) => {
+                    let mut copied = context
+                        .vector_capacity(encoded_key.len())
+                        .map_err(RelationalRowDeltaError::from_admission)?;
+                    copied.extend_from_slice(&encoded_key);
+                    copied
+                }
+                None => encoded_key.clone(),
+            };
+            self.previous_key = Some((decoded.table_ordinal, previous_key));
+            self._previous_key_memory = previous_allocations
+                .map_or_else(Default::default, |context| context.memory.into_inner());
+            self.entry_ordinal += 1;
+        }
+        Ok(EncodedRowDeltaRunEntry {
             table_ordinal: decoded.table_ordinal,
             encoded_primary_key: encoded_key,
             encoded_row,
@@ -1385,7 +1502,7 @@ impl<'a> RowDeltaRunCursor<'a> {
             last_modified_epoch: decoded.last_modified_epoch,
             _memory: allocations
                 .map_or_else(Default::default, |context| context.memory.into_inner()),
-        }))
+        })
     }
 
     fn finish(&mut self) -> Result<(), RelationalRowDeltaError> {

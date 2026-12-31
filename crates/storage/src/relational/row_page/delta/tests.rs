@@ -817,6 +817,59 @@ fn point_lookup_selects_the_newest_value_across_immutable_runs() {
 }
 
 #[test]
+fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
+    let directory = unique_test_dir("verified-seek");
+    let base = publish_and_open_base(&directory);
+    let config = RelationalRowDeltaConfig::default();
+    let mut builder = builder(&directory, &base, 1, None, config);
+    builder
+        .record(
+            2,
+            RelationalRowChangeCapture::Captured {
+                changes: (1..=129)
+                    .filter(|id| *id != 33)
+                    .map(|id| RelationalRowChange {
+                        table: "documents".into(),
+                        primary_key: key(id),
+                        row: (id != 32).then(|| row(id, "payload")),
+                    })
+                    .collect(),
+                encoded_bytes: 0,
+            },
+        )
+        .unwrap();
+    builder.finish(2, None).unwrap();
+    let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+        .unwrap()
+        .unwrap();
+    let (first, cold) = reader.lookup("documents", &key(30)).unwrap();
+    assert_eq!(present_text(first.as_ref().unwrap()), Some("payload"));
+    assert!(cold.entries_visited >= 128);
+    let (next, adjacent) = reader.lookup("documents", &key(31)).unwrap();
+    assert_eq!(present_text(next.as_ref().unwrap()), Some("payload"));
+    assert_eq!(adjacent.entries_visited, 1);
+    assert!(adjacent.bytes_read < cold.bytes_read);
+    assert!(matches!(
+        reader.lookup("documents", &key(32)).unwrap().0,
+        Some(RelationalRowPageRecoveredValue::Deleted)
+    ));
+    assert!(reader.lookup("documents", &key(33)).unwrap().0.is_none());
+    for id in [129, 1, 64, 128] {
+        let (value, report) = reader.lookup("documents", &key(id)).unwrap();
+        assert_eq!(present_text(value.as_ref().unwrap()), Some("payload"));
+        assert!(report.entries_visited <= 9);
+    }
+    let run = directory.join(relational_row_delta_run_file(1, 1, 0));
+    flip_byte(&run, fs::metadata(&run).unwrap().len() - 1);
+    assert!(matches!(
+        reader.lookup("documents", &key(129)),
+        Err(RelationalRowDeltaError::Corrupt(_))
+    ));
+    assert!(reader.is_poisoned());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn range_lookup_prunes_runs_and_honors_exclusive_bounds() {
     let directory = unique_test_dir("range-lookup");
     let base = publish_and_open_base(&directory);

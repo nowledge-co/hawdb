@@ -1,0 +1,10 @@
+# Verified row delta seeks (#1440)
+
+Owner: `crates/storage/src/relational/row_page/delta/tests.rs`
+Lane: Existing native hawdb-storage unit suite, ordinary checked profile.
+Replay: `cargo test --locked -p hawdb-storage --lib relational::row_page::delta`
+
+Check a published run with gaps and a deletion. Bound warm probes and require an adjacent hit to visit a single entry. Corrupt the last row after a successful lookup and require a sticky refusal. Existing governed lookup, publication and recovery controls stay in the same storage suite.
+
+No external fixture, new CI lane, or timeout change. The separate manual
+OLTP workload is documented in [the laboratory README](../../tools/oltp/README.md).
