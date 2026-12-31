@@ -4,18 +4,13 @@
 //! PostgreSQL 18.0 window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`,
 //! `LEAD`) with `OVER ([PARTITION BY ...] [ORDER BY ...])`.
 
-use super::expression::{evaluate_projection_expression, infer_coalesce_scalar_type};
+use super::expression::{evaluate_scalar, infer_coalesce_scalar_type, ProjectionSlots};
 use super::projection::{
     add_relational_order_keys, execute_relational_order, strip_relational_sort_columns,
 };
 use super::*;
 use hawdb_sql::{SqlWindowFunctionKind, SqlWindowSpec};
-use hawdb_storage::relational::RelationalColumnSchema;
 use std::cmp::Ordering;
-
-// Use the same private namespace as derived tables. Older schemas can
-// already contain the formerly generated names, including table aliases.
-const WINDOW_BINDING_NAME: &str = "\0hawdb_window";
 
 /// Returns true if any expression in `select.projection` contains a window call.
 pub(crate) fn select_contains_window(select: &SelectStatement) -> bool {
@@ -35,11 +30,11 @@ pub(crate) fn expr_contains_window(expression: &SqlExpression) -> bool {
     found
 }
 
-struct WindowCall {
-    column_name: String,
+struct WindowCall<'a> {
+    value_type: Option<RelationalScalarType>,
     function: SqlWindowFunctionKind,
-    arguments: Vec<SqlExpression>,
-    window: SqlWindowSpec,
+    arguments: &'a [SqlExpression],
+    window: &'a SqlWindowSpec,
 }
 
 struct BindingLayout<'a> {
@@ -80,158 +75,109 @@ fn binding_layouts<'a>(
     Ok((layouts, next_col))
 }
 
-fn rewrite_window_expression(expr: &SqlExpression, calls: &mut Vec<WindowCall>) -> SqlExpression {
-    use hawdb_sql::ExprKind;
-    let span = expr.span;
-    let kind = match &expr.kind {
-        ExprKind::Window {
-            function,
-            arguments,
-            window,
-        } => {
-            let idx = calls.len();
-            let column_name = format!("\0hawdb_win_{idx}");
-            calls.push(WindowCall {
-                column_name: column_name.clone(),
-                function: *function,
-                arguments: arguments.clone(),
-                window: (**window).clone(),
-            });
-            ExprKind::Column(SqlColumnRef {
-                qualifier: Some(WINDOW_BINDING_NAME.to_owned()),
-                name: column_name,
-            })
-        }
-        ExprKind::Column(c) => ExprKind::Column(c.clone()),
-        ExprKind::Value(v) => ExprKind::Value(v.clone()),
-        ExprKind::Default => ExprKind::Default,
-        ExprKind::CurrentTimestamp(t) => ExprKind::CurrentTimestamp(*t),
-        ExprKind::Arithmetic { left, op, right } => ExprKind::Arithmetic {
-            left: Box::new(rewrite_window_expression(left, calls)),
-            op: *op,
-            right: Box::new(rewrite_window_expression(right, calls)),
-        },
-        ExprKind::Negate(inner) => {
-            ExprKind::Negate(Box::new(rewrite_window_expression(inner, calls)))
-        }
-        ExprKind::Cast { expression, target } => ExprKind::Cast {
-            expression: Box::new(rewrite_window_expression(expression, calls)),
-            target: *target,
-        },
-        ExprKind::TimestampCast { expression, target } => ExprKind::TimestampCast {
-            expression: Box::new(rewrite_window_expression(expression, calls)),
-            target: *target,
-        },
-        ExprKind::JsonExtract {
-            left,
-            right,
-            as_text,
-        } => ExprKind::JsonExtract {
-            left: Box::new(rewrite_window_expression(left, calls)),
-            right: Box::new(rewrite_window_expression(right, calls)),
-            as_text: *as_text,
-        },
-        ExprKind::Function {
-            name,
-            arguments,
-            distinct,
-            filter,
-        } => ExprKind::Function {
-            name: name.clone(),
-            arguments: arguments
-                .iter()
-                .map(|arg| match arg {
-                    SqlFunctionArgument::Wildcard => SqlFunctionArgument::Wildcard,
-                    SqlFunctionArgument::Expression(e) => {
-                        SqlFunctionArgument::Expression(rewrite_window_expression(e, calls))
-                    }
-                })
-                .collect(),
-            distinct: *distinct,
-            filter: filter
-                .as_ref()
-                .map(|f| Box::new(rewrite_window_expression(f, calls))),
-        },
-        ExprKind::And(l, r) => ExprKind::And(
-            Box::new(rewrite_window_expression(l, calls)),
-            Box::new(rewrite_window_expression(r, calls)),
-        ),
-        ExprKind::Or(l, r) => ExprKind::Or(
-            Box::new(rewrite_window_expression(l, calls)),
-            Box::new(rewrite_window_expression(r, calls)),
-        ),
-        ExprKind::Not(inner) => ExprKind::Not(Box::new(rewrite_window_expression(inner, calls))),
-        ExprKind::Compare { left, op, right } => ExprKind::Compare {
-            left: Box::new(rewrite_window_expression(left, calls)),
-            op: *op,
-            right: Box::new(rewrite_window_expression(right, calls)),
-        },
-        ExprKind::RowCompare { left, op, right } => ExprKind::RowCompare {
-            left: left
-                .iter()
-                .map(|e| rewrite_window_expression(e, calls))
-                .collect(),
-            op: *op,
-            right: right
-                .iter()
-                .map(|e| rewrite_window_expression(e, calls))
-                .collect(),
-        },
-        ExprKind::InList {
-            left,
-            values,
-            negated,
-        } => ExprKind::InList {
-            left: Box::new(rewrite_window_expression(left, calls)),
-            values: values
-                .iter()
-                .map(|v| rewrite_window_expression(v, calls))
-                .collect(),
-            negated: *negated,
-        },
-        ExprKind::Like {
-            left,
-            pattern,
-            case_insensitive,
-            negated,
-            escape,
-        } => ExprKind::Like {
-            left: Box::new(rewrite_window_expression(left, calls)),
-            pattern: Box::new(rewrite_window_expression(pattern, calls)),
-            case_insensitive: *case_insensitive,
-            negated: *negated,
-            escape: *escape,
-        },
-        ExprKind::IsNull {
-            expression,
-            negated,
-        } => ExprKind::IsNull {
-            expression: Box::new(rewrite_window_expression(expression, calls)),
-            negated: *negated,
-        },
-    };
-    hawdb_sql::Expr { kind, span }
+struct WindowProjection<'a> {
+    calls: Vec<WindowCall<'a>>,
+    ids: expression::ColumnIds,
 }
 
-fn extract_window_calls(select: &SelectStatement) -> (Vec<WindowCall>, Vec<SelectProjection>) {
+fn bind_window_projection<'a>(
+    select: &'a SelectStatement,
+    layouts: &[BindingLayout<'_>],
+    parameters: &[Value],
+    state: &RelationalState,
+) -> Result<WindowProjection<'a>> {
+    use expression::ColumnId;
+    use hawdb_sql::ExprKind;
     let mut calls = Vec::new();
-    let mut rewritten = Vec::with_capacity(select.projection.len());
+    let mut ids = expression::ColumnIds::new();
+    let sources = build_bound_row(layouts, &[]);
     for item in &select.projection {
-        match item {
-            SelectProjection::Wildcard => rewritten.push(SelectProjection::Wildcard),
-            SelectProjection::Expression { expression, alias } => {
-                let effective_alias = alias
-                    .clone()
-                    .or_else(|| Some(crate::query_value::expression_name(expression)));
-                let new_expr = rewrite_window_expression(expression, &mut calls);
-                rewritten.push(SelectProjection::Expression {
-                    expression: new_expr,
-                    alias: effective_alias,
-                });
+        let SelectProjection::Expression { expression, .. } = item else {
+            if layouts.is_empty() {
+                return Err(HawDBError::Semantic(
+                    "SELECT * requires a FROM table".into(),
+                ));
+            }
+            continue;
+        };
+        let mut result = Ok(());
+        expression.visit(&mut |node| {
+            if result.is_err() {
+                return;
+            }
+            let id = match &node.kind {
+                ExprKind::Window {
+                    function,
+                    arguments,
+                    window,
+                } => {
+                    let id = ColumnId::Window(calls.len());
+                    calls.push(WindowCall {
+                        value_type: None,
+                        function: *function,
+                        arguments,
+                        window,
+                    });
+                    id
+                }
+                ExprKind::Column(name) => match expression::resolve_binding(&sources, name) {
+                    Ok((_, binding, ordinal)) => ColumnId::Source {
+                        binding: binding.binding(),
+                        ordinal,
+                    },
+                    Err(error) => {
+                        result = Err(error);
+                        return;
+                    }
+                },
+                ExprKind::Default => {
+                    result = Err(HawDBError::Semantic(
+                        "DEFAULT is not allowed in SELECT expressions".into(),
+                    ));
+                    return;
+                }
+                _ => return,
+            };
+            ids.insert(std::ptr::from_ref(node), id);
+        });
+        result?;
+    }
+    // Binding and type checks must also run for EXPLAIN and empty inputs.
+    for call in &mut calls {
+        if matches!(
+            call.function,
+            SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead
+        ) {
+            call.value_type = validate_lag_lead_types(call, select, parameters, state)?;
+        }
+    }
+    for item in &select.order_by {
+        if let crate::field_plan::RelationalOrderTarget::InputColumn(column) =
+            crate::field_plan::resolve_relational_order_target(select, item)?
+        {
+            expression::resolve_binding(&sources, column)?;
+        }
+    }
+    Ok(WindowProjection { calls, ids })
+}
+
+// Make implicit result names available to ORDER BY without changing the
+// expressions whose occurrences are bound to column IDs.
+fn named_projection(select: &SelectStatement) -> std::borrow::Cow<'_, SelectStatement> {
+    let mut named = std::borrow::Cow::Borrowed(select);
+    if !select.order_by.is_empty()
+        && select
+            .projection
+            .iter()
+            .any(|item| matches!(item, SelectProjection::Expression { alias: None, .. }))
+    {
+        for item in &mut named.to_mut().projection {
+            if let SelectProjection::Expression { expression, alias } = item {
+                alias.get_or_insert_with(|| crate::query_value::expression_name(expression));
             }
         }
     }
-    (calls, rewritten)
+    named
 }
 
 fn validate_window_select(
@@ -440,7 +386,7 @@ fn coerce_window_default(
 }
 
 fn validate_lag_lead_types(
-    call: &WindowCall,
+    call: &WindowCall<'_>,
     select: &SelectStatement,
     parameters: &[Value],
     state: &RelationalState,
@@ -487,23 +433,6 @@ fn validate_lag_lead_types(
     Ok(val_type)
 }
 
-fn infer_window_column_type(
-    call: &WindowCall,
-    select: &SelectStatement,
-    parameters: &[Value],
-    state: &RelationalState,
-) -> Result<RelationalScalarType> {
-    match call.function {
-        SqlWindowFunctionKind::RowNumber
-        | SqlWindowFunctionKind::Rank
-        | SqlWindowFunctionKind::DenseRank => Ok(RelationalScalarType::BigInt),
-        SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead => {
-            Ok(validate_lag_lead_types(call, select, parameters, state)?
-                .unwrap_or(RelationalScalarType::Text))
-        }
-    }
-}
-
 fn make_read_row(values: Vec<RelationalValue>) -> RelationalReadRow {
     RelationalReadRow::from_values(values)
 }
@@ -511,10 +440,8 @@ fn make_read_row(values: Vec<RelationalValue>) -> RelationalReadRow {
 fn build_bound_row<'a>(
     layouts: &'a [BindingLayout<'a>],
     rows_for_index: &[RelationalReadRow],
-    window: Option<(&'a BindingMeta<'a>, RelationalReadRow)>,
 ) -> BoundRow<'a> {
-    let mut bindings =
-        BoundRowBindings::with_capacity(layouts.len() + usize::from(window.is_some()));
+    let mut bindings = BoundRowBindings::with_capacity(layouts.len());
     for (idx, layout) in layouts.iter().enumerate() {
         bindings.push(Binding::new(
             &layout.meta,
@@ -523,9 +450,6 @@ fn build_bound_row<'a>(
                 .cloned()
                 .map(RelationalRowSource::Owned),
         ));
-    }
-    if let Some((meta, row)) = window {
-        bindings.push(Binding::new(meta, Some(RelationalRowSource::Owned(row))));
     }
     BoundRow { bindings }
 }
@@ -559,144 +483,9 @@ fn row_memory_bytes(row: &Row) -> usize {
     bytes
 }
 
-fn validate_column_ref(
-    col: &SqlColumnRef,
-    layouts: &[BindingLayout<'_>],
-    window_schema: Option<&RelationalTableSchema>,
-    projection_aliases: &[&str],
-) -> Result<()> {
-    if let Some(qualifier) = col.qualifier.as_deref() {
-        if qualifier == WINDOW_BINDING_NAME
-            && let Some(win) = window_schema
-            && win.column_position(&col.name).is_some()
-        {
-            return Ok(());
-        }
-        let mut matched = 0usize;
-        for layout in layouts {
-            if layout.meta.qualifier == qualifier || layout.meta.table() == qualifier {
-                if layout.meta.schema.column_position(&col.name).is_some() {
-                    matched += 1;
-                } else {
-                    return Err(HawDBError::Semantic(format!(
-                        "unknown column {}.{}",
-                        qualifier, col.name
-                    )));
-                }
-            }
-        }
-        if matched == 0 {
-            return Err(HawDBError::Semantic(format!(
-                "unknown qualifier {} in column reference {}.{}",
-                qualifier, qualifier, col.name
-            )));
-        }
-        if matched > 1 {
-            return Err(HawDBError::Semantic(format!(
-                "ambiguous column reference {}.{}",
-                qualifier, col.name
-            )));
-        }
-        return Ok(());
-    }
-    let mut matched = 0usize;
-    for layout in layouts {
-        if layout.meta.schema.column_position(&col.name).is_some() {
-            matched += 1;
-        }
-    }
-    if matched == 1 {
-        return Ok(());
-    }
-    if matched > 1 {
-        return Err(HawDBError::Semantic(format!(
-            "ambiguous column reference {}",
-            col.name
-        )));
-    }
-    if projection_aliases.contains(&col.name.as_str()) {
-        return Ok(());
-    }
-    Err(HawDBError::Semantic(format!("unknown column {}", col.name)))
-}
-
-fn validate_expr_bindings(
-    expr: &SqlExpression,
-    layouts: &[BindingLayout<'_>],
-    window_schema: Option<&RelationalTableSchema>,
-    projection_aliases: &[&str],
-) -> Result<()> {
-    let mut err: Option<HawDBError> = None;
-    expr.visit(&mut |node| {
-        if err.is_some() {
-            return;
-        }
-        match &node.kind {
-            hawdb_sql::ExprKind::Column(col) => {
-                if let Err(e) = validate_column_ref(col, layouts, window_schema, projection_aliases)
-                {
-                    err = Some(e);
-                }
-            }
-            hawdb_sql::ExprKind::Default => {
-                err = Some(HawDBError::Semantic(
-                    "DEFAULT is not allowed in SELECT expressions".into(),
-                ));
-            }
-            _ => {}
-        }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-fn validate_window_bindings(
-    outer_select: &SelectStatement,
-    calls: &[WindowCall],
-    layouts: &[BindingLayout<'_>],
-    window_schema: &RelationalTableSchema,
-) -> Result<()> {
-    let mut aliases: Vec<&str> = Vec::with_capacity(outer_select.projection.len());
-    for item in &outer_select.projection {
-        match item {
-            SelectProjection::Wildcard => {
-                if layouts.is_empty() {
-                    return Err(HawDBError::Semantic(
-                        "SELECT * requires a FROM table".into(),
-                    ));
-                }
-            }
-            SelectProjection::Expression { expression, alias } => {
-                validate_expr_bindings(expression, layouts, Some(window_schema), &[])?;
-                if let Some(name) = alias.as_deref() {
-                    aliases.push(name);
-                }
-            }
-        }
-    }
-    for item in &outer_select.order_by {
-        validate_expr_bindings(&item.expression, layouts, Some(window_schema), &aliases)?;
-    }
-    for call in calls {
-        for expr in &call.window.partition_by {
-            validate_expr_bindings(expr, layouts, None, &[])?;
-        }
-        for item in &call.window.order_by {
-            validate_expr_bindings(&item.expression, layouts, None, &[])?;
-        }
-        for arg in &call.arguments {
-            validate_expr_bindings(arg, layouts, None, &[])?;
-        }
-    }
-    Ok(())
-}
-
 struct WindowEvalContext<'a> {
-    select: &'a SelectStatement,
+    ids: &'a expression::ColumnIds,
     parameters: &'a [Value],
-    state: &'a RelationalState,
     layouts: &'a [BindingLayout<'a>],
     input_rows: &'a [Vec<RelationalReadRow>],
     account: &'a hawdb_executor::QueryMemoryAccount,
@@ -704,24 +493,24 @@ struct WindowEvalContext<'a> {
 }
 
 fn evaluate_window_call(
-    call: &WindowCall,
+    call: &WindowCall<'_>,
     ctx: &WindowEvalContext<'_>,
 ) -> Result<(Vec<RelationalValue>, QueryMemoryLease)> {
     let WindowEvalContext {
-        select,
+        ids,
         parameters,
-        state,
         layouts,
         input_rows,
         account,
         task,
     } = *ctx;
     let n = input_rows.len();
-    let expected_val_type = match call.function {
-        SqlWindowFunctionKind::Lag | SqlWindowFunctionKind::Lead => {
-            validate_lag_lead_types(call, select, parameters, state)?
-        }
-        _ => None,
+    let expected_val_type = call.value_type;
+    // Window arguments may only access source columns, never another result.
+    let inputs = ProjectionSlots {
+        ids,
+        results: &[],
+        row_index: 0,
     };
     if n == 0 {
         return Ok((Vec::new(), account.reserve(0)?));
@@ -744,10 +533,10 @@ fn evaluate_window_call(
     if !call.window.partition_by.is_empty() {
         for row_bindings in input_rows {
             hawdb_executor::pipeline::runtime_checkpoint(task)?;
-            let bound = build_bound_row(layouts, row_bindings, None);
+            let bound = build_bound_row(layouts, row_bindings);
             let mut key = Vec::with_capacity(call.window.partition_by.len());
             for expr in &call.window.partition_by {
-                let val = evaluate_projection_expression(expr, &bound, parameters)?;
+                let val = evaluate_scalar(expr, &bound, parameters, Some(&inputs))?;
                 scratch_lease.grow(
                     std::mem::size_of::<RelationalValue>()
                         .saturating_add(val.estimated_payload_bytes()),
@@ -768,10 +557,10 @@ fn evaluate_window_call(
     if !call.window.order_by.is_empty() {
         for row_bindings in input_rows {
             hawdb_executor::pipeline::runtime_checkpoint(task)?;
-            let bound = build_bound_row(layouts, row_bindings, None);
+            let bound = build_bound_row(layouts, row_bindings);
             let mut key = Vec::with_capacity(call.window.order_by.len());
             for item in &call.window.order_by {
-                let val = evaluate_projection_expression(&item.expression, &bound, parameters)?;
+                let val = evaluate_scalar(&item.expression, &bound, parameters, Some(&inputs))?;
                 scratch_lease.grow(
                     std::mem::size_of::<RelationalValue>()
                         .saturating_add(val.estimated_payload_bytes()),
@@ -940,8 +729,8 @@ fn evaluate_window_call(
                 for (pos, &row_idx) in part.iter().enumerate() {
                     hawdb_executor::pipeline::runtime_checkpoint(task)?;
                     let offset = if let Some(offset_expr) = call.arguments.get(1) {
-                        let bound = build_bound_row(layouts, &input_rows[row_idx], None);
-                        match evaluate_projection_expression(offset_expr, &bound, parameters)? {
+                        let bound = build_bound_row(layouts, &input_rows[row_idx]);
+                        match evaluate_scalar(offset_expr, &bound, parameters, Some(&inputs))? {
                             RelationalValue::BigInt(v) => Some(v),
                             RelationalValue::Null => None,
                             _ => {
@@ -973,11 +762,12 @@ fn evaluate_window_call(
                             cached.clone()
                         } else {
                             let target_bound =
-                                build_bound_row(layouts, &input_rows[target_row_idx], None);
-                            let evaluated = evaluate_projection_expression(
+                                build_bound_row(layouts, &input_rows[target_row_idx]);
+                            let evaluated = evaluate_scalar(
                                 &call.arguments[0],
                                 &target_bound,
                                 parameters,
+                                Some(&inputs),
                             )?;
                             if observed_val_type.is_none() {
                                 observed_val_type = evaluated.scalar_type();
@@ -991,9 +781,9 @@ fn evaluate_window_call(
                         };
                         results[row_idx] = val;
                     } else if let Some(default_expr) = call.arguments.get(2) {
-                        let bound = build_bound_row(layouts, &input_rows[row_idx], None);
+                        let bound = build_bound_row(layouts, &input_rows[row_idx]);
                         let raw_default =
-                            evaluate_projection_expression(default_expr, &bound, parameters)?;
+                            evaluate_scalar(default_expr, &bound, parameters, Some(&inputs))?;
                         let resolved = if observed_val_type.is_some() {
                             coerce_window_default(observed_val_type, raw_default)?
                         } else {
@@ -1071,7 +861,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
     subquery_filter: Option<&RelationalSubqueryFilter<'_>>,
 ) -> Result<RelationalQueryOutput> {
     validate_window_select(select, parameters, state)?;
-    let (calls, outer_projection) = extract_window_calls(select);
+    let outer_select = named_projection(select);
     let output_schema = select_output_schema(select, state)?;
     let ledger = resources.memory_ledger()?;
     let account = ledger.account(
@@ -1082,33 +872,8 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
 
     let (layouts, next_col) = binding_layouts(select, state)?;
 
-    // Build virtual window schema
-    let mut win_columns = Vec::with_capacity(calls.len());
-    for call in &calls {
-        let scalar_type = infer_window_column_type(call, select, parameters, state)?;
-        win_columns.push(RelationalColumnSchema {
-            name: call.column_name.clone(),
-            scalar_type,
-            nullable: true,
-            default: None,
-        });
-    }
-    let window_schema = RelationalTableSchema {
-        materialized_view: None,
-        name: WINDOW_BINDING_NAME.to_owned(),
-        columns: win_columns,
-        primary_key: Vec::new(),
-        unique_constraints: Vec::new(),
-        foreign_keys: Vec::new(),
-        indexes: Vec::new(),
-    };
-
-    let mut outer_select = select.clone();
-    outer_select.projection = outer_projection;
-
-    // Validate all projection / order_by / window bindings statically even on
-    // empty input without executing runtime arithmetic (e.g., unused `1 / 0`).
-    validate_window_bindings(&outer_select, &calls, &layouts, &window_schema)?;
+    let WindowProjection { calls, ids } =
+        bind_window_projection(&outer_select, &layouts, parameters, state)?;
 
     let offset = usize::try_from(bind_bound(select.offset, parameters, "OFFSET")?.unwrap_or(0))
         .map_err(|_| HawDBError::Semantic("SQL OFFSET is too large".into()))?;
@@ -1217,9 +982,8 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
     // Step 2: Evaluate each WindowCall across all materialized input rows,
     // keeping each output column's memory lease alive with `per_call_results`.
     let eval_ctx = WindowEvalContext {
-        select,
+        ids: &ids,
         parameters,
-        state,
         layouts: &layouts,
         input_rows: &input_rows,
         account: &account,
@@ -1232,11 +996,6 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
         per_call_results.push(col_values);
     }
 
-    let window_meta = BindingMeta {
-        binding: BindingId::new(u32::try_from(layouts.len()).expect("binding index fits u32")),
-        qualifier: WINDOW_BINDING_NAME,
-        schema: &window_schema,
-    };
     // Step 3: Project outer_projection + sort keys onto rows (charged to `projected_memory`
     // before pushing, and kept alive inside `WindowRowsSource` until drained).
     let n = input_rows.len();
@@ -1244,18 +1003,14 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
     let mut projected_rows = Vec::with_capacity(n);
     for (row_idx, row_bindings) in input_rows.iter().enumerate() {
         hawdb_executor::pipeline::runtime_checkpoint(resources.task_context)?;
-        let win_values: Vec<RelationalValue> = per_call_results
-            .iter()
-            .map(|(col, _)| col[row_idx].clone())
-            .collect();
-        let win_row = make_read_row(win_values);
-        let bound = build_bound_row(&layouts, row_bindings, Some((&window_meta, win_row)));
-        let mut projected = expression::project_bound_row_with_sources(
-            &bound,
-            &outer_select.projection,
-            parameters,
-            layouts.len(),
-        )?;
+        let bound = build_bound_row(&layouts, row_bindings);
+        let slots = expression::ProjectionSlots {
+            ids: &ids,
+            results: &per_call_results,
+            row_index: row_idx,
+        };
+        let mut projected =
+            expression::project_row(&bound, &outer_select.projection, parameters, Some(&slots))?;
         add_relational_order_keys(&outer_select, &bound, &mut projected)?;
         projected_memory.grow(row_memory_bytes(&projected))?;
         projected_rows.push(projected);
@@ -1421,34 +1176,13 @@ pub(super) fn explain_window_select<R: RelationalQueryStoreReader>(
     analyze: bool,
 ) -> Result<RelationalQueryOutput> {
     validate_window_select(select, parameters, state)?;
-    let (calls, outer_projection) = extract_window_calls(select);
+    let outer_select = named_projection(select);
     let output_schema = select_output_schema(select, state)?;
 
-    // Validate all column/window bindings even for non-ANALYZE EXPLAIN
+    let (layouts, _) = binding_layouts(select, state)?;
+    let WindowProjection { calls, .. } =
+        bind_window_projection(&outer_select, &layouts, parameters, state)?;
     if !analyze {
-        let (layouts, _) = binding_layouts(select, state)?;
-        let mut win_columns = Vec::with_capacity(calls.len());
-        for call in &calls {
-            let scalar_type = infer_window_column_type(call, select, parameters, state)?;
-            win_columns.push(RelationalColumnSchema {
-                name: call.column_name.clone(),
-                scalar_type,
-                nullable: true,
-                default: None,
-            });
-        }
-        let window_schema = RelationalTableSchema {
-            materialized_view: None,
-            name: WINDOW_BINDING_NAME.to_owned(),
-            columns: win_columns,
-            primary_key: Vec::new(),
-            unique_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
-            indexes: Vec::new(),
-        };
-        let mut outer_select = select.clone();
-        outer_select.projection = outer_projection;
-        validate_window_bindings(&outer_select, &calls, &layouts, &window_schema)?;
         let _ = bind_bound(select.limit, parameters, "LIMIT")?;
         let _ = bind_bound(select.offset, parameters, "OFFSET")?;
     }

@@ -655,60 +655,85 @@ fn window_wildcard_projects_only_source_bindings() {
 }
 
 #[test]
-fn window_distinct_wildcard_keeps_source_column_with_similar_name() {
+fn window_distinct_wildcard_keeps_source_column_with_internal_name() {
     let mut db = Database::new();
-    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, __hawdb_win_total BIGINT)")
+    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, __hawdb_win_0 BIGINT)")
         .unwrap();
     db.query_sql("INSERT INTO items VALUES (42, 99)").unwrap();
     let out = db
         .query_sql("SELECT DISTINCT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items")
         .unwrap();
-    assert_eq!(
-        out.rows.schema().columns(),
-        ["id", "__hawdb_win_total", "rn"]
-    );
+    assert_eq!(out.rows.schema().columns(), ["id", "__hawdb_win_0", "rn"]);
     assert_eq!(out.rows.len(), 1);
     assert_eq!(out.rows[0].len(), 3);
     assert_eq!(out.rows[0]["id"], Value::Int(42));
-    assert_eq!(out.rows[0]["__hawdb_win_total"], Value::Int(99));
+    assert_eq!(out.rows[0]["__hawdb_win_0"], Value::Int(99));
     assert_eq!(out.rows[0]["rn"], Value::Int(1));
 }
 
 #[test]
-fn window_internal_names_are_reserved_at_declaration() {
+fn window_ids_are_independent_of_sql_names() {
     let mut db = Database::new();
-    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, stored BIGINT)")
+    db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, __hawdb_win_0 BIGINT)")
+        .unwrap();
+    db.query_sql("ALTER TABLE items ADD COLUMN __hawdb_win_1 BIGINT")
+        .unwrap();
+    db.query_sql(r#"ALTER TABLE items RENAME COLUMN __hawdb_win_1 TO "__hawdb_win_23""#)
         .unwrap();
     for sql in [
-        "CREATE TABLE bad (id BIGINT PRIMARY KEY, __hawdb_win_0 BIGINT)",
-        "ALTER TABLE items ADD COLUMN __hawdb_win_1 BIGINT",
-        r#"ALTER TABLE items RENAME COLUMN stored TO "__hawdb_win_23""#,
-        "SELECT stored AS __hawdb_win_2 FROM items",
-        "WITH x (__hawdb_win_3) AS (SELECT id FROM items) SELECT * FROM x",
-        "SELECT * FROM (SELECT id FROM items) AS x (__hawdb_win_4)",
+        "SELECT 1 AS __hawdb_win_0",
+        "WITH x (__hawdb_win_3) AS (SELECT 1 AS id) SELECT * FROM x",
+        "SELECT * FROM (SELECT 1 AS id) AS x (__hawdb_win_4)",
     ] {
-        let error = db.query_sql(sql).unwrap_err().to_string();
-        assert!(
-            error.contains("reserved for internal use"),
-            "{sql}: {error}"
-        );
+        assert_eq!(db.query_sql(sql).unwrap().rows.len(), 1, "{sql}");
     }
     for populated in [false, true] {
         if populated {
-            db.query_sql("INSERT INTO items VALUES (42, 99)").unwrap();
+            db.query_sql("INSERT INTO items VALUES (42, 99, 12)")
+                .unwrap();
         }
-        let out = db.query_sql("SELECT __hawdb_window.stored, stored + ROW_NUMBER() OVER (ORDER BY id) AS n FROM items AS __hawdb_window").unwrap();
-        assert_eq!(out.rows.schema().columns(), ["stored", "n"]);
+        let out = db
+            .query_sql(
+                "SELECT __hawdb_win_0 AS stored,
+                    __hawdb_window.__hawdb_win_0 + ROW_NUMBER() OVER (ORDER BY id) AS n,
+                    COALESCE(LAG(id) OVER (ORDER BY id), __hawdb_win_23) AS fallback
+             FROM items AS __hawdb_window ORDER BY n",
+            )
+            .unwrap();
+        assert_eq!(out.rows.schema().columns(), ["stored", "n", "fallback"]);
         assert_eq!(out.rows.len(), usize::from(populated));
         if populated {
             assert_eq!(out.rows[0]["stored"], Value::Int(99));
             assert_eq!(out.rows[0]["n"], Value::Int(100));
+            assert_eq!(out.rows[0]["fallback"], Value::Int(12));
         }
         for sql in [
             "SELECT __hawdb_window.__hawdb_win_0 AS leaked, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items",
             "SELECT \"\0hawdb_window\".\"\0hawdb_win_0\" AS leaked, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items"
         ] {
             assert!(db.query_sql(sql).is_err(), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn window_ids_survive_short_circuit_and_duplicate_calls() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE t (id BIGINT PRIMARY KEY)")
+        .unwrap();
+    db.query_sql("INSERT INTO t VALUES (1), (2)").unwrap();
+    let sql = "SELECT id, COALESCE(id, ROW_NUMBER() OVER (ORDER BY id DESC)) AS first_value,
+               ROW_NUMBER() OVER (ORDER BY id) + ROW_NUMBER() OVER (ORDER BY id DESC) AS total,
+               ROW_NUMBER() OVER (ORDER BY id) AS rn
+               FROM t ORDER BY rn";
+    for _ in 0..2 {
+        let out = db.query_sql(sql).unwrap();
+        assert_eq!(out.rows.len(), 2);
+        for (index, row) in out.rows.iter().enumerate() {
+            let id = Value::Int(index as i64 + 1);
+            assert_eq!(row["first_value"], id);
+            assert_eq!(row["total"], Value::Int(3));
+            assert_eq!(row["rn"], id);
         }
     }
 }
