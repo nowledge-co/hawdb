@@ -259,7 +259,153 @@ mod adjacency_descriptor_read_tests;
 #[path = "graph_read/relationship_stream_tests.rs"]
 mod relationship_stream_tests;
 
+/// Borrowed value bound matching `Value::cmp` for zero-alloc relationship
+/// property index point and range lookups.
+#[derive(Clone, Copy)]
+enum RelPropertyBound<'a> {
+    Min,
+    Exact(&'a Value),
+    Max,
+}
+
+impl PartialEq for RelPropertyBound<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for RelPropertyBound<'_> {}
+
+impl PartialOrd for RelPropertyBound<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RelPropertyBound<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Min, Self::Min) | (Self::Max, Self::Max) => Ordering::Equal,
+            (Self::Min, _) | (_, Self::Max) => Ordering::Less,
+            (Self::Max, _) | (_, Self::Min) => Ordering::Greater,
+            (Self::Exact(left), Self::Exact(right)) => left.cmp(right),
+        }
+    }
+}
+
+/// Zero-allocation borrowed lookup key matching `(RelTypeId, Arc<str>, Value)`
+/// ordering bit-for-bit for `CowSegmentedMap::get` and `range_bounds`.
+trait RelationshipPropertyIndexLookup {
+    fn key_rel_type(&self) -> RelTypeId;
+    fn key_property(&self) -> &str;
+    fn key_value(&self) -> RelPropertyBound<'_>;
+}
+
+impl PartialEq for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for dyn RelationshipPropertyIndexLookup + '_ {}
+
+impl PartialOrd for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key_rel_type()
+            .cmp(&other.key_rel_type())
+            .then_with(|| self.key_property().cmp(other.key_property()))
+            .then_with(|| self.key_value().cmp(&other.key_value()))
+    }
+}
+
+impl RelationshipPropertyIndexLookup for (RelTypeId, Arc<str>, Value) {
+    #[inline]
+    fn key_rel_type(&self) -> RelTypeId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1.as_ref()
+    }
+    #[inline]
+    fn key_value(&self) -> RelPropertyBound<'_> {
+        RelPropertyBound::Exact(&self.2)
+    }
+}
+
+impl RelationshipPropertyIndexLookup for (RelTypeId, &str, RelPropertyBound<'_>) {
+    #[inline]
+    fn key_rel_type(&self) -> RelTypeId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1
+    }
+    #[inline]
+    fn key_value(&self) -> RelPropertyBound<'_> {
+        self.2
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn RelationshipPropertyIndexLookup + 'a>
+    for (RelTypeId, Arc<str>, Value)
+{
+    #[inline]
+    fn borrow(&self) -> &(dyn RelationshipPropertyIndexLookup + 'a) {
+        self
+    }
+}
+
 impl GraphStore {
+    /// Zero-allocation exact lookup in `relationship_property_index`
+    /// (`O(log segments + log seg_len)`).
+    #[inline]
+    pub(super) fn get_relationship_property_posting<'a>(
+        &'a self,
+        rel_type: RelTypeId,
+        property: &str,
+        value: &Value,
+    ) -> Option<&'a crate::graph_index::RelIdPropertyPostingList> {
+        let probe = (rel_type, property, RelPropertyBound::Exact(value));
+        self.relationship_property_index
+            .get(&probe as &dyn RelationshipPropertyIndexLookup)
+    }
+
+    /// Zero-allocation ordered interval covering exactly `(rel_type, property, *)`
+    /// without allocating `"{property}\0"` or touching any successor property.
+    #[inline]
+    pub(super) fn relationship_property_postings<'a>(
+        &'a self,
+        rel_type: RelTypeId,
+        property: &str,
+    ) -> impl Iterator<
+        Item = (
+            &'a (RelTypeId, Arc<str>, Value),
+            &'a crate::graph_index::RelIdPropertyPostingList,
+        ),
+    > + 'a {
+        let lower = (rel_type, property, RelPropertyBound::Min);
+        let upper = (rel_type, property, RelPropertyBound::Max);
+        self.relationship_property_index.range_bounds(
+            std::ops::Bound::Included(&lower as &dyn RelationshipPropertyIndexLookup),
+            std::ops::Bound::Included(&upper as &dyn RelationshipPropertyIndexLookup),
+        )
+    }
+
     #[doc(hidden)]
     pub fn materialized_read_health(&self) -> Result<MaterializedReadHealth> {
         self.ensure_usable()?;
