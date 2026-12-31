@@ -111,11 +111,13 @@ impl<H> TypedSearchResultSet<H> {
     }
 }
 
-/// Out-of-core search output wrapper carrying typed-predicate diagnostics.
+/// Out-of-core search output wrapper carrying typed-predicate and hybrid plan
+/// diagnostics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedSearchOutOfCoreOutput {
     output: SearchOutOfCoreOutput,
     typed_predicate_report: TypedSearchPredicateReport,
+    hybrid_vector_plan_decision: Option<crate::HybridVectorPlanDecision>,
 }
 
 impl TypedSearchOutOfCoreOutput {
@@ -126,7 +128,16 @@ impl TypedSearchOutOfCoreOutput {
         Self {
             output,
             typed_predicate_report,
+            hybrid_vector_plan_decision: None,
         }
+    }
+
+    pub(crate) fn with_hybrid_vector_plan_decision(
+        mut self,
+        decision: Option<crate::HybridVectorPlanDecision>,
+    ) -> Self {
+        self.hybrid_vector_plan_decision = decision;
+        self
     }
 
     pub fn output(&self) -> &SearchOutOfCoreOutput {
@@ -139,6 +150,12 @@ impl TypedSearchOutOfCoreOutput {
 
     pub fn typed_predicate_report(&self) -> &TypedSearchPredicateReport {
         &self.typed_predicate_report
+    }
+
+    /// Returns the hybrid vector cost-model plan decision when vector
+    /// retrieval executed (#2963).
+    pub fn hybrid_vector_plan_decision(&self) -> Option<&crate::HybridVectorPlanDecision> {
+        self.hybrid_vector_plan_decision.as_ref()
     }
 }
 

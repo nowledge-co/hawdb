@@ -61,6 +61,12 @@ use hawdb_storage::scan::{
 use hawdb_storage::{durability::durable_replace_file, scan::SegmentReadRange};
 use hawdb_storage::{NodeId, NodeRecord};
 use hawdb_telemetry::{KernelTelemetry, KernelTelemetryOperation, TelemetrySink};
+pub use hawdb_vector_planning::{
+    plan_hybrid_vector_search, ExcludedHybridVectorPlan, HybridVectorCostInput,
+    HybridVectorCostModel, HybridVectorPlanCostBreakdown, HybridVectorPlanDecision,
+    HybridVectorPlanError, HybridVectorPlanExclusionReason, HybridVectorPlanKind,
+    HybridVectorPlanOverride,
+};
 use hawdb_vector_planning::{
     select_adaptive_vector_backend, AdaptiveVectorBackend, AdaptiveVectorBackendDecision,
     AdaptiveVectorBackendInput, AdaptiveVectorBackendPolicy, VectorCompressionPreference,
@@ -1131,6 +1137,7 @@ pub struct VectorSearchExecutionOptions<'a> {
     candidate_window: Option<NonZeroUsize>,
     #[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
     release_mapped_pages: bool,
+    hybrid_plan_override: HybridVectorPlanOverride,
 }
 
 impl<'a> VectorSearchExecutionOptions<'a> {
@@ -1149,6 +1156,7 @@ impl<'a> VectorSearchExecutionOptions<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         }
     }
 
@@ -1241,6 +1249,16 @@ impl<'a> VectorSearchExecutionOptions<'a> {
     pub(crate) fn releases_mapped_pages(&self) -> bool {
         self.release_mapped_pages
     }
+
+    /// Selects or overrides the hybrid vector cost-model plan policy (#2963).
+    pub fn with_hybrid_plan_override(mut self, plan_override: HybridVectorPlanOverride) -> Self {
+        self.hybrid_plan_override = plan_override;
+        self
+    }
+
+    pub fn hybrid_plan_override(&self) -> HybridVectorPlanOverride {
+        self.hybrid_plan_override
+    }
 }
 
 impl Default for VectorSearchExecutionOptions<'_> {
@@ -1255,6 +1273,7 @@ impl Default for VectorSearchExecutionOptions<'_> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         }
     }
 }
@@ -1412,6 +1431,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
     const PERSISTED: Self = Self {
@@ -1427,6 +1447,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
     const RECALL_CANDIDATES: Self = Self {
@@ -1442,6 +1463,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
 
