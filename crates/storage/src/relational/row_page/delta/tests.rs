@@ -842,12 +842,19 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
     let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
         .unwrap()
         .unwrap();
+    let run = directory.join(relational_row_delta_run_file(1, 1, 0));
     let (first, cold) = reader.lookup("documents", &key(30)).unwrap();
     assert_eq!(present_text(first.as_ref().unwrap()), Some("payload"));
     assert_eq!(cold.entries_visited, 128);
+    assert_eq!(cold.peak_open_files, 1);
+    assert_eq!(
+        cold.bytes_read,
+        fs::metadata(&run).unwrap().len() + 128 * codec::ENTRY_DESCRIPTOR_BYTES as u64
+    );
     let (next, adjacent) = reader.lookup("documents", &key(31)).unwrap();
     assert_eq!(present_text(next.as_ref().unwrap()), Some("payload"));
     assert_eq!(adjacent.entries_visited, 1);
+    assert_eq!(adjacent.peak_open_files, 1);
     assert!(adjacent.bytes_read < cold.bytes_read);
     assert!(matches!(
         reader.lookup("documents", &key(32)).unwrap().0,
@@ -880,7 +887,6 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
         assert!(source.next().unwrap().is_none());
         assert!(source.next().unwrap().is_none());
     }
-    let run = directory.join(relational_row_delta_run_file(1, 1, 0));
     flip_byte(&run, fs::metadata(&run).unwrap().len() - 1);
     assert!(matches!(
         reader.lookup("documents", &key(129)),

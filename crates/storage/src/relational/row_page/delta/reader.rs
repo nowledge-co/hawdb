@@ -774,21 +774,24 @@ pub(super) fn lookup_runs_with_allocations(
             RelationalRowDeltaError::Admission("row delta lookup run counter overflow".to_string())
         })?;
         report.peak_open_files = 1;
-        report.bytes_read = report
-            .bytes_read
-            .checked_add(run.encoded_len)
-            .and_then(|bytes| bytes.checked_add(run.descriptor_bytes))
-            .ok_or_else(|| {
-                RelationalRowDeltaError::Admission(
-                    "row delta lookup byte counter overflow".to_string(),
-                )
-            })?;
+        report.bytes_read = full_run_bytes(report.bytes_read, run)?;
         report.stopped_early |= !completed;
         if found.is_some() {
             return Ok((found, report));
         }
     }
     Ok((None, report))
+}
+
+// Initialization reads the descriptor block, then the entry pass reads
+// each descriptor again alongside its key and row.
+fn full_run_bytes(bytes: u64, run: &RowDeltaRunDescriptor) -> Result<u64, RelationalRowDeltaError> {
+    bytes
+        .checked_add(run.encoded_len)
+        .and_then(|n| n.checked_add(run.descriptor_bytes))
+        .ok_or_else(|| {
+            RelationalRowDeltaError::Admission("row delta lookup byte counter overflow".to_string())
+        })
 }
 
 /// Establish ordering and both digests before using an ordinal to skip
@@ -803,6 +806,7 @@ fn seek_published_run(
     let next = hint.load(Ordering::Acquire);
     let mut cursor = RowDeltaRunCursor::open_for_lookup(context, run, next != 0)?;
     report.runs_read += 1;
+    report.peak_open_files = 1;
     if next == 0 {
         // Reuse the cold scan's match, but finish validating the entire
         // run before returning it or publishing a successor hint.
@@ -815,7 +819,7 @@ fn seek_published_run(
                 matched = Some(entry);
             }
         }
-        report.bytes_read += run.encoded_len;
+        report.bytes_read = full_run_bytes(report.bytes_read, run)?;
         let value = matched
             .map(|entry| {
                 decode_value(
