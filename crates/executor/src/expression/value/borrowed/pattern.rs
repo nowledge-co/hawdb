@@ -356,22 +356,50 @@ pub(super) fn evaluate<'a>(
         && let Some(label) = scope.catalog.label_id(&first.label)
         && scope.catalog.has_scalar_property_index(label, property)
     {
-        let read = |expr| -> Result<Option<i64>> {
-            let value = evaluate_scoped(
-                expr,
+        // Invalid relationship values only raise errors if WHERE actually
+        // runs. Never catch execution errors here: work limits, cancellation
+        // and storage failures must propagate even during a probe.
+        let read = |expr: &ProjectionExpression| -> Result<Option<i64>> {
+            use ProjectionExpression as E;
+            let E::PropertyAccess { expression, key } = expr else {
+                return Ok(None);
+            };
+            let E::RelationshipValueEndpoint {
+                endpoint,
+                relationship,
+                visibility: None,
+            } = expression.as_ref()
+            else {
+                return Ok(None);
+            };
+            let E::LocalVariable {
+                name,
+                property: None,
+            } = relationship.as_ref()
+            else {
+                return Ok(None);
+            };
+            let Some(rel) = scope.locals.and_then(|locals| locals.get(name)) else {
+                return Ok(None);
+            };
+            let node = relationship_value_endpoint(
+                *endpoint,
+                rel,
+                None,
                 scope.catalog,
-                scope.binding,
-                scope.locals,
                 Some(account),
-                scope.work,
                 Some(graph),
+                EndpointMode::Probe,
             )?;
+            let value = temporal::property(node, key, Some(account))?;
             Ok(match value.as_ref() {
                 Value::Int(v) => Some(*v),
                 _ => None,
             })
         };
-        if let (Some(a), Some(b)) = (read(keys[0])?, read(keys[1])?) {
+        if let Some(a) = read(keys[0])?
+            && let Some(b) = read(keys[1])?
+        {
             endpoint_keys = Some((property, [a, b]));
         }
     }
@@ -745,11 +773,13 @@ pub(super) fn relationship_value_endpoint<'a>(
     catalog: &Catalog,
     account: Option<&QueryMemoryAccount>,
     graph: Option<&ExpressionGraph<'_>>,
+    mode: EndpointMode,
 ) -> Result<ProjectedValue<'a>> {
     let name = endpoint.function_name();
     let fields = match relationship {
         Value::Null => return Ok(ProjectedValue::scalar(Value::Null)),
         Value::Map(fields) => fields,
+        _ if mode == EndpointMode::Probe => return Ok(ProjectedValue::scalar(Value::Null)),
         value => {
             return Err(HawDBError::Execution(format!(
                 "{name}() requires a relationship, got {:?}",
@@ -769,6 +799,9 @@ pub(super) fn relationship_value_endpoint<'a>(
     let (Some(id), Some(source), Some(target)) =
         (field("_id"), field("source_id"), field("target_id"))
     else {
+        if mode == EndpointMode::Probe {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        }
         return Err(not_a_relationship());
     };
     let what = format!("{name}() of a relationship value");
@@ -781,7 +814,7 @@ pub(super) fn relationship_value_endpoint<'a>(
         // Under a visibility policy an absent relationship reads like one
         // whose endpoint is hidden, so guessed ids cannot probe whether a
         // relationship exists.
-        if visibility.is_some() {
+        if visibility.is_some() || mode == EndpointMode::Probe {
             return Ok(ProjectedValue::scalar(Value::Null));
         }
         return Err(not_a_relationship());
@@ -894,6 +927,12 @@ fn read_node<'a>(
     allocated(node_value_bytes(&node, catalog), Some(account), || {
         node_value(&node, catalog)
     })
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum EndpointMode {
+    Evaluate,
+    Probe,
 }
 
 // Restrict pruning to a symmetric pair of endpoint comparisons. No

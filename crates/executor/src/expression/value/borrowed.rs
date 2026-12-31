@@ -634,6 +634,7 @@ fn evaluate_scoped<'a>(
             catalog,
             account,
             graph,
+            pattern::EndpointMode::Evaluate,
         ),
         ProjectionExpression::Pattern(pattern) => pattern::evaluate(
             pattern,
